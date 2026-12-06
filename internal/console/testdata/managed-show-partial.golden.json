@@ -1,0 +1,43 @@
+{
+  "boxes": [
+    {
+      "checks": {},
+      "label": "box-1",
+      "last_error": "",
+      "state": "ready",
+      "version": ""
+    },
+    {
+      "checks": {},
+      "label": "box-2",
+      "last_error": "",
+      "state": "ready",
+      "version": ""
+    },
+    {
+      "checks": {},
+      "label": "box-3",
+      "last_error": "managed_launch_rejected",
+      "note": "AWS has no capacity for this size in eu-west-1 right now. try again later or choose another size",
+      "state": "terminated",
+      "version": ""
+    }
+  ],
+  "managed": true,
+  "name": "shop",
+  "operation": {
+    "error": "managed_partial_failure",
+    "id": "op-golden",
+    "kind": "create",
+    "outcome": "failed",
+    "plan": {
+      "boxes": 3,
+      "instance_type": "m7g.large",
+      "region": "eu-west-1",
+      "size": "large"
+    },
+    "requested": 3,
+    "state": "done",
+    "summary": "2 of 3 boxes are ready. failed: box-3. add the missing boxes with carlos fleets boxes add --boxes 1 shop"
+  }
+}

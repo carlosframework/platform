@@ -84,3 +84,19 @@ func TestCLICommandsAreDocumented(t *testing.T) {
 		}
 	}
 }
+
+// TestManagedFleetVerbsAreDocumented holds the managed fleet sub-verbs to
+// the same heading rule: the projection gate above reads top-level words
+// only, and a member removing a box lands on its own section.
+func TestManagedFleetVerbsAreDocumented(t *testing.T) {
+	site, err := Load(root)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	page := site.BySlug[cliPage]
+	for _, cmd := range []string{"fleets boxes add", "fleets boxes remove", "fleets remove", "system managed-fleets confirm-gone"} {
+		if !hasAnchor(page, Anchor("carlos "+cmd)) {
+			t.Errorf("%s.md has no heading for %q", cliPage, cmd)
+		}
+	}
+}

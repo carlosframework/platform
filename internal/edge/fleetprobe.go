@@ -37,12 +37,26 @@ import (
 // every other request. The box's responder answers only a request naming
 // its own fleet, label and op. The branch runs before demo handling, route
 // lookup and tenant admission, so a joining box with no routes answers.
+//
+// The hold (managed fleets 2c-lite Task 1, Paul's rule 21) rides the same
+// path: the console's signed hold, MAC'd under the mesh key in its own
+// domain (so a probe signature never verifies as a hold or the reverse),
+// goes to the hub's fleetHoldPath; the hub sends the unchanged body down
+// exactly the channel the hold names, held or not, once, and relays only
+// the box's own answer naming that box. The hub keeps no hold state and
+// never composes a reply: nothing it says is a proof. On the box the
+// hold reaches root, which commits it as the second systemd condition on
+// every workload unit, so admission closes on the box itself whatever
+// routes to it.
 const (
 	fleetProbePath          = "/__carlos/fleet-probe"
 	managedProbePath        = "/__carlos/managed-probe"
 	fleetProbeDomain        = "carlos-fleet-probe\x00"
 	fleetProbeAuthHeader    = "X-Carlos-Fleet-Probe-Auth"
 	fleetProbeChannelHeader = "X-Carlos-Probe-Channel"
+	fleetHoldPath           = "/__carlos/fleet-hold"
+	managedHoldPath         = "/__carlos/managed-hold"
+	fleetHoldDomain         = "carlos-fleet-hold\x00"
 	// fleetProbeReadTimeout bounds reading a probe request's body.
 	fleetProbeReadTimeout = 2 * time.Second
 )
@@ -53,6 +67,7 @@ const (
 	FleetProbePath          = fleetProbePath
 	FleetProbeAuthHeader    = fleetProbeAuthHeader
 	FleetProbeChannelHeader = fleetProbeChannelHeader
+	FleetHoldPath           = fleetHoldPath
 )
 
 // fleetProbeSeenMax bounds the hub's replay memory. At one probe per
@@ -80,8 +95,13 @@ var fleetProbeTimeout = 10 * time.Second
 // ManagedProbeResponder answers a probe on a managed box (internal/host's
 // managedProber). ErrManagedProbeNotMine refuses a request naming another
 // box; ErrManagedProbeBusy says a probe is already running.
+//
+// Hold relays a signed hold to the box's root (2c-lite, rule 21) and
+// answers with the box's identity and the hold id root committed;
+// ErrManagedProbeNotMine refuses a hold naming another box.
 type ManagedProbeResponder interface {
 	Respond(ctx context.Context, req managedboot.ProbeRequest) (managedboot.ProbeReply, error)
+	Hold(ctx context.Context, wire []byte) (managedboot.HoldReply, error)
 }
 
 var (
@@ -98,8 +118,27 @@ func WithManagedProbe(r ManagedProbeResponder) RunOption {
 // signFleetProbe is the X-Carlos-Fleet-Probe-Auth value: the timestamp, then
 // the hex HMAC over the domain, the channel, the timestamp and the body.
 func signFleetProbe(key []byte, channel string, body []byte, now time.Time) string {
+	return signFleetMAC(fleetProbeDomain, key, channel, body, now)
+}
+
+// signFleetHold is signFleetProbe in the hold's own domain.
+func signFleetHold(key []byte, channel string, body []byte, now time.Time) string {
+	return signFleetMAC(fleetHoldDomain, key, channel, body, now)
+}
+
+func signFleetMAC(domain string, key []byte, channel string, body []byte, now time.Time) string {
 	ts := strconv.FormatInt(now.Unix(), 10)
-	return ts + ":" + hex.EncodeToString(fleetProbeMAC(key, channel, ts, body))
+	return ts + ":" + hex.EncodeToString(fleetMAC(domain, key, channel, ts, body))
+}
+
+// SignFleetHold is the console's hold signer: SignFleetProbe's key choice,
+// in the hold's domain, over the same X-Carlos-Fleet-Probe-Auth header.
+func SignFleetHold(current, next []byte, channel string, body []byte, now time.Time) string {
+	key := signingKey(current, next)
+	if len(key) == 0 {
+		return ""
+	}
+	return signFleetHold(key, channel, body, now)
 }
 
 // SignFleetProbe is the console's signer: signingKey's choice of the two
@@ -116,6 +155,11 @@ func SignFleetProbe(current, next []byte, channel string, body []byte, now time.
 // mirrored key: the timestamp within ±hopSkew of now, the MAC compared in
 // constant time.
 func verifyFleetProbeEitherKey(current, next []byte, channel, header string, body []byte, now time.Time) bool {
+	return verifyFleetMACEitherKey(fleetProbeDomain, current, next, channel, header, body, now)
+}
+
+// verifyFleetMACEitherKey is verifyFleetProbeEitherKey in domain.
+func verifyFleetMACEitherKey(domain string, current, next []byte, channel, header string, body []byte, now time.Time) bool {
 	ts, sig, ok := strings.Cut(header, ":")
 	if !ok || ts == "" || sig == "" {
 		return false
@@ -135,15 +179,21 @@ func verifyFleetProbeEitherKey(current, next []byte, channel, header string, bod
 	if err != nil {
 		return false
 	}
-	if len(next) > 0 && hmac.Equal(got, fleetProbeMAC(next, channel, ts, body)) {
+	if len(next) > 0 && hmac.Equal(got, fleetMAC(domain, next, channel, ts, body)) {
 		return true
 	}
-	return len(current) > 0 && hmac.Equal(got, fleetProbeMAC(current, channel, ts, body))
+	return len(current) > 0 && hmac.Equal(got, fleetMAC(domain, current, channel, ts, body))
 }
 
 func fleetProbeMAC(key []byte, channel, ts string, body []byte) []byte {
+	return fleetMAC(fleetProbeDomain, key, channel, ts, body)
+}
+
+// fleetMAC is the HMAC over domain, the channel, the timestamp and the
+// body: the probe and the hold each in their own domain.
+func fleetMAC(domain string, key []byte, channel, ts string, body []byte) []byte {
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(fleetProbeDomain))
+	mac.Write([]byte(domain))
 	mac.Write([]byte(channel))
 	mac.Write([]byte("\n"))
 	mac.Write([]byte(ts))
@@ -267,6 +317,118 @@ func (e *Edge) serveManagedProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := managedboot.EncodeProbeReply(reply)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(raw)
+}
+
+// serveFleetHold is the hub's hold door: a POST to fleetHoldPath on the
+// reserved tunnel host. Every authentication failure is the same bare 401,
+// answered before any channel is looked up. The hub reads no registry,
+// keeps no hold state and composes no reply: it sends the unchanged body
+// down exactly the channel the hold names (transportFor, never
+// fleetChannelFor, held or not, one attempt) and relays only a clean 200
+// whose reply strictly parses and answers that hold.
+func (e *Edge) serveFleetHold(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	body, ok := readProbeBody(w, r, managedboot.MaxHoldBytes)
+	if !ok {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	auth := r.Header.Values(fleetProbeAuthHeader)
+	hold, err := managedboot.PeekHold(body)
+	current, next := e.homes.Load().meshKeys()
+	now := time.Now()
+	if err != nil || len(auth) != 1 || !verifyFleetMACEitherKey(fleetHoldDomain, current, next, hold.Channel(), auth[0], body, now) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if !e.fleetProbeSeen.add(auth[0], now) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	channel := hold.Channel()
+	hub := e.tunnels
+	if hub == nil || hub.channel(channel) == nil {
+		UnavailableHeader(w, "fleet-hold-no-channel", 2)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), fleetProbeTimeout)
+	defer cancel()
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+hub.Host()+managedHoldPath, bytes.NewReader(body))
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	out.Header.Set("Content-Type", "application/json")
+	out.Header.Set(tunnelclient.ManagedProbeHeader, "1")
+	resp, err := hub.transportFor(channel).RoundTrip(out)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, managedboot.MaxProbeReply))
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, managedboot.MaxProbeReply+1))
+	if err != nil || len(raw) > managedboot.MaxProbeReply {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	reply, err := managedboot.ParseHoldReply(raw)
+	if err != nil || !reply.Answers(hold) {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(fleetProbeChannelHeader, channel)
+	w.WriteHeader(http.StatusOK)
+	w.Write(raw)
+}
+
+// serveManagedHold is the box's hold branch, taken only on a managed box
+// (a responder is set) for managedHoldPath, with serveManagedProbe's
+// guards: anything but a tunnelled POST carrying the marker, a well-formed
+// hold and the responder's answer naming this box is a bare 404; any other
+// failure (root refused or could not commit) is a bare 503.
+func (e *Edge) serveManagedHold(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost || !tunnelclient.FromTunnel(r.Context()) || r.Header.Get(tunnelclient.ManagedProbeHeader) != "1" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	body, ok := readProbeBody(w, r, managedboot.MaxHoldBytes)
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	hold, err := managedboot.PeekHold(body)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	reply, err := e.managedProbe.Hold(r.Context(), body)
+	if errors.Is(err, ErrManagedProbeNotMine) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		UnavailableHeader(w, "managed-hold-failed", 2)
+		return
+	}
+	if !reply.Answers(hold) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	raw, err := managedboot.EncodeHoldReply(reply)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return

@@ -802,24 +802,24 @@ data "aws_caller_identity" "current" {}
 # The ceiling. Every store user is created under this boundary (objstore's
 # EnsureUser stamps it, and the role policy below REFUSES CreateUser without
 # it), so a store credential can never do more than this boundary's S3 grants,
-# whatever inline policy the console writes: on the store buckets, and, when
-# managed fleets are also on, the fleet data actions on the fleet buckets
-# too, because the ceiling is shared with managed fleet users. What a store
-# credential can actually do is its inline policy within that ceiling, which
-# objstore writes for its one bucket only.
+# whatever inline policy the console writes: on the store buckets, and, while
+# managed_fleets_legacy_boundary is true, the fleet data actions on the fleet
+# buckets too. What a store credential can actually do is its inline policy
+# within that ceiling, which objstore writes for its one bucket only.
 #
 # This is the answer to the escalation the grant would otherwise open: a role
 # that may CreateUser and PutUserPolicy can mint a principal wider than
 # itself, and scoping those calls to an IAM path does not help, because a path
 # says which user is made and nothing about what it may do.
 #
-# Managed fleet users (managed_fleets.tf) are made under this same boundary,
-# so it exists when either feature is on. Its statements are concatenated:
-# the object-storage pair only with a store prefix, the fleet statements only
-# with managed fleets, so an object-storage-only deployment renders it byte
-# for byte as before. The name stays fixed, and the description is set only
-# at creation: IAM cannot change a policy's description in place, so a change
-# would replace a policy every existing user is bound to. An existing store
+# Managed fleet users have their own boundary (managed_fleets.tf
+# managed_fleet_user_boundary). Fleet users made before it existed were made
+# under this one, so while managed_fleets_legacy_boundary is true it also
+# exists for them and carries the fleet statements after the store ones;
+# otherwise it holds store statements only and exists only with a store
+# prefix. The name stays fixed, and the description is set only at creation:
+# IAM cannot change a policy's description in place, so a change would
+# replace a policy every existing user is bound to. An existing store
 # boundary keeps its text; one first created for managed fleets says so.
 #
 # store_conversion adds the two multipart actions objstore's inline policy
@@ -866,7 +866,7 @@ locals {
 }
 
 resource "aws_iam_policy" "store_user_boundary" {
-  count       = var.store_bucket_prefix != "" || var.managed_fleets_enabled ? 1 : 0
+  count       = var.store_bucket_prefix != "" || local.managed_legacy_boundary ? 1 : 0
   name        = "${var.iam_name}-store-boundary"
   description = var.store_bucket_prefix != "" ? "Permissions ceiling for CARLOS object-store users. Intersected with each user's inline policy, which narrows it to that user's one bucket." : "Permissions ceiling for CARLOS managed fleet users, and for object-store users if object storage is switched on. Intersected with each user's inline policy, which narrows it to that user's one bucket."
   policy = jsonencode({
@@ -874,7 +874,7 @@ resource "aws_iam_policy" "store_user_boundary" {
     Statement = concat(
       [for st in local.store_boundary_statements : st if var.store_bucket_prefix != ""],
       [for st in local.store_writer_boundary_statements : st if var.store_bucket_prefix != "" && var.store_write_credentials],
-      [for st in local.managed_boundary_statements : st if var.managed_fleets_enabled],
+      [for st in local.managed_boundary_statements : st if local.managed_legacy_boundary],
     )
   })
   lifecycle {

@@ -393,6 +393,22 @@ func startLogReports(work *workers, startClaimWorker func(name string)) {
 	work.Go("LogS3Requests", func(ctx context.Context) { s3meter.LogEvery(ctx, time.Hour, log.Printf) })
 }
 
+// startFleetWorkers starts, through serve's startClaimWorker (so on the
+// stop's worker context), the fleet workers. Each is off on a host-claim
+// console.
+func startFleetWorkers(startClaimWorker func(name string)) {
+	// Managed fleets 1b (rules 2, 4, 5, 8): every 5 minutes, label existing
+	// fleet records to the box their binding names, move records off lost
+	// and draining boxes, and pause with an alert while a fleet box is below
+	// the label floor.
+	startClaimWorker("FleetRelabel")
+	startClaimWorker("ManagedFleets")
+	// Managed fleets 2c-lite (rule 14): the hourly report-only orphan sweep,
+	// one machine listing per region (internal/console/managedsweep.go). Off
+	// with no managed compute provider.
+	startClaimWorker("ManagedOrphanSweep")
+}
+
 // startStoreObjectPasses starts, through serve's startClaimWorker (so on
 // the stop's worker context), the claim workers that work on objects in
 // apps' stores.
@@ -1006,12 +1022,7 @@ func serve() {
 	startClaimWorker("StartEgressReport")
 	// The workers that only log, for an operator to read.
 	startLogReports(work, startClaimWorker)
-	// Managed fleets 1b (rules 2, 4, 5, 8): every 5 minutes, label existing
-	// fleet records to the box their binding names, move records off lost
-	// and draining boxes, and pause with an alert while a fleet box is below
-	// the label floor. Off on a host-claim console.
-	startClaimWorker("FleetRelabel")
-	startClaimWorker("ManagedFleets")
+	startFleetWorkers(startClaimWorker)
 	// The link sync (internal/console/links_sync.go): every 10 seconds,
 	// and once at start, writes the hub registry's channel for each linked
 	// deployment whose last write failed. Reads only the console database.

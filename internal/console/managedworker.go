@@ -17,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/managedboot"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 const managedCallTimeout = 30 * time.Second
@@ -279,6 +280,8 @@ func (s *Server) loadManagedBox(ctx context.Context, b managedBox) (managedBox, 
 }
 func (s *Server) saveManagedBox(ctx context.Context, b, next managedBox, now time.Time) error {
 	next.UpdatedAt = now
+	pass := ctx
+	ctx = withManagedCASClock(ctx, func() time.Time { return s.managedCurrentTime(pass, now) })
 	ok, err := s.store.AdvanceManagedBox(ctx, b, next)
 	if err != nil || !ok {
 		return errManagedWorker
@@ -435,6 +438,23 @@ func (s *Server) stepManagedBoxHeld(ctx context.Context, b managedBox, now time.
 		return nil
 	}
 	if b.State == "ready" {
+		// Precedence (managed fleets 2c-lite, Astra r1 #7): a confirmed loss
+		// first (Task 7's stepManagedLostMove); then an active removal; then
+		// an unconfirmed loss (Task 7's stepManagedLost, which also runs for
+		// a stopped removal); then the enrolment drain.
+		// A box with any removal never runs the enrolment drain's clear:
+		// the removal owns the drain (Fable P2-1). A loss waiting for an
+		// operator (not_found) looks nothing up.
+		switch {
+		case b.Lost != nil && !b.Lost.ConfirmedAt.IsZero():
+			return s.stepManagedLostMove(ctx, b, now)
+		case b.Removal != nil && b.Removal.Stopped == "":
+			return s.stepManagedRemoval(ctx, b, now)
+		case b.Lost != nil && b.Lost.Evidence != managedLostNotFound:
+			return s.stepManagedLost(ctx, b, now)
+		case b.Removal != nil:
+			return nil
+		}
 		return s.finishManagedDrain(ctx, b, now)
 	}
 	if b.State == "publishing" {
@@ -589,6 +609,7 @@ func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Ti
 		next := b
 		next.State = "terminated"
 		next.LastError = "managed_launch_rejected"
+		next.LaunchReason = compute.LaunchRejectionReason(launchErr)
 		return s.saveManagedBox(ctx, b, next, now)
 	case errors.Is(launchErr, compute.ErrLaunchNotSent) && firstDispatch:
 		// The request was never dispatched and nothing came before it
@@ -623,6 +644,9 @@ func (s *Server) observeManagedInstance(ctx context.Context, b managedBox, a com
 	return s.saveManagedBox(ctx, b, next, now)
 }
 func (s *Server) managedRetry(ctx context.Context, b managedBox, reason string, now time.Time, hourly bool) error {
+	return s.saveManagedBox(ctx, b, managedRetryNext(b, reason, now, hourly), now)
+}
+func managedRetryNext(b managedBox, reason string, now time.Time, hourly bool) managedBox {
 	next := b
 	next.RecoveryReason = reason
 	next.Checks = make(map[string]managedCheck, len(b.Checks)+1)
@@ -638,7 +662,7 @@ func (s *Server) managedRetry(ctx context.Context, b managedBox, reason string, 
 	if hourly || !b.NextCleanupAt.IsZero() {
 		next.NextCleanupAt = now.Add(time.Hour)
 	}
-	return s.saveManagedBox(ctx, b, next, now)
+	return next
 }
 func (s *Server) failManagedBox(ctx context.Context, b managedBox, reason string, now time.Time) error {
 	if s.cfg.HostClaim {
@@ -652,6 +676,13 @@ func (s *Server) failManagedBox(ctx context.Context, b managedBox, reason string
 	return s.failManagedBoxHeld(ctx, b, reason, now)
 }
 func (s *Server) failManagedBoxHeld(ctx context.Context, b managedBox, reason string, now time.Time) error {
+	return s.failManagedBoxWith(ctx, b, reason, nil, now)
+}
+
+// failManagedBoxWith is failManagedBoxHeld that also stamps removal (a
+// member's removal of a box before it was ready) in the same write; a
+// reserved box that never launched goes straight to terminated in it.
+func (s *Server) failManagedBoxWith(ctx context.Context, b managedBox, reason string, removal *managedRemoval, now time.Time) error {
 	if b.State == "ready" || b.State == "publishing" || b.State == "terminated" {
 		return nil
 	}
@@ -659,28 +690,37 @@ func (s *Server) failManagedBoxHeld(ctx context.Context, b managedBox, reason st
 	next.State = "failed"
 	next.LastError = reason
 	next.NextCleanupAt = time.Time{}
+	if removal != nil {
+		next.Removal = removal
+	}
 	if b.State == "reserved" && b.LaunchStartedAt.IsZero() && b.CloudID == "" {
 		next.State = "terminated"
 	}
 	return s.saveManagedBox(ctx, b, next, now)
 }
 func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.Time) error {
-	// No publishing/ready row can reach this method. Failure was committed
-	// before revocation; a crash repeats revocation before any termination.
+	// No publishing row can reach this method, and a ready row reaches it
+	// only through the removal CAS. Failure was committed before
+	// revocation; a crash repeats revocation before any termination. Every
+	// retry of a box with a removal follows its confirm schedule.
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
-		return s.managedRetry(ctx, b, "managed_registry_unavailable", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_registry_unavailable", now)
 	}
 	boxes, err := reg.ListFleetBoxes(b.Fleet)
 	if err != nil {
-		return s.managedRetry(ctx, b, "managed_registry_unavailable", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_registry_unavailable", now)
 	}
 	present := false
 	for _, box := range boxes {
-		if box.Label == b.Label && b.EnrolDrainStart > 0 && box.DrainingSince == b.EnrolDrainStart {
-			present = true
-			break
-		}
+		present = present || managedPresent(b, box)
+	}
+	// A removal that drained a registered box must find that same drain on
+	// its row before anything is revoked, found or terminated. One with no
+	// drain start (removed before enrolment, so no row may exist) keeps
+	// the failed box's cleanup.
+	if b.Removal != nil && b.Removal.DrainStart > 0 && !b.TokenRevoked && !present {
+		return s.managedCleanupRetry(ctx, b, "managed_registry_mismatch", now)
 	}
 	if !b.TokenRevoked {
 		if present {
@@ -690,7 +730,7 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 			}
 			hash := sha256.Sum256(token)
 			if err = reg.SetFleetBoxToken(b.Fleet, b.Label, hex.EncodeToString(hash[:])); err != nil {
-				return s.managedRetry(ctx, b, "managed_token_revoke_failed", now, true)
+				return s.managedCleanupRetry(ctx, b, "managed_token_revoke_failed", now)
 			}
 		}
 		next := b
@@ -706,8 +746,32 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 	if b.TerminationConfirmed {
 		return s.finishManagedCleanup(ctx, b, present, now)
 	}
+	// While the fleet's removal gate is set, every box of it, whatever its
+	// own removal's reason (member, fleet, a resumed stopped one, or a
+	// failed box with none), re-checks the fleet's placed apps before Find:
+	// the gate refuses every placement write, but a placement only an older
+	// build's routes carry is outside it. The gate read and one placed-apps
+	// read per pass, no store.
+	gated, err := s.store.ManagedFleetRemoving(ctx, b.Fleet)
+	if err != nil {
+		return s.managedCleanupRetry(ctx, b, "managed_apps_unreadable", now)
+	}
+	if gated {
+		var apps []AppRef
+		var appsErr error
+		if err = s.managedOutsideLock(ctx, b, func(c context.Context) { apps, appsErr = s.fleetInventoryApps(c, registry.PlacementTarget(b.Fleet)) }); err != nil {
+			return err
+		}
+		if appsErr != nil {
+			return s.managedCleanupRetry(ctx, b, "managed_apps_unreadable", now)
+		}
+		if len(apps) > 0 {
+			log.Printf("console: managed remove %s/%s: an app is placed on fleet %s; holding before terminate", b.Fleet, b.Label, b.Fleet)
+			return s.managedRetry(ctx, b, "managed_apps_placed", now, true)
+		}
+	}
 	if s.cfg.ManagedCompute == nil {
-		return s.managedRetry(ctx, b, "managed_provider_unavailable", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_provider_unavailable", now)
 	}
 	if b, err = s.recordManagedBreadcrumbs(ctx, b, now); err != nil {
 		return err
@@ -718,10 +782,10 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 		return err
 	}
 	if findErr != nil {
-		return s.managedRetry(ctx, b, "managed_find_failed", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_find_failed", now)
 	}
 	if len(found) > 1 {
-		return s.managedRetry(ctx, b, "managed_identity_multiple", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_identity_multiple", now)
 	}
 	if len(found) == 0 {
 		reason := "managed_absence_unconfirmed"
@@ -736,10 +800,10 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 			}
 			absent := errors.Is(lookupErr, os.ErrNotExist)
 			if lookupErr != nil && !absent {
-				return s.managedRetry(ctx, b, "managed_find_failed", now, true)
+				return s.managedCleanupRetry(ctx, b, "managed_find_failed", now)
 			}
 			if !absent && (!managedInstanceMatches(b, exact) || exact.CloudID != b.CloudID) {
-				return s.managedRetry(ctx, b, "managed_identity_mismatch", now, true)
+				return s.managedCleanupRetry(ctx, b, "managed_identity_mismatch", now)
 			}
 			if absent || exact.State == compute.StateTerminated {
 				next := b
@@ -754,12 +818,12 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 				return s.finishManagedCleanup(ctx, b, present, now)
 			}
 		}
-		return s.managedRetry(ctx, b, reason, now, true)
+		return s.managedCleanupRetry(ctx, b, reason, now)
 	}
 
 	a := found[0]
 	if !managedInstanceMatches(b, a) || (b.CloudID != "" && b.CloudID != a.CloudID) {
-		return s.managedRetry(ctx, b, "managed_identity_mismatch", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_identity_mismatch", now)
 	}
 	if b.CloudID == "" && a.State != compute.StateTerminated {
 		// Discovered only now (a lost launch reply, say): the identity-checked
@@ -777,6 +841,21 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 			return err
 		}
 	}
+	// After a recorded attempt on the exact persisted ID, a machine not yet
+	// terminated is only confirmed: a removal sends nothing more until an
+	// hourly-phase check (managedTerminateResendDue); any box whose machine
+	// is already shutting down is never sent a second Terminate. 2b-1's
+	// failed-box cleanup otherwise keeps its hourly re-attempt.
+	resend := false
+	if b.CloudID != "" && a.CloudID == b.CloudID && !b.TerminateAttemptedAt.IsZero() && b.TerminateAttemptCloudID == b.CloudID && a.State != compute.StateTerminated {
+		switch {
+		case b.Removal == nil && a.State != compute.StateShuttingDown:
+		case b.Removal != nil && managedTerminateResendDue(b, a, now):
+			resend = true
+		default:
+			return s.saveManagedBox(ctx, b, managedConfirmOnly(b, now), now)
+		}
+	}
 	next := b
 	next.CloudID = a.CloudID
 	if a.State == compute.StateTerminated {
@@ -791,9 +870,20 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 		return s.finishManagedCleanup(ctx, b, present, now)
 	}
 	next.State = "terminating"
-	next.TerminateAttemptedAt = now
-	next.TerminateAttemptCloudID = a.CloudID
-	next.NextCleanupAt = now.Add(time.Hour)
+	if resend {
+		// The first attempt's time stays; this check's resend is durable
+		// with the next check an hour out, so a restart sends no other.
+		next = managedWithRemoval(next, func(r *managedRemoval) { r.ConfirmChecks = max(r.ConfirmChecks, len(managedConfirmSteps)) + 1 })
+		next.NextCleanupAt = now.Add(time.Hour)
+	} else {
+		next.TerminateAttemptedAt = now
+		next.TerminateAttemptCloudID = a.CloudID
+		if next.Removal != nil {
+			// Pre-terminate retries do not spend the confirm schedule.
+			next = managedWithRemoval(next, func(r *managedRemoval) { r.ConfirmChecks = 0 })
+		}
+		next = managedCleanupSchedule(next, now)
+	}
 	if err = s.saveManagedBox(ctx, b, next, now); err != nil {
 		return err
 	}
@@ -813,7 +903,14 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 		if errors.Is(terminateErr, compute.ErrIdentityMismatch) {
 			reason = "managed_identity_mismatch"
 		}
-		return s.managedRetry(ctx, b, reason, now, true)
+		if b.Removal != nil {
+			// One schedule advance per pass: keep the one the attempt CAS
+			// recorded.
+			next = managedRetryNext(b, reason, now, true)
+			next.NextCleanupAt = b.NextCleanupAt
+			return s.saveManagedBox(ctx, b, next, now)
+		}
+		return s.managedCleanupRetry(ctx, b, reason, now)
 	}
 	next = b
 	next.TerminateSentAt = now
@@ -1058,21 +1155,21 @@ func (s *Server) finishManagedCleanup(ctx context.Context, b managedBox, present
 		return errManagedWorker
 	}
 	if s.cfg.Releases == nil {
-		return s.managedRetry(ctx, b, "managed_ready_delete_failed", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_ready_delete_failed", now)
 	}
 	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
 	err := s.cfg.Releases.Delete(call, managedReadyKey(b))
 	cancel()
 	if err != nil {
-		return s.managedRetry(ctx, b, "managed_ready_delete_failed", now, true)
+		return s.managedCleanupRetry(ctx, b, "managed_ready_delete_failed", now)
 	}
 	if present {
 		reg, err := openRegistry(s.cfg.Registry)
 		if err != nil {
-			return s.managedRetry(ctx, b, "managed_detach_failed", now, true)
+			return s.managedCleanupRetry(ctx, b, "managed_detach_failed", now)
 		}
 		if err = reg.SetFleetBoxStatus(b.Fleet, b.Label, "detached"); err != nil {
-			return s.managedRetry(ctx, b, "managed_detach_failed", now, true)
+			return s.managedCleanupRetry(ctx, b, "managed_detach_failed", now)
 		}
 	}
 	next := b

@@ -5136,7 +5136,8 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 // The display name (p.NameRegion, status.DisplayName) is derived after the
 // override, so it always follows the label the report is published under.
 func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool, labelOverride string) error {
-	routes, err := reg.List()
+	// Root's hold first, then the routes (managedhold.go, rule 21).
+	routes, stampManaged, err := managedStatusRoutes(ctx, reg)
 	if err != nil {
 		return err
 	}
@@ -5162,7 +5163,7 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	if labelOverride != "" {
 		box.Label = labelOverride
 	}
-	box.ManagedKey = managedKeyHeartbeat()
+	stampManaged(&box)
 	if p.NameRegion != "" {
 		box.Name = status.DisplayName(box.Label, p.NameRegion)
 	}

@@ -1088,6 +1088,7 @@ type Server struct {
 	managed            managedConfigState
 	managedWorker      managedWorkerState
 	managedExtra       managedExtraChecks
+	managedHold        managedHolder
 	managedClock       func() time.Time // nil: time.Now; tests inject a controlled clock
 	pdfTimeout         time.Duration
 	pdfIdleTimeout     time.Duration
@@ -2200,7 +2201,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if cfg.Releases != nil {
 		s.geoip = newGeoipPublisher(cfg.Releases, cfg.GeoipStagingDir)
 	}
-	s.managedExtra = managedExtraFor(s)
+	s.managedExtra, s.managedHold = managedExtraFor(s), newManagedHoldSender(s)
 	return s, nil
 }
 

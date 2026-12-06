@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -779,6 +780,66 @@ func (r *Registry) FleetChannelAuth() (map[string]string, error) {
 		out[fleet+"/"+label] = hash
 	}
 	return out, rows.Err()
+}
+
+// FleetChannelsHeld returns the channels "<fleet>/<label>" of every active
+// box of a managed fleet that is draining (joining, or being removed),
+// each with its draining_since: the hub's unlabelled fallback never picks
+// one (managed fleets 2c-lite Task 1). Routing hygiene only; a held box's
+// own root refuses late starts (rule 21). A BYO fleet's drained box is
+// never held, so 1b's drain behaviour is unchanged. Fresh connection, like
+// FleetChannelAuth, and read on the same reload.
+func (r *Registry) FleetChannelsHeld() (map[string]int64, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(context.Background(), remoteRequest{Method: "FleetChannelsHeld"}, nil)
+		if err != nil {
+			return nil, err
+		}
+		held := make(map[string]int64, len(out.StringMap))
+		for name, since := range out.StringMap {
+			n, err := strconv.ParseInt(since, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("FleetChannelsHeld: %s: %w", name, err)
+			}
+			held[name] = n
+		}
+		return held, nil
+	}
+	db, err := r.freshFleetsConn()
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(context.Background(), `SELECT b.fleet, b.label, b.draining_since FROM fleet_boxes b JOIN fleets f ON f.name = b.fleet
+WHERE b.status = 'active' AND b.draining_since IS NOT NULL AND f.managed = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var fleet, label string
+		var since int64
+		if err := rows.Scan(&fleet, &label, &since); err != nil {
+			return nil, err
+		}
+		out[fleet+"/"+label] = since
+	}
+	return out, rows.Err()
+}
+
+// fleetChannelsHeldRemote is FleetChannelsHeld's answer in the remote
+// form: the decimal drain start in StringMap.
+func (r *Registry) fleetChannelsHeldRemote() (map[string]string, error) {
+	held, err := r.FleetChannelsHeld()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(held))
+	for name, since := range held {
+		out[name] = strconv.FormatInt(since, 10)
+	}
+	return out, nil
 }
 
 func (r *Registry) DeleteEmptyManagedFleet(name, account string) (bool, error) {

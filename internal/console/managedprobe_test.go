@@ -3,8 +3,10 @@ package console
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -430,5 +432,206 @@ func TestManagedProbeBudget(t *testing.T) {
 	}
 	if h.calls.Load() != 0 {
 		t.Fatalf("idle worker: %d probes", h.calls.Load())
+	}
+}
+
+// holdHub is the fleet hub's hold door as the console meets it, forwarding
+// to a fake box: it checks the console's mesh signature in the hold domain
+// (and that it is not a probe signature), verifies the hold with the
+// console's release key for the box's identity, and answers per mode.
+type holdHub struct {
+	t     *testing.T
+	srv   *httptest.Server
+	key   []byte
+	pub   ed25519.PublicKey
+	calls atomic.Int32
+	mu    sync.Mutex
+	last  managedboot.HoldRecord
+	bad   []string
+	mode  func(rec managedboot.HoldRecord, w http.ResponseWriter)
+}
+
+func newHoldHub(t *testing.T, s *Server) *holdHub {
+	t.Helper()
+	ctx := context.Background()
+	cur, _, err := edgeproof.LoadKeys(ctx, s.cfg.Releases)
+	if err != nil || len(cur) == 0 {
+		if err = edge.MintMeshKey(ctx, s.cfg.Releases); err != nil {
+			t.Fatal(err)
+		}
+		if cur, _, err = edgeproof.LoadKeys(ctx, s.cfg.Releases); err != nil || len(cur) == 0 {
+			t.Fatal("mesh key", err)
+		}
+	}
+	h := &holdHub{t: t, key: cur, pub: s.cfg.ReleasePub, mode: holdAnswer(nil)}
+	h.srv = httptest.NewServer(h)
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func (h *holdHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.calls.Add(1)
+	body, _ := io.ReadAll(io.LimitReader(r.Body, managedboot.MaxHoldBytes+1))
+	peek, err := managedboot.PeekHold(body)
+	auth := r.Header.Values(edge.FleetProbeAuthHeader)
+	var why string
+	switch {
+	case r.Method != http.MethodPost || r.URL.Path != edge.FleetHoldPath || err != nil || len(auth) != 1:
+		why = "request"
+	default:
+		ts, _, _ := strings.Cut(auth[0], ":")
+		sec, _ := strconv.ParseInt(ts, 10, 64)
+		at := time.Unix(sec, 0)
+		if auth[0] != edge.SignFleetHold(h.key, nil, peek.Channel(), body, at) || time.Since(at) > 30*time.Second {
+			why = "mesh signature"
+		} else if auth[0] == edge.SignFleetProbe(h.key, nil, peek.Channel(), body, at) {
+			why = "probe domain"
+		}
+	}
+	rec, verr := managedboot.VerifyHold(h.pub, body, managedboot.Identity{Fleet: peek.Fleet, Label: peek.Label, Op: peek.Op})
+	if why == "" && verr != nil {
+		why = "hold signature"
+	}
+	h.mu.Lock()
+	if why != "" {
+		h.bad = append(h.bad, why)
+	}
+	h.last = rec
+	mode := h.mode
+	h.mu.Unlock()
+	if why != "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	mode(rec, w)
+}
+
+func (h *holdHub) sender(s *Server) *managedHoldSender {
+	h.t.Helper()
+	s.cfg.TunnelHost = "tunnel.example.com"
+	snd := newManagedHoldSender(s).(*managedHoldSender)
+	snd.url = h.srv.URL + edge.FleetHoldPath
+	return snd
+}
+
+// holdAnswer is the box's committed reply to rec, edited, attested for its
+// channel.
+func holdAnswer(edit func(*managedboot.HoldReply)) func(managedboot.HoldRecord, http.ResponseWriter) {
+	return func(rec managedboot.HoldRecord, w http.ResponseWriter) {
+		reply := managedboot.HoldReply{Fleet: rec.Fleet, Label: rec.Label, Op: rec.Op, HoldID: rec.HoldID}
+		if edit != nil {
+			edit(&reply)
+		}
+		raw, _ := json.Marshal(reply)
+		attest(w, rec.Channel(), raw)
+	}
+}
+
+func holdAnswerStatus(code int) func(managedboot.HoldRecord, http.ResponseWriter) {
+	return func(_ managedboot.HoldRecord, w http.ResponseWriter) { w.WriteHeader(code) }
+}
+
+func statusName(code int) string { return strconv.Itoa(code) }
+
+// TestManagedRemovalHoldSenderAtCap (Astra branch r3 P3-1): the real
+// sender reads the clock afresh just before its POST, so a key fetch that
+// crosses WaitUntil posts no hold; the run then stops unconfirmed.
+func TestManagedRemovalHoldSenderAtCap(t *testing.T) {
+	g := newRemovalRig(t)
+	hub := newHoldHub(t, g.s)
+	g.s.managedHold = hub.sender(g.s)
+	start := g.t0.Add(managedRemovalWait - 5*time.Second)
+	g.st.mu.Lock()
+	g.st.onGet = func(key string) {
+		if key == edgeproof.MeshKeyObject {
+			g.at(start.Add(10 * time.Second))
+		}
+	}
+	g.st.mu.Unlock()
+	g.at(start)
+	b := g.step(start)
+	if n := hub.calls.Load(); n != 0 {
+		t.Fatalf("%d holds posted after the cap", n)
+	}
+	if b.State != "ready" || b.Removal.Stopped != managedStopHoldUnconfirmed || !b.Removal.HoldCommittedAt.IsZero() || !b.Removal.DrainedAt.IsZero() {
+		t.Fatalf("%s %+v", b.State, b.Removal)
+	}
+	g.wantKept()
+}
+
+// TestManagedRemovalHoldSender: the real sender's wire and its strict
+// reading of the hub's answer.
+func TestManagedRemovalHoldSender(t *testing.T) {
+	g := newRemovalRig(t)
+	hub := newHoldHub(t, g.s)
+	snd := hub.sender(g.s)
+	ctx := context.Background()
+	b := g.box()
+	issued := g.t0.In(time.FixedZone("CET", 3600))
+	committed, ok := snd.SendHold(ctx, b, issued)
+	if !ok || committed != b.Removal.HoldID || len(hub.bad) != 0 {
+		t.Fatalf("honest hub: %q %v %v", committed, ok, hub.bad)
+	}
+	if r := hub.last; r.HoldID != b.Removal.HoldID || r.DrainStart != g.drain || !r.IssuedAt.Equal(g.t0) || r.IssuedAt.Location() != time.UTC || r.Op != b.OpID || r.Fleet != b.Fleet || r.Label != b.Label {
+		t.Fatalf("wire: %+v", r)
+	}
+
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("followed a redirect")
+		attest(w, b.Fleet+"/"+b.Label, nil)
+	}))
+	t.Cleanup(other.Close)
+	for name, mode := range map[string]func(managedboot.HoldRecord, http.ResponseWriter){
+		"another label": holdAnswer(func(r *managedboot.HoldReply) { r.Label = "box-3" }),
+		"another op":    holdAnswer(func(r *managedboot.HoldReply) { r.Op = strings.Repeat("0", len(r.Op)) }),
+		"malformed":     func(rec managedboot.HoldRecord, w http.ResponseWriter) { attest(w, rec.Channel(), []byte(`{"fleet":`)) },
+		"unknown member": func(rec managedboot.HoldRecord, w http.ResponseWriter) {
+			attest(w, rec.Channel(), []byte(`{"fleet":"shop","label":"box-1","op":"`+rec.Op+`","hold_id":"`+rec.HoldID+`","x":1}`))
+		},
+		"channel absent": func(rec managedboot.HoldRecord, w http.ResponseWriter) {
+			raw, _ := json.Marshal(managedboot.HoldReply{Fleet: rec.Fleet, Label: rec.Label, Op: rec.Op, HoldID: rec.HoldID})
+			w.Write(raw)
+		},
+		"channel doubled": func(rec managedboot.HoldRecord, w http.ResponseWriter) {
+			w.Header().Add(edge.FleetProbeChannelHeader, rec.Channel())
+			w.Header().Add(edge.FleetProbeChannelHeader, rec.Channel())
+			raw, _ := json.Marshal(managedboot.HoldReply{Fleet: rec.Fleet, Label: rec.Label, Op: rec.Op, HoldID: rec.HoldID})
+			w.Write(raw)
+		},
+		"another channel": func(rec managedboot.HoldRecord, w http.ResponseWriter) {
+			w.Header().Set(edge.FleetProbeChannelHeader, rec.Fleet+"/box-3")
+			w.Write([]byte(`{}`))
+		},
+		"redirect elsewhere": func(rec managedboot.HoldRecord, w http.ResponseWriter) {
+			w.Header().Set("Location", other.URL+edge.FleetHoldPath)
+			w.WriteHeader(http.StatusFound)
+		},
+		"401": holdAnswerStatus(401),
+		"404": holdAnswerStatus(404),
+		"502": holdAnswerStatus(502),
+		"503": holdAnswerStatus(503),
+	} {
+		hub.mu.Lock()
+		hub.mode = mode
+		hub.mu.Unlock()
+		if committed, ok := snd.SendHold(ctx, b, g.t0); ok || committed != "" {
+			t.Errorf("%s: %q %v", name, committed, ok)
+		}
+	}
+	if len(hub.bad) != 0 {
+		t.Fatal(hub.bad)
+	}
+
+	// Through the worker: a 404 box never records a commit.
+	hub.mode = holdAnswerStatus(404)
+	g.s.managedHold = snd
+	g.beat("", -1, 0, 0, 0)
+	if b = g.step(g.t0); !b.Removal.HoldCommittedAt.IsZero() || b.Removal.HoldSends != 1 {
+		t.Fatalf("%+v", b.Removal)
+	}
+	// No hub host, no sender: a true nil interface.
+	g.s.cfg.TunnelHost = ""
+	if newManagedHoldSender(g.s) != nil {
+		t.Fatal("sender without a hub")
 	}
 }

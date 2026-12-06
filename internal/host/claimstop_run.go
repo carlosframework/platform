@@ -60,7 +60,7 @@ func RunInstanceControl(args []string) {
 		log.Fatal(err)
 	}
 	if sandbox.Effective == execsandbox.EffectiveGVisor {
-		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard}, nil, sandbox)
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard, ManagedRequired: managedHoldRequiredLive}, nil, sandbox)
 		return
 	}
 	if claimsEnabled {
@@ -80,7 +80,7 @@ func RunInstanceControl(args []string) {
 		if !cfg.BoxMode() {
 			egress = newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir()))
 		}
-		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard}, egress, sandbox)
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard, ManagedRequired: managedHoldRequiredLive}, egress, sandbox)
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))
@@ -136,7 +136,7 @@ func RunInstanceControl(args []string) {
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()
 	runClaimControl(ctx, args, handler, func(args []string, handler, heldRelease http.Handler, hostApp func(string) (string, string, error), egress *instancectl.EgressAsserter) {
-		instancectl.RunWithClaim(args, handler, heldRelease, hostApp, egress, sandbox)
+		instancectl.RunWithClaim(args, handler, heldRelease, hostApp, managedHoldRequiredLive, egress, sandbox)
 	})
 }
 

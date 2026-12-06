@@ -46,6 +46,11 @@ override_resource {
 }
 
 override_resource {
+  target = aws_iam_policy.managed_fleet_user_boundary
+  values = { arn = "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary" }
+}
+
+override_resource {
   target = aws_iam_policy.host_managed_fleets
   values = { arn = "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleets" }
 }
@@ -89,6 +94,9 @@ variables {
     }
   }
   managed_fleet_bucket_prefix = "carlos-fleet-"
+  # Required once managed fleets are on (no default); these runs make users
+  # under the fleet user boundary only unless they say otherwise.
+  managed_fleets_legacy_boundary = false
 }
 
 run "off_by_default" {
@@ -102,7 +110,7 @@ run "off_by_default" {
     error_message = "managed_fleets_enabled defaults to false and must create or attach no managed grant"
   }
   assert {
-    condition     = length(aws_iam_policy.store_user_boundary) == 0
+    condition     = length(aws_iam_policy.store_user_boundary) == 0 && length(aws_iam_policy.managed_fleet_user_boundary) == 0
     error_message = "with object storage and managed fleets both off there is no boundary"
   }
   assert {
@@ -124,7 +132,11 @@ run "off_with_module_defaults" {
     managed_fleet_bucket_prefix = ""
   }
   assert {
-    condition     = length(aws_iam_role_policy.host_managed_fleets) == 0 && length(aws_iam_policy.store_user_boundary) == 0
+    condition = (
+      length(aws_iam_role_policy.host_managed_fleets) == 0 && length(aws_iam_policy.host_managed_fleets) == 0 &&
+      length(aws_iam_role_policy_attachment.host_managed_fleets) == 0 &&
+      length(aws_iam_policy.store_user_boundary) == 0 && length(aws_iam_policy.managed_fleet_user_boundary) == 0
+    )
     error_message = "the module defaults create no managed fleet grant and no boundary"
   }
 }
@@ -137,8 +149,8 @@ run "store_only_unchanged" {
     store_bucket_prefix = "carlos-store-test-"
   }
   assert {
-    condition     = length(aws_iam_role_policy.host_managed_fleets) == 0
-    error_message = "object storage alone must not create the managed fleet grant"
+    condition     = length(aws_iam_role_policy.host_managed_fleets) == 0 && length(aws_iam_policy.managed_fleet_user_boundary) == 0
+    error_message = "object storage alone must not create the managed fleet grant or its boundary"
   }
   assert {
     condition     = aws_iam_policy.store_user_boundary[0].policy == "{\"Statement\":[{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*/*\"}],\"Version\":\"2012-10-17\"}"
@@ -191,24 +203,46 @@ run "managed_only" {
     )
     error_message = "the managed copy is attached to this host's role"
   }
+  # Fleet users get their own boundary, under its own name, so a deployment
+  # that already has a <iam_name>-store-boundary made outside this module
+  # does not collide with it. With object storage off there is no store
+  # boundary at all.
   assert {
-    condition     = length(aws_iam_policy.store_user_boundary) == 1 && jsondecode(aws_iam_policy.store_user_boundary[0].policy) == jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))
-    error_message = "the boundary differs from internal/awsmanaged/testdata/managed-boundary-policy.json"
+    condition     = aws_iam_policy.managed_fleet_user_boundary[*].name == ["carlos-test-host-managed-fleet-boundary"]
+    error_message = "one fleet user boundary, named <iam_name>-managed-fleet-boundary"
   }
   assert {
-    condition     = aws_iam_policy.store_user_boundary[0].description == "Permissions ceiling for CARLOS managed fleet users, and for object-store users if object storage is switched on. Intersected with each user's inline policy, which narrows it to that user's one bucket."
-    error_message = "a boundary first created for managed fleets says whom it bounds"
+    condition     = [for p in aws_iam_policy.managed_fleet_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))]
+    error_message = "the fleet user boundary differs from internal/awsmanaged/testdata/managed-boundary-policy.json"
+  }
+  assert {
+    condition     = length(aws_iam_policy.store_user_boundary) == 0
+    error_message = "with object storage off and no legacy boundary, managed fleets create no store boundary"
+  }
+  assert {
+    condition     = aws_iam_policy.managed_fleet_user_boundary[0].description == "Permissions ceiling for CARLOS managed fleet users. Intersected with each user's inline policy, which narrows it to that user's one fleet bucket."
+    error_message = "the fleet user boundary says whom it bounds"
   }
   assert {
     condition = alltrue([
-      for st in jsondecode(aws_iam_policy.store_user_boundary[0].policy).Statement :
+      for st in jsondecode(aws_iam_policy.managed_fleet_user_boundary[0].policy).Statement :
       startswith(st.Sid, "Fleet") && alltrue([for r in flatten([st.Resource]) : startswith(r, "arn:aws:s3:::carlos-fleet-")])
     ])
-    error_message = "with object storage off the boundary holds fleet statements only"
+    error_message = "the fleet user boundary holds fleet statements only"
+  }
+  # The grant names the boundary by an ARN built from its name, not from the
+  # resource, so the grant's text and length are known at plan even on the
+  # apply that creates the boundary.
+  assert {
+    condition = (
+      local.managed_fleet_boundary_arn == "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary" &&
+      local.managed_fleet_boundary_arn == "arn:aws:iam::123456789012:policy/${aws_iam_policy.managed_fleet_user_boundary[0].name}"
+    )
+    error_message = "the boundary ARN the grant names must be built from the boundary's own name"
   }
   assert {
     condition = alltrue([
-      for doc in concat(aws_iam_policy.host_managed_fleets[*].policy, [aws_iam_policy.store_user_boundary[0].policy]) :
+      for doc in concat(aws_iam_policy.host_managed_fleets[*].policy, aws_iam_policy.managed_fleet_user_boundary[*].policy) :
       alltrue([for st in jsondecode(doc).Statement : alltrue([
         for r in flatten([st.Resource]) : !contains(["arn:aws:s3:::*", "arn:aws:s3:::*/*"], r)
       ])])
@@ -224,12 +258,13 @@ run "managed_only" {
   }
   assert {
     condition = (
-      output.managed_fleet_user_boundary_arn == "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary" &&
+      output.managed_fleet_user_boundary_arn == "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary" &&
+      output.managed_fleet_user_boundary_arn == local.managed_fleet_boundary_arn &&
       output.managed_fleet_user_path == "/carlos-managed-fleet/" &&
       output.managed_fleet_bucket_prefix == "carlos-fleet-" &&
       output.store_user_boundary_arn == null
     )
-    error_message = "managed fleet outputs name the shared boundary, the user path and the prefix; the store output stays null"
+    error_message = "managed fleet outputs name the fleet user boundary, the user path and the prefix; the store output stays null"
   }
 }
 
@@ -358,11 +393,18 @@ run "existing_user_boundary" {
   assert {
     condition = alltrue([
       for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
-      st.Condition == { StringEquals = { "iam:PermissionsBoundary" = "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary" } } &&
+      st.Condition == { StringEquals = { "iam:PermissionsBoundary" = "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary" } } &&
       st.Resource == ["arn:aws:iam::123456789012:user/carlos-managed-fleet/*"]
       if contains(st.Action, "iam:CreateUser") || contains(st.Action, "iam:PutUserPolicy")
     ])
-    error_message = "CreateUser and PutUserPolicy require the exact boundary, on the managed path in this account"
+    error_message = "CreateUser and PutUserPolicy require the exact fleet user boundary, on the managed path in this account"
+  }
+  assert {
+    condition = length([
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) : st
+      if contains(st.Action, "iam:CreateUser") || contains(st.Action, "iam:PutUserPolicy")
+    ]) == 1
+    error_message = "one statement carries CreateUser and PutUserPolicy"
   }
   assert {
     condition = alltrue([
@@ -401,14 +443,12 @@ run "policy_union" {
     alerts_email          = "ops@example.com"
   }
   assert {
-    condition = jsondecode(aws_iam_policy.store_user_boundary[0].policy).Statement == concat(
-      [
-        { Effect = "Allow", Action = ["s3:ListBucket", "s3:GetBucketLocation"], Resource = "arn:aws:s3:::carlos-store-test-*" },
-        { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], Resource = "arn:aws:s3:::carlos-store-test-*/*" },
-      ],
-      jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json")).Statement,
-    )
-    error_message = "with both features on the boundary is the unchanged app statements followed by the fleet fixture"
+    condition     = aws_iam_policy.store_user_boundary[0].policy == "{\"Statement\":[{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*/*\"}],\"Version\":\"2012-10-17\"}"
+    error_message = "with both features on the store boundary is the unchanged app statements and nothing else"
+  }
+  assert {
+    condition     = [for p in aws_iam_policy.managed_fleet_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))]
+    error_message = "with both features on the fleet user boundary is exactly the fleet fixture"
   }
   assert {
     condition     = aws_iam_policy.store_user_boundary[0].description == "Permissions ceiling for CARLOS object-store users. Intersected with each user's inline policy, which narrows it to that user's one bucket."
@@ -771,14 +811,14 @@ run "complete_console_role_fits_iam_quotas" {
   # IAM caps a customer-managed policy at 6,144 characters.
   assert {
     condition = alltrue([
-      for doc in concat(aws_iam_policy.host_managed_fleets[*].policy, aws_iam_policy.host_store_conversion[*].policy, aws_iam_policy.host_analytics_prune[*].policy, aws_iam_policy.store_user_boundary[*].policy) : length(doc) < 6144
-    ]) && length(aws_iam_policy.host_managed_fleets) == 1 && length(aws_iam_policy.host_store_conversion) == 1 && length(aws_iam_policy.host_analytics_prune) == 1 && length(aws_iam_policy.store_user_boundary) == 1
+      for doc in concat(aws_iam_policy.host_managed_fleets[*].policy, aws_iam_policy.host_store_conversion[*].policy, aws_iam_policy.host_analytics_prune[*].policy, aws_iam_policy.store_user_boundary[*].policy, aws_iam_policy.managed_fleet_user_boundary[*].policy) : length(doc) < 6144
+    ]) && length(aws_iam_policy.host_managed_fleets) == 1 && length(aws_iam_policy.host_store_conversion) == 1 && length(aws_iam_policy.host_analytics_prune) == 1 && length(aws_iam_policy.store_user_boundary) == 1 && length(aws_iam_policy.managed_fleet_user_boundary) == 1
     error_message = "each customer-managed policy must fit IAM's 6,144-character limit"
   }
 }
 
-# Fleet users share the boundary. The conversion switch adds the two multipart
-# actions to the store's object statement and leaves the fleet statements alone.
+# The conversion switch adds the two multipart actions to the store's object
+# statement and leaves the fleet user boundary alone.
 run "store_conversion_leaves_the_fleet_boundary_alone" {
   command = plan
   variables {
@@ -796,14 +836,219 @@ run "store_conversion_leaves_the_fleet_boundary_alone" {
     store_conversion    = true
   }
   assert {
+    condition = jsondecode(aws_iam_policy.store_user_boundary[0].policy).Statement == [
+      { Effect = "Allow", Action = ["s3:ListBucket", "s3:GetBucketLocation"], Resource = "arn:aws:s3:::carlos-test-store-*" },
+      { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"], Resource = "arn:aws:s3:::carlos-test-store-*/*" },
+    ]
+    error_message = "with both features on the store boundary is the store statements with multipart and nothing else"
+  }
+  assert {
+    condition     = [for p in aws_iam_policy.managed_fleet_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))]
+    error_message = "store_conversion must leave the fleet user boundary exactly the fleet fixture"
+  }
+}
+
+# Both features on: two boundaries under two names, each holding only its own
+# statements.
+run "managed_and_store" {
+  command = plan
+  variables {
+    managed_fleets_enabled = true
+    store_bucket_prefix    = "carlos-store-test-"
+  }
+  assert {
+    condition = (
+      aws_iam_policy.store_user_boundary[*].name == ["carlos-test-host-store-boundary"] &&
+      aws_iam_policy.managed_fleet_user_boundary[*].name == ["carlos-test-host-managed-fleet-boundary"]
+    )
+    error_message = "the store and fleet user boundaries are two policies with distinct names"
+  }
+  assert {
+    condition = alltrue([
+      for st in jsondecode(aws_iam_policy.store_user_boundary[0].policy).Statement :
+      alltrue([for r in flatten([st.Resource]) : startswith(r, "arn:aws:s3:::carlos-store-test-")])
+    ])
+    error_message = "the store boundary holds store statements only"
+  }
+  assert {
+    condition = (
+      output.store_user_boundary_arn == "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary" &&
+      output.managed_fleet_user_boundary_arn == "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary"
+    )
+    error_message = "each output names its own boundary"
+  }
+  assert {
+    condition = alltrue([
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) :
+      st.Condition == { StringEquals = { "iam:PermissionsBoundary" = "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary" } }
+      if contains(st.Action, "iam:CreateUser")
+    ])
+    error_message = "with object storage on, fleet users are still made only under the fleet user boundary"
+  }
+}
+
+# ---- the legacy boundary: fleet users made under <iam_name>-store-boundary ----
+#
+# A deployment whose fleet users were made before the fleet user boundary had
+# its own name keeps the old boundary's fleet statements, and the console may
+# still make or repair a user under either boundary, until each user is moved.
+
+run "legacy_transition" {
+  command = plan
+  variables {
+    managed_fleets_enabled         = true
+    managed_fleets_legacy_boundary = true
+  }
+  assert {
+    condition     = aws_iam_policy.store_user_boundary[*].name == ["carlos-test-host-store-boundary"]
+    error_message = "with the legacy boundary on, the old boundary stays under its old name"
+  }
+  assert {
+    condition     = [for p in aws_iam_policy.store_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))]
+    error_message = "with object storage off, the legacy boundary holds exactly the fleet statements"
+  }
+  assert {
+    condition     = aws_iam_policy.store_user_boundary[0].description == "Permissions ceiling for CARLOS managed fleet users, and for object-store users if object storage is switched on. Intersected with each user's inline policy, which narrows it to that user's one bucket."
+    error_message = "the legacy boundary keeps the description it was created with"
+  }
+  assert {
+    condition = (
+      aws_iam_policy.managed_fleet_user_boundary[*].name == ["carlos-test-host-managed-fleet-boundary"] &&
+      [for p in aws_iam_policy.managed_fleet_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))]
+    )
+    error_message = "the fleet user boundary exists beside the legacy one, with the same fleet statements"
+  }
+  assert {
+    condition = [
+      for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) : st.Condition
+      if contains(st.Action, "iam:CreateUser") || contains(st.Action, "iam:PutUserPolicy")
+      ] == [{ StringEquals = { "iam:PermissionsBoundary" = [
+        "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary",
+        "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary",
+    ] } }]
+    error_message = "during the transition CreateUser and PutUserPolicy accept exactly the new and the legacy boundary"
+  }
+  assert {
+    condition     = output.managed_fleet_user_boundary_arn == "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary" && output.store_user_boundary_arn == null
+    error_message = "the fleet output names the new boundary even during the transition"
+  }
+}
+
+# With object storage on as well, the legacy boundary is the store statements
+# followed by the fleet statements, as it was before the split.
+run "legacy_transition_with_store" {
+  command = plan
+  variables {
+    managed_fleets_enabled         = true
+    managed_fleets_legacy_boundary = true
+    store_bucket_prefix            = "carlos-store-test-"
+  }
+  assert {
     condition = jsondecode(aws_iam_policy.store_user_boundary[0].policy).Statement == concat(
       [
-        { Effect = "Allow", Action = ["s3:ListBucket", "s3:GetBucketLocation"], Resource = "arn:aws:s3:::carlos-test-store-*" },
-        { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"], Resource = "arn:aws:s3:::carlos-test-store-*/*" },
+        { Effect = "Allow", Action = ["s3:ListBucket", "s3:GetBucketLocation"], Resource = "arn:aws:s3:::carlos-store-test-*" },
+        { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], Resource = "arn:aws:s3:::carlos-store-test-*/*" },
       ],
       jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json")).Statement,
     )
-    error_message = "with both features on the boundary is the store statements with multipart, followed by the unchanged fleet fixture"
+    error_message = "with both features on, the legacy boundary is the unchanged store statements followed by the fleet fixture"
+  }
+}
+
+# No default: a root that turns managed fleets on without saying whether
+# fleet users are still bound to the store boundary is refused at plan,
+# rather than having that boundary's fleet statements stripped.
+run "legacy_boundary_unset_with_fleets_refused" {
+  command = plan
+  variables {
+    managed_fleets_enabled         = true
+    managed_fleets_legacy_boundary = null
+    store_bucket_prefix            = "carlos-store-test-"
+  }
+  expect_failures = [var.managed_fleets_legacy_boundary]
+}
+
+run "legacy_boundary_unset_with_fleets_off_plans" {
+  command = plan
+  variables {
+    managed_fleets_legacy_boundary = null
+    store_bucket_prefix            = "carlos-store-test-"
+  }
+  assert {
+    condition = (
+      length(aws_iam_policy.managed_fleet_user_boundary) == 0 &&
+      aws_iam_policy.store_user_boundary[0].policy == "{\"Statement\":[{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*/*\"}],\"Version\":\"2012-10-17\"}"
+    )
+    error_message = "with managed fleets off the unset switch changes nothing"
+  }
+}
+
+run "legacy_boundary_needs_managed_fleets" {
+  command = plan
+  variables {
+    managed_fleets_legacy_boundary = true
+    store_bucket_prefix            = "carlos-store-test-"
+  }
+  expect_failures = [var.managed_fleets_legacy_boundary]
+}
+
+# ---- the first target deployment ----
+#
+# A fresh enable with the shape of the first target deployment's inputs (one
+# region, three subnets, two security groups, eight instance types, a short
+# deployment name, the deployment and data buckets plus six sibling staging
+# buckets with account-suffixed names, and an iam_name as long as the
+# target's). Neutral names of equal or greater length stand in for the real
+# ones. Its role carries inline policies this module cannot see, so the
+# inline copy is retired from the first apply, and the attached grant must fit
+# IAM's 6,144 characters for a customer-managed policy.
+#
+# Measured 2026-11-29: this grant renders at 4,642 characters (4,714 with the
+# legacy boundary pair); the fleet user boundary at 1,210. The 5,500 bound
+# below leaves room for a little growth and fails well before IAM's limit, so
+# a grant that creeps toward 6,144 shows up here first.
+run "first_target_grant_fits" {
+  command = plan
+  variables {
+    iam_name                      = "carlos-shop-host-ie"
+    deployment_bucket_arn         = "arn:aws:s3:::carlos-shop-platform-123456789012"
+    data_bucket_arn               = "arn:aws:s3:::carlos-shop-ie-123456789012"
+    sibling_staging_arns          = [for r in ["uk", "se", "us", "de", "in", "ca"] : "arn:aws:s3:::carlos-shop-${r}-123456789012"]
+    managed_fleets_enabled        = true
+    managed_fleets_inline_retired = true
+    managed_fleets_deployment     = "shop"
+    managed_fleet_bucket_prefix   = "carlos-mf-"
+    managed_fleets_regions = {
+      "eu-west-1" = {
+        image           = "ami-0123456789abcdef0"
+        subnets         = ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1", "subnet-0123456789abcdef2"]
+        security_groups = ["sg-0123456789abcdef0", "sg-0123456789abcdef1"]
+        instance_types  = ["t4g.small", "t4g.medium", "t4g.large", "t4g.xlarge", "m8g.large", "m8g.xlarge", "r8g.large", "r8g.xlarge"]
+      }
+    }
+  }
+  assert {
+    condition     = length(aws_iam_policy.host_managed_fleets) == 1 && length(aws_iam_policy.host_managed_fleets[0].policy) <= 6144
+    error_message = "the first target's grant must fit one customer-managed policy (6,144 characters)"
+  }
+  assert {
+    condition     = length(aws_iam_policy.host_managed_fleets[0].policy) <= 5500
+    error_message = "the first target's grant grew past 5,500 characters (4,642 when measured); check the headroom against IAM's 6,144 before raising this"
+  }
+  assert {
+    condition = (
+      length(aws_iam_role_policy.host_managed_fleets) == 0 &&
+      aws_iam_role_policy_attachment.host_managed_fleets[*].role == ["carlos-shop-host-ie"]
+    )
+    error_message = "the first target's grant is attached, with no inline copy"
+  }
+  assert {
+    condition = (
+      aws_iam_policy.managed_fleet_user_boundary[*].name == ["carlos-shop-host-ie-managed-fleet-boundary"] &&
+      length(aws_iam_policy.store_user_boundary) == 0 &&
+      length(aws_iam_policy.managed_fleet_user_boundary[0].policy) <= 6144
+    )
+    error_message = "the first target gets its own fleet user boundary and no store boundary, which it may already hold outside this module"
   }
 }
 

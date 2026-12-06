@@ -148,6 +148,14 @@ func (u unitTree) conditionMet(t *testing.T, unit string) bool {
 	return true
 }
 
+// admissionLast reports whether conds, a unit's effective
+// ConditionPathExists list, ends with the admission drop-in's two
+// conditions: admitted, and not held (rule 21).
+func admissionLast(conds []string) bool {
+	n := len(conds)
+	return n >= 2 && conds[n-2] == managedboot.AdmittedMarker && conds[n-1] == "!"+managedboot.HeldMarker
+}
+
 // managedTree lays out a managed box's unit tree: a declared named unit,
 // then bootstrap's install plan over a scratch root, which gates the unit
 // set it publishes first. The fake root is managed: its identity is
@@ -230,8 +238,8 @@ func TestManagedUnitConditionTree(t *testing.T) {
 	}
 	for _, u := range gated {
 		conds := tree.list(t, u, "[Unit]", "ConditionPathExists")
-		if len(conds) == 0 || conds[len(conds)-1] != managedboot.AdmittedMarker {
-			t.Errorf("%s: effective ConditionPathExists %v, want the admission marker last", u, conds)
+		if !admissionLast(conds) {
+			t.Errorf("%s: effective ConditionPathExists %v, want the admission marker and the held marker's absence last", u, conds)
 		}
 		if tree.conditionMet(t, u) {
 			t.Errorf("%s: condition met before admission", u)
@@ -270,6 +278,17 @@ func TestManagedUnitConditionTree(t *testing.T) {
 		if !tree.conditionMet(t, u) {
 			t.Errorf("%s: condition unmet after admission", u)
 		}
+	}
+	// Root's hold (2c-lite, rule 21): the held marker appears and every
+	// gated unit's condition is unmet again, with no reload.
+	writeFileT(t, filepath.Join(tree.root, managedboot.HeldMarker), "")
+	for _, u := range gated {
+		if tree.conditionMet(t, u) {
+			t.Errorf("%s: condition met on a held box", u)
+		}
+	}
+	if err := os.Remove(filepath.Join(tree.root, managedboot.HeldMarker)); err != nil {
+		t.Fatal(err)
 	}
 	// None of the platform's drop-ins is named like ours, and no Go string
 	// outside managedboot writes a Condition directive into a unit.

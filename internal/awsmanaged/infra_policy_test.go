@@ -27,7 +27,7 @@ const (
 	infraDeployment  = "production"
 	infraPrefix      = "carlos-fleet-"
 	infraUserPath    = "/carlos-managed-fleet/"
-	infraBoundaryARN = "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary"
+	infraBoundaryARN = "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary"
 	infraFleetBucket = "arn:aws:s3:::carlos-fleet-*"
 	infraFleetUsers  = "arn:aws:iam::123456789012:user/carlos-managed-fleet/*"
 )
@@ -53,6 +53,9 @@ var infraProtected = []string{"arn:aws:s3:::carlos-test-platform", "arn:aws:s3::
 var infraRegionHostTags = map[string]string{"carlos:deployment": infraDeployment, "carlos:region": "ie"}
 
 var infraIdentityTags = []string{tagDeployment, tagFleet, tagLabel, tagOperation}
+
+// IAM actions the console grant must never hold (Fable F11).
+var infraForbiddenIAM = regexp.MustCompile(`^iam:(CreatePolicyVersion|SetDefaultPolicyVersion|Attach.*|Put.*PermissionsBoundary|PutRolePolicy|PassRole)$`)
 
 type infraValues []string
 
@@ -314,6 +317,15 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 				}
 			default:
 				t.Errorf("%s: service %s has no place in this grant", st.Sid, service)
+			}
+		}
+		// Named on its own, beside the exact set: no action that could edit
+		// a policy this role relies on, attach one, move a boundary, widen
+		// the role itself or hand a role to a box, and no IAM wildcard that
+		// could stand for one of them.
+		for a := range allow {
+			if infraForbiddenIAM.MatchString(a) || strings.HasPrefix(a, "iam:") && strings.Contains(a, "*") {
+				t.Errorf("the console grant allows %s", a)
 			}
 		}
 		var got []string

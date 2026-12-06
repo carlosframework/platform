@@ -520,6 +520,21 @@ variable "managed_fleets_inline_retired" {
   nullable    = false
 }
 
+variable "managed_fleets_legacy_boundary" {
+  description = "Temporary, for the move of managed fleet users from <iam_name>-store-boundary to their own boundary (<iam_name>-managed-fleet-boundary). There is no default: with managed_fleets_enabled every root must state it, because false strips the fleet statements from the store boundary (or deletes it) and any fleet user still bound to it loses its access. Set it true while any fleet user is still bound to the store boundary: the store boundary keeps the fleet statements and the console may make or repair a fleet user under either boundary. Move each fleet user's boundary to the new policy, switch the console's CARLOS_MANAGED_FLEET_BOUNDARY to managed_fleet_user_boundary_arn, and set it false only after every fleet user's boundary is verified moved. A deployment with no fleet users yet sets it false. A root whose store boundary was made by hand, outside this module, never sets it true. Requires managed_fleets_enabled. This variable goes once every root has moved its users."
+  type        = bool
+  default     = null
+  nullable    = true
+  validation {
+    condition     = !var.managed_fleets_enabled || var.managed_fleets_legacy_boundary != null
+    error_message = "With managed fleets on, set managed_fleets_legacy_boundary: true while any fleet user is still bound to <iam_name>-store-boundary, false only after every fleet user's boundary is verified moved to <iam_name>-managed-fleet-boundary (or there are no fleet users yet). False while a user is still bound strips that user's access."
+  }
+  validation {
+    condition     = var.managed_fleets_legacy_boundary != true || var.managed_fleets_enabled
+    error_message = "managed_fleets_legacy_boundary keeps existing managed fleet users working during the boundary move, so it needs managed_fleets_enabled."
+  }
+}
+
 variable "managed_fleet_bucket_prefix" {
   description = "Bucket-name prefix reserved for managed fleet buckets (each bucket is this prefix plus 24 hex characters), the console's fleet bucket prefix setting. The grant creates and configures buckets under it only. It must not cover the deployment or data buckets and must not overlap store_bucket_prefix. Required when managed_fleets_enabled is true."
   type        = string

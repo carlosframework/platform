@@ -858,3 +858,257 @@ func TestManaged2B1RecoveryMatrix(t *testing.T) {
 		}
 	})
 }
+
+// cutCompute cuts a removal's cleanup at a stage by cancelling the pass:
+// "find" inside Find, "before-terminate" instead of sending Terminate,
+// "after-terminate" once it was sent. Every Terminate asked for is noted,
+// sent or not. stuck makes an accepted Terminate leave the machine running
+// (a delayed provider observation) that many times; ambiguous makes it
+// answer with an error after it was accepted.
+type cutCompute struct {
+	*compute.Fake
+	stage     string
+	cancel    func()
+	asked     []string
+	stuck     int
+	ambiguous bool
+	failFind  int
+}
+
+func (c *cutCompute) Find(ctx context.Context, region string, id compute.Identity) ([]compute.Instance, error) {
+	if c.stage == "find" && c.cancel != nil {
+		c.cancel()
+		return nil, ctx.Err()
+	}
+	if c.failFind > 0 {
+		c.failFind--
+		return nil, errors.New("throttled")
+	}
+	return c.Fake.Find(ctx, region, id)
+}
+func (c *cutCompute) Terminate(ctx context.Context, region, id string, want compute.Identity) error {
+	c.asked = append(c.asked, id)
+	if c.stage == "before-terminate" && c.cancel != nil {
+		c.cancel()
+		return ctx.Err()
+	}
+	err := c.Fake.Terminate(ctx, region, id, want)
+	if c.stuck > 0 {
+		c.stuck--
+		c.Fake.SetState(id, compute.StateRunning)
+	}
+	if c.stage == "after-terminate" && c.cancel != nil {
+		c.cancel()
+	}
+	if err == nil && c.ambiguous {
+		return errors.New("request timed out")
+	}
+	return err
+}
+
+// TestManagedRemovalRestart: a fresh Server on the same database after each
+// step of a removal resumes it. Within the confirm schedule's first 18
+// minutes after the recorded attempt at most one Terminate is asked for
+// (sent or cut), every one names the persisted cloud ID, and nothing is
+// launched. A machine that never got the request (cut before sending, or
+// accepted but still reported running) gets one more at the hourly-phase
+// check.
+func TestManagedRemovalRestart(t *testing.T) {
+	for _, stage := range []string{"stamped", "mid-wait", "terminating", "find", "before-terminate", "after-terminate", "accepted-still-running", "ambiguous"} {
+		t.Run(stage, func(t *testing.T) {
+			g := newRemovalRig(t)
+			cc := &cutCompute{Fake: g.p}
+			g.s.cfg.ManagedCompute = cc
+			launches := g.p.Calls()["Launch"]
+			restart := func() {
+				g.s = restartManagedWorker(t, g.s)
+				g.s.managedHold = g.hold
+			}
+			at := g.t0
+			if stage != "stamped" {
+				g.step(at) // hold committed, no report yet
+				at = at.Add(time.Minute)
+			}
+			if stage != "stamped" && stage != "mid-wait" {
+				g.beat(g.hid(), 0, 0, 0, 0)
+				if b := g.step(at); b.State != "terminating" {
+					t.Fatal(b.State)
+				}
+			}
+			switch stage {
+			case "find", "before-terminate", "after-terminate":
+				ctx, cancel := context.WithCancel(context.Background())
+				cc.stage, cc.cancel = stage, cancel
+				_ = g.s.stepManagedBox(ctx, g.box(), at)
+				cancel()
+				cc.stage, cc.cancel = "", nil
+			case "accepted-still-running", "ambiguous":
+				cc.stuck, cc.ambiguous = 1, stage == "ambiguous"
+				g.step(at)
+				cc.ambiguous = false
+			}
+			restart()
+			g.beat(g.hid(), 0, 0, 0, 0)
+			var b managedBox
+			for i := 0; i < 150 && b.State != "terminated"; i++ {
+				at = at.Add(time.Minute)
+				b = g.step(at)
+				restart()
+				if attempt := g.box().TerminateAttemptedAt; !attempt.IsZero() && at.Before(attempt.Add(18*time.Minute)) && len(cc.asked) > 1 {
+					t.Fatalf("%d Terminates asked within 18 minutes of the attempt", len(cc.asked))
+				}
+			}
+			if b.State != "terminated" {
+				t.Fatalf("not resumed: %s %+v asked %v next %v attempt %v reason %s", b.State, *b.Removal, cc.asked, b.NextCleanupAt, b.TerminateAttemptedAt, b.RecoveryReason)
+			}
+			want := 1
+			if stage == "before-terminate" || stage == "accepted-still-running" || stage == "ambiguous" {
+				want = 2
+			}
+			if len(cc.asked) != want || g.p.Calls()["Launch"] != launches {
+				t.Fatal("calls", cc.asked, g.p.Calls())
+			}
+			for _, id := range cc.asked {
+				if id != b.CloudID {
+					t.Fatal("terminate on another cloud ID", cc.asked)
+				}
+			}
+		})
+	}
+}
+
+// TestManagedRemovalTerminateConfirmOnly: after an accepted (or ambiguous)
+// Terminate whose machine keeps reporting running, restarts on every pass
+// send nothing more until the check 18 minutes after the attempt, then at
+// most one per hourly check; the attempt time is never overwritten.
+func TestManagedRemovalTerminateConfirmOnly(t *testing.T) {
+	for _, ambiguous := range []bool{false, true} {
+		g := managedDrainedRig(t)
+		cc := &cutCompute{Fake: g.p, stuck: 1000, ambiguous: ambiguous}
+		g.s.cfg.ManagedCompute = cc
+		T := g.t0
+		g.step(T)
+		attempt := g.box().TerminateAttemptedAt
+		if len(cc.asked) != 1 || !attempt.Equal(T) {
+			t.Fatal(cc.asked, attempt)
+		}
+		count := func(until time.Time, from time.Time) {
+			for at := from; at.Before(until); at = at.Add(10 * time.Second) {
+				g.s = restartManagedWorker(t, g.s)
+				g.s.managedHold = g.hold
+				_ = g.s.stepManagedBox(context.Background(), g.box(), at)
+			}
+		}
+		count(T.Add(18*time.Minute), T.Add(10*time.Second))
+		if len(cc.asked) != 1 {
+			t.Fatalf("ambiguous %v: %d Terminates before the hourly phase", ambiguous, len(cc.asked))
+		}
+		count(T.Add(78*time.Minute), T.Add(18*time.Minute))
+		if len(cc.asked) != 2 {
+			t.Fatalf("ambiguous %v: %d Terminates by the first hourly check", ambiguous, len(cc.asked))
+		}
+		count(T.Add(78*time.Minute+10*time.Second), T.Add(78*time.Minute))
+		if b := g.box(); len(cc.asked) != 3 || !b.TerminateAttemptedAt.Equal(attempt) || b.State != "terminating" {
+			t.Fatalf("ambiguous %v: %d Terminates, attempt %v", ambiguous, len(cc.asked), b.TerminateAttemptedAt)
+		}
+	}
+}
+
+// TestManagedRemovalScheduleAdvance: one schedule advance per pass. An
+// ambiguous Terminate keeps the attempt CAS's +1 minute; pre-terminate
+// retries do not spend the confirm schedule.
+func TestManagedRemovalScheduleAdvance(t *testing.T) {
+	g := managedDrainedRig(t)
+	cc := &cutCompute{Fake: g.p, stuck: 1, ambiguous: true}
+	g.s.cfg.ManagedCompute = cc
+	b := g.step(g.t0)
+	if b.Removal.ConfirmChecks != 1 || !b.NextCleanupAt.Equal(g.t0.Add(time.Minute)) || b.RecoveryReason != "managed_terminate_uncertain" {
+		t.Fatalf("ambiguous: checks %d next %v reason %q", b.Removal.ConfirmChecks, b.NextCleanupAt.Sub(g.t0), b.RecoveryReason)
+	}
+	b = g.step(g.t0.Add(time.Minute))
+	if b.RecoveryReason != "" || len(cc.asked) != 1 || !b.NextCleanupAt.Equal(g.t0.Add(3*time.Minute)) {
+		t.Fatalf("confirmation: reason %q, %d asked, next %v", b.RecoveryReason, len(cc.asked), b.NextCleanupAt.Sub(g.t0))
+	}
+
+	g = managedDrainedRig(t)
+	cc = &cutCompute{Fake: g.p, failFind: 4}
+	g.s.cfg.ManagedCompute = cc
+	at := g.t0
+	for i := 0; i < 4; i++ {
+		b = g.step(at)
+		at = b.NextCleanupAt
+	}
+	if b.Removal.ConfirmChecks != 4 || len(cc.asked) != 0 {
+		t.Fatal("retries", b.Removal.ConfirmChecks, cc.asked)
+	}
+	cc.stuck = 1
+	b = g.step(at)
+	if len(cc.asked) != 1 || b.Removal.ConfirmChecks != 1 || !b.NextCleanupAt.Equal(at.Add(time.Minute)) {
+		t.Fatalf("after retries: %d asked, checks %d, next %v", len(cc.asked), b.Removal.ConfirmChecks, b.NextCleanupAt.Sub(at))
+	}
+}
+
+// TestManagedRemovalExpiredRestart: a console that comes back after the
+// wait has passed stops the run, whatever report is now available, with
+// no hold sent, no heartbeat read and nothing terminated.
+func TestManagedRemovalExpiredRestart(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		g := newRemovalRig(t)
+		if committed {
+			g.step(g.t0) // committed by the reply, no report
+		}
+		g.s = restartManagedWorker(t, g.s)
+		g.s.managedHold = g.hold
+		g.beat(g.hid(), 0, 0, 0, 0)
+		sends, beats := g.hold.sends(), g.beats()
+		managedWokenPass(t, g.s, g.t0.Add(20*time.Minute))
+		b := g.box()
+		want := managedStopNoReport
+		if !committed {
+			want = managedStopHoldUnconfirmed
+		}
+		if b.State != "ready" || b.Removal.Stopped != want || !b.Removal.DrainedAt.IsZero() || g.hold.sends() != sends || g.beats() != beats {
+			t.Fatalf("committed %v: %s %+v, sends %d, beats %d", committed, b.State, b.Removal, g.hold.sends()-sends, g.beats()-beats)
+		}
+		for i := 0; i < 10; i++ {
+			managedWokenPass(t, g.s, g.t0.Add(21*time.Minute+time.Duration(i)*time.Minute))
+		}
+		g.wantKept()
+	}
+}
+
+// TestManagedRemovalOwnsDrain: a removal begun before the enrolment drain
+// was cleared adopts that drain and owns it: stopped at the cap, the box
+// is still draining, the worker no longer loads it, and a re-run resumes.
+func TestManagedRemovalOwnsDrain(t *testing.T) {
+	g := newReadyRig(t)
+	b := workerAdvance(t, g.s, g.box(), func(b *managedBox) { b.DrainClearCompleted = false })
+	g.drain = b.EnrolDrainStart
+	if got, err := g.reg.SetFleetBoxDraining(b.Fleet, b.Label, g.drain); err != nil || got != g.drain {
+		t.Fatal(got, err)
+	}
+	g.begin(g.t0)
+	if b = g.box(); !b.DrainClearCompleted || b.Removal.DrainStart != b.EnrolDrainStart {
+		t.Fatalf("begin: %+v", b)
+	}
+	g.hold.reply = holdNever
+	for i := 0; i <= 15*6; i++ {
+		managedWokenPass(t, g.s, g.t0.Add(time.Duration(i)*10*time.Second))
+	}
+	if b = g.box(); b.Removal.Stopped != managedStopHoldUnconfirmed || g.row().DrainingSince != g.drain {
+		t.Fatalf("stopped: %+v, row %+v", b.Removal, g.row())
+	}
+	if _, work, err := g.s.store.ManagedWork(context.Background()); err != nil || len(work) != 0 {
+		t.Fatal("stopped removal still worker work", len(work), err)
+	}
+	for i := 0; i < 5; i++ {
+		managedWokenPass(t, g.s, g.t0.Add(16*time.Minute+time.Duration(i)*time.Minute))
+	}
+	if g.row().DrainingSince != g.drain {
+		t.Fatal("the removal's drain was cleared")
+	}
+	g.begin(g.t0.Add(30 * time.Minute))
+	if b = g.box(); b.Removal.Stopped != "" {
+		t.Fatal("re-run did not resume", b.Removal)
+	}
+}

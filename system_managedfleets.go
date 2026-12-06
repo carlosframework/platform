@@ -19,11 +19,14 @@ const systemManagedPath = "/api/cli/system/managed-fleets"
 // COPY: help, errors and display in this file await controller copy review.
 const systemManagedUsage = `usage: carlos system managed-fleets show
        carlos system managed-fleets set --file f.json
+       carlos system managed-fleets confirm-gone <fleet> <label>
 
 show or replace managed fleet settings. requires a configured system operator.
+confirm-gone records that a lost managed box's machine is gone, after you checked the cloud account. the box is then removed and stops counting toward the limit.
 `
 
-// systemManagedFleetsCommand is `carlos system managed-fleets <show|set>`.
+// systemManagedFleetsCommand is `carlos system managed-fleets
+// <show|set|confirm-gone>`.
 // Bare is the usage on stderr, exit 2; a help word the usage on stdout,
 // exit 0; any other word log.Fatal with the usage, exit 1.
 func systemManagedFleetsCommand() *clireg.Node {
@@ -33,7 +36,7 @@ func systemManagedFleetsCommand() *clireg.Node {
 	return &clireg.Node{
 		Name:     "managed-fleets",
 		Audience: clireg.Operator,
-		Children: []*clireg.Node{verb("show"), verb("set")},
+		Children: []*clireg.Node{verb("show"), verb("set"), rawErr("confirm-gone", clireg.Operator, runSystemManagedConfirmGone)},
 		Fallback: func(args, _ []string) {
 			if len(args) == 0 {
 				fmt.Fprint(os.Stderr, systemManagedUsage)
@@ -103,4 +106,59 @@ func (s *apiSession) systemManagedFleets(ctx context.Context, config json.RawMes
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(pretty)
+}
+
+// systemManagedConfirmGonePath is the operator door confirm-gone posts to.
+const systemManagedConfirmGonePath = systemManagedPath + "/confirm-gone"
+
+// runSystemManagedConfirmGone is `carlos system managed-fleets confirm-gone
+// <fleet> <label>` (managed fleets 2c-lite Task 7, Paul's rule 18): one POST
+// to the console's confirm-gone door, which checks the machine afresh
+// before it confirms anything, then the console's sentence. Flag and
+// argument errors print systemManagedUsage, as show and set do.
+func runSystemManagedConfirmGone(args []string) error {
+	fs := flag.NewFlagSet("system managed-fleets confirm-gone", flag.ContinueOnError)
+	console := consoleOption(fs, "console origin (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, systemManagedUsage)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return exitCode(2)
+	}
+	if fs.NArg() != 2 || validFleetName(fs.Arg(0)) != nil || validBoxLabel(fs.Arg(1)) != nil {
+		return &exitError{code: 1, err: errors.New(systemManagedUsage)}
+	}
+	sess, err := fleetsSession(*console)
+	if err != nil {
+		return &exitError{code: 1, err: err}
+	}
+	msg, err := sess.confirmManagedGone(context.Background(), fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, msg)
+	return nil
+}
+
+// confirmManagedGone asks the console to confirm that fleet/label's machine
+// is gone: the console's sentence, or its refusal as an error.
+func (s *apiSession) confirmManagedGone(ctx context.Context, fleet, label string) (string, error) {
+	code, body, err := s.postJSON(ctx, systemManagedConfirmGonePath, struct {
+		Fleet string `json:"fleet"`
+		Label string `json:"label"`
+	}{fleet, label})
+	if err != nil {
+		return "", err
+	}
+	if code != http.StatusOK {
+		return "", apiErrorFromBody(code, body)
+	}
+	var out struct {
+		Message string `json:"message"`
+	}
+	if err = json.Unmarshal(body, &out); err != nil || out.Message == "" {
+		return "", fmt.Errorf("unexpected response (status %d)", code)
+	}
+	return out.Message, nil
 }

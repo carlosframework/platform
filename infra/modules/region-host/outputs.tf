@@ -84,8 +84,8 @@ output "group_boot_parameters" {
 }
 
 output "managed_fleet_user_boundary_arn" {
-  description = "ARN of the permissions boundary managed fleet users are created under: the same policy as store_user_boundary_arn, which holds the fleet statements while managed_fleets_enabled is true. Give it to the console as its fleet user boundary. Null when managed fleets are off."
-  value       = var.managed_fleets_enabled ? aws_iam_policy.store_user_boundary[0].arn : null
+  description = "ARN of the permissions boundary managed fleet users are created under (<iam_name>-managed-fleet-boundary), separate from store_user_boundary_arn. Give it to the console as its fleet user boundary (CARLOS_MANAGED_FLEET_BOUNDARY). Null when managed fleets are off."
+  value       = var.managed_fleets_enabled ? aws_iam_policy.managed_fleet_user_boundary[0].arn : null
 }
 
 output "managed_fleet_user_path" {

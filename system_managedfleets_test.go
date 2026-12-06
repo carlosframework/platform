@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -60,5 +62,60 @@ func TestSystemManagedConditionalWrite(t *testing.T) {
 				t.Fatal(out.String())
 			}
 		})
+	}
+}
+
+// TestSystemManagedFleetsConfirmGoneCLI drives carlos system managed-fleets
+// confirm-gone (managed fleets 2c-lite Task 7): one POST with exactly the
+// fleet and label, the console's sentence on stdout, its refusal as the
+// error, and systemManagedUsage (C46) for argument errors, all returned.
+func TestSystemManagedFleetsConfirmGoneCLI(t *testing.T) {
+	if !strings.Contains(systemManagedUsage, "       carlos system managed-fleets confirm-gone <fleet> <label>\n") ||
+		!strings.Contains(systemManagedUsage, "confirm-gone records that a lost managed box's machine is gone, after you checked the cloud account. the box is then removed and stops counting toward the limit.") {
+		t.Fatal("usage lacks C46:", systemManagedUsage)
+	}
+	fleetsCLIFixture(t)
+	var bodies []string
+	refuse := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/cli/system/managed-fleets/confirm-gone", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, strings.TrimSpace(string(b)))
+		if refuse {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":"production/box-2 is not waiting for an operator. nothing changed"}`)
+			return
+		}
+		fmt.Fprint(w, `{"message":"confirmed. production/box-2 is being removed"}`)
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	writeTestCredential(t, os.Getenv("CARLOS_CREDENTIALS"), ts.URL)
+	buf := captureStdout(t)
+	if err := runSystemManagedConfirmGone([]string{"production", "box-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(buf.String(), "confirmed. production/box-2 is being removed\n") {
+		t.Fatalf("stdout %q", buf.String())
+	}
+	if len(bodies) != 1 || bodies[0] != `{"fleet":"production","label":"box-2"}` {
+		t.Fatalf("requests: %v", bodies)
+	}
+	refuse = true
+	if err := runSystemManagedConfirmGone([]string{"production", "box-2"}); err == nil || err.Error() != "production/box-2 is not waiting for an operator. nothing changed" {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{nil, {"production"}, {"production", "box-2", "extra"}, {"Bad Name", "box-2"}, {"production", "Box 2"}} {
+		var ee *exitError
+		if err := runSystemManagedConfirmGone(args); !errors.As(err, &ee) || ee.code != 1 || err.Error() != systemManagedUsage {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	if len(bodies) != 2 {
+		t.Fatal("an argument error reached the console", bodies)
+	}
+	var ee *exitError
+	if err := runSystemManagedConfirmGone([]string{"--zz", "production", "box-2"}); !errors.As(err, &ee) || ee.code != 2 {
+		t.Fatal("unknown flag:", err)
 	}
 }

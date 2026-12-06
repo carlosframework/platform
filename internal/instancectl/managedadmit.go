@@ -25,11 +25,29 @@ const (
 // box that root has not admitted.
 const managedJoiningText = "box is joining its fleet" // COPY
 
-// ManagedAdmissionState is GET ManagedAdmissionPath's answer.
+// managedHeldText is root's refusal of a workload start on a managed box
+// root has held (managed fleets 2c-lite, rule 21; C64).
+const managedHeldText = "box is leaving its fleet" // COPY
+
+// ManagedAdmissionState is GET ManagedAdmissionPath's answer. Held is on
+// every answer, from root's cheap marker read (ManagedHeldMarker: no
+// record read, no fsync, no systemd read), so the join's fast-tick
+// admission query stays cheap (Fable r1 P3-1). HoldID and HeldActive are
+// filled only when the caller asks with managedHoldQuery (ManagedHoldState,
+// the heartbeat), from RootHold, and HoldID on the hold door's own answer.
+// HeldActive is root's systemd count of workload units still running,
+// filled only when root reports a hold id.
 type ManagedAdmissionState struct {
-	Managed  bool `json:"managed"`
-	Admitted bool `json:"admitted"`
+	Managed    bool   `json:"managed"`
+	Admitted   bool   `json:"admitted"`
+	Held       bool   `json:"held"`
+	HoldID     string `json:"hold_id,omitempty"`
+	HeldActive *int   `json:"held_active,omitempty"`
 }
+
+// managedHoldQuery is the GET ManagedAdmissionPath query that asks for
+// root's hold and held_active.
+const managedHoldQuery = "hold"
 
 // managedGatedStarts are the POST routes that start workload units. While
 // root has not admitted a managed box each answers 409 before any handler
@@ -48,8 +66,19 @@ func (s *Server) managedState() (managed, admitted bool, err error) {
 	return s.ManagedAdmission()
 }
 
+// heldState asks ManagedHeld. A nil hook is a service with no hold door:
+// never held.
+func (s *Server) heldState() (holdID string, held bool, err error) {
+	if s.ManagedHeld == nil {
+		return "", false, nil
+	}
+	return s.ManagedHeld()
+}
+
 // managedGate refuses the workload start routes while root has not admitted
-// this managed box. Any doubt from RootAdmission refuses too.
+// this managed box, and while root has held it (rule 21). Any doubt from
+// RootAdmission or RootHold refuses too. This is the second layer: the
+// admission drop-in's two conditions are the guarantee.
 func (s *Server) managedGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && managedGatedStarts[r.URL.Path] {
@@ -59,6 +88,13 @@ func (s *Server) managedGate(next http.Handler) http.Handler {
 					s.logf("instance-control: managed admission: %v", err)
 				}
 				http.Error(w, managedJoiningText, http.StatusConflict)
+				return
+			}
+			if _, held, err := s.heldState(); err != nil || held {
+				if err != nil {
+					s.logf("instance-control: managed hold: %v", err)
+				}
+				http.Error(w, managedHeldText, http.StatusConflict)
 				return
 			}
 		}
@@ -97,18 +133,63 @@ func (s *Server) handleManagedAdmit(w http.ResponseWriter, r *http.Request) {
 	s.writeManagedState(w)
 }
 
-func (s *Server) handleManagedAdmission(w http.ResponseWriter, _ *http.Request) {
-	s.writeManagedState(w)
+// handleManagedAdmission is root's admission state and, when asked
+// (?hold=1), its hold. On a box root reports a hold id for, held_active is
+// read from systemd after that read, so the count postdates the commit;
+// an error leaves it absent. Unasked, unheld and BYO answers make no
+// systemctl call.
+func (s *Server) handleManagedAdmission(w http.ResponseWriter, r *http.Request) {
+	st := s.managedAdmissionState()
+	if r.URL.Query().Get(managedHoldQuery) != "1" {
+		writeManagedAdmission(w, st)
+		return
+	}
+	holdID, held, err := s.heldState()
+	if err != nil {
+		s.logf("instance-control: managed hold: %v", err)
+		holdID, held = "", true
+	}
+	st.Held, st.HoldID = held, holdID
+	if st.HoldID != "" && s.ManagedRequired != nil {
+		required, err := s.ManagedRequired()
+		if err == nil {
+			var n int
+			if n, err = s.managedHeldActive(r.Context(), required); err == nil {
+				st.HeldActive = &n
+			}
+		}
+		if err != nil {
+			s.logf("instance-control: managed hold: workload units: %v", err)
+		}
+	}
+	writeManagedAdmission(w, st)
 }
 
 func (s *Server) writeManagedState(w http.ResponseWriter) {
+	writeManagedAdmission(w, s.managedAdmissionState())
+}
+
+// managedAdmissionState is root's admission answer and its cheap held
+// answer; doubt is joining, and held.
+func (s *Server) managedAdmissionState() ManagedAdmissionState {
 	managed, admitted, err := s.managedState()
 	if err != nil {
 		s.logf("instance-control: managed admission: %v", err)
 		managed, admitted = true, false
 	}
+	held := false
+	if s.ManagedHeldMarker != nil {
+		if held, err = s.ManagedHeldMarker(); err != nil {
+			s.logf("instance-control: managed hold: %v", err)
+			held = true
+		}
+	}
+	return ManagedAdmissionState{Managed: managed, Admitted: admitted, Held: held}
+}
+
+func writeManagedAdmission(w http.ResponseWriter, st ManagedAdmissionState) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(ManagedAdmissionState{Managed: managed, Admitted: admitted})
+	_ = json.NewEncoder(w).Encode(st)
 }
 
 // ManagedAdmit relays wire, the console's signed ready object, to root. nil

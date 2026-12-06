@@ -184,3 +184,95 @@ func (p *managedProbeChecks) storage(ctx context.Context, b managedBox, reply ma
 	}
 	return managedCheck{State: "pass"}
 }
+
+// managedHoldSender is the production managedHolder (managed fleets 2c-lite
+// Task 4, Paul's rule 21): the readiness probe's path and client rules for
+// the box's hold. The hold is signed with the console's release key, which
+// the box's root verifies against its own identity, and MAC'd with the
+// mesh key in the hold's own domain for the hub. The hub forwards it down
+// the box's own channel only, and nothing it says is a proof.
+type managedHoldSender struct {
+	s      *Server
+	url    string
+	client *http.Client
+}
+
+// newManagedHoldSender is the hold sender for s, through the hub at
+// s.cfg.TunnelHost; with no hub host it is a true nil interface, and no
+// hold is ever sent (a removal then stops hold_unconfirmed). NewServer
+// sets s.managedHold from it.
+func newManagedHoldSender(s *Server) managedHolder {
+	if s.cfg.TunnelHost == "" {
+		return nil
+	}
+	return &managedHoldSender{
+		s:   s,
+		url: "https://" + s.cfg.TunnelHost + edge.FleetHoldPath,
+		client: &http.Client{
+			Timeout:       managedProbeTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
+// SendHold implements managedHolder: one POST of b's signed hold, issued at
+// now (UTC). ok only for a 200 whose single X-Carlos-Probe-Channel is b's
+// channel and whose body parses strictly as a reply naming b's fleet, label
+// and op; committed is that reply's hold id. Anything else (no hub, 401,
+// 404 or 502 from a box without the hold branch, 503, a mismatch) is not
+// ok, with no reason kept.
+func (h *managedHoldSender) SendHold(ctx context.Context, b managedBox, now time.Time) (string, bool) {
+	if h.s.cfg.HostClaim || b.Removal == nil {
+		return "", false
+	}
+	rec := managedboot.HoldRecord{Schema: 1, Kind: managedboot.HoldKind, Fleet: b.Fleet, Label: b.Label, Op: b.OpID,
+		HoldID: b.Removal.HoldID, DrainStart: b.Removal.DrainStart, IssuedAt: now.UTC()}
+	wire, err := managedboot.SignHold(h.s.cfg.Key, rec)
+	if err != nil {
+		return "", false
+	}
+	current, next := h.s.edgeProofKeys(ctx)
+	channel := rec.Channel()
+	auth := edge.SignFleetHold(current, next, channel, wire, time.Now())
+	if auth == "" {
+		return "", false
+	}
+	// The hold is one-way, so it is never posted at or after the removal's
+	// WaitUntil (Astra branch r3 P3-1): the clock is read afresh after the
+	// attempt write, the row reload and the key fetch, just before the POST,
+	// and the request may run only for the wait that is left.
+	at := h.s.managedCurrentTime(ctx, now)
+	if at.Before(now) {
+		at = now
+	}
+	left := b.Removal.WaitUntil.Sub(at)
+	if left <= 0 {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(managedProbeTimeout, left))
+	defer cancel()
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, h.url, bytes.NewReader(wire))
+	if err != nil {
+		return "", false
+	}
+	hr.Header.Set("Content-Type", "application/json")
+	hr.Header.Set(edge.FleetProbeAuthHeader, auth)
+	resp, err := h.client.Do(hr)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	attested := resp.Header.Values(edge.FleetProbeChannelHeader)
+	if resp.StatusCode != http.StatusOK || len(attested) != 1 || attested[0] != channel {
+		return "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, managedboot.MaxProbeReply+1))
+	if err != nil || len(raw) > managedboot.MaxProbeReply {
+		return "", false
+	}
+	reply, err := managedboot.ParseHoldReply(raw)
+	if err != nil || !reply.Answers(rec) {
+		return "", false
+	}
+	return reply.HoldID, true
+}

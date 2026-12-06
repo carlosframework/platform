@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/carlosframework/platform/internal/release"
 	"os"
 	"reflect"
@@ -913,4 +914,116 @@ func TestManagedPublicationUncertaintyResolves(t *testing.T) {
 			}
 		})
 	}
+}
+
+// managedDrainedRig is a removal rig whose box drained at t0: the next
+// step is its cleanup.
+func managedDrainedRig(t *testing.T) *removalRig {
+	t.Helper()
+	g := newRemovalRig(t)
+	g.beat(g.hid(), 0, 0, 0, 0)
+	if b := g.step(g.t0); b.State != "terminating" {
+		t.Fatal("not drained", b.State)
+	}
+	return g
+}
+
+// TestManagedRemovalConfirmSchedule: after a removal's Terminate the box is
+// checked at T+1, +3, +8, +18 minutes, then hourly; a machine already
+// shutting down is never sent a second Terminate; once terminated the
+// ready object goes, the row detaches and the quota is released.
+func TestManagedRemovalConfirmSchedule(t *testing.T) {
+	g := managedDrainedRig(t)
+	T := g.t0
+	b := g.step(T)
+	if c := g.p.Calls(); c["Terminate"] != 1 || !b.NextCleanupAt.Equal(T.Add(time.Minute)) {
+		t.Fatalf("terminate: %v next %v", c, b.NextCleanupAt)
+	}
+	g.p.SetState(b.CloudID, compute.StateShuttingDown)
+	checks := []time.Duration{1, 3, 8, 18, 78, 138}
+	for i, m := range checks[:len(checks)-1] {
+		at := T.Add(m * time.Minute)
+		finds := g.p.Calls()["Find"]
+		g.step(at.Add(-time.Second))
+		if g.p.Calls()["Find"] != finds {
+			t.Fatalf("checked before %v", m)
+		}
+		b = g.step(at)
+		if c := g.p.Calls(); c["Find"] != finds+1 || c["Terminate"] != 1 || !b.NextCleanupAt.Equal(T.Add(checks[i+1]*time.Minute)) || b.State != "terminating" {
+			t.Fatalf("check at +%v: %v next %v (%s)", m, c, b.NextCleanupAt.Sub(T), b.State)
+		}
+	}
+
+	g = managedDrainedRig(t)
+	g.s.managed.snapshot.Config.Ceiling = 1
+	more := func(id string) error {
+		r := managedReq("blog", "abc")
+		r.Boxes, r.RequestID = 1, strings.Repeat(id, 22)
+		_, _, _, err := g.s.reserveManagedFleet(context.Background(), r)
+		return err
+	}
+	if err := more("b"); err == nil {
+		t.Fatal("reserved past the ceiling")
+	}
+	b = g.step(T)
+	g.p.SetState(b.CloudID, compute.StateShuttingDown)
+	g.step(T.Add(time.Minute))
+	g.p.SetState(b.CloudID, compute.StateTerminated)
+	b = g.step(T.Add(3 * time.Minute))
+	if b.State != "terminated" || g.p.Calls()["Terminate"] != 1 {
+		t.Fatalf("%s %v", b.State, g.p.Calls())
+	}
+	if _, _, err := g.st.Store.Get(context.Background(), managedReadyKey(b)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("ready object kept", err)
+	}
+	if row := g.row(); row.Status != "detached" {
+		t.Fatal("not detached", row)
+	}
+	if err := more("c"); err != nil {
+		t.Fatal("quota not released", err)
+	}
+}
+
+// TestManagedLaunchReasonPersisted: a first dispatch the provider rejected
+// records the fixed reason beside managed_launch_rejected and releases the
+// quota; a rejection after a possible earlier dispatch keeps the existing
+// uncertain path and records no reason.
+func TestManagedLaunchReasonPersisted(t *testing.T) {
+	for _, reason := range []compute.LaunchReason{compute.LaunchReasonCapacity, compute.LaunchReasonInstanceLimit, compute.LaunchReasonSettings, compute.LaunchReasonOther} {
+		t.Run(string(reason), func(t *testing.T) {
+			s, p, _, now := managedWorkerFixture(t)
+			p.FailLaunch = fmt.Errorf("adapter: %w", compute.LaunchRejection{Reason: reason})
+			b := workerStep(t, s, now)
+			if b.State != "terminated" || b.LastError != "managed_launch_rejected" || b.LaunchReason != reason || managedHeld(t, s) != 0 {
+				t.Fatalf("first rejection: %+v", b)
+			}
+			var raw string
+			if err := s.store.db.QueryRow(`SELECT json_extract(launch,'$.launch_reason') FROM managed_boxes WHERE label=?`, b.Label).Scan(&raw); err != nil || raw != string(reason) {
+				t.Fatalf("persisted reason %q %v", raw, err)
+			}
+		})
+	}
+	t.Run("plain-rejection", func(t *testing.T) {
+		s, p, _, now := managedWorkerFixture(t)
+		p.FailLaunch = compute.ErrLaunchRejected
+		b := workerStep(t, s, now)
+		if b.State != "terminated" || b.LaunchReason != compute.LaunchReasonOther {
+			t.Fatalf("reasonless rejection: %+v", b)
+		}
+	})
+	t.Run("after-earlier-dispatch", func(t *testing.T) {
+		s, p, b, now := managedWorkerFixture(t)
+		workerAdvance(t, s, b, func(b *managedBox) {
+			b.State = "launching"
+			b.LaunchStartedAt = now
+			b.EnrolExpires = now.Add(30 * time.Minute)
+			b.Boot = managedExpectedBoot(s, "v0.34.0", managedTestSeed)
+		})
+		s = restartManagedWorker(t, s)
+		p.FailLaunch = compute.LaunchRejection{Reason: compute.LaunchReasonCapacity}
+		b = workerStep(t, s, now.Add(time.Second))
+		if p.Calls()["Launch"] != 1 || b.State == "terminated" || b.LastError != "managed_launch_uncertain" || b.LaunchReason != "" || managedHeld(t, s) != 1 {
+			t.Fatalf("recovery rejection: %+v %v", b, p.Calls())
+		}
+	})
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -153,13 +154,20 @@ func TestFilesSeedSocketStaleRecoveryAndBoundedJoin(t *testing.T) {
 	dir := t.TempDir()
 	os.Chmod(dir, 0700)
 	path := filepath.Join(dir, "seed.sock")
+	// The stale socket's listener lives and dies under ForkLock: a parallel
+	// test's fork otherwise copies its fd into a child that has not exec'd
+	// yet, the stale socket still accepts, and the start below rightly
+	// refuses it (hostbox.ErrChanged, a CI flake).
+	syscall.ForkLock.RLock()
 	old, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
+		syscall.ForkLock.RUnlock()
 		t.Fatal(err)
 	}
 	old.SetUnlinkOnClose(false)
 	os.Chmod(path, 0600)
 	old.Close()
+	syscall.ForkLock.RUnlock()
 	ready := make(chan struct{})
 	close(ready)
 	entered, release := make(chan struct{}), make(chan struct{})

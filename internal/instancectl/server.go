@@ -91,6 +91,22 @@ type Server struct {
 	// ManagedAdmit.
 	ManagedAdmit     func(wire []byte) error
 	ManagedAdmission func() (managed, admitted bool, err error)
+	// ManagedHold is root's commit of a relayed signed hold (managed
+	// fleets 2c-lite, rule 21; production checks the required units'
+	// admission drop-ins and reloads systemd first, managedHoldAt) and
+	// ManagedHeld root's current hold (managedboot.RootHold). While held,
+	// or on any doubt, the workload start routes refuse (managedGate).
+	// ManagedRequired is the required unit set (the host's
+	// managedHoldRequired, through RegistryView); nil refuses every hold.
+	// POST /managed-hold is 404 without ManagedHold.
+	ManagedHold     func(wire []byte) (holdID string, err error)
+	ManagedHeld     func() (holdID string, held bool, err error)
+	ManagedRequired func() ([]string, error)
+	// ManagedHeldMarker is root's cheap held answer
+	// (managedboot.RootHeldMarker: whether the held marker is there, no
+	// fsync), on every GET ManagedAdmissionPath answer. nil answers not
+	// held.
+	ManagedHeldMarker func() (held bool, err error)
 	// ClaimHeldRelease is the moves held-release route's handler (moves
 	// Task 7b), registered only when set: the host sets it with both
 	// CARLOS_HOST_CLAIM and CARLOS_MOVES_PHASE1 on, so with moves off the
@@ -404,6 +420,12 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	// #990: every start this service asks for checks the edge fence first
 	// (guardStarts, edgefence.go).
 	s.Systemctl = s.guardStarts(s.Systemctl)
+	// Root's hold authority on a managed box (2c-lite, rule 21), claims on
+	// or off like admission; on a BYO box RootHold answers not held.
+	s.ManagedRequired = view.ManagedRequired
+	s.ManagedHold = s.ProductionManagedHold()
+	s.ManagedHeld = func() (string, bool, error) { return managedboot.RootHold("/") }
+	s.ManagedHeldMarker = func() (bool, error) { return managedboot.RootHeldMarker("/") }
 	s.bindSandboxEgress()
 	s.bindEgressFence()
 	ln, activated, err := activatedListener()
@@ -632,6 +654,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+RootfsReadyPath, s.handleReadyRootfs)
 	mux.HandleFunc("POST "+ManagedAdmitPath, s.handleManagedAdmit)
 	mux.HandleFunc("GET "+ManagedAdmissionPath, s.handleManagedAdmission)
+	mux.HandleFunc("POST "+ManagedHoldPath, s.handleManagedHold)
 	return s.managedGate(s.sandboxHandler(s.demoHandler(mux)))
 }
 

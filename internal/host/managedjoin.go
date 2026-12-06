@@ -33,6 +33,15 @@ type managedAdmissionDoor interface {
 	ManagedAdmission(ctx context.Context) (managed, admitted bool, err error)
 }
 
+// managedHoldDoor is the root door's hold half (managed fleets 2c-lite,
+// rule 21; *instancectl.Client in production): the agent relays the
+// console's signed hold and reads root's hold id and held_active, and
+// never writes hold state itself.
+type managedHoldDoor interface {
+	ManagedHold(ctx context.Context, wire []byte) (holdID string, err error)
+	ManagedHoldState(ctx context.Context) (holdID string, heldActive int, err error)
+}
+
 // errManagedJoining refuses agent-side tenant work on a joining managed box.
 var errManagedJoining = errors.New("managed box is joining its fleet: root has not admitted it")
 

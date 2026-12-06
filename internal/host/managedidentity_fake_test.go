@@ -32,4 +32,7 @@ func init() {
 		}
 		return managedboot.LoadIdentityAs(root, managedboot.RootOwner{UID: uid})
 	}
+	// Root's own read (rootManagedBox) sees "/" as BYO for the same reason;
+	// a test of a managed box points it at a fake root.
+	loadRootManagedIdentity = func() (managedboot.Identity, bool, error) { return managedboot.Identity{}, false, nil }
 }

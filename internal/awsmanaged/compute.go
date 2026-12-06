@@ -176,8 +176,25 @@ func notSent(ctx context.Context, what string) error {
 	return fmt.Errorf("awsmanaged: %s: %w", what, compute.ErrLaunchNotSent)
 }
 
-func rejected(reason string) error {
-	return fmt.Errorf("awsmanaged: %w: %s", compute.ErrLaunchRejected, reason)
+// rejected is a definitive refusal that says why in provider-neutral terms.
+// detail is a fixed adapter string or an EC2 error code, never the
+// provider's message, which can echo the request.
+func rejected(reason compute.LaunchReason, detail string) error {
+	return fmt.Errorf("awsmanaged: %s: %w", detail, compute.LaunchRejection{Reason: reason})
+}
+
+// launchReasonFor maps a RunInstances rejection code to its provider-neutral
+// reason. It names no new rejection: launchRejections alone decides that.
+func launchReasonFor(code string) compute.LaunchReason {
+	switch code {
+	case "InsufficientInstanceCapacity":
+		return compute.LaunchReasonCapacity
+	case "InstanceLimitExceeded":
+		return compute.LaunchReasonInstanceLimit
+	case "InvalidAMIID.Malformed", "InvalidSubnetID.NotFound", "InvalidGroup.NotFound", "InvalidParameterValue", "Unsupported", "UnauthorizedOperation":
+		return compute.LaunchReasonSettings
+	}
+	return compute.LaunchReasonOther
 }
 
 func mismatch(what string) error {
@@ -229,7 +246,7 @@ func (c *Compute) Launch(ctx context.Context, s compute.LaunchSpec) (compute.Ins
 		case code == "IdempotentParameterMismatch":
 			return compute.Instance{}, fmt.Errorf("awsmanaged: client token was used with other parameters: %w", compute.ErrLaunchConflict)
 		case launchRejections[code]:
-			return compute.Instance{}, rejected(code)
+			return compute.Instance{}, rejected(launchReasonFor(code), code)
 		}
 		return compute.Instance{}, uncertain(ctx, "launch")
 	}
@@ -254,36 +271,36 @@ func (c *Compute) Launch(ctx context.Context, s compute.LaunchSpec) (compute.Ins
 
 func (c *Compute) validateLaunch(s compute.LaunchSpec) (ec2API, error) {
 	if !c.ownIdentity(s.Identity) {
-		return nil, rejected("launch identity is invalid")
+		return nil, rejected(compute.LaunchReasonSettings, "launch identity is invalid")
 	}
 	api, err := c.client(s.Region)
 	if err != nil {
-		return nil, rejected("region is not configured")
+		return nil, rejected(compute.LaunchReasonSettings, "region is not configured")
 	}
 	if m := armTypeRE.FindStringSubmatch(s.InstanceType); m == nil || !armFamilies[m[1]] {
-		return nil, rejected("instance type is not an approved ARM type")
+		return nil, rejected(compute.LaunchReasonSettings, "instance type is not an approved ARM type")
 	}
 	if !imageRE.MatchString(s.Image) || !subnetRE.MatchString(s.Subnet) {
-		return nil, rejected("image or subnet ID is invalid")
+		return nil, rejected(compute.LaunchReasonSettings, "image or subnet ID is invalid")
 	}
 	if len(s.SecurityGroups) == 0 || len(s.SecurityGroups) > maxSecurityGroups {
-		return nil, rejected("security groups are missing or too many")
+		return nil, rejected(compute.LaunchReasonSettings, "security groups are missing or too many")
 	}
 	seen := map[string]bool{}
 	for _, g := range s.SecurityGroups {
 		if !groupRE.MatchString(g) || seen[g] {
-			return nil, rejected("security group IDs are invalid")
+			return nil, rejected(compute.LaunchReasonSettings, "security group IDs are invalid")
 		}
 		seen[g] = true
 	}
 	if s.RootGB <= 0 || s.RootGB > maxRootGB {
-		return nil, rejected("root disk size is out of range")
+		return nil, rejected(compute.LaunchReasonSettings, "root disk size is out of range")
 	}
 	if len(s.UserData) == 0 || len(s.UserData) > maxUserData {
-		return nil, rejected("user data is empty or longer than 16 KiB")
+		return nil, rejected(compute.LaunchReasonSettings, "user data is empty or longer than 16 KiB")
 	}
 	if !tokenRE.MatchString(s.ClientToken) {
-		return nil, rejected("client token is invalid")
+		return nil, rejected(compute.LaunchReasonSettings, "client token is invalid")
 	}
 	return api, nil
 }
@@ -297,7 +314,7 @@ func rootDevice(ctx context.Context, api ec2API, s compute.LaunchSpec) (string, 
 	if err != nil {
 		switch apiCode(err) {
 		case "InvalidAMIID.NotFound", "InvalidAMIID.Malformed", "InvalidAMIID.Unavailable":
-			return "", rejected("image is not available")
+			return "", rejected(compute.LaunchReasonSettings, "image is not available")
 		}
 		return "", notSent(ctx, "describe image")
 	}
@@ -306,18 +323,18 @@ func rootDevice(ctx context.Context, api ec2API, s compute.LaunchSpec) (string, 
 	}
 	img := out.Images[0]
 	if img.Architecture != types.ArchitectureValuesArm64 || img.State != types.ImageStateAvailable || img.RootDeviceType != types.DeviceTypeEbs {
-		return "", rejected("image is not an available arm64 EBS image")
+		return "", rejected(compute.LaunchReasonSettings, "image is not an available arm64 EBS image")
 	}
 	root := aws.ToString(img.RootDeviceName)
 	if root == "" || len(img.BlockDeviceMappings) != 1 {
-		return "", rejected("image block device mappings are not supported")
+		return "", rejected(compute.LaunchReasonSettings, "image block device mappings are not supported")
 	}
 	m := img.BlockDeviceMappings[0]
 	if aws.ToString(m.DeviceName) != root || m.Ebs == nil || aws.ToInt32(m.Ebs.VolumeSize) <= 0 || m.VirtualName != nil || m.NoDevice != nil {
-		return "", rejected("image block device mappings are not supported")
+		return "", rejected(compute.LaunchReasonSettings, "image block device mappings are not supported")
 	}
 	if int(aws.ToInt32(m.Ebs.VolumeSize)) > s.RootGB {
-		return "", rejected("root disk is smaller than the image")
+		return "", rejected(compute.LaunchReasonSettings, "root disk is smaller than the image")
 	}
 	return root, nil
 }

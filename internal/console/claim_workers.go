@@ -34,6 +34,7 @@ func (s *Server) registerClaimWorkers() {
 		"PublishMovesConsole":           s.publishMovesConsoleWorker,
 		"FleetRelabel":                  s.StartFleetRelabel,
 		"ManagedFleets":                 s.StartManagedFleets,
+		"ManagedOrphanSweep":            s.StartManagedOrphanSweep,
 		"LinkSync":                      s.linkSyncLoop,
 	} {
 		s.jobs.declare(name)

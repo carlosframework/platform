@@ -1,8 +1,13 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -58,5 +63,57 @@ func TestManagedWorkerStartup(t *testing.T) {
 	}
 	if !regexp.MustCompile(`"ManagedFleets":\s+s.StartManagedFleets`).Match(reg) {
 		t.Fatal("managed worker missing")
+	}
+}
+
+// TestServeStartsTheFleetWorkers: serve itself calls startFleetWorkers,
+// and that helper starts the three fleet workers. A started-anywhere scan
+// of main.go (above) would pass with the helper's call deleted from serve.
+func TestServeStartsTheFleetWorkers(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func(name string) (helper bool, workers []string) {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Name.Name != name || fd.Body == nil {
+				continue
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				id, ok := call.Fun.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				switch id.Name {
+				case "startFleetWorkers":
+					if len(call.Args) == 1 {
+						if arg, ok := call.Args[0].(*ast.Ident); ok && arg.Name == "startClaimWorker" {
+							helper = true
+						}
+					}
+				case "startClaimWorker":
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if s, err := strconv.Unquote(lit.Value); err == nil {
+							workers = append(workers, s)
+						}
+					}
+				}
+				return true
+			})
+		}
+		return helper, workers
+	}
+	if helper, _ := calls("serve"); !helper {
+		t.Error("serve does not call startFleetWorkers(startClaimWorker)")
+	}
+	_, workers := calls("startFleetWorkers")
+	slices.Sort(workers)
+	if want := []string{"FleetRelabel", "ManagedFleets", "ManagedOrphanSweep"}; !slices.Equal(workers, want) {
+		t.Errorf("startFleetWorkers starts %q, want %q", workers, want)
 	}
 }

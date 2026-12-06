@@ -49,6 +49,9 @@ import (
 // above was whole; on a one-box view it is set only when the caller asked
 // for the whole view, as the relabel worker does for a fleet whose other
 // box was detached after being named on a record (relabelView).
+// HeartbeatsWhole: the fleet's heartbeat listing was read and complete (on
+// a one-box view, only when it is read at all), so a box absent from it or
+// silent in it has not reported (managed fleets 2c-lite Task 7).
 type fleetView struct {
 	Boxes                                  []fleetBoxView
 	Active, HasSidecars, DeploymentCurrent bool
@@ -56,6 +59,7 @@ type fleetView struct {
 	Load                                   map[string]int
 	Records                                []provision.Record
 	Complete                               bool
+	HeartbeatsWhole                        bool
 	ReplicaApps                            map[AppRef]bool
 	ReplicaDirty                           map[AppRef]bool
 	RecordETags                            map[string]string
@@ -379,6 +383,7 @@ func (s *Server) loadFleetViewRequiredAt(ctx context.Context, fleet string, now 
 		if err != nil || !complete {
 			log.Printf("console: fleet %s view: heartbeats: complete %v, %v", fleet, complete, err)
 		}
+		v.HeartbeatsWhole = err == nil && complete
 		joinBeats(v.Boxes, hbs, now)
 		return v, nil
 	}
@@ -395,6 +400,7 @@ func (s *Server) loadFleetViewRequiredAt(ctx context.Context, fleet string, now 
 		log.Printf("console: fleet %s view: heartbeats: complete %v, %v", fleet, hbComplete, err)
 		whole = false
 	}
+	v.HeartbeatsWhole = err == nil && hbComplete
 	// Every active box must have said which release it runs: one with no
 	// heartbeat at all (attached and never reported, or silent past the
 	// listing's horizon) is a version the gate cannot read.

@@ -76,6 +76,7 @@ var jobPassFuncs = map[string][]string{
 	"LogPlacementDiscrepancies":     {"logPlacementDiscrepancies"},
 	"FleetRelabel":                  {"fleetRelabelPass", "relabelFleet", "writeRelabels"},
 	"ManagedFleets":                 {"managedFleetsPass", "stepManagedBox", "cleanupManagedBox"},
+	"ManagedOrphanSweep":            {"RunManagedOrphanSweep", "managedSweepInputs", "managedSweepStamp", "noteManagedLostFromSweep"},
 	"LinkSync":                      {"linkSyncPass", "syncLinkChannel"},
 	"StartMediaPass":                {"mediaPass"},
 }

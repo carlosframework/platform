@@ -205,6 +205,15 @@ func TestTunnelRegistrationRecheckAndPublishShareOneLock(t *testing.T) {
 	if !(slock < replace && replace < sunlock) {
 		t.Fatalf("swapAuth replaces h.dynamicAuth (statement %d) outside its h.mu hold (Lock at %d, Unlock at %d)", replace, slock, sunlock)
 	}
+	replaceHeld := -1
+	for i, s := range sb {
+		if as, ok := s.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && as.Tok == token.ASSIGN && selChain(as.Lhs[0]) == "h.held" {
+			replaceHeld = i
+		}
+	}
+	if !(slock < replaceHeld && replaceHeld < sunlock) {
+		t.Fatalf("swapAuth replaces h.held (statement %d) outside the hold that replaces h.dynamicAuth (Lock at %d, Unlock at %d)", replaceHeld, slock, sunlock)
+	}
 	if !(slock < readOld && readOld < sunlock) {
 		t.Fatalf("swapAuth reads the old h.dynamicAuth (statement %d) outside the hold that replaces it (Lock at %d, Unlock at %d)", readOld, slock, sunlock)
 	}
@@ -215,7 +224,9 @@ func TestTunnelRegistrationRecheckAndPublishShareOneLock(t *testing.T) {
 				return true
 			}
 			for _, l := range as.Lhs {
-				if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "dynamicAuth" && name != "(*TunnelHub).swapAuth" {
+				// held (2c-lite Task 1) goes in with the credentials, in the
+				// same hold, and nowhere else.
+				if sel, ok := l.(*ast.SelectorExpr); ok && (sel.Sel.Name == "dynamicAuth" || sel.Sel.Name == "held") && name != "(*TunnelHub).swapAuth" {
 					t.Errorf("%s assigns %s at %s; only swapAuth may, under h.mu", name, selChain(sel), fset.Position(l.Pos()))
 				}
 			}

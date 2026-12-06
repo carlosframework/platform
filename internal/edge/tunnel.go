@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -134,6 +135,12 @@ type TunnelHub struct {
 	// is always true for a dynamic name — ValidTunnelName-checked static
 	// names never contain "/".
 	dynamicAuth map[string]string
+	// held is the set of managed fleet channels the unlabelled fallback
+	// never picks (registry.FleetChannelsHeld: joining and being removed),
+	// name -> draining_since. Guarded by mu and installed with dynamicAuth
+	// in one critical section (SetFleetAuth), so a joining box's new
+	// credential and its held mark become visible in the same instant.
+	held map[string]int64
 	// upgradeCap is the most upgraded streams one channel connection may
 	// carry at once: tunnelUpgradeCap, set by NewTunnelHub, so a test can
 	// lower it on its own hub.
@@ -551,8 +558,35 @@ func (h *TunnelHub) verifyLinkLocked(name, token string) (linkID string, ok bool
 // captured under the same lock as the swap and closed as that connection,
 // not by name, so a home that redials with the new token in the gap keeps
 // its fresh connection. A link that leaves the set is closed the same way.
+//
+// SetDynamicAuth keeps the current held set; Reload installs both with
+// SetFleetAuth.
 func (h *TunnelHub) SetDynamicAuth(auth map[string]string) {
-	h.swapAuth(func(map[string]string) map[string]string { return auth })
+	h.swapAuth(func(_ map[string]string, held map[string]int64) (map[string]string, map[string]int64) {
+		return auth, held
+	})
+}
+
+// SetFleetAuth is SetDynamicAuth that also replaces the held set (managed
+// fleets 2c-lite Task 1: registry.FleetChannelsHeld, channel ->
+// draining_since) in the same critical section as the credential set, so
+// no request can pick a joining box between its credential and its held
+// mark (Astra r1 #4). The held set is in before any removed channel is
+// closed, so a slow close does not delay it.
+func (h *TunnelHub) SetFleetAuth(auth map[string]string, held map[string]int64) {
+	next := make(map[string]int64, len(held))
+	maps.Copy(next, held)
+	h.swapAuth(func(map[string]string, map[string]int64) (map[string]string, map[string]int64) {
+		return auth, next
+	})
+}
+
+// isHeld reports whether name is in the held set.
+func (h *TunnelHub) isHeld(name string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, held := h.held[name]
+	return held
 }
 
 // SetLinkAuth replaces only the link half of the credential set with links
@@ -566,7 +600,7 @@ func (h *TunnelHub) SetDynamicAuth(auth map[string]string) {
 // connected, and served, until the next reload that completed). A name in
 // links that is not a well-formed link channel name is ignored.
 func (h *TunnelHub) SetLinkAuth(links map[string]string) {
-	h.swapAuth(func(old map[string]string) map[string]string {
+	h.swapAuth(func(old map[string]string, held map[string]int64) (map[string]string, map[string]int64) {
 		next := make(map[string]string, len(old)+len(links))
 		for name, hash := range old {
 			if _, isLink := registry.LinkOfChannel(name); !isLink {
@@ -578,15 +612,16 @@ func (h *TunnelHub) SetLinkAuth(links map[string]string) {
 				next[name] = hash
 			}
 		}
-		return next
+		return next, held
 	})
 }
 
-// swapAuth replaces the credential set with next(old), under h.mu, and
-// then closes what the replacement revoked: each fleet name that left the
-// set (CloseChannel), and each link connection live at the swap whose hash
-// changed or went (closeConn on that connection).
-func (h *TunnelHub) swapAuth(next func(old map[string]string) map[string]string) {
+// swapAuth replaces the credential set and the held set with next(old
+// credentials, old held set), under h.mu, and then closes what the
+// replacement revoked: each fleet name that left the set (CloseChannel),
+// and each link connection live at the swap whose hash changed or went
+// (closeConn on that connection).
+func (h *TunnelHub) swapAuth(next func(old map[string]string, held map[string]int64) (map[string]string, map[string]int64)) {
 	type captured struct {
 		name string
 		tc   *tunnelConn
@@ -594,8 +629,9 @@ func (h *TunnelHub) swapAuth(next func(old map[string]string) map[string]string)
 	var links []captured
 	h.mu.Lock()
 	old := h.dynamicAuth
-	auth := next(old)
+	auth, held := next(old, h.held)
 	h.dynamicAuth = auth
+	h.held = held
 	for name, oldHash := range old {
 		if _, isLink := registry.LinkOfChannel(name); !isLink {
 			continue
@@ -714,6 +750,35 @@ func (h *TunnelHub) ConnectedOfFleet(fleet string) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// firstUnheldOfFleet is fleetChannelFor's fallback (managed fleets 2c-lite
+// Task 1): the first, in ConnectedOfFleet's sorted order, of fleet's
+// connected channels that can take a new stream (not ended, not draining:
+// tunnelConnLost) and is not held, or "". The connections and the held set
+// are read under one lock, so no reload lands between the two reads.
+func (h *TunnelHub) firstUnheldOfFleet(fleet string) string {
+	if fleet == "" || strings.Contains(fleet, ":") {
+		return ""
+	}
+	prefix := fleet + "/"
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var names []string
+	for name := range h.conns {
+		if _, isLink := registry.LinkOfChannel(name); isLink || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if _, held := h.held[name]; held || tunnelConnLost(h.conns[name]) {
+			continue
+		}
+		return name
+	}
+	return ""
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

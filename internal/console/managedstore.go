@@ -64,6 +64,15 @@ type managedBox struct {
 	BootDiagnosed   bool   `json:"boot_diagnosed,omitempty"`
 	BootRead        bool   `json:"boot_read,omitempty"`
 	BootBreadcrumbs string `json:"boot_breadcrumbs,omitempty"`
+	// Removal is the box's removal stamp and Lost its loss stamp (managed
+	// fleets 2c-lite, managedremove.go). Pointers, so a row without one
+	// keeps its exact bytes and SQL can test for the key.
+	Removal *managedRemoval `json:"removal,omitempty"`
+	Lost    *managedLost    `json:"lost,omitempty"`
+	// LaunchReason is the fixed provider-neutral reason a first dispatch
+	// was rejected (compute.LaunchRejectionReason); set only with that
+	// terminated state, never provider text.
+	LaunchReason compute.LaunchReason `json:"launch_reason,omitempty"`
 }
 
 type managedRequest struct {
@@ -110,6 +119,11 @@ func (s *Store) migrateManaged() error {
 		// Every key ID ever delivered to a box. Rows are never removed: a
 		// box may still hold any of them.
 		`CREATE TABLE IF NOT EXISTS managed_fleet_delivered_keys (fleet TEXT NOT NULL, account TEXT NOT NULL, key_id TEXT NOT NULL, UNIQUE(fleet,account,key_id))`,
+		// The orphan sweep's last start (managed fleets 2c-lite branch
+		// review r1), unix nanoseconds: the worker schedules its first sweep
+		// from it. Sweep bookkeeping only; no box, fleet or app.
+		`CREATE TABLE IF NOT EXISTS managed_sweep_state (id INTEGER PRIMARY KEY CHECK(id = 1), last_run INTEGER NOT NULL DEFAULT 0)`,
+		`INSERT INTO managed_sweep_state(id) VALUES(1) ON CONFLICT(id) DO NOTHING`,
 	} {
 		if _, e := s.db.Exec(q); e != nil {
 			return e
@@ -119,6 +133,17 @@ func (s *Store) migrateManaged() error {
 		`ALTER TABLE managed_boxes ADD COLUMN enrol_used_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE managed_fleet_storage ADD COLUMN credential_state TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE managed_fleet_storage ADD COLUMN credential_reason TEXT NOT NULL DEFAULT ''`,
+		// The fleet-removal gate (managed fleets 2c-lite Task 6): set by
+		// carlos fleets remove before it reads placed apps, refused by every
+		// placement write in its own UPDATE, cleared by the worker with the
+		// fleet's last live box.
+		`ALTER TABLE managed_fleet_storage ADD COLUMN removing INTEGER NOT NULL DEFAULT 0`,
+		// The gate's accepted state (branch review r2, Paul 2026-11-30): set
+		// by carlos fleets remove before it touches any box, cleared only
+		// with the gate by the write that terminates the fleet's last live
+		// box. A gate not accepted is provisional: a refusing request
+		// clears it.
+		`ALTER TABLE managed_fleet_storage ADD COLUMN removal_accepted INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, e := s.db.Exec(q); e != nil && !strings.Contains(e.Error(), "duplicate column name") {
 			return e
@@ -312,7 +337,10 @@ func managedAlias(ctx context.Context, c *sql.Conn, r managedRequest, id string)
 }
 func managedAllocate(ctx context.Context, c *sql.Conn, op managedOp, snap managedConfigSnapshot, deployment string, now time.Time, enrolHash func(string) (string, error), labels []string) ([]managedBox, error) {
 	var total, owned int
-	if e := c.QueryRowContext(ctx, `SELECT count(*),count(CASE WHEN account=? THEN 1 END) FROM managed_boxes WHERE state!='terminated'`, op.Account).Scan(&total, &owned); e != nil {
+	// A box whose loss is confirmed no longer counts: its machine is
+	// proven gone, so a fleet with no surviving box can add one at its
+	// limit (managed fleets 2c-lite Task 7). An unconfirmed one still does.
+	if e := c.QueryRowContext(ctx, `SELECT count(*),count(CASE WHEN account=? THEN 1 END) FROM managed_boxes WHERE state!='terminated' AND json_extract(launch,'$.lost.confirmed_at') IS NULL`, op.Account).Scan(&total, &owned); e != nil {
 		return nil, e
 	}
 	limit := snap.Config.AccountLimit
@@ -321,6 +349,15 @@ func managedAllocate(ctx context.Context, c *sql.Conn, op managedOp, snap manage
 	}
 	if op.Requested <= 0 || total > snap.Config.Ceiling || op.Requested > snap.Config.Ceiling-total || owned > limit || op.Requested > limit-owned {
 		return nil, managedRefusal(409, "managed fleet box limit exceeded", "")
+	}
+	// No box is added to a fleet being removed (C53), in the caller's
+	// transaction, so the door's gate and this read are ordered.
+	var removing bool
+	if e := c.QueryRowContext(ctx, `SELECT removing FROM managed_fleet_storage WHERE fleet=?`, op.Fleet).Scan(&removing); e != nil && e != sql.ErrNoRows {
+		return nil, e
+	}
+	if removing {
+		return nil, managedRefusal(409, fmt.Sprintf(msgManagedFleetRemoving, op.Fleet, op.Fleet), "")
 	}
 	old, e := managedLoadBoxes(ctx, c, `WHERE fleet=?`, op.Fleet)
 	if e != nil {
@@ -381,7 +418,9 @@ func managedAllocate(ctx context.Context, c *sql.Conn, op managedOp, snap manage
 }
 
 func (s *Store) ManagedWork(ctx context.Context) ([]managedOp, []managedBox, error) {
-	return s.managedRead(ctx, `WHERE state='open'`, nil, `WHERE state NOT IN ('ready','terminated') OR (state='ready' AND json_extract(launch,'$.drain_clear_completed') IS NOT 1)`, nil)
+	// A ready box with a loss stamp is work whatever its removal, except
+	// one whose machine was not found: it waits for an operator.
+	return s.managedRead(ctx, `WHERE state='open'`, nil, `WHERE state NOT IN ('ready','terminated') OR (state='ready' AND json_extract(launch,'$.drain_clear_completed') IS NOT 1) OR (state='ready' AND json_extract(launch,'$.removal') IS NOT NULL AND json_extract(launch,'$.removal.stopped') IS NULL) OR (state='ready' AND json_extract(launch,'$.lost') IS NOT NULL AND (json_extract(launch,'$.lost.evidence') IS NOT 'not_found' OR json_extract(launch,'$.lost.confirmed_at') IS NOT NULL))`, nil)
 }
 func (s *Store) ManagedFleet(ctx context.Context, account, fleet string) ([]managedOp, []managedBox, error) {
 	return s.managedRead(ctx, `WHERE account=? AND fleet=?`, []any{account, fleet}, `WHERE account=? AND fleet=?`, []any{account, fleet})
@@ -449,6 +488,12 @@ func (s *Store) AdvanceManagedBox(ctx context.Context, before, after managedBox)
 	if (!after.TerminateAttemptedAt.IsZero() || !after.TerminateSentAt.IsZero()) && after.CloudID == "" {
 		return false, errors.New("managed termination requires cloud identity")
 	}
+	if e := managedRemovalGuard(before, after, managedCASClock(ctx)); e != nil {
+		return false, e
+	}
+	if e := managedLostGuard(before, after); e != nil {
+		return false, e
+	}
 	resolvedPublication := before.State == "publishing" && before.LastError == "uncertain" && (after.State == "ready" || after.State == "failed")
 	if before.LastError != "" && !resolvedPublication {
 		after.LastError = before.LastError
@@ -457,12 +502,132 @@ func (s *Store) AdvanceManagedBox(ctx context.Context, before, after managedBox)
 	if e != nil {
 		return false, e
 	}
-	result, e := s.db.ExecContext(ctx, `UPDATE managed_boxes SET state=?,cloud_id=?,launch=?,enrol_used_at=? WHERE fleet=? AND label=? AND op_id=? AND state=? AND client_token=? AND cloud_id=? AND launch=? AND enrol_used_at=?`, after.State, after.CloudID, data, managedUsedStamp(after.EnrolUsedAt), before.Fleet, before.Label, before.OpID, before.State, before.ClientToken, before.CloudID, []byte(before.storedLaunch), managedUsedStamp(before.EnrolUsedAt))
-	if e != nil {
-		return false, e
+	const update = `UPDATE managed_boxes SET state=?,cloud_id=?,launch=?,enrol_used_at=? WHERE fleet=? AND label=? AND op_id=? AND state=? AND client_token=? AND cloud_id=? AND launch=? AND enrol_used_at=?`
+	args := []any{after.State, after.CloudID, data, managedUsedStamp(after.EnrolUsedAt), before.Fleet, before.Label, before.OpID, before.State, before.ClientToken, before.CloudID, []byte(before.storedLaunch), managedUsedStamp(before.EnrolUsedAt)}
+	if after.State != "terminated" || before.State == "terminated" {
+		result, e := s.db.ExecContext(ctx, update, args...)
+		if e != nil {
+			return false, e
+		}
+		n, e := result.RowsAffected()
+		return n == 1, e
 	}
-	n, e := result.RowsAffected()
-	return n == 1, e
+	// The write that terminates a box also clears its fleet's removal gate
+	// when no other box of the fleet is live, in one transaction: a crash
+	// between two writes would leave placement refused for good.
+	var ok bool
+	e = s.managedTransaction(ctx, func(c *sql.Conn) error {
+		result, e := c.ExecContext(ctx, update, args...)
+		if e != nil {
+			return e
+		}
+		if n, e := result.RowsAffected(); e != nil || n != 1 {
+			return e
+		}
+		if managedGateClearHook != nil {
+			if e = managedGateClearHook(); e != nil {
+				return e
+			}
+		}
+		if _, e = c.ExecContext(ctx, `UPDATE managed_fleet_storage SET removing=0,removal_accepted=0 WHERE fleet=? AND removing=1 AND NOT EXISTS (SELECT 1 FROM managed_boxes WHERE fleet=? AND state!='terminated')`, before.Fleet, before.Fleet); e != nil {
+			return e
+		}
+		ok = true
+		return nil
+	})
+	return ok && e == nil, e
+}
+
+// managedGateClearHook runs inside a terminating write's transaction,
+// between the box's write and the gate clear; an error rolls both back.
+// Test-only (TestManagedFleetRemoveGateClearAtomic); nil in production.
+var managedGateClearHook func() error
+
+// errManagedFleetRemoving answers a placement write refused because its
+// target fleet is being removed.
+var errManagedFleetRemoving = errors.New("managed fleet is being removed")
+
+// SetManagedFleetRemoving sets (on) or clears fleet's removal gate in one
+// CAS; changed reports whether this call flipped it. A gate it sets is
+// provisional (not accepted). Production only sets it; the clears are
+// ClearProvisionalManagedFleetRemoval and the last box's terminating write.
+func (s *Store) SetManagedFleetRemoving(ctx context.Context, fleet string, on bool) (changed bool, err error) {
+	result, err := s.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET removing=?,removal_accepted=0 WHERE fleet=? AND removing=?`, on, fleet, !on)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// AcceptManagedFleetRemoval records that fleet's removal was accepted: the
+// set gate becomes one that only the last box's terminating write clears.
+// It fails unless the gate is set.
+func (s *Store) AcceptManagedFleetRemoval(ctx context.Context, fleet string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET removal_accepted=1 WHERE fleet=? AND removing=1`, fleet)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(errors.New("managed fleet removal: the gate is not set"), err)
+	}
+	return nil
+}
+
+// ClearProvisionalManagedFleetRemoval clears fleet's gate only while it
+// is provisional (set, never accepted), in one CAS that reads nothing
+// first; an accepted gate is left as it is.
+func (s *Store) ClearProvisionalManagedFleetRemoval(ctx context.Context, fleet string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET removing=0 WHERE fleet=? AND removing=1 AND removal_accepted=0`, fleet)
+	return err
+}
+
+// ManagedFleetRemovalAccepted reads whether fleet's gate is accepted.
+func (s *Store) ManagedFleetRemovalAccepted(ctx context.Context, fleet string) (bool, error) {
+	var on bool
+	err := s.db.QueryRowContext(ctx, `SELECT removal_accepted FROM managed_fleet_storage WHERE fleet=?`, fleet).Scan(&on)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return on, err
+}
+
+// ManagedOrphanSweepLastRun is the orphan sweep's last recorded start;
+// zero when it never ran.
+func (s *Store) ManagedOrphanSweepLastRun(ctx context.Context) (time.Time, error) {
+	var ns int64
+	err := s.db.QueryRowContext(ctx, `SELECT last_run FROM managed_sweep_state WHERE id=1`).Scan(&ns)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && ns == 0 {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(0, ns).UTC(), nil
+}
+
+// SetManagedOrphanSweepLastRun records a sweep's start; a write that
+// changes no row fails.
+func (s *Store) SetManagedOrphanSweepLastRun(ctx context.Context, at time.Time) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE managed_sweep_state SET last_run=? WHERE id=1`, at.UnixNano())
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(errors.New("managed orphan sweep: no sweep state row"), err)
+	}
+	return nil
+}
+
+// ManagedFleetRemoving reads fleet's removal gate; a fleet with no storage
+// row has none.
+func (s *Store) ManagedFleetRemoving(ctx context.Context, fleet string) (bool, error) {
+	var on bool
+	err := s.db.QueryRowContext(ctx, `SELECT removing FROM managed_fleet_storage WHERE fleet=?`, fleet).Scan(&on)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return on, err
 }
 func (s *Store) FinishManagedOp(ctx context.Context, id string, now time.Time) error {
 	return s.managedTransaction(ctx, func(c *sql.Conn) error {
@@ -473,8 +638,15 @@ func (s *Store) FinishManagedOp(ctx context.Context, id string, now time.Time) e
 		if len(boxes) == 0 {
 			return nil
 		}
-		ready := 0
+		// A removed box is neither ready nor failed: a member's removal is
+		// not a provisioning failure, and an op whose every box was removed
+		// closes done.
+		ready, kept := 0, 0
 		for _, b := range boxes {
+			if b.Removal != nil {
+				continue
+			}
+			kept++
 			switch b.State {
 			case "ready":
 				if !b.DrainClearCompleted {
@@ -491,10 +663,10 @@ func (s *Store) FinishManagedOp(ctx context.Context, id string, now time.Time) e
 			}
 		}
 		state, reason := "done", ""
-		if ready == 0 {
+		if ready == 0 && kept > 0 {
 			state = "failed"
 			reason = "managed_provisioning_failed"
-		} else if ready < len(boxes) {
+		} else if ready < kept {
 			reason = "managed_partial_failure"
 		}
 		// A transient preparation error cannot outlive prepared storage.

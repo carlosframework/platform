@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
@@ -1712,6 +1713,174 @@ func TestRelabelMovesBumpTheSerial(t *testing.T) {
 		}
 		if got := serialOf(t, fx); got <= before {
 			t.Fatalf("a move under a cancelled context left the serial at %d (before %d)", got, before)
+		}
+	})
+}
+
+// TestDrainBoxHeldUnchanged: drainBox is drainBoxHeld under the fleet's
+// lock (the drain tests above run through it), and a re-drain answers the
+// first drain start rather than its own time.
+func TestDrainBoxHeldUnchanged(t *testing.T) {
+	fx, _, reg := fleetBoxWorld(t, "code-rl-held", "pi-1", "pi-2")
+	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetBoxLabelFloor)
+	first := time.Now()
+	unlock := fx.srv.lockFleet("pi")
+	stuck, since, err := fx.srv.drainBoxHeld(context.Background(), "pi", "pi-1", first)
+	unlock()
+	if err != nil || len(stuck) != 0 || since != first.UnixNano() || boxRow(t, reg, "pi-1").DrainingSince != since {
+		t.Fatalf("first drain: %v %v %d", stuck, err, since)
+	}
+	unlock = fx.srv.lockFleet("pi")
+	_, again, err := fx.srv.drainBoxHeld(context.Background(), "pi", "pi-1", first.Add(time.Hour))
+	unlock()
+	if err != nil || again != since || boxRow(t, reg, "pi-1").DrainingSince != since {
+		t.Fatalf("re-drain answered %d, want the first start %d (%v)", again, since, err)
+	}
+	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); err != nil || boxRow(t, reg, "pi-1").DrainingSince != since {
+		t.Fatalf("drainBox: %v", err)
+	}
+}
+
+// TestManagedLostSuspicion is the relabel pass's half of lost-box
+// confirmation (managed fleets 2c-lite Task 7): a managed ready box silent
+// past fleetBoxLostAfter in a heartbeat listing read whole is stamped
+// lost and the worker woken; nothing else is.
+func TestManagedLostSuspicion(t *testing.T) {
+	ctx := context.Background()
+	generation := func(s *Server) uint64 {
+		s.managedWorker.mu.Lock()
+		defer s.managedWorker.mu.Unlock()
+		return s.managedWorker.generation
+	}
+	fresh := func(g *lostRig, at time.Time, labels ...string) {
+		for _, l := range labels {
+			g.beat(l, at)
+		}
+	}
+	t.Run("three boxes", func(t *testing.T) {
+		g := newLostRig(t, 3)
+		T := g.t0
+		fresh(g, T.Add(19*time.Minute), "box-1", "box-3")
+		g.relabel(T.Add(19 * time.Minute))
+		if g.box("box-2").Lost != nil {
+			t.Fatal("stamped at 19 minutes")
+		}
+		gen := generation(g.s)
+		fresh(g, T.Add(21*time.Minute), "box-1", "box-3")
+		g.relabel(T.Add(21 * time.Minute))
+		b := g.box("box-2")
+		if b.Lost == nil || !b.Lost.Since.Equal(T.Add(21*time.Minute)) || !b.Lost.LastSeen.Equal(T) || !b.NextCleanupAt.IsZero() || generation(g.s) == gen {
+			t.Fatalf("21 minutes: %+v next %s", b.Lost, b.NextCleanupAt)
+		}
+		if g.box("box-1").Lost != nil || g.box("box-3").Lost != nil {
+			t.Fatal("a reporting box was stamped")
+		}
+		if g.lookups() != 0 {
+			t.Fatal("the relabel pass looked a machine up")
+		}
+		fresh(g, T.Add(22*time.Minute), "box-1", "box-2", "box-3")
+		g.relabel(T.Add(22 * time.Minute))
+		if g.box("box-2").Lost != nil {
+			t.Fatal("a fresh heartbeat did not clear the suspicion")
+		}
+	})
+	t.Run("listing incomplete", func(t *testing.T) {
+		g := newLostRig(t, 3)
+		T := g.t0
+		fresh(g, T.Add(21*time.Minute), "box-1", "box-3")
+		g.st.failList = "fleets/shop/status/"
+		g.relabel(T.Add(21 * time.Minute))
+		if g.box("box-2").Lost != nil {
+			t.Fatal("stamped from a listing that was not whole")
+		}
+	})
+	t.Run("one box", func(t *testing.T) {
+		g := newLostRig(t, 1)
+		g.relabel(g.t0.Add(21 * time.Minute))
+		if g.box("box-1").Lost != nil {
+			t.Fatal("a one-box fleet was stamped from no listing")
+		}
+		g.st.mu.Lock()
+		lists := g.st.lists["fleets/shop/status/boxes/"]
+		g.st.mu.Unlock()
+		if lists != 0 {
+			t.Fatalf("a one-box fleet's heartbeats were listed %d times", lists)
+		}
+	})
+	t.Run("removals", func(t *testing.T) {
+		g := newLostRig(t, 3)
+		T := g.t0
+		for _, label := range []string{"box-2", "box-3"} {
+			d := T.UnixNano()
+			if _, err := g.reg.SetFleetBoxDraining("shop", label, d); err != nil {
+				t.Fatal(err)
+			}
+			unlock := g.s.lockFleet("shop")
+			err := g.s.beginManagedRemovalHeld(ctx, g.box(label), managedRemovalMember, "member@example.com", d, T)
+			if err == nil && label == "box-3" {
+				err = g.s.stopManagedRemoval(ctx, g.box(label), managedStopNoReport, T.Add(15*time.Minute))
+			}
+			unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		fresh(g, T.Add(21*time.Minute), "box-1")
+		g.relabel(T.Add(21 * time.Minute))
+		if g.box("box-2").Lost != nil {
+			t.Fatal("a box with an active removal was stamped")
+		}
+		if l := g.box("box-3").Lost; l == nil || !l.LastSeen.Equal(T) {
+			t.Fatal("a silent box whose removal stopped (draining) was not stamped", l)
+		}
+	})
+	t.Run("confirmed is never cleared", func(t *testing.T) {
+		g := newLostRig(t, 2)
+		T := g.t0
+		fresh(g, T.Add(21*time.Minute), "box-1")
+		g.relabel(T.Add(21 * time.Minute))
+		g.kill("box-2")
+		g.pass(T.Add(21 * time.Minute))
+		confirmed := g.box("box-2").Lost
+		if confirmed == nil || confirmed.ConfirmedAt.IsZero() {
+			t.Fatal("fixture: not confirmed", confirmed)
+		}
+		fresh(g, T.Add(22*time.Minute), "box-1", "box-2")
+		g.relabel(T.Add(22 * time.Minute))
+		if l := g.box("box-2").Lost; l == nil || !l.ConfirmedAt.Equal(confirmed.ConfirmedAt) {
+			t.Fatal("a confirmed loss was cleared", l)
+		}
+	})
+	t.Run("BYO fleet", func(t *testing.T) {
+		g := newLostRig(t, 2)
+		T := g.t0
+		if _, err := g.reg.CreateFleet(registry.Fleet{Name: "byo", Account: "abc", Bucket: "byo-bucket"}); err != nil {
+			t.Fatal(err)
+		}
+		for i, label := range []string{"byo-1", "byo-2"} {
+			if err := g.reg.AddFleetBox(registry.FleetBox{Fleet: "byo", Label: label, TokenHash: strings.Repeat("b", 63) + fmt.Sprint(i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fresh(g, T.Add(21*time.Minute), "box-1", "box-2")
+		reads := &countUpdates{sqlHandle: g.s.store.db, managed: true}
+		g.s.store.db = reads
+		g.relabel(T.Add(21 * time.Minute))
+		g.s.store.db = reads.sqlHandle
+		if reads.reads != 1 || reads.n != 0 {
+			t.Fatalf("relabel pass: %d managed reads, %d writes (want 1 read, for shop only)", reads.reads, reads.n)
+		}
+	})
+	t.Run("host claim", func(t *testing.T) {
+		g := newLostRig(t, 3)
+		g.s.cfg.HostClaim = true
+		if err := g.s.RunFleetRelabelPass(ctx, g.t0.Add(21*time.Minute)); !errors.Is(err, errFleetRelabelHostClaim) {
+			t.Fatal(err)
+		}
+		v := fleetView{Boxes: []fleetBoxView{{Label: "box-2"}}, HeartbeatsWhole: true}
+		g.s.noteManagedLost(ctx, "shop", v, g.t0.Add(21*time.Minute))
+		if g.box("box-2").Lost != nil {
+			t.Fatal("stamped on a host-claim console")
 		}
 	})
 }

@@ -227,6 +227,66 @@ func TestFleetChannelAuthOmitsDetachedBoxes(t *testing.T) {
 	}
 }
 
+// TestRegistryFleetChannelsHeld (managed fleets 2c-lite Task 1): held are
+// the active, draining boxes of managed fleets only (joining and member
+// drained), each with its own draining_since; an active undrained box, a
+// detached one and a BYO fleet's drained box are not held. The remote
+// child answers the same map; an empty registry is an empty map.
+func TestRegistryFleetChannelsHeld(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "remote"}[remote], func(t *testing.T) {
+			var r *Registry
+			if remote {
+				r, _ = remoteTestRegistry(t)
+			} else {
+				r = openTestRegistry(t)
+			}
+			if held, err := r.FleetChannelsHeld(); err != nil || held == nil || len(held) != 0 {
+				t.Fatalf("empty registry: %v %v", held, err)
+			}
+			if ok, err := r.CreateFleet(Fleet{Name: "shop", Account: "owner", Managed: true}); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			hash := func(c string) string { return strings.Repeat(c, 64) }
+			if err := r.AddFleetBox(FleetBox{Fleet: "shop", Label: "box-1", TokenHash: hash("1"), Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.AddManagedFleetBox(FleetBox{Fleet: "shop", Label: "box-2", TokenHash: hash("2")}, 2000); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.AddFleetBox(FleetBox{Fleet: "shop", Label: "box-3", TokenHash: hash("3"), Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.SetFleetBoxDraining("shop", "box-3", 3000); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.AddManagedFleetBox(FleetBox{Fleet: "shop", Label: "box-4", TokenHash: hash("4")}, 4000); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.SetFleetBoxStatus("shop", "box-4", "detached"); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.UpsertFleet(Fleet{Name: "own", Account: "owner", Bucket: "own-data"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.AddFleetBox(FleetBox{Fleet: "own", Label: "pi-1", TokenHash: hash("5"), Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.SetFleetBoxDraining("own", "pi-1", 5000); err != nil {
+				t.Fatal(err)
+			}
+			held, err := r.FleetChannelsHeld()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]int64{"shop/box-2": 2000, "shop/box-3": 3000}
+			if len(held) != len(want) || held["shop/box-2"] != 2000 || held["shop/box-3"] != 3000 {
+				t.Fatalf("held = %v, want %v", held, want)
+			}
+		})
+	}
+}
+
 func TestSetFleetBoxTokenMissingRowErrors(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.SetFleetBoxToken("acme", "nope", tokenHashA); err == nil {

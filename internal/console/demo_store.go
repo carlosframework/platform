@@ -307,8 +307,17 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 	if !created {
 		return zero, ErrDemoNameTaken
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE apps SET demo_id=?, placement=? WHERE account_id=? AND app=?`, in.Identity.ID, "fleet/"+in.Fleet, in.AccountID, in.Identity.App); err != nil {
+	// A demo fleet being removed is refused in the UPDATE (managed fleets
+	// 2c-lite Task 6); the reservation then fails whole.
+	placed, err := tx.ExecContext(ctx, `UPDATE apps SET demo_id=?, placement=? WHERE account_id=? AND app=?
+AND NOT EXISTS (SELECT 1 FROM managed_fleet_storage WHERE removing=1 AND 'fleet/'||fleet=?)`, in.Identity.ID, "fleet/"+in.Fleet, in.AccountID, in.Identity.App, "fleet/"+in.Fleet)
+	if err != nil {
 		return zero, err
+	}
+	if n, err := placed.RowsAffected(); err != nil {
+		return zero, err
+	} else if n != 1 {
+		return zero, errManagedFleetRemoving
 	}
 	client := strings.ToValidUTF8(strings.TrimSpace(in.Client), "")
 	if len(client) > 100 {

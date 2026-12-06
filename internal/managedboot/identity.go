@@ -17,6 +17,12 @@ const (
 	// AdmittedMarker is written once by root's verified admission and never
 	// removed. Every workload unit is conditioned on it.
 	AdmittedMarker = RootAdmissionDir + "/admitted"
+	// HoldPath is root's verified hold record and HeldMarker its commit
+	// point (managed fleets 2c-lite, rule 21): written once by root's
+	// verified hold commit and never removed. Every workload unit is
+	// conditioned on HeldMarker's absence.
+	HoldPath   = RootAdmissionDir + "/hold.json"
+	HeldMarker = RootAdmissionDir + "/held"
 	// KeyStatusPath is the fleet secrets key's status, root 0644 (Task 4).
 	KeyStatusPath = "/etc/carlos/managed-key-status.json"
 )

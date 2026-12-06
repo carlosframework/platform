@@ -16,6 +16,12 @@ import (
 
 // managedApplyFixture is the system apply fixture on a managed fake root
 // whose etc directory is <root>/etc, with a staged target build.
+//
+// It stubs managedIdentityAt only (the per-call seam the unit gate reads).
+// Root's group-marker decision has its own cached seam,
+// loadRootManagedIdentity, which stays at "/" (BYO in tests) and never
+// sees this root; a test that also needs that decision points it here with
+// rootManagedLoaderAt and lays out a real identity file.
 func managedApplyFixture(t *testing.T, staged ...string) (*applyFixture, string, string) {
 	t.Helper()
 	f := newApplyFixture(t, "stable", "v1.0.0")
@@ -69,7 +75,7 @@ func TestManagedPublicationGated(t *testing.T) {
 			t.Fatal("a maintenance unit was gated")
 		}
 		tree := unitTree{root: root}
-		if c := tree.list(t, "carlos-future-worker@x.service", "[Unit]", "ConditionPathExists"); len(c) == 0 || c[len(c)-1] != managedboot.AdmittedMarker {
+		if c := tree.list(t, "carlos-future-worker@x.service", "[Unit]", "ConditionPathExists"); !admissionLast(c) {
 			t.Fatalf("instance of the new template: %v", c)
 		}
 	})
