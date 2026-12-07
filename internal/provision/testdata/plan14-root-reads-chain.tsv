@@ -359,3 +359,4 @@ plan14-root-reads-prebind-from-disk.tsv	21f4370a9d55fd3221eede0d030240190692e568
 plan14-root-reads-replica-resend.tsv	21f4370a9d55fd3221eede0d030240190692e568441c9ba1d176ea54e430b4f6
 plan14-root-reads-ha-gens-crash-takeover-1765.tsv	d83238c2b7a38c48665a6efb7bed7f19e3433ead32328d45df58fd470d0b187a
 plan14-root-reads-ha-gens-eligible-placement-1767.tsv	0ff0045520d3e60e561ac4864bf290de4c66c8f01167d4535b2ef2385c524f14
+plan14-root-reads-ha-gens-plan-floor-1762.tsv	abc872016354cc425067b5738b131e9844192315ae2ffda2c168d43d99fa7cab

@@ -137,6 +137,20 @@ func (e *Engine) Plan(ctx context.Context, iid, sha string) (ok bool, err error)
 			}
 		}
 	}
+	// #1762: what the roll refuses for the candidate's release, where the
+	// roll's floor step maps it through the signed pointers (a release
+	// key, and ha_floor, data_bucket and data_prefix set): below
+	// generations_floor, below min_release, or an artifact the pointers
+	// cannot map. A generations_floor the floor step cannot read is its
+	// floor_config refusal. Elsewhere plan maps nothing, as the floor step
+	// does, and prepare checks the release the member reports.
+	floorRead := e.c.HAFloor != nil && e.c.DataBucket != nil && e.c.DataPrefix != nil
+	if e.c.GenerationsFloor != nil {
+		check(require(floorRead, "floor_config"))
+	}
+	if SHA.MatchString(sha) && floorRead && e.c.ReleasePublicKey != nil {
+		check(func() error { return e.planReleaseFloors(ctx, sha) })
+	}
 	if refusals == nil {
 		refusals = []any{}
 	}
@@ -154,4 +168,21 @@ func (e *Engine) Plan(ctx context.Context, iid, sha string) (ok bool, err error)
 	e.say("plan", Text("sequence"))
 	e.say("journal", j.Path())
 	return len(refusals) == 0, nil
+}
+
+// planReleaseFloors is Plan's check of the candidate's release against
+// generations_floor and min_release (#1762), mapped as the floor step maps
+// it: a refusal, or nil.
+func (e *Engine) planReleaseFloors(ctx context.Context, sha string) error {
+	version, err := e.releaseForSHA(ctx, sha)
+	if err != nil {
+		return err
+	}
+	if g := e.c.GenerationsFloor; g != nil && belowFloor(version, *g) {
+		return refuse("floor_generations_version", "release", version)
+	}
+	if belowFloor(version, e.c.MinRelease) {
+		return refuse("release_floor")
+	}
+	return nil
 }

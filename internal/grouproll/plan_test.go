@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -350,4 +351,75 @@ func TestPlanJournalsEveryCall(t *testing.T) {
 		g["healthy"].(map[string]any)[fakeIID] != true || len(g["targets"].([]any)) != 2 {
 		t.Fatalf("snapshot group = %v", g)
 	}
+}
+
+// #1762: plan reports what the roll refuses for the candidate's release:
+// below generations_floor (floor_generations_version, before min_release,
+// as prepare orders them) or below min_release (release_floor), mapped
+// through the signed pointers as the floor step maps it.
+func TestPlanReportsTheReleaseFloors(t *testing.T) {
+	for _, c := range []struct {
+		name, release, min string
+		want               []string
+	}{
+		{"below both", "v0.38.0", "v0.39.0", []string{Text("floor_generations_version", "release", "v0.38.0")}},
+		{"below min_release", "v0.39.0", "v0.40.0", []string{Text("release_floor")}},
+		{"meets both", "v0.39.0", "v0.39.0", []string{}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newGenerationsHarness(t, true)
+			h.c.MinRelease = c.min
+			h.f.c = h.c
+			h.rollPointer(t, c.release)
+			ok, err := h.plan(fakeIID, newSHA)
+			if err != nil {
+				t.Fatalf("plan = %v, %v\n%s", ok, err, h.out.String())
+			}
+			if rs := refusalsOf(t, h.planLog()); !slices.Equal(rs, c.want) || ok != (len(c.want) == 0) {
+				t.Fatalf("plan ok %v, refusals %v; want %v", ok, rs, c.want)
+			}
+		})
+	}
+}
+
+// Plan maps the release only where the roll's floor step does (a release
+// key, and ha_floor, data_bucket and data_prefix set): there a mapping
+// failure refuses, as it refuses the roll. Elsewhere plan reads no pointer
+// and refuses nothing for the release; prepare checks the release the
+// member reports (rounds 1 and 2, Astra and Fable).
+func TestPlanReleaseMappingOnlyWhereTheRollMaps(t *testing.T) {
+	t.Run("floor step maps", func(t *testing.T) {
+		h := newGenerationsHarness(t, true) // no pointer names newSHA
+		ok, err := h.plan(fakeIID, newSHA)
+		rs := refusalsOf(t, h.planLog())
+		want := Text("release_unknown", "channels", "stable", "platform", "linux-arm64")
+		if err != nil || ok || !slices.Equal(rs, []string{want}) {
+			t.Fatalf("plan = %v, %v, refusals %v; want [%s]", ok, err, rs, want)
+		}
+	})
+	for name, setup := range map[string]func(h *harness){
+		"no ha_floor": func(h *harness) { h.c.HAFloor = nil },
+		"no key":      func(h *harness) { h.c.ReleasePublicKey = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newFloorHarness(t, true)
+			h.rollPointer(t, "v0.30.0") // below min_release, were it read
+			h.c.MinRelease = "v0.35.0"
+			setup(h)
+			h.f.c = h.c
+			ok, err := h.plan(fakeIID, newSHA)
+			if rs := refusalsOf(t, h.planLog()); err != nil || !ok || len(rs) != 0 || h.routerGets() != 0 {
+				t.Fatalf("plan = %v, %v, refusals %v, pointer reads %d; want ready with none", ok, err, rs, h.routerGets())
+			}
+		})
+	}
+	t.Run("generations_floor without the floor config", func(t *testing.T) {
+		h := newGenerationsHarness(t, true)
+		h.c.DataPrefix = nil
+		h.f.c = h.c
+		ok, err := h.plan(fakeIID, newSHA)
+		if rs := refusalsOf(t, h.planLog()); err != nil || ok || !slices.Equal(rs, []string{Text("floor_config")}) {
+			t.Fatalf("plan = %v, %v, refusals %v; want [floor_config]", ok, err, rs)
+		}
+	})
 }
