@@ -1286,6 +1286,8 @@ func TestManagedBootNoDeploymentAuthority(t *testing.T) {
 		"CARLOS_TUNNEL_URL": "https://" + mbtTunnelHost, "CARLOS_TUNNEL_TOKEN": mbtTunnelToken, "CARLOS_RELEASE_PUBKEY": f.in.Frozen.ReleasePubkey,
 		"CARLOS_HIBERNATE_BUCKET": "carlos-fleet-shop", "CARLOS_HIBERNATE_REGION": "eu-west-1", "CARLOS_HIBERNATE_PREFIX": "instances",
 		"AWS_SHARED_CREDENTIALS_FILE": "/etc/carlos/credentials",
+		// Overlap swaps, as rootfs_ready needs (#1761): a switch, no authority.
+		"CARLOS_SWAP": "overlap",
 	}
 	if len(env) != len(want) {
 		t.Errorf("host.env has %d keys, want %d: %v", len(env), len(want), env)

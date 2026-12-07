@@ -1,0 +1,27 @@
+{
+  "generated_at": "2026-12-07T12:00:00Z",
+  "label": "box-1",
+  "routes": {
+    "static": 0,
+    "resident": 0,
+    "hibernating": 0,
+    "awake": null,
+    "asleep": null
+  },
+  "load": null,
+  "capacity": null,
+  "replication": {
+    "healthy": null,
+    "lag_seconds": null
+  },
+  "adoption_running": null,
+  "config_path_running": null,
+  "restart_path_running": null,
+  "expired_canaries": null,
+  "metrics": {
+    "route_channels_reported": true,
+    "aliases_read": true,
+    "rootfs_ready": true
+  },
+  "managed_key": "ok"
+}

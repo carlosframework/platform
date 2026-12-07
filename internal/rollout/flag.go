@@ -5,14 +5,12 @@
 // the box keeps today's stop-then-wake paths.
 package rollout
 
-import "strings"
+import "github.com/carlosframework/platform/internal/rollout/swapflag"
 
 // SwapEnv is the box flag (spec §15).
-const SwapEnv = "CARLOS_SWAP"
+const SwapEnv = swapflag.Env
 
 // Enabled reports whether the box flag arms the scheduler. Only the exact
 // word "overlap" does: a typo must leave the box on today's paths, not on a
 // half-understood new one.
-func Enabled(getenv func(string) string) bool {
-	return strings.TrimSpace(getenv(SwapEnv)) == "overlap"
-}
+func Enabled(getenv func(string) string) bool { return swapflag.Enabled(getenv) }

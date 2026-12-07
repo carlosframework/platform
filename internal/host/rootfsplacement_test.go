@@ -437,7 +437,8 @@ func TestAgentRootfsFacts(t *testing.T) {
 }
 
 // The status tick publishes RootfsBoxReady and its blocked word from one
-// reading of the facts; a box with no rootfs wiring publishes neither.
+// reading of the facts, then the activator's admission; a box with no
+// rootfs wiring publishes neither.
 func TestAgentRootfsStatusProbe(t *testing.T) {
 	t.Parallel()
 	var p status.Probes
@@ -446,10 +447,41 @@ func TestAgentRootfsStatusProbe(t *testing.T) {
 		t.Errorf("no wiring: %v %q", p.RootfsReady, p.RootfsBlocked)
 	}
 	calls := 0
-	a := &agentRootfs{nested: func() error { calls++; return nil }, control: fakeRootfsReady{}, overlap: true}
+	admitted := func() (bool, bool) { return true, true }
+	a := &agentRootfs{nested: func() error { calls++; return nil }, control: fakeRootfsReady{}, overlap: true, admission: admitted}
 	a.probe(&p)
 	if !p.RootfsReady || p.RootfsBlocked != "" || calls != 1 {
 		t.Errorf("ready box: %v %q, nested asked %d times", p.RootfsReady, p.RootfsBlocked, calls)
+	}
+	// #1761: every box-local rule holds, but the activator would refuse a
+	// rootfs row, so the box is not rootfs ready and says why.
+	for _, c := range []struct {
+		name      string
+		admission func() (bool, bool)
+		refusal   string
+		want      string
+	}{
+		{"no admission wired", nil, "", "overlap-unarmed"},
+		{"not armed yet", func() (bool, bool) { return false, true }, "", "overlap-unarmed"},
+		{"arming refused", func() (bool, bool) { return false, true }, rolloutBookUnreadable, "failure-book-unreadable"},
+		{"no deploy store", func() (bool, bool) { return false, false }, rolloutNoStore, "no-deploy-store"},
+		{"not swept", func() (bool, bool) { return true, false }, "", "startup-sweep"},
+	} {
+		refusal := c.refusal
+		b := &agentRootfs{nested: func() error { return nil }, control: fakeRootfsReady{}, overlap: true, admission: c.admission,
+			refusal: func() string { return refusal }}
+		var q status.Probes
+		b.probe(&q)
+		if q.RootfsReady || q.RootfsBlocked != c.want {
+			t.Errorf("%s: %v %q, want blocked %q", c.name, q.RootfsReady, q.RootfsBlocked, c.want)
+		}
+	}
+	// A box-local rule that fails is named before the admission.
+	b := &agentRootfs{nested: func() error { return nil }, control: fakeRootfsReady{}}
+	var q status.Probes
+	b.probe(&q)
+	if q.RootfsReady || q.RootfsBlocked != "overlap-swaps" {
+		t.Errorf("overlap off, unarmed: %v %q", q.RootfsReady, q.RootfsBlocked)
 	}
 	a.overlap = false
 	a.probe(&p)
@@ -459,7 +491,7 @@ func TestAgentRootfsStatusProbe(t *testing.T) {
 	// Ownership is the console's to check: a fleet box with no owner
 	// record still publishes rootfs_ready, and the tick reads no record.
 	read := 0
-	a = &agentRootfs{nested: func() error { return nil }, control: fakeRootfsReady{}, overlap: true, fleet: "pi",
+	a = &agentRootfs{nested: func() error { return nil }, control: fakeRootfsReady{}, overlap: true, fleet: "pi", admission: admitted,
 		owner: func(context.Context, string) (bool, error) { read++; return false, nil }}
 	a.probe(&p)
 	if !p.RootfsReady || read != 0 {
