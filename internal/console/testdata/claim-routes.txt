@@ -124,6 +124,7 @@ route GET /api/cli/apps/{account}/{app}/media/conversions/{id}
 route GET /api/cli/apps/{account}/{app}/pending
 route GET /api/cli/apps/{account}/{app}/pipeline
 route GET /api/cli/apps/{account}/{app}/policy
+route GET /api/cli/apps/{account}/{app}/push
 route GET /api/cli/apps/{account}/{app}/region
 route GET /api/cli/apps/{account}/{app}/regions
 route GET /api/cli/apps/{account}/{app}/relay
@@ -343,6 +344,7 @@ route POST /api/cli/apps/{account}/{app}/pdf/{route...}
 route POST /api/cli/apps/{account}/{app}/place
 route POST /api/cli/apps/{account}/{app}/platform-host
 route POST /api/cli/apps/{account}/{app}/promote
+route POST /api/cli/apps/{account}/{app}/push/pause
 route POST /api/cli/apps/{account}/{app}/regions/guess
 route POST /api/cli/apps/{account}/{app}/relay
 route POST /api/cli/apps/{account}/{app}/relay/adopted

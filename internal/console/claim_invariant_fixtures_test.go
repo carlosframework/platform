@@ -978,6 +978,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/email":                 claimRead("reads the email record"),
 	"route GET /api/cli/apps/{account}/{app}/email/events":          claimRead("reads mail events"),
 	"route GET /api/cli/apps/{account}/{app}/email/events/push":     claimRead("reads the push hook status"),
+	"route GET /api/cli/apps/{account}/{app}/push":                  claimRead("reads the push pause record, instance records and box reports"),
 	"route GET /api/cli/apps/{account}/{app}/errors":                claimRead("reads grouped errors"),
 	"route GET /api/cli/apps/{account}/{app}/features":              claimRead("reads feature flags"),
 	"route GET /api/cli/apps/{account}/{app}/geo":                   claimRead("looks an address up in the loaded GeoIP database; the instance gate only counts the caller's budget in memory"),
@@ -1942,6 +1943,10 @@ var claimFixtures = map[string]claimFixture{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.emailProvisioned(t) },
 		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/email/pause", `{"paused":true}`),
+	}},
+	"route POST /api/cli/apps/{account}/{app}/push/pause": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		do:   claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/push/pause", `{"paused":true}`),
 	}},
 	"route POST /api/cli/apps/{account}/{app}/email/rotate": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),

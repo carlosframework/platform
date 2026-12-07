@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 49 |
 | partial | 10 |
-| gap | 75 |
+| gap | 76 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 174 |
+| Total | 175 |
 
 ## account
 
@@ -203,6 +203,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | platform-customers-list | gap | `platform customers list`<br>`platform customers show` |  | [wp-platform-customers](#wp-platform-customers) |  |
 | platform-customers-manage | cli-only | `platform customers create`<br>`platform customers update`<br>`platform credentials mint` |  |  | A platform's own servers act through the API and CLI; v1 has no pages that act in a customer account. |
 
+## push
+
+| Row | Status | CLI | Console | Package | Note |
+|---|---|---|---|---|---|
+| push-status | gap | `push status` |  | [wp-settings](#wp-settings) | Shows whether an app's push is paused and which boxes hosting it are set up to send. |
+
 ## relay
 
 | Row | Status | CLI | Console | Package | Note |
@@ -325,6 +331,7 @@ Discussion #735.
 - `explain` (observe), CLI has `explain`
 - `ledger-read` (data), CLI has `ledger list`, `ledger head`
 - `ledger-publish` (data), CLI has `ledger publish`
+- `push-status` (push), CLI has `push status`
 
 <a id="wp-schedules-sidecars"></a>
 
@@ -444,6 +451,7 @@ Discussion #1536.
 | apps-show | apps | `apps show` |  | Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size). |
 | domains-cert | domains | `domains cert import`<br>`domains cert remove` |  | Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it. |
 | email-pause | email | `email pause`<br>`email resume` |  | Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
+| push-pause | push | `push pause`<br>`push resume` |  | Operator only: pause and resume need a platform operator. |
 | op-pages | operator |  | `GET /fleet`<br>`GET /fleet/activity`<br>`GET /fleet/index`<br>`GET /fleet/people`<br>`GET /fleet/people/{address}`<br>`GET /fleet/metrics` | Operator pages with no CLI read. |
 | op-alerts | operator |  | `GET /fleet/alerts`<br>`GET /fleet/alerts/history`<br>`/fleet/alerts/connectors`<br>`/fleet/alerts/connectors/{id}/test`<br>`/fleet/alerts/connectors/{id}/confirm-link`<br>`/fleet/alerts/connectors/{id}/delete`<br>`/fleet/alerts/rules/{rule}` | Fleet alert connectors and rules, operator pages only. |
 | op-alert-links | operator |  | `GET /alerts/confirm/{token}`<br>`POST /alerts/confirm/{token}`<br>`GET /alerts/unsubscribe/{token}`<br>`POST /alerts/unsubscribe/{token}`<br>`GET /alerts/snooze/{token}`<br>`POST /alerts/snooze/{token}` | Links in fleet alert emails; the token is the credential. |
@@ -498,6 +506,7 @@ Discussion #1536.
 | proof | box | `proof keygen`<br>`proof get`<br>`proof put`<br>`proof history` |  | Dev proofs a box needs to adopt. |
 | relay-box | box | `relay serve`<br>`relay keygen` |  | Runs the relay, or mints a region master key. |
 | mailer-serve | box | `mailer serve` |  | Runs the box-local mailer; the unit's entry point. |
+| pusher-serve | box | `pusher serve` |  | Runs the box-local pusher; the unit's entry point. |
 | system-box | box | `system apply`<br>`system files`<br>`system guard-arm`<br>`system guard-exec`<br>`system floor-allows-prev`<br>`system exec-sandbox-allows-prev`<br>`system runsc-ensure`<br>`system install-channel`<br>`system host-env`<br>`system named-units install`<br>`system managed-boot`<br>`system db-worker`<br>`system journal-migrate`<br>`system group-maintenance`<br>`system edge trust-barrier`<br>`system edge trust-resume`<br>`system edge trust-status`<br>`system proxy-allows-prev`<br>`system generations-allows-prev`<br>`system box publish-record` |  | Root oneshots and units on a box. |
 | status-dry-run | box | `status [--dry-run]` |  | A leak check against a fixture fleet, run locally. |
 | devbox-serve | box | `devbox serve` |  | The devbox service under systemd. |

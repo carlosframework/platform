@@ -210,8 +210,6 @@ import (
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/lease"
-	"github.com/carlosframework/platform/internal/mailsubmit"
-	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
@@ -579,20 +577,9 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		if claims.Writes.Enabled {
 			eb.Timers = schedule.ClaimTimers{TimerStore: reg, Writes: claims.Writes, Context: agentCtx}
 		}
-		// POST /v1/mail on every control socket (platform mail submission
-		// design, decision 1), forwarded to the box-local mailer, and the
-		// per-app switch that decides CARLOS_MAIL (decision 11), read from
-		// the app sender record and refreshed on every serial move. While
-		// there is no deploy store the switch is unknown for every app: each
-		// instance's bundle decides its channel, the verb forwards, and the
-		// mailer refuses an unswitched app.
-		// A store that does not open now is retried, at most once a
-		// minute, with an error line each time, rather than leaving every
-		// app unswitched for the agent's life.
-		eb.Mail = mailsubmit.SocketForwarder{}
-		mailSwitch := newMailSwitchCacheOpening(openDeployStore)
-		eb.MailSwitch = mailSwitch.State
-		armedMailSwitch.Store(mailSwitch)
+		// POST /v1/mail and POST /v1/push on every control socket, with
+		// mail's switch and push's pause (submissionwiring.go).
+		wireSubmission(agentCtx, eb, openDeployStore)
 		// Region HA P1a: the lifetime index the reconcile passes fill, the
 		// registry and files store an HA restore reads, the startup sweep's
 		// proof, and the obligation store, opened before the Service
@@ -3339,13 +3326,11 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			if d.scheduleLeg != nil {
 				d.scheduleLeg(ctx)
 			}
-			// The mail switch rides the move too (platform mail submission
-			// plan Task 4): the console's switch door bumps the serial, and
-			// the next spawn of a switched app must see it. Its own
-			// goroutine: each read is bounded, and the tick waits on none.
-			if c := armedMailSwitch.Load(); c != nil {
-				go c.Refresh(context.WithoutCancel(ctx))
-			}
+			// The mail switch and the push pause ride the move too (platform
+			// mail submission plan Task 4; push submission design decision
+			// 6): their console doors bump the serial. On their own
+			// goroutines: each read is bounded, and the tick waits on none.
+			refreshSubmission(ctx)
 			// The layout pass converges to the fleet's recorded layout on
 			// every move, after the pass set has minted and staged whatever
 			// the move carried, so a freshly minted row is seen. It only
@@ -5036,10 +5021,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// The update-settings protocol this box enforces, and root's last
 		// decision per instance (settings spec §4.3). Private Metrics only.
 		fillUpdateProbes(&p, reg, release.OptDir())
-		// Whether this box's mailer is armed and answering (platform mail
-		// submission plan, gap G6 (b)): a stat, and a health call only when
-		// the socket exists. Private Metrics only.
-		p.MailerArmed = mailerArmed(mailwire.MailerSocket, mailerHealthTimeout)
+		// Whether this box's mailer and pusher are armed and answering
+		// (submissionreport.go). Private Metrics only.
+		reportSubmission(&p)
 		// Each instance's egress read-back as root last asserted it, with
 		// the agent's own policy state where root has none (#328). Root's
 		// local socket and an in-memory map: no store request. Private

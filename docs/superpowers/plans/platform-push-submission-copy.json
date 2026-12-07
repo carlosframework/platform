@@ -1,0 +1,77 @@
+{
+  "status": "APPROVED by Luna (Paul's delegation, 2026-11-20): rounds 1-3 applied, no flags. Not built.",
+  "entries": [
+    {
+      "id": "PPS-C1",
+      "file": "push_cli.go",
+      "text": "usage: carlos push <status|pause|resume> --app <a> [flags]\n\n  status --app <a>   whether the app's push notifications are on or paused,\n                     and which boxes hosting it are set up to send push\n                     notifications\n  pause --app <a>    stop the app's push notifications (operator only)\n  resume --app <a>   start them again (operator only)\n\nApps send push notifications through the platform, which holds the Apple\nsigning key: no instance holds it.",
+      "note": "pushUsage, the command's usage text. Wraps at about 78 columns. Round 2: 'can send them' became 'are set up to send them' (Astra P2-7: a box being set up does not mean this app may send)."
+    },
+    {
+      "id": "PPS-C2",
+      "file": "push_cli.go",
+      "text": "Push: not paused",
+      "note": "First line of `carlos push status` when the app is not paused. Round 2: was 'Push: on', which implied the app can send (Astra P2-7)."
+    },
+    {
+      "id": "PPS-C3",
+      "file": "push_cli.go",
+      "text": "Push: paused by %s at %s",
+      "note": "First line of `carlos push status` when paused. %s operator address, %s time (RFC 3339, UTC)."
+    },
+    {
+      "id": "PPS-C4",
+      "file": "push_cli.go",
+      "text": "%s  set up",
+      "note": "One line per box hosting the app, when its pusher is armed. %s is the box's label. Round 2: was 'ready' (Astra P2-7)."
+    },
+    {
+      "id": "PPS-C5",
+      "file": "push_cli.go",
+      "text": "%s  not set up: push notifications from instances on this box fail until a platform operator sets it up",
+      "note": "One line per box hosting the app, when its pusher is not armed. %s is the box's label."
+    },
+    {
+      "id": "PPS-C6",
+      "file": "push_cli.go",
+      "text": "No box hosts this app yet",
+      "note": "In place of the server lines when the app has no instances."
+    },
+    {
+      "id": "PPS-C7",
+      "file": "push_cli.go",
+      "text": "paused push notifications for %s",
+      "note": "After `carlos push pause`. %s is the app. Same shape as `email pause`'s confirmation."
+    },
+    {
+      "id": "PPS-C8",
+      "file": "push_cli.go",
+      "text": "resumed push notifications for %s",
+      "note": "After `carlos push resume`. %s is the app."
+    },
+    {
+      "id": "PPS-C9",
+      "file": "internal/console/pushcopy.go",
+      "text": "only a platform operator can pause or resume push notifications",
+      "note": "Refusal for a non-operator on pause or resume. CLI refusal: lower case, no full stop."
+    },
+    {
+      "id": "PPS-C10",
+      "file": "internal/console/pushcopy.go",
+      "text": "can't read this app's push status; try again",
+      "note": "Refusal when the console cannot read the pause record."
+    },
+    {
+      "id": "PPS-C11",
+      "file": "docs/site/cli.md",
+      "text": "## carlos push\n\nApps send Apple push notifications through the platform. The platform holds the Apple signing key, and an app's instances never do. An instance posts each notification to its own box, and the box sends it to Apple and reports the result.\n\n```\ncarlos push status --app shop\ncarlos push pause --app shop\ncarlos push resume --app shop\n```\n\n`status` shows whether the app's push notifications are on or paused, and which boxes hosting the app are set up to send them. A box that is not set up refuses every notification until an operator sets it up.\n\n`pause` tells the app's instances to stop sending after they read the pause record, and `resume` tells them to start again. A box that cannot read the pause keeps sending until it can. An operator can also stop push directly on one box by disarming push on that box. Both are for platform operators. While an app is paused, its instances are told to try again later.\n\nThe platform operator who holds the key decides which Apple app identifiers an app may use. See the push setup guide.",
+      "note": "The docs page section. `push setup guide` becomes a link to docs/pusher-runbook.md in the build. Round 2: 'at once' became 'within seconds' (a pause reaches each box on its next refresh). Round 3: the pause paragraph states that propagation is normal-case and names the box-local brake (Astra round 2 P2-3)."
+    },
+    {
+      "id": "PPS-C12",
+      "file": "push_cli.go",
+      "text": "Which Apple app identifiers this app may use is not shown here. A platform operator sets them.",
+      "note": "Last line of `carlos push status`, always. New in round 2 (Astra P2-7)."
+    }
+  ]
+}

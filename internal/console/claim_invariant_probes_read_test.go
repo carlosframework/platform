@@ -308,6 +308,9 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/email", "p@"+claimMailDomain),
 	"route GET /api/cli/apps/{account}/{app}/email/events": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailProvisioned(t) },
 		"/api/cli/apps/bab/titogo/email/events", `"events"`),
+	// The push status (platform push submission Task 5): no pause record,
+	// no box, and never a claim about grants.
+	"route GET /api/cli/apps/{account}/{app}/push": claimAPIRead(nil, "/api/cli/apps/bab/titogo/push", `"grants_shown":false`),
 	"route GET /api/cli/apps/{account}/{app}/email/events/push": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.emailPush(t) },
 		"/api/cli/apps/bab/titogo/email/events/push", "/mail/events"),
 	// An unsealed code needs no mesh key to decode, so the probe answers 200

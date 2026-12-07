@@ -156,6 +156,10 @@ email-addresses	email	gap	email addresses add ; email addresses rm		wp-email-sto
 email-per-instance	email	gap	email per-instance on ; email per-instance off		wp-email-storage		Makes every instance of an app send only as its own sender.
 email-pause	email	operator	email pause ; email resume				Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS).
 
+# push
+push-status	push	gap	push status		wp-settings		Shows whether an app's push is paused and which boxes hosting it are set up to send.
+push-pause	push	operator	push pause ; push resume				Operator only: pause and resume need a platform operator.
+
 # relay
 relay	relay	gap	relay enable ; relay status ; relay disable ; relay adopted		wp-fleets-relay		
 
@@ -262,6 +266,7 @@ release-keygen	box	box-local	release-keygen				Mints signing keys; the private k
 proof	box	box-local	proof keygen ; proof get ; proof put ; proof history				Dev proofs a box needs to adopt.
 relay-box	box	box-local	relay serve ; relay keygen				Runs the relay, or mints a region master key.
 mailer-serve	box	box-local	mailer serve				Runs the box-local mailer; the unit's entry point.
+pusher-serve	box	box-local	pusher serve				Runs the box-local pusher; the unit's entry point.
 system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system exec-sandbox-allows-prev ; system runsc-ensure ; system install-channel ; system host-env ; system named-units install ; system managed-boot ; system db-worker ; system journal-migrate ; system group-maintenance ; system edge trust-barrier ; system edge trust-resume ; system edge trust-status ; system proxy-allows-prev ; system generations-allows-prev ; system box publish-record				Root oneshots and units on a box.
 status-dry-run	box	box-local	status [--dry-run]				A leak check against a fixture fleet, run locally.
 devbox-serve	box	box-local	devbox serve				The devbox service under systemd.

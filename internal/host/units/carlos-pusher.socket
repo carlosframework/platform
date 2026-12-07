@@ -1,0 +1,20 @@
+# The box-local pusher's socket (platform push submission design §5). In
+# /run/carlos-pusher, a root-owned directory beside /run/carlos, never under
+# it, and hidden from every instance template by InaccessiblePaths, as
+# /run/carlos-control is. Owned by carlos so the agent can connect; the
+# pusher authenticates the peer process itself (decision 3: uid carlos AND
+# carlos-edge.service's MainPID), so a flat exec child of the agent, which
+# shares the uid, is still refused.
+#
+# Started by carlos-pusher-arm.path once the grant file exists. The
+# condition keeps a hand-run start on an unarmed box from listening.
+[Unit]
+Description=carlos pusher socket (agent to box-local pusher)
+ConditionPathExists=/etc/carlos-pusher/apns.conf
+
+[Socket]
+ListenStream=/run/carlos-pusher/pusher.sock
+SocketUser=carlos
+SocketGroup=carlos
+SocketMode=0600
+Accept=no

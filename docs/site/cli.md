@@ -2937,6 +2937,22 @@ carlos email addresses add --app shop --host a.shop.example sales@shop.example
 carlos email per-instance on --app shop
 ```
 
+### carlos push
+
+Apps send Apple push notifications through the platform. The platform holds the Apple signing key, and an app's instances never do. An instance posts each notification to its own box, and the box sends it to Apple and reports the result.
+
+```sh
+carlos push status --app shop
+carlos push pause --app shop
+carlos push resume --app shop
+```
+
+`status` shows whether the app's push notifications are on or paused, and which boxes hosting the app are set up to send them. A box that is not set up refuses every notification until an operator sets it up.
+
+`pause` tells the app's instances to stop sending after they read the pause record, and `resume` tells them to start again. A box that cannot read the pause keeps sending until it can. An operator can also stop push directly on one box by disarming push on that box. Both are for platform operators. While an app is paused, its instances are told to try again later.
+
+The platform operator who holds the key decides which Apple app identifiers an app may use. See the push setup guide.
+
 ### carlos ledger
 
 Append-only hash-chained ledgers an app can publish. `append` adds one JSON
@@ -4483,6 +4499,21 @@ credential.
 `carlos-mailer.socket` listens only once an operator has written the key to
 `/etc/carlos-mailer/keys`, and the mailer admits only the agent's own main
 process.
+
+### carlos pusher
+
+The box-local service that sends push notifications. An app instance sends an
+Apple push notification to its own box with `POST /v1/push`. The agent adds
+the box's route and hands the request to this service. The service checks the
+app's permission and the instance's rate limit, signs the notification with
+the Apple signing key, and sends it to Apple. No instance holds an Apple
+credential.
+
+`carlos pusher serve` is what `carlos-pusher.service` runs, as its own user,
+`carlos-pusher`. Not for operators: there is nothing to type.
+`carlos-pusher.socket` listens only once an operator has written the key and
+then the permission file, `/etc/carlos-pusher/apns.conf`, and the service
+admits only the agent's own main process.
 
 ### carlos instance-exec
 

@@ -318,6 +318,8 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/email/domains":                        linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify":        linkedRefuse,
 	"DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}":             linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/push":                                  linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/push/pause":                           linkedRefuse,
 	// Instance senders (instance senders §5): a linked app's instances and
 	// their senders live at home.
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/email":                       linkedRefuse,

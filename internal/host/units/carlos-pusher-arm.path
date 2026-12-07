@@ -1,0 +1,20 @@
+# Arms the box-local pusher (platform push submission design §5) once an
+# operator has written its grant file. The key and the grant file are armed
+# by hand, never through user_data, SSM or the bucket, so this unit is how a
+# box with no grant file stays inert: nothing listens until
+# /etc/carlos-pusher/apns.conf exists. The operator writes the key first and
+# the grant file last, because the grant file's existence starts the
+# socket. Bootstrap enables and starts every .path (armedUnits), so writing
+# the two files is the operator's only step.
+#
+# /etc/carlos-pusher is 0750 root:carlos-pusher (tmpfiles): uid carlos
+# cannot traverse it, and only root writes it. PID 1 watches the path.
+[Unit]
+Description=carlos pusher arming (start the pusher socket once its grant file exists)
+
+[Path]
+PathExists=/etc/carlos-pusher/apns.conf
+Unit=carlos-pusher.socket
+
+[Install]
+WantedBy=multi-user.target

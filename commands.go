@@ -156,6 +156,8 @@ func buildCommandRoot() *clireg.Node {
 		mediaCommand(),
 		relayCommand(),
 		mailerCommand(),
+		pusherCommand(),
+		pushCommand(),
 		emailCommand(),
 		raw("logs", cust, runLogs),
 		raw("errors", cust, runErrors),

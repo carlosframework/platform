@@ -37,6 +37,7 @@ import (
 	"github.com/carlosframework/platform/internal/mailsubmit"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/pushsubmit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/safefile"
@@ -234,6 +235,15 @@ type ExecBackend struct {
 	// The verb stamps each message with the socket's route and forwards it
 	// to the box-local mailer through this. Nil mounts nothing.
 	Mail mailsubmit.Forwarder
+	// Push, when non-nil, mounts POST /v1/push on every spawned instance's
+	// control socket (platform push submission design §4, decision 1),
+	// under its own condition, beside Mail. Nil mounts nothing; see
+	// pushmount.go.
+	Push pushsubmit.Forwarder
+	// PushPaused reports whether an operator paused an app's push (the
+	// agent's cache of apps/<acct>/<app>/push/pause.json, decision 6).
+	// Nil is never paused.
+	PushPaused func(acct, app string) bool
 	// MailSwitch reports whether an app is switched to the submit transport
 	// (the app sender's submission block, cached by the agent): on, off, or
 	// unknown when the agent cannot read it. It decides CARLOS_MAIL with the
@@ -2851,12 +2861,13 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 // listener (listenControl), so the two cannot drift. The scheduled-work
 // verbs and GET /updates are mounted as before. POST /v1/mail is mounted
 // under its own condition, b.Mail != nil (platform mail submission design,
-// decision 1). Nil when there is nothing to mount.
+// decision 1), and POST /v1/push under its own, b.Push != nil (platform
+// push submission design, decision 1). Nil when there is nothing to mount.
 //
 // gen is the generation the listener serves (0 for the original
 // templates): its schedule writes go through that generation's write fence.
 func (b *ExecBackend) controlMount(rt registry.Route, tokenReader func() (string, error), gen uint64) func(*http.ServeMux) {
-	if b.Timers == nil && b.UpdatesReader == nil && b.Mail == nil {
+	if b.Timers == nil && b.UpdatesReader == nil && b.Mail == nil && b.Push == nil {
 		return nil
 	}
 	return func(mux *http.ServeMux) {
@@ -2869,6 +2880,7 @@ func (b *ExecBackend) controlMount(rt registry.Route, tokenReader func() (string
 		if b.Mail != nil {
 			mailsubmit.Mount(mux, rt, tokenReader, b.Mail, b.mailVerbSwitched)
 		}
+		b.mountPush(mux, rt, tokenReader)
 	}
 }
 
@@ -2876,7 +2888,7 @@ func (b *ExecBackend) controlMount(rt registry.Route, tokenReader func() (string
 // removes each of them on every launch, whatever the instance's files say.
 // moves.AgentOwnedVars is the same set (TestAgentOwnedVarsAreMovesBoxOwned
 // pins both against agentOwnedVars itself).
-var agentOwnedNames = []string{"CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_REGION", "CARLOS_HOST", "CARLOS_MAIL"}
+var agentOwnedNames = []string{"CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_REGION", "CARLOS_HOST", "CARLOS_MAIL", "CARLOS_PUSH"}
 
 // agentOwnedVars composes the child's agent-owned environment variables,
 // namely the control socket, the purge channel, and the region, on top of
@@ -2907,6 +2919,7 @@ func (b *ExecBackend) agentOwnedVars(rt registry.Route, control string, fileEnv 
 	} else {
 		childVars = withoutVars(childVars, "CARLOS_MAIL")
 	}
+	childVars = b.pushVar(childVars, haveControl)
 	// The hostname, always, from the row (discussion #256 item 2). An app
 	// used to learn it from its socket's file name, /run/carlos/<host>.sock,
 	// and the nested layout's app.sock names nothing; three instances
@@ -2975,7 +2988,7 @@ func (b *ExecBackend) mailSubmits(rt registry.Route, haveControl bool, fileEnv m
 // database is as entitled to know which host as the instance is. One
 // composer for both seed paths, as agentOwnedVars is for both run paths.
 func seedVars(fileEnv map[string]string, host string) map[string]string {
-	return withVar(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_MAIL"), "CARLOS_HOST", host)
+	return withVar(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE", "CARLOS_MAIL", "CARLOS_PUSH"), "CARLOS_HOST", host)
 }
 
 // normalizeSocketMode is the PLATFORM's 0660 on a spawned instance's socket
