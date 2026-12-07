@@ -436,6 +436,18 @@ func putCAS(ctx context.Context, s release.Store, key string, body []byte) error
 		case err != nil:
 			return fmt.Errorf("get %s: %w", key, err)
 		}
+		// After the ETag read, before every Put (a retry's included), for a
+		// caller whose context carries the edge's shutdown signal (the
+		// mirror's backfill, untilStop): an ETag read that returns after
+		// the shutdown began cannot start a Put, even if it ignored its
+		// expired context (#1734 R16, Astra r3). A Put already under way, or
+		// one that starts in the instant between this check and the call,
+		// can still land: full coordination of write admission with the
+		// shutdown is out of scope. Any other caller's context carries no
+		// signal and is unaffected.
+		if edgeStopping(ctx) {
+			return errEdgeStopping
+		}
 		if _, err := s.Put(ctx, key, body, etag); err == nil {
 			return nil
 		} else if !errors.Is(err, release.ErrCASConflict) {
@@ -485,6 +497,13 @@ var certMirrorInterval = 30 * time.Second
 // because it runs on its own goroutine and blocks nothing; bounded, because a
 // stalled bucket must not wedge the loop forever.
 var certMirrorTimeout = 2 * time.Minute
+
+// certMirrorPassContext is one loop pass's context, bounded by
+// certMirrorTimeout. A var so a test can expire it at the moment it
+// chooses.
+var certMirrorPassContext = func() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), certMirrorTimeout)
+}
 
 // certRefreshConcurrency bounds the in-flight gets in Refresh. It is a
 // latency fix, not a throughput one: the pass costs
@@ -1267,7 +1286,7 @@ func (m *certMirror) loop(stop <-chan struct{}, now bool) {
 		if stopped(stop) {
 			return
 		}
-		tctx, tcancel := context.WithTimeout(context.Background(), certMirrorTimeout)
+		tctx, tcancel := certMirrorPassContext()
 		ctx, cancel := untilStop(tctx, stop)
 		err := m.poll(ctx)
 		cancel()
@@ -1464,7 +1483,9 @@ func (m *certMirror) backfill(ctx context.Context) {
 			}
 		}
 		if edgeStopping(ctx) {
-			// Nothing is published once the shutdown has begun (#1734 R16).
+			// No new write starts once the shutdown has begun (#1734 R16);
+			// putCAS checks again after its ETag read, before each Put (a
+			// Put already under way can still land).
 			return
 		}
 		if err := putCert(ctx, m.s, name, body); err != nil {

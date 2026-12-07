@@ -364,3 +364,4 @@ plan14-root-reads-replica-gap-l1-1786.tsv	9cf026d4d7209c9ee4f395fbdcfb93bdf10b7a
 plan14-root-reads-ha-gens-retention-1766.tsv	9cf026d4d7209c9ee4f395fbdcfb93bdf10b7ae60ec1d2fddecf342ac83b7efd
 plan14-root-reads-ha-gens-point-fallback-1764.tsv	6edbd82cc535d938bcedce798ac77d2b992b7d30f295a7c7a001d7d718e1beb0
 plan14-root-reads-litestream-s3-seek-1781.tsv	6edbd82cc535d938bcedce798ac77d2b992b7d30f295a7c7a001d7d718e1beb0
+plan14-root-reads-backfill-shutdown-cas.tsv	ac27b6eb282e4deadd484a687464eca1657c4ef2084ed9ccd72b792b0c538e12

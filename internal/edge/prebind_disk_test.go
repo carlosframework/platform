@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,11 +176,21 @@ func awaitClosed(t *testing.T, ch <-chan struct{}, what string) {
 
 // R16: the shutdown signal itself is checked at publication, not only the
 // context's cause: a pass whose deadline expired first, then the shutdown
-// began, then the context-blind store call returned, publishes nothing.
+// began, then the context-blind store call returned, publishes nothing. The
+// deadline expires only once the held read is observed (expirePass), and
+// every exit releases the store, stops the loop and joins it.
 func TestCertMirrorPassAfterDeadlineThenShutdownPublishesNothing(t *testing.T) {
-	old := certMirrorTimeout
-	certMirrorTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { certMirrorTimeout = old })
+	expire := make(chan context.CancelCauseFunc, 1)
+	old := certMirrorPassContext
+	certMirrorPassContext = func() (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		select {
+		case expire <- cancel:
+		default:
+		}
+		return ctx, func() { cancel(context.Canceled) }
+	}
+	t.Cleanup(func() { certMirrorPassContext = old })
 	inner := release.NewDirStore(t.TempDir())
 	putBucket(t, inner, "example.com", hostCertPEM(t, "example.com", time.Now().Add(24*time.Hour)))
 	held := newHeldStore(inner)
@@ -195,24 +206,91 @@ func TestCertMirrorPassAfterDeadlineThenShutdownPublishesNothing(t *testing.T) {
 	}
 	m := newCertMirror(held, nil)
 	stop := make(chan struct{})
+	var stopOnce sync.Once
 	done := make(chan struct{})
 	go func() { m.runFromStart(stop); close(done) }()
-	defer held.release()
+	defer func() {
+		held.release()
+		stopOnce.Do(func() { close(stop) })
+		awaitClosed(t, done, "the loop to end")
+	}()
 	var ctx context.Context
 	select {
 	case ctx = <-ctxs:
 	case <-time.After(30 * time.Second):
 		t.Fatal("the first pass never read the store")
 	}
+	(<-expire)(context.DeadlineExceeded) // the deadline, after the read is held
 	awaitClosed(t, ctx.Done(), "the pass's deadline")
 	if !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 		t.Fatalf("the pass ended for %v, not its deadline", context.Cause(ctx))
 	}
-	close(stop)
+	stopOnce.Do(func() { close(stop) })
 	held.release()
 	awaitClosed(t, done, "the loop to end")
 	if m.certificate("example.com", false) != nil {
 		t.Fatal("a read that returned after the shutdown began was published")
+	}
+}
+
+// etagHeldStore holds the first Get of key (the ETag read inside putCAS),
+// hands its context to seen, and counts every Put.
+type etagHeldStore struct {
+	release.Store
+	key  string
+	n    atomic.Int32
+	seen chan context.Context
+	gate chan struct{}
+	puts atomic.Int32
+}
+
+func (s *etagHeldStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key && s.n.Add(1) == 1 {
+		s.seen <- ctx
+		<-s.gate
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func (s *etagHeldStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	s.puts.Add(1)
+	return s.Store.Put(ctx, key, body, ifMatch)
+}
+
+// Astra r3: backfill's write is a CAS: an ETag read, then the Put. A held
+// ETag read whose deadline expires, then the shutdown, then the read's
+// return, makes no Put at all.
+func TestCertBackfillCASPublishesNothingWhenTheETagReadReturnsAfterShutdown(t *testing.T) {
+	inner := release.NewDirStore(t.TempDir())
+	s := &etagHeldStore{Store: inner, key: certKey("a.example.com"), seen: make(chan context.Context, 1), gate: make(chan struct{})}
+	local := autocert.DirCache(t.TempDir())
+	putLocal(t, local, "a.example.com", hostCertPEM(t, "a.example.com", time.Now().Add(time.Hour)))
+	m := newCertMirror(s, local)
+	m.mayBackfill = func() bool { return true }
+	m.issuing = func() bool { return true }
+	m.allowed = func(string) bool { return true }
+	base, expire := context.WithCancelCause(context.Background())
+	stop := make(chan struct{})
+	ctx, cancel := untilStop(base, stop)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { m.backfill(ctx); close(done) }()
+	var released sync.Once
+	release := func() { released.Do(func() { close(s.gate) }) }
+	defer func() { release(); awaitClosed(t, done, "backfill to return") }()
+	var held context.Context
+	select {
+	case held = <-s.seen:
+	case <-time.After(30 * time.Second):
+		t.Fatal("backfill never read the ETag")
+	}
+	expire(context.DeadlineExceeded)
+	awaitClosed(t, held.Done(), "the ETag read's deadline")
+	close(stop)
+	release()
+	awaitClosed(t, done, "backfill to return")
+	if n := s.puts.Load(); n != 0 {
+		t.Fatalf("%d Put(s) after the shutdown began", n)
 	}
 }
 

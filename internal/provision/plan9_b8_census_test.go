@@ -759,7 +759,16 @@ var plan9B8CensusInventory = []censusEntry{
 	// Updates only the in-memory HTTP response cache and its indexes.
 	{"internal/edge/cache.go", "Cache.Put", "nonrecord", "def:Put", "e8e181c0cfcb4d209fbf2e2f799d8ef4613fbb40d0798cecb7c39d2c3f0c6860"},
 	{"internal/edge/certsync.go", "publishingCache.Put", "nonrecord", "def:Put,sel:Put", "7bec290d7bb8ba424de938cb6c497d882c863f9d0470bee4f22b56fd292f6d57"},
-	{"internal/edge/certsync.go", "putCAS", "nonrecord", "sel:Put", "31e2563a764ea33230161c2c2f12b307a4f171d287b835b5027d0db98448ded9"},
+	// Re-reviewed for #1734 R16 (Astra r3): after the ETag Get and before each
+	// Put it returns without writing if its context's edge shutdown signal
+	// is closed, so an ETag read that returns after the shutdown began cannot
+	// start a Put; a Put already under way, or one that starts in the instant
+	// between the check and the call, can still land (full coordination of
+	// write admission with the shutdown is out of scope). Same keys, same
+	// CAS, for both callers' prefixes: control/certs/ (backfill and the
+	// publishing cache, through putCert) and control/cert-warm/<host>.json
+	// (certWarm.writeRecord). Neither names instances or sidecars.
+	{"internal/edge/certsync.go", "putCAS", "nonrecord", "sel:Put", "2733e09c4f572f45a40c9df0e04f2164c70da8d4ca1519f62762b4d327f91834"},
 	// Re-reviewed for #1734 R15: it now also reports whether it wrote, so the
 	// mirror can reload a wildcard whose PEM landed; it still writes only
 	// this box's own cert cache through Put, on the same conditions.
