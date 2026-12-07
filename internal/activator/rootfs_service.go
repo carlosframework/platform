@@ -141,6 +141,15 @@ func (a *Service) ArmRootfs() { a.rootfsArmed.Store(true) }
 // seedSweptAtStart shape).
 func (a *Service) MarkRootfsSwept() { a.rootfsSwept.Store(true) }
 
+// RootfsGates is the box-wide half of rootfsRefusalLocked, for the status
+// tick (#1761): armed is generations on and ArmRootfs called, swept is
+// MarkRootfsSwept called. A box publishes rootfs_ready only with both, so
+// it never reports ready for rootfs rows this Service would refuse. No
+// lock: gens is fixed at New and both marks are atomic and never cleared.
+func (a *Service) RootfsGates() (armed, swept bool) {
+	return a.gens && a.rootfsArmed.Load(), a.rootfsSwept.Load()
+}
+
 // rootfsRefusalLocked is the cheap half of the rootfs admission, under
 // a.mu: nil for a binary row with a valid runtime; an unknown runtime on
 // any row is errRuntimeUnknown; a rootfs row is errRootfsUnarmed unless

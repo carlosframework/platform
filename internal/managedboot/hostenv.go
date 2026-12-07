@@ -3,6 +3,8 @@ package managedboot
 import (
 	"errors"
 	"regexp"
+
+	"github.com/carlosframework/platform/internal/rollout/swapflag"
 )
 
 // CredentialsPath is the fleet user's static credentials, root:carlos 0640.
@@ -14,9 +16,12 @@ const HostEnvPath = "/etc/carlos/host.env"
 var secretsKeyRE = regexp.MustCompile(`^[A-Za-z0-9+/=_:.-]{1,512}$`)
 
 // ManagedHostEnv is a managed box's whole host.env: its fleet identity,
-// tunnel, release key and fleet storage, and the fleet secrets key when it
-// has one. It never names a deployment bucket or directory, a host claim, a
-// group admission or an AWS profile: a managed box holds no deployment
+// tunnel, release key and fleet storage, overlap swaps on, and the fleet
+// secrets key when it has one. A rootfs row needs overlap swaps
+// (host.RootfsBoxReady's last rule) and managed readiness needs
+// rootfs_ready, so without them no managed box could become ready (#1761).
+// It never names a deployment bucket or directory, a host claim, a group
+// admission or an AWS profile: a managed box holds no deployment
 // authority. id must be the identity the box enrolled from, and r a reply
 // CheckReply accepted for it.
 func ManagedHostEnv(id Identity, r EnrolReply, f Frozen, secretsKey string) (map[string]string, error) {
@@ -48,6 +53,7 @@ func ManagedHostEnv(id Identity, r EnrolReply, f Frozen, secretsKey string) (map
 		"CARLOS_HIBERNATE_REGION":     r.BucketRegion,
 		"CARLOS_HIBERNATE_PREFIX":     "instances",
 		"AWS_SHARED_CREDENTIALS_FILE": CredentialsPath,
+		swapflag.Env:                  swapflag.Overlap,
 	}
 	if secretsKey != "" {
 		env["CARLOS_SECRETS_KEY"] = secretsKey

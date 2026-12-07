@@ -77,6 +77,13 @@ const (
 	// It is the line the control service itself reports before its first
 	// rootfs probe.
 	blockedRootfsProbe = "rootfs-probe"
+	// The activator's own admission, after the box-local rules (#1761):
+	// the overlap scheduler has not armed (yet, or with no refusal code to
+	// name; a refused arming publishes rollout.go's code instead, such as
+	// failure-book-unreadable), or the startup sweep has not proven every
+	// leftover unit gone.
+	blockedRolloutUnarmed = "overlap-unarmed"
+	blockedStartupSweep   = "startup-sweep"
 )
 
 func refusePlacement(text string) error { return fmt.Errorf("%w: %s", ErrRootfsPlacement, text) }
@@ -349,6 +356,34 @@ type agentRootfs struct {
 	claim   bool
 	overlap bool // swapArming's answer, never asked again
 	owner   func(ctx context.Context, acct string) (bool, error)
+	// admission is the activator's box-wide rootfs admission
+	// (Service.RootfsGates): whether the overlap scheduler armed and the
+	// startup sweep completed. nil is neither: the status tick never
+	// reports a box rootfs ready that its activator would refuse (#1761).
+	admission func() (armed, swept bool)
+	// refusal is why the scheduler's arming was refused, "" when it was
+	// not (rolloutUnavailable).
+	refusal func() string
+}
+
+// newAgentRootfs is runAgent's rootfs wiring before its fleet identity: the
+// backend's nested gate and control channel, the box's tenancy from getenv,
+// the claim switch eb was configured with, and swapArming's answer swapOn,
+// never asked twice. The fleet and its owner check are the caller's, and
+// so is admission, which needs the Service.
+func newAgentRootfs(getenv func(string) string, eb *activator.ExecBackend, swapOn bool) *agentRootfs {
+	rf := &agentRootfs{
+		nested:  eb.NestedOK,
+		single:  singleTenant(getenv),
+		pools:   boxPools(getenv),
+		claim:   eb.Cfg.HostWrites.Enabled,
+		overlap: swapOn,
+		refusal: rolloutUnavailable,
+	}
+	if c, ok := eb.Control.(rootfsReadiness); ok {
+		rf.control = c
+	}
+	return rf
 }
 
 // armedRootfs is the agent's rootfs wiring, for the status tick; nil on a
@@ -420,8 +455,13 @@ func failingProbeCheck(err error) string {
 }
 
 // probe fills the status tick's rootfs_ready and rootfs_blocked from one
-// reading of the facts. It reads no owner record: ownership is the
-// console's to check. A nil wiring leaves both zero.
+// reading of the facts, then the activator's admission: a box whose every
+// box-local rule holds is still not rootfs ready until its overlap
+// scheduler armed and its startup sweep completed, the same two marks the
+// activator requires before it starts any rootfs row (#1761: a managed box
+// whose arming was refused refuses managed starts, so must not be
+// declared ready). It reads no owner record: ownership is the console's
+// to check. A nil wiring leaves both zero.
 func (a *agentRootfs) probe(p *status.Probes) {
 	if a == nil {
 		return
@@ -429,4 +469,32 @@ func (a *agentRootfs) probe(p *status.Probes) {
 	f := a.facts(context.Background())
 	p.RootfsReady = RootfsBoxReady(f) == nil
 	p.RootfsBlocked = rootfsBlockedWord(f)
+	if p.RootfsReady {
+		if word := a.admissionWord(); word != "" {
+			p.RootfsReady, p.RootfsBlocked = false, word
+		}
+	}
+}
+
+// admissionWord is the activator's admission as a check word, "" when the
+// scheduler armed and the sweep completed: the arming's refusal code when
+// it was refused, overlap-unarmed while it has not armed otherwise, and
+// startup-sweep while the sweep has not completed.
+func (a *agentRootfs) admissionWord() string {
+	armed, swept := false, false
+	if a.admission != nil {
+		armed, swept = a.admission()
+	}
+	switch {
+	case !armed:
+		if a.refusal != nil {
+			if code := a.refusal(); code != "" {
+				return code
+			}
+		}
+		return blockedRolloutUnarmed
+	case !swept:
+		return blockedStartupSweep
+	}
+	return ""
 }

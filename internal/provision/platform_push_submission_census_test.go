@@ -3,9 +3,9 @@ package provision
 // platformPushSubmissionWriteCensusInventory is the record-write census for
 // branch feat/push-submission (platform push submission, plan
 // docs/superpowers/plans/2026-11-20-platform-push-submission.md), layered on
-// managedFleets2cWriteCensusInventory (the inventory
-// TestPlan9B8RecordWriteCensus used on main when this branch last merged it,
-// at b0057e978), keeping every repin of that layer and the ones under it.
+// fix1761WriteCensusInventory (the inventory TestPlan9B8RecordWriteCensus
+// used on main when this branch last merged it, at 33cb83ad9), keeping
+// every repin of that layer and the ones under it.
 // No record write is added, moved or reclassified.
 //
 //   - const tmpfilesConf (internal/host/bootstrap.go), re-pinned: the
@@ -30,7 +30,7 @@ func platformPushSubmissionWriteCensusInventory() []censusEntry {
 		{"internal/console/routedecls.go", "var routeDecls"}:                "e2a049eae656c0bb6bd6ad6830af64418fddc42b9306c715a47d32dbf949e6bb",
 		{"internal/console/linkedpolicy.go", "var linkedPolicies"}:          "faaf9e894174335cb689fe50c13c38322552c2d30557b8227894682ea9898efd",
 	}
-	base := managedFleets2cWriteCensusInventory()
+	base := fix1761WriteCensusInventory()
 	entries := make([]censusEntry, 0, len(base)+1)
 	for _, e := range base {
 		if d, ok := repins[[2]string{e.File, e.Unit}]; ok {

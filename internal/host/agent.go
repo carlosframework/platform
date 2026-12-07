@@ -688,16 +688,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		// swapArming's answer above, never asked twice. A fleet box whose
 		// deploy store did not open has no owner check, and refuses every
 		// rootfs row (RFS-2-C04) until it does: fail closed.
-		rf := &agentRootfs{
-			nested:  eb.NestedOK,
-			single:  singleTenant(os.Getenv),
-			pools:   boxPools(os.Getenv),
-			claim:   eb.Cfg.HostWrites.Enabled,
-			overlap: swapOn,
-		}
-		if c, ok := eb.Control.(rootfsReadiness); ok {
-			rf.control = c
-		}
+		rf := newAgentRootfs(os.Getenv, eb, swapOn)
 		if identErr == nil {
 			rf.fleet = identity.Fleet
 			if fleetStore != nil {
@@ -705,12 +696,15 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 			}
 		}
 		rf.arm(eb)
-		armedRootfs.Store(rf)
 		rolloutMaterialize = eb.Materialize
 		svc = activator.New(*cfg, &activator.SplitBackend{
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir(), SandboxEffective: sandboxEffective, SandboxConfigErr: sandboxErr},
 		}, reg) // the registry satisfies activator.DueStore directly
+		// rootfs_ready waits on this Service's own admission (#1761):
+		// the scheduler armed and the startup sweep completed.
+		rf.admission = svc.RootfsGates
+		armedRootfs.Store(rf)
 		svc.DutyStore = reg
 		// MakeQueue is nil and Getenv is os.Getenv in a production build
 		// (the queue comes from CARLOS_TERMINATION_QUEUE_URL); a rootrunner

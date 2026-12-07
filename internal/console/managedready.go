@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -61,6 +62,26 @@ func (s *Server) managedReadiness(ctx context.Context, b managedBox, now time.Ti
 
 // managedReadinessChecks are the six checks that authorize ready.json.
 var managedReadinessChecks = []string{"registered", "version", "rootfs_ready", "owner_record", "storage", "router_probe"}
+
+// managedRootfsBlockedReason is rootfs_ready's pending reason when the
+// box's heartbeat names the first box-local rule it fails (rootfs_blocked:
+// host.RootfsBoxReady's check word, such as overlap-swaps).
+const managedRootfsBlockedReason = "box reports rootfs blocked: %s" // COPY
+
+// managedRootfsBlockedWord is what rootfs_blocked may carry into a reason:
+// a check word, lower-case words joined by hyphens. The box writes it, so
+// anything else is not repeated to the owner.
+var managedRootfsBlockedWord = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// managedRootfsPending is rootfs_ready while the box is not rootfs ready:
+// pending, with the box's blocked word when it reports one that is a
+// check word, and no reason otherwise.
+func managedRootfsPending(word string) managedCheck {
+	if len(word) > 64 || !managedRootfsBlockedWord.MatchString(word) {
+		return managedCheck{State: "pending"}
+	}
+	return managedCheck{State: "pending", Reason: fmt.Sprintf(managedRootfsBlockedReason, word)}
+}
 
 // managedChecksPass reports whether all six checks in checks pass. Other
 // entries, such as a recovery note, neither help nor block.
@@ -130,6 +151,8 @@ func (s *Server) observeManagedReadiness(ctx context.Context, b managedBox, now 
 	}
 	if boxRootfsReady(*beat) {
 		checks["rootfs_ready"] = managedCheck{State: "pass"}
+	} else {
+		checks["rootfs_ready"] = managedRootfsPending(beat.Metrics.RootfsBlocked)
 	}
 	if s.managedExtra != nil {
 		storage, router, err := s.managedExtra.Checks(ctx, b)

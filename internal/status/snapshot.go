@@ -63,8 +63,8 @@ type Probes struct {
 	BootID                  string
 	FloorSHA256             string
 	FloorGuardReady         bool
-	RootfsReady             bool   // host.RootfsBoxReady == nil: every box-local rule a rootfs row needs holds (rootfs apps Plan 2 Task 8)
-	RootfsBlocked           string // the check word of the first box-local rule that does not hold; "" when RootfsReady
+	RootfsReady             bool   // host.RootfsBoxReady == nil and the activator admits rootfs rows (scheduler armed, startup sweep done): rootfs apps Plan 2 Task 8, #1761
+	RootfsBlocked           string // the check word of the first of those that does not hold; "" when RootfsReady
 	HostClaimEnabled        bool
 	RetirementReceiptSHA256 string
 
