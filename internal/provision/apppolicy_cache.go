@@ -27,7 +27,8 @@ import (
 // only for policies that changed. A pass reads an app's policy only when:
 //
 //  1. the backstop is due (the first pass, then 30 to 33 minutes after the
-//     last completed one, or after a failed one) and the pass is a full one
+//     last completed one, exactly FleetPolicyBackstop after it on a fleet
+//     box (#1717), or after a failed one) and the pass is a full one
 //     (readScope.backstop). A scoped pass (the change index moved only some
 //     apps) never lists: it reads only its own apps, under rules 2 to 4, and
 //     leaves a due backstop to the next full pass. It snapshots the watch,
@@ -38,7 +39,8 @@ import (
 //     completes the backstop, so an old edge costs one LIST per backstop.
 //     A store with no ETag listing at all (test fakes) falls back to one GET
 //     per pass app per backstop. Fleet boxes have no change index, so the
-//     backstop is their only periodic read;
+//     backstop is their only periodic read, and theirs runs every
+//     FleetPolicyBackstop rather than every 30 to 33 minutes (#1717);
 //  2. the app's generation in the change index moved since its entry was
 //     read: one GET;
 //  3. the app's last read failed: one GET on the next pass, until it reads;
@@ -56,7 +58,10 @@ import (
 // nothing between backstops. Ruling 11 allows no reader its own timer, and
 // polling every pass is exactly the per-pass request §3a forbids, so a
 // disarmed box sees a policy change at the next backstop, up to about 33
-// minutes later (§3a "stated limits").
+// minutes later (§3a "stated limits"). A fleet box is the exception Paul
+// ruled for #1717 (2026-12-06): its backstop runs every FleetPolicyBackstop,
+// so it sees a change usually within about 6 minutes and at most about 11,
+// for at most 288 listings a day.
 //
 // Each entry's generation is the one taken before its read, so a write that
 // lands during the read leaves the generation moved and the app due again on
@@ -89,6 +94,50 @@ type PolicyCache struct {
 	// taken immediately before it, nil when the watch was nil or unusable.
 	listed   map[string]string
 	listSnap map[string]uint64
+	// every is the backstop's period; zero is release.ChangeIndexBackstop.
+	// A fleet box sets FleetPolicyBackstop (#1717, WithBackstop).
+	every time.Duration
+}
+
+// FleetPolicyBackstop is a fleet box's backstop period (#1717, Paul
+// 2026-12-06). A fleet box has no change index, so the backstop is its only
+// read of a changed policy; at the change index's 30 minutes a size set just
+// before a deploy reached some copies only after they had started at the old
+// size.
+//
+// It is exact, with no jitter of its own: a fleet box's periodic full pass
+// (the instances floor) sleeps 5 to 6 minutes after each pass ends, so when
+// the floor did the last listing, every floor pass finds the backstop due and
+// the floor's own jitter spreads the boxes. A full pass from the fast loop (a
+// serial move) can also list, and then the next floor pass may come just
+// before the backstop is due: the change waits for the floor pass after, so a
+// fleet box picks up a change usually within about 6 minutes and at most
+// about 11. The period also bounds the listings: at most 288 of
+// control/app-policy/ a day per fleet box, and GETs only for policies that
+// changed.
+const FleetPolicyBackstop = 5 * time.Minute
+
+// WithBackstop sets an exact backstop period, with no jitter (zero keeps
+// the default, jittered), and returns c. Call it before the cache is shared.
+func (c *PolicyCache) WithBackstop(d time.Duration) *PolicyCache {
+	c.every = d
+	return c
+}
+
+// Backstop is the backstop's base period: the one WithBackstop set, else
+// the change index's.
+func (c *PolicyCache) Backstop() time.Duration { return c.period() }
+
+// Exact reports whether the backstop runs at exactly Backstop (a period set
+// by WithBackstop); otherwise it is jittered upward by up to a tenth.
+func (c *PolicyCache) Exact() bool { return c.every > 0 }
+
+// period is the backstop's period.
+func (c *PolicyCache) period() time.Duration {
+	if c.every > 0 {
+		return c.every
+	}
+	return release.ChangeIndexBackstop
 }
 
 // policyEntry is one app's last read: the object's ETag ("" for absent or
@@ -121,10 +170,15 @@ func (c *PolicyCache) backstopDue(now time.Time) bool {
 	return c.failed || c.next.IsZero() || !now.Before(c.next)
 }
 
-// completeBackstop schedules the next backstop, jittered upward only, so a
-// day holds at most 48.
+// completeBackstop schedules the next backstop: the default jittered upward
+// only, so a day holds at most 48; a set period exactly (FleetPolicyBackstop:
+// at most 288).
 func (c *PolicyCache) completeBackstop(now time.Time) {
 	c.failed = false
+	if c.every > 0 {
+		c.next = now.Add(c.every)
+		return
+	}
 	c.next = now.Add(release.ChangeIndexBackstop + rand.N(release.ChangeIndexBackstop/10))
 }
 

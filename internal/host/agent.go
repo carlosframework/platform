@@ -2208,12 +2208,6 @@ var reconcileMu sync.Mutex
 // reads each app's with one GET (ReconcileConfig.Policies).
 var armedPolicyCache atomic.Pointer[provision.PolicyCache]
 
-// armPolicyCache builds the process's policy cache over the armed change
-// watch. RunAgent calls it once, after armChangeIndex.
-func armPolicyCache() {
-	armedPolicyCache.Store(provision.NewPolicyCache(armedChangeWatch.Load()))
-}
-
 // bounce builds the restart callback SyncExec calls for a route whose
 // rendered config actually changed. Shared by BOTH config loops (hourly
 // configSyncLoop and the fast configGenLoop) rather than duplicated per

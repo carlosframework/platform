@@ -258,8 +258,13 @@ nothing changed**.
   month, independent of apps and boxes. Tests count store calls through a
   counting store wrapper on the agent's reconcile and the console's loops
   and fail on any increase over that. Nothing here grows per pass.
+  Amended 2026-12-06 (#1717, Paul): a fleet box, which has no change
+  index, makes its backstop due exactly 5 minutes after each listing
+  instead (`provision.FleetPolicyBackstop`), so its budget is at most 288
+  LISTs a day; the listing runs at the next full pass once due.
 - **Stated limits:** a disarmed box (#336) sees a policy change only at
-  the backstop, up to about 33 minutes; the flagship role's `DeleteObject`
+  the backstop, up to about 33 minutes (a fleet box usually within about 6 and at most
+  about 11, #1717); the flagship role's `DeleteObject`
   Deny stops a rolled console releasing the lease, so its successor waits
   up to 15 minutes before it can write a policy; bucketless fleet boxes
   publish no memory total, so a fleet account's apps can be sized
