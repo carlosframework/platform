@@ -3037,7 +3037,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		}
 		var held *errLeaseHeld
-		if errors.As(err, &held) {
+		if errors.As(err, &held) && !a.learnLeaseHolder(rt, held) {
 			log.Printf("activator: LEASE HELD for %s by %q — a previous incarnation hasn't released; refusing to wake (retry after %s)",
 				host, held.holder, held.retryAfter)
 		}
@@ -7148,7 +7148,7 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 		edge.MarkAnswered(r)
 		edge.Unavailable(w, "config-refused", "instance failed to wake", configRefusedRetryAfter)
 	case errors.As(err, &held):
-		retry := int(held.retryAfter/time.Second) + 1
+		retry := a.leaseHeldRetryAfter(rt, held)
 		edge.MarkAnswered(r)
 		edge.Unavailable(w, "waking-elsewhere", "instance is waking elsewhere; retry shortly", retry)
 	case errors.Is(err, errWakeTimeout):

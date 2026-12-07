@@ -56,6 +56,9 @@ type holderCache struct {
 	// the drained box, including those still in flight (branch review r1,
 	// Astra B1.2). Draining boxes are not in it: they stay reachable.
 	drained map[string]bool
+	// failed is when each holder last failed a forward (#1765,
+	// haforward.go). It has its own lock.
+	failed unreachableHolders
 }
 
 type holderEntry struct {
@@ -82,10 +85,13 @@ type holderEntry struct {
 // the read fails after a dial failure, callers are refused. Silence alone
 // keeps the previous forwarding hint. cached says the answer was cached.
 type holderFlight struct {
-	done          chan struct{}
-	ref           string
-	view          *hafresh.View
-	suspect       string
+	done    chan struct{}
+	ref     string
+	view    *hafresh.View
+	suspect string
+	// prevView is the lock the replaced suspect entry was read from, kept
+	// for a re-read that fails (#1765).
+	prevView      *hafresh.View
 	silent        bool
 	fallbackUntil time.Time
 	until         time.Time // nonzero for a re-read within the original suspect window
@@ -226,6 +232,14 @@ func (c *holderCache) dropRef(ref string) {
 	}
 }
 
+// isDrained is whether ref published drained (dropRef) and no later
+// publication has cleared it.
+func (c *holderCache) isDrained(ref string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.drained[ref]
+}
+
 // allowRef ends dropRef's refusal of ref: a later publication of ref's
 // edges file no longer says drained.
 func (c *holderCache) allowRef(ref string) {
@@ -330,6 +344,7 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 		c.mu.Lock()
 		suspect := ""
 		silent := false
+		var prevView *hafresh.View
 		var until, fallbackUntil time.Time
 		if el := c.holders[host]; el != nil {
 			e := el.Value.(*holderEntry)
@@ -338,7 +353,7 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 					r := holderResolution{Ref: e.ref, Refuse: e.suspect && !e.silent, Gen: e.gen, View: e.view}
 					c.mu.Unlock()
 					if r.Refuse {
-						return holderResolution{Refuse: true}
+						return holderResolution{Refuse: true, View: r.View}
 					}
 					return r
 				}
@@ -354,6 +369,7 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 				suspect = e.ref
 				silent = e.silent
 				fallbackUntil = e.silentExpires
+				prevView = e.view
 			}
 			// Keep the forwarding hint available to memory-only callers while
 			// ordinary requests join the bounded re-read.
@@ -370,7 +386,7 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 				c.mu.Unlock()
 				return holderResolution{}
 			}
-			f = &holderFlight{done: make(chan struct{}), suspect: suspect, silent: silent, until: until, fallbackUntil: fallbackUntil}
+			f = &holderFlight{done: make(chan struct{}), suspect: suspect, prevView: prevView, silent: silent, until: until, fallbackUntil: fallbackUntil}
 			if c.flights == nil {
 				c.flights = map[string]*holderFlight{}
 			}
@@ -384,7 +400,7 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 			return holderResolution{}
 		}
 		if f.refuse {
-			return holderResolution{Refuse: true}
+			return holderResolution{Refuse: true, View: f.view}
 		}
 		if f.cached || f.stale {
 			continue
@@ -423,6 +439,13 @@ func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRe
 		// original deadline, including on read errors and live owners.
 		if e := c.putLocked(host, f.suspect, true, f.until.Sub(c.clock())); e != nil {
 			e.rechecked = true
+			// The lock this re-read found still held, or the one the entry
+			// had when the read failed, for the `fast` takeover of a
+			// terminated holder (#1765, haforward.go).
+			e.view = f.prevView
+			if r.Err == nil {
+				e.view = r.View
+			}
 		}
 		f.refuse = true
 	case r.Err == nil && r.View != nil:
@@ -440,10 +463,14 @@ func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRe
 	case f.suspect != "":
 		if e := c.putLocked(host, f.suspect, true, holderSuspectTTL); e != nil {
 			e.rechecked = true
+			e.view = f.prevView
 		}
 		f.refuse = true
 	}
 	f.ref, f.view = r.Ref, r.View
+	if f.refuse && r.Err != nil {
+		f.view = f.prevView
+	}
 	c.mu.Unlock()
 	close(f.done)
 }
@@ -542,8 +569,9 @@ func (c *holderCache) holderResult(host, self string, res edge.ForwardResult, ac
 				return
 			}
 			if e.ref != "" && (!e.suspect || e.silent && res.Outcome == edge.ForwardUnreachable) {
-				expires := e.expires
+				expires, view := e.expires, e.view
 				c.putLocked(host, e.ref, true, holderSuspectTTL)
+				e.view = view
 				if res.Outcome == edge.ForwardSilent {
 					e.silentExpires = expires
 					e.silent = true

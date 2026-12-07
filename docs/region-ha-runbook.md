@@ -342,7 +342,7 @@ A holder is the box currently serving the host. A host with storage generations 
 Set `CARLOS_HA_GENERATIONS` in the group's host.env, one group at a time. For group members, set the regional SSM parameter `/carlos/<env>/<region>/CARLOS_HA_GENERATIONS`. Building host.env refuses any value but `0`, `off`, `on` or `fast`.
 
 - `on`: Each wake copies the previous holder's data into a new folder before serving the host. Existing waits stay as they are.
-- `fast`: The same, and a host whose holder released uncleanly or was terminated wakes as soon as [the termination is proven](superpowers/specs/2026-10-26-region-ha-without-claims-design.md#92-confirmation) instead of waiting 15 minutes.
+- `fast`: The same, and a host whose holder released uncleanly or was terminated wakes as soon as [the termination is proven](superpowers/specs/2026-10-26-region-ha-without-claims-design.md#92-confirmation) instead of waiting 15 minutes. After a crash, a member whose forward to the dead holder fails asks EC2 about that instance in the background. The request gets a 503, and a later request is served by the member once EC2 reports the instance terminated. EC2 can take several minutes to do that (6m20s for a panicked instance in the dev drill). A host that gets no requests, or only reconnecting held streams, is recovered when the dead holder's lease expires.
 
 Turn on `on` first and run the drills before `fast`.
 

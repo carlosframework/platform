@@ -37,6 +37,9 @@ type terminatedOracle struct {
 	asked []string
 	yes   map[string]bool
 	err   error
+	// unknown and refreshed are the forward path's (hafastcrash_test.go).
+	unknown   map[string]bool
+	refreshed []string
 }
 
 func (o *terminatedOracle) terminated(_ context.Context, iid string) (bool, error) {

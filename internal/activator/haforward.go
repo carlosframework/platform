@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -164,8 +165,137 @@ func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot
 		}
 	} else {
 		resolved = a.holders.resolve(ctx, rt.Host, a.holderReadFor(ctx, rt, r))
+		failed := resolved.Refuse || resolved.Ref != "" && a.holders.failed.recent(resolved.Ref, time.Now())
+		if failed && a.deadHolderServedHere(rt, r, resolved.View, snapshot) {
+			// #1765: served here, so the local wake's acquire runs the
+			// `fast` row that takes a terminated holder's lock.
+			return edge.ForwardDecision{}, true
+		}
 	}
 	return a.decideForward(rt, r, resolved, snapshot), true
+}
+
+// liveHolderProof is the termination confirmer as the forward path asks
+// it (#1765): termfence.Confirmer's Cached and Refresh, which never make a
+// request wait on EC2 and never run its OnConfirmed.
+type liveHolderProof interface {
+	Cached(iid string) (terminated, known bool)
+	Refresh(iid string)
+}
+
+// liveTakeoverProver is the backend's half of deadHolderServedHere: the
+// exec backend has it; any other backend proves nothing.
+type liveTakeoverProver interface {
+	liveHolderTerminated(v hafresh.View) bool
+}
+
+// deadHolderServedHere is whether a request for a holder that failed a
+// forward (#1765) is served here instead: refused while the holder is
+// suspect, or, once the suspect window has passed and a re-read named the
+// same holder again, forwarded back to it. Without this, every box keeps
+// forwarding to a crashed holder until its lease expires, and the `fast`
+// row that takes a terminated holder's lock never runs. It is served here
+// when this box would place a wake on itself (it serves rt's pool, is not
+// draining, and its own edges file does not deny it), and v, the lock the
+// cache last read, is a generations lock whose holder this box's `fast`
+// acquire would take now (liveHolderTerminated). No store request; EC2 is
+// asked only in the background (Refresh), while a holder is failing.
+func (a *Service) deadHolderServedHere(rt registry.Route, r holderLockReader, v *hafresh.View, snapshot func() boxchoice.WakeSnapshot) bool {
+	if v == nil || !a.LocalEligible(rt) || a.IsDraining() {
+		return false
+	}
+	p, ok := r.(liveTakeoverProver)
+	if !ok || !p.liveHolderTerminated(*v) {
+		return false
+	}
+	if snapshot != nil {
+		if s := snapshot(); s.Enabled && s.LocalDenied {
+			return false
+		}
+	}
+	return true
+}
+
+// liveHolderTerminated is the `fast` row's question about v before the
+// acquire asks it (hafresh.DecideAcquire): this box takes generations
+// locks under `fast`, v is another box's unreleased generations lock, and
+// the confirmer has that box's instance cached as terminated. With
+// nothing cached it starts a describe in the background and answers
+// false. The acquire asks again, from a fresh read of the lock, and
+// decides.
+func (b *ExecBackend) liveHolderTerminated(v hafresh.View) bool {
+	if b.LiveHolderProof == nil {
+		return false
+	}
+	if _, fast := generationsEligible(haGetenv); !fast {
+		return false
+	}
+	if v.Absent || v.Lock.Release != nil || !v.Generations() {
+		return false
+	}
+	o, ok := hafresh.ParseOwner(v.Lock.Owner)
+	if !ok || !o.HA || o.IID == "" || o.IID == b.self().IID {
+		return false
+	}
+	gone, known := b.LiveHolderProof.Cached(o.IID)
+	if !known {
+		b.LiveHolderProof.Refresh(o.IID)
+	}
+	return gone
+}
+
+// unreachableHolders is when each holder ref last failed a forward
+// (ForwardUnreachable), until a forward to it is answered or
+// lease.LeaseTTL has passed: past that, its lease would have expired
+// anyway. It only lets deadHolderServedHere ask about a holder the
+// holder cache names again after its suspect window (#1765). Refs are
+// boxes, so it stays small; it is bounded all the same.
+type unreachableHolders struct {
+	mu  sync.Mutex
+	at  map[string]time.Time
+	ttl time.Duration // lease.LeaseTTL when zero
+}
+
+func (u *unreachableHolders) life() time.Duration {
+	if u.ttl > 0 {
+		return u.ttl
+	}
+	return lease.LeaseTTL
+}
+
+func (u *unreachableHolders) mark(ref string, now time.Time) {
+	if ref == "" {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.at == nil {
+		u.at = map[string]time.Time{}
+	}
+	if len(u.at) >= holderCacheMax {
+		for r, t := range u.at {
+			if now.Sub(t) >= u.life() {
+				delete(u.at, r)
+			}
+		}
+		if len(u.at) >= holderCacheMax {
+			return
+		}
+	}
+	u.at[ref] = now
+}
+
+func (u *unreachableHolders) clear(ref string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.at, ref)
+}
+
+func (u *unreachableHolders) recent(ref string, now time.Time) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	t, ok := u.at[ref]
+	return ok && now.Sub(t) < u.life()
 }
 
 // holderReadFor is resolve's read of rt's lock through r.
@@ -273,6 +403,12 @@ func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 	if res.Outcome == edge.ForwardSilent && a.peerDraining(res.Ref) {
 		return
 	}
+	switch {
+	case res.Kind == edge.Holder && res.Outcome == edge.ForwardUnreachable:
+		a.holders.failed.mark(res.Ref, time.Now())
+	case res.Outcome == edge.ForwardDone && res.Status != 0:
+		a.holders.failed.clear(res.Ref)
+	}
 	self, _ := boxSelfRef(a.backend)
 	accepted := false
 	note := func() {
@@ -366,4 +502,65 @@ const reasonRouteIdentityChanged = "ha_route_identity_changed"
 
 func samePoolRoute(e *actEntry, rt registry.Route) bool {
 	return e != nil && e.route.Host == rt.Host && e.route.Account == rt.Account && e.route.App == rt.App && e.route.Pool == rt.Pool && e.route.Region == rt.Region && e.route.Incarnation == rt.Incarnation && e.route.ServingSeq == rt.ServingSeq
+}
+
+// otherHolderRetryAfter is the Retry-After, in seconds, of a wake refused
+// because another box holds the host's HA lease (#1763): the edge's usual
+// answer while a holder is reached.
+const otherHolderRetryAfter = 10
+
+// otherHAHolder is the box holder, a held lease's owner, names when it is
+// another box's HA lease on rt, an HA route: not this box's (a previous
+// agent process here, by ref or by instance id, as otherHolder decides),
+// and not a lease in any other format.
+func (a *Service) otherHAHolder(rt registry.Route, holder string) (string, bool) {
+	o, ok := hafresh.ParseOwner(holder)
+	if !rt.HA || !ok || !o.HA || o.Ref == "" {
+		return "", false
+	}
+	r := holderReaderFor(a.backend, rt)
+	if r == nil {
+		return "", false
+	}
+	self := r.self()
+	if o.Ref == self.Ref || (self.IID != "" && o.IID == self.IID) {
+		return "", false
+	}
+	return o.Ref, true
+}
+
+// learnLeaseHolder is a wake refused by held, a lease another box holds
+// on rt (#1763): that box holds the host now, so the holder cache names
+// it and the next request is forwarded there, not woken here again. Not
+// for a holder that failed a forward (a dead holder this box could not
+// take over: its suspect entry and the lock view it carries stand) or one
+// that published drained. Only the holder this host's own entry already
+// names counts as failed here: a lease another box won supersedes it,
+// whatever that box did for other hosts (round 3). It reports whether held
+// was another box's.
+func (a *Service) learnLeaseHolder(rt registry.Route, held *errLeaseHeld) bool {
+	ref, ok := a.otherHAHolder(rt, held.holder)
+	if !ok {
+		return false
+	}
+	cached, _, _ := a.holders.get(rt.Host)
+	if (cached == ref && a.holders.failed.recent(ref, time.Now())) || a.holders.isDrained(ref) {
+		log.Printf("activator: LEASE HELD for %s by box %s, which is not reachable; refusing to wake", rt.Host, ref)
+		return true
+	}
+	a.holders.set(rt.Host, ref)
+	log.Printf("activator: LEASE HELD for %s by box %s; forwarding its requests there", rt.Host, ref)
+	return true
+}
+
+// leaseHeldRetryAfter is the Retry-After, in seconds, of a wake refused by
+// held: the lease's remaining time, or at most otherHolderRetryAfter for
+// another box's HA lease, which is renewed while that box lives, so its
+// remaining time says nothing about when to come back (#1763).
+func (a *Service) leaseHeldRetryAfter(rt registry.Route, held *errLeaseHeld) int {
+	retry := int(held.retryAfter/time.Second) + 1
+	if _, ok := a.otherHAHolder(rt, held.holder); ok && retry > otherHolderRetryAfter {
+		retry = otherHolderRetryAfter
+	}
+	return retry
 }

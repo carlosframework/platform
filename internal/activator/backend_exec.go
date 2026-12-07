@@ -489,6 +489,11 @@ type ExecBackend struct {
 	// HA host whose lease expired to a surviving box (hatakeover.go). Nil:
 	// no takeover, and another box's expired HA lock is always refused.
 	OwnerTerminated func(ctx context.Context, iid string) (bool, error)
+	// LiveHolderProof is the same confirmer as the forward path asks it
+	// (#1765, haforward.go): cached answers and background describes only.
+	// Nil: a request for a holder that fails its forwards is refused, or
+	// forwarded, until the holder's lease expires.
+	LiveHolderProof liveHolderProof
 	// TerminationProofs replaces live-only takeover when the departure controller
 	// installs its verified identity resolver and shared durable proof cache.
 	TerminationProofs *lease.TerminationProofAdapter

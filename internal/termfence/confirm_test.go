@@ -471,3 +471,55 @@ func TestDepartureConfirmInternalTimeoutCached(t *testing.T) {
 		t.Fatalf("describe calls = %d, want 1", len(r.f.ids))
 	}
 }
+
+// Cached and Refresh are the forward path's questions (#1765): a cached
+// answer with no describe, no wait and no OnConfirmed, and one describe
+// started in the background when nothing is cached or in flight.
+func TestConfirmCachedAndRefresh(t *testing.T) {
+	r := newConfirmRig(&fakeEC2{out: describe("111122223333", "i-b", types.InstanceStateNameTerminated)})
+	done := make(chan struct{}, 4)
+	r.c.afterRefresh = func() { done <- struct{}{} }
+	var enrolled atomic.Int32
+	r.c.OnConfirmed = func(context.Context, string) error { enrolled.Add(1); return nil }
+	if yes, known := r.c.Cached("i-b"); yes || known {
+		t.Fatalf("Cached before any describe = %v, %v", yes, known)
+	}
+	if len(r.f.ids) != 0 {
+		t.Fatal("Cached made a describe")
+	}
+	r.c.Refresh("i-b")
+	<-done
+	if yes, known := r.c.Cached("i-b"); !yes || !known {
+		t.Fatalf("Cached after Refresh = %v, %v, want terminated", yes, known)
+	}
+	r.c.Refresh("i-b") // cached: no describe, no goroutine
+	r.c.Refresh("i-a") // this box: never asked
+	r.c.Refresh("")
+	if len(done) != 0 || len(r.f.ids) != 1 || enrolled.Load() != 0 {
+		t.Fatalf("refreshes %d, describes %d, OnConfirmed %d; want 0, 1 and 0", len(done), len(r.f.ids), enrolled.Load())
+	}
+	r.at = r.at.Add(ConfirmPositiveTTL)
+	if _, known := r.c.Cached("i-b"); known {
+		t.Fatal("Cached answered past the answer's TTL")
+	}
+}
+
+// A burst of Refresh calls, and one made while a describe is in flight,
+// start one describe and one background worker.
+func TestConfirmRefreshJoinsTheFlight(t *testing.T) {
+	g := &gatedEC2{out: describe("111122223333", "i-b", types.InstanceStateNameRunning),
+		entered: make(chan string, 4), release: make(chan struct{})}
+	r := newConfirmRig(&fakeEC2{})
+	r.c.API = func(context.Context, string) (EC2, error) { return g, nil }
+	done := make(chan struct{}, 8)
+	r.c.afterRefresh = func() { done <- struct{}{} }
+	for range 6 {
+		r.c.Refresh("i-b")
+	}
+	<-g.entered
+	close(g.release)
+	<-done
+	if yes, known := r.c.Cached("i-b"); yes || !known || g.calls.Load() != 1 || len(done) != 0 {
+		t.Fatalf("cached %v/%v after %d describes and %d more workers; want a running instance, 1 describe, 1 worker", yes, known, g.calls.Load(), len(done))
+	}
+}

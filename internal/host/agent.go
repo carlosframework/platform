@@ -597,6 +597,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		// terminated and whose lease expired asks EC2 through one oracle.
 		confirmer := haOwnerConfirmer()
 		eb.OwnerTerminated = confirmer.Terminated
+		eb.LiveHolderProof = confirmer
 		eb.Page = PageOperator
 		processSuspectHolders.Store(eb)
 		defer processSuspectHolders.CompareAndSwap(eb, nil)

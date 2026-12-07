@@ -68,6 +68,10 @@ type Confirmer struct {
 	apiMu sync.Mutex // serializes client construction; spans every iid
 	api   EC2
 
+	// afterRefresh, when set, runs when a Refresh's describe has ended
+	// (a test's signal).
+	afterRefresh func()
+
 	mu       sync.Mutex // guards the fields below; never held across a call out
 	cache    map[string]confirmed
 	inflight map[string]*flight
@@ -145,21 +149,31 @@ func (c *Confirmer) terminated(ctx context.Context, iid string) (bool, error) {
 			return false, ctx.Err()
 		}
 	}
+	f := c.beginLocked(iid)
+	c.mu.Unlock()
+	c.lead(ctx, self, iid, f)
+	return f.res.yes, f.res.err
+}
+
+// beginLocked puts a new flight for iid in place; c.mu is held.
+func (c *Confirmer) beginLocked(iid string) *flight {
 	f := &flight{done: make(chan struct{})}
 	if c.inflight == nil {
 		c.inflight = map[string]*flight{}
 	}
 	c.inflight[iid] = f
-	c.mu.Unlock()
+	return f
+}
 
-	// Publish and release even if ask panics.
+// lead makes f's describe under ctx, then publishes its answer and ends
+// the flight, even if the describe panics.
+func (c *Confirmer) lead(ctx context.Context, self boxid.Cloud, iid string, f *flight) {
 	f.res = confirmed{err: errors.New("termfence: the describe did not finish")}
 	defer func() {
 		c.publish(ctx, iid, f)
 		close(f.done)
 	}()
 	f.res = c.ask(ctx, self, iid)
-	return f.res.yes, f.res.err
 }
 
 // publish caches f's answer and ends the flight, in one step under the
@@ -242,3 +256,52 @@ func (c *Confirmer) ask(ctx context.Context, self boxid.Cloud, iid string) confi
 		return confirmed{err: err}
 	}
 }
+
+// Cached is the unexpired answer cached for iid, with no describe, no wait
+// and no OnConfirmed: terminated as Terminated would answer it (an error
+// is not terminated), and known false when nothing unexpired is cached.
+// The request path asks it (#1765), so a slow EC2 never holds a request.
+func (c *Confirmer) Cached(iid string) (terminated, known bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.cache[iid]
+	if !ok || !c.now().Before(e.until) {
+		return false, false
+	}
+	return e.yes && e.err == nil, true
+}
+
+// Refresh starts one describe of iid in the background and returns at
+// once, unless an unexpired answer is cached or a describe is in flight;
+// the flight is in place before it returns, so a burst of calls starts
+// one. Its answer is cached as Terminated's is; OnConfirmed is not run.
+// The describe's own bound is RefreshTimeout, longer than any wake's, so
+// a caller that joins the flight is not cut short by it: each waiter
+// leaves on its own context. Nothing for this box's own instance, an
+// empty iid, or a Self that is not a complete identity.
+func (c *Confirmer) Refresh(iid string) {
+	self := c.Self()
+	if !self.Complete() || iid == "" || iid == self.InstanceID {
+		return
+	}
+	c.mu.Lock()
+	e, cached := c.cache[iid]
+	_, flying := c.inflight[iid]
+	if (cached && c.now().Before(e.until)) || flying {
+		c.mu.Unlock()
+		return
+	}
+	f := c.beginLocked(iid)
+	c.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), RefreshTimeout)
+		defer cancel()
+		c.lead(ctx, self, iid, f)
+		if c.afterRefresh != nil {
+			c.afterRefresh()
+		}
+	}()
+}
+
+// RefreshTimeout bounds a Refresh's describe.
+const RefreshTimeout = time.Minute
