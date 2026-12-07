@@ -102,8 +102,9 @@ func (e *Edge) regionalRefuse(w http.ResponseWriter, up upstream, why string) {
 // m from, so each target is judged against the routes being served now.
 //
 // For each row (spec §7.3, ruling 5b):
-//  1. m[row.Host] is a real route (present, not an alias): a deny entry, and
-//     a throttled log naming the host. The route's registry row is untouched;
+//  1. m[row.Host] is a real route (present, not an alias, or a minted static
+//     row folded onto its owner, upstream.staticApex, #1760): a deny entry,
+//     and a throttled log naming the host. The route's registry row is untouched;
 //     only its key in the map is taken, for the apex and the star alike.
 //  2. Otherwise a serve entry only if the row names a target, that target is
 //     a route in routes for which release.RegionalTarget holds, and its own
@@ -123,7 +124,7 @@ func (e *Edge) foldRegional(m map[string]upstream, routes []registry.Route, rows
 	}
 	for _, row := range rows {
 		deny := upstream{alias: true, regional: regionalDeny, regionalKey: row.Host, regionalClaim: row}
-		if cur, present := m[row.Host]; present && !cur.alias {
+		if cur, present := m[row.Host]; present && (!cur.alias || cur.platformAlias && cur.staticApex) {
 			deny.regionalConflict = true
 			e.logThrottled("regional-over-route "+row.Host, fmt.Sprintf(
 				"route %s is not served: a regional domain holds that name, so it answers 503 on this box (the route's row is left as it is)", row.Host))

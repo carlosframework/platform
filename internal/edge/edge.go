@@ -667,6 +667,11 @@ type upstream struct {
 	// (platformalias.go). It is an alias like the above, but its own host is
 	// a platform host, so currentHosts keeps it in the wildcard parent set.
 	platformAlias bool
+	// staticApex marks a platform alias folded from a minted static row
+	// (#1760: a gated static app's apex served with its owner's entry). On
+	// main that row was its own entry, a real route, so the regional fold
+	// still treats it as one: a regional name colliding with it is denied.
+	staticApex bool
 	// paths, when non-nil, splits this hostname's traffic by leading URL
 	// segment: a bare first segment ("paulca") mapped to the HOSTNAME of the
 	// route that serves it, resolved against the same live map at request
@@ -1595,11 +1600,7 @@ func (e *Edge) Reload() (err error) {
 	//
 	// The fold is foldPlatformAliases, the same one FleetArmVerdict applies
 	// to its destinations, so its Served names where these entries go.
-	for _, host := range foldPlatformAliases(m, routes, func(own, up upstream) upstream {
-		up.paths = own.paths
-		up.alias, up.platformAlias = true, true
-		return up
-	}) {
+	for _, host := range foldPlatformAliases(m, routes, platformAliasEntry) {
 		e.logThrottled("platform-alias-refused "+host, fmt.Sprintf(
 			"platform alias %s is not served: its socket is not one ready route of its own account and app", host))
 	}

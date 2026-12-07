@@ -68,3 +68,83 @@ func TestPlatformAliasPublicationFollowsTheEdgesRule(t *testing.T) {
 		t.Error("the alias of a moving instance is still advertised")
 	}
 }
+
+// #1760: a gated static app's minted platform row is served with its
+// site's entry and gate (edge.PlatformAliasFold), so it publishes no asset
+// block, even carrying a build and generation of its own; the gated site
+// publishes none either.
+func TestGatedStaticPlatformAliasPublishesNoAssets(t *testing.T) {
+	t.Parallel()
+	w := newAssetWorld(t)
+	w.ship("v1", "/assets/")
+	for _, rt := range []registry.Route{
+		{Host: "docs.example.com", Kind: "static", Account: "abc", App: "shop", Channel: "edge", Status: "ready",
+			Provisioned: true, Gate: "hash", AssetGen: assetGen1, Version: "v1"},
+		{Host: "shop.abc.example.com", Kind: "static", Account: "abc", App: "shop", Channel: "edge", Status: "ready",
+			Platform: true, AssetGen: assetGen1, Version: "v1"},
+	} {
+		if err := w.reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.confirm()
+	hosts := w.hosts()
+	for _, h := range []string{"docs.example.com", "shop.abc.example.com"} {
+		wantNoAssets(t, hosts, h)
+		if got, ok := w.policy.For(h); ok {
+			t.Errorf("For(%s) = %+v, want no block", h, got)
+		}
+	}
+}
+
+// #1760, Astra R1 P1.3: a refused static platform alias (an ungated static
+// route of the app beside the gated one) is published under no name, not
+// its own nor the account-name address attached to it (an attachment of a
+// refused row resolves to nothing, as on main), even with a catch-all of
+// its parent beside it, and the hub's refusal set names it.
+func TestRefusedStaticPlatformAliasIsNotPublished(t *testing.T) {
+	t.Parallel()
+	w := newAssetWorld(t)
+	for _, rt := range []registry.Route{
+		{Host: "docs.example.com", Kind: "static", Account: "abc", App: "shop", Channel: "edge", Status: "ready", Provisioned: true, Gate: "hash"},
+		{Host: "docs-beta.example.com", Kind: "static", Account: "abc", App: "shop", Channel: "beta", Status: "ready", Provisioned: true},
+		{Host: "shop.abc.example.com", Kind: "static", Account: "abc", App: "shop", Channel: "edge", Status: "ready", Platform: true},
+		{Host: "other.example.com", Kind: "service", Account: "abc", App: "other", Addr: "127.0.0.1:9", Status: "ready"},
+	} {
+		if err := w.reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, a := range []registry.RouteAlias{
+		{Alias: "*.abc.example.com", Host: "other.example.com", Account: "abc", App: "other"},
+		{Alias: "shop.shopco.example.com", Host: "shop.abc.example.com", Account: "abc", App: "shop"},
+	} {
+		if err := w.reg.UpsertAlias(a); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.reg.SetAliasDNSStatus(a.Alias, "pointing", assetT0.Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.confirm()
+	hosts := w.hosts()
+	if _, ok := hosts["docs.example.com"]; !ok {
+		t.Fatalf("fixture: the gated site is not published: %v", hosts)
+	}
+	for _, h := range []string{"shop.abc.example.com", "shop.shopco.example.com"} {
+		if _, ok := hosts[h]; ok {
+			t.Errorf("refused static alias name %s is published", h)
+		}
+	}
+	refused, err := fleetRefusedFor(w.reg, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := w.reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := refused(routes)["shop.abc.example.com"]; !ok {
+		t.Error("the alias pass's refusal set does not name the refused static alias")
+	}
+}

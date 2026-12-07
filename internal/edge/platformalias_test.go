@@ -151,3 +151,84 @@ func TestPlatformAliasDoesNotInheritTheInstancesPrefixMap(t *testing.T) {
 		t.Errorf("alias = paths %v, instance proxy %v; want no prefix map over the instance's entry", up.paths, up.proxy == m["a.abc.oncarlos.com"].proxy)
 	}
 }
+
+// The fold's static rule (#1760, Paul's option A): a minted static platform
+// name is served only when its gate status is affirmatively established.
+// Every branch: owner gone, ungated (untouched, bound or not), and for a
+// gated app a bound apex, a canary, the one ready unbound gated route on
+// any channel (folds, "" and "stable" alike), an ungated local route beside
+// it, a gated bound route beside an ungated local one, two gated, and the
+// gated one not ready (all refused).
+func TestPlatformAliasFoldStatic(t *testing.T) {
+	site := func(host, app, channel, gate, status string) registry.Route {
+		return registry.Route{Host: host, Kind: "static", Account: "abc", App: app, Channel: channel, Gate: gate, Status: status, Provisioned: true}
+	}
+	minted := func(host, acct, app, channel string) registry.Route {
+		return registry.Route{Host: host, Kind: "static", Account: acct, App: app, Channel: channel, Status: "ready", Platform: true}
+	}
+	bind := func(rt registry.Route, f func(*registry.Route)) registry.Route { f(&rt); return rt }
+	tunnel := func(r *registry.Route) { r.Tunnel = "home" }
+	addr := func(r *registry.Route) { r.Addr = "127.0.0.1:9" }
+	canary := minted("c1.docs.abc.example.com", "abc", "docs", "canary/c1")
+	canary.Canary = true
+	routes := []registry.Route{
+		site("docs.example.com", "docs", "edge", "hash", "ready"),
+		minted("docs.abc.example.com", "abc", "docs", "stable"), // the one gated route, another channel: folds
+		canary, // a gated app's canary: refused
+		minted("c2.docs.abc.example.com", "abc", "docs", "canary/c2"), // canary by channel alone: refused
+		site("st.example.com", "st", "stable", "hash", "ready"),
+		minted("st.abc.example.com", "abc", "st", ""), // "" and "stable" are not compared: folds
+		site("t1.example.com", "two", "edge", "hash", "ready"),
+		site("t2.example.com", "two", "beta", "", "ready"),
+		minted("two.abc.example.com", "abc", "two", "edge"), // an ungated local route beside the gated one: refused
+		bind(site("gb.example.com", "gb", "edge", "hash", "ready"), tunnel),
+		site("gb-open.example.com", "gb", "edge", "", "ready"),
+		minted("gb.abc.example.com", "abc", "gb", "edge"), // gated bound + ungated local (R2 P1.1): refused
+		site("g1.example.com", "gg", "edge", "hash", "ready"),
+		site("g2.example.com", "gg", "beta", "hash2", "ready"),
+		minted("gg.abc.example.com", "abc", "gg", "edge"), // two gated: refused
+		site("nr.example.com", "nr", "edge", "hash", "creating"),
+		minted("nr.abc.example.com", "abc", "nr", "edge"), // the gated one not ready: refused
+		site("tun.example.com", "tun", "edge", "hash", "ready"),
+		bind(minted("tun.abc.example.com", "abc", "tun", "edge"), tunnel), // bound apex, gated app: refused
+		site("addr.example.com", "addr", "edge", "hash", "ready"),
+		bind(minted("addr.abc.example.com", "abc", "addr", "edge"), addr), // bound apex, gated app: refused
+		bind(site("bo.example.com", "bo", "edge", "hash", "ready"), tunnel),
+		minted("bo.abc.example.com", "abc", "bo", "edge"),     // gated but bound only: refused
+		minted("gone.abc.example.com", "abc", "gone", "edge"), // owner retired (R2 P1.2): refused
+		site("open.example.com", "open", "edge", "", "ready"),
+		minted("open.abc.example.com", "abc", "open", "beta"),         // ungated: untouched
+		minted("c1.open.abc.example.com", "abc", "open", "canary/c1"), // ungated canary: untouched
+		site("ob.example.com", "ob", "edge", "", "ready"),
+		bind(minted("ob.abc.example.com", "abc", "ob", "edge"), tunnel), // ungated, bound apex: untouched
+		site("acct.example.com", "acct", "edge", "hash", "ready"),
+		minted("acct.xyz.example.com", "xyz", "acct", "edge"), // abc's gated route is not xyz's: no owner, refused
+	}
+	sources, refused := PlatformAliasFold(routes)
+	wantSources := map[string]string{"docs.abc.example.com": "docs.example.com", "st.abc.example.com": "st.example.com"}
+	if !maps.Equal(sources, wantSources) {
+		t.Errorf("sources = %v, want %v", sources, wantSources)
+	}
+	wantRefused := map[string]bool{}
+	for _, h := range []string{"c1.docs.abc.example.com", "c2.docs.abc.example.com", "two.abc.example.com", "gb.abc.example.com",
+		"gg.abc.example.com", "nr.abc.example.com", "tun.abc.example.com", "addr.abc.example.com", "bo.abc.example.com",
+		"gone.abc.example.com", "acct.xyz.example.com"} {
+		wantRefused[h] = true
+	}
+	if !maps.Equal(refused, wantRefused) {
+		t.Errorf("refused = %v, want %v", refused, wantRefused)
+	}
+	// The fleet verdict carries the static refusals, so every later fold
+	// holds them out.
+	v := FleetArmVerdict(routes, ForwardOwners{}, false, false)
+	for host := range wantRefused {
+		if _, ok := v.Refused[host]; !ok {
+			t.Errorf("FleetArmVerdict does not refuse %s: %v", host, v.Refused)
+		}
+	}
+	for host := range wantSources {
+		if why, ok := v.Refused[host]; ok {
+			t.Errorf("FleetArmVerdict refuses served alias %s: %s", host, why)
+		}
+	}
+}

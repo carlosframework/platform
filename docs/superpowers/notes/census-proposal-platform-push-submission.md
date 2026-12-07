@@ -64,6 +64,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - new `internal/pusher/watch.go:changed`: reads +file:Stat; written legacy, accepted-legacy, frozen
 - new `internal/pushsubmit/forward.go:SocketForwarder.Send`: reads +file:ReadAll; written legacy, accepted-legacy, frozen
 
-Seal: `9031288c9e9873f4008cc36e46b69c28d9d3151672fea607bb27f7b437988599` → `fa676d5885db12fd8e8fcd4db811729beeba3ae0e04d52bd7fd787bc57c08e74`.
+Seal: `cc805bf265bf8acfe88dd55da3f779ec831d812399288f7db3e87273c614ed8d` → `a00d24c7d6ca08efc1d10d737c217315dad7d0c9bce206eb7af5aa0d40260a83`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-platform-push-submission.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

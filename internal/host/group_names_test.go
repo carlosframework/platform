@@ -627,14 +627,37 @@ var groupNameProducerInventory = map[string]string{
 	// fleetChannelSets (FleetChannelAuth, FleetChannelsHeld, the link merge,
 	// unchanged) to keep Reload under the code-health line limit; same reads,
 	// same order, same failures; no name class.
-	"../edge/edge.go:*Edge.Reload": "57c3519bfc1988b74549ee69f41eef3624019fb32e919d73be3d3c0a93cc22a5",
+	// Gated static aliases (#1760): the platform-alias fold's take is the
+	// named platformAliasEntry (the same source entry, own paths and alias
+	// marks), which also marks a folded minted static row staticApex so the
+	// regional fold still sees it as a real route; the refusal log line and
+	// the final refusal pass are main's. No name derived, published or
+	// routed anew; same class.
+	"../edge/edge.go:*Edge.Reload": "9e71fcf92a78faee1d98048d224418564a3167d0f5144faa4262d2c5fa2cded6",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.
-	"../edge/pagecache.go:routeScope":            "0d0ce1202034e50490832377c0d1568abaf1ee363d38b6763781906f8f1cf5ac",
-	"../edge/platformalias.go:PlatformAliasFold": "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
-	"../edge/regional.go:*Edge.foldRegional":     "2c52d0d9147ab4b426649a78573a8550e0ba1073e2f5e5ef10e894f2570e9a8d",
-	"../provision/forward.go:forwardRowFor":      "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
+	"../edge/pagecache.go:routeScope": "0d0ce1202034e50490832377c0d1568abaf1ee363d38b6763781906f8f1cf5ac",
+	// Gated static aliases (#1760, Paul's option A): a minted static
+	// platform name (socketless static platform row) is served only when
+	// its gate status is established. Its app has no static route: refused.
+	// No gated static route: unchanged. A gated app: refused when the row
+	// is bound or a canary, else served with the entry and gate of the one
+	// ready, unbound, gated route of its app (no ungated local route
+	// beside it), else refused. The name is the minted apex the domains
+	// pass already produced; no name is derived, minted or renamed. Class:
+	// it stays a platform name, served with its owner's entry as a socket
+	// alias is, or withheld everywhere as a refused row is
+	// (FleetArmVerdict carries the refusal); a name attached to a refused
+	// one is skipped, as main skips an attachment of any refused row.
+	"../edge/platformalias.go:PlatformAliasFold": "681c20bbb6e90f8e20652ac88fd92b92f414b397a944dbf0f1aac5e3ed70d57d",
+	// Gated static aliases (#1760, Astra R3 P1.3): a folded minted static
+	// row (upstream.staticApex) counts as a real route in the collision
+	// check, so a regional name over it is denied as it was on main, where
+	// that row was its own entry; no name derived, published or routed
+	// anew; same class.
+	"../edge/regional.go:*Edge.foldRegional": "5a39592a90dfcb3a6d006e98c3ab02b10fedbff3e132cf906e260e3f1568e2e9",
+	"../provision/forward.go:forwardRowFor":  "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
 	// Stateless replicas #511 drill 1 (F4): the stateless binding callback
 	// is handed the row as convergeOwned left it (one local registry Get
 	// of the same host; a failed read is logged and bound next pass). The
