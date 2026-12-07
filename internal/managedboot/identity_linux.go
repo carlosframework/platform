@@ -49,6 +49,19 @@ var errNotRootOwned = errors.New("managedboot: not owned by root alone")
 // by group or other, and the file regular, singly linked and at most limit
 // bytes. present is false with no error only when a component is absent.
 func readRootOwned(root, abs string, owner int, limit int64) ([]byte, bool, error) {
+	return readRootOwnedMode(root, abs, owner, limit, 0)
+}
+
+// readDropIn is a unit's admission drop-in under root, read as
+// readRootOwned reads and with mode exactly 0644 (managed fleets 2c-lite
+// Task 1, the coverage check root makes before it commits a hold).
+func readDropIn(root, unit string, owner int) ([]byte, bool, error) {
+	return readRootOwnedMode(root, "/etc/systemd/system/"+unit+".d/"+AdmissionDropInName, owner, 4096, 0o644)
+}
+
+// readRootOwnedMode is readRootOwned that also requires the file's mode
+// to be exactly mode, unless mode is 0.
+func readRootOwnedMode(root, abs string, owner int, limit int64, mode uint32) ([]byte, bool, error) {
 	if root == "" {
 		root = "/"
 	}
@@ -80,7 +93,7 @@ func readRootOwned(root, abs string, owner int, limit int64) ([]byte, bool, erro
 			unix.Close(fd)
 			return nil, true, err
 		}
-		if int(st.Uid) != owner || st.Mode&0o022 != 0 || (last && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1)) {
+		if int(st.Uid) != owner || st.Mode&0o022 != 0 || (last && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || (mode != 0 && st.Mode&0o7777 != mode))) {
 			unix.Close(fd)
 			return nil, true, errNotRootOwned
 		}

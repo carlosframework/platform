@@ -205,7 +205,7 @@
       "Resource": ["arn:aws:iam::123456789012:user/carlos-managed-fleet/*"],
       "Condition": {
         "StringEquals": {
-          "iam:PermissionsBoundary": "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary"
+          "iam:PermissionsBoundary": "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary"
         }
       }
     },

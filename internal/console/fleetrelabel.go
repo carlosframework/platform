@@ -126,6 +126,11 @@ func (s *Server) fleetRelabelPass(ctx context.Context, now time.Time) error {
 			unlock()
 			continue
 		}
+		if f.Managed {
+			// A managed ready box silent past fleetBoxLostAfter is suspected
+			// from the listing this view already read (managedlost.go).
+			s.noteManagedLost(ctx, f.Name, v, now)
+		}
 		if err := s.reconcileReplicaFleet(ctx, f.Name, v, now); err != nil {
 			jobFailed(ctx, err)
 			log.Printf("console: replica placement %s: %v", f.Name, err)
@@ -210,10 +215,24 @@ type relabel struct {
 // that fails is logged and the others still run.
 func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, now time.Time) (moved int, err error) {
 	ctx = withAppPolicyMemo(ctx) // each app's policy read once a pass (#892 S2 P7)
-	if box, rel := v.labelsPausedBy(); box != "" {
+	plan, _ := s.relabelPlan(ctx, fleet, v, now, "")
+	return s.writeRelabels(ctx, fleet, plan, now), nil
+}
+
+// relabelPlan is relabelFleet's choice of writes from v as of now: every
+// labelled non-replica record of a gone box that is movable and has a
+// destination, or, with only set, those labelled to box only (a confirmed
+// lost box's own records, managed fleets 2c-lite Task 7, planned with
+// reason "lost"). Nothing when the fleet's labels are paused or v was not
+// read whole. With only set, only's own (frozen) report never pauses the
+// plan: its machine is gone and cannot be updated. unmovable counts the
+// considered records the platform cannot move (movableVerified refused, or
+// its manifest could not be verified); they are left where they are.
+func (s *Server) relabelPlan(ctx context.Context, fleet string, v fleetView, now time.Time, only string) (plan []relabel, unmovable int) {
+	if box, rel := v.labelsPausedByExcept(only); box != "" {
 		log.Printf("console: ERROR fleet %s: box %s reports release %s, below the label floor %s: relabelling is paused until it is updated",
 			fleet, box, releaseOrUnknown(rel), release.FleetBoxLabelFloor)
-		return 0, nil
+		return nil, 0
 	}
 	// Moving off a gone box needs the whole view and nothing more: on two
 	// or more active boxes Complete is Active, and a one-box view is whole
@@ -221,27 +240,31 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 	// chooseMoveDestination still refuses a stale, draining or below-floor
 	// survivor.
 	if !v.Complete {
-		return 0, nil
+		return nil, 0
 	}
 	// No first labelling here (D2): only records that already carry a
 	// label are moved.
-	var plan []relabel
 	for _, rec := range v.Records {
-		if rec.ReplicaAssignment != nil || !fleetLabelsRecord(rec) || rec.FleetBox == "" {
+		if rec.ReplicaAssignment != nil || !fleetLabelsRecord(rec) || rec.FleetBox == "" || only != "" && rec.FleetBox != only {
 			continue
 		}
 		reason := v.boxGone(rec.FleetBox, now)
 		if reason == "" {
 			continue
 		}
+		if only != "" {
+			reason = "lost"
+		}
 		ok, stateless, err := s.movableVerified(ctx, rec)
 		if err != nil {
 			log.Printf("console: fleet relabel %s: %s on %s (%s): its manifest cannot be verified: %v; left", fleet, rec.Host, rec.FleetBox, reason, err)
 			jobFailed(ctx, err)
+			unmovable++
 			continue
 		}
 		if !ok {
 			log.Printf("console: fleet relabel %s: %s on %s (%s) is not a record the platform can move; left", fleet, rec.Host, rec.FleetBox, reason)
+			unmovable++
 			continue
 		}
 		refused := s.recordDestinationsRefused(ctx, rec, fleet, v.Boxes)
@@ -254,7 +277,7 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 		v.Load[rec.FleetBox]--
 		plan = append(plan, relabel{rec: rec, to: to, reason: reason})
 	}
-	return s.writeRelabels(ctx, fleet, plan, now), nil
+	return plan, unmovable
 }
 
 // writeRelabels makes plan's writes, each marking its box labelled first,
@@ -374,11 +397,17 @@ func (v fleetView) labelled() bool {
 // fleet. A box with no heartbeat at all reports nothing and does not pause
 // it.
 func (v fleetView) labelsPausedBy() (box, rel string) {
+	return v.labelsPausedByExcept("")
+}
+
+// labelsPausedByExcept is labelsPausedBy with box except's own report left
+// out ("" leaves none out).
+func (v fleetView) labelsPausedByExcept(except string) (box, rel string) {
 	if !v.labelled() {
 		return "", ""
 	}
 	for _, b := range v.Boxes {
-		if !b.LastSeen.IsZero() && !b.AtLabelFloor {
+		if b.Label != except && !b.LastSeen.IsZero() && !b.AtLabelFloor {
 			return b.Label, b.Release
 		}
 	}
@@ -470,7 +499,6 @@ func (e *fleetPausedError) Error() string { return msgLabelsPaused(e.fleet, e.bo
 // every record of a draining box; so is one whose write failed, which is
 // err.
 func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []string, err error) {
-	ctx = withAppPolicyMemo(ctx) // each app's policy read once a drain (#892 S2 P7)
 	if s.cfg.HostClaim {
 		return nil, errFleetDrainHostClaim
 	}
@@ -479,19 +507,38 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 	}
 	unlock := s.lockFleet(fleet)
 	defer unlock()
+	stuck, _, err = s.drainBoxHeld(ctx, fleet, label, time.Now())
+	return stuck, err
+}
+
+// drainBoxHeld is drainBox's body; the caller holds lockFleet. since is
+// the box's drain start as SetFleetBoxDraining answers it: a box already
+// draining keeps its first start, so a re-drain (a removal re-run after a
+// restart, say) adopts it. It is 0 when nothing was written (stuck apps,
+// or an error before the drain). A managed box with a removal keeps its
+// drain: the enrolment drain's clear never runs for it (the removal owns
+// the drain, managed fleets 2c-lite Task 4), so no door clears it.
+func (s *Server) drainBoxHeld(ctx context.Context, fleet, label string, now time.Time) (stuck []string, since int64, err error) {
+	ctx = withAppPolicyMemo(ctx) // each app's policy read once a drain (#892 S2 P7)
+	if s.cfg.HostClaim {
+		return nil, 0, errFleetDrainHostClaim
+	}
+	if s.cfg.Releases == nil {
+		return nil, 0, errors.New("no release store configured")
+	}
 	reg, err := s.openPassRegistry()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var managedReady *managedBox
 	f, e := reg.GetFleet(fleet)
 	if e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	if f != nil && f.Managed {
 		_, boxes, e := s.store.ManagedFleet(ctx, f.Account, fleet)
 		if e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		ready := false
 		for _, b := range boxes {
@@ -501,23 +548,23 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 			}
 		}
 		if !ready {
-			return nil, errManagedJoiningDrain
+			return nil, 0, errManagedJoiningDrain
 		}
 	}
 
 	box, err := findFleetBox(reg, fleet, label)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if box == nil || box.Status != "active" {
-		return nil, errFleetBoxNotActive
+		return nil, 0, errFleetBoxNotActive
 	}
 	v, err := s.loadFleetView(ctx, fleet)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if b, rel := v.labelsPausedBy(); b != "" {
-		return nil, &fleetPausedError{fleet: fleet, box: b, rel: rel}
+		return nil, 0, &fleetPausedError{fleet: fleet, box: b, rel: rel}
 	}
 	recs := v.Records
 	if len(v.Boxes) < 2 {
@@ -526,13 +573,13 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 		var complete bool
 		recs, _, complete, err = s.fleetInventoryFor(ctx, fleet)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if !complete {
-			return nil, errFleetDrainIncomplete
+			return nil, 0, errFleetDrainIncomplete
 		}
 	} else if !v.Active {
-		return nil, errFleetDrainIncomplete
+		return nil, 0, errFleetDrainIncomplete
 	}
 	strand := map[string]bool{}
 	// retired memoises trashRetired per app: one marker read and at most
@@ -623,17 +670,16 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 			stuck = append(stuck, app)
 		}
 		sort.Strings(stuck)
-		return stuck, nil
+		return stuck, 0, nil
 	}
-	now := time.Now()
-	if managedReady != nil {
+	if managedReady != nil && managedReady.Removal == nil {
 		if err := s.finishManagedDrain(ctx, *managedReady, now); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	since, err := reg.SetFleetBoxDraining(fleet, label, now.UnixNano())
+	since, err = reg.SetFleetBoxDraining(fleet, label, now.UnixNano())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	log.Printf("console: fleet drain %s/%s: draining since %s, %d records to move", fleet, label, time.Unix(0, since).UTC().Format(time.RFC3339Nano), len(plan))
 	for i := range v.Boxes {
@@ -649,7 +695,7 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 	if moved < len(plan) {
 		log.Printf("console: fleet drain %s/%s: moved %d of %d records; the relabel worker moves the rest", fleet, label, moved, len(plan))
 	}
-	return nil, nil
+	return nil, since, nil
 }
 
 // trashRetired reports whether the boxes have retired app's routes because

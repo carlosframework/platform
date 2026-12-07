@@ -13,10 +13,12 @@
 #                  and, on a proven bucket, written
 #   credentials.go the fleet user's lifecycle under managed_fleet_user_path
 #
-# A fleet user is made under the shared boundary (aws_iam_policy.
-# store_user_boundary, main.tf), whose fleet statements below are its
-# fleet-data policy (internal/awsmanaged/policy.go) over the bucket prefix.
-# The user's own inline policy narrows that to one bucket and denies the rest.
+# A fleet user is made under its own boundary (aws_iam_policy.
+# managed_fleet_user_boundary, below), whose statements are its fleet-data
+# policy (internal/awsmanaged/policy.go) over the bucket prefix. The user's
+# own inline policy narrows that to one bucket and denies the rest. The
+# boundary has its own name, <iam_name>-managed-fleet-boundary, so it cannot
+# collide with a <iam_name>-store-boundary a root made outside this module.
 #
 # The rendered documents are pinned in internal/awsmanaged/testdata
 # (managed-console-policy.json, managed-boundary-policy.json) by
@@ -36,6 +38,28 @@ locals {
   managed_identity_tags = ["carlos:deployment", "carlos:fleet", "carlos:label", "carlos:operation"]
   managed_bucket_arn    = "arn:aws:s3:::${var.managed_fleet_bucket_prefix}*"
   managed_user_arn      = "arn:aws:iam::${local.managed_account}:user${var.managed_fleet_user_path}*"
+
+  # The legacy switch has no default (variables.tf); null is refused with
+  # managed fleets on, and reads as false everywhere else.
+  managed_legacy_boundary = var.managed_fleets_legacy_boundary == true
+
+  # Both boundary ARNs are built from names, never read from the resources,
+  # so the grant's text and length are known at plan even on the apply that
+  # creates the boundary.
+  # Managed fleets are aws-partition only: this whole file writes arn:aws:,
+  # and data.aws_partition exists only in group mode, which they refuse.
+  managed_fleet_boundary_arn  = "arn:aws:iam::${local.managed_account}:policy/${var.iam_name}-managed-fleet-boundary"
+  managed_legacy_boundary_arn = "arn:aws:iam::${local.managed_account}:policy/${var.iam_name}-store-boundary"
+  # The boundaries a new or repaired fleet user may carry: the fleet user
+  # boundary alone, or, while managed_fleets_legacy_boundary is true, the old
+  # store boundary too, because EnsureUser makes and repairs every user with
+  # the boundary the console is configured with (awsmanaged credentials.go).
+  # Indexed, because a conditional cannot return a string on one side and a
+  # list on the other; the string keeps the usual rendering byte for byte.
+  managed_fleet_user_boundaries = [
+    local.managed_fleet_boundary_arn,
+    [local.managed_fleet_boundary_arn, local.managed_legacy_boundary_arn],
+  ][local.managed_legacy_boundary ? 1 : 0]
 
   managed_subnet_arns = flatten([
     for r in local.managed_regions : [
@@ -193,13 +217,14 @@ locals {
         Resource = concat([var.deployment_bucket_arn, var.data_bucket_arn], var.sibling_staging_arns)
       },
       # The two calls that could mint a principal wider than this role, each
-      # refused unless the user carries the boundary. Same rule as host_store.
+      # refused unless the user carries the fleet user boundary (or, during
+      # the legacy transition, the old one). Same rule as host_store.
       {
         Sid       = "CreateBoundedFleetUsers"
         Effect    = "Allow"
         Action    = ["iam:CreateUser", "iam:PutUserPolicy"]
         Resource  = [local.managed_user_arn]
-        Condition = { StringEquals = { "iam:PermissionsBoundary" = one(aws_iam_policy.store_user_boundary[*].arn) } }
+        Condition = { StringEquals = { "iam:PermissionsBoundary" = local.managed_fleet_user_boundaries } }
       },
       # The drift reads, the key lifecycle and DeleteUser (kept for the later
       # approved cleanup; no runtime caller in 2b-1), all on the fleet path.
@@ -224,9 +249,9 @@ locals {
     ],
   )
 
-  # The fleet statements of the shared boundary: internal/awsmanaged's
-  # fleet-data policy with its one bucket widened to the prefix. Nothing
-  # more, so no fleet user can exceed what that policy would give it.
+  # The fleet user boundary's statements: internal/awsmanaged's fleet-data
+  # policy with its one bucket widened to the prefix. Nothing more, so no
+  # fleet user can exceed what that policy would give it.
   managed_data_prefixes  = ["instances/*", "moves/*", "move-snapshots/*"]
   managed_probe_prefix   = "_carlos/probes/*"
   managed_secrets_object = "system/fleet-secrets-key.json"
@@ -279,6 +304,21 @@ locals {
   ]
 }
 
+# The ceiling every fleet user is made under (the console's
+# CARLOS_MANAGED_FLEET_BOUNDARY, output managed_fleet_user_boundary_arn).
+# A deployment whose fleet users were made under <iam_name>-store-boundary
+# keeps that policy's fleet statements while managed_fleets_legacy_boundary
+# is true (main.tf), until each user has moved here.
+resource "aws_iam_policy" "managed_fleet_user_boundary" {
+  count       = var.managed_fleets_enabled ? 1 : 0
+  name        = "${var.iam_name}-managed-fleet-boundary"
+  description = "Permissions ceiling for CARLOS managed fleet users. Intersected with each user's inline policy, which narrows it to that user's one fleet bucket."
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = local.managed_boundary_statements
+  })
+}
+
 locals {
   managed_console_policy = jsonencode({
     Version   = "2012-10-17"
@@ -324,8 +364,9 @@ resource "aws_iam_policy" "host_managed_fleets" {
   name   = "${var.iam_name}-managed-fleets"
   policy = local.managed_console_policy
   lifecycle {
-    # Fail the plan, not the middle of an apply. Unknown lengths (a policy
-    # naming a resource this apply creates) are checked at apply instead.
+    # Fail the plan, not the middle of an apply. The grant names no
+    # resource attribute (its boundary ARNs are built from names), so its
+    # length, and this resource's count, are known at plan.
     # The only check on this resource, so a test can pin a refusal to it.
     precondition {
       condition     = local.managed_fleets_policy_fits

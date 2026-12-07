@@ -1,0 +1,15 @@
+HTTP/1.1 200 OK
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 19:54:51 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<GetUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <GetUserPolicyResult>
+    <PolicyDocument>%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%7B%22Sid%22%3A%22Bucket%22%2C%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%5B%22s3%3AGetBucketLocation%22%2C%22s3%3AListBucket%22%5D%2C%22Resource%22%3A%5B%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%22%5D%7D%2C%7B%22Sid%22%3A%22Versions%22%2C%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%5B%22s3%3AListBucketVersions%22%5D%2C%22Resource%22%3A%5B%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%22%5D%2C%22Condition%22%3A%7B%22StringLike%22%3A%7B%22s3%3Aprefix%22%3A%5B%22instances%2F%2A%22%2C%22moves%2F%2A%22%2C%22move-snapshots%2F%2A%22%2C%22_carlos%2Fprobes%2F%2A%22%2C%22system%2Ffleet-secrets-key.json%22%5D%7D%7D%7D%2C%7B%22Sid%22%3A%22Data%22%2C%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%5B%22s3%3AGetObject%22%2C%22s3%3APutObject%22%2C%22s3%3ADeleteObject%22%2C%22s3%3AGetObjectVersion%22%2C%22s3%3AAbortMultipartUpload%22%2C%22s3%3AListMultipartUploadParts%22%5D%2C%22Resource%22%3A%5B%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%2Finstances%2F%2A%22%2C%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%2Fmoves%2F%2A%22%2C%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%2Fmove-snapshots%2F%2A%22%5D%7D%2C%7B%22Sid%22%3A%22Probes%22%2C%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%5B%22s3%3AGetObject%22%2C%22s3%3APutObject%22%2C%22s3%3ADeleteObject%22%5D%2C%22Resource%22%3A%5B%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%2F_carlos%2Fprobes%2F%2A%22%5D%7D%2C%7B%22Sid%22%3A%22KeyRead%22%2C%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%5B%22s3%3AGetObject%22%5D%2C%22Resource%22%3A%5B%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%2Fsystem%2Ffleet-secrets-key.json%22%5D%7D%2C%7B%22Sid%22%3A%22KeyCreate%22%2C%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%5B%22s3%3APutObject%22%5D%2C%22Resource%22%3A%5B%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%2Fsystem%2Ffleet-secrets-key.json%22%5D%2C%22Condition%22%3A%7B%22StringEquals%22%3A%7B%22s3%3Aif-none-match%22%3A%5B%22%2A%22%5D%7D%7D%7D%2C%7B%22Sid%22%3A%22OnlyThisBucket%22%2C%22Effect%22%3A%22Deny%22%2C%22Action%22%3A%5B%22s3%3A%2A%22%5D%2C%22NotResource%22%3A%5B%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%22%2C%22arn%3Aaws%3As3%3A%3A%3Acarlos-mf-6bd5cf2f48494217622b7154%2F%2A%22%5D%7D%5D%7D</PolicyDocument>
+    <PolicyName>carlos-fleet-data</PolicyName>
+    <UserName>managed-fleet-6bd5cf2f48494217622b7154</UserName>
+  </GetUserPolicyResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+  </ResponseMetadata>
+</GetUserPolicyResponse>

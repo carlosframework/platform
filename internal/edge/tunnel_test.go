@@ -2,6 +2,7 @@ package edge
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"net"
 	"net/http"
@@ -531,6 +532,73 @@ func TestReloadWiresFleetChannelAuthIntoTunnelHub(t *testing.T) {
 	e.tunnels.ServeHTTP(rec, tunnelReq("acme/pi-1", "tok"))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("fleet channel auth not wired from the registry: got %d, want 500", rec.Code)
+	}
+}
+
+// TestEdgeReloadHeldChannels (managed fleets 2c-lite Task 1): Reload reads
+// FleetChannelsHeld beside FleetChannelAuth and installs both with one
+// SetFleetAuth. A joining managed box is held until its drain clears; a
+// failed FleetChannelsHeld read fails the reload and the previous auth map
+// and held set both keep serving.
+func TestEdgeReloadHeldChannels(t *testing.T) {
+	reg := openReg(t)
+	if ok, err := reg.CreateFleet(registry.Fleet{Name: "shop", Account: "owner", Managed: true}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "shop", Label: "box-1", TokenHash: sha256Hex("tok1"), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddManagedFleetBox(registry.FleetBox{Fleet: "shop", Label: "box-2", TokenHash: sha256Hex("tok2")}, 2000); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewTunnelHub("tunnel.test", nil)
+	e.EnableTunnels(hub)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if !hub.isHeld("shop/box-2") || hub.isHeld("shop/box-1") {
+		t.Fatalf("after reload: box-2 held %v, box-1 held %v", hub.isHeld("shop/box-2"), hub.isHeld("shop/box-1"))
+	}
+	if ok, err := reg.ClearFleetBoxDraining("shop", "box-2", 2000); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if hub.isHeld("shop/box-2") {
+		t.Fatal("box-2 still held after its drain cleared")
+	}
+	// The next reload's held read fails: a new box's credential and box-1's
+	// new drain must both wait for a reload that completes.
+	if _, err := reg.SetFleetBoxDraining("shop", "box-1", 3000); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "shop", Label: "box-3", TokenHash: sha256Hex("tok3"), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", reg.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`ALTER TABLE fleets RENAME COLUMN managed TO managed_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err == nil || !strings.Contains(err.Error(), "f.managed") {
+		t.Fatalf("Reload with FleetChannelsHeld failing = %v, want its error", err)
+	}
+	if _, ok := hub.VerifyDynamic("shop/box-3", "tok3"); ok {
+		t.Fatal("a failed reload installed the new auth map")
+	}
+	if _, ok := hub.VerifyDynamic("shop/box-1", "tok1"); !ok {
+		t.Fatal("a failed reload dropped the previous auth map")
+	}
+	if hub.isHeld("shop/box-1") {
+		t.Fatal("a failed reload installed a new held set")
 	}
 }
 

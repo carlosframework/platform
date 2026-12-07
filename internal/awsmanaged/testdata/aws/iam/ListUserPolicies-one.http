@@ -1,0 +1,16 @@
+HTTP/1.1 200 OK
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 19:54:38 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<ListUserPoliciesResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <ListUserPoliciesResult>
+    <IsTruncated>false</IsTruncated>
+    <PolicyNames>
+      <member>carlos-fleet-data</member>
+    </PolicyNames>
+  </ListUserPoliciesResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+  </ResponseMetadata>
+</ListUserPoliciesResponse>

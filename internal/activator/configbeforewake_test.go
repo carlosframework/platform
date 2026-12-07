@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -15,6 +16,10 @@ import (
 // planned (step 0.69), so the plan's delivered revision and the spawn's
 // read both come after the file is in place.
 func TestConfigIsAskedForBeforeAWakeIsPlannedOrStarted(t *testing.T) {
+	// The planned first wake opens a first-wake observation, and the test
+	// waits for it to settle: at the real 10 s it outlived the test and held
+	// up the next test's setKnob join (carlos CI on 991d04535).
+	setKnob(t, &firstWakeSettle, 50*time.Millisecond)
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
 	a, b, evs := planActivator(t, WakePlan{})
@@ -42,6 +47,7 @@ func TestConfigIsAskedForBeforeAWakeIsPlannedOrStarted(t *testing.T) {
 	}
 	done()
 	evs.wait(t, GenHealthy)
+	evs.wait(t, GenSettled)
 	mu.Lock()
 	got := slices.Clone(order)
 	mu.Unlock()

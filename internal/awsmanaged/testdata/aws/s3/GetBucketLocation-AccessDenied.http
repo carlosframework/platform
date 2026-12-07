@@ -1,0 +1,9 @@
+HTTP/1.1 403 Forbidden
+Content-Type: application/xml
+Date: Sun, 06 Dec 2026 19:52:32 GMT
+Server: AmazonS3
+X-Amz-Id-2: EXAMPLEHOSTID
+X-Amz-Request-Id: EXAMPLEREQUEST00
+
+<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>EXAMPLEREQUEST00</RequestId><HostId>EXAMPLEHOSTID</HostId></Error>

@@ -60,6 +60,9 @@ type managedProber struct {
 	readCreds func() ([]byte, error)
 	busy      sync.Mutex
 	timeout   time.Duration
+	// hold is the root door's hold half (2c-lite, rule 21): the join's
+	// door when it has one, nil otherwise.
+	hold managedHoldDoor
 }
 
 // managedProberFor is the prober for a managed box's join, or nil on a BYO
@@ -69,6 +72,9 @@ func managedProberFor(j *managedJoin) *managedProber {
 		return nil
 	}
 	p := &managedProber{id: j.id, getenv: os.Getenv, timeout: managedProbeTimeout}
+	if d, ok := j.door.(managedHoldDoor); ok {
+		p.hold = d
+	}
 	p.open = func(_ context.Context, c managedboot.EnrolCredentials) (release.Store, error) {
 		bucket, region := p.getenv("CARLOS_HIBERNATE_BUCKET"), p.getenv("CARLOS_HIBERNATE_REGION")
 		if bucket == "" || region == "" {
@@ -111,6 +117,26 @@ func (p *managedProber) Respond(ctx context.Context, req managedboot.ProbeReques
 		reply.Storage = p.challenge(ctx, req)
 	}
 	return reply, nil
+}
+
+// Hold implements edge.ManagedProbeResponder's hold (managed fleets 2c-lite,
+// rule 21): a hold that does not name this box's fleet, label and op is
+// ErrManagedProbeNotMine and root is not asked; otherwise the unchanged
+// wire goes to root's hold door, and the reply names this box and the hold
+// id root committed (the first hold's). The agent never writes hold state.
+func (p *managedProber) Hold(ctx context.Context, wire []byte) (managedboot.HoldReply, error) {
+	h, err := managedboot.PeekHold(wire)
+	if err != nil || h.Fleet != p.id.Fleet || h.Label != p.id.Label || h.Op != p.id.Op {
+		return managedboot.HoldReply{}, edge.ErrManagedProbeNotMine
+	}
+	if p.hold == nil {
+		return managedboot.HoldReply{}, errors.New("managed hold: no root door")
+	}
+	holdID, err := p.hold.ManagedHold(ctx, wire)
+	if err != nil {
+		return managedboot.HoldReply{}, err
+	}
+	return managedboot.HoldReply{Fleet: p.id.Fleet, Label: p.id.Label, Op: p.id.Op, HoldID: holdID}, nil
 }
 
 // installedKeyFP is the fingerprint of CARLOS_SECRETS_KEY, "" when the box

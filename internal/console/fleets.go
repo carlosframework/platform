@@ -1149,6 +1149,18 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 		log.Printf("console: place %s/%s: set placement: %v", acct.Sqid, app, err)
 		return http.StatusInternalServerError, "could not record placement — try again"
 	case !ok:
+		// Nothing written: the target fleet's removal gate (one read, C53,
+		// managed fleets 2c-lite Task 6), else the app changed meanwhile.
+		if name, toFleet := registry.FleetPlacement(target); toFleet {
+			on, gerr := s.store.ManagedFleetRemoving(ctx, name)
+			if gerr != nil {
+				log.Printf("console: place %s/%s: read the removal gate of fleet %s: %v", acct.Sqid, app, name, gerr)
+				return http.StatusInternalServerError, "could not record placement — try again"
+			}
+			if on {
+				return http.StatusConflict, fmt.Sprintf(msgManagedFleetRemoving, name, name)
+			}
+		}
 		return http.StatusConflict, appRegionSetCopy.Changed
 	}
 	if placeColumnWritten != nil {

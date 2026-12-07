@@ -919,7 +919,8 @@ func TestManagedBootUnitDropIns(t *testing.T) {
 			t.Errorf("maintenance unit %s carries the admission condition", u)
 		}
 	}
-	if managedboot.AdmissionDropIn != "[Unit]\nConditionPathExists=/var/lib/carlos-managed-root/admitted\n" {
+	// Rule 12's admitted condition and rule 21's held one (2c-lite).
+	if managedboot.AdmissionDropIn != "[Unit]\nConditionPathExists=/var/lib/carlos-managed-root/admitted\nConditionPathExists=!/var/lib/carlos-managed-root/held\n" {
 		t.Errorf("drop-in body %q", managedboot.AdmissionDropIn)
 	}
 	// The complete path rewrites a deleted and an altered drop-in.

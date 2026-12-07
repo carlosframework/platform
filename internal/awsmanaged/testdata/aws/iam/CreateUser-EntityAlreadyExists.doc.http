@@ -1,0 +1,13 @@
+HTTP/1.1 409 Conflict
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 19:52:31 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<ErrorResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <Error>
+    <Type>Sender</Type>
+    <Code>EntityAlreadyExists</Code>
+    <Message>User with name managed-fleet-6bd5cf2f48494217622b7154 already exists.</Message>
+  </Error>
+  <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+</ErrorResponse>

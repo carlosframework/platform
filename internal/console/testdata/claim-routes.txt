@@ -387,9 +387,11 @@ route POST /api/cli/fleets/{account}/new
 route POST /api/cli/fleets/{account}/{fleet}/boxes
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain
+route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/remove
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags
 route POST /api/cli/fleets/{account}/{fleet}/managed-boxes
+route POST /api/cli/fleets/{account}/{fleet}/remove
 route POST /api/cli/link/publications
 route POST /api/cli/link/rotate
 route POST /api/cli/link/start
@@ -410,6 +412,7 @@ route POST /api/cli/system/hold/release
 route POST /api/cli/system/layout
 route POST /api/cli/system/legacy-routes
 route POST /api/cli/system/lifetimes/cutover
+route POST /api/cli/system/managed-fleets/confirm-gone
 route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
@@ -470,6 +473,7 @@ worker FleetRelabel
 worker LinkSync
 worker LogPlacementDiscrepancies
 worker ManagedFleets
+worker ManagedOrphanSweep
 worker PublishMovesConsole
 worker PublishPlansMarker
 worker ReportApexSquats

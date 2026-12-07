@@ -116,6 +116,7 @@ var closedDoors = []string{
 	"GET /api/cli/fleets/{account}/{fleet}",
 	"GET /api/cli/system/managed-fleets",
 	"PUT /api/cli/system/managed-fleets",
+	"POST /api/cli/system/managed-fleets/confirm-gone",
 	// Deployment-wide scanning policy. There is no {account} to scope a
 	// service credential to, and enabling it starts reading tenant bytes
 	// across every store on the deployment — an owner's decision, not a
@@ -190,7 +191,9 @@ var closedDoors = []string{
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain",
+	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/remove",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags",
+	"POST /api/cli/fleets/{account}/{fleet}/remove",
 	// Tying an unlabelled fleet record to the box serving it (fleet record
 	// labels spec §5) decides where the fleet keeps the instance: the
 	// fleet doors' cut, and owner-gated inside.
@@ -1973,8 +1976,8 @@ func walkClosedDoors(t *testing.T, fx *consoleFixture, tok string) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 130 {
-		t.Errorf("walked %d closed doors, want all %d (and 130 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, push pause, the build probe, the swap policy, the copy count, the interactive setting and its read, two interactive approval poll doors, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, the canary retire (#1634), two release authorize doors, the two unbound-record doors (#1684), four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), and the claimed source door)",
+	if seen != len(closedDoors) || seen != 133 {
+		t.Errorf("walked %d closed doors, want all %d (and 133 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, the managed confirm-gone door, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, nine fleets (with the managed box and fleet remove doors), the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, push pause, the build probe, the swap policy, the copy count, the interactive setting and its read, two interactive approval poll doors, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, the canary retire (#1634), two release authorize doors, the two unbound-record doors (#1684), four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), and the claimed source door)",
 			seen, len(closedDoors))
 	}
 }

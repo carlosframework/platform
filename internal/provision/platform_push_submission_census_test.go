@@ -3,9 +3,10 @@ package provision
 // platformPushSubmissionWriteCensusInventory is the record-write census for
 // branch feat/push-submission (platform push submission, plan
 // docs/superpowers/plans/2026-11-20-platform-push-submission.md), layered on
-// pathMapsFollowups1733WriteCensusInventory (the inventory
-// TestPlan9B8RecordWriteCensus used on main when this branch last merged it). No record write is added,
-// moved or reclassified.
+// managedFleets2cWriteCensusInventory (the inventory
+// TestPlan9B8RecordWriteCensus used on main when this branch last merged it,
+// at b0057e978), keeping every repin of that layer and the ones under it.
+// No record write is added, moved or reclassified.
 //
 //   - const tmpfilesConf (internal/host/bootstrap.go), re-pinned: the
 //     pusher's two directory lines, "d /run/carlos-pusher 0750 root carlos -"
@@ -26,10 +27,10 @@ func platformPushSubmissionWriteCensusInventory() []censusEntry {
 	repins := map[[2]string]string{
 		{"internal/host/bootstrap.go", "const tmpfilesConf"}:                "e4ea2459ebdf831533313216bfcaede2ec76ecaff2f7d7d1a915396e70402c6d",
 		{"internal/host/claimunit_template.go", "const claimBoundTemplate"}: "61f000eafbdf36b751c2331c5b1af8ce8c360d395c4e95a7f3c4bf1655b60548",
-		{"internal/console/routedecls.go", "var routeDecls"}:                "94490a62a4d308628b7d8a1b5eb8d184d60f3493032b0a3124d38deb87ec0b73",
+		{"internal/console/routedecls.go", "var routeDecls"}:                "e2a049eae656c0bb6bd6ad6830af64418fddc42b9306c715a47d32dbf949e6bb",
 		{"internal/console/linkedpolicy.go", "var linkedPolicies"}:          "faaf9e894174335cb689fe50c13c38322552c2d30557b8227894682ea9898efd",
 	}
-	base := pathMapsFollowups1733WriteCensusInventory()
+	base := managedFleets2cWriteCensusInventory()
 	entries := make([]censusEntry, 0, len(base)+1)
 	for _, e := range base {
 		if d, ok := repins[[2]string{e.File, e.Unit}]; ok {

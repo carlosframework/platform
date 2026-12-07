@@ -16,6 +16,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/fleetstore"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -317,8 +318,9 @@ func managedSettle(t *testing.T, s *Server, b managedBox, now time.Time) {
 	}
 }
 
-// managedNoInventoryPolling: neither the fake nor any console source asks
-// the provider for a deployment inventory or console output.
+// managedNoInventoryPolling: the managed worker's passes ask the provider
+// for no deployment inventory and no console output (the hourly orphan
+// sweep, its own worker, is the one listing; TestManagedOrphanSweepBudget).
 func managedNoInventoryPolling(t *testing.T, p *compute.Fake) {
 	t.Helper()
 	if c := p.Calls(); c["ListDeployment"] != 0 || c["ConsoleOutput"] != 0 {
@@ -334,7 +336,7 @@ func managedNoInventoryPolling(t *testing.T, p *compute.Fake) {
 // is counted on its own box only.
 func TestManaged2B1Budget(t *testing.T) {
 	t.Run("source", func(t *testing.T) {
-		outputs := 0
+		outputs, listings := 0, 0
 		entries, err := os.ReadDir(".")
 		if err != nil {
 			t.Fatal(err)
@@ -360,6 +362,12 @@ func TestManaged2B1Budget(t *testing.T) {
 						outputs++
 						return true
 					}
+					// The one deployment listing: the hourly report-only
+					// orphan sweep, one call per region (2c-lite Task 8).
+					if sel.Sel.Name == "ListDeployment" && e.Name() == "managedsweep.go" && fn != nil && fn.Name.Name == "RunManagedOrphanSweep" {
+						listings++
+						return true
+					}
 					if sel.Sel.Name == "ListDeployment" || sel.Sel.Name == "ConsoleOutput" {
 						t.Errorf("%s calls %s", e.Name(), sel.Sel.Name)
 					}
@@ -369,6 +377,9 @@ func TestManaged2B1Budget(t *testing.T) {
 		}
 		if outputs != 1 {
 			t.Errorf("console-output call sites: %d, want 1", outputs)
+		}
+		if listings != 1 {
+			t.Errorf("deployment-listing call sites: %d, want 1", listings)
 		}
 	})
 	for _, n := range []int{1, 10, 100} {
@@ -500,4 +511,226 @@ func TestManaged2B1Budget(t *testing.T) {
 		}
 		managedNoInventoryPolling(t, p)
 	})
+}
+
+// TestManagedRemovalBudget: the removing box's request budget (plan
+// "Request budget"): at most one inventory read, hold send and heartbeat
+// GET a minute, no heartbeat before the first send, no send while a record
+// names the box or after the commit, at most two key-store GETs per send,
+// no provider call until drained, nothing once stopped, and nothing for a
+// settled ready box.
+func TestManagedRemovalBudget(t *testing.T) {
+	// t0 through the cap pass at t0+15m.
+	run := func(g *removalRig) {
+		for i := 0; i <= 90; i++ {
+			managedWokenPass(t, g.s, g.t0.Add(time.Duration(i)*10*time.Second))
+		}
+	}
+	g := newRemovalRig(t)
+	g.hold.reply = holdNever
+	g.beat("", 0, 0, 0, 0)
+	calls := g.p.Calls()
+	run(g)
+	if inv, sends, beats := g.inventoryReads(), g.hold.sends(), g.beats(); inv > 16 || inv == 0 || sends > 15 || sends == 0 || beats > 15 || g.box().Removal.Stopped != managedStopHoldUnconfirmed || !reflect.DeepEqual(calls, g.p.Calls()) {
+		t.Fatalf("uncommitted: %d inventory reads, %d sends, %d heartbeat GETs, %v", inv, sends, beats, g.p.Calls())
+	}
+
+	g = newReadyRig(t)
+	g.record("blog-1.example.com", func(r *provision.Record) { r.FleetBox = g.b.Label })
+	g.drain = g.t0.UnixNano()
+	if _, err := g.reg.SetFleetBoxDraining(g.b.Fleet, g.b.Label, g.drain); err != nil {
+		t.Fatal(err)
+	}
+	g.begin(g.t0)
+	run(g)
+	if g.hold.sends() != 0 || g.beats() != 0 || g.inventoryReads() > 16 {
+		t.Fatal("record names the box", g.hold.sends(), g.beats(), g.inventoryReads())
+	}
+
+	g = newRemovalRig(t)
+	g.beat("", 0, 0, 0, 0)
+	run(g)
+	if g.hold.sends() != 1 || g.beats() > 15 || g.box().Removal.HoldCommittedAt.IsZero() || g.box().Removal.Stopped != managedStopNoReport {
+		t.Fatal("committed", g.hold.sends(), g.beats())
+	}
+	gets, lists := g.st.total()
+	for i := 1; i <= 60; i++ {
+		managedWokenPass(t, g.s, g.t0.Add(16*time.Minute+time.Duration(i)*time.Minute))
+	}
+	if g2, l2 := g.st.total(); g2 != gets || l2 != lists || g.box().Removal.Stopped != managedStopNoReport {
+		t.Fatal("stopped removal read", g2-gets, l2-lists)
+	}
+
+	// Key-store GETs per send: cold, warm and expired cache.
+	g = newRemovalRig(t)
+	hub := newHoldHub(t, g.s)
+	snd := hub.sender(g.s)
+	b := g.box()
+	for _, c := range []struct {
+		name string
+		prep func()
+		max  int
+	}{
+		{"cold", func() {}, 2},
+		{"warm", func() {}, 0},
+		{"expired", func() { g.s.edgeProof.at = time.Now().Add(-time.Minute) }, 2},
+	} {
+		c.prep()
+		before, _ := g.st.total()
+		if _, ok := snd.SendHold(context.Background(), b, g.t0); !ok {
+			t.Fatal(c.name, "send failed")
+		}
+		if after, _ := g.st.total(); after-before > c.max || c.name != "warm" && after == before {
+			t.Fatalf("%s cache: %d store GETs", c.name, after-before)
+		}
+	}
+
+	g = newReadyRig(t)
+	for i := 0; i < 100; i++ {
+		managedWokenPass(t, g.s, g.t0.Add(time.Duration(i)*time.Minute))
+	}
+	if g.hold.sends() != 0 || g.beats() != 0 || g.inventoryReads() != 0 {
+		t.Fatal("settled ready box", g.hold.sends(), g.beats(), g.inventoryReads())
+	}
+}
+
+// TestManagedLostSuspicionBudget: suspicion adds no store read and no
+// provider call to the relabel pass. A one-box fleet lists no heartbeats;
+// a three-box fleet lists them once a pass, as relabelView already does;
+// healthy ready boxes are never looked up.
+func TestManagedLostSuspicionBudget(t *testing.T) {
+	ctx := context.Background()
+	for _, n := range []int{1, 3} {
+		t.Run(fmt.Sprintf("%d boxes", n), func(t *testing.T) {
+			g := newLostRig(t, n)
+			calls := g.p.Calls()
+			for i := 0; i < 12; i++ {
+				at := g.t0.Add(time.Duration(i) * 5 * time.Minute)
+				for _, b := range g.boxes() {
+					g.beat(b.Label, at)
+				}
+				g.relabel(at)
+				g.pass(at.Add(time.Second))
+			}
+			g.st.mu.Lock()
+			lists := g.st.lists["fleets/shop/status/boxes/"]
+			g.st.mu.Unlock()
+			want := 0
+			if n > 1 {
+				want = 12
+			}
+			if lists != want {
+				t.Fatalf("%d heartbeat listings in 12 passes, want %d", lists, want)
+			}
+			if after := g.p.Calls(); !equalCalls(calls, after) {
+				t.Fatalf("provider calls: %v, then %v", calls, after)
+			}
+			if n == 1 {
+				return
+			}
+			// noteManagedLost itself, on the view the pass read: one SQL
+			// read, no store object, no provider call.
+			at := g.t0.Add(2 * time.Hour)
+			g.beat("box-1", at)
+			g.beat("box-3", at)
+			unlock := g.s.lockFleet("shop")
+			v, err := g.s.relabelView(withWriteMemo(ctx), "shop", at)
+			unlock()
+			if err != nil || !v.HeartbeatsWhole {
+				t.Fatal("view", err, v.HeartbeatsWhole)
+			}
+			gets, lists0 := g.st.total()
+			reads := &countUpdates{sqlHandle: g.s.store.db, managed: true}
+			g.s.store.db = reads
+			g.s.noteManagedLost(ctx, "shop", v, at)
+			g.s.store.db = reads.sqlHandle
+			gets1, lists1 := g.st.total()
+			if gets1 != gets || lists1 != lists0 || reads.reads != 1 || !equalCalls(calls, g.p.Calls()) {
+				t.Fatalf("noteManagedLost: %d gets, %d lists, %d SQL reads, calls %v", gets1-gets, lists1-lists0, reads.reads, g.p.Calls())
+			}
+			if g.box("box-2").Lost == nil {
+				t.Fatal("box-2, silent for over an hour, not stamped")
+			}
+		})
+	}
+}
+
+// TestManagedLostBudget: a suspected box whose machine still runs costs at
+// most one Lookup and one heartbeat read every half hour; one whose machine
+// was not found costs its one Lookup and nothing after.
+func TestManagedLostBudget(t *testing.T) {
+	g := newLostRig(t, 1)
+	T := g.t0
+	g.sweep("box-1", T)
+	for at := T; at.Before(T.Add(24 * time.Hour)); at = at.Add(time.Minute) {
+		g.pass(at)
+	}
+	if n, beats := g.lookups(), g.beatGets("box-1"); n > 49 || beats > 49 || n < 48 || beats != n {
+		t.Fatalf("running over 24 h: %d lookups, %d heartbeat reads", n, beats)
+	}
+	if c := g.p.Calls(); c["Terminate"] != 0 || c["Find"] != 0 {
+		t.Fatal("provider calls", c)
+	}
+
+	g = newLostRig(t, 1)
+	g.c.fail(os.ErrNotExist)
+	g.sweep("box-1", T)
+	for at := T; at.Before(T.Add(24 * time.Hour)); at = at.Add(10 * time.Minute) {
+		g.pass(at)
+	}
+	if g.lookups() != 1 || g.beatGets("box-1") != 0 {
+		t.Fatalf("not found over 24 h: %d lookups, %d heartbeat reads", g.lookups(), g.beatGets("box-1"))
+	}
+}
+
+// TestManagedLostMoveBudget: a confirmed box whose record has no box to
+// move to reads the fleet view at +0, +1, +2, +5, +10 minutes then hourly,
+// with no provider call; once nothing names it, it detaches and reads
+// nothing more.
+func TestManagedLostMoveBudget(t *testing.T) {
+	g := newLostRig(t, 1)
+	g.record("blog-1.example.com", "box-1")
+	T := g.t0
+	g.kill("box-1")
+	g.sweep("box-1", T)
+	g.pass(T)
+	if g.box("box-1").Lost.ConfirmedAt.IsZero() {
+		t.Fatal("fixture: not confirmed")
+	}
+	calls := g.p.Calls()
+	reads := g.inventoryLists()
+	var at time.Time
+	var times []time.Duration
+	for at = T.Add(10 * time.Second); at.Before(T.Add(24 * time.Hour)); at = at.Add(time.Minute) {
+		before := g.inventoryLists()
+		g.pass(at)
+		if g.inventoryLists() != before {
+			times = append(times, at.Sub(T.Add(10*time.Second)))
+		}
+	}
+	if n := g.inventoryLists() - reads; n > 29 || n != len(times) {
+		t.Fatalf("%d view reads in 24 h", n)
+	}
+	for i, want := range []time.Duration{0, time.Minute, 3 * time.Minute, 8 * time.Minute, 18 * time.Minute, 78 * time.Minute} {
+		if times[i] != want {
+			t.Fatalf("view read %d at +%s, want +%s (all: %v)", i, times[i], want, times[:6])
+		}
+	}
+	if !equalCalls(calls, g.p.Calls()) {
+		t.Fatalf("provider calls: %v, then %v", calls, g.p.Calls())
+	}
+	g.unrecordLost("blog-1.example.com")
+	for end := at.Add(2 * time.Hour); at.Before(end); at = at.Add(time.Minute) {
+		g.pass(at)
+	}
+	if g.box("box-1").State != "terminated" {
+		t.Fatal("not detached once nothing named it", g.box("box-1").State)
+	}
+	settled := g.inventoryLists()
+	for end := at.Add(3 * time.Hour); at.Before(end); at = at.Add(time.Minute) {
+		g.pass(at)
+	}
+	if g.inventoryLists() != settled || !equalCalls(calls, g.p.Calls()) {
+		t.Fatal("reads after the box detached")
+	}
 }

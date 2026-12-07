@@ -121,17 +121,21 @@ variables {
 run "group_mode_plans_without_managed_fleets" {
   command = plan
   assert {
-    condition     = length(aws_iam_role_policy.host_managed_fleets) == 0 && length(aws_iam_role_policy.group) == 1
-    error_message = "the group harness must plan a group role and no managed fleet grant"
+    condition = (
+      length(aws_iam_role_policy.host_managed_fleets) == 0 && length(aws_iam_policy.host_managed_fleets) == 0 &&
+      length(aws_iam_policy.managed_fleet_user_boundary) == 0 && length(aws_iam_role_policy.group) == 1
+    )
+    error_message = "the group harness must plan a group role and no managed fleet grant or fleet user boundary"
   }
 }
 
 run "bad_group_mode" {
   command = plan
   variables {
-    managed_fleets_enabled      = true
-    managed_fleets_deployment   = "dev"
-    managed_fleet_bucket_prefix = "carlos-fleet-"
+    managed_fleets_enabled         = true
+    managed_fleets_legacy_boundary = false
+    managed_fleets_deployment      = "dev"
+    managed_fleet_bucket_prefix    = "carlos-fleet-"
     managed_fleets_regions = {
       "eu-west-1" = { image = "ami-0123456789abcdef0", subnets = ["subnet-00000000000000001"], security_groups = ["sg-0123456789abcdef9"], instance_types = ["t4g.small"] }
     }

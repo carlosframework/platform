@@ -1027,6 +1027,33 @@ func (e *Edge) statusHandlerFor(rt registry.Route) http.Handler {
 	return newStatusHandler(e.staticStore)
 }
 
+// fleetChannelSets is Reload's first registry read with tunnels on: the
+// fleet channel credentials (FleetChannelAuth) merged with the well-formed
+// link channels, and, read right after them, FleetChannelsHeld (managed
+// fleets 2c-lite Task 1): the managed boxes the unlabelled fallback skips,
+// installed with the credentials in one SetFleetAuth. Either read failing
+// fails the reload, as before.
+func (e *Edge) fleetChannelSets(linkAuth map[string]string) (map[string]string, map[string]int64, error) {
+	fleetAuth, err := e.reg.FleetChannelAuth()
+	if err != nil {
+		return nil, nil, err
+	}
+	held, err := e.reg.FleetChannelsHeld()
+	if err != nil {
+		return nil, nil, err
+	}
+	channelAuth := make(map[string]string, len(fleetAuth)+len(linkAuth))
+	maps.Copy(channelAuth, fleetAuth)
+	for name, hash := range linkAuth {
+		// Only a well-formed link channel name, which no fleet name
+		// can collide with (its ':' is outside the fleet alphabet).
+		if _, ok := registry.LinkOfChannel(name); ok {
+			channelAuth[name] = hash
+		}
+	}
+	return channelAuth, held, nil
+}
+
 // Reload rebuilds the host→backend map from the registry and swaps it in
 // atomically. Safe to call while serving.
 //
@@ -1118,6 +1145,10 @@ func (e *Edge) Reload() (err error) {
 	// judges a link-placed forward row by. Link owners never enter the door's
 	// fleet snapshot.
 	var channelAuth map[string]string
+	// heldChannels (managed fleets 2c-lite Task 1) is FleetChannelsHeld,
+	// read right after FleetChannelAuth and installed with it in one
+	// SetFleetAuth: the managed boxes the unlabelled fallback skips.
+	var heldChannels map[string]int64
 	var owners ForwardOwners
 	hub := false
 	// verdict is FleetArmVerdict over this listing, the one decision the
@@ -1130,18 +1161,8 @@ func (e *Edge) Reload() (err error) {
 	// catch-all, so no attached hostname, regional row or "*.<parent>"
 	// fallback of another route serves the refused name.
 	if e.tunnels != nil {
-		fleetAuth, err := e.reg.FleetChannelAuth()
-		if err != nil {
+		if channelAuth, heldChannels, err = e.fleetChannelSets(linkAuth); err != nil {
 			return err
-		}
-		channelAuth = make(map[string]string, len(fleetAuth)+len(linkAuth))
-		maps.Copy(channelAuth, fleetAuth)
-		for name, hash := range linkAuth {
-			// Only a well-formed link channel name, which no fleet name
-			// can collide with (its ':' is outside the fleet alphabet).
-			if _, ok := registry.LinkOfChannel(name); ok {
-				channelAuth[name] = hash
-			}
 		}
 		owners.Fleets, err = e.reg.FleetOwners()
 		if err != nil {
@@ -1643,9 +1664,10 @@ func (e *Edge) Reload() (err error) {
 	// Fleet channel auth and the door's tenancy map, read before the routes
 	// loop (above), applied here as they always were. The link half of the
 	// set is the map SetLinkAuth already applied at the top, so for links
-	// this swap changes and closes nothing.
+	// this swap changes and closes nothing. The held set goes in with the
+	// credentials, in the same critical section.
 	if e.tunnels != nil {
-		e.tunnels.SetDynamicAuth(channelAuth)
+		e.tunnels.SetFleetAuth(channelAuth, heldChannels)
 		e.fleetAccounts.Store(&owners.Fleets)
 	}
 	// Probers BEFORE the map swap — the opposite order to RetireExcept below,
@@ -2301,6 +2323,11 @@ func (e *Edge) serveReservedFirst(w http.ResponseWriter, r *http.Request, pinned
 		e.serveManagedProbe(w, r)
 		return true
 	}
+	// The managed hold (2c-lite, rule 21) rides the probe's path and guards.
+	if !pinned && e.managedProbe != nil && r.URL.Path == managedHoldPath {
+		e.serveManagedHold(w, r)
+		return true
+	}
 	// The managed probe's marker and the hub's channel attestation are the
 	// hub's to send (fleetprobe.go), never a client's, on any arm. Deleted
 	// here, right after the one branch that reads the marker and before
@@ -2327,6 +2354,11 @@ func (e *Edge) serveHub(w http.ResponseWriter, r *http.Request) {
 	// exact path; anything else keeps the hub's 404.
 	if r.Method == http.MethodPost && r.URL.RawPath == "" && r.URL.Path == fleetProbePath {
 		e.serveFleetProbe(w, r)
+		return
+	}
+	// The console's managed hold (2c-lite, rule 21): forwarded only.
+	if r.Method == http.MethodPost && r.URL.RawPath == "" && r.URL.Path == fleetHoldPath {
+		e.serveFleetHold(w, r)
 		return
 	}
 	e.tunnels.ServeHTTP(w, r)
@@ -4674,10 +4706,20 @@ var errFleetDark = errors.New("edge: fleet has no connected channel")
 //  1. boxLabel (the route's bound box, Route.FleetBox) if its channel
 //     "<fleet>/<boxLabel>" is connected.
 //  2. else the first name in ConnectedOfFleet(fleet)'s sorted order — ANY
-//     connected box of the fleet. That box's own activator wakes its
-//     instance locally; a bound-but-different box racing it awake is the
-//     lease's job to arbitrate, not this edge's.
+//     connected box of the fleet — that is not held (firstUnheldOfFleet).
+//     That box's own activator wakes its instance locally; a
+//     bound-but-different box racing it awake is the lease's job to
+//     arbitrate, not this edge's.
 //  3. else "" — the fleet is dark.
+//
+// Held (managed fleets 2c-lite Task 1) is a managed fleet's box that is
+// joining or being removed (registry.FleetChannelsHeld, installed with the
+// credentials by SetFleetAuth). Labels are box-N, so a joining box-10 sorts
+// before a ready box-2 and would otherwise take every unlabelled request. A
+// managed fleet whose only connected boxes are held answers as a dark
+// fleet. The connections and the held set are read under one lock. This is
+// routing hygiene only (fewer failed late requests): a held box's own root
+// refuses to start a workload whatever routes to it (rule 21).
 //
 // boxLabel may be "" (a route that wants a fleet but has no box assigned
 // yet), which just skips straight to the fallback step.
@@ -4700,12 +4742,7 @@ func fleetChannelFor(fleet, boxLabel string, authoritative bool, hub *TunnelHub)
 	if authoritative {
 		return ""
 	}
-	for _, name := range hub.ConnectedOfFleet(fleet) {
-		if hub.serving(name) {
-			return name
-		}
-	}
-	return ""
+	return hub.firstUnheldOfFleet(fleet)
 }
 
 // fleetBoxOf is the box fleetProxy dials for t first, and whether that box
@@ -5429,12 +5466,16 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 		return tr.(*http.Transport)
 	}
 	dialer := &net.Dialer{Timeout: backhaulDialTimeout}
+	// Read once, here: net/http can still be dialling after the request that
+	// asked for the connection has returned, so the closure must not read
+	// the package seam a test restores in its cleanup.
+	port := backhaulPort
 	tr := &http.Transport{
 		// The address is ignored, multiProxy-style: it is the outbound URL's
 		// authority, which is the HOST (for SNI, verification and pooling) and
 		// never where the bytes go. The home edge is at its EIP.
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(eip, backhaulPort))
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(eip, port))
 			if err != nil {
 				return nil, &forwardConnectError{err}
 			}

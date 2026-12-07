@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/managedboot"
@@ -144,6 +145,27 @@ func managedDeclaredUnits(root string, uid int) ([]string, error) {
 	}
 	return appconfig.DeclaredUnits(raw)
 }
+
+// managedHoldRequired is the hold's required unit set (managed fleets
+// 2c-lite, rule 21): every workload template (managedboot.WorkloadUnits,
+// which TestManagedUnitClassification pins to GatedUnits' answer over the
+// embedded units) and every named unit the live declaration names, read as
+// managedDeclaredUnits reads it. An unreadable declaration is an error,
+// never an empty set. Root commits a hold only when each of these carries
+// the current admission drop-in.
+func managedHoldRequired(root string) ([]string, error) {
+	named, err := managedDeclaredUnits(root, managedUnitUID)
+	if err != nil {
+		return nil, err
+	}
+	out := append(slices.Clone(managedboot.WorkloadUnits), named...)
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// managedHoldRequiredLive is managedHoldRequired on this box: the
+// ManagedRequired hook each instance-control entry point carries.
+func managedHoldRequiredLive() ([]string, error) { return managedHoldRequired("/") }
 
 // managedEnsureDropIn makes <unit>.d/<name> under the unit directory an
 // exact root-owned 0644 single-link file, in a root-owned directory chain

@@ -125,10 +125,12 @@ features list	customer	-	-	-	-	-
 features set	customer	-	-	-	-	-
 fleets add-box	customer	-	-	-	-	-
 fleets boxes add	customer	-	-	-	-	-
+fleets boxes remove	customer	-	-	-	-	-
 fleets create	customer	-	-	-	-	-
 fleets detach-box	customer	-	-	-	-	-
 fleets drain	customer	-	-	-	-	-
 fleets ls	customer	-	-	-	-	-
+fleets remove	customer	-	-	-	-	-
 fleets rotate-token	customer	-	-	-	-	-
 fleets secrets-key	customer	-	-	-	-	-
 fleets show	customer	-	-	-	-	-
@@ -350,6 +352,7 @@ system layout status	operator	-	-	-	-	-
 system legacy-routes assign	operator	-	-	-	-	-
 system lifetimes cutover	operator	-	-	-	-	-
 system managed-boot	box-local	-	-	-	-	-
+system managed-fleets confirm-gone	operator	-	-	-	-	-
 system managed-fleets set	operator	-	-	-	-	-
 system managed-fleets show	operator	-	-	-	-	-
 system media status	operator	-	-	-	-	-

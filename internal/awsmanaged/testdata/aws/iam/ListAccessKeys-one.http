@@ -1,0 +1,21 @@
+HTTP/1.1 200 OK
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 19:54:38 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<ListAccessKeysResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <ListAccessKeysResult>
+    <IsTruncated>false</IsTruncated>
+    <AccessKeyMetadata>
+      <member>
+        <AccessKeyId>AKIAIOSFODNN7EXAMPLE</AccessKeyId>
+        <UserName>managed-fleet-6bd5cf2f48494217622b7154</UserName>
+        <Status>Active</Status>
+        <CreateDate>2026-11-22T00:23:05Z</CreateDate>
+      </member>
+    </AccessKeyMetadata>
+  </ListAccessKeysResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+  </ResponseMetadata>
+</ListAccessKeysResponse>

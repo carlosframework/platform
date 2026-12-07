@@ -75,7 +75,7 @@ fatal	.	fatalConfigWrite	os.Exit	1
 fatal	.	featuresCommand	log.Fatal	1
 fatal	.	fleetsCommand	log.Fatal	1
 fatal	.	fleetsCommand	os.Exit	1
-fatal	.	fleetsSignedInSession	log.Fatal	2
+fatal	.	fleetsSignedInSession	log.Fatal	1
 fatal	.	gateCommand	log.Fatal	1
 fatal	.	gateHosts	log.Fatalf	2
 fatal	.	gitShortHead	log.Fatal	1

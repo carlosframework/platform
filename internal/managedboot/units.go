@@ -13,8 +13,10 @@ import (
 // reset is always followed by this assignment.
 const AdmissionDropInName = "zz-carlos-managed-admission.conf"
 
-// AdmissionDropIn is the body of every workload unit's admission drop-in.
-const AdmissionDropIn = "[Unit]\nConditionPathExists=" + AdmittedMarker + "\n"
+// AdmissionDropIn is the body of every workload unit's admission drop-in:
+// root has admitted the box (rule 12) and root has not held it (rule 21).
+// systemd ANDs the two conditions.
+const AdmissionDropIn = "[Unit]\nConditionPathExists=" + AdmittedMarker + "\nConditionPathExists=!" + HeldMarker + "\n"
 
 // ControlDropInName lets the root control service write the admission
 // directory under its ProtectSystem=strict sandbox.

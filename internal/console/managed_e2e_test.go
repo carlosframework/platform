@@ -909,4 +909,37 @@ func TestManaged2B1SecretSurfaces(t *testing.T) {
 	if launches < 3 || finds < 2 {
 		t.Fatalf("the provider failure paths did not run: %d launches, %d finds", launches, finds)
 	}
+	// Launch rejections wrapping provider text, one with a reason field an
+	// adapter filled from it: the persisted reason is one of the fixed
+	// values and no note, summary, row or log carries the text.
+	rs, rp, rnow := managedE2E(t, 2)
+	rejections := 0
+	rs.cfg.ManagedCompute = &managedComputeScript{Fake: rp, launch: func(context.Context, compute.LaunchSpec) (compute.Instance, error) {
+		if rejections++; rejections == 1 {
+			return compute.Instance{}, fmt.Errorf("provider said: %s: %w", providerSecret, compute.LaunchRejection{Reason: compute.LaunchReason(providerSecret)})
+		}
+		return compute.Instance{}, fmt.Errorf("provider said: %s: %w", providerSecret, compute.LaunchRejection{Reason: compute.LaunchReasonCapacity})
+	}}
+	rs.wakeManagedFleets()
+	_ = rs.RunManagedFleetsPass(ctx, rnow)
+	rs.wakeManagedFleets()
+	_ = rs.RunManagedFleetsPass(ctx, rnow.Add(time.Minute))
+	rshow := managedAPICall(rs, "show", "abc", "production", "")
+	rshown := managedAPIReply(t, rshow)
+	if rejections != 2 || rshown.Operation == nil || rshown.Operation.Summary == "" || len(rshown.Boxes) != 2 || rshown.Boxes[0].Note == "" || rshown.Boxes[1].Note == "" {
+		t.Fatalf("rejection fixture: %d %s", rejections, rshow.Body)
+	}
+	rsurfaces := map[string][]byte{"show": rshow.Body.Bytes(), "logs": logs.Bytes()}
+	for _, b := range e2eBoxes(t, rs) {
+		if b.LaunchReason != compute.LaunchReasonOther && b.LaunchReason != compute.LaunchReasonCapacity {
+			t.Fatalf("persisted reason %q", b.LaunchReason)
+		}
+		raw, _ := json.Marshal(b)
+		rsurfaces["box "+b.Label] = raw
+	}
+	for where, raw := range rsurfaces {
+		if bytes.Contains(raw, []byte("SENTINEL")) || bytes.Contains(raw, []byte("provider said")) {
+			t.Errorf("provider text in %s: %s", where, raw)
+		}
+	}
 }

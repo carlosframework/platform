@@ -10,6 +10,14 @@ import (
 // AdmissionPath is root's verified admission record. It and AdmittedMarker
 // live in RootAdmissionDir, root:root 0700, which the service user cannot
 // enter, so no file carlos can create, replace or link decides admission.
+//
+// Admission closes there too (managed fleets 2c-lite, rule 21, hold.go):
+// root's verified hold writes HoldPath and then HeldMarker beside them,
+// and every workload unit's drop-in requires HeldMarker's absence as well
+// as AdmittedMarker, so after a hold no workload starts on any routing
+// path. The hold is one-way: nothing removes either file, and the first
+// hold id is the one root reports. The hub only forwards a hold; root's
+// own record is the authority.
 const AdmissionPath = RootAdmissionDir + "/admission.json"
 
 // RootOwner is the uid and gid every file root's admission decision reads

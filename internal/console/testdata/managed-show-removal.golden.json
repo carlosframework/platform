@@ -1,0 +1,621 @@
+{
+  "before_ready": {
+    "boxes": [
+      {
+        "checks": {},
+        "label": "box-1",
+        "last_error": "",
+        "note": "terminating its machine",
+        "removal": "active",
+        "state": "removing",
+        "version": ""
+      }
+    ],
+    "managed": true,
+    "name": "shop",
+    "operation": {
+      "error": "",
+      "id": "op-golden",
+      "kind": "create",
+      "outcome": "",
+      "plan": {
+        "boxes": 1,
+        "instance_type": "m7g.large",
+        "region": "eu-west-1",
+        "size": "large"
+      },
+      "requested": 1,
+      "state": "open"
+    }
+  },
+  "done": {
+    "boxes": [
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-1",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-2",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-3",
+        "last_error": "",
+        "note": "removed. its machine is terminated and the box is detached",
+        "removal": "done",
+        "state": "terminated",
+        "version": "v0.34.0"
+      }
+    ],
+    "managed": true,
+    "name": "production",
+    "operation": {
+      "error": "",
+      "id": "op-golden",
+      "kind": "create",
+      "outcome": "success",
+      "plan": {
+        "boxes": 3,
+        "instance_type": "m7g.large",
+        "region": "eu-west-1",
+        "size": "large"
+      },
+      "requested": 3,
+      "state": "done"
+    }
+  },
+  "hourly": {
+    "boxes": [
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-1",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-2",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-3",
+        "last_error": "",
+        "note": "terminating its machine",
+        "removal": "confirming",
+        "state": "removing",
+        "version": "v0.34.0"
+      }
+    ],
+    "managed": true,
+    "name": "production",
+    "operation": {
+      "error": "",
+      "id": "op-golden",
+      "kind": "create",
+      "outcome": "success",
+      "plan": {
+        "boxes": 3,
+        "instance_type": "m7g.large",
+        "region": "eu-west-1",
+        "size": "large"
+      },
+      "requested": 3,
+      "state": "done"
+    }
+  },
+  "moving": {
+    "boxes": [
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-1",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-2",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-3",
+        "last_error": "",
+        "note": "moving its instances to the fleet's other boxes",
+        "removal": "active",
+        "state": "removing",
+        "version": "v0.34.0"
+      }
+    ],
+    "managed": true,
+    "name": "production",
+    "operation": {
+      "error": "",
+      "id": "op-golden",
+      "kind": "create",
+      "outcome": "success",
+      "plan": {
+        "boxes": 3,
+        "instance_type": "m7g.large",
+        "region": "eu-west-1",
+        "size": "large"
+      },
+      "requested": 3,
+      "state": "done"
+    }
+  },
+  "stopped_instances_running": {
+    "boxes": [
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-1",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-2",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-3",
+        "last_error": "",
+        "note": "removal stopped. instances still ran on it after 15 minutes, so its machine was not terminated. the box takes no new instances. try again with carlos fleets boxes remove production box-3",
+        "removal": "stopped",
+        "state": "removing",
+        "version": "v0.34.0"
+      }
+    ],
+    "managed": true,
+    "name": "production",
+    "operation": {
+      "error": "",
+      "id": "op-golden",
+      "kind": "create",
+      "outcome": "success",
+      "plan": {
+        "boxes": 3,
+        "instance_type": "m7g.large",
+        "region": "eu-west-1",
+        "size": "large"
+      },
+      "requested": 3,
+      "state": "done"
+    }
+  },
+  "terminating": {
+    "boxes": [
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-1",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-2",
+        "last_error": "",
+        "state": "ready",
+        "version": "v0.34.0"
+      },
+      {
+        "checks": {
+          "owner_record": {
+            "reason": "",
+            "state": "pass"
+          },
+          "registered": {
+            "reason": "",
+            "state": "pass"
+          },
+          "rootfs_ready": {
+            "reason": "",
+            "state": "pass"
+          },
+          "router_probe": {
+            "reason": "",
+            "state": "pass"
+          },
+          "storage": {
+            "reason": "",
+            "state": "pass"
+          },
+          "version": {
+            "reason": "",
+            "state": "pass"
+          }
+        },
+        "label": "box-3",
+        "last_error": "",
+        "note": "terminating its machine",
+        "removal": "active",
+        "state": "removing",
+        "version": "v0.34.0"
+      }
+    ],
+    "managed": true,
+    "name": "production",
+    "operation": {
+      "error": "",
+      "id": "op-golden",
+      "kind": "create",
+      "outcome": "success",
+      "plan": {
+        "boxes": 3,
+        "instance_type": "m7g.large",
+        "region": "eu-west-1",
+        "size": "large"
+      },
+      "requested": 3,
+      "state": "done"
+    }
+  }
+}

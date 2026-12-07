@@ -21,6 +21,38 @@ var (
 	ErrIdentityMismatch = errors.New("instance identity mismatch")
 )
 
+// LaunchReason is the provider-neutral reason a launch was rejected. It is
+// one of the four fixed values below: adapters map their own error codes to
+// it and keep the provider's message to themselves, so a reason can be
+// persisted and shown to a member as it is.
+type LaunchReason string
+
+const (
+	LaunchReasonCapacity      LaunchReason = "capacity"
+	LaunchReasonInstanceLimit LaunchReason = "instance_limit"
+	LaunchReasonSettings      LaunchReason = "settings"
+	LaunchReasonOther         LaunchReason = "other"
+)
+
+// LaunchRejection is an ErrLaunchRejected that says why.
+type LaunchRejection struct{ Reason LaunchReason }
+
+func (r LaunchRejection) Error() string { return "launch rejected: " + string(r.Reason) }
+func (r LaunchRejection) Unwrap() error { return ErrLaunchRejected }
+
+// LaunchRejectionReason is the reason err carries: LaunchReasonOther unless
+// err wraps a LaunchRejection with one of the four fixed reasons.
+func LaunchRejectionReason(err error) LaunchReason {
+	var r LaunchRejection
+	if errors.As(err, &r) {
+		switch r.Reason {
+		case LaunchReasonCapacity, LaunchReasonInstanceLimit, LaunchReasonSettings:
+			return r.Reason
+		}
+	}
+	return LaunchReasonOther
+}
+
 type Identity struct{ Deployment, Fleet, Label, Operation string }
 type LaunchSpec struct {
 	Identity

@@ -1,0 +1,19 @@
+HTTP/1.1 200 OK
+Content-Type: text/xml
+Date: Sun, 06 Dec 2026 20:47:13 GMT
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<ListAttachedUserPoliciesResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <ListAttachedUserPoliciesResult>
+    <IsTruncated>false</IsTruncated>
+    <AttachedPolicies>
+      <member>
+        <PolicyArn>arn:aws:iam::aws:policy/AdministratorAccess</PolicyArn>
+        <PolicyName>AdministratorAccess</PolicyName>
+      </member>
+    </AttachedPolicies>
+  </ListAttachedUserPoliciesResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-4000-8000-000000000000</RequestId>
+  </ResponseMetadata>
+</ListAttachedUserPoliciesResponse>

@@ -3,6 +3,7 @@ package compute
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -129,6 +130,33 @@ func TestFakeNthCapacityFailure(t *testing.T) {
 	got, _ := f.ListDeployment(ctx, "region", "deployment")
 	if len(got) != 2 {
 		t.Fatal(got)
+	}
+}
+func TestLaunchRejectionReason(t *testing.T) {
+	wrapped := fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", LaunchRejection{Reason: LaunchReasonCapacity}))
+	if !errors.Is(wrapped, ErrLaunchRejected) || LaunchRejectionReason(wrapped) != LaunchReasonCapacity {
+		t.Fatalf("wrapped twice: %v %q", wrapped, LaunchRejectionReason(wrapped))
+	}
+	if got := (LaunchRejection{Reason: LaunchReasonInstanceLimit}).Error(); got != "launch rejected: instance_limit" {
+		t.Fatal(got)
+	}
+	for _, r := range []LaunchReason{LaunchReasonCapacity, LaunchReasonInstanceLimit, LaunchReasonSettings, LaunchReasonOther} {
+		if got := LaunchRejectionReason(LaunchRejection{Reason: r}); got != r {
+			t.Fatal(r, got)
+		}
+	}
+	// Only the four fixed values survive: anything else an adapter or a
+	// wrapper put in the field reads as other.
+	for _, err := range []error{nil, ErrLaunchRejected, fmt.Errorf("%w: capacity", ErrLaunchRejected), errors.New("capacity"), LaunchRejection{Reason: "provider said: no"}, LaunchRejection{}} {
+		if got := LaunchRejectionReason(err); got != LaunchReasonOther {
+			t.Fatalf("%v: %q", err, got)
+		}
+	}
+	// The fake's numbered failure is a capacity rejection.
+	f := NewFake()
+	f.FailLaunchNumber = 1
+	if _, err := f.Launch(context.Background(), spec("one")); !errors.Is(err, ErrLaunchRejected) || LaunchRejectionReason(err) != LaunchReasonCapacity {
+		t.Fatal(err)
 	}
 }
 func TestFakeConcurrentCalls(t *testing.T) {

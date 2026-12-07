@@ -269,7 +269,7 @@ On your own fleet, an app can also use 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g 
 
 After a size change, the command prints each box's memory committed to awake instances, out of its total. CPU and IO change at once. A larger size's memory applies when an instance next starts or is deployed. A smaller size applies only when the instance starts cold. Restart it to apply the new memory now. `carlos status --layout` shows the size each instance runs at.
 
-The console records a change, and the app's boxes apply it. A box that follows the deployment's change index does so within seconds; any other box within about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range.
+The console records a change, and the app's boxes apply it. A box in your own fleet usually picks up a policy change within about 6 minutes and at most about 11; a box that follows the deployment's change index does so within seconds; any other box takes up to about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range.
 
 #### Interactive sessions
 
@@ -3264,6 +3264,22 @@ New boxes use the current settings for that size. If the operator has removed
 the region or size, you cannot add boxes. Operations already in progress keep
 their accepted plans.
 
+### carlos fleets boxes remove
+
+Remove one box from a managed fleet. Its instances move to the fleet's other boxes, the console waits up to 15 minutes for them to stop, then terminates the machine and detaches the box. The fleet's bucket is kept. If an instance has nowhere to go, nothing changes and the apps are named. If instances still run after 15 minutes, the removal stops without terminating anything and carlos fleets show says why; run the command again to wait another 15 minutes.
+
+```sh
+carlos fleets boxes remove production box-3
+```
+
+### carlos fleets remove
+
+Remove every box of a managed fleet. The command is refused while any app is placed on the fleet. The fleet and its bucket are kept: carlos fleets boxes add brings it back on the same bucket.
+
+```sh
+carlos fleets remove production
+```
+
 ### carlos fleets show
 
 Check each box's state and reported version. For managed fleets, you also see
@@ -3280,6 +3296,8 @@ and reasons, and the command exits with a failure status. With no operation in p
 
 If a box has not reported its version, you see `unknown`. Bring-your-own fleets
 have no managed readiness checks. Use `--account-id` to select an exact account ID.
+
+When a box stops reporting, carlos fleets show says why: its machine is still running, stopped, terminated, or cannot be found. On a fleet with two or more boxes the console notices after about 20 minutes. On a one-box fleet it notices within about an hour, once the machine is terminated or gone. The box's instances move to the fleet's other boxes. A box whose machine cannot be found counts toward your box limit until an operator confirms it is gone. carlos fleets show keeps following while a box is being removed.
 
 <!-- COPY: linked deployments slice 1, carlos link and carlos links: drafts awaiting copy review (Task 9 copy addendum). -->
 ### carlos link
@@ -3819,6 +3837,14 @@ and try again. Enabling requires a usable change index. This configures the
 provider-neutral core; real managed launches remain off until the approved
 provider drill. Disabling admission leaves existing reservations and cleanup
 intact.
+
+#### carlos system managed-fleets confirm-gone
+
+Confirm that a lost managed box's machine is gone, after checking the cloud account. Only for a box whose show line says its machine cannot be found. Requires a configured system operator.
+
+```sh
+carlos system managed-fleets confirm-gone production box-2
+```
 
 <!-- COPY: managed fleet provider settings await controller copy review. -->
 #### Managed fleet providers on the console

@@ -2195,12 +2195,6 @@ var reconcileMu sync.Mutex
 // reads each app's with one GET (ReconcileConfig.Policies).
 var armedPolicyCache atomic.Pointer[provision.PolicyCache]
 
-// armPolicyCache builds the process's policy cache over the armed change
-// watch. RunAgent calls it once, after armChangeIndex.
-func armPolicyCache() {
-	armedPolicyCache.Store(provision.NewPolicyCache(armedChangeWatch.Load()))
-}
-
 // bounce builds the restart callback SyncExec calls for a route whose
 // rendered config actually changed. Shared by BOTH config loops (hourly
 // configSyncLoop and the fast configGenLoop) rather than duplicated per
@@ -5120,7 +5114,8 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 // The display name (p.NameRegion, status.DisplayName) is derived after the
 // override, so it always follows the label the report is published under.
 func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p status.Probes, publish bool, labelOverride string) error {
-	routes, err := reg.List()
+	// Root's hold first, then the routes (managedhold.go, rule 21).
+	routes, stampManaged, err := managedStatusRoutes(ctx, reg)
 	if err != nil {
 		return err
 	}
@@ -5146,7 +5141,7 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 	if labelOverride != "" {
 		box.Label = labelOverride
 	}
-	box.ManagedKey = managedKeyHeartbeat()
+	stampManaged(&box)
 	if p.NameRegion != "" {
 		box.Name = status.DisplayName(box.Label, p.NameRegion)
 	}

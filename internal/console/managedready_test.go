@@ -310,7 +310,8 @@ func TestManagedReadinessBudget(t *testing.T) {
 	if st.gets[beat] != reads || st.gets[owner] != owners || st.lists != 0 {
 		t.Fatal(st.gets, st.lists)
 	}
-	b = workerBox(t, s)
+	// A ready box leaves ready only through a drained removal (2c-lite).
+	b = workerDrain(t, s, workerBox(t, s), now)
 	workerAdvance(t, s, b, func(b *managedBox) { b.State = "terminated" })
 	workerStep(t, s, now.Add(3*time.Minute))
 	if st.gets[beat] != reads || st.gets[owner] != owners {

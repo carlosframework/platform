@@ -1,0 +1,11 @@
+HTTP/1.1 200 OK
+Cache-Control: no-cache, no-store
+Content-Type: text/xml;charset=UTF-8
+Date: Sun, 06 Dec 2026 19:52:34 GMT
+Server: AmazonEC2
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+Vary: accept-encoding
+X-Amzn-Requestid: 00000000-0000-4000-8000-000000000000
+
+<?xml version="1.0" encoding="UTF-8"?>
+<GetConsoleOutputResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>00000000-0000-4000-8000-000000000000</requestId><instanceId>i-0a1b2c3d4e5f60718</instanceId><timestamp>2026-12-06T19:52:34.000Z</timestamp><output>WyAgICAwLjAwMDAwMF0gQm9vdGluZyBMaW51eCBvbiBwaHlzaWNhbCBDUFUgMHgwMDAwMDAwMDAwIFsweDQxM2ZkMGMxXQ0KWyAgICAwLjAwMDAwMF0gTGludXggdmVyc2lvbiA2LjEyLjAtc3ludGhldGljIChmaXh0dXJlKQ0KWyAgIDEyLjM0NTY3OF0gY2xvdWQtaW5pdFs1MTJdOiBzeW50aGV0aWMgYm9vdCBsaW5lDQpDQVJMT1NfQk9PVDpzZWVkX3ZlcmlmaWVkDQpDQVJMT1NfQk9PVDplbnJvbF9wZW5kaW5nDQpbICAgMjAuMDAwMDAxXSBjbG91ZC1pbml0WzUxMl06IHRva2VuPVNZTlRIRVRJQy1OT1QtQS1CUkVBRENSVU1CDQpDQVJMT1NfQk9PVDpqb2luaW5nDQo=</output></GetConsoleOutputResponse>

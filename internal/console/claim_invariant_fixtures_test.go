@@ -1732,6 +1732,35 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    claimFleetDrainUnsupportedMsg,
 	}},
+	// Removing a managed box drains it, relabels its records and later
+	// terminates its machine (managed fleets 2c-lite Task 5, rule 7): a
+	// host-claim console refuses it before any read of the box.
+	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/remove": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.fleetBoxWorld(t) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/pi/boxes/pi-1/remove", `{}`),
+		status: http.StatusConflict,
+		msg:    msgManagedRemoveHostClaim,
+	}},
+	// Removing a managed fleet sets its removal gate, drains and later
+	// terminates every box (managed fleets 2c-lite Task 6, rule 7): a
+	// host-claim console refuses it before any read of the fleet's boxes.
+	"route POST /api/cli/fleets/{account}/{fleet}/remove": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.fleetBoxWorld(t) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/pi/remove", `{}`),
+		status: http.StatusConflict,
+		msg:    msgManagedFleetRemoveHostClaim,
+	}},
+	// Confirming a lost managed box's machine is gone moves its records and
+	// detaches it (managed fleets 2c-lite Task 7, rule 7): a host-claim
+	// console refuses it after the operator gate, before any read.
+	"route POST /api/cli/system/managed-fleets/confirm-gone": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/system/managed-fleets/confirm-gone", `{"fleet":"shop","label":"box-1"}`),
+		status: http.StatusConflict,
+		msg:    errManagedHostClaim.Error(),
+	}},
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate": claimNonApp("rotates a fleet box's credential"),
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags":   claimNonApp("tags a fleet box"),
 	"route PUT /api/cli/fleets/{account}/{fleet}/secrets-key":           claimNonApp("registers a fleet's secrets key: the registry row and an append to the fleet owner record; names no app"),
@@ -2834,6 +2863,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker LogPlacementDiscrepancies":     claimRead("logs region drift between the registry and instance records; writes nothing"),
 	"worker FleetRelabel":                  claimRead("off on a host-claim console, where no claim operation gates a relabel: it logs that and writes nothing"),
 	"worker ManagedFleets":                 claimRead("off on a host-claim console; no launch, cleanup, or database work"),
+	"worker ManagedOrphanSweep":            claimRead("off on a host-claim console: it logs that and lists no machine and stamps no box"),
 	"worker LinkSync":                      claimNonApp("writes linked deployments' channels in the hub registry from the console's links rows, and records the sync on those rows; names no app"),
 	"worker PublishMovesConsole":           claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off and no secrets key"),
 	"worker ReportApexSquats":              claimRead("logs apex squats found in the registry; writes nothing"),

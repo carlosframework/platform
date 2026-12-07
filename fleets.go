@@ -33,7 +33,7 @@ import (
 )
 
 // COPY: managed create, boxes add and show help additions.
-const fleetsUsage = `usage: carlos fleets <create|boxes|add-box|rotate-token|tag-box|drain|detach-box|secrets-key|show|ls> [flags]
+const fleetsUsage = `usage: carlos fleets <create|boxes|remove|add-box|rotate-token|tag-box|drain|detach-box|secrets-key|show|ls> [flags]
 
   create --bucket <bucket> [--account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes
@@ -50,6 +50,16 @@ const fleetsUsage = `usage: carlos fleets <create|boxes|add-box|rotate-token|tag
 
   boxes add --boxes <count> [--account <sqid|name>] <fleet>
                   add managed boxes in the fleet's original region and size.
+
+  boxes remove [--account <sqid|name>] <fleet> <label>
+                  move the box's instances to the fleet's other boxes, wait up
+                  to 15 minutes for them to stop, then terminate its machine
+                  and detach it. the fleet's bucket is kept.
+
+  remove [--account <sqid|name>] <fleet>
+                  remove every box of a managed fleet. refused while any app
+                  is placed on it. the fleet and its bucket are kept, so
+                  carlos fleets boxes add brings it back.
 
   add-box [--account <sqid|name>] <fleet> <label>
                   register one box to a fleet and mint its bearer token. THE
@@ -145,11 +155,12 @@ func fleetsCommand() *clireg.Node {
 			{
 				Name:     "boxes",
 				Audience: cust,
-				Children: []*clireg.Node{raw("add", cust, runFleetsManagedAdd)},
+				Children: []*clireg.Node{raw("add", cust, runFleetsManagedAdd), rawErr("remove", cust, runFleetsManagedRemove)},
 				Fallback: func(args, consumed []string) {
-					log.Fatal("usage: carlos fleets boxes add --boxes <count> <fleet>") // COPY
+					log.Fatal(fleetsBoxesUsage)
 				},
 			},
+			rawErr("remove", cust, runFleetsRemove),
 			raw("add-box", cust, runFleetsAddBox),
 			raw("rotate-token", cust, runFleetsRotateToken),
 			raw("tag-box", cust, runFleetsTagBox),
@@ -172,17 +183,27 @@ func fleetsCommand() *clireg.Node {
 // runAppsCreate): a fleet is console-tracked state with nothing in the
 // bucket to fall back to.
 func fleetsSignedInSession(consoleFlag string) *apiSession {
-	sess, err := resolveMode(consoleFlag)
+	sess, err := fleetsSession(consoleFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
+	return sess
+}
+
+// fleetsSession is fleetsSignedInSession for a verb that returns its
+// error rather than exiting.
+func fleetsSession(consoleFlag string) (*apiSession, error) {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		return nil, err
+	}
 	if sess == nil {
-		log.Fatal("fleets works through a console, and this shell is in direct bucket mode\n" +
+		return nil, errors.New("fleets works through a console, and this shell is in direct bucket mode\n" +
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Fleets are console-tracked\n" +
 			"state with no bucket-direct fallback: unset the store env and run\n" +
 			"carlos auth login --console <url> instead.")
 	}
-	return sess
+	return sess, nil
 }
 
 // validFleetName and validBoxLabel are the client-side gates for the two

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"text/tabwriter"
 )
 
@@ -58,10 +60,18 @@ func printFleetShow(w io.Writer, out apiFleetShowReply) {
 		fmt.Fprintf(w, "Credentials: %s %s\n", out.CredentialState, out.CredentialReason) // COPY
 	}
 	if op := out.Operation; op != nil {
-		fmt.Fprintf(w, "Operation %s: %s %s %s\n", op.ID, op.State, op.Outcome, op.Error) // COPY
+		detail := op.Error
+		if op.Summary != "" {
+			detail = op.Summary
+		}
+		fmt.Fprintf(w, "Operation %s: %s %s %s\n", op.ID, op.State, op.Outcome, detail) // COPY
 		printManagedPlan(w, op.Plan)
 	}
 	if len(out.Boxes) == 0 {
+		if out.Note != "" {
+			fmt.Fprintln(w, out.Note)
+			return
+		}
 		fmt.Fprintln(w, "no boxes")
 		return
 	} // COPY
@@ -88,6 +98,12 @@ func printFleetShow(w io.Writer, out apiFleetShowReply) {
 		if b.Boot != "" {
 			fmt.Fprintf(w, "  %s boot: %s\n", b.Label, b.Boot) // COPY
 		}
+		if b.Note != "" {
+			fmt.Fprintf(w, "  %s: %s\n", b.Label, b.Note)
+		}
+	}
+	if out.Note != "" {
+		fmt.Fprintln(w, out.Note)
 	}
 }
 
@@ -121,4 +137,135 @@ func runManagedFleetCommand(s *apiSession, a apiAcct, name, kind, region, size s
 	if err := s.runManagedFleet(ctx, a, name, kind, region, size, hex.EncodeToString(raw[:]), boxes, stdout); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// Approved copy (2c-lite C04, C07, C08, C17, C56, C58, C59, C61).
+const (
+	fleetsBoxesUsage             = "usage: carlos fleets boxes add --boxes <count> <fleet>\n       carlos fleets boxes remove <fleet> <label>"
+	fleetsBoxesRemoveUsage       = "usage: carlos fleets boxes remove [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <fleet> <label>"
+	fleetsBoxesRemoveConsoleFlag = "console to remove the box through (default: the only logged-in one)"
+	fleetsBoxesRemoveAccountFlag = "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)"
+	fleetsBoxesRemoveIDFlag      = "account sqid, matched as a sqid only. supersedes --account"
+	msgBoxRemoveStarted          = "removing %s/%s. its instances move to the fleet's other boxes first. follow it with carlos fleets show %s"
+	msgBoxRemoveAlreadyRemoving  = "%s/%s is already being removed. follow it with carlos fleets show %s"
+	msgBoxRemoveAlreadyRemoved   = "%s/%s is already removed"
+)
+
+// runFleetsManagedRemove is `carlos fleets boxes remove <fleet> <label>`:
+// one POST to the console's remove door, then one sentence for its
+// outcome. It does not follow; the sentence names carlos fleets show.
+func runFleetsManagedRemove(args []string) error {
+	fs := flag.NewFlagSet("fleets boxes remove", flag.ContinueOnError)
+	acctRaw := fs.String("account", "", fleetsBoxesRemoveAccountFlag)
+	acctIDRaw := fs.String("account-id", "", fleetsBoxesRemoveIDFlag)
+	consoleFlag := consoleOption(fs, fleetsBoxesRemoveConsoleFlag)
+	fs.Usage = flagUsage(fs, fleetsBoxesRemoveUsage)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return exitCode(2)
+	}
+	if fs.NArg() != 2 {
+		return &exitError{code: 1, err: errors.New(fleetsBoxesRemoveUsage)}
+	}
+	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
+	if err := validFleetName(fleet); err != nil {
+		return &exitError{code: 1, err: fmt.Errorf("fleets boxes remove: %v", err)}
+	}
+	if err := validBoxLabel(label); err != nil {
+		return &exitError{code: 1, err: fmt.Errorf("fleets boxes remove: %v", err)}
+	}
+	acct, err := apiAccountErr(acctRaw, acctIDRaw)
+	if err != nil {
+		return &exitError{code: 1, err: err}
+	}
+	sess, err := fleetsSession(*consoleFlag)
+	if err != nil {
+		return &exitError{code: 1, err: err}
+	}
+	printUsing(stdout, sess)
+	ctx := context.Background()
+	if acct.Seg == "" {
+		if acct, err = sess.defaultAccount(ctx); err != nil {
+			return &exitError{code: 1, err: err}
+		}
+	}
+	outcome, err := sess.removeManagedBox(ctx, acct, fleet, label)
+	if err != nil {
+		return &exitError{code: 1, err: fmt.Errorf("fleets boxes remove: %v", err)}
+	}
+	return printBoxRemoveOutcome(stdout, fleet, label, outcome)
+}
+
+// printBoxRemoveOutcome prints the remove door's outcome as its sentence.
+func printBoxRemoveOutcome(w io.Writer, fleet, label, outcome string) error {
+	switch outcome {
+	case "started":
+		fmt.Fprintf(w, msgBoxRemoveStarted+"\n", fleet, label, fleet)
+	case "already_removing":
+		fmt.Fprintf(w, msgBoxRemoveAlreadyRemoving+"\n", fleet, label, fleet)
+	case "already_removed":
+		fmt.Fprintf(w, msgBoxRemoveAlreadyRemoved+"\n", fleet, label)
+	default:
+		return &exitError{code: 1, err: fmt.Errorf("fleets boxes remove: %v", errBoxRemoveUnreadable)}
+	}
+	return nil
+}
+
+// Approved copy (2c-lite C31, C32, C57, C60, C61).
+const (
+	fleetsRemoveUsage       = "usage: carlos fleets remove [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <fleet>"
+	fleetsRemoveConsoleFlag = "console to remove the fleet through (default: the only logged-in one)"
+	msgFleetRemoveStarted   = "removing every box of %s. the fleet and its bucket are kept. add a box later with carlos fleets boxes add --boxes 1 %s"
+	msgFleetRemoveNoBoxes   = "fleet %s has no boxes to remove"
+)
+
+// runFleetsRemove is `carlos fleets remove <fleet>`: one POST to the
+// console's fleet remove door, then one sentence. It does not follow; the
+// sentence names carlos fleets boxes add, and carlos fleets show follows.
+func runFleetsRemove(args []string) error {
+	fs := flag.NewFlagSet("fleets remove", flag.ContinueOnError)
+	acctRaw := fs.String("account", "", fleetsBoxesRemoveAccountFlag)
+	acctIDRaw := fs.String("account-id", "", fleetsBoxesRemoveIDFlag)
+	consoleFlag := consoleOption(fs, fleetsRemoveConsoleFlag)
+	fs.Usage = flagUsage(fs, fleetsRemoveUsage)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return exitCode(2)
+	}
+	if fs.NArg() != 1 {
+		return &exitError{code: 1, err: errors.New(fleetsRemoveUsage)}
+	}
+	fleet := strings.TrimSpace(fs.Arg(0))
+	if err := validFleetName(fleet); err != nil {
+		return &exitError{code: 1, err: fmt.Errorf("fleets remove: %v", err)}
+	}
+	acct, err := apiAccountErr(acctRaw, acctIDRaw)
+	if err != nil {
+		return &exitError{code: 1, err: err}
+	}
+	sess, err := fleetsSession(*consoleFlag)
+	if err != nil {
+		return &exitError{code: 1, err: err}
+	}
+	printUsing(stdout, sess)
+	ctx := context.Background()
+	if acct.Seg == "" {
+		if acct, err = sess.defaultAccount(ctx); err != nil {
+			return &exitError{code: 1, err: err}
+		}
+	}
+	n, err := sess.removeManagedFleet(ctx, acct, fleet)
+	if err != nil {
+		return &exitError{code: 1, err: fmt.Errorf("fleets remove: %v", err)}
+	}
+	if n == 0 {
+		fmt.Fprintf(stdout, msgFleetRemoveNoBoxes+"\n", fleet)
+		return nil
+	}
+	fmt.Fprintf(stdout, msgFleetRemoveStarted+"\n", fleet, fleet)
+	return nil
 }

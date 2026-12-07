@@ -111,3 +111,53 @@ func (m *ManagedRoot) write(t testing.TB, rel string, body []byte, mode os.FileM
 		t.Fatal(err)
 	}
 }
+
+// HoldWire is the console's signed hold for this box carrying holdID
+// (managed fleets 2c-lite Task 1).
+func (m *ManagedRoot) HoldWire(t testing.TB, holdID string) []byte {
+	t.Helper()
+	w, err := managedboot.SignHold(m.Key, managedboot.HoldRecord{Schema: 1, Kind: managedboot.HoldKind, Fleet: m.ID.Fleet, Label: m.ID.Label,
+		Op: m.ID.Op, HoldID: holdID, DrainStart: 1700000000000000000, IssuedAt: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// CommitHold runs root's hold commit against the fake root.
+func (m *ManagedRoot) CommitHold(wire []byte) (string, error) {
+	return managedboot.CommitHoldAs(m.Root, wire, m.Owner)
+}
+
+// CheckHold runs root's no-write hold check against the fake root.
+func (m *ManagedRoot) CheckHold(wire []byte) error {
+	return managedboot.CheckHoldAs(m.Root, wire, m.Owner)
+}
+
+// HeldMarker is root's cheap held answer for the fake root.
+func (m *ManagedRoot) HeldMarker() (bool, error) {
+	return managedboot.RootHeldMarkerAs(m.Root, m.Owner)
+}
+
+// Hold is root's hold state for the fake root.
+func (m *ManagedRoot) Hold() (string, bool, error) {
+	return managedboot.RootHoldAs(m.Root, m.Owner)
+}
+
+// WriteDropIns writes body as the admission drop-in, 0644, of each unit
+// under the fake root's etc/systemd/system.
+func (m *ManagedRoot) WriteDropIns(t testing.TB, body string, units ...string) {
+	t.Helper()
+	for _, d := range []string{"etc/systemd", "etc/systemd/system"} {
+		if _, err := os.Lstat(m.Path(d)); err != nil {
+			m.mkdir(t, d, 0o755)
+		}
+	}
+	for _, u := range units {
+		dir := filepath.Join("etc/systemd/system", u+".d")
+		if _, err := os.Lstat(m.Path(dir)); err != nil {
+			m.mkdir(t, dir, 0o755)
+		}
+		m.write(t, filepath.Join(dir, managedboot.AdmissionDropInName), []byte(body), 0o644)
+	}
+}

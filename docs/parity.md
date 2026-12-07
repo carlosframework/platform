@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 49 |
 | partial | 10 |
-| gap | 74 |
+| gap | 76 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 173 |
+| Total | 175 |
 
 ## account
 
@@ -146,6 +146,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | fleets-create-managed | gap | `fleets create [--managed]` |  | [wp-fleets-relay](#wp-fleets-relay) |  |
 | fleets-add-box | gap | `fleets add-box` |  | [wp-fleets-relay](#wp-fleets-relay) | The fleet page prints the CLI command. |
 | fleets-boxes-add | gap | `fleets boxes add` |  | [wp-fleets-relay](#wp-fleets-relay) | Managed boxes. |
+| fleets-boxes-remove | gap | `fleets boxes remove` |  | [wp-fleets-relay](#wp-fleets-relay) | Managed boxes. |
+| fleets-remove | gap | `fleets remove` |  | [wp-fleets-relay](#wp-fleets-relay) | Managed fleets. |
 | fleets-rotate-token | both | `fleets rotate-token` | `POST /a/{sqid}/fleets/{fleet}/rotate` |  |  |
 | fleets-tag-box | both | `fleets tag-box` | `POST /a/{sqid}/fleets/{fleet}/tags` |  |  |
 | fleets-detach-box | both | `fleets detach-box` | `POST /a/{sqid}/fleets/{fleet}/detach` |  |  |
@@ -392,6 +394,8 @@ Discussion #739.
 - `fleets-create-managed` (fleets), CLI has `fleets create [--managed]`
 - `fleets-add-box` (fleets), CLI has `fleets add-box`
 - `fleets-boxes-add` (fleets), CLI has `fleets boxes add`
+- `fleets-boxes-remove` (fleets), CLI has `fleets boxes remove`
+- `fleets-remove` (fleets), CLI has `fleets remove`
 - `fleets-drain` (fleets), CLI has `fleets drain`
 - `fleets-secrets-key` (fleets), CLI has `fleets secrets-key`
 
@@ -485,6 +489,7 @@ Discussion #1536.
 | op-system-demos | operator | `system demos status`<br>`system demos serving`<br>`system demos takedown`<br>`system demos takedown-status`<br>`system demos sandbox-intent`<br>`system demos reports`<br>`system demos reports resolve` |  | Demo serving, takedowns and reports. |
 | op-system-shares | operator | `system shares stop` |  | Ends one public share; ops owners and system operators (apiSystemRoller). |
 | op-system-managed-fleets | operator | `system managed-fleets show`<br>`system managed-fleets set` |  | The managed-fleet catalog. |
+| system-managed-fleets-confirm-gone | operator | `system managed-fleets confirm-gone` |  | Confirms a lost managed box's machine is gone, after a fresh lookup. |
 | op-system-named-units | operator | `system named-units put`<br>`system named-units show` |  | A fixed box's named-unit declarations, through its parameter. |
 | op-link | operator | `link create`<br>`link status`<br>`link publish`<br>`link unpublish`<br>`link rotate`<br>`link remove` |  | Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller). |
 

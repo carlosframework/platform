@@ -1067,7 +1067,13 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetRotateBox},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetDetachBox},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetDrainBox},
+	// Removing a managed box (managedremove.go) drains it and, once it
+	// proves nothing runs, terminates its machine: a human act like drain.
+	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/remove", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIManagedBoxRemove},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetTagBox},
+	// Removing a managed fleet (managedremove.go) removes every box of it,
+	// refused while any app is placed on it: a human act like drain.
+	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/remove", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIManagedFleetRemove},
 	// The fleet's secrets key (fleetsecretskey.go): whoever sets it decides
 	// who can read the fleet's future secrets, so the zero Set here too, and
 	// an owner check inside.
@@ -1288,6 +1294,9 @@ var routeDecls = []routeDecl{
 	// a configured system operator, without the ops-owner exception.
 	{Pattern: "GET /api/cli/system/managed-fleets", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedGet},
 	{Pattern: "PUT /api/cli/system/managed-fleets", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedSet},
+	// Confirming a lost managed box's machine is gone (managedlost.go,
+	// Paul's rule 18) releases its quota and detaches it: the same gate.
+	{Pattern: "POST /api/cli/system/managed-fleets/confirm-gone", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedConfirmGone},
 	{Pattern: "GET /api/cli/system/status", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemStatus},
 	// /fleet/backups as JSON (fleetbackups_page.go): apiSystemRoller,
 	// the status door's gate (member backups 2b, B-2).

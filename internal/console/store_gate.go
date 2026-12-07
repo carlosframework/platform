@@ -338,6 +338,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"billing_account_daily":  {NonApp: "each account's yearly amount per day; names no app"},
 
 	"managed_fleet_delivered_keys": {NonApp: "fleet access key IDs ever delivered to boxes; no app identity"},
+	"managed_sweep_state":          {NonApp: "the managed orphan sweep's last run time; names no fleet, box or app"},
 
 	"analytics_prune_state": {NonApp: "the console retention sweep clock and resume position; no app lifecycle authority"},
 

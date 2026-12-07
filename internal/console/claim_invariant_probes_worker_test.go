@@ -84,6 +84,7 @@ var claimWorkerProbes = map[string]claimProbe{
 	"worker StartRunSweep":                 claimLogWorkerProbe("StartRunSweep", nil, "run sweep", "host-claim console"),
 	"worker FleetRelabel":                  claimLogWorkerProbe("FleetRelabel", nil, "fleet relabel", "host-claim console"),
 	"worker ManagedFleets":                 claimLogWorkerProbe("ManagedFleets", nil, "managed fleets", "host-claim console"),
+	"worker ManagedOrphanSweep":            claimLogWorkerProbe("ManagedOrphanSweep", nil, "managed orphan sweep", "host-claim console"),
 	"worker StartSeedsPass":                claimLogWorkerProbe("StartSeedsPass", nil, "seeds pass", "host-claim console"),
 	"worker StartDomainPurchasePass":       claimLogWorkerProbe("StartDomainPurchasePass", nil, "domain purchase pass", "host-claim console"),
 	"worker StartLifetimesCutoverWatch":    claimLogWorkerProbe("StartLifetimesCutoverWatch", nil, "lifetimes cutover watch", "host-claim console"),

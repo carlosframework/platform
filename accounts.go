@@ -860,6 +860,19 @@ func checkAccountIDE(wantID string) (string, error) {
 		"it looks like a NAME; names go in --account", wantID, domains.SqidAlphabet)
 }
 
+// apiAccountErr is apiAccount (apimode.go) for a verb that returns its error: a
+// malformed --account-id is an error, not an exit.
+func apiAccountErr(raw, rawID *string) (apiAcct, error) {
+	id, err := checkAccountIDE(*rawID)
+	if err != nil {
+		return apiAcct{}, err
+	}
+	if id != "" {
+		return apiAcct{Seg: id, Exact: true}, nil
+	}
+	return apiAcct{Seg: strings.TrimSpace(*raw)}, nil
+}
+
 // resolveAccount turns a --account/--account-id pair into an account sqid.
 // --account-id supersedes --account outright: it is a sqid, matched as a sqid
 // only, never consulted against the registry at all — the reference that

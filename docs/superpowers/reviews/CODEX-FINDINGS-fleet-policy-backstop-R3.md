@@ -1,0 +1,23 @@
+| Round-two finding | Round-three result |
+|---|---|
+| Astra P1 · Platform boxes lost their jitter | **Resolved.** The platform selector returns zero, so scheduling uses the original 30–33 minute expression. [Selector](/home/paulca/.cache/platform-1717/internal/host/policybackstop.go:20) · [Scheduler](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache.go:176) |
+| Astra P2 · Six-minute pickup promise | **Resolved.** The spec distinguishes five-minute eligibility from pickup on the next full pass. The CLI gives the agreed timing of usually about six minutes and at most about eleven. [Spec](/home/paulca/.cache/platform-1717/docs/superpowers/specs/2026-10-21-instance-sizes-and-egress-design.md:261) · [CLI](/home/paulca/.cache/platform-1717/docs/site/cli.md:272) |
+| Fable P2 · Platform wiring test missed the jitter regression | **Resolved.** The test checks the mode of the cache installed by `armPolicyCache`. A separate test checks that actual default deadlines vary within the expected range. [Wiring test](/home/paulca/.cache/platform-1717/internal/host/policybackstop_test.go:41) · [Scheduler test](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache_test.go:553) |
+| Fable P2 · An intervening full pass can delay pickup | **Resolved.** The production comment accounts for a fast-loop listing followed by a floor pass that arrives just before eligibility. [Cache timing](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache.go:110) |
+
+### Findings
+
+**P1 — The census chain conflicts with current `origin/main`.** I reviewed the requested tip `03ec2c802` against amadan’s `origin/main` at `d507d876f`. Both appended an overlay immediately after `managed-fleets-2c`. Main appended `backhaul-race` and the branch appended `fleet-policy-admission-1717`. A read-only `git merge-tree` confirmed the conflict. This is the sole P1 and recurs from round one. Preserve main’s row, append the fleet row after it, and verify the combined census. Both rows carry the same `9031288c…` seal. A fourth review needs Paul’s go. [Conflicting chain row](/home/paulca/.cache/platform-1717/internal/provision/testdata/plan14-root-reads-chain.tsv:353)
+
+**P2 — None.**
+
+**P3 — The floor-pass test comment still promises pickup at the very next floor pass.** Its fixture exercises consecutive floor passes with no intervening listing. Qualifying the comment with that condition would make it consistent with the production explanation. [Test comment](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache_test.go:510)
+
+The fleet tests independently pin five minutes, exercise a full pass exactly at the deadline, and count steady-state LISTs and GETs over a simulated day. The 288 limit covers scheduled listings. The existing failure path still retries on the next eligible full pass. I inspected the tests without running them. [Period and deadline tests](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache_test.go:501) · [Daily budget](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache_test.go:534) · [Retry path](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache.go:330)
+
+### Census verdicts
+
+- **`internal/host` — Approve.** `armPolicyCache` uses the existing `shouldSkipPublisherElection` predicate and installs the cache before either reconcile loop starts. The selected duration introduces no new root read or authority. [Arming and selector](/home/paulca/.cache/platform-1717/internal/host/policybackstop.go:12) · [Startup order](/home/paulca/.cache/platform-1717/internal/host/agent.go:1131) · [Predicate](/home/paulca/.cache/platform-1717/internal/host/agent.go:4659)
+- **`internal/provision` — Approve.** The override changes the deadline for the existing full-pass listing. Scope, first reads, generation changes, transient retries, ETag comparison and verified policy GETs retain their existing paths. The overlay contains only the two envelope pins. [Scheduler](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache.go:176) · [Read selection](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache.go:229) · [ETag listing](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache.go:286) · [Verified GET](/home/paulca/.cache/platform-1717/internal/provision/apppolicy_cache.go:349) · [Overlay](/home/paulca/.cache/platform-1717/internal/provision/testdata/plan14-root-reads-fleet-policy-admission-1717.tsv:3)
+
+NOT READY

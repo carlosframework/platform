@@ -326,6 +326,7 @@ var jobLabels = map[string]string{
 	"StartEgressReport":             "Outbound transfer report",
 	"FleetRelabel":                  "Fleet box placement",
 	"ManagedFleets":                 "Managed fleet provisioning", // COPY
+	"ManagedOrphanSweep":            "Managed orphan sweep",       // COPY
 	"LinkSync":                      copyLinkJobLabel,
 	// A request job (requestJobs).
 	"InstanceUsageRead": "Instance usage reads",

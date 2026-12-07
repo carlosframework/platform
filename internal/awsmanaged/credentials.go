@@ -114,7 +114,7 @@ func (s *Storage) inspectUser(ctx context.Context, user, want string) (bool, err
 	u := got.User
 	b := u.PermissionsBoundary
 	if aws.ToString(u.UserName) != user || aws.ToString(u.Path) != s.cfg.UserPath || aws.ToString(u.Arn) != s.userARN(user) ||
-		b == nil || aws.ToString(b.PermissionsBoundaryArn) != s.cfg.BoundaryARN || b.PermissionsBoundaryType != iamtypes.PermissionsBoundaryAttachmentTypePolicy {
+		b == nil || aws.ToString(b.PermissionsBoundaryArn) != s.cfg.BoundaryARN || !policyBoundary(b.PermissionsBoundaryType) {
 		return false, drift("fleet user identity or boundary")
 	}
 	attached, err := listAll(ctx, "list attached policies", func(m *string) ([]iamtypes.AttachedPolicy, bool, *string, error) {
@@ -176,6 +176,19 @@ func (s *Storage) inspectUser(ctx context.Context, user, want string) (bool, err
 		return false, drift("fleet data policy differs")
 	}
 	return true, nil
+}
+
+// iamPolicyBoundary is how IAM spells a policy boundary on the wire
+// (testdata/aws/iam/GetUser.http, captured from IAM). The SDK's constant
+// PermissionsBoundaryAttachmentTypePolicy spells it
+// "PermissionsBoundaryPolicy", which IAM does not send: checking only the
+// constant read every real fleet user as drift (#1579).
+const iamPolicyBoundary iamtypes.PermissionsBoundaryAttachmentType = "Policy"
+
+// policyBoundary reports whether t names a managed-policy boundary, the only
+// kind IAM has, in either spelling.
+func policyBoundary(t iamtypes.PermissionsBoundaryAttachmentType) bool {
+	return t == iamPolicyBoundary || t == iamtypes.PermissionsBoundaryAttachmentTypePolicy
 }
 
 type accessKey struct {

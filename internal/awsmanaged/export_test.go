@@ -11,6 +11,13 @@ import (
 	"github.com/aws/smithy-go/logging"
 )
 
+// ErrDrift and ErrAmbiguous let the contract tests name the adapters'
+// two refusals without matching message text.
+var (
+	ErrDrift     = errDrift
+	ErrAmbiguous = errAmbiguous
+)
+
 // HTTPClient is the transport a test puts under the real SDK clients.
 type HTTPClient interface {
 	Do(*http.Request) (*http.Response, error)

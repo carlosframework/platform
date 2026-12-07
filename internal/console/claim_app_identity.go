@@ -81,7 +81,10 @@ func (s *Store) BindClaimAppOperation(accountID int64, app, appID, op string, re
 }
 
 func (s *Store) SetClaimAppPlacement(accountID int64, app, appID, op, target string) error {
-	result, err := s.db.Exec(`UPDATE apps SET placement=? WHERE account_id=? AND app=? AND app_id=? AND claim_op=?`, target, accountID, app, appID, op)
+	// A fleet being removed is refused in the UPDATE (managed fleets
+	// 2c-lite Task 6), answering ErrPending as any other unwritten row.
+	result, err := s.db.Exec(`UPDATE apps SET placement=? WHERE account_id=? AND app=? AND app_id=? AND claim_op=?
+AND NOT EXISTS (SELECT 1 FROM managed_fleet_storage WHERE removing=1 AND 'fleet/'||fleet=?)`, target, accountID, app, appID, op, target)
 	if err != nil {
 		return err
 	}

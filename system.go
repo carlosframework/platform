@@ -222,7 +222,7 @@ func systemUsage() {
 	fmt.Fprint(os.Stderr, `usage: carlos system <verb> [flags]
        carlos system router <verb> [flags]
        carlos system demos <status|serving on|serving off|takedown|takedown-status>
-       carlos system managed-fleets <show|set --file f.json>
+       carlos system managed-fleets <show|set --file f.json|confirm-gone <fleet> <label>>
        carlos system antivirus <status|enable|disable|rotate-webhook-key> [flags]
        carlos system pdf status
        carlos system media status

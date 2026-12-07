@@ -170,6 +170,8 @@ fleets-create-byo	fleets	gap	fleets create [--bucket]		wp-fleets-relay		The brin
 fleets-create-managed	fleets	gap	fleets create [--managed]		wp-fleets-relay		
 fleets-add-box	fleets	gap	fleets add-box		wp-fleets-relay		The fleet page prints the CLI command.
 fleets-boxes-add	fleets	gap	fleets boxes add		wp-fleets-relay		Managed boxes.
+fleets-boxes-remove	fleets	gap	fleets boxes remove		wp-fleets-relay		Managed boxes.
+fleets-remove	fleets	gap	fleets remove		wp-fleets-relay		Managed fleets.
 fleets-rotate-token	fleets	both	fleets rotate-token	POST /a/{sqid}/fleets/{fleet}/rotate			
 fleets-tag-box	fleets	both	fleets tag-box	POST /a/{sqid}/fleets/{fleet}/tags			
 fleets-detach-box	fleets	both	fleets detach-box	POST /a/{sqid}/fleets/{fleet}/detach			
@@ -250,6 +252,7 @@ op-system-group-roll	operator	operator	system group plan ; system group status ;
 op-system-demos	operator	operator	system demos status ; system demos serving ; system demos takedown ; system demos takedown-status ; system demos sandbox-intent ; system demos reports ; system demos reports resolve				Demo serving, takedowns and reports.
 op-system-shares	operator	operator	system shares stop				Ends one public share; ops owners and system operators (apiSystemRoller).
 op-system-managed-fleets	operator	operator	system managed-fleets show ; system managed-fleets set				The managed-fleet catalog.
+system-managed-fleets-confirm-gone	operator	operator	system managed-fleets confirm-gone				Confirms a lost managed box's machine is gone, after a fresh lookup.
 op-system-named-units	operator	operator	system named-units put ; system named-units show				A fixed box's named-unit declarations, through its parameter.
 op-link	operator	operator	link create ; link status ; link publish ; link unpublish ; link rotate ; link remove				Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller).
 

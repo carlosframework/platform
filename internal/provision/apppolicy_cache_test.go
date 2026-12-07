@@ -494,3 +494,77 @@ func TestAPassWithNoCacheNeverListsThePolicies(t *testing.T) {
 	wantCols(t, b.row("shop"), "10.0.5.20", "large", b.fx.now.Add(apppolicy.Lifetime).Unix())
 	wantCols(t, b.row("blog"), "", "", 0)
 }
+
+// #1717: a fleet box has no change index, so its backstop is its only read
+// of a changed policy. Paul's ruling (2026-12-06): every 5 minutes, at most
+// 288 listings a day. Pinned as literals, so changing the constant fails here.
+func TestTheFleetBackstopIsFiveMinutes(t *testing.T) {
+	if FleetPolicyBackstop != 5*time.Minute {
+		t.Fatalf("FleetPolicyBackstop = %s, want 5m (Paul, #1717)", FleetPolicyBackstop)
+	}
+	if got := NewPolicyCache(nil).WithBackstop(FleetPolicyBackstop).Backstop(); got != 5*time.Minute {
+		t.Fatalf("a fleet cache's backstop is %s, want 5m", got)
+	}
+}
+
+// A fleet box's periodic full pass sleeps 5 to 6 minutes after each pass
+// (agent.go instancesLoop). Every such pass must find the backstop due, so a
+// change written just after a listing lands at the very next pass, never the
+// one after. Fails if the period carries jitter that can land past a pass.
+func TestAFleetCacheListsAtEveryFloorPass(t *testing.T) {
+	b := newBudgetFixture(t, false, "shop")
+	b.cfg.Policies = NewPolicyCache(nil).WithBackstop(FleetPolicyBackstop)
+	b.pass()
+	b.cs.take()
+	for i, gap := range []time.Duration{5 * time.Minute, 5*time.Minute + 5*time.Second, 6 * time.Minute, 5 * time.Minute} {
+		signed := b.fx.now
+		b.putPolicy("shop", apppolicy.Policy{Revision: uint64(i + 1), EgressAllow: []string{"10.0.5.20"}, DefaultSize: "large"})
+		b.fx.now = b.fx.now.Add(gap)
+		b.pass()
+		c := b.cs.take()
+		if c.listETags != 1 || c.totalGets() != 1 {
+			t.Fatalf("floor pass %d, %s after the last: %d ETag listings, GETs %v; want the backstop to list and read the change", i, gap, c.listETags, c.gets)
+		}
+		wantCols(t, b.row("shop"), "10.0.5.20", "large", signed.Add(apppolicy.Lifetime).Unix())
+	}
+}
+
+// The budget: at most 288 listings a day however often full passes run, and
+// no GET for an unchanged policy.
+func TestAFleetCacheListsAtMost288TimesADay(t *testing.T) {
+	b := newBudgetFixture(t, false, "shop")
+	b.putPolicy("shop", policyGrant)
+	b.cfg.Policies = NewPolicyCache(nil).WithBackstop(FleetPolicyBackstop)
+	b.pass()
+	b.cs.take()
+	b.passesFor(24*time.Hour, time.Minute)
+	c := b.cs.take()
+	if c.listETags > 288 || c.listETags < 287 || c.totalGets() != 0 {
+		t.Fatalf("a day of passes every minute: %d ETag listings, GETs %v; want 287 or 288 listings and no GET", c.listETags, c.gets)
+	}
+}
+
+// The default stays the change index's backstop.
+func TestAPolicyCacheDefaultsToTheChangeIndexBackstop(t *testing.T) {
+	if got := NewPolicyCache(nil).Backstop(); got != release.ChangeIndexBackstop {
+		t.Fatalf("default backstop %s, want %s", got, release.ChangeIndexBackstop)
+	}
+	if c := NewPolicyCache(nil).WithBackstop(0); c.Backstop() != release.ChangeIndexBackstop || c.Exact() {
+		t.Fatalf("WithBackstop(0): %s (exact %v), want the jittered default %s", c.Backstop(), c.Exact(), release.ChangeIndexBackstop)
+	}
+	// The default keeps its jitter: 30 to 33 minutes, not always 30.
+	c := NewPolicyCache(nil)
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 50; i++ {
+		c.completeBackstop(now)
+		d := c.next.Sub(now)
+		if d < release.ChangeIndexBackstop || d >= release.ChangeIndexBackstop*11/10 {
+			t.Fatalf("default backstop scheduled %s after a listing, want 30 to 33 minutes", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("default backstop scheduled the same delay 50 times; want jitter")
+	}
+}

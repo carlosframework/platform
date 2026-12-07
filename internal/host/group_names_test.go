@@ -618,7 +618,16 @@ var groupNameProducerInventory = map[string]string{
 	// whose app's compiled rules changed (edgeRulesSame). It adds, renames,
 	// derives and routes no name; it only decides what a served request may
 	// carry and ends a hold; no name class.
-	"../edge/edge.go:*Edge.Reload": "199a8cd02c9beaf4cb3a9672b7cb23b959bf98e9f686f0993c61baed9b0e0585",
+	// Managed fleets 2c-lite Task 1: Reload also reads FleetChannelsHeld
+	// (a managed fleet's joining or removing boxes) and installs it with
+	// the channel credentials in one SetFleetAuth, so the unlabelled
+	// fallback skips those channels; the entries, hosts and names are the
+	// same, and no name is derived, published or routed anew; no name class.
+	// Merge of main 247d3e9 (2026-12-06): the fleet channel reads move into
+	// fleetChannelSets (FleetChannelAuth, FleetChannelsHeld, the link merge,
+	// unchanged) to keep Reload under the code-health line limit; same reads,
+	// same order, same failures; no name class.
+	"../edge/edge.go:*Edge.Reload": "57c3519bfc1988b74549ee69f41eef3624019fb32e919d73be3d3c0a93cc22a5",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.

@@ -466,7 +466,7 @@ func iamOK(action, result string) *http.Response {
 
 func (w *awsWorld) userXML(name string, u *itUser) string {
 	return `<User><UserName>` + name + `</UserName><Path>` + u.path + `</Path><Arn>arn:aws:iam::` + itAccount + `:user` + u.path + name + `</Arn>` +
-		`<UserId>AIDAEXAMPLE</UserId><CreateDate>2026-11-08T12:00:00Z</CreateDate><PermissionsBoundary><PermissionsBoundaryType>PermissionsBoundaryPolicy</PermissionsBoundaryType>` +
+		`<UserId>AIDAEXAMPLE</UserId><CreateDate>2026-11-08T12:00:00Z</CreateDate><PermissionsBoundary><PermissionsBoundaryType>Policy</PermissionsBoundaryType>` +
 		`<PermissionsBoundaryArn>` + u.boundary + `</PermissionsBoundaryArn></PermissionsBoundary></User>`
 }
 
@@ -1039,4 +1039,92 @@ func TestAWSManagedSecretSurfaces(t *testing.T) {
 	if got := control.String(); !strings.Contains(got, itWireUserData(t, cw)) || !strings.Contains(got, string(minted.Secret)) {
 		t.Fatalf("control capture missed a logged body (%d bytes)", len(got))
 	}
+}
+
+// itRunReject answers RunInstances with code, a message echoing the
+// sentinels and an ARN, and a request ID of its own; every other request
+// reaches the world.
+type itRunReject struct {
+	*awsWorld
+	code string
+}
+
+const (
+	itRequestID = "req-SENTINEL-6c1f2a"
+	itARN       = "arn:aws:iam::" + itAccount + ":role/SENTINEL-launch-role"
+)
+
+func (d itRunReject) Do(r *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if strings.HasPrefix(r.URL.Host, "ec2.") && parseForm(d.t, body).Get("Action") == "RunInstances" {
+		d.mu.Lock()
+		d.calls["RunInstances"]++
+		msg := xmlText(d.message() + " " + itARN)
+		d.mu.Unlock()
+		return itReply(400, `<Response><Errors><Error><Code>`+d.code+`</Code><Message>`+msg+`</Message></Error></Errors><RequestID>`+itRequestID+`</RequestID></Response>`), nil
+	}
+	return d.awsWorld.Do(r)
+}
+
+// TestAWSManagedLaunchReason: through the real constructor and the wire,
+// each RunInstances rejection code reaches the console as a fixed
+// provider-neutral reason, and the error text carries no AWS message,
+// request ID or ARN. The adapter's own refusals before dispatch are
+// settings.
+func TestAWSManagedLaunchReason(t *testing.T) {
+	itEnv(t)
+	ctx := context.Background()
+	leaks := []string{itAWSMessage, itToken, itPrivateKey, "PRIVKEY-SENTINEL", itRequestID, itARN, "SENTINEL", "arn:"}
+	check := func(t *testing.T, err error, want compute.LaunchReason) {
+		t.Helper()
+		if !errors.Is(err, compute.ErrLaunchRejected) || errors.Is(err, compute.ErrLaunchConflict) || errors.Is(err, compute.ErrLaunchNotSent) {
+			t.Fatalf("want a rejection, got %v", err)
+		}
+		if got := compute.LaunchRejectionReason(err); got != want {
+			t.Fatalf("reason %q, want %q (%v)", got, want, err)
+		}
+		for _, s := range leaks {
+			if strings.Contains(err.Error(), s) {
+				t.Fatalf("error carries %q: %v", s, err)
+			}
+		}
+	}
+	for code, want := range map[string]compute.LaunchReason{
+		"InsufficientInstanceCapacity": compute.LaunchReasonCapacity,
+		"InstanceLimitExceeded":        compute.LaunchReasonInstanceLimit,
+		"InvalidAMIID.Malformed":       compute.LaunchReasonSettings,
+		"InvalidSubnetID.NotFound":     compute.LaunchReasonSettings,
+		"InvalidGroup.NotFound":        compute.LaunchReasonSettings,
+		"InvalidParameterValue":        compute.LaunchReasonSettings,
+		"Unsupported":                  compute.LaunchReasonSettings,
+		"UnauthorizedOperation":        compute.LaunchReasonSettings,
+	} {
+		t.Run(code, func(t *testing.T) {
+			w := newAWSWorld(t)
+			p, err := awsmanaged.NewComputeWith(ctx, itComputeConfig(), itRunReject{w, code})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.Launch(ctx, itSpec())
+			check(t, err, want)
+			if w.calls["RunInstances"] != 1 || len(w.instances) != 0 {
+				t.Fatalf("calls %v, %d instances", w.calls, len(w.instances))
+			}
+		})
+	}
+	t.Run("pre-dispatch", func(t *testing.T) {
+		w := newAWSWorld(t)
+		p := newITCompute(t, w)
+		bad := itSpec()
+		bad.InstanceType = "m5.large"
+		_, err := p.Launch(ctx, bad)
+		check(t, err, compute.LaunchReasonSettings)
+		w.fail["DescribeImages"] = itFault{400, "InvalidAMIID.NotFound"}
+		_, err = p.Launch(ctx, itSpec())
+		check(t, err, compute.LaunchReasonSettings)
+		if w.calls["RunInstances"] != 0 {
+			t.Fatalf("calls %v", w.calls)
+		}
+	})
 }

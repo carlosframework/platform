@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+Location: http://carlos-mf-6bd5cf2f48494217622b7154.s3.amazonaws.com/
+Date: Sun, 06 Dec 2026 19:52:33 GMT
+Server: AmazonS3
+X-Amz-Id-2: EXAMPLEHOSTID
+X-Amz-Request-Id: EXAMPLEREQUEST00
+

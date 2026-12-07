@@ -3,9 +3,12 @@ package edge
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,6 +32,24 @@ type probeBox struct {
 	fleet, label string
 	calls        atomic.Int32
 	edit         func(*managedboot.ProbeReply)
+	holdCalls    atomic.Int32
+	holdErr      error
+	holdWires    [][]byte
+}
+
+// Hold answers a hold naming this box with the hold's own id, as the
+// host's prober relays root's.
+func (p *probeBox) Hold(_ context.Context, wire []byte) (managedboot.HoldReply, error) {
+	p.holdCalls.Add(1)
+	p.holdWires = append(p.holdWires, append([]byte(nil), wire...))
+	h, err := managedboot.PeekHold(wire)
+	if err != nil || h.Fleet != p.fleet || h.Label != p.label || h.Op != probeOp {
+		return managedboot.HoldReply{}, ErrManagedProbeNotMine
+	}
+	if p.holdErr != nil {
+		return managedboot.HoldReply{}, p.holdErr
+	}
+	return managedboot.HoldReply{Fleet: h.Fleet, Label: h.Label, Op: h.Op, HoldID: h.HoldID}, nil
 }
 
 func (p *probeBox) Respond(_ context.Context, req managedboot.ProbeRequest) (managedboot.ProbeReply, error) {
@@ -397,6 +418,9 @@ func TestFleetProbeAuth(t *testing.T) {
 	if got := visit("app.example", managedProbePath); !strings.HasPrefix(got, "404") || b.calls.Load() != 0 {
 		t.Errorf("a visitor's probe on a fleet route: %s, responder calls %d", got, b.calls.Load())
 	}
+	if got := visit("app.example", managedHoldPath); !strings.HasPrefix(got, "404") || b.holdCalls.Load() != 0 {
+		t.Errorf("a visitor's hold on a fleet route: %s, responder calls %d", got, b.holdCalls.Load())
+	}
 
 	// A fleet box's token reads no mesh key through the store door.
 	d, store := newTestDoor(t)
@@ -545,6 +569,10 @@ func (busyBox) Respond(context.Context, managedboot.ProbeRequest) (managedboot.P
 	return managedboot.ProbeReply{}, ErrManagedProbeBusy
 }
 
+func (busyBox) Hold(context.Context, []byte) (managedboot.HoldReply, error) {
+	return managedboot.HoldReply{}, ErrManagedProbeBusy
+}
+
 // closedAdmission refuses all tenant work, as a joining managed box does.
 type closedAdmission struct{}
 
@@ -580,5 +608,240 @@ func TestFleetProbeReplay(t *testing.T) {
 	now := time.Now()
 	if !r.add("x", now) || r.add("x", now.Add(59*time.Second)) || !r.add("x", now.Add(61*time.Second)) {
 		t.Fatal("the seen-set does not hold a signature for its window only")
+	}
+}
+
+// holdKey signs test holds: the hub never checks a hold's signature (root
+// does), only its mesh MAC.
+var holdKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, 32))
+
+func holdWire(t *testing.T, label, holdID string) (managedboot.HoldRecord, []byte) {
+	t.Helper()
+	r := managedboot.HoldRecord{Schema: 1, Kind: managedboot.HoldKind, Fleet: "shop", Label: label, Op: probeOp, HoldID: holdID,
+		DrainStart: 1700000000000000000, IssuedAt: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	w, err := managedboot.SignHold(holdKey, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, w
+}
+
+// postHold sends body to the hub's hold door with auth (none when "").
+func (g *probeRig) postHold(auth string, body []byte) *http.Response {
+	g.t.Helper()
+	req, err := http.NewRequest(http.MethodPost, g.url+fleetHoldPath, bytes.NewReader(body))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	req.Host = g.host
+	if auth != "" {
+		req.Header.Set(fleetProbeAuthHeader, auth)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	g.t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+// TestFleetHoldDoor (managed fleets 2c-lite Task 1, rule 21): the hub's
+// hold door only forwards. Every bad MAC (another key, the probe's domain,
+// a stale timestamp, a replay) is a 401 before any channel lookup; a dark
+// channel is a 503; a good hold goes down exactly the named channel, held
+// or not, once; anything but a clean answer naming the hold's box is a 502
+// with no reply of the hub's own; a good answer is relayed byte for byte
+// with the channel attestation; the hub reads no registry.
+func TestFleetHoldDoor(t *testing.T) {
+	g := newProbeRig(t)
+	a := g.connect("box-a")
+	var mode atomic.Value
+	mode.Store("ok")
+	g.connectHandler("box-b", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		h, _ := managedboot.PeekHold(raw)
+		reply := managedboot.HoldReply{Fleet: h.Fleet, Label: h.Label, Op: h.Op, HoldID: h.HoldID}
+		switch mode.Load().(string) {
+		case "404":
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case "503":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case "junk":
+			w.Write([]byte(`{"fleet":"shop"`))
+			return
+		case "other label":
+			reply.Label = "box-a"
+		case "other op":
+			reply.Op = strings.Repeat("f", 32)
+		}
+		out, _ := managedboot.EncodeHoldReply(reply)
+		w.Write(out)
+	}))
+	hid := strings.Repeat("9", 64)
+	now := time.Now()
+
+	// Authentication first, for a dark channel too.
+	for _, label := range []string{"box-a", "box-c"} {
+		rec, body := holdWire(t, label, hid)
+		for name, auth := range map[string]string{
+			"garbled":      "not-a-mac",
+			"wrong key":    signFleetHold(bytes.Repeat([]byte{7}, 32), rec.Channel(), body, now),
+			"probe domain": signFleetProbe(g.key, rec.Channel(), body, now),
+			"stale":        signFleetHold(g.key, rec.Channel(), body, now.Add(-31*time.Second)),
+			"none":         "",
+		} {
+			if resp := g.postHold(auth, body); resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("%s %s: %d, want 401", label, name, resp.StatusCode)
+			}
+		}
+	}
+	if a.holdCalls.Load() != 0 || g.seenBy("box-a") != 0 || g.seenBy("box-b") != 0 {
+		t.Fatal("an unauthenticated hold reached a box")
+	}
+	// A probe-domain request never verifies at the hold door's sibling
+	// either: a hold signature is refused by the probe door.
+	preq, pbody := probeRequest(t, "box-a")
+	if resp := g.post(http.MethodPost, g.host, signFleetHold(g.key, preq.Channel(), pbody, now), pbody); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("a hold-domain signature at the probe door: %d", resp.StatusCode)
+	}
+
+	// A dark channel.
+	rec, body := holdWire(t, "box-c", hid)
+	if resp := g.postHold(signFleetHold(g.key, rec.Channel(), body, time.Now()), body); resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "2" {
+		t.Fatalf("dark channel: %d %v", resp.StatusCode, resp.Header)
+	}
+
+	// box-a is held on the hub: the hold still goes down its own channel.
+	g.tunnels.mu.Lock()
+	auth := maps.Clone(g.tunnels.dynamicAuth)
+	g.tunnels.mu.Unlock()
+	g.tunnels.SetFleetAuth(auth, map[string]int64{"shop/box-a": 1})
+	// Zero registry reads per hold: the hub's registry is gone.
+	if err := g.hub.reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec, body = holdWire(t, "box-a", hid)
+	good := signFleetHold(g.key, rec.Channel(), body, time.Now())
+	resp := g.postHold(good, body)
+	raw := readAll(t, resp)
+	want, _ := managedboot.EncodeHoldReply(managedboot.HoldReply{Fleet: "shop", Label: "box-a", Op: probeOp, HoldID: hid})
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(raw, want) || resp.Header.Get(fleetProbeChannelHeader) != "shop/box-a" {
+		t.Fatalf("good hold: %d %q %v", resp.StatusCode, raw, resp.Header)
+	}
+	if a.holdCalls.Load() != 1 || g.seenBy("box-a") != 1 || g.seenBy("box-b") != 0 || !bytes.Equal(a.holdWires[0], body) {
+		t.Fatalf("hold delivery: calls %d seen a=%d b=%d", a.holdCalls.Load(), g.seenBy("box-a"), g.seenBy("box-b"))
+	}
+	// The same verified header again is a replay.
+	if resp := g.postHold(good, body); resp.StatusCode != http.StatusUnauthorized || a.holdCalls.Load() != 1 {
+		t.Fatalf("replay: %d, calls %d", resp.StatusCode, a.holdCalls.Load())
+	}
+
+	// box-b misbehaves: the hub answers 502 and writes nothing of its own.
+	for i, m := range []string{"404", "503", "junk", "other label", "other op"} {
+		mode.Store(m)
+		before := g.seenBy("box-b")
+		// A fresh hold id each time: the same signed header twice is a replay.
+		rec, body := holdWire(t, "box-b", strings.Repeat(string(rune('a'+i)), 64))
+		resp := g.postHold(signFleetHold(g.key, rec.Channel(), body, time.Now()), body)
+		raw := readAll(t, resp)
+		if resp.StatusCode != http.StatusBadGateway || len(raw) != 0 || resp.Header.Get(fleetProbeChannelHeader) != "" {
+			t.Errorf("box answers %s: hub %d %q %v", m, resp.StatusCode, raw, resp.Header)
+		}
+		if g.seenBy("box-b")-before != 1 {
+			t.Errorf("box answers %s: %d requests, want exactly 1 (no retry)", m, g.seenBy("box-b")-before)
+		}
+	}
+	if g.seenBy("box-a") != 1 {
+		t.Fatal("a hold for box-b reached box-a")
+	}
+	mode.Store("ok")
+	rec, body = holdWire(t, "box-b", strings.Repeat("8", 64))
+	resp = g.postHold(signFleetHold(g.key, rec.Channel(), body, time.Now()), body)
+	raw = readAll(t, resp)
+	want, _ = managedboot.EncodeHoldReply(managedboot.HoldReply{Fleet: "shop", Label: "box-b", Op: probeOp, HoldID: strings.Repeat("8", 64)})
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(raw, want) || resp.Header.Get(fleetProbeChannelHeader) != "shop/box-b" {
+		t.Fatalf("box-b good: %d %q", resp.StatusCode, raw)
+	}
+	// An oversize hold is refused before the MAC.
+	big := append(append([]byte(nil), body...), bytes.Repeat([]byte(" "), managedboot.MaxHoldBytes)...)
+	if resp := g.postHold(signFleetHold(g.key, rec.Channel(), big, time.Now()), big); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversize: %d", resp.StatusCode)
+	}
+	if SignFleetHold(nil, nil, "shop/box-a", body, now) != "" {
+		t.Error("SignFleetHold signed with no key")
+	}
+	if got := SignFleetHold(g.key, bytes.Repeat([]byte{9}, 32), "shop/box-a", body, now); got != signFleetHold(bytes.Repeat([]byte{9}, 32), "shop/box-a", body, now) {
+		t.Error("SignFleetHold does not prefer the rotation successor")
+	}
+}
+
+// serveHoldMarked hands body to h as a tunnelled managed-hold request.
+func serveHoldMarked(h http.Handler, method string, body []byte, withHeader, tunnelled bool) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, "https://tunnel.example"+managedHoldPath, bytes.NewReader(body))
+	if withHeader {
+		r.Header.Set(tunnelclient.ManagedProbeHeader, "1")
+	}
+	w := httptest.NewRecorder()
+	if tunnelled {
+		tunnelclient.Mark(h).ServeHTTP(w, r)
+	} else {
+		h.ServeHTTP(w, r)
+	}
+	return w
+}
+
+// TestManagedHoldBranch: the box's hold branch answers only a tunnelled
+// POST carrying the hub's marker; a responder refusal is a 404 and any
+// other failure a bare 503; a BYO edge has no such path.
+func TestManagedHoldBranch(t *testing.T) {
+	box, err := New(openReg(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &probeBox{fleet: "shop", label: "box-a"}
+	WithManagedProbe(p)(box)
+	hid := strings.Repeat("9", 64)
+	_, body := holdWire(t, "box-a", hid)
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"GET":       serveHoldMarked(box, http.MethodGet, body, true, true),
+		"no tunnel": serveHoldMarked(box, http.MethodPost, body, true, false),
+		"no marker": serveHoldMarked(box, http.MethodPost, body, false, true),
+	} {
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s: %d", name, w.Code)
+		}
+	}
+	if p.holdCalls.Load() != 0 {
+		t.Fatal("the responder was called for an unmarked request")
+	}
+	w := serveHoldMarked(box, http.MethodPost, body, true, true)
+	want, _ := managedboot.EncodeHoldReply(managedboot.HoldReply{Fleet: "shop", Label: "box-a", Op: probeOp, HoldID: hid})
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), want) {
+		t.Fatalf("good: %d %q", w.Code, w.Body)
+	}
+	_, other := holdWire(t, "box-b", hid)
+	if w := serveHoldMarked(box, http.MethodPost, other, true, true); w.Code != http.StatusNotFound {
+		t.Fatalf("another box's hold: %d", w.Code)
+	}
+	p.holdErr = errors.New("root refused the hold")
+	if w := serveHoldMarked(box, http.MethodPost, body, true, true); w.Code != http.StatusServiceUnavailable || w.Body.Len() != 0 {
+		t.Fatalf("root failure: %d %q", w.Code, w.Body)
+	}
+	// A BYO edge: the hold path is an ordinary unknown path.
+	byo, err := New(openReg(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := func(path string) int {
+		r := httptest.NewRequest(http.MethodPost, "https://tunnel.example"+path, bytes.NewReader(body))
+		r.Header.Set(tunnelclient.ManagedProbeHeader, "1")
+		w := httptest.NewRecorder()
+		tunnelclient.Mark(byo).ServeHTTP(w, r)
+		return w.Code
+	}
+	if got, base := unknown(managedHoldPath), unknown("/__carlos/no-such-path"); got != base {
+		t.Fatalf("BYO hold path: %d, an unknown path: %d", got, base)
 	}
 }

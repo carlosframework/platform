@@ -45,6 +45,10 @@ type RegistryView struct {
 	HostDemo       func(string) (*registry.Route, error)
 	HostApp        func(host string) (acct, app string, err error)
 	HostRuntime    func(host string) (string, error)
+	// ManagedRequired is the hold's required unit set (managed fleets
+	// 2c-lite, rule 21): the host's managedHoldRequired. nil refuses every
+	// hold.
+	ManagedRequired func() ([]string, error)
 }
 
 // boxPlatform is release.BoxPlatform, a var so a test on another platform

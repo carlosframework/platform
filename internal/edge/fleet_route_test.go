@@ -18,9 +18,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/tunnelclient"
+	"golang.org/x/net/http2"
 )
 
 // namedHandler answers every request with name, so a test can tell which
@@ -438,5 +443,186 @@ func TestFleetChannelForAuthoritative(t *testing.T) {
 		if got := fleetChannelFor("pi", c.box, c.auth, hub); got != c.want {
 			t.Errorf("fleetChannelFor(pi, %q, %v) = %q, want %q", c.box, c.auth, got, c.want)
 		}
+	}
+}
+
+// servingConn is a live channel for name with no hub dial: a real h2
+// ClientConn over a pipe whose far end serves h, so serving() sees a
+// connection that can take a stream. It is not registered on any hub.
+func servingConn(t *testing.T, h http.Handler) *tunnelConn {
+	t.Helper()
+	a, b := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tunnelclient.ServeWith(b, tunnelclient.Mark(h), tunnelclient.DefaultLimits)
+	}()
+	wire := &tunnelWire{Conn: a, closed: make(chan struct{})}
+	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
+	cc, err := (&http2.Transport{}).NewClientConn(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cc.Close()
+		b.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("h2 fixture did not stop")
+		}
+	})
+	return &tunnelConn{raw: wire, cc: cc, closed: wire.closed}
+}
+
+// publishForTest registers tc as name's live connection.
+func (h *TunnelHub) publishForTest(name string, tc *tunnelConn) {
+	h.mu.Lock()
+	h.nextGeneration++
+	tc.generation = h.nextGeneration
+	h.conns[name] = tc
+	h.mu.Unlock()
+}
+
+// TestFleetChannelForSkipsHeld (managed fleets 2c-lite Task 1, review focus
+// 1): the unlabelled fallback skips a held channel. box-10 sorts before
+// box-2, so a joining box-10 would otherwise take every unlabelled request;
+// a fleet whose only connected boxes are held is dark (503, unchanged
+// body); with no held set the fallback is today's; a bound label and the
+// authoritative rule are unchanged; a BYO fleet is never held.
+func TestFleetChannelForSkipsHeld(t *testing.T) {
+	ok := namedHandler("ok")
+	auth := map[string]string{"shop/box-1": sha256Hex("1"), "shop/box-2": sha256Hex("2"), "shop/box-10": sha256Hex("10")}
+	for _, c := range []struct {
+		name          string
+		connected     []string
+		held          map[string]int64 // nil: SetFleetAuth never called
+		box           string
+		authoritative bool
+		want          string
+	}{
+		{"joining box-10 skipped", []string{"shop/box-10", "shop/box-2"}, map[string]int64{"shop/box-10": 1}, "", false, "shop/box-2"},
+		{"only held connected is dark", []string{"shop/box-1"}, map[string]int64{"shop/box-1": 1}, "", false, ""},
+		{"no held set: first connected", []string{"shop/box-10", "shop/box-2"}, nil, "", false, "shop/box-10"},
+		{"bound held label", []string{"shop/box-1", "shop/box-2"}, map[string]int64{"shop/box-1": 1}, "box-1", false, "shop/box-1"},
+		{"bound held label, authoritative", []string{"shop/box-1", "shop/box-2"}, map[string]int64{"shop/box-1": 1}, "box-1", true, "shop/box-1"},
+		{"authoritative bound dark", []string{"shop/box-2"}, map[string]int64{}, "box-1", true, ""},
+		{"bound dark falls back past held", []string{"shop/box-10", "shop/box-2"}, map[string]int64{"shop/box-10": 1}, "box-1", false, "shop/box-2"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hub := NewTunnelHub("tunnel.test", nil)
+			if c.held != nil {
+				hub.SetFleetAuth(auth, c.held)
+			}
+			for _, n := range c.connected {
+				hub.publishForTest(n, servingConn(t, ok))
+			}
+			if got := fleetChannelFor("shop", c.box, c.authoritative, hub); got != c.want {
+				t.Fatalf("fleetChannelFor(shop, %q, %v) = %q, want %q", c.box, c.authoritative, got, c.want)
+			}
+			if c.want != "" || c.authoritative {
+				return
+			}
+			// Dark through fleetProxy: the dark fleet's 503, body unchanged.
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "https://shop.example.com/", nil)
+			fleetProxy("shop", c.box, false, hub, nil).ServeHTTP(w, r)
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "2" || strings.TrimSpace(w.Body.String()) != "fleet unreachable: no connected box" {
+				t.Fatalf("held-only fleet: %d %q %q", w.Code, w.Header().Get("Retry-After"), w.Body)
+			}
+		})
+	}
+	t.Run("BYO drained box is never held", func(t *testing.T) {
+		reg := openReg(t)
+		if err := reg.UpsertFleet(registry.Fleet{Name: "own", Account: "owner", Bucket: "own-data"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.AddFleetBox(registry.FleetBox{Fleet: "own", Label: "pi-1", TokenHash: sha256Hex("p"), Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reg.SetFleetBoxDraining("own", "pi-1", 10); err != nil {
+			t.Fatal(err)
+		}
+		held, err := reg.FleetChannelsHeld()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hub := NewTunnelHub("tunnel.test", nil)
+		hub.SetFleetAuth(map[string]string{"own/pi-1": sha256Hex("p")}, held)
+		hub.publishForTest("own/pi-1", servingConn(t, ok))
+		if got := fleetChannelFor("own", "", false, hub); got != "own/pi-1" || hub.isHeld("own/pi-1") {
+			t.Fatalf("BYO drained box: %q held %v", got, hub.isHeld("own/pi-1"))
+		}
+	})
+}
+
+// blockingClose is a raw conn whose Close waits for release: a slow close
+// of a removed channel.
+type blockingClose struct {
+	net.Conn
+	release chan struct{}
+}
+
+func (b *blockingClose) Close() error { <-b.release; return b.Conn.Close() }
+
+// TestTunnelHubAuthHeldAtomic (Astra r1 #4): a joining box's credential and
+// its held mark become visible together. While SetFleetAuth installs
+// box-10's token and its hold, a racing "authorise box-10's connection,
+// then pick an unlabelled channel" never picks box-10 (which sorts first);
+// and a slow close of a removed channel does not delay the held set.
+func TestTunnelHubAuthHeldAtomic(t *testing.T) {
+	ok := namedHandler("ok")
+	for round := 0; round < 50; round++ {
+		hub := NewTunnelHub("tunnel.test", nil)
+		a, b := net.Pipe()
+		t.Cleanup(func() { b.Close() })
+		slow := &blockingClose{Conn: a, release: make(chan struct{})}
+		hub.SetFleetAuth(map[string]string{"shop/box-2": sha256Hex("2"), "shop/old": sha256Hex("o")}, map[string]int64{})
+		hub.publishForTest("shop/box-2", servingConn(t, ok))
+		hub.publishForTest("shop/old", &tunnelConn{raw: slow, closed: make(chan struct{})})
+		joining := servingConn(t, ok)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hub.SetFleetAuth(map[string]string{"shop/box-2": sha256Hex("2"), "shop/box-10": sha256Hex("10")}, map[string]int64{"shop/box-10": 7})
+		}()
+		var wg sync.WaitGroup
+		var picked string
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				hub.mu.Lock()
+				if _, ok := hub.verifyDynamicLocked("shop/box-10", "10"); ok {
+					hub.conns["shop/box-10"] = joining
+				}
+				hub.mu.Unlock()
+				if got := fleetChannelFor("shop", "", false, hub); got == "shop/box-10" {
+					picked = got
+					return
+				}
+				if hub.isHeld("shop/box-10") && hub.channel("shop/box-10") != nil {
+					return
+				}
+			}
+		}()
+		wg.Wait()
+		if picked != "" {
+			t.Fatalf("round %d: an unlabelled request picked the joining box-10", round)
+		}
+		// The removed channel's close is still blocked: the held set is
+		// already in.
+		if !hub.isHeld("shop/box-10") {
+			t.Fatalf("round %d: the held set waited on a slow close", round)
+		}
+		select {
+		case <-done:
+			t.Fatalf("round %d: SetFleetAuth returned before the removed channel closed", round)
+		default:
+		}
+		close(slow.release)
+		<-done
 	}
 }

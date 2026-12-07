@@ -533,6 +533,19 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 	case "EarliestTimers":
 		out.Times, err = r.EarliestTimers()
 	default:
+		out, err = r.dispatchRemoteMore(ctx, q)
+	}
+	return
+}
+
+// dispatchRemoteMore answers the methods added after dispatchRemote reached
+// its code-health record (managed fleets 2c-lite Task 1, ruling F8), then
+// hands the rest to the edge-rules methods.
+func (r *Registry) dispatchRemoteMore(ctx context.Context, q remoteRequest) (out remoteResponse, err error) {
+	switch q.Method {
+	case "FleetChannelsHeld":
+		out.StringMap, err = r.fleetChannelsHeldRemote()
+	default:
 		err = r.dispatchRemoteEdgeRules(ctx, q, &out)
 	}
 	return

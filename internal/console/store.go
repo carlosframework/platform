@@ -2248,18 +2248,38 @@ func (s *Store) HasAppInContext(ctx context.Context, accountID int64, app string
 // row is guaranteed to exist here: every caller reaches this only after a
 // just-succeeded CreateAppIn (create-with-place), so this is a plain
 // UPDATE, never an upsert. The place door and the backfill write through
-// SetAppPlacementIfContext instead (G6 Task 4).
+// SetAppPlacementIfContext instead (G6 Task 4). Like every placement write
+// it refuses, in the UPDATE itself, a fleet whose removal gate is set
+// (managed fleets 2c-lite Task 6): no row written answers
+// errAppPlacementUnwritten, with no second read.
 func (s *Store) claimRawSetAppPlacement(accountID int64, app, target string) error {
-	_, err := s.db.Exec(`UPDATE apps SET placement = ? WHERE account_id = ? AND app = ?`,
-		target, accountID, app)
-	return err
+	res, err := s.db.Exec(`UPDATE apps SET placement = ? WHERE account_id = ? AND app = ?
+AND NOT EXISTS (SELECT 1 FROM managed_fleet_storage WHERE removing=1 AND 'fleet/'||fleet=?)`,
+		target, accountID, app, target)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return errAppPlacementUnwritten
+	}
+	return nil
 }
 
-// claimRawSetAppPlacementIf is SetAppPlacementIfContext's UPDATE.
+// errAppPlacementUnwritten: a placement UPDATE wrote no row (its target
+// fleet is being removed, or the row is gone). Placement success means the
+// UPDATE wrote it, so this is never read back as success.
+var errAppPlacementUnwritten = errors.New("placement not written: the app is gone or its fleet is being removed")
+
+// claimRawSetAppPlacementIf is SetAppPlacementIfContext's UPDATE. A target
+// fleet whose removal gate is set writes nothing (ok false); the place door
+// reads the gate to say so.
 func (s *Store) claimRawSetAppPlacementIf(ctx context.Context, accountID int64, app string, inc AppIncarnation, target string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE apps SET placement = ?
-WHERE account_id = ? AND app = ? AND deleted_at = 0 AND created_at = ? AND ha_pool = ''`,
-		target, accountID, app, inc.createdAt)
+WHERE account_id = ? AND app = ? AND deleted_at = 0 AND created_at = ? AND ha_pool = ''
+AND NOT EXISTS (SELECT 1 FROM managed_fleet_storage WHERE removing=1 AND 'fleet/'||fleet=?)`,
+		target, accountID, app, inc.createdAt, target)
 	if err != nil {
 		return false, err
 	}

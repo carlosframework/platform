@@ -1351,3 +1351,19 @@ func TestAWSComputeTransport(t *testing.T) {
 	}
 	noLeak(t, err.Error())
 }
+
+// TestAWSManagedLaunchReasonFor: every rejection code has a reason other
+// than other, and a code the map does not name is other (Launch still
+// treats it as ambiguity: launchRejections alone decides a rejection).
+func TestAWSManagedLaunchReasonFor(t *testing.T) {
+	for code := range launchRejections {
+		if launchReasonFor(code) == compute.LaunchReasonOther {
+			t.Errorf("%s maps to other", code)
+		}
+	}
+	for _, code := range []string{"", "SomethingNew", "InternalError", "IdempotentParameterMismatch"} {
+		if got := launchReasonFor(code); got != compute.LaunchReasonOther {
+			t.Errorf("%q maps to %q", code, got)
+		}
+	}
+}

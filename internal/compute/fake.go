@@ -46,7 +46,7 @@ func (f *Fake) Launch(ctx context.Context, s LaunchSpec) (Instance, error) {
 	if (f.FailLaunch != nil && f.FailLaunchNumber == 0) || (f.FailLaunchNumber > 0 && f.calls["Launch"] == f.FailLaunchNumber) {
 		err := f.FailLaunch
 		if err == nil {
-			err = ErrLaunchRejected
+			err = LaunchRejection{Reason: LaunchReasonCapacity}
 		}
 		return Instance{}, err
 	}

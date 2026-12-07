@@ -1148,6 +1148,15 @@ type Box struct {
 	// and is never copied into FleetBox; "" (every box that is not managed)
 	// omits the key, so those snapshots are byte-identical to before.
 	ManagedKey string `json:"managed_key,omitempty"`
+	// ManagedHold is the hold id a managed box's root committed (managed
+	// fleets 2c-lite, rule 21), and ManagedHeldActive root's systemd count,
+	// read after that commit, of workload units still running or about to;
+	// set exactly together. The console terminates a box it is removing
+	// only on a heartbeat carrying its own hold id with ManagedHeldActive 0.
+	// Bucket-private like ManagedKey and never copied into FleetBox; absent
+	// on every box root has not held, so those snapshots keep their bytes.
+	ManagedHold       string `json:"managed_hold,omitempty"`
+	ManagedHeldActive *int   `json:"managed_held_active,omitempty"`
 	// InstanceUsageDroppedBytes is how many bytes of per-instance usage this
 	// box's agent has dropped since it started (instance usage spec §5): a
 	// bucket past the 24-hour write horizon, or one with no safe object key.
