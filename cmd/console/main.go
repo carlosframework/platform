@@ -806,9 +806,6 @@ func serve() {
 	if msg, ok := srv.NotReleaseBuildWarning(); ok {
 		log.Print(msg)
 	}
-	// The hostname history's mode, read once before the console serves
-	// (loadHostsModeAtStart).
-	loadHostsModeAtStart(srv)
 	capacityCtx, stopCapacity := context.WithCancel(work.ctx)
 	defer stopCapacity()
 	capacityDone := startHACapacity(capacityCtx, srv, cfg)
@@ -1269,16 +1266,6 @@ func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment
 		log.Fatal(err)
 	}
 	return p, objstore.Deployment{Backend: backend, Region: region, Endpoint: endpoint, BucketPrefix: prefix, Versioning: versioning, WriteCredentials: writeCredentials}
-}
-
-// loadHostsModeAtStart reads the hostname history's mode once before the
-// console serves (nearest-region never-reuse spec §3a): one GET per start.
-// Bounded, and a failure is left for the first door that needs it, which
-// refuses. Extracted from serve for the code-health ratchet.
-func loadHostsModeAtStart(srv *console.Server) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	srv.LoadHostsMode(ctx)
 }
 
 // configureManagedFleets sets cfg's managed fleet providers (2b-2 Task 6),
@@ -2334,8 +2321,10 @@ func applyMovesSwitch(cfg *console.Config, getenv func(string) string) {
 // app placement backfills, bounded, and then, with the instance usage switch
 // on, the attribution start (instance usage design §4), checked now and every
 // minute until usage/instances/@from.json is held. That one also reads
-// LoadHostsMode's held state.
+// the hostname history's held state, so the history's start-up check is
+// started first (startHostsCheck).
 func startPostClaimWork(work *workers, cfg console.Config, srv *console.Server) {
+	startHostsCheck(work, srv)
 	work.Go("fleetBackfills", func(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
@@ -2345,6 +2334,21 @@ func startPostClaimWork(work *workers, cfg console.Config, srv *console.Server) 
 	if cfg.InstanceUsage {
 		work.Go("RunUsageFrom", srv.RunUsageFrom)
 	}
+}
+
+// startHostsCheck reads the hostname history's mode and, when it is
+// active, starts its start-up check before the console serves (nearest-
+// region never-reuse spec §3a, §4). It runs under the workers' context, so
+// a stop cancels and joins it, and after ConfigureClaimRuntime, so the
+// store it reads and writes is the final one (#1789). The start waits 20 s
+// for the check's first attempt, not longer: an attempt still running goes
+// on, and data-kind creates are refused until it passes.
+func startHostsCheck(work *workers, srv *console.Server) {
+	work.Spawn("hostsCheck", func(ctx context.Context) <-chan struct{} {
+		start, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		return srv.StartHostsCheck(ctx, start)
+	})
 }
 
 // applyInstanceUsageSwitch sets console.Config.InstanceUsage from

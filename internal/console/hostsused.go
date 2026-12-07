@@ -91,6 +91,16 @@ type hostsHistory struct {
 	// reason, held as invalidated whatever the store says, until the write
 	// lands (invalidateHosts).
 	latched string
+	// done is closed when this start's check (StartHostsCheck) stops
+	// running: an attempt finished, or its context ended.
+	done chan struct{}
+	// request, listing and wait are the check's timing, for tests: each
+	// single-object request's deadline (0 is hostsCheckRequest), each
+	// listing's (0 is hostsCheckListing), and the wait between attempts
+	// (nil is a timer). None is reset by reset.
+	request time.Duration
+	listing time.Duration
+	wait    func(context.Context, time.Duration) bool
 }
 
 // reset forgets the state, so the next caller reads the store again: a
@@ -106,14 +116,20 @@ func (h *hostsHistory) reset() {
 // with no control store writes no records and reads incomplete. The caller
 // holds s.hosts.mu.
 func (s *Server) loadHostsLocked(ctx context.Context) error {
+	return s.loadHostsFromLocked(ctx, s.cfg.Releases)
+}
+
+// loadHostsFromLocked is loadHostsLocked over store, for the start-up
+// check, which holds the store it started with (StartHostsCheck).
+func (s *Server) loadHostsFromLocked(ctx context.Context, store release.Store) error {
 	if s.hosts.state.Mode != "" {
 		return nil
 	}
-	if s.cfg.Releases == nil {
+	if store == nil {
 		s.hosts.state = provision.HostsState{Mode: provision.HostsModeIncomplete}
 		return nil
 	}
-	st, etag, err := provision.ReadHostsState(ctx, s.cfg.Releases)
+	st, etag, err := provision.ReadHostsState(ctx, store)
 	if err != nil {
 		return err
 	}
@@ -132,6 +148,22 @@ func (s *Server) hostsMode(ctx context.Context) (string, error) {
 	return st.Mode, err
 }
 
+// hostsModeFrom is hostsMode over store, the read under the check's
+// request deadline.
+func (s *Server) hostsModeFrom(ctx context.Context, store release.Store) (string, error) {
+	s.hosts.mu.Lock()
+	defer s.hosts.mu.Unlock()
+	if s.hosts.state.Mode != "" {
+		return s.hosts.state.Mode, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
+	defer cancel()
+	if err := s.loadHostsFromLocked(rctx, store); err != nil {
+		return "", err
+	}
+	return s.hosts.state.Mode, nil
+}
+
 // hostsState is a copy of the whole state, read the first time it is needed.
 func (s *Server) hostsState(ctx context.Context) (provision.HostsState, error) {
 	s.hosts.mu.Lock()
@@ -142,29 +174,54 @@ func (s *Server) hostsState(ctx context.Context) (provision.HostsState, error) {
 	return s.hosts.state, nil
 }
 
-// LoadHostsMode reads the history's state at console start and, when it is
-// active, runs the start-up check before the console serves (spec §4). A
-// check that cannot finish keeps data-kind creates refused and the region
-// switch off, and runs again in the background until it does. With app
-// regions switched on and the history not active, it says once that they
-// stay off.
-func (s *Server) LoadHostsMode(ctx context.Context) {
-	mode, err := s.hostsMode(ctx)
-	if err != nil {
-		log.Printf("console: hosts used: read the mode at start: %v (data-kind creates are refused until it reads)", err)
-		go s.RunHostsTripwire(context.WithoutCancel(ctx))
-		return
+// StartHostsCheck reads the history's state at console start and, when it
+// is active, runs the start-up check (spec §4) under work: the console's
+// worker context, which a stop cancels. It returns a channel closed when
+// the check stops running, for the stop to join (cmd/console starts it
+// with workers.Spawn).
+//
+// It waits for the check's first attempt only until start is done (main
+// gives the start 20 s); an attempt still running then goes on, so a slow
+// listing costs the time it takes and creates are admitted the moment it
+// finishes (#1789). On that expiry it returns at once, without the
+// history's lock, which the attempt may hold through a request. Until the
+// check has passed, data-kind creates are refused (S5) and the region
+// switch stays off; an attempt that fails is tried again with backoff
+// (runHostsCheck). With app regions switched on and the history not
+// active, it says once that they stay off.
+//
+// The check reads and writes only the store it starts with, cfg.Releases
+// now: cmd/console starts it after ConfigureClaimRuntime has installed the
+// claim boundary there, and the check never reads the field again.
+func (s *Server) StartHostsCheck(work, start context.Context) <-chan struct{} {
+	store := s.cfg.Releases
+	first := make(chan error, 1)
+	done := make(chan struct{})
+	s.hosts.mu.Lock()
+	s.hosts.done = done
+	s.hosts.mu.Unlock()
+	go func() {
+		defer close(done)
+		s.runHostsCheck(work, store, first)
+	}()
+	select {
+	case <-first:
+	case <-start.Done():
+		log.Printf("console: hosts used: the start-up check is still running (data-kind creates are refused until it passes)")
+		return done
 	}
-	if mode == provision.HostsModeActive {
-		if err := s.hostsTripwire(ctx); err != nil {
-			log.Printf("console: hosts used: the start-up check could not finish: %v (data-kind creates are refused until it does; it runs again in the background)", err)
-			go s.RunHostsTripwire(context.WithoutCancel(ctx))
-		}
-		mode, _ = s.hostsMode(ctx)
-	}
-	if s.cfg.AppRegions && s.cfg.HomeRegion != "" && mode != provision.HostsModeActive {
+	st, _ := s.hostsCached()
+	if s.cfg.AppRegions && s.cfg.HomeRegion != "" && st.Mode != provision.HostsModeActive {
 		log.Printf("console: %s", msgAppRegionsWaitForHistory)
 	}
+	return done
+}
+
+// LoadHostsMode is StartHostsCheck with one context for both: the check
+// runs under ctx, and the start waits for its first attempt until ctx is
+// done.
+func (s *Server) LoadHostsMode(ctx context.Context) {
+	s.StartHostsCheck(ctx, ctx)
 }
 
 // hostsCached is the held state and the check's result, without a read.
@@ -467,8 +524,21 @@ var errHostsNotActive = errors.New("console: hosts used: the history is not acti
 // write is retried until it lands. Then it pages, whether or not the write
 // landed.
 func (s *Server) invalidateHosts(ctx context.Context, reason string) error {
+	return s.invalidateHostsIn(ctx, s.cfg.Releases, reason)
+}
+
+// invalidateHostsIn is invalidateHosts through store: the start-up check
+// passes the store it was started with, so it never reads cfg.Releases
+// (#1789). The mode's read and write each have the check's request
+// deadline (hostsCheckTimeout), so the lock is never held on a request
+// that has stopped answering; a write that times out is latched like any
+// other failure.
+func (s *Server) invalidateHostsIn(ctx context.Context, store release.Store, reason string) error {
 	s.hosts.mu.Lock()
-	if err := s.loadHostsLocked(ctx); err != nil || s.hosts.state.Mode != provision.HostsModeActive {
+	rctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
+	err := s.loadHostsFromLocked(rctx, store)
+	cancel()
+	if err != nil || s.hosts.state.Mode != provision.HostsModeActive {
 		if err == nil {
 			err = errHostsNotActive
 		}
@@ -476,7 +546,7 @@ func (s *Server) invalidateHosts(ctx context.Context, reason string) error {
 		if !errors.Is(err, errHostsNotActive) {
 			// The mode could not be read: the breach is still a breach.
 			s.latchLocked(reason)
-			go s.persistInvalidation(context.WithoutCancel(ctx), reason)
+			go s.persistInvalidation(context.WithoutCancel(ctx), store, reason)
 			s.pageInvalidation(ctx, reason)
 			return nil
 		}
@@ -484,7 +554,9 @@ func (s *Server) invalidateHosts(ctx context.Context, reason string) error {
 	}
 	next := s.hosts.state
 	next.Mode, next.Reason, next.At = provision.HostsModeInvalidated, reason, time.Now().UTC()
-	etag, err := provision.WriteHostsState(ctx, s.cfg.Releases, next, s.hosts.etag)
+	wctx, wcancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
+	etag, err := provision.WriteHostsState(wctx, store, next, s.hosts.etag)
+	wcancel()
 	if err == nil {
 		s.hosts.state, s.hosts.etag, s.hosts.latched = next, etag, ""
 	} else {
@@ -492,7 +564,10 @@ func (s *Server) invalidateHosts(ctx context.Context, reason string) error {
 		s.hosts.state = next
 		s.hosts.etag = ""
 		log.Printf("console: hosts used: write the invalidation: %v (new instances stay refused here; writing it again every %s)", err, hostsInvalidateRetry)
-		go s.persistInvalidation(context.WithoutCancel(ctx), reason)
+		// Detached, as before #1789 (ruling U6): the retry is not the
+		// start-up check's worker, so a stop neither cancels nor joins it,
+		// and it may make one more write before the process exits.
+		go s.persistInvalidation(context.WithoutCancel(ctx), store, reason)
 	}
 	s.hosts.mu.Unlock()
 	s.pageInvalidation(ctx, reason)
@@ -515,9 +590,12 @@ func (s *Server) pageInvalidation(ctx context.Context, reason string) {
 	}
 }
 
-// persistInvalidation writes a latched breach until the store holds it, or
-// holds anything but active.
-func (s *Server) persistInvalidation(ctx context.Context, reason string) {
+// persistInvalidation writes a latched breach through store until the
+// store holds it, or holds anything but active. Each read and write has the
+// check's request deadline. It runs detached (context.WithoutCancel), as on
+// main before #1789: it outlives a console stop until the process exits.
+// It only runs after a breach whose write failed.
+func (s *Server) persistInvalidation(ctx context.Context, store release.Store, reason string) {
 	for {
 		time.Sleep(hostsInvalidateRetry)
 		s.hosts.mu.Lock()
@@ -525,7 +603,9 @@ func (s *Server) persistInvalidation(ctx context.Context, reason string) {
 			s.hosts.mu.Unlock()
 			return
 		}
-		st, etag, err := provision.ReadHostsState(ctx, s.cfg.Releases)
+		rctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
+		st, etag, err := provision.ReadHostsState(rctx, store)
+		cancel()
 		if err == nil && st.Mode != provision.HostsModeActive {
 			s.hosts.latched = ""
 			s.hosts.state, s.hosts.etag = st, etag
@@ -535,7 +615,10 @@ func (s *Server) persistInvalidation(ctx context.Context, reason string) {
 		if err == nil {
 			next := st
 			next.Mode, next.Reason, next.At = provision.HostsModeInvalidated, reason, time.Now().UTC()
-			if tag, werr := provision.WriteHostsState(ctx, s.cfg.Releases, next, etag); werr == nil {
+			wctx, wcancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
+			tag, werr := provision.WriteHostsState(wctx, store, next, etag)
+			wcancel()
+			if werr == nil {
 				s.hosts.latched = ""
 				s.hosts.state, s.hosts.etag = next, tag
 				s.hosts.mu.Unlock()

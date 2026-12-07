@@ -8,13 +8,11 @@ package console
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
-	"github.com/carlosframework/platform/internal/release"
 )
 
 // startHostsAgain is a console start as far as the history goes.
@@ -105,45 +103,30 @@ func TestRestoreDroppingMarksInvalidates(t *testing.T) {
 	}
 }
 
-// failingAppsList fails every listing of prefix.
-type failingAppsList struct {
-	release.Store
-	prefix string
-}
-
-func (f failingAppsList) List(ctx context.Context, prefix string) ([]string, error) {
-	if prefix == f.prefix {
-		return nil, errors.New("the bucket did not answer")
-	}
-	return f.Store.List(ctx, prefix)
-}
-
 // TestStartupCheckGatesCreates: until the start-up check has passed, an
 // active history admits no data-kind create and keeps the region switch
 // off; once it passes, both work.
 func TestStartupCheckGatesCreates(t *testing.T) {
-	old := hostsTripwireRetry
-	hostsTripwireRetry = 10 * time.Millisecond
-	t.Cleanup(func() { hostsTripwireRetry = old })
 	l := newLifetimesFx(t)
 	forceHostsState(t, l.fx.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"region:ie"}})
 	l.fx.srv.cfg.AppRegions, l.fx.srv.cfg.HomeRegion = true, "ie"
-	good := l.fx.srv.cfg.Releases
-	l.fx.srv.cfg.Releases = failingAppsList{Store: good, prefix: "apps/"}
-	startHostsAgain(t, l.fx.srv)
+	l.fx.srv.cfg.Releases = &checkCounter{Store: l.fx.srv.cfg.Releases, n: map[string]int{}, failApps: 1}
+	resume := make(chan struct{})
+	l.fx.srv.hosts.wait = func(context.Context, time.Duration) bool {
+		<-resume
+		return true
+	}
+	startHostsAgain(t, l.fx.srv) // its first attempt fails
 	if code, out := createAs(t, l, `{"host":"early.shop.example.com"}`); code != http.StatusServiceUnavailable || ltErr(out) != msgHostsInvalidated {
 		t.Fatalf("create before the check passed = %d %s, want 503 S5", code, out)
 	}
 	if l.fx.srv.appRegionsOn() {
 		t.Fatal("the switch is on before the check passed")
 	}
-	l.fx.srv.cfg.Releases = good
-	deadline := time.Now().Add(5 * time.Second)
-	for !l.fx.srv.appRegionsOn() {
-		if time.Now().After(deadline) {
-			t.Fatal("the check never passed once the bucket answered")
-		}
-		time.Sleep(20 * time.Millisecond)
+	close(resume) // the bucket answers the next attempt
+	waitHostsCheck(t, l.fx.srv)
+	if !l.fx.srv.appRegionsOn() {
+		t.Fatal("the check never passed once the bucket answered")
 	}
 	if code, out := createAs(t, l, `{"host":"later.shop.example.com"}`); code != http.StatusCreated {
 		t.Fatalf("create once the check passed = %d %s", code, out)

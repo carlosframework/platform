@@ -124,7 +124,7 @@ func (s *Server) usageFromCheck(ctx context.Context, now time.Time) (usageFromVe
 	case s.cfg.HostClaim:
 		return usageFromVerdict{Status: http.StatusConflict, Msg: msgUsageNotActive}, nil
 	case st.Mode == "":
-		// The start-up read failed and LoadHostsMode is retrying.
+		// The start-up read failed and StartHostsCheck is retrying.
 		return usageFromVerdict{Status: http.StatusServiceUnavailable, Msg: msgUsagePending}, nil
 	case st.Mode != provision.HostsModeActive:
 		return usageFromVerdict{Status: http.StatusConflict, Msg: msgUsageNotActive}, nil

@@ -9,7 +9,7 @@ import (
 
 // appRegionsOn is spec §5.6: the switch AND a named home, and (the
 // nearest-region never-reuse spec §4) the hostname history active. Until
-// then the switch has no effect, and LoadHostsMode says so once.
+// then the switch has no effect, and StartHostsCheck says so once.
 func (s *Server) appRegionsOn() bool {
 	return s.cfg.AppRegions && s.cfg.HomeRegion != "" && s.hostsActive()
 }

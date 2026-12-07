@@ -64,7 +64,7 @@ often it runs on flagship:
 | annie `domains.Reconcile` (domains/reconcile.go:109, via host/agent.go:4616) | 5 min + up to 1 min jitter, housekeeper only | app owners from key paths (§1b), trash markers (§1a), canary pointers (§3) | ~11 |
 | console `doorEvidence` (settle.go:57) | a door reaching an absence branch | evidence only | rare |
 | console `MaterializeApps` / `materializeAppsJudged` | once per console start | case (c) absence and the tripwire | start only |
-| console `hostsTripwire` (hostsused_tripwire.go:52) | console start, while hosts mode is active | record keys | start only |
+| console `hostsTripwire` (hostsused_tripwire.go, its `apps/` listing) | console start, while hosts mode is active; retried with backoff until it passes (#1789) | record keys | start only |
 | console `recordFacts` (hostsused_activate.go:244) | operator activation of hosts mode | record keys | operator only |
 | `provision.listAppSubtree` flat fallback (reconcile.go:3428) | only on stores that are not bucket-shaped | | never on S3 |
 
