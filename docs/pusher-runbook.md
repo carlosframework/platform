@@ -23,9 +23,11 @@ the socket only then. So the key goes in first and the grant file last.
 
 Everything here is a production change. Arming the boxes that host Equipo
 was approved by Paul on 2026-11-20 (spec §11 item 4): two files per box, no
-AWS resource, no IAM, no cost, cleanup is "Disarming a box" below. Anything
-wider needs scoped approval first (AGENTS.md, "Production infrastructure
-needs scoped approval").
+AWS resource, no IAM, no cost, cleanup is "Disarming a box" below. That
+approval holds only for a box with no flat, foreign or external instance
+(Paul, 2026-12-07; "No flat instance on the box" below). Anything wider
+needs scoped approval first (AGENTS.md, "Production infrastructure needs
+scoped approval").
 
 **Never** put the `.p8` in a repository, a chat, a ticket, an SSM parameter,
 `user_data`, the bucket, tofu state or a log. Device tokens and payloads are
@@ -44,6 +46,30 @@ not add a debug line that logs one.
 - The key in Apple's portal. For Equipo: "Oficina Equipo Push Production",
   key ID `NS36T57NS4`, team ID `9U4A84C4WK`, production only, topic
   `works.oficina.equipo` only. Apple lets a `.p8` be downloaded once.
+
+### No flat instance on the box
+
+Do not arm push on a box that runs **any** flat instance, of any app, not
+only the granted one, until every one of them is nested or moved off the box
+(Paul, 2026-12-07). The reason is the residual the design states (spec §6):
+on a box with a flat instance, a compromised flat instance can read any
+instance's admin token on that box, nested ones included, and submit pushes
+as that instance, within its granted topics and rate. Nesting the granted
+app does not close it; only a box with no flat instance does.
+
+Foreign and external instances count too. They share the agent's user and
+its view of `/data` as a flat instance does, and the box says so itself:
+`carlos status --layout` ends with "<box> runs nested instances beside
+flat, foreign or external ones ... Nested isolation on this box is not in
+force until none of those remains."
+
+So, for each box to be armed, `carlos status --layout` must show:
+
+- no row of that box whose layout is `flat`, `foreign` or `external`;
+- no such warning naming the box.
+
+An `alias` row is not an instance and does not count. Check again right
+before step 2.4, the grant file: arming starts there.
 
 ## 1. Keep one copy of the key, off every repository
 
@@ -76,7 +102,10 @@ portal downloads to the browser's machine.
    Paste, press Enter, then Ctrl-D. On the Mac, clear the clipboard
    (`pbcopy </dev/null`).
 4. **Then the grant file**, which arms the box (its existence starts the
-   socket):
+   socket). First run `carlos status --layout` once more. If it shows any
+   `flat`, `foreign` or `external` row for this box, or the "Nested
+   isolation on this box is not in force" warning, stop here: the key alone
+   arms nothing ("No flat instance on the box" above).
 
    ```sh
    printf 'key NS36T57NS4 9U4A84C4WK production works.oficina.equipo\ngrant %s/equipo works.oficina.equipo\n' '<sqid>' \
