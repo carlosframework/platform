@@ -18,7 +18,12 @@ import (
 )
 
 const (
-	replicaAttemptTimeout = 3 * time.Second
+	// After this long with no response headers the edge asks whether the
+	// copy is still there, and re-sends only when the copy's tunnel fails a
+	// ping. A copy that is merely slow keeps the request (#1777): the app
+	// finishes an abandoned request anyway, so a re-send doubles its work.
+	replicaAttemptTimeout  = 3 * time.Second
+	replicaLivenessTimeout = 2 * time.Second
 	// copy SR-3-C01
 	replicaUnavailable = "no healthy copy is available. try again shortly"
 	// copy SR-3-C02
@@ -46,6 +51,8 @@ type replicaTransport struct {
 	warm *fleetWarm
 	// Test seam for the interval between transport completion and timer stop.
 	afterRoundTrip func(context.Context)
+	// Test seam for the liveness check; nil pings the copy's tunnel.
+	alive func(ctx context.Context, channel string) (uint64, error)
 	// Test seam for the interval between selecting a copy and dispatching
 	// to it: a channel that dies there was chosen while it was live.
 	beforeAttempt func(box string)
@@ -170,6 +177,12 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			}
 		}
 		ctx, cancel := context.WithCancel(req.Context())
+		attemptCtx, channel := ctx, t.fleet+"/"+box
+		// probeFailed: the timer cancelled this attempt because the copy
+		// failed its liveness ping (not because the client went away).
+		// probedGen is the connection generation the failed ping reached.
+		var probeFailed atomic.Bool
+		var probedGen atomic.Uint64
 		var timerMu sync.Mutex
 		var timer *time.Timer
 		headersDone := false
@@ -179,8 +192,26 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			if canTimeOut && !headersDone && timer == nil {
 				timer = time.AfterFunc(replicaAttemptTimeout, func() {
 					timerMu.Lock()
+					done := headersDone
+					timerMu.Unlock()
+					if done {
+						return
+					}
+					// Ping outside the lock: headers may arrive meanwhile and
+					// must not wait on it. A copy that answers keeps the request.
+					pctx, pcancel := context.WithTimeout(attemptCtx, replicaLivenessTimeout)
+					gen, err := t.copyAlive(pctx, channel)
+					pcancel()
+					if err == nil {
+						return
+					}
+					timerMu.Lock()
 					defer timerMu.Unlock()
 					if !headersDone {
+						if req.Context().Err() == nil {
+							probedGen.Store(gen)
+							probeFailed.Store(true)
+						}
 						cancel()
 					}
 				})
@@ -204,6 +235,10 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 				stopTimer()
 				return nil
 			},
+			// The response has begun: from here the timer may not cancel
+			// the stream, or a late failed ping would cut off a body whose
+			// headers RoundTrip is about to return.
+			GotFirstResponseByte: stopTimer,
 			WroteRequest: func(info httptrace.WroteRequestInfo) {
 				// Upload time never consumes the header wait. The mutex also
 				// prevents a late write callback arming after headers arrived.
@@ -227,7 +262,7 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		if t.beforeAttempt != nil {
 			t.beforeAttempt(box)
 		}
-		resp, reach, err := t.hub.replicaRoundTrip(t.fleet+"/"+box, attempt)
+		resp, reach, err := t.hub.replicaRoundTrip(channel, attempt)
 		if t.afterRoundTrip != nil {
 			t.afterRoundTrip(ctx)
 		}
@@ -271,7 +306,15 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		// so does one that refused the stream (R26, R27: its box is
 		// draining or its app is down). Any other failure (a reset stream,
 		// an invalid header) is left to the health probes.
-		if reach == reachRefused || t.hub.replicaChannelLost(t.fleet+"/"+box) {
+		// A copy that failed its liveness ping leaves the set too (#1777).
+		// Check that first: its stalled PING may hold the connection's
+		// write lock, and asking the connection's state would then wait
+		// until pingLoop reaps it, holding up the re-send.
+		// The eject is held against the pinged connection, so a copy that
+		// reconnected meanwhile keeps its place (EjectConn).
+		if probeFailed.Load() && probedGen.Load() != 0 {
+			t.p.EjectConn(t.host, box, probedGen.Load())
+		} else if reach == reachRefused || t.hub.replicaChannelLost(channel) {
 			t.p.Eject(t.host, box)
 		}
 		if !replicas.RetryAllowed(req.Method, dispatched, responseStarted) {
@@ -282,6 +325,13 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, errReplicaUnavailable
 	}
 	return nil, last
+}
+
+func (t *replicaTransport) copyAlive(ctx context.Context, channel string) (uint64, error) {
+	if t.alive != nil {
+		return t.alive(ctx, channel)
+	}
+	return t.hub.pingReplica(ctx, channel)
 }
 
 // replicaReplayableBody is the body the attempts send, and how to make a

@@ -433,6 +433,20 @@ func (p *replicaProber) Eject(host, box string) {
 		j.sample.State, j.sample.Reason = "down", replicaDisconnected
 	}
 }
+
+// EjectConn is Eject for a copy that failed a liveness ping (#1777), held
+// against the connection that was pinged: a copy that has since
+// reconnected is left to its own health checks.
+func (p *replicaProber) EjectConn(host, box string, generation uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if j := p.jobs[replicaSlot{host, box}]; j != nil && generation != 0 && j.conn != nil && j.conn.generation == generation {
+		j.count = upstreamState{}
+		j.sample.Healthy = false
+		j.sample.State, j.sample.Reason = "down", replicaDisconnected
+	}
+}
+
 func (p *replicaProber) Stop() {
 	p.mu.Lock()
 	p.stopped = true

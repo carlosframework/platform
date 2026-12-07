@@ -20,6 +20,13 @@ import (
 // Real h2 ClientConns keep the dispatch boundary in the fixture.
 func replicaProxyFixture(t *testing.T, handlers ...http.HandlerFunc) (*TunnelHub, *replicaProber, registry.Route) {
 	t.Helper()
+	return replicaProxyFixtureWrap(t, nil, handlers...)
+}
+
+// replicaProxyFixtureWrap lets a test stand in box i's tunnel, on the hub's
+// end (hubSide) or the box's.
+func replicaProxyFixtureWrap(t *testing.T, wrap func(i int, hubSide bool, c net.Conn) net.Conn, handlers ...http.HandlerFunc) (*TunnelHub, *replicaProber, registry.Route) {
+	t.Helper()
 	hub, rt := replicaHubFixture(t, len(handlers))
 	clock := newReplicaTestClock()
 	p := newReplicaProber(hub, nil, clock)
@@ -29,12 +36,20 @@ func replicaProxyFixture(t *testing.T, handlers ...http.HandlerFunc) (*TunnelHub
 		channel := "pi/" + box
 		hub.CloseChannel(channel)
 		a, b := net.Pipe()
+		var served net.Conn = b
+		if wrap != nil {
+			served = wrap(i, false, b)
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			tunnelclient.ServeWith(b, tunnelclient.Mark(handler), tunnelclient.DefaultLimits)
+			tunnelclient.ServeWith(served, tunnelclient.Mark(handler), tunnelclient.DefaultLimits)
 		}()
-		wire := &tunnelWire{Conn: a, closed: make(chan struct{})}
+		var hubEnd net.Conn = a
+		if wrap != nil {
+			hubEnd = wrap(i, true, a)
+		}
+		wire := &tunnelWire{Conn: hubEnd, closed: make(chan struct{})}
 		//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 		cc, err := (&http2.Transport{}).NewClientConn(wire)
 		if err != nil {
@@ -50,7 +65,7 @@ func replicaProxyFixture(t *testing.T, handlers ...http.HandlerFunc) (*TunnelHub
 		p.jobs[replicaSlot{rt.Host, box}] = &replicaJob{key: replicaJobKey{rt.Host, rt.ReplicaIncarnation, box}, route: rt, channel: channel, conn: tc, sample: c}
 		t.Cleanup(func() {
 			cc.Close()
-			b.Close()
+			served.Close()
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):

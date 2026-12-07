@@ -239,6 +239,14 @@ request that never reached the app (the tunnel or dial failed first). Any
 other request caught on a dying box returns an error rather than risking
 running twice.
 
+A slow copy is not a dying one (#1777, 2026-12-07). A GET with no response
+headers after 3 s is re-sent only when that copy's tunnel then fails a ping
+(2 s). A copy that answers the ping keeps the request, however long the app
+takes: the app finishes an abandoned request anyway, so re-sending a slow one
+ran it once per copy and, under load, used up app threads on every copy at
+once. A black-holed box still fails over in about 5 s; a closed tunnel fails
+the request at once, as before.
+
 ### 6.4 Deploys
 
 1. The coordinator copy (§6.1) runs the release command from the new build

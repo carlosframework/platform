@@ -1,0 +1,3 @@
+# Census overlay replica-resend, written by census-propose (#369). census-ruling-replica-resend, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-replica-resend.md.
+# 0 body, 0 sites, 1 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/edge	952048cade21d08bb2137f18f6cd7fcb4996c59e67511ac8a968368ec333b2ab

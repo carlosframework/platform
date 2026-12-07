@@ -2,10 +2,13 @@ package edge
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -105,18 +108,106 @@ func TestReplicaGetRetryBeforeHeaders(t *testing.T) {
 			t.Fatal("canceled request retried")
 		}
 	})
-	t.Run("three second bound", func(t *testing.T) {
-		h, p, rt := replicaProxyFixture(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
-		start := time.Now()
-		resp, err := replicaProxy(rt.Host, "pi", p, h).Transport.RoundTrip(replicaDispatchRequest(t, "GET", nil))
+	// #1777: a copy that is slow but whose tunnel answers a ping keeps the
+	// request. Re-sending it would run it twice, since the app never stops.
+	// The copy answers only once its real ping has succeeded, so the ping's
+	// answer, not a longer fixed wait, is what keeps it.
+	t.Run("slow live copy is not re-sent", func(t *testing.T) {
+		pinged := make(chan struct{})
+		var slowCalls atomic.Int32
+		h, p, rt := replicaProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			slowCalls.Add(1)
+			select {
+			case <-pinged:
+				w.WriteHeader(204)
+			case <-r.Context().Done():
+			}
+		}, func(http.ResponseWriter, *http.Request) { t.Error("slow live copy was re-sent") })
+		proxy := replicaProxy(rt.Host, "pi", p, h)
+		transport := proxy.Transport.(*replicaTransport)
+		var pingErr error
+		transport.alive = func(ctx context.Context, channel string) (uint64, error) {
+			gen, err := h.pingReplica(ctx, channel)
+			if pingErr = err; err == nil {
+				close(pinged)
+			}
+			return gen, err
+		}
+		req, out := withOutcome(replicaDispatchRequest(t, "GET", nil))
+		resp, err := transport.RoundTrip(req)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("slow copy: %v (ping: %v)", err, pingErr)
 		}
 		resp.Body.Close()
-		if d := time.Since(start); d < 3*time.Second || d > 5*time.Second {
-			t.Fatalf("attempt bound: %s", d)
+		if resp.StatusCode != 204 || slowCalls.Load() != 1 || out.replicaAttempts != 1 {
+			t.Fatalf("slow copy: status=%d calls=%d attempts=%d", resp.StatusCode, slowCalls.Load(), out.replicaAttempts)
 		}
 	})
+	// A box that stops answering on a tunnel that never closed is re-sent
+	// once its real ping has failed, on either end of the tunnel. A stall in
+	// the hub's own writes leaves the failed PING holding the connection's
+	// write lock; the re-send must not wait on it.
+	for _, hubSide := range []bool{false, true} {
+		name := "box stops writing"
+		if hubSide {
+			name = "hub writes stall"
+		}
+		t.Run("black-holed copy is re-sent: "+name, func(t *testing.T) {
+			hole := &replicaBlackHole{closed: make(chan struct{})}
+			h, p, rt := replicaProxyFixtureWrap(t, func(i int, side bool, c net.Conn) net.Conn {
+				if i != 0 || side != hubSide {
+					return c
+				}
+				hole.Conn = c
+				return hole
+			}, func(w http.ResponseWriter, r *http.Request) {
+				hole.on.Store(true)
+				<-r.Context().Done()
+			}, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+			t.Cleanup(func() { hole.Close() })
+			proxy := replicaProxy(rt.Host, "pi", p, h)
+			transport := proxy.Transport.(*replicaTransport)
+			var pingErr error
+			transport.alive = func(ctx context.Context, channel string) (uint64, error) {
+				gen, err := h.pingReplica(ctx, channel)
+				pingErr = err
+				return gen, err
+			}
+			req, out := withOutcome(replicaDispatchRequest(t, "GET", nil))
+			hi := replicaAttemptTimeout + replicaLivenessTimeout + 2*time.Second
+			start := time.Now()
+			type result struct {
+				resp *http.Response
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				resp, err := transport.RoundTrip(req)
+				done <- result{resp, err}
+			}()
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(hi):
+				// A re-send stuck behind the stalled connection: unstick it
+				// so the test fails instead of hanging.
+				hole.Close()
+				res = <-done
+				t.Fatalf("re-send waited on the stalled copy past %s", hi)
+			}
+			if res.err != nil {
+				t.Fatal(res.err)
+			}
+			resp := res.resp
+			resp.Body.Close()
+			if d := time.Since(start); pingErr == nil || d > hi || out.replicaAttempts != 2 || out.replicaBox != "box-01" {
+				t.Fatalf("black-holed copy: ping=%v attempts=%d box=%s after %s (max %s)", pingErr, out.replicaAttempts, out.replicaBox, d, hi)
+			}
+			if live := p.Live(rt.Host); len(live) != 1 || live[0].Box != "box-01" {
+				t.Fatalf("copy that failed its ping still live: %+v", live)
+			}
+		})
+	}
 }
 
 func TestReplicaPreDispatchPostRetry(t *testing.T) {
@@ -339,23 +430,183 @@ func TestReplicaInformationalResponseStopsHeaderTimer(t *testing.T) {
 	}
 }
 
+// Response headers end the timer's authority: a liveness check that would
+// fail must not cancel a stream whose headers already arrived, or the body
+// is cut off after the proxy has sent the status.
 func TestReplicaHeadersWinTimerRace(t *testing.T) {
-	h, p, rt := replicaProxyFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }, func(http.ResponseWriter, *http.Request) { t.Error("successful response retried") })
+	h, p, rt := replicaProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(replicaAttemptTimeout + 1500*time.Millisecond):
+			io.WriteString(w, "complete")
+		case <-r.Context().Done():
+		}
+	}, func(http.ResponseWriter, *http.Request) { t.Error("successful response retried") })
 	proxy := replicaProxy(rt.Host, "pi", p, h)
 	transport := proxy.Transport.(*replicaTransport)
-	// Headers have already returned successfully. Hold the proxy precisely
-	// here until its real timer fires, making Stop return false deterministically.
+	var checks atomic.Int32
+	transport.alive = func(context.Context, string) (uint64, error) { checks.Add(1); return 0, errors.New("copy gone") }
+	// Headers have returned; hold the proxy here past the point the timer
+	// would fire, before RoundTrip's own stop.
 	transport.afterRoundTrip = func(ctx context.Context) {
 		select {
 		case <-ctx.Done():
-		case <-time.After(5 * time.Second):
-			t.Error("eligible attempt timer did not fire")
+		case <-time.After(replicaAttemptTimeout + 500*time.Millisecond):
 		}
 	}
 	req, out := withOutcome(replicaDispatchRequest(t, "GET", nil))
 	w := httptest.NewRecorder()
 	proxy.ServeHTTP(w, req)
-	if w.Code != 204 || out.replicaAttempts != 1 {
-		t.Fatalf("headers discarded: status=%d attempts=%d", w.Code, out.replicaAttempts)
+	if w.Code != 200 || w.Body.String() != "complete" || out.replicaAttempts != 1 || checks.Load() != 0 {
+		t.Fatalf("headers did not win: status=%d body=%q attempts=%d checks=%d", w.Code, w.Body.String(), out.replicaAttempts, checks.Load())
+	}
+}
+
+// Headers that arrive while the liveness ping is still out also end the
+// timer's authority: the ping failing afterwards must not cancel the stream.
+// The check starts, the copy then sends headers, and the check fails only
+// once RoundTrip has returned them.
+func TestReplicaHeadersDuringFailedPing(t *testing.T) {
+	probing, headersSeen := make(chan struct{}), make(chan struct{})
+	h, p, rt := replicaProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-probing:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		// A wrong cancel lands microseconds after the failed check; the
+		// body follows well after that.
+		select {
+		case <-time.After(time.Second):
+			io.WriteString(w, "complete")
+		case <-r.Context().Done():
+		}
+	}, func(http.ResponseWriter, *http.Request) { t.Error("successful response retried") })
+	proxy := replicaProxy(rt.Host, "pi", p, h)
+	transport := proxy.Transport.(*replicaTransport)
+	var checks atomic.Int32
+	transport.alive = func(context.Context, string) (uint64, error) {
+		checks.Add(1)
+		close(probing)
+		<-headersSeen
+		return 0, errors.New("copy gone")
+	}
+	var once sync.Once
+	transport.afterRoundTrip = func(context.Context) { once.Do(func() { close(headersSeen) }) }
+	req, out := withOutcome(replicaDispatchRequest(t, "GET", nil))
+	w := httptest.NewRecorder()
+	proxy.ServeHTTP(w, req)
+	if w.Code != 200 || w.Body.String() != "complete" || out.replicaAttempts != 1 || checks.Load() != 1 {
+		t.Fatalf("headers during ping: status=%d body=%q attempts=%d checks=%d", w.Code, w.Body.String(), out.replicaAttempts, checks.Load())
+	}
+}
+
+// replicaBlackHole models a box that stops writing on a tunnel that stays
+// open: once on, every write blocks until the conn is closed, so pings
+// go unanswered.
+type replicaBlackHole struct {
+	net.Conn
+	on     atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *replicaBlackHole) Write(b []byte) (int, error) {
+	if c.on.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *replicaBlackHole) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// One liveness ping per connection however many waves of slow requests
+// ask (#1777): a caller that gives up does not free the slot while the
+// ping is still unanswered, and each caller still meets its own deadline.
+func TestReplicaLivenessPingSharedAcrossWaves(t *testing.T) {
+	hole := &replicaBlackHole{closed: make(chan struct{})}
+	h, _, _ := replicaProxyFixtureWrap(t, func(i int, hubSide bool, c net.Conn) net.Conn {
+		if hubSide {
+			return c
+		}
+		hole.Conn = c
+		return hole
+	}, func(http.ResponseWriter, *http.Request) {})
+	t.Cleanup(func() { hole.Close() })
+	const channel = "pi/box-00"
+	// Answered: the slot is free again afterwards.
+	if _, err := h.pingReplica(context.Background(), channel); err != nil {
+		t.Fatal(err)
+	}
+	tc := h.channel(channel)
+	slot := func() *sharedPing {
+		tc.livePingMu.Lock()
+		defer tc.livePingMu.Unlock()
+		return tc.livePing
+	}
+	if slot() != nil {
+		t.Fatal("answered ping kept the slot")
+	}
+	hole.on.Store(true)
+	wave := func(n int) {
+		t.Helper()
+		var wg sync.WaitGroup
+		for range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				gen, err := h.pingReplica(ctx, channel)
+				if !errors.Is(err, context.DeadlineExceeded) || gen != tc.generation || time.Since(start) > time.Second {
+					t.Errorf("unanswered ping: gen=%d err=%v after %s", gen, err, time.Since(start))
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	wave(3)
+	first := slot()
+	if first == nil {
+		t.Fatal("unanswered ping freed its slot when its callers gave up")
+	}
+	wave(3)
+	if slot() != first {
+		t.Fatal("a second wave started another ping")
+	}
+	// The connection closing ends the ping and frees the slot.
+	hole.Close()
+	select {
+	case <-first.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ping outlived its connection")
+	}
+	if slot() != nil {
+		t.Fatal("ended ping kept the slot")
+	}
+}
+
+// A failed ping is held against the connection it reached: a copy that has
+// reconnected since keeps its place.
+func TestReplicaEjectConnMatchesGeneration(t *testing.T) {
+	h, p, rt := replicaProxyFixture(t, func(http.ResponseWriter, *http.Request) {}, func(http.ResponseWriter, *http.Request) {})
+	gen := h.channel("pi/box-00").generation
+	for _, stale := range []uint64{0, gen + 100} {
+		p.EjectConn(rt.Host, "box-00", stale)
+		if len(p.Live(rt.Host)) != 2 {
+			t.Fatalf("failure on connection %d ejected the copy on %d", stale, gen)
+		}
+	}
+	p.EjectConn(rt.Host, "box-00", gen)
+	if live := p.Live(rt.Host); len(live) != 1 || live[0].Box != "box-01" {
+		t.Fatalf("failure on the current connection kept the copy: %+v", live)
 	}
 }

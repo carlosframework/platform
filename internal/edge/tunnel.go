@@ -114,6 +114,15 @@ type tunnelConn struct {
 	// whose channel registered inside the warm-up window rises on its
 	// first passing probe (replicaProber.record, hub HA spec §3.4).
 	registeredAt time.Time
+	// livePing is the one liveness ping in flight on this connection for
+	// slow replica requests (pingReplica); guarded by livePingMu.
+	livePingMu sync.Mutex
+	livePing   *sharedPing
+}
+
+type sharedPing struct {
+	done chan struct{}
+	err  error
 }
 
 type TunnelHub struct {
@@ -967,6 +976,45 @@ func refusedByBox(err error) bool {
 	}
 	msg := err.Error()
 	return msg == goAwayAbort || strings.HasPrefix(msg, goAwayFirstStreamAbort)
+}
+
+// pingReplica asks whether a copy's tunnel still answers. A missing or closed
+// channel fails it, and so does a black-holed one that never acks. Slow
+// requests on one connection share a single ping, which stays outstanding
+// until it is acked or the connection closes (pingLoop reaps a dead one),
+// so a stalled socket holds at most one ping writer however many requests
+// ask. Each caller stops waiting at its own deadline. It reports the
+// generation of the connection it pinged (0 when there was none), so a
+// failure is held against that connection only.
+func (h *TunnelHub) pingReplica(ctx context.Context, channel string) (uint64, error) {
+	tc := h.probeConnection(channel)
+	if tc == nil {
+		return 0, fmt.Errorf("tunnel %q not connected", channel)
+	}
+	tc.livePingMu.Lock()
+	p := tc.livePing
+	if p == nil {
+		p = &sharedPing{done: make(chan struct{})}
+		tc.livePing = p
+		go func() {
+			// Backstop only: a dead connection ends the ping when pingLoop
+			// closes it, well inside this bound.
+			pctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			p.err = tc.cc.Ping(pctx)
+			cancel()
+			tc.livePingMu.Lock()
+			tc.livePing = nil
+			tc.livePingMu.Unlock()
+			close(p.done)
+		}()
+	}
+	tc.livePingMu.Unlock()
+	select {
+	case <-p.done:
+		return tc.generation, p.err
+	case <-ctx.Done():
+		return tc.generation, ctx.Err()
+	}
 }
 
 // replicaRoundTrip sends req down channel and reports what the hub can
