@@ -409,7 +409,13 @@ func imageBudget(path string) time.Duration {
 // checkpoint an app's autocheckpoint could restart the WAL and the replica
 // silently lost every frame written since litestream's last read.
 func firstSync(ctx context.Context, db *litestream.DB, continuous bool) error {
-	sctx, cancel := context.WithTimeout(ctx, firstSyncTimeout)
+	timeout := firstSyncTimeout
+	if !continuous {
+		// #1786: an unproven start's first sync builds the full image
+		// locally (DB.ForceFullSync), so it gets the image's budget.
+		timeout = max(timeout, imageBudget(db.Path()))
+	}
+	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Never cancelled once the start succeeds: litestream rolls the read
 	// transaction back itself when the store closes.
@@ -491,6 +497,7 @@ func startProtected(ctx context.Context, db *litestream.DB, continuous bool) err
 		if err != nil {
 			return fmt.Errorf("lease: upload of %s's full image: %w", db.Path(), err)
 		}
+		log.Printf("lease: %s: continuity with the last clean close not proven; full image %s uploaded before serving", db.Path(), filepath.Base(path))
 		return nil
 	}
 	pos, err := db.Pos()
@@ -512,17 +519,32 @@ func startProtected(ctx context.Context, db *litestream.DB, continuous bool) err
 	return nil
 }
 
-// awaitUploaded waits until the replica's position reaches txid. Where
-// the replica's own monitor uploads (it holds the replica's lock while it
-// does), this watches rather than syncing a second time: a hung upload
-// ends at ctx, and the caller's store close cancels it.
+// beforeImageSync, when set, runs before awaitUploaded's own replica
+// sync: tests only, to let the monitor take the upload first.
+var beforeImageSync func()
+
+// awaitUploaded syncs the replica and waits until its position reaches
+// txid, ending at ctx's end whoever holds the upload, this sync or the
+// replica monitor's: a hung upload ends with the caller's store close.
 func awaitUploaded(ctx context.Context, db *litestream.DB, txid ltx.TXID) error {
-	if !db.Replica.MonitorEnabled {
-		// A one-shot store (a checkpoint) has no monitor to wait for:
-		// nothing else holds the replica's lock, so sync it here.
-		if err := db.Replica.Sync(ctx); err != nil {
+	// Sync the replica here, monitor or not (#1786): a monitor whose
+	// first pass ran before the image was written waits a whole sync
+	// interval (5 minutes, or a day) before its next. Replica.Sync waits
+	// for the monitor's own upload without regard to ctx, so it runs
+	// apart and this returns at ctx's end whoever holds the upload; the
+	// caller's store close then ends the monitor's.
+	if beforeImageSync != nil {
+		beforeImageSync()
+	}
+	done := make(chan error, 1)
+	go func() { done <- db.Replica.Sync(ctx) }()
+	select {
+	case err := <-done:
+		if err != nil {
 			return err
 		}
+	case <-ctx.Done():
+		return fmt.Errorf("the replica's upload did not finish: %w", ctx.Err())
 	}
 	for {
 		if db.Replica.Pos().TXID >= txid {

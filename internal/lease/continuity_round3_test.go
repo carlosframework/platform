@@ -40,14 +40,18 @@ func TestUnpinnedReplicateRacingAProcessRestoresWhole(t *testing.T) {
 	g.restoresWhole("second wake")
 }
 
-// slowSnapshots is a store that takes delay before each level-9 write.
+// slowSnapshots is a store that takes delay before each full-image write:
+// level 9, and level 0 from TXID 2 on (since #1786 a gap's repair is the
+// full image at L0). delayed counts them.
 type slowSnapshots struct {
 	litestream.ReplicaClient
-	delay time.Duration
+	delay   time.Duration
+	delayed atomic.Int32
 }
 
 func (c *slowSnapshots) WriteLTXFile(ctx context.Context, level int, lo, hi ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-	if level == litestream.SnapshotLevel {
+	if level == litestream.SnapshotLevel || level == 0 && lo > 1 {
+		c.delayed.Add(1)
 		select {
 		case <-time.After(c.delay):
 		case <-ctx.Done():
@@ -73,6 +77,9 @@ func TestFullImageBudgetScalesWithDatabaseSize(t *testing.T) {
 	slow := &slowSnapshots{ReplicaClient: serialFile(g.replica), delay: 500 * time.Millisecond}
 	if err := g.replicateAndStop(g.held(slow), app, "slow store wake"); err != nil {
 		t.Fatal(err)
+	}
+	if slow.delayed.Load() == 0 {
+		t.Fatal("no full-image write met the slow store")
 	}
 	g.restoresWhole("slow store wake")
 }

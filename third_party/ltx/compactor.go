@@ -2,10 +2,16 @@ package ltx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync/atomic"
 )
+
+// ErrMismatchedPageSizes is a compaction or restore over input files of
+// different page sizes (carlos #1786, #1787: the database file was
+// replaced by one of another page size while nothing replicated).
+var ErrMismatchedPageSizes = errors.New("input files have mismatched page sizes")
 
 // CompactorStatus represents the current progress of compaction.
 type CompactorStatus struct {
@@ -96,7 +102,7 @@ func (c *Compactor) Compact(ctx context.Context) (retErr error) {
 		hdr := c.inputs[i].dec.Header()
 
 		if prevHdr.PageSize != hdr.PageSize {
-			return fmt.Errorf("input files have mismatched page sizes: %d != %d", prevHdr.PageSize, hdr.PageSize)
+			return fmt.Errorf("%w: %d != %d", ErrMismatchedPageSizes, prevHdr.PageSize, hdr.PageSize)
 		}
 		if !c.AllowNonContiguousTXIDs && !IsContiguous(prevHdr.MaxTXID, hdr.MinTXID, hdr.MaxTXID) {
 			return fmt.Errorf("non-contiguous transaction ids in input files: (%s,%s) -> (%s,%s)",

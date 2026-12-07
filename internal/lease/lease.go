@@ -468,6 +468,12 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 			return nil, err
 		}
 	}
+	if !continuous {
+		// #1786: the first sync is a full image, so the replica's L0
+		// continues whole and a later compaction never merges a partial
+		// delta with older L0 files.
+		db.ForceFullSync()
+	}
 	if err := store.Open(opCtx); err != nil {
 		cancel()
 		closeErr := store.Close(opCtx)

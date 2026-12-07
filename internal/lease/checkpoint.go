@@ -46,6 +46,12 @@ func (h *Held) Checkpoint(ctx context.Context, dbPath string) (receipt Checkpoin
 		return receipt, err
 	}
 	defer pin.Release()
+	if !continuous {
+		// #1786: the first sync is a full image, so the replica's L0
+		// continues whole and a later compaction never merges a partial
+		// delta with older L0 files.
+		db.ForceFullSync()
+	}
 	openErr := store.Open(opCtx)
 	var syncErr error
 	if openErr == nil {

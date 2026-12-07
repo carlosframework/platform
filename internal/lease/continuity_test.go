@@ -214,15 +214,28 @@ func TestReplicateAfterUnreplicatedWALRestartRestoresWhole(t *testing.T) {
 	}
 }
 
-// failingSnapshots refuses level-9 writes while fail is set.
+// failingSnapshots refuses level-9 writes while fail is set, and level-0
+// writes too while failL0 is set: since #1786 a gap's repair is a full
+// image at L0.
 type failingSnapshots struct {
 	litestream.ReplicaClient
-	fail  atomic.Bool
-	hang  atomic.Bool
-	tries atomic.Int32
+	fail   atomic.Bool
+	failL0 atomic.Bool
+	hang   atomic.Bool
+	tries  atomic.Int32
 }
 
 func (c *failingSnapshots) WriteLTXFile(ctx context.Context, level int, lo, hi ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == 0 && c.failL0.Load() {
+		c.tries.Add(1)
+		return nil, errors.New("upload refused")
+	}
+	if level == 0 && c.hang.Load() {
+		// Since #1786 the gap's repair is the full image at L0.
+		c.tries.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if level == litestream.SnapshotLevel {
 		c.tries.Add(1)
 		if c.hang.Load() {
@@ -245,8 +258,10 @@ func TestGapRepairFailureIsRetried(t *testing.T) {
 	app := g.migrate(bigMigration)
 	bad := &failingSnapshots{ReplicaClient: serialFile(g.replica)}
 	bad.fail.Store(true)
+	bad.failL0.Store(true)
+	SetImageBudgetForTest(t, 2*time.Second)
 	if err := g.replicateAndStop(g.held(bad), app, "refused wake"); err == nil {
-		t.Fatal("Replicate served across a gap whose snapshot failed")
+		t.Fatal("Replicate served across a gap whose repair failed")
 	}
 	// The retry: a fresh process, a working replica.
 	app = openWakeApp(t, g.path)
@@ -287,7 +302,10 @@ func TestGapRepairTimeoutFailsReplicateAndIsRetried(t *testing.T) {
 	start := time.Now()
 	err := g.replicateAndStop(g.held(slow), app, "timed out wake")
 	if err == nil {
-		t.Fatal("Replicate returned with its repair snapshot still hanging")
+		t.Fatal("Replicate returned with its repair still hanging")
+	}
+	if slow.tries.Load() == 0 {
+		t.Fatal("the repair's upload never reached the store")
 	}
 	if d := time.Since(start); d > 20*time.Second {
 		t.Fatalf("Replicate took %s on a 300 ms repair budget", d)

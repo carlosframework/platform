@@ -117,6 +117,10 @@ func (rr *recordedRead) Read(p []byte) (int, error) {
 // reach is an error wrapping litestream.ErrTxNotAvailable instead: the
 // caller planned that transaction from a listing, so its absence is
 // something that changed, never "nothing replicated yet".
+// pageSizeSwapGuidance is a restore's refusal over a replica that mixes
+// two page sizes (#1786, #1787). Copy approved by a Luna pass.
+const pageSizeSwapGuidance = "The replica contains files with two page sizes. The database file changed while no changes were replicated, so the restore was refused. Nothing was restored or overwritten, and no wrong data was returned. Do not delete replica files. Points before the swap still restore with `carlos db pull --at <time>`. Report this in discussion #1787."
+
 func restoreFrom(ctx context.Context, client litestream.ReplicaClient, out string, txid ltx.TXID) (bool, error) {
 	// A nil *DB is litestream's own pattern for URL restores (the CLI does
 	// the same): Restore only needs the replica client and the output path.
@@ -130,6 +134,9 @@ func restoreFrom(ctx context.Context, client litestream.ReplicaClient, out strin
 		}
 		if txid != 0 && errors.Is(err, litestream.ErrTxNotAvailable) {
 			return false, fmt.Errorf("transaction %s is not restorable: %w", txid, err)
+		}
+		if errors.Is(err, ltx.ErrMismatchedPageSizes) {
+			return false, fmt.Errorf("%s Details: %w", pageSizeSwapGuidance, err)
 		}
 		return false, err
 	}

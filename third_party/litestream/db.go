@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -176,6 +177,15 @@ type DB struct {
 
 	// Where to send log messages, defaults to global slog with database epath.
 	Logger *slog.Logger
+
+	// fullNextSync (carlos #1786) makes the next sync a full image of the
+	// database file and the whole current WAL, whatever verify finds, and
+	// is cleared once that sync's L0 file is in place. The lease package
+	// sets it when a start cannot prove continuity with the last clean
+	// close: the WAL may then hide frames backfilled while nothing
+	// replicated, and an incremental L0 would be a partial delta that a
+	// later compaction merges with older L0 files.
+	fullNextSync atomic.Bool
 }
 
 // syncState holds mutable sync-tracking fields extracted from DB.
@@ -1511,6 +1521,20 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 		return info, nil // first sync
 	}
 
+	// carlos #1786: a forced full image reads the database file and the
+	// whole current WAL, from its header, under the WAL's current salts.
+	if db.fullNextSync.Load() {
+		hdr, err := readWALHeader(db.WALPath())
+		if err != nil {
+			return info, fmt.Errorf("read wal header for a full image: %w", err)
+		}
+		info.offset = WALHeaderSize
+		info.salt1 = binary.BigEndian.Uint32(hdr[16:])
+		info.salt2 = binary.BigEndian.Uint32(hdr[20:])
+		info.reason = "continuity not proven, full image"
+		return info, nil
+	}
+
 	// Determine last WAL offset we save from.
 	ltxPath := db.LTXPath(0, exec.pos.TXID, exec.pos.TXID)
 	ltxFile, err := os.Open(ltxPath)
@@ -1896,6 +1920,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if walCommit > 0 {
 		commit = walCommit
 	}
+	if info.snapshotting && FullImageReadHook != nil {
+		FullImageReadHook(db.WALPath())
+	}
 
 	var sz int64
 	if maxOffset > 0 {
@@ -2000,6 +2027,22 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		return result, fmt.Errorf("close ltx encoder: %w", err)
 	}
 
+	// carlos #1786: a full image reads WAL frames at the offsets PageMap
+	// recorded, a second time. A WAL restart between the two reads would
+	// put other pages at those offsets, under the same page numbers. A
+	// restart always changes the WAL header's salts, so the image stands
+	// only if they are still the ones PageMap read under; otherwise this
+	// sync fails before the rename and the next one reads again.
+	if info.snapshotting && len(pageMap) > 0 {
+		hdr, err := readWALHeader(db.WALPath())
+		if err != nil {
+			return result, fmt.Errorf("re-read wal header after a full image: %w", err)
+		}
+		if binary.BigEndian.Uint32(hdr[16:]) != rd.salt1 || binary.BigEndian.Uint32(hdr[20:]) != rd.salt2 {
+			return result, errors.New("the wal restarted while its full image was read; not kept")
+		}
+	}
+
 	// Sync & close LTX file.
 	db.setSyncDiagPhase(diagPhaseFsyncLTX, func(s *diagState) {
 		s.txID = txID
@@ -2023,6 +2066,11 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		db.maxLTXFileInfos.Unlock()
 		db.invalidatePosCache()
 		return result, fmt.Errorf("rename ltx file: %w", err)
+	}
+
+	if info.snapshotting {
+		// carlos #1786: the full image a forced sync asked for is written.
+		db.fullNextSync.Store(false)
 	}
 
 	result.synced = true
@@ -2484,6 +2532,14 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 
 	return info, nil
 }
+
+// FullImageReadHook, when set, runs in a snapshotting sync between its
+// two reads of the WAL (carlos #1786): tests only.
+var FullImageReadHook func(walPath string)
+
+// ForceFullSync makes the next sync a full image (carlos #1786; see
+// fullNextSync). Set it before the first sync.
+func (db *DB) ForceFullSync() { db.fullNextSync.Store(true) }
 
 // EnforceSnapshotRetention enforces retention of the snapshot level in the database by timestamp.
 func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time) (minSnapshotTXID ltx.TXID, err error) {

@@ -191,3 +191,7 @@ func SetImageBudgetForTest(t interface{ Cleanup(func()) }, d time.Duration) {
 	gapSnapshotTimeout, gapSnapshotMinRate = d, 1<<40
 	t.Cleanup(func() { gapSnapshotTimeout, gapSnapshotMinRate = prev, prevRate })
 }
+
+// FullImageForTest is fullImage: whether the LTX file at path holds every
+// page of its database (#1786).
+func FullImageForTest(path string) bool { return fullImage(path) }
