@@ -321,7 +321,8 @@ type FleetServed struct{ Fleet, Link, App, Account string }
 //     only where tunnels are on (FleetServeEligible passes a row that is
 //     not fleet-placed or carries its own Tunnel);
 //
-// then over the listing: a platform alias whose source is refused is
+// then over the listing: a static platform alias PlatformAliasFold refuses
+// is refused (#1760), and a platform alias whose source is refused is
 // refused with it (it is served with its source's own entry,
 // PlatformAliasFold), so whatever is attached to or claimed on it goes too.
 //
@@ -362,7 +363,20 @@ func FleetArmVerdict(routes []registry.Route, owners ForwardOwners, hub, tunnels
 			v.Arm[rt.Host] = FleetServed{Fleet: fleet, App: rt.App, Account: owners.Fleets[fleet]}
 		}
 	}
-	sources, _ := PlatformAliasFold(routes)
+	sources, aliasRefused := PlatformAliasFold(routes)
+	// A static platform alias the fold refuses (#1760) is refused here too,
+	// so it is held out of every later fold as any refused row is: no
+	// attached hostname, regional row or "*.<parent>" catch-all answers its
+	// name, and the edges file publishes none of it.
+	for _, rt := range routes {
+		if !aliasRefused[rt.Host] || !isStaticPlatform(rt) {
+			continue
+		}
+		if _, own := v.Refused[rt.Host]; !own {
+			v.Refused[rt.Host] = platformAliasRefusal
+		}
+		delete(v.Arm, rt.Host)
+	}
 	for host, src := range sources {
 		if _, refused := v.Refused[src]; refused {
 			if _, own := v.Refused[host]; !own {
