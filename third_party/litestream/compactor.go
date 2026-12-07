@@ -263,6 +263,13 @@ func (c *Compactor) EnforceSnapshotRetention(ctx context.Context, retention time
 		}
 	}
 
+	// carlos (#1766): a listing that failed is not an empty one. Without
+	// this, a failed LIST page ends the loop as if there were no files,
+	// and the pass deletes nothing yet reports success.
+	if err := itr.Err(); err != nil {
+		return 0, fmt.Errorf("fetch ltx files: %w", err)
+	}
+
 	if len(deleted) > 0 && deleted[len(deleted)-1] == lastInfo {
 		deleted = deleted[:len(deleted)-1]
 	}
@@ -309,6 +316,13 @@ func (c *Compactor) EnforceRetentionByTXID(ctx context.Context, level int, txID 
 			deleted = append(deleted, info)
 			continue
 		}
+	}
+
+	// carlos (#1766): a listing that failed is not an empty one. Without
+	// this, a failed LIST page ends the loop as if there were no files,
+	// and the pass deletes nothing yet reports success.
+	if err := itr.Err(); err != nil {
+		return fmt.Errorf("fetch ltx files: %w", err)
 	}
 
 	if len(deleted) > 0 && deleted[len(deleted)-1] == lastInfo {

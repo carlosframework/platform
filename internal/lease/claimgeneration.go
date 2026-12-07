@@ -183,6 +183,12 @@ func (c *generationClient) WriteLTXFile(ctx context.Context, level int, min, max
 }
 func (c *generationClient) DeleteLTXFiles(ctx context.Context, files []*ltx.FileInfo) error {
 	if len(files) == 0 {
+		// Litestream's retention passes an empty list when it has nothing
+		// to delete (#1766): a writer deletes nothing and makes no request.
+		// A claim binding refuses retention whatever it is asked.
+		if c.writer {
+			return nil
+		}
 		return ErrGenerationBinding
 	}
 	for _, f := range files {

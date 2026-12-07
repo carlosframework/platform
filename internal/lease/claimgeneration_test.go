@@ -335,3 +335,28 @@ func TestGenerationWriterChecksEveryRequestAndKeepsRetention(t *testing.T) {
 		t.Fatalf("%d requests reached the client after the lease was lost", f.calls-calls)
 	}
 }
+
+// #1766: Litestream's retention passes the files it chose to delete, an
+// empty list whenever there is nothing to delete (a fresh generation's one
+// snapshot, every pass until the next is due). The writer answers nil and
+// sends nothing; it refused the empty list as a bad binding, which logged
+// "retention enforcement failed" after every take and stopped the L1+
+// retention that follows the snapshot level's.
+func TestGenerationWriterNothingToDelete(t *testing.T) {
+	f := &generationFake{}
+	checks := 0
+	c := &generationClient{client: f, check: func(context.Context) error { checks++; return nil }, writer: true}
+	for _, files := range [][]*ltx.FileInfo{nil, {}} {
+		if err := c.DeleteLTXFiles(t.Context(), files); err != nil {
+			t.Fatalf("DeleteLTXFiles(%v) = %v, want nil", files, err)
+		}
+	}
+	if f.calls != 0 || checks != 0 {
+		t.Fatalf("nothing to delete made %d requests and %d lease checks", f.calls, checks)
+	}
+	// A claim binding still refuses retention, empty or not.
+	claim := &generationClient{client: f, check: func(context.Context) error { return nil }}
+	if err := claim.DeleteLTXFiles(t.Context(), nil); err == nil {
+		t.Fatal("a claim binding accepted a retention delete")
+	}
+}
