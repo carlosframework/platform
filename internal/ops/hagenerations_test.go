@@ -222,6 +222,20 @@ func TestHAGenerationsVerify(t *testing.T) {
 	if code != 1 || !strings.HasPrefix(out, g9+": verify failed: ") {
 		t.Fatalf("verify of a damaged generation: exit %d: %q", code, out)
 	}
+	// #1764 round 3 (Astra): a stored object shorter than an LTX header
+	// is refused from the listing's size, before any read: retrying the
+	// same object cannot help, so it is damage and names the recovery.
+	if want := fmt.Sprintf(verifyDamagedText, g9, hgHost); !strings.HasSuffix(out, want) {
+		t.Fatalf("verify of a short stored object: %q, want the recovery line", out)
+	}
+	fx.noScratch(t)
+	// A folder with no L0 file is damage: the failure names the recovery.
+	g11 := replicagen.Name(11)
+	fx.m.Put(rsBucket, replicagen.Prefix(hgLoc, g11)+"0001/0000000000000001-0000000000000003.ltx", []byte("an L1 file only"))
+	code, out = fx.run(t, "verify", hgHost, "--gen", g11)
+	if want := fmt.Sprintf(verifyDamagedText, g11, hgHost); code != 1 || !strings.HasSuffix(out, want) {
+		t.Fatalf("verify of a folder with no L0: exit %d: %q, want the recovery line", code, out)
+	}
 	fx.noScratch(t)
 	if _, w := fx.counts(); len(w) != 0 {
 		t.Fatalf("verify wrote %v", w)

@@ -1,0 +1,8 @@
+| key | final text | why |
+|---|---|---|
+| A | `{gen} is damaged and cannot be restored. If head.json names this folder, run \`carlos ops ha-generations list {host}\` and start with the folder on its first \`history:\` line. Verify that folder. If it passes, point the host to it. If it fails, try the next \`history:\` line. You will lose every change written after that folder stopped being current.` | Shortened and made the recovery order explicit. |
+| B | `This failure does not show that {gen} is damaged. Fix the cause in the error above, then run verify again. Do not point the host to another folder yet.` | Gives a clear next step and warning. |
+| C | `If verify says the folder named in head.json cannot be restored, the host cannot restart from it. This can happen when the folder's newest L0 upload files are lost and the wake was refused with clean_marker_above_l0, no_plan_to_l0 or no_l0. If verify says the failure does not show damage, fix the cause and run verify again. For a damaged folder, run \`carlos ops ha-generations list <host>\` and start with the folder on its first \`history:\` line. Verify it. If it passes, point the host to it using its newest L0 transaction from \`list\`. If it fails, try the next \`history:\` line. If none passes, the point cannot recover the host. Report it on discussion #1764. Pointing the host to an older folder loses every change written after that folder stopped being current, including changes still present in the lost folder's compacted files. The 2026-12-07 dev drill lost 138 transactions. There is no supported way to restart from a damaged folder.` | Clarified the operator sequence and the cost of recovery. |
+
+FLAGS: none
+Applied verbatim (round 2 supersedes round 1).

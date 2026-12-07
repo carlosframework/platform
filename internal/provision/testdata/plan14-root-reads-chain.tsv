@@ -362,3 +362,4 @@ plan14-root-reads-ha-gens-eligible-placement-1767.tsv	0ff0045520d3e60e561ac4864b
 plan14-root-reads-ha-gens-plan-floor-1762.tsv	abc872016354cc425067b5738b131e9844192315ae2ffda2c168d43d99fa7cab
 plan14-root-reads-replica-gap-l1-1786.tsv	9cf026d4d7209c9ee4f395fbdcfb93bdf10b7ae60ec1d2fddecf342ac83b7efd
 plan14-root-reads-ha-gens-retention-1766.tsv	9cf026d4d7209c9ee4f395fbdcfb93bdf10b7ae60ec1d2fddecf342ac83b7efd
+plan14-root-reads-ha-gens-point-fallback-1764.tsv	6edbd82cc535d938bcedce798ac77d2b992b7d30f295a7c7a001d7d718e1beb0

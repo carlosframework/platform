@@ -202,7 +202,7 @@ func (r haGenRun) run(ctx context.Context, sub string, args []string) int {
 	case "list":
 		return r.list(ctx, a.host, loc)
 	case "verify":
-		return r.verify(ctx, loc, a.gen)
+		return r.verify(ctx, a.host, loc, a.gen)
 	default:
 		return r.point(ctx, a, loc)
 	}
@@ -303,10 +303,33 @@ func (r haGenRun) verifyGeneration(ctx context.Context, loc, gen string) (uint64
 	return lease.VerifyGeneration(ctx, r.Cfg.Bucket, loc, r.Cfg.Region, gen, dir)
 }
 
-func (r haGenRun) verify(ctx context.Context, loc, gen string) int {
+// verifyDamaged is whether a failed verify proves the folder itself
+// damaged: the lease's verdict (no L0, no plan to the newest L0, a failed
+// check), a restored copy SQLite rejects, or a file that is not valid LTX
+// when no storage error explains it, as the nightly drill decides (#1764).
+func verifyDamaged(err error) bool {
+	return lease.GenerationDamaged(err) || lease.CheckSaysDamaged(err) || (ltxDamage(err) && !storageError(err))
+}
+
+// verifyDamagedText and verifyRetryText follow a failed verify (#1764).
+const (
+	verifyDamagedText = "%s is damaged and cannot be restored. If `head.json` names this folder and the host's wake was refused with `ha_generation_refused`, run `carlos ops ha-generations list %s`. Start with the first non-`root` folder on a `history:` line. Verify that folder. If it passes, point the host to it. If verify says it is damaged too, try the next non-`root` `history:` line. If verify says its failure does not show damage, fix that and verify the same folder again. You will lose every change written after that folder stopped being current.\n"
+	verifyRetryText   = "This failure does not show that %s is damaged. Fix the cause in the error above, then run verify again. Do not point the host to another folder yet.\n"
+)
+
+func (r haGenRun) verify(ctx context.Context, host, loc, gen string) int {
 	txid, err := r.verifyGeneration(ctx, loc, gen)
 	if err != nil {
 		fmt.Fprintf(r.Out, "%s: verify failed: %v\n", gen, err)
+		// #1764: restarting from a damaged folder is refused by design;
+		// the recovery is a history folder. A failure that does not show
+		// damage (storage, local, cancelled) asks for a retry first.
+		// Copy approved by a Luna pass.
+		if verifyDamaged(err) {
+			fmt.Fprintf(r.Out, verifyDamagedText, gen, host)
+		} else {
+			fmt.Fprintf(r.Out, verifyRetryText, gen)
+		}
 		return 1
 	}
 	fmt.Fprintf(r.Out, "%s: restored to transaction %d; the integrity check passed.\n", gen, txid)

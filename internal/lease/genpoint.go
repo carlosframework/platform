@@ -12,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
 	"github.com/superfly/ltx"
 
@@ -168,6 +169,19 @@ func newestL0(ctx context.Context, vs VersionedStore, bucket, gen, prefix string
 	return newest, nil
 }
 
+// ErrGenerationNoL0 is verify's answer for a generation that holds no L0
+// file: damage to the folder itself, as a failed check or an unreachable
+// transaction is (GenerationDamaged).
+var ErrGenerationNoL0 = errors.New("it holds no L0 file")
+
+// GenerationDamaged reports whether VerifyGeneration's err says the
+// folder itself cannot be restored (no L0, no plan reaching its newest
+// L0, or a restored copy that fails its check), as opposed to a storage,
+// local or cancelled failure that says nothing about the folder (#1764).
+func GenerationDamaged(err error) bool {
+	return errors.Is(err, ErrGenerationNoL0) || errors.Is(err, litestream.ErrTxNotAvailable) || errors.Is(err, ErrCheckFailed)
+}
+
 // VerifyGeneration restores generation gen of s3://bucket/loc through its
 // read-only client (BindReplica), pinned at its newest L0 TXID (the
 // position a take would start from), into a throwaway file under dir,
@@ -194,7 +208,7 @@ func VerifyGeneration(ctx context.Context, bucket, loc, region, gen, dir string)
 		return 0, fmt.Errorf("lease: verify %s: list L0: %w", gen, err)
 	}
 	if T == 0 {
-		return 0, fmt.Errorf("lease: verify %s: it holds no L0 file", gen)
+		return 0, fmt.Errorf("lease: verify %s: %w", gen, ErrGenerationNoL0)
 	}
 	if _, err := VerifyClientAt(ctx, r.Client, replicagen.ClientPath(loc, gen), dir, uint64(T)); err != nil {
 		return 0, err
