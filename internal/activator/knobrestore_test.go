@@ -133,11 +133,22 @@ func newTrackedService(t testing.TB, cfg Config, backend Backend, due DueStore) 
 	s := &trackedService{a: a, builtBy: t.Name(), afterKnob: knobRestores.byTest[t.Name()] != nil}
 	knobRestores.services = append(knobRestores.services, s)
 	t.Cleanup(func() {
-		if host := firstWatchStillRunning(a); host != "" {
-			t.Errorf("%s's first-wake observation (watchFirstWake) was still running %s after the test ended. "+
-				"It runs for firstWakeSettle after the wake becomes healthy, outlives the test, and a later test's "+
-				"setKnob join then waits on it. Shrink it (shrinkFirstWake) and wait for its GenSettled, or stop "+
-				"the instance, before the test ends.", host, firstWatchEndBound)
+		// A test that changed a setting joins production's goroutines
+		// at its end (runKnobRestores), its first-wake observations
+		// among them. One that did not joins nothing, so an observation
+		// it leaves running is met by whichever later test's join comes
+		// first.
+		knobRestores.Lock()
+		joins := knobRestores.byTest[t.Name()] != nil
+		knobRestores.Unlock()
+		if !joins {
+			if host := firstWatchStillRunning(a); host != "" {
+				t.Errorf("%s's first-wake observation (watchFirstWake) was still running %s after the test ended, "+
+					"and this test changed no setting, so nothing joins it. It runs for firstWakeSettle after the "+
+					"wake becomes healthy, outlives the test, and a later test's setKnob join then waits on it. "+
+					"Shrink it (shrinkFirstWake) and wait for its GenSettled, or stop the instance, before the test ends.",
+					host, firstWatchEndBound)
+			}
 		}
 		knobRestores.Lock()
 		s.ended = true
