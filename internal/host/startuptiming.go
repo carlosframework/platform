@@ -21,9 +21,11 @@ import (
 	"io"
 	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -445,4 +447,61 @@ func (s *startupSteps) line(step string, took time.Duration, now time.Time, ops 
 		msg += " (store: " + o + ")"
 	}
 	s.log.logf("%s", msg)
+}
+
+// ---- the steps before the edge ----------------------------------------------
+
+// preEdgeClock times the agent's own steps between its start and the edge's
+// (#1734, D7): the admission query, the group reference and lease identity
+// waits, the restore drill's staging and the placement check. The edge's
+// listeners line names each of a second or more beside its own steps
+// (edge.WithPreBindSteps), and the time between them as one more step, so
+// every slow second before the bind has a name. A nil clock times nothing.
+type preEdgeClock struct {
+	now  func() time.Time
+	mu   sync.Mutex
+	done []edge.PreBindStep
+}
+
+// agentPreEdge is the agent process's clock.
+var agentPreEdge = &preEdgeClock{}
+
+func (c *preEdgeClock) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// step starts timing the step name and returns the func that ends it.
+func (c *preEdgeClock) step(name string) func() {
+	if c == nil {
+		return func() {}
+	}
+	began := c.clock()
+	return func() {
+		took := c.clock().Sub(began)
+		c.mu.Lock()
+		c.done = append(c.done, edge.PreBindStep{Name: "agent " + name, Took: took})
+		c.mu.Unlock()
+	}
+}
+
+// steps is every ended step, then "agent other setup": the rest of the time
+// from start (the agent's start) to now (the edge's), when there is any.
+func (c *preEdgeClock) steps(start, now time.Time) []edge.PreBindStep {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	out := append([]edge.PreBindStep(nil), c.done...)
+	c.mu.Unlock()
+	rest := now.Sub(start)
+	for _, s := range out {
+		rest -= s.Took
+	}
+	if rest > 0 {
+		out = append(out, edge.PreBindStep{Name: "agent other setup", Took: rest})
+	}
+	return out
 }

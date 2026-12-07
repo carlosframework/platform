@@ -390,6 +390,9 @@ type Edge struct {
 	// under handoffMu, which ArmUnlessStopping holds across its handoff.
 	handoffMu sync.Mutex
 	stopping  bool
+	// stopped is closed when stopping is set (shutdownBegun), made on
+	// first ask. Under handoffMu.
+	stopped chan struct{}
 	// gzipOn is the CARLOS_EDGE_GZIP kill switch, read once in New. When
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
@@ -508,6 +511,16 @@ type Edge struct {
 	doorAddr  string
 	doorKeys  *doorKeyMirror
 	closeDoor func()
+	// doorLookup finds doorAddr once the edge serves (WithEdgeDoorLookup,
+	// armDoorAfterServing); nil when the address was given. doorBackoff is
+	// the wait after the n-th failed lookup (nil: doorLookupBackoff). With a
+	// lookup, doorAddr, doorKeys and closeDoor are written by the arming
+	// goroutine before the door listens; closeDoor under handoffMu.
+	doorLookup  func() string
+	doorBackoff func(int) time.Duration
+	// orders holds every ACME order until the cert mirror's first pass
+	// (ordergate.go); nil (open) without a cert mirror.
+	orders *orderGate
 	// gens is the activator's generation view (zero-downtime spec §7.2),
 	// set in New only when the activator implements GenSource AND its
 	// switch is on; genPools is the edge's per-generation-socket idle
@@ -633,6 +646,15 @@ func WithChangeWatch(w func() *release.ChangeWatch) RunOption {
 // public key and a public address; otherwise the edge logs why it is off.
 func WithEdgeDoor(path, publicAddr string) RunOption {
 	return func(e *Edge) { e.doorPath, e.doorAddr = path, publicAddr }
+}
+
+// WithEdgeDoorLookup is WithEdgeDoor with the public address found by
+// lookup once the edge serves, not before the bind (#1734): off EC2, or
+// with IMDS slow, the lookup can block for its whole timeout. lookup
+// answers "" (or anything that is not a public address) when it cannot
+// tell; it is asked again, with backoff, until it can.
+func WithEdgeDoorLookup(path string, lookup func() string) RunOption {
+	return func(e *Edge) { e.doorPath, e.doorLookup = path, lookup }
 }
 
 // upstream is one served host: the handler for its backend, plus — when the
@@ -786,14 +808,16 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 	e.staticPub = pub
 	e.staticCacheDir = cacheDir
 	e.staticRecheck = staticRecheck
-	// Before any static handler exists: old extracted trees go if this is
-	// the only edge using the cache (static_sweep_unix.go). The lock is
-	// held, shared, for the process's life.
+	// Before any static handler exists: the cache's lock, held shared for
+	// the process's life, and whether this is the only edge using it
+	// (static_sweep_unix.go). The startup sweep's enumeration and set-aside
+	// of old trees run once the edge serves (#1734), then again after every
+	// swap and every hour, for the process's life.
 	if cacheDir != "" && e.staticTrees == nil {
-		e.staticTrees, _ = sweepStaticCache(cacheDir)
+		e.staticTrees = openStaticCache(cacheDir)
 		e.staticLock = e.staticTrees.lock
-		// Then again after every swap and every hour, for the process's life.
-		go e.staticTrees.run(staticSweepEvery, staticSweepSettle)
+		trees := e.staticTrees
+		e.OnServing(func() { trees.run(staticSweepEvery, staticSweepSettle) })
 	}
 	e.armStoreDoor()
 }
@@ -5718,10 +5742,13 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		e.geoMode = "none"
 	}
 	if e.geoMirror != nil {
-		// Booted and started here, before ready(e) publishes the edge and
-		// before the dev-mode return, so the heartbeat never reads a
-		// half-set geoMode and a dev edge mirrors too (plan review R1-5).
-		go e.geoMirror.run(make(chan struct{})) // process-lifetime, like the cert mirror
+		// Booted here, before ready(e) publishes the edge and before the
+		// dev-mode return, so the heartbeat never reads a half-set geoMode
+		// and a dev edge mirrors too (plan review R1-5). Its loop reads the
+		// store, so it starts once the edge serves (#1734); dev mode serves
+		// too.
+		geo := e.geoMirror
+		e.OnServing(func() { geo.run(make(chan struct{})) }) // process-lifetime, like the cert mirror
 	}
 
 	go e.Watch(make(chan struct{})) // process-lifetime; never stopped
@@ -5822,40 +5849,39 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// control/certs/, which is what makes the gate safe to shut. nil when
 	// there is no deployment store — armCertIssuance has then cleared the
 	// gate too, and this box issues and serves entirely for itself.
+	//
+	// The cert mirror is the one store reader moved off the road to the
+	// bind (#1734): its first refresh is its loop's first pass, at once
+	// when the edge serves (below). Until it lands a handshake is served
+	// from this box's own cache on disk, which the mirror filled on every
+	// earlier run (localCertificate; autocert's own on an ungated box); an
+	// imported certificate is served only after a listing in this process
+	// (wrapImported), so its host may fail TLS for those seconds.
 	mirror := e.newCertMirror(localCerts)
 	if mirror != nil {
-		// One synchronous pass before anything listens: a box that has just
-		// booted must not spend its first 30 seconds handshaking with nothing,
-		// and the wildcard manager's first pass (below) reads what this lands
-		// in the local cache.
-		endStep = e.preBind.step("cert mirror refresh")
-		ctx, cancel := context.WithTimeout(context.Background(), certMirrorBootTimeout)
-		if err := mirror.Refresh(ctx); err != nil {
-			log.Printf("edge: first cert mirror refresh failed: %v — serving from this box's own cache until a later poll lands", err)
-		}
-		cancel()
-		endStep()
+		// No ACME order until the mirror's first pass (ordergate.go).
+		e.orders = newOrderGate()
 	}
 
 	// The home map and the mesh keys (homemap.go), armed beside the cert
-	// mirror and on the same terms: nil when there is no deployment store to
-	// mirror from, one synchronous refresh before anything listens so the
-	// first request does not meet an empty map, then the 30s loop. Stored
-	// before either listener binds, so ServeHTTP never sees a half-armed edge.
+	// mirror: nil when there is no deployment store to mirror from, one
+	// synchronous refresh before anything listens so the first request does
+	// not meet an empty map, then the 30s loop. Stored before either
+	// listener binds, so ServeHTTP never sees a half-armed edge. It stays
+	// before the bind (#1734 ruling R14): ownership, hops and wildcard
+	// parents are main's from the first request.
 	endStep = e.preBind.step("home map refresh")
 	if run := e.ArmHomeMap(); run != nil {
 		go run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
 	}
 	endStep()
 
-	// The edge-local door (door.go, #175 P7), armed right after the home map
-	// it dials through: its own key mirror, one synchronous refresh, its
-	// loop, then the socket. Off, with the reason in the journal, when there
-	// is no store, no release key or no public address. Closed in the
-	// shutdown below, ahead of the public listeners.
-	endStep = e.preBind.step("door keys")
-	_ = e.armDoor(context.Background())
-	endStep()
+	// The edge-local door (door.go, #175 P7), armed once the edge serves:
+	// the public-address lookup, its own key mirror's first refresh, its
+	// loop, then the socket (armDoorAfterServing). Off, with the reason in
+	// the journal, when there is no store, no release key or no public
+	// address. Closed in the shutdown below, ahead of the public listeners.
+	e.armDoorAfterServing()
 
 	m := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
@@ -5901,6 +5927,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// everything else (custom domains, canary hosts, parents not yet
 	// obtained) stays on autocert's per-host HTTP-01 above. nil = not
 	// configured = exactly the pre-wildcard edge.
+	// Timed from before the manager is built: deriving the parents reads
+	// the registry (#1734 R10).
+	endStep = e.preBind.step("wildcard certs from disk")
 	if w := newWildcardFromEnv(e, certCache); w != nil {
 		wm = w
 		// An exact name with a usable import is passed down to the import
@@ -5912,10 +5941,17 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		// parent (#300): re-derive on the home map's poll, not the 12h tick.
 		e.homes.Load().setHostsWake(w.refresh)
 		w.refresh()
-		go w.run()
+		// Every current parent's wildcard from this box's cache on disk,
+		// before the bind (#1734): its run's first pass would load them
+		// too, after the first handshakes. Ordering stays the loop's, once
+		// the edge serves, behind the order gate.
+		w.loadCachedParents()
+		w.orders = e.orders
+		e.OnServing(w.run)
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
 			demoWildcardDomains(os.Getenv), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
 	}
+	endStep()
 	// Cert warm (#299 stage 3, certwarm.go): the platform ORDERS and RENEWS
 	// custom domains' certs instead of waiting for a visitor's handshake.
 	//
@@ -5940,27 +5976,32 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			return edgesfile.EdgeIPs(ctx, store, envIPs, time.Now())
 		}
 		// The set, the DNS gate and the wakes are newIssuerWarm's
-		// (certwarm.go).
+		// (certwarm.go). Like every loop here that reads the store, it
+		// starts once the edge serves (#1734).
 		warm := e.newIssuerWarm(appsDomain, parents, perHostCert, warmResolver, edgeIPs, store)
-		go warm.run()
+		e.OnServing(func() { e.orders.Wait(); warm.run() })
 		log.Printf("edge: cert warm on (%s pass) — custom domains are ordered and renewed proactively, not on first handshake", warmInterval)
 		// Certificates before DNS moves (precert.go, #1293): attached names
 		// in the operator's CARLOS_DNS01_ZONES are issued over DNS-01 from
 		// the claim, before they point here. nil = not configured.
 		if p := e.newPreIssuerFromEnv(certCache, mirror, wm); p != nil {
-			go p.run()
+			e.OnServing(func() { e.orders.Wait(); p.run() })
 			log.Printf("edge: certificates before DNS moves on for %v (DNS-01, %s pass, issuer only)", p.scope.Zones, preIssueInterval)
 		}
 		// Imported certificates (#1429, certimport.go): the issuer removes
 		// every import whose claim binding no longer holds.
 		if r := e.newImportReconciler(mirror); r != nil {
-			go r.run()
+			e.OnServing(func() { e.orders.Wait(); r.run() })
 		}
 	}
 	tlsCfg.GetCertificate = getCert
 	if mirror != nil {
-		// Started last: every field the loop reads (wake above) is in place.
-		go mirror.run(make(chan struct{})) // process-lifetime; never stopped
+		// Started last, once the edge serves, with its first poll at once:
+		// every field the loop reads (wake above) is in place.
+		e.OnServing(func() {
+			e.orders.start(mirror.firstDone)
+			mirror.runFromStart(e.shutdownBegun()) // until the shutdown begins
+		})
 	}
 
 	// The non-ACME :80 handler. See httpFallbackHandler's doc comment for the
@@ -6088,6 +6129,9 @@ func enableStaticFromEnv(e *Edge, dataDir string) error {
 		ds := release.NewDirStore(dir)
 		ds.EnableChangeIndex()
 		store = ds
+	}
+	if wrapDeploymentStore != nil {
+		store = wrapDeploymentStore(store)
 	}
 	e.EnableStatic(store, pub, filepath.Join(dataDir, "static"))
 	// The process's one ratchet for this directory (Task 8): the agent's

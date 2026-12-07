@@ -145,7 +145,9 @@ func TestPreBindClockNamesSlowSteps(t *testing.T) {
 	now = now.Add(10 * time.Millisecond)
 	end()
 	got := c.boundLine()
-	want := "; bound 5.01s after the process started; pre-bind steps of 1s or more: cert mirror refresh 3s"
+	// The 2 s before the first step is no named step: the edge's other
+	// setup (M6).
+	want := "; bound 5.01s after the process started; pre-bind steps of 1s or more: cert mirror refresh 3s, edge other setup 2s"
 	if got != want {
 		t.Fatalf("boundLine = %q, want %q", got, want)
 	}
@@ -212,4 +214,23 @@ func TestSlowEdgeRulesReloadIsNamedOnTheListenersLine(t *testing.T) {
 		return
 	}
 	t.Fatalf("no listeners line:\n%s", strings.Join(seen, "\n"))
+}
+
+// #1734, D7: the agent's own steps before the edge started (its admission
+// query, staging, placement check) are named on the listeners line beside
+// the edge's, by the same 1 s rule.
+func TestPreBindLineNamesTheAgentsSteps(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	now := t0.Add(5 * time.Second)
+	e := &Edge{}
+	e.preBind.start, e.preBind.now = t0, func() time.Time { return now }
+	WithPreBindSteps([]PreBindStep{{Name: "agent admission query", Took: 2500 * time.Millisecond}, {Name: "agent placement check", Took: 40 * time.Millisecond}})(e)
+	end := e.preBind.step("home map from disk")
+	now = now.Add(1200 * time.Millisecond)
+	end()
+	got := e.preBind.boundLine()
+	want := "; bound 6.2s after the process started; pre-bind steps of 1s or more: agent admission query 2.5s, home map from disk 1.2s, edge other setup 2.46s"
+	if got != want {
+		t.Fatalf("boundLine = %q, want %q", got, want)
+	}
 }

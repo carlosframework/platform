@@ -98,6 +98,10 @@ type wildcardManager struct {
 	parents   []string // last computed parent set (sorted)
 	certs     map[string]*tls.Certificate
 
+	// orders gates obtain on the cert mirror's first pass (ordergate.go,
+	// #1734); nil never waits.
+	orders *orderGate
+
 	// nextAttempt holds a per-parent backoff floor: run() skips a parent
 	// until this time has passed. Set on obtain failure, cleared on success —
 	// keeps a wake (which fires on ANY parent lacking a usable cert) from
@@ -422,6 +426,55 @@ func (w *wildcardManager) loadCached(ctx context.Context, parent string) bool {
 	return false
 }
 
+// loadCachedParents loads, from the cert cache, the wildcard of every
+// current parent that has none in memory, and reports how many it loaded.
+// The edge's startup calls it before the public bind (#1734), right after
+// the first refresh: the cache is this box's own on disk (the mirror keeps
+// the deployment's wildcards there), so each parent the registry and the
+// home map derive has its wildcard for the first handshake rather than
+// from run's first pass. Ordering stays run's.
+func (w *wildcardManager) loadCachedParents() int {
+	w.mu.Lock()
+	var missing []string
+	for _, p := range w.parents {
+		if w.certs[p] == nil {
+			missing = append(missing, p)
+		}
+	}
+	w.mu.Unlock()
+	n := 0
+	for _, p := range missing {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if w.loadCached(ctx, p) {
+			n++
+		}
+		cancel()
+	}
+	return n
+}
+
+// reloadCached reloads, from the cert cache, the wildcard of each of
+// parents that is a current parent, whatever the one in memory says: the
+// mirror has just written a new PEM for it to this box's cache (#1734 R6,
+// R15), and a still-valid older certificate would otherwise be served until
+// it neared expiry.
+func (w *wildcardManager) reloadCached(parents []string) {
+	w.mu.Lock()
+	known := make(map[string]bool, len(w.parents))
+	for _, p := range w.parents {
+		known[p] = true
+	}
+	w.mu.Unlock()
+	for _, p := range parents {
+		if !known[p] {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		w.loadCached(ctx, p)
+		cancel()
+	}
+}
+
 // coversParent reports whether cert is usable as *.<parent>: the leaf must
 // name a one-label host under parent and the private key must match the
 // leaf. A cached entry failing this is treated as unreadable — served
@@ -568,6 +621,17 @@ func (w *wildcardManager) passWithClock(now func() time.Time) time.Duration {
 		if w.dns == nil {
 			standDowns++
 			continue
+		}
+		// No order before the cert mirror's first pass (#1734): the mirror
+		// may be landing this very wildcard. Then the cache is read again.
+		if !w.orders.Ready() {
+			w.orders.Wait()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			w.loadCached(ctx, p)
+			cancel()
+			if !w.needsObtain(p, now()) {
+				continue
+			}
 		}
 		// The order gate (certsync.go): one elected issuer talks to the CA.
 		// A non-issuer stands down HERE, after the cache load and before the

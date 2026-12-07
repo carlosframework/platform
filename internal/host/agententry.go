@@ -41,13 +41,19 @@ func agentEntry(getenv func(string) string, resolve func() (string, error), back
 	logf func(string, ...any), identity func() hafresh.Self, run func()) {
 	if groupReferenced(getenv) {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		// Unbounded by design (it stays here, #1734), so it is named on
+		// the edge's listeners line when slow, as the steps below are.
+		endWait := agentPreEdge.step("group reference wait")
 		ok := awaitGroupReference(ctx, resolve, backoff, logf)
+		endWait()
 		stop()
 		if !ok {
 			return
 		}
 	}
+	endIdentity := agentPreEdge.step("lease identity")
 	self := identity()
+	endIdentity()
 	lease.SetSelf(self)
 	logf("agent: lease locks name this box %s", hafresh.OwnerFor(self, os.Getpid(), false))
 	// The nightly restore drill publishes under this same reference and
@@ -65,12 +71,14 @@ func agentEntry(getenv func(string) string, resolve func() (string, error), back
 	}
 	// A write the agent or the drill crashed in the middle of leaves a
 	// staging directory in <data>/monitor; clear the stale ones first.
+	endStaging := agentPreEdge.step("drill staging")
 	if err := boxself.ReapStaging(dataDirFrom(getenv)); err != nil {
 		logf("agent: clearing crashed writes in the restore drill's records: %v", err)
 	}
 	selfCtx, stopSelf := context.WithCancel(context.Background())
 	publish := func() { publishBoxSelf(dataDirFrom(getenv), groupReferenced(getenv), time.Now(), logf) }
 	publish()
+	endStaging()
 	rewriting := make(chan struct{})
 	go func() {
 		defer close(rewriting)

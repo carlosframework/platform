@@ -84,23 +84,25 @@ func classifyStaticEntry(name string) staticEntry {
 	return entryUnknown
 }
 
-// sweepStaticCache takes this process's lock on cacheDir, sweeps it if no
-// other edge can be using it, and returns the process's staticTrees (its
-// lock held shared until the process exits, nil when none could be held)
-// and a channel closed once the startup removal is done and the trees left
-// are measured. A lock it cannot hold is an ALERT, not a refusal to serve:
-// static sites stay up, and the only exposure is a second edge starting
-// beside this one while it serves.
-func sweepStaticCache(cacheDir string) (*staticTrees, <-chan struct{}) {
+// openStaticCache takes this process's lock on cacheDir and decides whether
+// this start may sweep it, and returns the process's staticTrees (its lock
+// held shared until the process exits, nil when none could be held). It
+// enumerates and moves nothing (#1734, D6): that is the startup sweep's
+// (startupSweep), which runs once the edge serves, as the running sweep
+// does, under the record lock. A lock it cannot hold is an ALERT, not a
+// refusal to serve: static sites stay up, and the only exposure is a second
+// edge starting beside this one while it serves.
+//
+// Where there is no record lock (not Linux, or no OFD lock support), there
+// is no safe exclusion after the bind, so this start sweeps nothing.
+func openStaticCache(cacheDir string) *staticTrees {
 	t := newStaticTrees(cacheDir)
-	done := make(chan struct{})
-	fail := func(f *os.File, err error) (*staticTrees, <-chan struct{}) {
+	fail := func(f *os.File, err error) *staticTrees {
 		log.Printf("ALERT: edge: static cache %s: no lock held (%v): not swept, and a second edge starting beside this one could sweep trees it serves", cacheDir, err)
 		if f != nil {
 			f.Close()
 		}
-		go func() { defer close(done); t.measure() }()
-		return t, done
+		return t
 	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return fail(nil, err)
@@ -120,31 +122,46 @@ func sweepStaticCache(cacheDir string) (*staticTrees, <-chan struct{}) {
 	// from here on. It waits out a sweep in progress, which is brief.
 	recorded := recordLock(lock, true, true) == nil
 	fd := int(lock.Fd())
-	measured := func() (*staticTrees, <-chan struct{}) {
-		t.lock = lock
-		go func() { defer close(done); t.measure() }()
-		return t, done
-	}
 	if first {
 		log.Printf("edge: static cache %s: first start with the lock; sweeping from the next start", cacheDir)
 		if err := reshare(fd); err != nil {
 			return fail(lock, err)
 		}
-		return measured()
+		t.lock = lock
+		return t
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		log.Printf("edge: static cache %s: another edge process serves from it; not swept this start", cacheDir)
 		if err := reshare(fd); err != nil {
 			return fail(lock, err)
 		}
-		return measured()
+		t.lock = lock
+		return t
+	}
+	if !recorded {
+		// No record lock here (not Linux, or a filesystem without OFD
+		// locks): once this start shares the lock nothing proves the cache
+		// is still this edge's alone, so it is not swept, at start or
+		// later (#1734 R8). Never before the bind.
+		log.Printf("edge: static cache %s: no record lock; not swept", cacheDir)
 	}
 	t.periodic = recorded
-	doomed := setAside(t)
 	if err := reshare(fd); err != nil {
 		return fail(lock, err)
 	}
 	t.lock = lock
+	t.startDue = recorded
+	return t
+}
+
+// sweepStaticCache is openStaticCache with the startup set-aside run at
+// once and its removal and measure on a goroutine whose end closes the
+// returned channel: the startup sweep in one call, for callers that do not
+// serve (the tests of what the sweep keeps).
+func sweepStaticCache(cacheDir string) (*staticTrees, <-chan struct{}) {
+	t := openStaticCache(cacheDir)
+	doomed := t.setAsideAtStart()
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		if removed := removeAll(doomed); removed > 0 {
@@ -153,6 +170,18 @@ func sweepStaticCache(cacheDir string) (*staticTrees, <-chan struct{}) {
 		t.measure()
 	}()
 	return t, done
+}
+
+// setAsideAtStart is the startup sweep's set-aside, owed when this start
+// found itself alone with the cache (openStaticCache): a set-aside under the
+// record lock now, skipped (and left to the hourly sweep) when the record
+// lock is not free. It returns the paths to remove, once.
+func (t *staticTrees) setAsideAtStart() []string {
+	if !t.startDue {
+		return nil
+	}
+	t.startDue = false
+	return t.setAsideExclusive()
 }
 
 // reshare takes (or takes back) the process's shared hold on the lock.
@@ -167,34 +196,27 @@ func reshare(fd int) error {
 	return err
 }
 
-func removeAll(doomed []string) int {
-	removed := 0
-	for _, p := range doomed {
-		if err := os.RemoveAll(p); err != nil {
-			log.Printf("edge: static cache: remove %s: %v", p, err)
-			continue
-		}
-		removed++
-	}
-	return removed
-}
-
 // sweepCache is a running edge's sweep: only while no other edge holds the
 // record lock, and only if this edge's startup check found it alone. It
 // reports how many entries it removed.
-func (t *staticTrees) sweepCache() int {
+func (t *staticTrees) sweepCache() int { return removeAll(t.setAsideExclusive()) }
+
+// setAsideExclusive is a running sweep's set-aside: only while no other edge
+// holds the record lock, and only if this edge's startup check found it
+// alone. It returns the paths to remove.
+func (t *staticTrees) setAsideExclusive() []string {
 	if t.lock == nil || !t.periodic {
-		return 0
+		return nil
 	}
 	if err := recordLock(t.lock, false, false); err != nil {
 		log.Printf("edge: static cache %s: another edge process serves from it; not swept (%v)", t.cacheDir, err)
-		return 0
+		return nil
 	}
 	doomed := setAside(t)
 	if err := recordLock(t.lock, true, false); err != nil {
 		log.Printf("ALERT: edge: static cache %s: record lock not made shared again (%v): no other edge can start a sweep check until this one exits", t.cacheDir, err)
 	}
-	return removeAll(doomed)
+	return doomed
 }
 
 // setAside renames, in every <acct>/<app> directory, each release tree the
@@ -211,11 +233,21 @@ func setAside(t *staticTrees) []string {
 	}
 	stamp := time.Now().UnixNano()
 	app := func(appDir string) []string {
+		// The app's own lock for the whole of its set-aside, t.mu only to
+		// read what its handlers keep (#1734 R8): a handler choosing a tree
+		// in this app waits (begin takes the same app lock), and every
+		// other app's requests go on.
+		al := t.appLock(appDir)
+		al.Lock()
+		defer al.Unlock()
 		t.mu.Lock()
-		defer t.mu.Unlock()
 		keep, busy := t.keepLocked(appDir)
+		t.mu.Unlock()
 		if busy {
 			return nil
+		}
+		if t.seam != nil {
+			t.seam(appDir)
 		}
 		cur, _ := os.Readlink(filepath.Join(appDir, "current"))
 		names, err := os.ReadDir(appDir)

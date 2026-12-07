@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -299,5 +300,69 @@ func TestStaticPeriodicSweepThroughTheHandler(t *testing.T) {
 	}
 	if code, body := getPath(t, srv.URL, "site.example.com", "/"); code != http.StatusOK || body != "home v1" {
 		t.Fatalf("GET / after rolling back to a swept release = %d %q", code, body)
+	}
+}
+
+// Must-answer 2 (#1734, D6; R8): before the bind only the static cache's
+// lock is taken; the startup sweep's enumeration and set-aside run once the
+// edge serves, as the running sweep (under the record lock). With one app's
+// set-aside held INSIDE its directory work (its app lock held), another
+// app's static site answers, and the sweep then finishes.
+func TestStaticStartupSetAsideRunsAfterServingWhileTheEdgeAnswers(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seenLock(t, cache)
+	for i, v := range []string{"v1", "v2", "v3"} {
+		cacheTree(t, cache, "bab", "apt", tree(v))
+		madeCurrentAt(t, cache, "bab", "apt", tree(v), time.Now().Add(time.Duration(i-10)*time.Minute))
+	}
+	pointAt(t, cache, "bab", "apt", tree("v3"))
+	appDir := filepath.Join(cache, "bab", "apt")
+
+	store := release.NewDirStore(filepath.Join(t.TempDir(), "store"))
+	priv, pub := testKeys(t)
+	shipSite(t, store, "site", "v1", map[string]string{"index.html": "via the edge"})
+	if err := release.Promote(context.Background(), store, priv, release.OpsAccount, "site", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "site.example.com", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+
+	e.EnableStatic(store, pub, cache)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got := entries(t, appDir); len(got) != 4 {
+		t.Fatalf("bab/apt = %v: the startup sweep set trees aside before the edge served", got)
+	}
+	entered, release, swept := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	e.staticTrees.seam = func(dir string) {
+		if dir == "" {
+			close(swept)
+			return
+		}
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	e.servingStarted()
+	<-entered
+	if code, body := getHost(t, srv.URL, "site.example.com"); code != http.StatusOK || body != "via the edge" {
+		t.Fatalf("while the set-aside is held the edge answered %d %q", code, body)
+	}
+	close(release)
+	<-swept
+	if got, want := joined(t, appDir), strings.Join([]string{"current", tree("v2"), tree("v3")}, "|"); got != want {
+		t.Fatalf("bab/apt = %v after the startup sweep, want %v", got, want)
 	}
 }

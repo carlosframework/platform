@@ -68,6 +68,28 @@ func entries(t *testing.T, dir string) []string {
 	return names
 }
 
+// recordLocksWork reports whether this platform and filesystem have the
+// record lock (static_recordlock_linux.go) the startup set-aside needs since
+// #1734: without it the edge sweeps nothing.
+func recordLocksWork(t *testing.T) bool {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	return recordLock(f, true, false) == nil
+}
+
+// needRecordLocks skips a test of what the sweep removes where it cannot
+// sweep at all (TestStaticStartupSweepSkipsWithoutRecordLocks says so).
+func needRecordLocks(t *testing.T) {
+	t.Helper()
+	if !recordLocksWork(t) {
+		t.Skip("no record lock here: the startup sweep is skipped (TestStaticStartupSweepSkipsWithoutRecordLocks)")
+	}
+}
+
 func sweep(t *testing.T, cache string) {
 	t.Helper()
 	tr, done := sweepStaticCache(cache)
@@ -85,6 +107,7 @@ func sweep(t *testing.T, cache string) {
 // the sweep does not recognise as its own (an operator's directory, a
 // file, a link) is left alone.
 func TestStaticStartupSweepKeepsEachAppsCurrentAndPreviousTree(t *testing.T) {
+	needRecordLocks(t)
 	cache := t.TempDir()
 	seenLock(t, cache)
 	for i, v := range []string{"v1", "v2", "v3"} {
@@ -127,6 +150,7 @@ func TestStaticStartupSweepKeepsEachAppsCurrentAndPreviousTree(t *testing.T) {
 // @digest, and is never taken for debris: kept when current, renamed out
 // of reach before it is removed otherwise.
 func TestStaticStartupSweepNeverTakesAReleaseForDebris(t *testing.T) {
+	needRecordLocks(t)
 	cache := t.TempDir()
 	seenLock(t, cache)
 	cacheTree(t, cache, "bab", "a", tree(".sweep-x-1"))
@@ -211,5 +235,24 @@ func TestStaticStartupSweepLeavesASharedLock(t *testing.T) {
 	}
 	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
 		t.Fatalf("a second edge could not share the lock: %v", err)
+	}
+}
+
+// Where there is no record lock (#1734 R8, R17), the startup sweep removes
+// nothing, even with the cache to itself: no exclusion holds after the bind.
+// The positive cases above run only where the lock works.
+func TestStaticStartupSweepSkipsWithoutRecordLocks(t *testing.T) {
+	if recordLocksWork(t) {
+		t.Skip("record locks work here: the sweep's removals are tested above")
+	}
+	cache := t.TempDir()
+	seenLock(t, cache)
+	for _, v := range []string{"v0", "v1", "v2"} {
+		cacheTree(t, cache, "bab", "apt", tree(v))
+	}
+	pointAt(t, cache, "bab", "apt", tree("v2"))
+	sweep(t, cache)
+	if got := entries(t, filepath.Join(cache, "bab", "apt")); len(got) != 4 {
+		t.Errorf("bab/apt = %v, want nothing swept without a record lock", got)
 	}
 }

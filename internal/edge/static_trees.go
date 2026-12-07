@@ -34,6 +34,18 @@ type staticTrees struct {
 	// edge that can be using the cache is known to take the lock.
 	lock     *os.File
 	periodic bool
+	// startDue says this start found itself alone with the cache and owes
+	// the startup set-aside under the record lock (setAsideAtStart), on the
+	// goroutine that runs it once the edge serves (#1734).
+	startDue bool
+	// seam, when set, is called by the set-aside inside each app
+	// directory's set-aside (its app lock held), and by the startup sweep
+	// with "" once it is done. TEST SEAM: nil in production.
+	seam func(appDir string)
+	// apps is each app directory's lock (appLock), made on first use,
+	// guarded by mu: held by a set-aside of that app and, briefly, by a
+	// handler beginning to choose a tree there.
+	apps map[string]*sync.Mutex
 
 	mu sync.Mutex
 	// sites are the handlers this edge has built. Weak: a handler the route
@@ -102,9 +114,14 @@ func (t *staticTrees) begin(appDir string) func() {
 	if t == nil {
 		return func() {}
 	}
+	// Waits out a set-aside of this app only (setAside holds the app lock
+	// across its directory work); other apps' set-asides never block it.
+	al := t.appLock(appDir)
+	al.Lock()
 	t.mu.Lock()
 	t.busy[appDir]++
 	t.mu.Unlock()
+	al.Unlock()
 	return func() {
 		t.mu.Lock()
 		if t.busy[appDir]--; t.busy[appDir] <= 0 {
@@ -112,6 +129,21 @@ func (t *staticTrees) begin(appDir string) func() {
 		}
 		t.mu.Unlock()
 	}
+}
+
+// appLock is appDir's lock, made on first use.
+func (t *staticTrees) appLock(appDir string) *sync.Mutex {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.apps == nil {
+		t.apps = map[string]*sync.Mutex{}
+	}
+	l, ok := t.apps[appDir]
+	if !ok {
+		l = &sync.Mutex{}
+		t.apps[appDir] = l
+	}
+	return l
 }
 
 // pin holds the tree at path out of every sweep until the returned func
@@ -149,8 +181,8 @@ func (t *staticTrees) swapped() {
 
 // keepLocked is what the sweep must leave in appDir besides current and
 // previous: every tree a live handler serves there and every tree a request
-// is being answered from. The caller holds mu, and a busy directory is not
-// swept at all.
+// is being answered from. The caller holds mu and appDir's lock (setAside),
+// and a busy directory is not swept at all.
 func (t *staticTrees) keepLocked(appDir string) (keep map[string]bool, busy bool) {
 	if t.busy[appDir] > 0 {
 		return nil, true
@@ -245,9 +277,38 @@ func treeBytes(dir string) int64 {
 	return n
 }
 
-// run sweeps after each swap (once the burst settles) and every
-// staticSweepEvery, for the life of the process.
+func removeAll(doomed []string) int {
+	removed := 0
+	for _, p := range doomed {
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("edge: static cache: remove %s: %v", p, err)
+			continue
+		}
+		removed++
+	}
+	return removed
+}
+
+// startupSweep is the startup sweep (#1734, D6): the set-aside this start
+// owes (setAsideAtStart), its removal, and the first measure. run calls it
+// first, once the edge serves; serving reads trees through the same
+// staticTrees, so a handler choosing a tree or a request answered from one
+// keeps it (keepLocked), exactly as for the running sweep.
+func (t *staticTrees) startupSweep() {
+	if removed := removeAll(t.setAsideAtStart()); removed > 0 {
+		log.Printf("edge: static cache %s: swept %d entr(ies) at start", t.cacheDir, removed)
+	}
+	t.measure()
+	if t.seam != nil {
+		t.seam("")
+	}
+}
+
+// run sweeps at start (startupSweep), after each swap (once the burst
+// settles) and every staticSweepEvery, for the life of the process. The
+// edge starts it once it serves.
 func (t *staticTrees) run(every, settle time.Duration) {
+	t.startupSweep()
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {

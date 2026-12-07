@@ -844,7 +844,7 @@ func TestCertMirrorWakesTheWildcardManagerOnChangedWildcardMaterial(t *testing.T
 	local := autocert.DirCache(t.TempDir())
 	m := newCertMirror(s, local)
 	var wakes int
-	m.wake = func() { wakes++ }
+	m.wake = func([]string) { wakes++ }
 
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)

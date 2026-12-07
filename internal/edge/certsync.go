@@ -238,6 +238,13 @@ func (e *Edge) issuerHostPolicyAt(now func() time.Time) autocert.HostPolicy {
 		if !e.deploymentHost(host) {
 			return fmt.Errorf("acme: host %q not in registry", host)
 		}
+		// Nothing is ordered before the cert mirror's first pass
+		// (ordergate.go, #1734): the mirror may yet land this name's
+		// certificate or its import. The certificate on this box's disk
+		// still serves, through the mirror's local-cache layer.
+		if !e.orders.Ready() {
+			return errNotIssuer
+		}
 		// A name another box publishes only as a pre-issued alias whose DNS
 		// has not moved (#1293) is relayed and served from the mirror, never
 		// ordered: an HTTP-01 order cannot validate yet, and refusing here
@@ -479,12 +486,6 @@ var certMirrorInterval = 30 * time.Second
 // stalled bucket must not wedge the loop forever.
 var certMirrorTimeout = 2 * time.Minute
 
-// certMirrorBootTimeout budgets the ONE refresh that runs before the
-// listeners bind. Much shorter than a poll's: a stalled bucket must delay the
-// front door by seconds, not minutes, and the box still has its own cache to
-// serve from while the loop catches up.
-var certMirrorBootTimeout = 20 * time.Second
-
 // certRefreshConcurrency bounds the in-flight gets in Refresh. It is a
 // latency fix, not a throughput one: the pass costs
 // ceil(count/concurrency) x latency instead of count x latency, which at
@@ -549,10 +550,17 @@ type certMirror struct {
 	backfillFailures int
 	backfillOnce     sync.Once
 
-	// wake is called after a poll that changed wildcard material — the
-	// wildcard manager's refresh (R4), so a takeover propagates on the poll
-	// instead of on the manager's own 12h tick. nil when wildcards are off.
-	wake func()
+	// wake is called after a poll that changed wildcard material, with the
+	// parents whose PEM changed: the wildcard manager reloads them and
+	// re-derives (R4; #1734 R6), so a takeover or a rotation reaches the
+	// handshakes on the poll instead of on the manager's own 12h tick. nil
+	// when wildcards are off.
+	wake func(parents []string)
+
+	// firstDone is closed when the loop's first pass has finished, success
+	// or not (firstOnce): one of the ordering gate's inputs (ordergate.go).
+	firstDone chan struct{}
+	firstOnce sync.Once
 
 	// allowed reports whether a hostname is one this box serves, or one
 	// another box in this deployment exactly homes (Edge.deploymentHost) —
@@ -699,7 +707,10 @@ func attachWildcardToMirror(m *certMirror, w *wildcardManager) {
 	if m == nil || w == nil {
 		return
 	}
-	m.wake = w.refresh
+	m.wake = func(parents []string) {
+		w.reloadCached(parents)
+		w.refresh()
+	}
 	m.wildcardParents = w.currentParents
 }
 
@@ -712,12 +723,14 @@ func newCertMirror(s release.Store, local autocert.Cache) *certMirror {
 		rt:         map[string]readThroughEntry{},
 		rtInflight: map[string]chan struct{}{},
 		localCerts: map[string]localCertEntry{},
+		firstDone:  make(chan struct{}),
 	}
 }
 
 // Refresh rebuilds the whole map from one list plus a get per key. It is the
-// boot read before the listeners bind, every poll while the change index is
-// disarmed, and the armed loop's backstop and "unknown" read (poll, #336).
+// loop's first read (once the edge serves, #1734), every poll while the
+// change index is disarmed, and the armed loop's backstop and "unknown" read
+// (poll, #336).
 // A rebuild from the listing is what makes a withdrawn entry (a spent
 // challenge token) actually leave; poll's changed-only read builds from a
 // listing too, for the same reason.
@@ -756,11 +769,13 @@ func (m *certMirror) refreshFull(ctx context.Context) error {
 	// That is not hypothetical (amadan #118 thread, diagnosed 2026-09-19).
 	// The Sydney box reads this deployment's bucket in eu-west-1 at ~250ms a
 	// round trip. At 101 published certs the serial pass took ~25s, blowing
-	// certMirrorBootTimeout, and since this refresh runs BEFORE either
-	// listener binds, the edge was not serving until it finished. The
+	// the boot refresh's 20s budget, and since that refresh then ran BEFORE
+	// either listener bound, the edge was not serving until it finished. The
 	// self-update gate waits 20s for the edge to answer on loopback, so that
 	// box failed its gate, rolled back, failed the rollback's gate too, and
-	// took no update at all from 2026-09-07 to 2026-09-19.
+	// took no update at all from 2026-09-07 to 2026-09-19. (Since #1734 no
+	// refresh runs before the bind; the pass's length is still the box's
+	// time to a current mirror.)
 	//
 	// The count is what makes it a fleet problem rather than an AU one: every
 	// box pays count x latency, so each new published cert moves every box
@@ -788,6 +803,10 @@ func (m *certMirror) refreshFull(ctx context.Context) error {
 	}
 	if failed > 0 {
 		m.logPartialPoll(failed, tried, lastErr)
+	}
+	if edgeStopping(ctx) {
+		// Read after the shutdown began: not published (#1734 R9).
+		return errEdgeStopping
 	}
 	m.publish(ctx, prev, next, etags, listed)
 	// A partial rebuild still counts as the full rebuild: the objects it
@@ -834,7 +853,12 @@ func (m *certMirror) poll(ctx context.Context) error {
 		// that failed is retried from the snapshot already held: no
 		// bucket read (final review R1, finding 7).
 		if m.localPending {
-			m.localPending = m.syncLocal(ctx, m.snapshot())
+			var wrote []string
+			m.localPending, wrote = m.syncLocal(ctx, m.snapshot())
+			// A retried wildcard write that landed is served now (R15).
+			if m.wake != nil && len(wrote) > 0 {
+				m.wake(wrote)
+			}
 		}
 		return nil
 	}
@@ -897,6 +921,9 @@ func (m *certMirror) refreshChanged(ctx context.Context, gen uint64) error {
 	if failed > 0 {
 		m.logPartialPoll(failed, tried, lastErr)
 	}
+	if edgeStopping(ctx) {
+		return errEdgeStopping
+	}
 	m.publish(ctx, prev, next, etags, names)
 	m.actedGen, m.actedOK = gen, failed == 0
 	return nil
@@ -924,10 +951,10 @@ func (m *certMirror) fetchCerts(ctx context.Context, items []certFetch) []certFe
 	// published certs would spend gigabytes on goroutines that are all waiting
 	// for one of sixteen slots.
 	//
-	// Workers also select on ctx.Done, so a cancelled boot refresh stops
+	// Workers also select on ctx.Done, so a cancelled refresh stops
 	// handing out work instead of draining the whole queue through Get. (It
 	// still waits for the gets already in flight: Refresh has never been a
-	// hard bound on its own wall clock, and certMirrorBootTimeout bounds the
+	// hard bound on its own wall clock, and the poll's timeout bounds the
 	// requests, not this function's return.)
 	workers := min(certRefreshConcurrency, len(items))
 	idx := make(chan int)
@@ -1011,16 +1038,21 @@ func (m *certMirror) publish(ctx context.Context, prev *certSnapshot, next map[s
 	m.snap = snap
 	m.mu.Unlock()
 	m.etags = etags
-	m.localPending = m.syncLocal(ctx, snap)
+	var wrote []string
+	m.localPending, wrote = m.syncLocal(ctx, snap)
 	m.pruneLocalImports(listed)
 	// The local cache the handshake reads now holds what the bucket does:
 	// the certificate condition is met for good (§6). A later failed
 	// refresh keeps serving this copy and leaves the latch set.
 	m.health.CertsLoaded()
-	if m.wake != nil && wildcardMaterialChanged(prev, snap) {
-		// A takeover (or a first wildcard for a new account) reaches the
-		// serving path in one poll instead of up to twelve hours.
-		m.wake()
+	// A takeover, a rotation, or a first wildcard for a new account
+	// reaches the serving path in one poll instead of up to twelve hours:
+	// the parents whose bucket PEM changed (the manager re-derives), and
+	// every parent whose PEM this pass wrote to the local cache, a retry of
+	// an earlier failed write included (#1734 R15), since the served
+	// certificate is reloaded from there.
+	if changed := unionSorted(changedWildcardParents(prev, snap), wrote); m.wake != nil && len(changed) > 0 {
+		m.wake(changed)
 	}
 }
 
@@ -1207,21 +1239,43 @@ func parseCertEntry(raw []byte) (*tls.Certificate, error) {
 
 // run polls until stop closes — the edge's standing background-loop shape
 // (Watch): fixed ticker, errors counted and logged at the first and then
-// every tenth, recovery logged once.
-func (m *certMirror) run(stop <-chan struct{}) {
+// every tenth, recovery logged once. Its first poll is a tick away.
+func (m *certMirror) run(stop <-chan struct{}) { m.loop(stop, false) }
+
+// runFromStart is run with its first poll at once: the edge's startup loop,
+// started once the edge serves (#1734). Until it lands, a handshake is
+// served from this box's own cache on disk (localCertificate, and autocert
+// on an ungated box); an imported certificate waits for it (wrapImported).
+func (m *certMirror) runFromStart(stop <-chan struct{}) { m.loop(stop, true) }
+
+func (m *certMirror) loop(stop <-chan struct{}, now bool) {
 	log.Printf("edge: cert mirror armed (%s poll of %s*) — this box serves every cert and challenge the issuer publishes", certMirrorInterval, certPrefix)
 	tick := time.NewTicker(certMirrorInterval)
 	defer tick.Stop()
 	errs := 0
 	for {
-		select {
-		case <-stop:
-			return
-		case <-tick.C:
+		if !now {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), certMirrorTimeout)
+		now = false
+		// No pass starts once the shutdown has begun, and one under way
+		// publishes nothing after it (untilStop, refreshFull).
+		if stopped(stop) {
+			return
+		}
+		tctx, tcancel := context.WithTimeout(context.Background(), certMirrorTimeout)
+		ctx, cancel := untilStop(tctx, stop)
 		err := m.poll(ctx)
 		cancel()
+		tcancel()
+		m.firstOnce.Do(func() { close(m.firstDone) })
+		if stopped(stop) {
+			return
+		}
 		if err != nil {
 			errs++
 			if errs == 1 || errs%10 == 0 {
@@ -1233,9 +1287,11 @@ func (m *certMirror) run(stop <-chan struct{}) {
 			log.Printf("edge: cert mirror refresh recovered after %d failure(s)", errs)
 			errs = 0
 		}
-		ctx, cancel = context.WithTimeout(context.Background(), certMirrorTimeout)
+		tctx, tcancel = context.WithTimeout(context.Background(), certMirrorTimeout)
+		ctx, cancel = untilStop(tctx, stop)
 		m.backfill(ctx)
 		cancel()
+		tcancel()
 	}
 }
 
@@ -1407,6 +1463,10 @@ func (m *certMirror) backfill(ctx context.Context) {
 				}
 			}
 		}
+		if edgeStopping(ctx) {
+			// Nothing is published once the shutdown has begun (#1734 R16).
+			return
+		}
 		if err := putCert(ctx, m.s, name, body); err != nil {
 			failed++
 			lastErr = err
@@ -1529,9 +1589,9 @@ func plural(n int, one, many string) string {
 // Writes are best-effort and loud: a full disk must not stop the mirror from
 // SERVING what it already holds in memory. It reports whether any entry could
 // not be reconciled, so the armed poll can retry an unchanged snapshot.
-func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) (failedAny bool) {
+func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) (failedAny bool, wroteWildcards []string) {
 	if m.local == nil {
-		return false
+		return false, nil
 	}
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
@@ -1548,7 +1608,8 @@ func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) (failedA
 		if prev, ok := m.synced[name]; ok && bytes.Equal(prev, body) {
 			continue
 		}
-		reconcile := func() error { return m.reconcileLocal(ctx, name, body, snap.certs[name]) }
+		var wrote bool
+		reconcile := func() (err error) { wrote, err = m.reconcileLocal(ctx, name, body, snap.certs[name]); return err }
 		if importCacheName(name) {
 			// By identity, not by expiry (#1429): the disk copy is what the
 			// edges-file writer publishes early from, and a re-import with an
@@ -1558,6 +1619,9 @@ func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) (failedA
 		switch err := reconcile(); {
 		case err == nil:
 			m.synced[name] = body
+			if wrote && wildcardPEMName(name) {
+				wroteWildcards = append(wroteWildcards, wildcardParentOf(name))
+			}
 		case errors.Is(err, errUnparseableEntry):
 			// Already reported by the snapshot build; nothing to say twice.
 		default:
@@ -1578,7 +1642,7 @@ func (m *certMirror) syncLocal(ctx context.Context, snap *certSnapshot) (failedA
 			delete(m.synced, name)
 		}
 	}
-	return failed > 0
+	return failed > 0, wroteWildcards
 }
 
 // errUnparseableEntry marks the one reconcile failure that is the ENTRY's
@@ -1588,11 +1652,11 @@ var errUnparseableEntry = errors.New("certsync: mirrored entry does not parse")
 
 // reconcileLocal writes one entry into the local cache when the local copy is
 // worse. A nil error means the local copy can be considered settled.
-func (m *certMirror) reconcileLocal(ctx context.Context, name string, body []byte, cert *tls.Certificate) error {
+func (m *certMirror) reconcileLocal(ctx context.Context, name string, body []byte, cert *tls.Certificate) (wrote bool, err error) {
 	local, err := m.local.Get(ctx, name)
 	if err != nil && !errors.Is(err, autocert.ErrCacheMiss) {
 		// An unreadable local cache is a real fault (permissions, disk).
-		return fmt.Errorf("read %q: %w", name, err)
+		return false, fmt.Errorf("read %q: %w", name, err)
 	}
 	have := err == nil
 	if accountKeyName(name) {
@@ -1603,30 +1667,30 @@ func (m *certMirror) reconcileLocal(ctx context.Context, name string, body []byt
 		// already registered its own account has orders and authorizations tied
 		// to that key, and replacing it under them buys nothing.
 		if have {
-			return nil
+			return false, nil
 		}
 		if err := m.local.Put(ctx, name, body); err != nil {
-			return fmt.Errorf("seed the deployment's ACME account key %q: %w", name, err)
+			return false, fmt.Errorf("seed the deployment's ACME account key %q: %w", name, err)
 		}
 		log.Printf("certsync: seeded the deployment's ACME account key (%s) into the local cache", name)
-		return nil
+		return true, nil
 	}
 	if cert == nil {
 		// Did not parse (already reported by buildCertSnapshot). Writing an
 		// unparseable body over a working local cert would be a downgrade.
-		return errUnparseableEntry
+		return false, errUnparseableEntry
 	}
 	if have {
 		if cur, err := parseCertEntry(local); err == nil && !cur.Leaf.NotAfter.Before(cert.Leaf.NotAfter) {
 			// The local copy is at least as fresh — this box may BE the issuer,
 			// one write ahead of what it has published. Leave it alone.
-			return nil
+			return false, nil
 		}
 	}
 	if err := m.local.Put(ctx, name, body); err != nil {
-		return fmt.Errorf("write %q: %w", name, err)
+		return false, fmt.Errorf("write %q: %w", name, err)
 	}
-	return nil
+	return true, nil
 }
 
 // wildcardPEMName reports whether an entry is a wildcard cert PEM
@@ -1642,15 +1706,33 @@ func wildcardPEMName(name string) bool {
 // this box's handshakes. A withdrawal is not a wake: there is nothing new to
 // load, and the manager keeps serving what it has until it expires.
 func wildcardMaterialChanged(prev, next *certSnapshot) bool {
+	return len(changedWildcardParents(prev, next)) > 0
+}
+
+// wildcardParentOf is the parent a wildcard PEM's cache name is for.
+func wildcardParentOf(name string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(name, "wildcard-"), ".pem")
+}
+
+// unionSorted is a and b's names, each once, sorted.
+func unionSorted(a, b []string) []string {
+	out := slices.Concat(a, b)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// changedWildcardParents is the parents whose wildcard PEM is new or
+// rewritten in next, sorted.
+func changedWildcardParents(prev, next *certSnapshot) []string {
+	var out []string
 	for name, body := range next.entries {
-		if !wildcardPEMName(name) {
+		if !wildcardPEMName(name) || bytes.Equal(prev.entries[name], body) {
 			continue
 		}
-		if !bytes.Equal(prev.entries[name], body) {
-			return true
-		}
+		out = append(out, wildcardParentOf(name))
 	}
-	return false
+	slices.Sort(out)
+	return out
 }
 
 // ---- serving: the four-layer chain ------------------------------------------

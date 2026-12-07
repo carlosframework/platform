@@ -256,7 +256,11 @@ func RunAgent(args []string) {
 	// Managed fleets 2b-2: the one managed/BYO decision, before any fatal
 	// group preflight (decideAgentStartup). BYO: the group validation and
 	// its fatal exits exactly as before.
+	// The managed admission query (root's socket, bounded) is named on the
+	// edge's listeners line when it is slow (#1734).
+	endStep := agentPreEdge.step("admission query")
 	startup, err := decideAgentStartup(ctx, "/", hostenv.GroupConfigPath, os.Getenv, instancectl.NewClient(controlsock.Path), log.Printf)
+	endStep()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -680,7 +684,9 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		// them: an overlap needs each generation in its own child. A box
 		// that cannot contain generations refuses the flag here and stays
 		// on today's paths (swapArming), so all three stay off.
+		endPlacement := agentPreEdge.step("placement check")
 		swapOn := swapArming(os.Getenv, eb)
+		endPlacement()
 		activator.SetGenerations(swapOn)
 		eb.GenContainment = swapOn
 		// The box facts a rootfs row is placed by (rootfs apps spec §5.7):
@@ -1186,7 +1192,15 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 
 	}
 	if claims.Writes.Enabled {
+		// Before the edge starts on a box with host claim writes, and so
+		// before the bind: its store reads (armBoxRoles' first pass among
+		// them) can hold the bind. Out of scope for #1734 (ruling R3): host
+		// claims (CARLOS_HOST_CLAIM) are a dormant switch, off on every
+		// production deployment; if one turns them on it keeps today's bind
+		// delay. Named on the listeners line when slow.
+		endDuties := agentPreEdge.step("duties")
 		runDuties()
+		endDuties()
 	} else {
 		go runDuties()
 	}
@@ -1237,6 +1251,9 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		}
 	}
 	edgeOpts := append([]edge.RunOption{edge.WithInheritedListeners(inheritedListeners), edge.WithProcessStart(agentStart()),
+		// The agent's own steps before the edge, for the listeners line
+		// (#1734): every slow second before the bind is named.
+		edge.WithPreBindSteps(agentPreEdge.steps(agentStart(), time.Now())),
 		edge.WithShutdownStarted(func(at time.Time) {
 			shutdownDeadline = at.Add(agentShutdownBudget)
 			ingress.shutdownStarted()
@@ -4264,17 +4281,17 @@ func readPublicIP() string {
 }
 
 // edgeDoorOptions is the edge-local door's option (#175 P7): none unless
-// CARLOS_EDGE_DOOR names a socket path, and then edge.WithEdgeDoor with the
-// box's public address. publicAddr is a func so the address is read only for
-// a box that asked for the door: off EC2, readPublicIP can block for its
-// whole timeout. An empty address still passes through, and the edge logs
-// that the door is off for want of one.
+// CARLOS_EDGE_DOOR names a socket path, and then edge.WithEdgeDoorLookup
+// with the box's public address as the lookup. The edge asks it once it
+// serves, and again with backoff until it answers (#1734): off EC2, or with
+// IMDS slow, readPublicIP can block for its whole timeout, and one empty
+// answer must not keep the door shut for the life of the process.
 func edgeDoorOptions(getenv func(string) string, publicAddr func() string) []edge.RunOption {
 	p := strings.TrimSpace(getenv("CARLOS_EDGE_DOOR"))
 	if p == "" {
 		return nil
 	}
-	return []edge.RunOption{edge.WithEdgeDoor(p, publicAddr())}
+	return []edge.RunOption{edge.WithEdgeDoorLookup(p, publicAddr)}
 }
 
 // ReadPublicIP is readPublicIP for callers outside this package — the relay

@@ -150,6 +150,35 @@ func usableDoorAddr(addr string) bool {
 // address. The socket is 0660; its group comes from /run/carlos's setgid
 // carlos-sockets (bootstrap.go), so nothing here changes group.
 func (e *Edge) openDoor(path string) (closeDoor func(), err error) {
+	d, err := e.stageDoor(path)
+	if err != nil {
+		return nil, err
+	}
+	closeDoor, err = d.publish()
+	if err != nil {
+		d.abort()
+		return nil, err
+	}
+	return closeDoor, nil
+}
+
+// stagedDoor is a door socket bound and chmodded in its private staging
+// directory, not yet at its path and not yet served: nothing can connect to
+// it. publish puts it in place and serves it; abort discards it.
+type stagedDoor struct {
+	e           *Edge
+	ln          net.Listener
+	stage, path string
+	staged      string
+}
+
+// stageDoor is openDoor up to the publication: the checks, the stale
+// socket's removal, and the bind in a private (0700) directory beside the
+// target, chmodded there, so the socket is never reachable at the umask's
+// mode (Fable's final review). The rename stays on one filesystem, and the
+// directory's setgid group still applies because the socket is created
+// under /run/carlos.
+func (e *Edge) stageDoor(path string) (*stagedDoor, error) {
 	if e.doorKeys == nil {
 		return nil, errors.New("no door-key mirror")
 	}
@@ -168,19 +197,14 @@ func (e *Edge) openDoor(path string) (closeDoor func(), err error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	// Bind in a private (0700) directory beside the target, chmod there, and
-	// only then rename into place, so the socket is never reachable at the
-	// umask's mode (Fable's final review). The rename stays on one
-	// filesystem, and the directory's setgid group still applies because the
-	// socket is created under /run/carlos.
 	stage, err := os.MkdirTemp(filepath.Dir(path), ".door-")
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(stage)
 	staged := filepath.Join(stage, "s")
 	ln, err := net.Listen("unix", staged)
 	if err != nil {
+		os.RemoveAll(stage)
 		return nil, err
 	}
 	if ul, ok := ln.(*net.UnixListener); ok {
@@ -190,15 +214,29 @@ func (e *Edge) openDoor(path string) (closeDoor func(), err error) {
 	}
 	if err := os.Chmod(staged, 0o660); err != nil {
 		ln.Close()
+		os.RemoveAll(stage)
 		return nil, err
 	}
-	if err := os.Rename(staged, path); err != nil {
-		ln.Close()
+	return &stagedDoor{e: e, ln: ln, stage: stage, path: path, staged: staged}, nil
+}
+
+// abort discards a staged door that was never published.
+func (d *stagedDoor) abort() {
+	d.ln.Close()
+	os.RemoveAll(d.stage)
+}
+
+// publish renames the staged socket into place and serves it, and returns
+// the func that closes it and removes the socket.
+func (d *stagedDoor) publish() (closeDoor func(), err error) {
+	if err := os.Rename(d.staged, d.path); err != nil {
 		return nil, err
 	}
+	os.RemoveAll(d.stage)
 	// ReadHeaderTimeout and IdleTimeout for the public listeners' reasons;
 	// no Read/WriteTimeout, which would cut long-lived streams.
-	srv := &http.Server{Handler: http.HandlerFunc(e.serveDoor), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
+	srv := &http.Server{Handler: http.HandlerFunc(d.e.serveDoor), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: publicIdleTimeout}
+	path, ln := d.path, d.ln
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("edge: edge-local door on %s stopped: %v", path, err)
@@ -246,20 +284,122 @@ func (e *Edge) armDoor(ctx context.Context) error {
 	e.doorKeys = keys
 	stop := make(chan struct{})
 	go keys.run(stop)
-	closeSrv, err := e.openDoor(e.doorPath)
+	staged, err := e.stageDoor(e.doorPath)
 	if err != nil {
 		close(stop)
 		e.doorKeys = nil
 		log.Printf("edge: edge-local door off: cannot open %s: %v", e.doorPath, err)
 		return err
 	}
-	var once sync.Once
-	e.closeDoor = func() {
-		once.Do(func() {
-			closeSrv()
-			close(stop)
-		})
+	// Published (renamed into place and served) under the shutdown's
+	// handoff lock (ArmUnlessStopping, #1734 R9): once the shutdown has
+	// begun no door appears, even if the lookup or the key refresh returned
+	// late; one published before it is closed by the shutdown. The rename
+	// is the one I/O done under that lock, and it is one local call.
+	var pubErr error
+	armed := e.ArmUnlessStopping(func() {
+		closeSrv, err := staged.publish()
+		if err != nil {
+			pubErr = err
+			return
+		}
+		var once sync.Once
+		e.closeDoor = func() {
+			once.Do(func() {
+				closeSrv()
+				close(stop)
+			})
+		}
+	})
+	if !armed || pubErr != nil {
+		staged.abort()
+		close(stop)
+		if !armed {
+			log.Printf("edge: edge-local door not opened: the shutdown has begun")
+			return errDoorShutdown
+		}
+		e.doorKeys = nil
+		log.Printf("edge: edge-local door off: cannot open %s: %v", e.doorPath, pubErr)
+		return pubErr
 	}
 	log.Printf("edge: edge-local door open on %s. Door requests arrive from %s", e.doorPath, e.doorAddr)
 	return nil
+}
+
+// errDoorShutdown is armDoor and the address wait giving up because the
+// edge's shutdown began.
+var errDoorShutdown = errors.New("the edge is shutting down")
+
+// doorLookupBackoff is how long the door waits after the n-th failed lookup
+// of this box's public address (n from 1): a second, doubling, at most a
+// minute.
+func doorLookupBackoff(n int) time.Duration {
+	d := time.Second
+	for ; n > 1 && d < time.Minute; n-- {
+		d *= 2
+	}
+	return min(d, time.Minute)
+}
+
+// armDoorAfterServing arms the door once the public listeners serve (#1734,
+// D5): the public-address lookup (EC2 IMDS, through WithEdgeDoorLookup) and
+// the first door-key refresh are off the road to the bind. A lookup that
+// answers nothing usable is asked again with backoff until it does, then
+// the door arms once; the wait ends when the shutdown begins. The returned
+// channel closes when the arming is over: armed, off, or given up. With no
+// door path it does nothing and the channel is already closed.
+func (e *Edge) armDoorAfterServing() <-chan struct{} {
+	done := make(chan struct{})
+	if e.doorPath == "" {
+		close(done)
+		return done
+	}
+	e.OnServing(func() {
+		defer close(done)
+		if e.doorLookup != nil {
+			addr, ok := e.awaitDoorAddr()
+			if !ok {
+				return
+			}
+			e.doorAddr = addr
+		}
+		_ = e.armDoor(context.Background())
+	})
+	return done
+}
+
+// awaitDoorAddr asks doorLookup until it answers a usable public address,
+// waiting doorBackoff(n) after the n-th failure; false once the shutdown
+// has begun.
+func (e *Edge) awaitDoorAddr() (string, bool) {
+	stopping := e.shutdownBegun()
+	backoff := e.doorBackoff
+	if backoff == nil {
+		backoff = doorLookupBackoff
+	}
+	for n := 1; ; n++ {
+		select {
+		case <-stopping:
+			return "", false
+		default:
+		}
+		addr := strings.TrimSpace(e.doorLookup())
+		if usableDoorAddr(addr) {
+			if n > 1 {
+				log.Printf("edge: edge-local door: this box's public address is %s (after %d lookup(s))", addr, n)
+			}
+			return addr, true
+		}
+		wait := backoff(n)
+		if n == 1 || n%10 == 0 {
+			log.Printf("edge: edge-local door waits for this box's public address: lookup #%d answered %q; asking again in %s", n, addr, wait)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-stopping:
+			t.Stop()
+			return "", false
+		case <-t.C:
+		}
+	}
 }

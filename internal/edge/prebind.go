@@ -7,17 +7,29 @@ import (
 	"time"
 )
 
-// The road to the public bind (v0.47.0 flagship rollback, #421). A release
-// gate rolls an update back when the edge has not bound :80/:443 within
-// 20 s of the process starting, so everything RunWithActivatorReady does
-// before PublicListeners is release-critical. Two rules hold here:
+// The road to the public bind (v0.47.0 flagship rollback, #421; #1734). A
+// release gate rolls an update back when the edge has not bound :80/:443
+// within 20 s of the process starting, so everything RunWithActivatorReady
+// does before PublicListeners is release-critical. Three rules hold here:
 //
+//   - before the bind the edge does local work and ONE store read: the
+//     registry, the edge rules gate, certificates already on disk, the
+//     static cache's lock, and the home map refresh (hosts and mesh keys,
+//     bounded by homeMapBootTimeout as on main), which stays before the
+//     bind so ownership, hops and wildcard parents are main's from the
+//     first request (#1734 ruling R14). No other store or network read
+//     runs on the road to the bind;
+//   - work that reads the store or waits for serving (the cert mirror, the
+//     door's address lookup and key refresh, the static sweep, the cert
+//     warm and the other ordering loops, the agent's disk caches) registers
+//     with OnServing and starts after the listeners are taken and served,
+//     each loop with its first pass at once; no ACME order starts before
+//     the cert mirror's first pass (ordergate.go);
 //   - the line that says the listeners are ready also says how long after
 //     the process started they were, and names every step of preBindSlowStep
-//     or more, so the next step that holds the bind is in the journal. The
-//     steps keep their own bounds; one shared budget is a follow-up;
-//   - work that waits for serving (the agent's disk caches) registers with
-//     OnServing and starts after the listeners are taken and served.
+//     or more, the agent's own before the edge started included
+//     (WithPreBindSteps), so the next step that holds the bind is in the
+//     journal.
 
 // processStart is when this package was initialised, the process start
 // for a caller that does not pass WithProcessStart (carlos edge).
@@ -34,13 +46,34 @@ func WithProcessStart(t time.Time) RunOption {
 	return func(e *Edge) { e.preBind.start = t }
 }
 
+// PreBindStep is one of the caller's own steps before it started the edge,
+// and how long it took (WithPreBindSteps).
+type PreBindStep struct {
+	Name string
+	Took time.Duration
+}
+
+// WithPreBindSteps hands the edge the caller's own steps before it started
+// the edge (the agent's admission query, staging, placement check, #1734
+// D7): the listeners line names each of preBindSlowStep or more beside the
+// edge's own, so every slow step between the process start and the bind is
+// in the journal.
+func WithPreBindSteps(steps []PreBindStep) RunOption {
+	return func(e *Edge) {
+		for _, s := range steps {
+			e.preBind.record(s.Name, s.Took)
+		}
+	}
+}
+
 // preBindClock times the steps before the public bind.
 type preBindClock struct {
 	mu    sync.Mutex
 	start time.Time // zero: processStart
 	now   func() time.Time
-	slow  []string // "name 1.2s", in the order they finished
-	bound bool     // the listeners are taken: steps are no longer timed
+	slow  []string      // "name 1.2s", in the order they finished
+	timed time.Duration // every recorded step's time, slow or not
+	bound bool          // the listeners are taken: steps are no longer timed
 }
 
 func (c *preBindClock) clock() time.Time {
@@ -72,12 +105,13 @@ func (c *preBindClock) step(name string) func() {
 
 // record notes a pre-bind step that took d, when it is slow.
 func (c *preBindClock) record(name string, d time.Duration) {
-	if d < preBindSlowStep {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.bound {
+	if c.bound {
+		return
+	}
+	c.timed += d
+	if d >= preBindSlowStep {
 		c.slow = append(c.slow, fmt.Sprintf("%s %s", name, d.Round(10*time.Millisecond)))
 	}
 }
@@ -89,11 +123,18 @@ func (c *preBindClock) boundLine() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.bound = true
-	s := fmt.Sprintf("; bound %s after the process started", c.clock().Sub(c.started()).Round(10*time.Millisecond))
-	if len(c.slow) == 0 {
+	total := c.clock().Sub(c.started())
+	s := fmt.Sprintf("; bound %s after the process started", total.Round(10*time.Millisecond))
+	slow := c.slow
+	// The time no step accounts for (the edge's own untimed setup) is named
+	// too when it is slow, so every slow second has a name (#1734 M6).
+	if rest := total - c.timed; rest >= preBindSlowStep {
+		slow = append(slow[:len(slow):len(slow)], fmt.Sprintf("edge other setup %s", rest.Round(10*time.Millisecond)))
+	}
+	if len(slow) == 0 {
 		return s
 	}
-	return s + "; pre-bind steps of " + preBindSlowStep.String() + " or more: " + strings.Join(c.slow, ", ")
+	return s + "; pre-bind steps of " + preBindSlowStep.String() + " or more: " + strings.Join(slow, ", ")
 }
 
 // OnServing registers fn to run once the public listeners are taken and
@@ -133,7 +174,8 @@ func (e *Edge) servingStarted() {
 // switched on, a publication permitted), unless the edge's graceful
 // shutdown has begun, and reports whether it ran. It is serialised with
 // the start of shutdown (beginShutdown): f either finishes before the
-// shutdown begins or does not run. f must not block or do I/O.
+// shutdown begins or does not run. f must not block or do I/O, beyond one
+// local rename (the door's publication, door.go).
 func (e *Edge) ArmUnlessStopping(f func()) bool {
 	e.handoffMu.Lock()
 	defer e.handoffMu.Unlock()

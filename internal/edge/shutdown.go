@@ -1,6 +1,10 @@
 package edge
 
-import "time"
+import (
+	"context"
+	"errors"
+	"time"
+)
 
 func WithShutdownStarted(started func(time.Time)) RunOption {
 	return func(e *Edge) { e.shutdownStarted = started }
@@ -9,10 +13,73 @@ func WithShutdownStarted(started func(time.Time)) RunOption {
 func (e *Edge) beginShutdown() {
 	// First, so no handoff (ArmUnlessStopping) lands once it has begun.
 	e.handoffMu.Lock()
+	if !e.stopping && e.stopped != nil {
+		close(e.stopped)
+	}
 	e.stopping = true
 	e.handoffMu.Unlock()
 	if e.shutdownStarted != nil {
 		e.shutdownStarted(time.Now())
 	}
 	e.closeTenantAdmission()
+}
+
+// shutdownBegun is closed once the graceful shutdown has begun
+// (beginShutdown): what a wait started after serving watches so it does
+// not outlive the edge's shutdown.
+func (e *Edge) shutdownBegun() <-chan struct{} {
+	e.handoffMu.Lock()
+	defer e.handoffMu.Unlock()
+	if e.stopped == nil {
+		e.stopped = make(chan struct{})
+		if e.stopping {
+			close(e.stopped)
+		}
+	}
+	return e.stopped
+}
+
+// errEdgeStopping is the cause a background pass's context is cancelled
+// with when the edge's shutdown begins (untilStop).
+var errEdgeStopping = errors.New("the edge is shutting down")
+
+// stopKey carries a background pass's shutdown signal on its context.
+type stopKey struct{}
+
+// untilStop is parent, carrying stop (edgeStopping reads it directly) and
+// also cancelled, with errEdgeStopping as its cause, once stop closes: a
+// background pass started before the shutdown sees it, and a store call
+// that ignored its context and returned late publishes nothing (#1734 R9,
+// R16).
+func untilStop(parent context.Context, stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(context.WithValue(parent, stopKey{}, stop))
+	go func() {
+		select {
+		case <-stop:
+			cancel(errEdgeStopping)
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { cancel(context.Canceled) }
+}
+
+// edgeStopping reports whether the edge's shutdown has begun, for a pass
+// whose context untilStop made: the signal itself, read now, so it is
+// right even when the pass's deadline expired before the shutdown began
+// and the cancellation cause therefore never changed.
+func edgeStopping(ctx context.Context) bool {
+	if stop, ok := ctx.Value(stopKey{}).(<-chan struct{}); ok && stopped(stop) {
+		return true
+	}
+	return errors.Is(context.Cause(ctx), errEdgeStopping)
+}
+
+// stopped reports whether stop is closed.
+func stopped(stop <-chan struct{}) bool {
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
 }

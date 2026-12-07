@@ -2370,7 +2370,9 @@ func TestEdgeDoorOptions(t *testing.T) {
 	if opts := edgeDoorOptions(env, publicAddr); len(opts) != 1 {
 		t.Fatalf("CARLOS_EDGE_DOOR set: %d option(s), want one", len(opts))
 	}
-	if reads != 1 {
-		t.Fatalf("the public address was read %d time(s), want once", reads)
+	// #1734, D5: the address is the edge's to look up once it serves, not
+	// a read on the road to the bind.
+	if reads != 0 {
+		t.Fatalf("the public address was read %d time(s) before the edge started, want none", reads)
 	}
 }
