@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -1386,13 +1387,13 @@ func TestEdgesFileCapabilityFollowsTheFlag(t *testing.T) {
 	}
 	// lifetimes-1 is the lifetimes cutover's box floor, published always,
 	// as is replica-generations-1, the storage generations floor.
-	if got := edgesFileCapabilities(env("")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "names-2"}) {
+	if got := edgesFileCapabilities(env("")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "refuses-generations-lock-1", "names-2"}) {
 		t.Fatalf("unset: %v", got)
 	}
-	if got := edgesFileCapabilities(env("1")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "region-ha-1", "names-2"}) {
+	if got := edgesFileCapabilities(env("1")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "region-ha-1", "refuses-generations-lock-1", "names-2"}) {
 		t.Fatalf("set: %v", got)
 	}
-	if got := edgesFileCapabilities(env("0")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "names-2"}) {
+	if got := edgesFileCapabilities(env("0")); !slices.Equal(got, []string{"lifetimes-1", "replica-generations-1", "refuses-generations-lock-1", "names-2"}) {
 		t.Fatalf("\"0\" is off: %v", got)
 	}
 }
@@ -1416,8 +1417,8 @@ func TestEdgesFilePublishesTheLifetimesFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	var f edgesfile.PlacementView
-	if err := json.Unmarshal(b1, &f); err != nil || !slices.Equal(f.Capabilities, []string{capLifetimes1, capReplicaGenerations1, edgesfile.NamesCapability}) {
-		t.Fatalf("capabilities = %v (%v), want [lifetimes-1 replica-generations-1 names-2]", f.Capabilities, err)
+	if err := json.Unmarshal(b1, &f); err != nil || !slices.Equal(f.Capabilities, []string{capLifetimes1, capReplicaGenerations1, boxchoice.RefusesGenerationsLockCapability, edgesfile.NamesCapability}) {
+		t.Fatalf("capabilities = %v (%v), want [lifetimes-1 replica-generations-1 refuses-generations-lock-1 names-2]", f.Capabilities, err)
 	}
 	if err := edgesFileWrite(context.Background(), s, reg, ident, "203.0.113.10", &last, false); err != nil {
 		t.Fatal(err)
@@ -2782,6 +2783,30 @@ func TestEdgesFilePublishesExactClaimUnderKeptName(t *testing.T) {
 	for _, p := range []string{"shop", "blog"} {
 		if h, ok := f.Hosts[p+".harbour.apps.test"]; !ok || !h.Alias || h.TargetHost != p+".bdq.apps.test" {
 			t.Errorf("%s.harbour.apps.test = %+v (published %v); want an alias of %s.bdq.apps.test", p, h, ok, p)
+		}
+	}
+}
+
+// #1767: refuses-generations-lock-1 says the box takes no storage-
+// generations lock: anything but a group member whose switch is on or fast
+// (Option A). Placement and the drain never hand such a box a generations
+// host.
+func TestEdgesFileRefusesGenerationsLockCapability(t *testing.T) {
+	for _, c := range []struct {
+		ref, value string
+		refuses    bool
+	}{
+		{"group", "on", false},
+		{"group", "fast", false},
+		{"group", "off", true},
+		{"group", "", true},
+		{"", "on", true},
+		{"", "fast", true},
+	} {
+		env := map[string]string{"CARLOS_BOX_REFERENCE": c.ref, "CARLOS_HA_GENERATIONS": c.value}
+		caps := edgesFileCapabilities(func(k string) string { return env[k] })
+		if got := slices.Contains(caps, "refuses-generations-lock-1"); got != c.refuses {
+			t.Fatalf("reference %q, switch %q: refuses-generations-lock-1 %v, want %v (%v)", c.ref, c.value, got, c.refuses, caps)
 		}
 	}
 }

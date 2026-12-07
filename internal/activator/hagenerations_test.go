@@ -1300,3 +1300,80 @@ func TestOptionAFixedBoxAdoptionRefusesGenerationsLock(t *testing.T) {
 		t.Fatalf("a refused adoption wrote the lock %d times", writes)
 	}
 }
+
+// #1767: a host whose lock is a generations lock is never placed on a box
+// that publishes refuses-generations-lock-1. The drill's cold wakes went to
+// the roomiest pool box, a fixed box, which refuses them.
+func TestPlacementGenerationsLockNeverOnARefusingBox(t *testing.T) {
+	now := time.Now()
+	rt := registry.Route{Host: "shop.example.com"}
+	self := hafresh.Self{Ref: "a"}
+	snap := func() boxchoice.WakeSnapshot {
+		s := placementSnapshot(now) // a (20 free) and b (80 free): fixed boxes
+		s.Serving[0].RefusesGenerationsLock = true
+		s.Serving[1].RefusesGenerationsLock = true
+		s.Serving = append(s.Serving, boxchoice.Candidate{BoxID: "c", Region: "ie", Generation: now.Format(time.RFC3339), MemFreeMiB: 10, MemTotalMiB: 100, DiskFreeMiB: 50, DiskTotalMiB: 100})
+		return s
+	}
+	for _, gen := range []bool{false, true} {
+		releasedByB := genView(t, formatMarker(t, gen, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true}))
+		want := "b"
+		if gen {
+			want = "c"
+		}
+		if d := DecidePlacement(rt, self, &releasedByB, snap(), true, PlacementPeerView{}, now); d.Ref != want {
+			t.Fatalf("%s, released by b: %+v, want %s", formatName(gen), d, want)
+		}
+		unclean := genView(t, formatMarker(t, gen, hafresh.Marker{V: 1, Box: "gone", IID: "i-gone"}))
+		if d := DecidePlacement(rt, self, &unclean, snap(), true, PlacementPeerView{}, now); d.Ref != want {
+			t.Fatalf("%s, releaser gone: %+v, want %s (roomiest that takes it)", formatName(gen), d, want)
+		}
+	}
+	// Boxes that publish nothing either way (an older release, mid-roll)
+	// are not excluded: placement is today's.
+	released := genView(t, formatMarker(t, true, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true}))
+	if d := DecidePlacement(rt, self, &released, placementSnapshot(now), true, PlacementPeerView{}, now); d.Ref != "b" || d.Reason != "clean-releaser" {
+		t.Fatalf("older boxes: %+v, want today's choice b", d)
+	}
+	// An expired generations owner that refuses generations locks
+	// (restarted with the switch off) gets no recovery: the member does.
+	expiredB := genView(t, formatHeld(t, true, heldByB, now.Add(-time.Minute)))
+	if d := DecidePlacement(rt, self, &expiredB, snap(), false, PlacementPeerView{}, now); d.Ref != "c" || d.Kind != Recovery || d.Reason != "expired-owner-receiver" {
+		t.Fatalf("expired owner b refuses generations locks: %+v, want c", d)
+	}
+	// An expired owner on an older release is still recovered by itself.
+	if d := DecidePlacement(rt, self, &expiredB, placementSnapshot(now), false, PlacementPeerView{}, now); d.Kind != Recovery || d.Ref != "b" {
+		t.Fatalf("expired owner b on an older release: %+v, want recovery by b", d)
+	}
+}
+
+// A box that takes no generations lock never places a generations host on
+// itself: a fixed box's own clean release sends the wake to a member, on
+// this release or an older one.
+func TestFixedBoxPlacesGenerationsHostOnAMember(t *testing.T) {
+	fixedBox(t, "on")
+	s := haService(t, "shop.example.com")
+	s.rt.HA = true
+	putLockFor(t, s.b, s.rt, formatMarker(t, true, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: haFixOf(s.b).lifetime, Clean: true}))
+	snap := placementSnapshot(time.Now())
+	snap.Serving[0].RefusesGenerationsLock = true // a, this fixed box
+	d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return snap })
+	if d.Ref != "b" || d.Kind != edge.Placement {
+		t.Fatalf("fixed box, its own generations release: %+v, want placed on b", d)
+	}
+}
+
+// A take whose wake meets a generations lock on a box that takes none is
+// refused (before any write), so the draining box asks the next one: a
+// draining member on an older release has no capability filter (#1767).
+func TestTakeRefusesGenerationsLockOnAFixedBox(t *testing.T) {
+	fixedBox(t, "on")
+	s := haService(t, "shop.example.com")
+	s.rt.HA = true
+	life := haFixOf(s.b).lifetime
+	putLockFor(t, s.b, s.rt, formatMarker(t, true, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Lifetime: life, Clean: true}))
+	ans := s.a.TakeHost(context.Background(), s.rt, life, 5)
+	if ans.Refused != edge.TakeRefusedGenerations {
+		t.Fatalf("take on a fixed box: %+v, want refused %q", ans, edge.TakeRefusedGenerations)
+	}
+}

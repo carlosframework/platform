@@ -340,7 +340,15 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	// cannot turn a selected peer suspect between the rule and admission.
 	a.peers.mu.Lock()
 	pv := a.peers.snapshotForLocked(now, s.Serving)
-	d := DecidePlacement(rt, r.self(), resolved.View, s, a.LocalEligible(rt), pv, now)
+	local := a.LocalEligible(rt)
+	if resolved.View != nil && resolved.View.Generations() {
+		// #1767: a box that takes no generations lock (a fixed box, or
+		// the switch off) places a generations host elsewhere, as a box
+		// outside the pool does.
+		eligible, _ := generationsEligible(haGetenv)
+		local = local && eligible
+	}
+	d := DecidePlacement(rt, r.self(), resolved.View, s, local, pv, now)
 	var token uint64
 	if (d.Kind == Recovery || d.Kind == Place) && d.Ref != s.Self {
 		token, _ = a.peers.beginLocked(d.Ref, now)
@@ -362,7 +370,7 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	if gen == 0 {
 		// A concurrent observation or acquire won. This loser may return
 		// 503 when local service is denied; log that final rule decision.
-		fallback := DecidePlacement(rt, r.self(), nil, s, a.LocalEligible(rt), pv, now)
+		fallback := DecidePlacement(rt, r.self(), nil, s, local, pv, now)
 		a.observePlacement(rt.Host, fallback, s, nil, now)
 		return edge.ForwardDecision{Unavailable: fallback.Kind == Refuse}
 	}

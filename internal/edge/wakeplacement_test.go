@@ -480,3 +480,18 @@ func TestWakePlacementFiltersEveryPool(t *testing.T) {
 		}
 	}
 }
+
+// #1767: a candidate says whether its box publishes
+// refuses-generations-lock-1.
+func TestWakeSnapshotRefusesGenerationsLock(t *testing.T) {
+	peer := wakeFile("peer")
+	peer["capabilities"] = []string{boxchoice.Capability, boxchoice.RefusesGenerationsLockCapability}
+	s := wantWakeRefs(t, wakeMap(t, wakeFile("self"), peer), "peer", "self")
+	got := map[string]bool{}
+	for _, c := range s.Serving {
+		got[c.BoxID] = c.RefusesGenerationsLock
+	}
+	if !got["peer"] || got["self"] {
+		t.Fatalf("RefusesGenerationsLock %v, want peer only", got)
+	}
+}

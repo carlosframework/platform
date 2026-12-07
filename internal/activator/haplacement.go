@@ -60,6 +60,9 @@ func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s
 	if view == nil {
 		return base("base-no-observation")
 	}
+	// #1767: a generations lock is never placed on a box that says it
+	// takes none (Option A); it would refuse it at the acquire.
+	generations := view != nil && view.Generations()
 	clean := ""
 	recoveryReceiver := false
 	if !view.Absent {
@@ -86,7 +89,7 @@ func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s
 			}
 			if !peers.Saturated && s.Usable && !peers.Suspect[owner.Ref] {
 				for _, c := range s.Serving {
-					if c.BoxID == owner.Ref && (localEligible || c.BoxID != s.Self) && boxchoice.HeadroomFresh(c.Generation, now) {
+					if c.BoxID == owner.Ref && (localEligible || c.BoxID != s.Self) && !(generations && c.RefusesGenerationsLock) && boxchoice.HeadroomFresh(c.Generation, now) {
 						return PlacementDecision{Kind: Recovery, Ref: owner.Ref, Reason: "owner-recovery"}
 					}
 				}
@@ -108,6 +111,9 @@ func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s
 	filtered.Serving = nil
 	excluded := false
 	for _, c := range s.Serving {
+		if generations && c.RefusesGenerationsLock {
+			continue
+		}
 		if peers.Suspect[c.BoxID] {
 			excluded = true
 			continue

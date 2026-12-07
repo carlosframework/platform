@@ -99,6 +99,7 @@ func (p wakePlacementFields) candidate(f edgesFileView) boxchoice.Candidate {
 		BoxID: f.Box, Region: f.Region, Generation: p.generation,
 		MemFreeMiB: p.headroom.MemFreeMiB, MemTotalMiB: p.headroom.MemTotalMiB,
 		DiskFreeMiB: p.headroom.DiskFreeMiB, DiskTotalMiB: p.headroom.DiskTotalMiB, Awake: p.headroom.Awake,
+		RefusesGenerationsLock: slices.Contains(p.capabilities, boxchoice.RefusesGenerationsLockCapability),
 	}
 }
 

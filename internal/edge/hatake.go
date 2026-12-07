@@ -64,6 +64,9 @@ const (
 	TakeRefusedAdmission = "admission"
 	TakeRefusedDraining  = "draining"
 	TakeRefusedRecord    = "record"
+	// TakeRefusedGenerations: the host's lock is a storage-generations
+	// lock and this box takes none (#1767). Refused before any write.
+	TakeRefusedGenerations = "generations"
 )
 
 // HATaker is the activator's half of a take. The edge finds it on its

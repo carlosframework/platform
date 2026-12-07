@@ -944,6 +944,14 @@ func (d *drainDriver) moveOne(ctx context.Context, txn string, h activator.Drain
 		}
 		return leave("begin", err.Error(), activator.DrainRelease{})
 	}
+	// A generations host that no peer can take is left awake, before
+	// anything is cut or stopped (#1767): stopping it first would leave it
+	// down on a fenced box until cancel-drain.
+	if h.Generations {
+		if cands, _ := d.takeCandidates(h); len(cands) == 0 {
+			return leave("take", "no successor takes the host (a storage-generations lock)", activator.DrainRelease{})
+		}
+	}
 	// 3.1: the host's long-lived responses here are cut now, at the
 	// move's start, not at the take: SSE streams and upgraded connections
 	// (their request contexts cancelled), and edge-held streams. None ends
@@ -993,20 +1001,14 @@ func (d *drainDriver) moveOne(ctx context.Context, txn string, h activator.Drain
 }
 
 // take chooses successors with ChooseRoomiest among the serving peers
-// that answer takes, and asks them in turn while they refuse before any
+// that answer takes (takeCandidates), and asks them in turn while they refuse before any
 // acquire. A take that times out, here (the transport's bound) or at the
 // receiver (its wake wait, edge.ErrTakeWakeTimeout), is checked with one
 // lock re-read: a non-draining owner in view is the confirmed holder. Any
 // other failure, a wake that failed included, fails the move.
 func (d *drainDriver) take(ctx context.Context, txn string, h activator.DrainHost) (string, int64, string, error) {
 	rt := h.Route
-	s := d.edge.DrainSnapshot(rt)
-	var cands []boxchoice.Candidate
-	for _, c := range s.Serving {
-		if c.BoxID != s.Self && d.edge.PeerTakes(c.BoxID) && !d.edge.PeerDraining(c.BoxID) {
-			cands = append(cands, c)
-		}
-	}
+	cands, s := d.takeCandidates(h)
 	for len(cands) > 0 {
 		pool := boxchoice.Placeable(cands, nil, d.now())
 		if len(pool) == 0 {
@@ -1036,6 +1038,25 @@ func (d *drainDriver) take(ctx context.Context, txn string, h activator.DrainHos
 		return "", 0, "", fmt.Errorf("the take by %s failed: %v", c.BoxID, err)
 	}
 	return "", 0, "", errors.New("no successor takes the host")
+}
+
+// takeCandidates is the peers take may ask for h: serving, not this box,
+// answering takes and not draining, and for a generations lock not one
+// that publishes refuses-generations-lock-1 (#1767: it would refuse the
+// lock at its acquire). A peer on an older release, which publishes
+// neither way, is asked as before.
+func (d *drainDriver) takeCandidates(h activator.DrainHost) ([]boxchoice.Candidate, boxchoice.WakeSnapshot) {
+	s := d.edge.DrainSnapshot(h.Route)
+	var cands []boxchoice.Candidate
+	for _, c := range s.Serving {
+		if h.Generations && c.RefusesGenerationsLock {
+			continue
+		}
+		if c.BoxID != s.Self && d.edge.PeerTakes(c.BoxID) && !d.edge.PeerDraining(c.BoxID) {
+			cands = append(cands, c)
+		}
+	}
+	return cands, s
 }
 
 func slicesDeleteCandidate(cands []boxchoice.Candidate, box string) []boxchoice.Candidate {

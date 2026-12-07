@@ -21,6 +21,16 @@ import (
 // region HA executor.
 const Capability = "region-ha-1"
 
+// RefusesGenerationsLockCapability is published by a box that takes no
+// region HA storage-generations lock (#1767): under Option A, a fixed box,
+// or a group member whose CARLOS_HA_GENERATIONS is not on or fast. Such a
+// box refuses every generations lock at its acquire, so a host whose lock
+// is one is never placed on it or handed to it by a drain. A box that does
+// not publish it is not excluded: on an older release it may be a member,
+// which takes generations locks; fixed boxes on an older release stay out
+// of member pools while generations are on (the runbook).
+const RefusesGenerationsLockCapability = "refuses-generations-lock-1"
+
 // Headroom is what a box reports it has free, and (region HA spec 2 §7)
 // the totals the free figures are fractions of. A total of 0 is a writer
 // that predates it, or a reading that failed.
@@ -91,6 +101,9 @@ type Candidate struct {
 	Awake                     int
 	// Generation is the box's edges file's (Box.Generation).
 	Generation string
+	// RefusesGenerationsLock is whether the box publishes
+	// RefusesGenerationsLockCapability.
+	RefusesGenerationsLock bool
 }
 
 // Load is what claims already place on a box.

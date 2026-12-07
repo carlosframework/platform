@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/hafresh"
@@ -61,6 +62,14 @@ func (b *ExecBackend) haAcquiredGeneration(host string) (int64, bool) {
 	return w.view.Lock.Generation + 1, true
 }
 
+// haGenerationsHeld is whether host's last HA acquire holds a
+// storage-generations lock (#1767: the drain asks only boxes that take
+// them).
+func (b *ExecBackend) haGenerationsHeld(host string) bool {
+	w, ok := b.haAcquired(host)
+	return ok && w.held != nil && w.held.GenName() != ""
+}
+
 // TakeHost is the receiver's take of rt (edge.HATaker). It refuses, before
 // any lock request, unless this box serves rt's pool, is admitted (an
 // admission exemption does not count), is not draining, and classifies rt
@@ -101,6 +110,12 @@ func (a *Service) TakeHost(ctx context.Context, rt registry.Route, lifetime stri
 		if o, ok := hafresh.ParseOwner(held.holder); ok && o.HA && o.Ref != "" && o.Ref != self {
 			return edge.TakeAnswer{Holder: o.Ref, Gen: held.gen}
 		}
+	}
+	// #1767: the acquire refused a generations lock on a box that takes
+	// none, before writing anything: the draining box asks the next one.
+	var refusedLock *errLeaseRefused
+	if errors.As(err, &refusedLock) && strings.HasPrefix(refusedLock.reason, hafresh.ReasonGenerationsIneligible) {
+		return edge.TakeAnswer{Refused: edge.TakeRefusedGenerations}
 	}
 	// A wait that reached its bound is said so on the wire: the wake runs
 	// on, detached, and the drain re-reads the lock once (Astra B1.1).

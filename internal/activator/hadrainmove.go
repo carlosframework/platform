@@ -130,6 +130,9 @@ type DrainHost struct {
 	// of its lease, which its marker keeps: what the take names.
 	Lifetime string
 	Gen      int64
+	// Generations is whether its lease is a storage-generations lock: only
+	// a box that takes those may take it (#1767).
+	Generations bool
 }
 
 // DrainHosts is every entry that names this box, busiest first: awake
@@ -156,6 +159,9 @@ func (a *Service) DrainHosts() []DrainHost {
 		}
 		if tb := takeBackendFor(a.backend, out[i].Route); tb != nil {
 			out[i].Gen, _ = tb.haAcquiredGeneration(out[i].Route.Host)
+			if gb, ok := tb.(interface{ haGenerationsHeld(string) bool }); ok {
+				out[i].Generations = gb.haGenerationsHeld(out[i].Route.Host)
+			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {

@@ -274,6 +274,7 @@ type fakeDrainEdge struct {
 	peers    []string
 	asks     map[string]int
 	nottake  map[string]bool
+	refuses  map[string]bool // boxes that publish refuses-generations-lock-1
 	draining map[string]bool
 	takeErr  error
 	takes    []string
@@ -325,11 +326,22 @@ func (f *fakeDrainEdge) setDraining(ref string) {
 }
 func (f *fakeDrainEdge) DrainSnapshot(rt registry.Route) boxchoice.WakeSnapshot {
 	now := time.Now().UTC().Format(time.RFC3339)
-	return boxchoice.WakeSnapshot{Self: "a", Usable: true, LocalDenied: true,
-		Serving: []boxchoice.Candidate{
-			{BoxID: "b", Generation: now, MemFreeMiB: 900, MemTotalMiB: 1000, DiskFreeMiB: 900, DiskTotalMiB: 1000},
-			{BoxID: "c", Generation: now, MemFreeMiB: 500, MemTotalMiB: 1000, DiskFreeMiB: 900, DiskTotalMiB: 1000},
-		},
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var serving []boxchoice.Candidate
+	for _, c := range []boxchoice.Candidate{
+		{BoxID: "b", Generation: now, MemFreeMiB: 900, MemTotalMiB: 1000, DiskFreeMiB: 900, DiskTotalMiB: 1000},
+		{BoxID: "c", Generation: now, MemFreeMiB: 500, MemTotalMiB: 1000, DiskFreeMiB: 900, DiskTotalMiB: 1000},
+	} {
+		// As the edge's snapshot does: a draining peer is local-denied
+		// there, so it is not serving.
+		if f.draining[c.BoxID] {
+			continue
+		}
+		c.RefusesGenerationsLock = f.refuses[c.BoxID]
+		serving = append(serving, c)
+	}
+	return boxchoice.WakeSnapshot{Self: "a", Usable: true, LocalDenied: true, Serving: serving,
 		Peers: map[string]bool{"a": true, "b": true, "c": true}}
 }
 func (f *fakeDrainEdge) Take(ctx context.Context, peer, host, lifetime string, gen int64, txn string) (string, int64, error) {
@@ -1175,5 +1187,97 @@ func TestDrainAgentRestartVoidsTheReport(t *testing.T) {
 	}
 	if _, err := restarted.start("t1", "move", []string{}); !errors.Is(err, errDrainStep) {
 		t.Fatalf("move on a restarted agent: %v", err)
+	}
+}
+
+// #1767: a host whose lease is a storage-generations lock is never taken
+// by a box that publishes refuses-generations-lock-1 (a fixed box, or a
+// member with the switch off). In the dev drill the roomiest pool box was a
+// fixed box, which refused the lock at its acquire, and the replace failed.
+func TestDrainNeverHandsGenerationsHostToARefusingBox(t *testing.T) {
+	gens := func(act *fakeDrainAct) {
+		for i := range act.hosts {
+			if act.hosts[i].Movable {
+				act.hosts[i].Generations = true
+			}
+		}
+	}
+	act, ed, marks := healthyDrain()
+	gens(act)
+	ed.refuses = map[string]bool{"b": true} // b, the roomiest, is a fixed box
+	rep := runDrain(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1")
+	if rep.Result != "ok" || len(rep.Moved) != 2 || rep.Moved[0].Holder != "c" || rep.Moved[1].Holder != "c" {
+		t.Fatalf("report %+v", rep)
+	}
+	for _, take := range ed.takeLog() {
+		if strings.HasSuffix(take, "@b") {
+			t.Fatalf("the fixed box was asked to take: %v", ed.takeLog())
+		}
+	}
+	// An ordinary HA host still goes to the roomiest box.
+	act, ed, marks = healthyDrain()
+	ed.refuses = map[string]bool{"b": true}
+	rep = runDrain(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1")
+	if rep.Result != "ok" || rep.Moved[0].Holder != "b" {
+		t.Fatalf("ordinary hosts: report %+v", rep)
+	}
+	// Peers that publish nothing either way (an older release) are asked
+	// as before: the roomiest.
+	act, ed, marks = healthyDrain()
+	gens(act)
+	rep = runDrain(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1")
+	if rep.Result != "ok" || rep.Moved[0].Holder != "b" {
+		t.Fatalf("older peers: report %+v", rep)
+	}
+}
+
+// Round 2 (Astra): the one member that takes it is draining, so the edge's
+// snapshot leaves only the fixed box b, which refuses generations locks.
+// The generations hosts are left awake: the drain fails before it cuts
+// their streams or stops them, and nobody is asked to take them.
+func TestDrainLeavesGenerationsHostAwakeWithNoSuccessor(t *testing.T) {
+	act, ed, marks := healthyDrain()
+	for i := range act.hosts {
+		if act.hosts[i].Movable {
+			act.hosts[i].Generations = true
+		}
+	}
+	ed.refuses = map[string]bool{"b": true}
+	ed.setDraining("c")
+	rep := runDrain(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1")
+	if rep.Result != "failed" || len(ed.takeLog()) != 0 {
+		t.Fatalf("report %+v takes %v", rep, ed.takeLog())
+	}
+	for _, e := range act.rec.events() {
+		for _, host := range []string{"busy.example.com", "quiet.example.com"} {
+			if e == "stop "+host || e == "releasing "+host || e == "close-held "+host || e == "end-streams "+host {
+				t.Fatalf("a generations host was cut or stopped with no successor: %v", act.rec.events())
+			}
+		}
+	}
+	if act.leftWhy("busy.example.com") == "" || act.leftWhy("quiet.example.com") == "" {
+		t.Fatal("the hosts were not reported left")
+	}
+}
+
+// Mid-roll, an older fixed box publishes no refusal, so the drain may ask
+// it; an upgraded receiver answers Refused "generations", and the drain
+// asks the next peer (Fable round 3).
+func TestDrainGenerationsHostSkipsARefusedTake(t *testing.T) {
+	act, ed, marks := healthyDrain()
+	for i := range act.hosts {
+		if act.hosts[i].Movable {
+			act.hosts[i].Generations = true
+		}
+	}
+	ed.take = func(_ context.Context, peer, host string) (string, int64, error) {
+		if peer == "b" {
+			return "", 0, &edge.TakeRefusedError{Peer: "b", Reason: edge.TakeRefusedGenerations}
+		}
+		return peer, 9, nil
+	}
+	rep := runDrain(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1")
+	if rep.Result != "ok" || len(rep.Moved) != 2 || rep.Moved[0].Holder != "c" {
+		t.Fatalf("report %+v takes %v", rep, ed.takeLog())
 	}
 }

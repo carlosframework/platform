@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/boxroles"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -248,14 +250,30 @@ const capLifetimes1 = "lifetimes-1"
 // generations on for a pool only when every box serving it publishes it.
 const capReplicaGenerations1 = "replica-generations-1"
 
+// takesGenerationsLocks is activator.generationsEligible's answer for the
+// edges file (Option A, #1767): a group member (CARLOS_BOX_REFERENCE=group)
+// whose CARLOS_HA_GENERATIONS is on or fast. host.env is read once at
+// start, as the activator reads it.
+func takesGenerationsLocks(getenv func(string) string) bool {
+	switch getenv(generationsSwitchKey) {
+	case "on", "fast":
+		return strings.TrimSpace(getenv(hostenv.BoxReference)) == hostenv.GroupReference
+	}
+	return false
+}
+
 // edgesFileCapabilities publishes lifetimes-1 and replica-generations-1
 // always, and region-ha-1 only when CARLOS_REGION_HA is set to something
-// other than "" or "0". Worker capabilities are added per pass after their
+// other than "" or "0", and refuses-generations-lock-1 on a box that takes
+// no storage-generations lock. Worker capabilities are added per pass after their
 // readers arm.
 func edgesFileCapabilities(getenv func(string) string) []string {
 	caps := []string{capLifetimes1, capReplicaGenerations1}
 	if regionHAEnabled(getenv) {
 		caps = append(caps, capRegionHA1)
+	}
+	if !takesGenerationsLocks(getenv) {
+		caps = append(caps, boxchoice.RefusesGenerationsLockCapability)
 	}
 	caps = append(caps, edgesfile.NamesCapability)
 	if getenv("CARLOS_DEMO_CLAIM") == "1" {
