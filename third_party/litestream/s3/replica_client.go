@@ -1407,10 +1407,19 @@ func newFileIterator(ctx context.Context, client *ReplicaClient, level int, seek
 	}
 
 	// Create paginator for listing objects with level prefix
-	itr.paginator = s3.NewListObjectsV2Paginator(client.s3, &s3.ListObjectsV2Input{
+	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(client.Bucket),
 		Prefix: aws.String(prefix),
-	})
+	}
+	// carlos #1781: a seek starts the listing on the server. Keys are
+	// <min>-<max>.ltx in fixed-width hex, so prefix+seek sorts after every
+	// key whose MinTXID is below seek and before every other: the same
+	// files as the local skip below, which stays, without the pages of
+	// keys below seek.
+	if seek > 0 {
+		input.StartAfter = aws.String(prefix + seek.String())
+	}
+	itr.paginator = s3.NewListObjectsV2Paginator(client.s3, input)
 
 	return itr
 }
