@@ -133,11 +133,49 @@ func newTrackedService(t testing.TB, cfg Config, backend Backend, due DueStore) 
 	s := &trackedService{a: a, builtBy: t.Name(), afterKnob: knobRestores.byTest[t.Name()] != nil}
 	knobRestores.services = append(knobRestores.services, s)
 	t.Cleanup(func() {
+		if host := firstWatchStillRunning(a); host != "" {
+			t.Errorf("%s's first-wake observation (watchFirstWake) was still running %s after the test ended. "+
+				"It runs for firstWakeSettle after the wake becomes healthy, outlives the test, and a later test's "+
+				"setKnob join then waits on it. Shrink it (shrinkFirstWake) and wait for its GenSettled, or stop "+
+				"the instance, before the test ends.", host, firstWatchEndBound)
+		}
 		knobRestores.Lock()
 		s.ended = true
 		knobRestores.Unlock()
 	})
 	return a
+}
+
+// firstWatchEndBound is how long a test's end waits for its Services'
+// first-wake observations to close. One that has reached its verdict
+// closes within moments; a real firstWakeSettle (10 s) does not.
+const firstWatchEndBound = 2 * time.Second
+
+// firstWatchStillRunning returns the host of an entry of a whose first-wake
+// observation is still armed firstWatchEndBound from now, or "".
+func firstWatchStillRunning(a *Service) string {
+	deadline := time.After(firstWatchEndBound)
+	for {
+		if !lockService(a, deadline) {
+			return "a Service" // a.mu held past the bound; the knob join reports what holds it
+		}
+		host := ""
+		for h, e := range a.entries {
+			if e.firstWatch != nil {
+				host = h
+				break
+			}
+		}
+		a.mu.Unlock()
+		if host == "" {
+			return ""
+		}
+		select {
+		case <-deadline:
+			return host
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
 // setKnob sets the package-level setting *p to v for the rest of t, and puts

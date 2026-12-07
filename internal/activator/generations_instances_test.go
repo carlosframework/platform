@@ -112,7 +112,7 @@ func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
-	a, b, _ := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
+	a, b, evs := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
 	a.GenerationsFile = filepath.Join(dir, "zdd", "generations.json")
 	b.gate = make(chan struct{})
 	woke := make(chan error, 1)
@@ -131,6 +131,10 @@ func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForPublications(t, a.GenerationsFile, 2) // the plan, then the awake generation
+	// A parallel test may not shrink firstWakeSettle, so the first-wake
+	// observation is ended by a stop rather than outlasting the test.
+	a.BounceFor("one.example.com", CauseConfig)
+	evs.wait(t, GenCancelled)
 }
 
 // Spec §7.4, §8.1: a planned build the selection gate refuses after the
