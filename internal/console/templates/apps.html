@@ -14,12 +14,13 @@
 <button type="submit">{{.AppListCopy.Filter}}</button></form>
 {{if .AppSummary}}<div class="app-summary"><h2 class="visually-hidden">{{.AppListCopy.Summary}}</h2><p>{{range .AppSummary}}<span class="chip chip-health-{{.Verdict}}">{{.Text}}</span>{{end}}</p></div>{{end}}
 <div id="app-lists">
+{{if .StarredApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Starred}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .StarredApps)}}</ul></div></section>{{end}}
 {{if .DeployedApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Deployed}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .DeployedApps)}}</ul></div></section>{{end}}
 {{if .TemporaryApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Temporary}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .TemporaryApps)}}</ul></div></section>{{end}}
 {{if .UndeployedApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.NotDeployed}}</h2><ul class="app-undeployed" role="list">
 {{range .UndeployedApps}}<li data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}"><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a>{{if .URL}}<a class="small app-undeployed-host" href="https://{{.URL}}">{{.URL}}</a>{{end}}{{if .CanaryN}}<span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</li>
 {{end}}</ul><p class="small">{{.AppListCopy.NotDeployedHelp}}</p></section>{{end}}
-</div><p id="app-no-matches" role="status" {{if or .DeployedApps .TemporaryApps .UndeployedApps}}hidden{{end}}>{{.AppListCopy.NoMatches}}</p>
+</div><p id="app-no-matches" role="status" {{if or .StarredApps .DeployedApps .TemporaryApps .UndeployedApps}}hidden{{end}}>{{.AppListCopy.NoMatches}}</p>
 {{else}}
   <h1>Welcome to {{.ConsoleName}}</h1>
 </div>

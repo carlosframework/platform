@@ -2481,16 +2481,15 @@ type page struct {
 
 	Apps []appRow // account home
 	// The account home's lists (applist.go): Apps after the q filter
-	// (AppFilter), split into the deployed permanent apps (attention first,
-	// then the viewer's stars), the temporary apps and the permanent apps
-	// never deployed. Apps stays every live app; AppSummary counts all of
-	// them, whatever the filter.
-	DeployedApps   []appRow
-	TemporaryApps  []appRow
-	UndeployedApps []appRow
-	AppSummary     []appSummaryItem
-	AppFilter      string
-	AppListCopy    appListCopy
+	// (AppFilter), split into the viewer's starred apps (whatever their
+	// state), then of the rest the deployed permanent apps (attention
+	// first), the temporary apps and the permanent apps never deployed.
+	// Apps stays every live app; AppSummary counts all of them, whatever
+	// the filter.
+	StarredApps, DeployedApps, TemporaryApps, UndeployedApps []appRow
+	AppSummary                                               []appSummaryItem
+	AppFilter                                                string
+	AppListCopy                                              appListCopy
 	// AccountSubdomain is the account's subdomain on the settings page
 	// ("" for none), read-only (account subdomains spec §4.8);
 	// AccountSubdomainKnown is false when that could not be told, and the

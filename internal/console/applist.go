@@ -89,29 +89,32 @@ func (s *Store) StarredLifetimes(ctx context.Context, accountID int64, address s
 	return out, rows.Err()
 }
 
-// partitionApps splits the rows into the page's three lists. Temporary
-// apps keep their own list whatever their state, so the expiry stays in
-// view. Permanent apps that were never deployed go to a compact list of
-// their own. The deployed list puts the apps that need attention first,
-// then the viewer's starred apps, each group in its given order.
-func partitionApps(rows []appRow) (deployed, temporary, undeployed []appRow) {
-	var attention, starred, rest []appRow
+// partitionApps splits the rows into the page's four lists. The viewer's
+// starred apps come first, in a list of their own whatever their state, so
+// a star always pins an app to the top. Of the rest, temporary apps keep
+// their own list whatever their state, so the expiry stays in view;
+// permanent apps never deployed go to a compact list; the deployed list
+// holds the others. Starred and deployed put the apps that need attention
+// first; every group keeps its given order.
+func partitionApps(rows []appRow) (starred, deployed, temporary, undeployed []appRow) {
+	var starAttention, attention []appRow
 	for _, r := range rows {
 		switch {
+		case r.Starred && r.Verdict == "attention":
+			starAttention = append(starAttention, r)
+		case r.Starred:
+			starred = append(starred, r)
 		case !r.ExpiresAt.IsZero():
 			temporary = append(temporary, r)
 		case r.Verdict == "notdeployed":
 			undeployed = append(undeployed, r)
 		case r.Verdict == "attention":
 			attention = append(attention, r)
-		case r.Starred:
-			starred = append(starred, r)
 		default:
-			rest = append(rest, r)
+			deployed = append(deployed, r)
 		}
 	}
-	deployed = append(append(attention, starred...), rest...)
-	return deployed, temporary, undeployed
+	return append(starAttention, starred...), append(attention, deployed...), temporary, undeployed
 }
 
 // appSummaryItem is one count on the line above the lists. Verdict picks
@@ -146,7 +149,7 @@ func summarizeApps(rows []appRow, c appListCopy) []appSummaryItem {
 }
 
 // fillAppLists marks p.Apps with the viewer's stars and each temporary
-// app's expiry, then fills the page's three lists from the rows q keeps
+// app's expiry, then fills the page's four lists from the rows q keeps
 // and the count line from all of them.
 // p.Apps stays every live app, so the page can tell "no apps" from "no
 // matches".
@@ -174,7 +177,7 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 		}
 	}
 	p.AppFilter = appFilter(q)
-	p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(filterApps(p.Apps, p.AppFilter))
+	p.StarredApps, p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(filterApps(p.Apps, p.AppFilter))
 	p.AppSummary = summarizeApps(p.Apps, approvedAppListCopy)
 	return nil
 }

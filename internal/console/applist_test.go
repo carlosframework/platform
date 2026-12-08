@@ -172,7 +172,7 @@ func TestPartitionApps(t *testing.T) {
 		{App: "g", Verdict: "notdeployed", Starred: true},
 		{App: "h", Verdict: "attention", Starred: true},
 	}
-	dep, tmp, und := partitionApps(rows)
+	st, dep, tmp, und := partitionApps(rows)
 	names := func(rs []appRow) string {
 		var n []string
 		for _, r := range rs {
@@ -180,14 +180,17 @@ func TestPartitionApps(t *testing.T) {
 		}
 		return strings.Join(n, ",")
 	}
-	// Attention first, then stars, then the rest, each in the given order.
-	// Temporary apps stay together whatever their state or star; a
-	// permanent app never deployed goes to its own list, star or not.
-	if names(dep) != "f,h,b,a,e" || names(tmp) != "tmp-c,tmp-d" || names(und) != "g" {
-		t.Fatalf("partition = %q %q %q", names(dep), names(tmp), names(und))
+	// Every starred app is in Starred whatever its state, attention first.
+	// Of the rest: deployed apps with attention first, temporary apps
+	// together whatever their state, never-deployed apps on their own.
+	if names(st) != "h,b,tmp-d,g" || names(dep) != "f,a,e" || names(tmp) != "tmp-c" || names(und) != "" {
+		t.Fatalf("partition = %q %q %q %q", names(st), names(dep), names(tmp), names(und))
 	}
-	if !tmp[1].ExpiresAt.Equal(exp) {
+	if !st[2].ExpiresAt.Equal(exp) {
 		t.Fatal("a starred temporary app lost its expiry")
+	}
+	if _, _, _, und := partitionApps([]appRow{{App: "g", Verdict: "notdeployed"}}); names(und) != "g" {
+		t.Fatalf("unstarred never-deployed = %q", names(und))
 	}
 	if got := names(filterApps([]appRow{{App: "shop", URL: "shop.example.com"}, {App: "blog", URL: "news.example.org"}}, appFilter("  NEWS "))); got != "blog" {
 		t.Fatalf("filter by host = %q", got)
@@ -273,26 +276,26 @@ func TestAccountHomePartitionsByViewer(t *testing.T) {
 	if summary(got) != allCounts {
 		t.Fatalf("counts = %q", summary(got))
 	}
-	if names(got.DeployedApps) != "titogo,kass" || names(got.TemporaryApps) != "tmp-a,tmp-b" || len(got.UndeployedApps) != 0 {
-		t.Fatalf("paul's lists = %q %q %q", names(got.DeployedApps), names(got.TemporaryApps), names(got.UndeployedApps))
+	if names(got.StarredApps) != "kass,tmp-a" || names(got.DeployedApps) != "titogo" || names(got.TemporaryApps) != "tmp-b" || len(got.UndeployedApps) != 0 {
+		t.Fatalf("paul's lists = %q %q %q %q", names(got.StarredApps), names(got.DeployedApps), names(got.TemporaryApps), names(got.UndeployedApps))
 	}
-	if starred(got.DeployedApps) != "kass" || starred(got.TemporaryApps) != "tmp-a" {
-		t.Fatalf("paul's stars = %q %q", starred(got.DeployedApps), starred(got.TemporaryApps))
+	if starred(got.StarredApps) != "kass,tmp-a" || starred(got.DeployedApps)+starred(got.TemporaryApps) != "" {
+		t.Fatalf("paul's stars = %q %q %q", starred(got.StarredApps), starred(got.DeployedApps), starred(got.TemporaryApps))
 	}
-	if !got.TemporaryApps[0].ExpiresAt.Equal(exp) || !got.DeployedApps[0].ExpiresAt.IsZero() {
-		t.Fatalf("expiries = %v %v", got.TemporaryApps[0].ExpiresAt, got.DeployedApps[0].ExpiresAt)
+	if !got.StarredApps[1].ExpiresAt.Equal(exp) || !got.StarredApps[0].ExpiresAt.IsZero() {
+		t.Fatalf("expiries = %v %v", got.StarredApps[1].ExpiresAt, got.StarredApps[0].ExpiresAt)
 	}
 	// The filter narrows the lists, never the counts.
 	got = lists("paul@keymail.dev", " TMP ")
-	if got.AppFilter != "tmp" || len(got.Apps) != 4 || len(got.DeployedApps) != 0 || names(got.TemporaryApps) != "tmp-a,tmp-b" || summary(got) != allCounts {
-		t.Fatalf("filtered = %q %d %q %q %q", got.AppFilter, len(got.Apps), names(got.DeployedApps), names(got.TemporaryApps), summary(got))
+	if got.AppFilter != "tmp" || len(got.Apps) != 4 || names(got.StarredApps) != "tmp-a" || len(got.DeployedApps) != 0 || names(got.TemporaryApps) != "tmp-b" || summary(got) != allCounts {
+		t.Fatalf("filtered = %q %d %q %q %q %q", got.AppFilter, len(got.Apps), names(got.StarredApps), names(got.DeployedApps), names(got.TemporaryApps), summary(got))
 	}
 	got = lists("paul@keymail.dev", "nothing-matches")
-	if len(got.DeployedApps)+len(got.TemporaryApps)+len(got.UndeployedApps) != 0 || summary(got) != allCounts {
+	if len(got.StarredApps)+len(got.DeployedApps)+len(got.TemporaryApps)+len(got.UndeployedApps) != 0 || summary(got) != allCounts {
 		t.Fatalf("no-match = %q %q", names(got.DeployedApps), summary(got))
 	}
 	got = lists("kim@keymail.dev", "")
-	if names(got.DeployedApps) != "titogo,kass" || names(got.TemporaryApps) != "tmp-a,tmp-b" || starred(got.DeployedApps)+starred(got.TemporaryApps) != "" {
+	if len(got.StarredApps) != 0 || names(got.DeployedApps) != "titogo,kass" || names(got.TemporaryApps) != "tmp-a,tmp-b" || starred(got.DeployedApps)+starred(got.TemporaryApps) != "" {
 		t.Fatalf("kim's lists = %q %q", names(got.DeployedApps), names(got.TemporaryApps))
 	}
 	// The page itself renders with all of it in place.

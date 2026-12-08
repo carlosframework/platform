@@ -189,6 +189,9 @@ func TestGettingStartedDomainAppOrder(t *testing.T) {
 			t.Errorf("live %v: got %q (live %v) want %q", c.live, got, isLive, c.want)
 		}
 	}
+	if got, isLive := gsPickApp([]appRow{{App: "draft", Verdict: "notdeployed"}}, nil); got != "draft" || isLive {
+		t.Errorf("only a never-deployed app: %q (live %v)", got, isLive)
+	}
 	if got, isLive := gsPickApp(nil, nil); got != "" || isLive {
 		t.Errorf("no apps: %q", got)
 	}

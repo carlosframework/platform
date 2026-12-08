@@ -3,10 +3,11 @@ package console
 import "strings"
 
 type appListCopy struct {
-	Deployed, Temporary, NotDeployed, NotDeployedHelp string
-	Filter, FilterPlaceholder, NoMatches              string
-	Star, Unstar, Expires, Extend                     string
-	OneDay, SevenDays, ThirtyDays, ExtensionHelp      string
+	Starred, Deployed, Temporary, NotDeployed    string
+	NotDeployedHelp                              string
+	Filter, FilterPlaceholder, NoMatches         string
+	Star, Unstar, Expires, Extend                string
+	OneDay, SevenDays, ThirtyDays, ExtensionHelp string
 	// The count line above the lists. {n} is the count; CountAttentionOne
 	// is the singular, with its number written in.
 	Summary, CountAttentionOne, CountAttentionMany string
@@ -21,6 +22,7 @@ func (c appListCopy) ExpiresBefore() string { b, _, _ := strings.Cut(c.ExpiresOn
 func (c appListCopy) ExpiresAfter() string  { _, a, _ := strings.Cut(c.ExpiresOn, "{time}"); return a }
 
 var approvedAppListCopy = appListCopy{
+	Starred:            "Starred",
 	Deployed:           "Deployed",
 	Temporary:          "Temporary apps",
 	NotDeployed:        "Not deployed yet",

@@ -182,12 +182,13 @@ func (s *Server) fillGettingStarted(ctx context.Context, p *page, acct *Account,
 }
 
 // gsPickApp is the app the domain link names: the first live app in the
-// page's order (starred, regular, temporary), else the first app, else "".
+// page's order (starred, deployed, temporary, never deployed), else the
+// first app, else "".
 // isLive says the app picked is live; the secrets link needs that.
 func gsPickApp(apps []appRow, live map[string]bool) (app string, isLive bool) {
-	starred, regular, temporary := partitionApps(apps)
+	starred, deployed, temporary, undeployed := partitionApps(apps)
 	first := ""
-	for _, rows := range [][]appRow{starred, regular, temporary} {
+	for _, rows := range [][]appRow{starred, deployed, temporary, undeployed} {
 		for _, r := range rows {
 			if live[r.App] {
 				return r.App, true

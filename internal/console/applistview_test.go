@@ -16,13 +16,14 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 	permanent := appRow{App: "permanent", URL: "permanent.example.com", Verdict: "ok", VerdictLabel: "Deployed"}
 	undeployed := appRow{App: "draft", URL: "draft.example.com", Verdict: "notdeployed", VerdictLabel: "Not deployed yet", CanaryN: 1}
 	temporary := appRow{App: "tmp-other", Verdict: "ok", ExpiresAt: expiry}
-	all := []appRow{starredTemp, permanent, attention, undeployed, temporary}
+	starredDraft := appRow{App: "starred-draft", URL: "starred-draft.example.com", Verdict: "notdeployed", VerdictLabel: "Not deployed yet", Starred: true}
+	all := []appRow{starredTemp, permanent, attention, undeployed, temporary, starredDraft}
 	c := approvedAppListCopy
-	c.Deployed, c.Temporary, c.NotDeployed = "deployed-heading", "temporary-heading", "undeployed-heading"
+	c.Starred, c.Deployed, c.Temporary, c.NotDeployed = "starred-heading", "deployed-heading", "temporary-heading", "undeployed-heading"
 	for _, owner := range []bool{false, true} {
 		p := page{Account: &Account{Name: "Example"}, Nav: "/a/example", Base: "/a/tst", CSRF: "test-csrf", Role: RoleMember,
 			Apps: all, AppListCopy: c, AppSummary: summarizeApps(all, c)}
-		p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(all)
+		p.StarredApps, p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(all)
 		if owner {
 			p.Role = RoleOwner
 		}
@@ -31,7 +32,7 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 			t.Fatal(err)
 		}
 		body := out.String()
-		if strings.Count(body, `class="app-mark"`) != 5 {
+		if strings.Count(body, `class="app-mark"`) != 6 {
 			t.Fatal("app identity marks missing from grouped lists")
 		}
 		if strings.Contains(body, `action="/a/example`) {
@@ -40,7 +41,7 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 		if !strings.Contains(body, `action="/a/tst/apps/tmp-favourite/star"`) {
 			t.Fatal("star form lacks canonical account path")
 		}
-		if strings.Count(body, `data-app-row data-app-name=`) != 5 {
+		if strings.Count(body, `data-app-row data-app-name=`) != 6 {
 			t.Fatalf("wrong row count: %d", strings.Count(body, `data-app-row data-app-name=`))
 		}
 		// The never-deployed app has no star form and no status words; it
@@ -48,8 +49,13 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 		if strings.Contains(body, `/apps/draft/star"`) {
 			t.Fatal("a never-deployed app carries a star form")
 		}
-		a, b, cc := strings.Index(body, "deployed-heading"), strings.Index(body, "temporary-heading"), strings.Index(body, "undeployed-heading")
-		if !(a >= 0 && a < b && b < cc) {
+		// A starred app sits in Starred whatever its state, with the star
+		// form that unstars it.
+		if i := strings.Index(body, `action="/a/tst/apps/starred-draft/star"`); i < 0 || !strings.Contains(body[i:i+400], `name="starred" value="false"`) {
+			t.Fatal("a starred never-deployed app cannot be unstarred")
+		}
+		s0, a, b, cc := strings.Index(body, "starred-heading"), strings.Index(body, "deployed-heading"), strings.Index(body, "temporary-heading"), strings.Index(body, "undeployed-heading")
+		if !(s0 >= 0 && s0 < a && a < b && b < cc) {
 			t.Fatal("groups out of order")
 		}
 		// Each section holds exactly its own apps, in order.
@@ -68,10 +74,13 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 			}
 			return strings.Join(n, ",")
 		}
+		if got := section("starred-heading", "deployed-heading"); got != "tmp-favourite,starred-draft" {
+			t.Fatalf("starred section = %q", got)
+		}
 		if got := section("deployed-heading", "temporary-heading"); got != "broken,permanent" {
 			t.Fatalf("deployed section = %q", got)
 		}
-		if got := section("temporary-heading", "undeployed-heading"); got != "tmp-favourite,tmp-other" {
+		if got := section("temporary-heading", "undeployed-heading"); got != "tmp-other" {
 			t.Fatalf("temporary section = %q", got)
 		}
 		if got := section("undeployed-heading", ""); got != "draft" {
@@ -88,7 +97,7 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 		if strings.Count(body, `datetime="2026-11-07T14:00:00Z"`) != 2 || !strings.Contains(body, `· expires <time`) {
 			t.Fatal("temporary expiry missing, including starred temporary app")
 		}
-		for _, want := range []string{"1 needs attention", "3 deployed", "1 not deployed", c.Summary} {
+		for _, want := range []string{"1 needs attention", "3 deployed", "2 not deployed", c.Summary} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("count line lacks %q", want)
 			}
@@ -101,6 +110,30 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 		}
 		if !strings.Contains(body, `aria-pressed="true"`) || !strings.Contains(body, `name="csrf" value="test-csrf"`) {
 			t.Fatal("star state or CSRF absent")
+		}
+	}
+}
+
+// A filter that keeps only starred apps still hides "No apps match";
+// one that keeps nothing shows it.
+func TestAppListNoMatchesCountsStarred(t *testing.T) {
+	c := approvedAppListCopy
+	for _, tc := range []struct {
+		rows   []appRow
+		hidden bool
+	}{
+		{[]appRow{{App: "fav", Verdict: "ok", Starred: true}}, true},
+		{nil, false},
+	} {
+		p := page{Account: &Account{Name: "Example"}, Nav: "/a/example", Base: "/a/tst", CSRF: "test-csrf", Role: RoleMember,
+			Apps: []appRow{{App: "fav", Verdict: "ok", Starred: true}}, AppListCopy: c}
+		p.StarredApps, p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(tc.rows)
+		var out bytes.Buffer
+		if err := templates.ExecuteTemplate(&out, "apps", p); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(out.String(), `id="app-no-matches" role="status" hidden`); got != tc.hidden {
+			t.Fatalf("rows=%d: no-matches hidden=%v, want %v", len(tc.rows), got, tc.hidden)
 		}
 	}
 }
