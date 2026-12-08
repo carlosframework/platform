@@ -126,14 +126,35 @@ func (c *holderCache) get(host string) (ref string, positive, found bool) {
 }
 
 // set names ref as host's holder for holderPositiveTTL. An empty ref sets
-// nothing.
-func (c *holderCache) set(host, ref string) {
+// nothing. It reports whether the entry was installed: putLocked refuses a
+// ref whose drained publication this cache has seen.
+func (c *holderCache) set(host, ref string) bool {
 	if ref == "" {
-		return
+		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.putLocked(host, ref, false, holderPositiveTTL)
+	return c.putLocked(host, ref, false, holderPositiveTTL) != nil
+}
+
+// learnedHolder is host's live entry when it still names ref as a holder
+// to forward to, read from memory only (#1815): not expired, not suspect
+// unless only silent (as peek answers it), and ref not drained. gen is the
+// entry's generation, for the forward's NoteForward. It does not require
+// the generation the learning put: a coalesced waiter's forward that ref
+// answered renews the entry, and ref is still the holder.
+func (c *holderCache) learnedHolder(host, ref string) (gen uint64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el := c.holders[host]
+	if el == nil || ref == "" || c.drained[ref] {
+		return 0, false
+	}
+	e := el.Value.(*holderEntry)
+	if e.ref != ref || !c.clock().Before(e.expires) || e.suspect && !e.silent {
+		return 0, false
+	}
+	return e.gen, true
 }
 
 // setNegative remembers for holderNegativeTTL that host is not held

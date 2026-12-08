@@ -434,7 +434,7 @@ func TestUnreachableKeepsNewerNews(t *testing.T) {
 	}
 	s.a.holders.setNegative(s.rt.Host)
 	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardUnreachable, Ref: "b"})
-	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); d != (edge.ForwardDecision{}) {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); d != (edge.ForwardDecision{Wakes: true}) {
 		t.Fatalf("an old forward to b failed after a read found no holder: %+v, want served here", d)
 	}
 }

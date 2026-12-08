@@ -2690,14 +2690,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// route this box serves, right before the front forward and every
 	// per-request step below. A host that is not moving here goes on as
 	// today, carrying its admission ticket while it is in this handler.
+	var answered bool
 	if up.route.HA && up.hibernating {
-		var answered bool
 		if r, answered = e.moveGate(w, r, host, up.route, true, up.regional == regionalNone && !isDoor && !fromTunnel(r.Context()) && !pinned); answered {
 			return
 		}
 		defer ReleaseMoveTicket(r)
 	}
-	if e.frontForwardHA(w, r, host, up, hopped, isDoor) {
+	if r, answered = e.frontForwardHA(w, r, host, up, hopped, isDoor); answered {
 		return
 	}
 	if movePauseHook != nil && up.route.HA {
@@ -2941,25 +2941,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.guard = e.newGuardState(up.route)
 			out.guard.acct, out.guard.app = release.RouteAccount(up.route), up.route.App
 		}
-		defer func() {
-			// An acknowledged home fill is billed by the far edge that
-			// delivers it (assetcatch.go); every other observer below
-			// still sees it.
-			if m := e.usageMeter.Load(); m != nil && !out.unbilled {
-				m.Record(up.route, up.route.Host, 1, bytes, hopped)
-			}
-			if ob.status >= 500 && !out.answered {
-				e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)
-			}
-			e.observeAnalytics(up.route, r, ob, bytes)
-			e.observeRecords(up.route, up.viaTunnel, r, ob, out)
-			// Protection counts follow the records: one per request the
-			// guard ran for, beside the call that files its Match. Not
-			// under !out.unbilled: an acknowledged home fill is checked
-			// and recorded here, so it is counted here too.
-			e.observeGuardCount(up.route, out)
-			e.noteBurst(up.route, r, ob.status, out)
-		}()
+		// Late-bound: up and r as they are when the request ends.
+		defer func() { e.observeServed(up, r, ob, out, hopped) }()
 	}
 
 	// The hard and probe checks (internal/edgeguard; edge protection spec
@@ -3295,6 +3278,35 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	up.proxy.ServeHTTP(assetInformationalScrub{w}, r)
 }
 
+// observeServed is ServeHTTP's observer for a request it answered: the
+// usage meter, the edge error, analytics, request records, the guard count
+// and the probe-burst note, each once, when the request is done (a defer,
+// so a panic through the handler is observed too). A request the activator
+// relayed to its holder (#1815, out.relayed) is none of this box's: the
+// holder observes the request it served, so nothing is done here.
+func (e *Edge) observeServed(up upstream, r *http.Request, ob *countingWriter, out *outcome, hopped bool) {
+	if out.relayed {
+		return
+	}
+	bytes := *ob.n
+	// An acknowledged home fill is billed by the far edge that delivers it
+	// (assetcatch.go); every other observer below still sees it.
+	if m := e.usageMeter.Load(); m != nil && !out.unbilled {
+		m.Record(up.route, up.route.Host, 1, bytes, hopped)
+	}
+	if ob.status >= 500 && !out.answered {
+		e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)
+	}
+	e.observeAnalytics(up.route, r, ob, bytes)
+	e.observeRecords(up.route, up.viaTunnel, r, ob, out)
+	// Protection counts follow the records: one per request the guard ran
+	// for, beside the call that files its Match. Not under !out.unbilled:
+	// an acknowledged home fill is checked and recorded here, so it is
+	// counted here too.
+	e.observeGuardCount(up.route, out)
+	e.noteBurst(up.route, r, ob.status, out)
+}
+
 // isUpgradeRequest reports whether r is a protocol-upgrade request (e.g. a
 // WebSocket handshake) per the Connection header's token list (RFC 7230
 // §6.7: comma-separated, case-insensitive — "Upgrade", "keep-alive, Upgrade",
@@ -3492,6 +3504,11 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		return
 	}
 	if rec.status < 200 || rec.status >= 300 {
+		return
+	}
+	// Another box's answer, relayed after this box's wake met its lease
+	// (#1815): that box served it, and stores it if it may.
+	if o := outcomeFrom(rec.request); o != nil && o.relayed {
 		return
 	}
 	cc := joinHeader(rec.Header(), "Cache-Control")

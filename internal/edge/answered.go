@@ -45,6 +45,12 @@ type outcome struct {
 	// markUnbilled): the far edge meters what it delivers, so the observer
 	// defer skips the usage meter for it and only for it.
 	unbilled bool
+	// relayed is set when the activator hands the request to the host's
+	// holder after its wake here met that box's lease
+	// (ForwardToLearnedHolder, #1815), from the moment the forward may
+	// commit. The answer is the holder's: this box neither meters, files,
+	// observes, records nor stores it (observeServed, maybeStore).
+	relayed bool
 	// guard is set when the hard and probe checks run for this request
 	// (guard.go), and holds their verdict once one matched. nil means the
 	// guard is off for it: a door caller, a request a tunnel delivered (the

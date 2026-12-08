@@ -1249,20 +1249,6 @@ var wakeWaitBound = 30 * time.Second
 // can fail the wake inside the extension window.
 var wakeBoundExtended func()
 
-// errLeaseHeld: the per-host lease is held elsewhere. On one box this means a
-// previous incarnation hasn't released (crashed agent; lease expires within
-// ~lease.LeaseTTL) — the edge answers 503 with Retry-After.
-type errLeaseHeld struct {
-	holder     string
-	retryAfter time.Duration
-	// gen is the held lock's generation, when the HA acquire read it.
-	gen int64
-}
-
-func (e *errLeaseHeld) Error() string {
-	return fmt.Sprintf("instance lease held by %q (retry in %s)", e.holder, e.retryAfter)
-}
-
 // errConfigRefused: this box cannot provide the instance's sealed config
 // (no key, the wrong key, or it could not tell), so it will not take the
 // lease (amadan #213). The condition outlives one request and a keyed
@@ -7017,7 +7003,13 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 
 	release, err := a.begin(r.Context(), rt, stamp, r)
 	if err != nil {
-		return a.serveWakeErrorBeforeApp(w, r, rt, err)
+		// A wake that met a live holder's lease hands it there (#1815).
+		var answered bool
+		if release, answered, err = a.beginAfterLearned(w, r, rt, stamp, err); answered {
+			return true
+		} else if err != nil {
+			return a.serveWakeErrorBeforeApp(w, r, rt, err)
+		}
 	}
 	defer release()
 	// A move of the host ends it early if its response is a stream

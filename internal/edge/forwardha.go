@@ -76,6 +76,12 @@ type ForwardDecision struct {
 	// Gen is the activator's token for this forward, handed back in
 	// ForwardResult.
 	Gen uint64
+	// Wakes is set on a decision to serve here when serving starts a wake
+	// or joins one under way, rather than finding the host awake. Only such
+	// a wake can meet another box's lease, and only then does the edge
+	// keep a copy of the request for the holder the activator learns
+	// (ForwardToLearnedHolder, #1815).
+	Wakes bool
 }
 
 // ForwardOutcome describes a forward's result or an in-flight observation.
@@ -178,16 +184,21 @@ var errForwardDialQueued = errors.New("waited out the deadline behind another di
 // A refusal is answered here as an unreachable forward is, and nothing is
 // dialled or noted. Otherwise the request is forwarded, the activator is told
 // how it went, and it is answered unless the box was not in view.
-func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host string, up upstream, hopped, isDoor bool) bool {
+//
+// The request it returns is the one to serve here. When the activator said
+// to serve here by waking (Wakes), it carries a copy of the request as it
+// is now, for the holder the wake may learn (keepForLearnedHolder); every
+// other answer returns r as it came.
+func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host string, up upstream, hopped, isDoor bool) (*http.Request, bool) {
 	if hopped || isDoor || hopVerified(r.Context()) || fromTunnel(r.Context()) || linkedRequest(r.Context()) {
-		return false
+		return r, false
 	}
 	if !up.route.HA || !up.hibernating || up.regional != regionalNone {
-		return false
+		return r, false
 	}
 	fw, ok := e.act.(HAForwarder)
 	if !ok {
-		return false
+		return r, false
 	}
 	snapshot := func() boxchoice.WakeSnapshot {
 		m := e.homes.Load()
@@ -197,7 +208,8 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		return m.wakeSnapshot(up.route, time.Now())
 	}
 	var d ForwardDecision
-	if markedRequest(r) && up.route.Hibernate {
+	marked := markedRequest(r) && up.route.Hibernate
+	if marked {
 		// A marked request to a hibernating HA route (edge-held streams
 		// T6 review finding 4) is routed from memory only: the hold path
 		// reads no bucket. One that is not a held-stream request is left to
@@ -207,7 +219,7 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		// browser comes back once the cache has learned the holder from
 		// other traffic.
 		if !isHeldStreamRequest(r) {
-			return false
+			return r, false
 		}
 		mem, ok := fw.(HAForwarderFromMemory)
 		if ok {
@@ -215,37 +227,54 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		}
 		if !ok {
 			e.answerHeldRetry(w)
-			return true
+			return r, true
 		}
 	} else {
 		d = fw.ForwardTarget(r.Context(), up.route, snapshot)
 	}
 	if d.Unavailable {
 		HAUnavailableResponse(w, r)
-		return true
+		return r, true
 	}
 	if d.Refuse {
 		answerHolderUnreachable(w, r)
-		return true
+		return r, true
 	}
+	// A marked request is never kept for a learned holder: it is routed
+	// from memory only, and its hold path is its own.
 	if d.Ref == "" {
-		return false
+		if d.Wakes && !marked {
+			r = keepForLearnedHolder(e, r, host, up.route, fw)
+		}
+		return r, false
 	}
+	// The attempt counter rides the request from here, so the request that
+	// goes on to the local path carries what it has spent (I4).
+	r = withForwardAttempts(r)
 	res, here := e.forwardHAFollow(w, r, host, up.route, fw, d)
 	if here && e.localPoolEligible(up.route) {
 		// A handover answer named this box: served here, through the
-		// ordinary local path, which spends no attempt.
-		return false
+		// ordinary local path, which spends no attempt. Nothing is kept:
+		// this request has had its forward (I4).
+		return r, false
 	}
 	if res.Outcome == ForwardNotInView && !e.localPoolEligible(up.route) {
 		HAUnavailableResponse(w, r)
-		return true
+		return r, true
 	}
 	if res.Outcome == ForwardNotInView && d.Kind == Placement {
 		answerHolderUnreachable(w, r)
-		return true
+		return r, true
 	}
-	return res.Outcome != ForwardNotInView
+	if res.Outcome == ForwardNotInView && !here && !marked && forwardAttemptsSpent(r) == 0 {
+		// The box named was not in view, so nothing was sent and the
+		// request has spent no attempt: served here by waking, and kept for
+		// the holder that wake may learn (#1815), as a miss is. A request
+		// that did spend one (a handover whose box left the view before the
+		// second attempt) is not kept: its late forward would need a third.
+		return keepForLearnedHolder(e, r, host, up.route, fw), false
+	}
+	return r, res.Outcome != ForwardNotInView
 }
 
 // forwardHAAndNote is forwardHAFollow for a caller that cannot serve here:
