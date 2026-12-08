@@ -87,6 +87,11 @@ type policyPutReq struct {
 	EgressAllow *[]string      `json:"egress_allow"`
 	DefaultSize *string        `json:"default_size"`
 	Size        *policySizeReq `json:"size"`
+	// clearedStale is set by applyPolicyChange, never decoded: the PUT
+	// clears an override whose instance has since been recreated (its
+	// record's CreatedAt differs), so the clear changes no effective size
+	// (policyClearedOverrideChecks, #892).
+	clearedStale bool
 }
 
 type policySizeReq struct {
@@ -107,9 +112,11 @@ type policyReply struct {
 	// Committed (PUT only) is each box's committed figure after a size
 	// change (policysize.go): information, never a gate.
 	Committed []sizeCommittedBox `json:"committed,omitempty"`
-	// Warnings (PUT only) is PS-2-C03 for each fleet box whose sizes may
-	// add up to more than its budget after a fleet size change
-	// (fleetSizeWarnings, #892 S2 P8): information, never a gate.
+	// Warnings is information, never a gate: on a PUT, PS-2-C03 for each
+	// fleet box whose sizes may add up to more than its budget after a
+	// fleet size change (fleetSizeWarnings, #892 S2 P8); on the GET and
+	// every PUT, PS-2-C18 for each instance already too big to deploy
+	// beside itself at the app's copies (fleetOverlapWarnings, #892).
 	Warnings []string `json:"warnings,omitempty"`
 }
 
@@ -436,7 +443,8 @@ func (s *Server) handleAPIPolicyGet(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("ETag", etag)
 	writeJSON(w, http.StatusOK, policyReply{Policy: base, ETag: etag, NotChecked: []string{},
-		Stale: s.staleOverrides(ctx, acct, app, base), EgressConflicts: policyEgressConflicts(base, s.egressConflicts())})
+		Stale: s.staleOverrides(ctx, acct, app, base), EgressConflicts: policyEgressConflicts(base, s.egressConflicts()),
+		Warnings: s.fleetOverlapWarnings(ctx, acct, app, base)})
 }
 
 // policyEgressConflicts is p's allowed addresses that are in the report's
@@ -533,7 +541,7 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusPreconditionFailed, policyChangedMsg)
 		return
 	}
-	pol, status, msg := s.applyPolicyChange(ctx, acct, app, old, req)
+	pol, status, msg := s.applyPolicyChange(ctx, acct, app, old, &req)
 	if status != 0 {
 		jsonError(w, status, msg)
 		return
@@ -546,8 +554,13 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	// barrier through the publication, so a system publication below the
 	// floor and this size never both pass. LOCK ORDER: after this app's
 	// name lock (above), as the copies and place doors take it.
+	// It is released once the publication is done (final review finding
+	// 2), before the reply's warnings are read: a slow report must not
+	// hold every other floor operation.
+	unlockFloor := func() {}
 	if policyChecksFleetSize(old, pol, req) {
-		defer s.lockFleetSizes()()
+		unlockFloor = sync.OnceFunc(s.lockFleetSizes())
+		defer unlockFloor()
 	}
 	committed, warnings, ref := s.policySizeCheck(ctx, acct, app, old, pol, req)
 	if ref != nil {
@@ -615,9 +628,10 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 		// Recorded and published; only the mutation's own close failed.
 		s.policyLogf("console: app policy %s/%s: after the write: %v", acct.Sqid, app, err)
 	}
+	unlockFloor()
 	reply.NotChecked = notChecked
 	reply.Committed = committed
-	reply.Warnings = warnings
+	reply.Warnings = append(warnings, s.fleetOverlapPutWarnings(r.Context(), acct, app, pol)...)
 	w.Header().Set("ETag", reply.ETag)
 	writeJSON(w, http.StatusOK, reply)
 }
@@ -1095,7 +1109,7 @@ func (s *Server) policyOtherIncarnation(acct *Account, app string, row AppPolicy
 // its instance record's CreatedAt, and every other override whose instance is
 // gone or was recreated dropped, so no member door ever writes the object. A
 // non-zero status refuses with msg.
-func (s *Server) applyPolicyChange(ctx context.Context, acct *Account, app string, base apppolicy.Policy, req policyPutReq) (apppolicy.Policy, int, string) {
+func (s *Server) applyPolicyChange(ctx context.Context, acct *Account, app string, base apppolicy.Policy, req *policyPutReq) (apppolicy.Policy, int, string) {
 	if base.Demo != nil || base.EgressMode != "" {
 		return base, http.StatusForbidden, demoCopy["DEMO-POLICY"]
 	}
@@ -1138,6 +1152,8 @@ func (s *Server) applyPolicyChange(ctx context.Context, acct *Account, app strin
 			return p, http.StatusBadGateway, policyReadFailedMsg
 		}
 		if v == policySizeValueDefault {
+			o, had := p.Sizes[host]
+			req.clearedStale = had && !o.CreatedAt.Equal(rec.CreatedAt)
 			delete(p.Sizes, host)
 		} else {
 			if p.Sizes == nil {

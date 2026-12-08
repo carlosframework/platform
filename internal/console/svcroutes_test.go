@@ -78,6 +78,11 @@ import (
 // credential must no more raise its own sending cap than rewrite the
 // manifest it runs under.
 //
+// /inference/enable and /inference/disable (inference plan 4 Task 8, R5) are
+// MINT doors: enable mints an app key that spends the account's money,
+// sealed into the app's config, and disable retires it. A credential must
+// not mint or retire a spending credential, so both are a person's acts.
+//
 // systemDoors is the `carlos system` family (apisystem.go), and it is the
 // widest subject of the four: the PLATFORM's own binary on every box in the
 // deployment. A credential reaching one of these could point the whole fleet
@@ -93,7 +98,7 @@ import (
 // TestCustomerCredentialNeverReachesPersonOrMintDoors: what it mints reaches
 // none of these doors, nor itself.
 var (
-	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials", "/api/cli/shares/"}
+	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials", "/api/cli/shares/", "/inference/enable", "/inference/disable"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
 	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/push/pause", "/build-probe", "/{app}/swap", "/{app}/policy", "/{app}/interactive"}
 	systemDoors = []string{"/api/cli/system/"}
@@ -143,6 +148,24 @@ var closedDoors = []string{
 	// The lifetimes cutover (self-serve moves plan 1): deployment-wide and
 	// operator-only. It closes the console to legacy record work.
 	"POST /api/cli/system/lifetimes/cutover",
+	// The inference operator doors (inference plan 4 Task 6): credits, the
+	// credit wait, aliases and prices. Deployment-wide money and model
+	// settings, a system operator's (a person's) acts.
+	"POST /api/cli/system/inference/credits",
+	"GET /api/cli/system/inference/credits/{id}",
+	"PUT /api/cli/system/inference/aliases/{name}",
+	"PUT /api/cli/system/inference/prices/{alias}",
+	// carlos inference authority recover (inference plan 4 Task 7): retires
+	// every app key after a console restore, an operator's act.
+	"POST /api/cli/system/inference/authority/recover",
+	// The inference customer doors (inference plan 4 Task 8): enable mints
+	// and disable retires an app key that spends the account's money, a
+	// person's act (R5); account status and models read the account's own
+	// money. App status is not here: it keeps the relay's Allow(Admin).
+	"POST /api/cli/apps/{account}/{app}/inference/enable",
+	"POST /api/cli/apps/{account}/{app}/inference/disable",
+	"GET /api/cli/accounts/{account}/inference",
+	"GET /api/cli/accounts/{account}/inference/models",
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3 (the one exception and its limits:
 	// AGENTS.md, "Rules this repo has paid for").
@@ -615,6 +638,22 @@ var domainCertDoors = []string{
 	"DELETE /api/cli/apps/{account}/{app}/domains/{host}/cert",
 }
 
+// inferenceClosedDoors are closed doors (in closedDoors) that a host-claim
+// console does not register: inference is off there (R16, preflight F7).
+// Task 7 added recover; Task 8 its four person-only customer doors (app
+// status is not closed, and its gate is read from its declaration).
+var inferenceClosedDoors = []string{
+	"POST /api/cli/system/inference/credits",
+	"GET /api/cli/system/inference/credits/{id}",
+	"PUT /api/cli/system/inference/aliases/{name}",
+	"PUT /api/cli/system/inference/prices/{alias}",
+	"POST /api/cli/system/inference/authority/recover",
+	"POST /api/cli/apps/{account}/{app}/inference/enable",
+	"POST /api/cli/apps/{account}/{app}/inference/disable",
+	"GET /api/cli/accounts/{account}/inference",
+	"GET /api/cli/accounts/{account}/inference/models",
+}
+
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
 // /api/cli/ half. A door declared plain would not appear in cliRoles at
 // all (and the scan refuses it); a door declared with an accidental empty Set
@@ -686,6 +725,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 		{demoOperatorDoors, "gateNoHostClaim"},
 		{domainBuyDoors, "gateNoHostClaim"},
 		{domainCertDoors, "gateNoHostClaim"},
+		{inferenceClosedDoors, "gateNoHostClaim"},
 	} {
 		for _, pattern := range c.doors {
 			g, ok := cliGate[pattern]
@@ -740,7 +780,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 			if tc.hostClaim {
 				wantClosed = append(wantClosed, hostClaimDoors...)
 				wantClosed = slices.DeleteFunc(wantClosed, func(d string) bool {
-					return slices.Contains(domainBuyDoors, d) || slices.Contains(domainCertDoors, d) || slices.Contains(interactiveApprovalDoors, d)
+					return slices.Contains(domainBuyDoors, d) || slices.Contains(domainCertDoors, d) || slices.Contains(interactiveApprovalDoors, d) || slices.Contains(inferenceClosedDoors, d)
 				})
 			}
 			if roles {
@@ -1953,6 +1993,7 @@ func walkClosedDoors(t *testing.T, fx *consoleFixture, tok string) {
 			"{level}", "0",
 			"{span}", "1-1",
 			"{version}", "v1",
+			"{alias}", "fast",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -1976,8 +2017,8 @@ func walkClosedDoors(t *testing.T, fx *consoleFixture, tok string) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 133 {
-		t.Errorf("walked %d closed doors, want all %d (and 133 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, the managed confirm-gone door, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, nine fleets (with the managed box and fleet remove doors), the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, push pause, the build probe, the swap policy, the copy count, the interactive setting and its read, two interactive approval poll doors, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, the canary retire (#1634), two release authorize doors, the two unbound-record doors (#1684), four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), and the claimed source door)",
+	if seen != len(closedDoors) || seen != 142 {
+		t.Errorf("walked %d closed doors, want all %d (and 142 today: three domain purchase doors, two domain transfer doors, the account's domains list, four saved-contact doors, the domain point door, the transfer resolve door, two managed admission doors, the fleet show door, two managed configuration doors, the managed confirm-gone door, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, nine fleets (with the managed box and fleet remove doors), the instance label door, the fleet secrets key door, the two person link doors (list and unlink), the share mint, the operator's share stop, the six home link doors, four services, two email credentials, email pause, push pause, the build probe, the swap policy, the copy count, the interactive setting and its read, two interactive approval poll doors, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, eleven system doors, three deployment-wide antivirus, the PDF status door, the media status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, the canary retire (#1634), two release authorize doors, the two unbound-record doors (#1684), four store-entitlement doors, the store versioning setter, two account plan doors, three platform grant doors, two billing problem doors, the billing revenue and payments doors, the billing house door, three account subdomain doors, the subdomain inventory, the two certificate import doors (#1429), the two platform update hold doors (#1442), the five inference operator doors (credit, credit wait, alias set, price set, authority recover), the four inference customer doors (enable, disable, account status, models), and the claimed source door)",
 			seen, len(closedDoors))
 	}
 }

@@ -19,7 +19,7 @@ WatchdogTimestampMonotonic=0
 RootDirectoryStartOnly=no
 RemainAfterExit=no
 GuessMainPID=yes
-MainPID=1138
+MainPID=1119
 ControlPID=0
 FileDescriptorStoreMax=0
 NFileDescriptorStore=0
@@ -34,35 +34,35 @@ GID=0
 NRestarts=0
 OOMPolicy=kill
 ReloadSignal=1
-ExecMainStartTimestamp=Sun 2026-11-29 21:26:01 UTC
-ExecMainStartTimestampMonotonic=42335318
+ExecMainStartTimestamp=Tue 2026-12-01 14:33:12 UTC
+ExecMainStartTimestampMonotonic=35632102
 ExecMainExitTimestampMonotonic=0
-ExecMainHandoffTimestamp=Sun 2026-11-29 21:26:01 UTC
-ExecMainHandoffTimestampMonotonic=42447824
-ExecMainPID=1138
+ExecMainHandoffTimestamp=Tue 2026-12-01 14:33:12 UTC
+ExecMainHandoffTimestampMonotonic=35687689
+ExecMainPID=1119
 ExecMainCode=0
 ExecMainStatus=0
-ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; ignore_errors=yes ; start_time=[Sun 2026-11-29 21:26:01 UTC] ; stop_time=[Sun 2026-11-29 21:26:01 UTC] ; pid=1132 ; code=exited ; status=0 }
-ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; flags=ignore-failure ; start_time=[Sun 2026-11-29 21:26:01 UTC] ; stop_time=[Sun 2026-11-29 21:26:01 UTC] ; pid=1132 ; code=exited ; status=0 }
-ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe ; ignore_errors=no ; start_time=[Sun 2026-11-29 21:26:01 UTC] ; stop_time=[n/a] ; pid=1138 ; code=(null) ; status=0/0 }
-ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe ; flags= ; start_time=[Sun 2026-11-29 21:26:01 UTC] ; stop_time=[n/a] ; pid=1138 ; code=(null) ; status=0/0 }
+ExecStartPre={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; ignore_errors=yes ; start_time=[Tue 2026-12-01 14:33:12 UTC] ; stop_time=[Tue 2026-12-01 14:33:12 UTC] ; pid=1113 ; code=exited ; status=0 }
+ExecStartPreEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; flags=ignore-failure ; start_time=[Tue 2026-12-01 14:33:12 UTC] ; stop_time=[Tue 2026-12-01 14:33:12 UTC] ; pid=1113 ; code=exited ; status=0 }
+ExecStart={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe ; ignore_errors=no ; start_time=[Tue 2026-12-01 14:33:12 UTC] ; stop_time=[n/a] ; pid=1119 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --bundle /run/carlos-control/oci/probe probe ; flags= ; start_time=[Tue 2026-12-01 14:33:12 UTC] ; stop_time=[n/a] ; pid=1119 ; code=(null) ; status=0/0 }
 ExecStop={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe kill probe TERM ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 ExecStopEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe kill probe TERM ; flags=ignore-failure ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 ExecStopPost={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 ExecStopPostEx={ path=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc ; argv[]=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/probe delete -force probe ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 Slice=carlos-instances.slice
 ControlGroup=/carlos.slice/carlos-instances.slice/carlos-instance-gvisor-probe.service
-ControlGroupId=3181
-MemoryCurrent=10747904
-MemoryPeak=10964992
+ControlGroupId=3101
+MemoryCurrent=4919296
+MemoryPeak=5226496
 MemorySwapCurrent=0
 MemorySwapPeak=0
 MemoryZSwapCurrent=[not set]
-MemoryAvailable=261042988
+MemoryAvailable=266871596
 EffectiveMemoryMax=301989888
 EffectiveMemoryHigh=271790892
-CPUUsageNSec=110425000
-TasksCurrent=9
+CPUUsageNSec=99950000
+TasksCurrent=4
 EffectiveTasksMax=320
 IPIngressBytes=[no data]
 IPIngressPackets=[no data]
@@ -183,7 +183,7 @@ DynamicUser=no
 SetLoginEnvironment=yes
 RemoveIPC=no
 ReadWritePaths=/run/carlos-runsc/probe /data/instances/_probe /run/carlos/instances/_probe
-InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
+InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/carlos-inference -/etc/shadow -/etc/gshadow -/etc/ssh
 PrivateTmp=yes
 PrivateTmpEx=connected
 PrivateDevices=no
@@ -242,11 +242,11 @@ SendSIGHUP=no
 WatchdogSignal=6
 Id=carlos-instance-gvisor-probe.service
 Names=carlos-instance-gvisor-probe.service
-Requires=data-instances.mount run-carlos-instances.mount carlos-instances.slice sysinit.target
+Requires=carlos-instances.slice data-instances.mount sysinit.target run-carlos-instances.mount
 Wants=-.mount tmp.mount
 Conflicts=shutdown.target
 Before=shutdown.target
-After=basic.target systemd-journald.socket carlos-instances.slice data-instances.mount tmp.mount -.mount run-carlos-instances.mount sysinit.target systemd-tmpfiles-setup.service
+After=sysinit.target run-carlos-instances.mount carlos-instances.slice tmp.mount -.mount systemd-tmpfiles-setup.service data-instances.mount basic.target systemd-journald.socket
 WantsMountsFor=/tmp /var/tmp
 Description=carlos gVisor instance probe
 LoadState=loaded
@@ -257,12 +257,12 @@ FragmentPath=/run/systemd/system/carlos-instance-gvisor-probe.service
 DropInPaths=/run/systemd/system/carlos-instance-gvisor-probe.service.d/50-carlos-gvisor.conf
 UnitFileState=static
 UnitFilePreset=enabled
-StateChangeTimestamp=Sun 2026-11-29 21:26:01 UTC
-StateChangeTimestampMonotonic=42448781
-InactiveExitTimestamp=Sun 2026-11-29 21:26:01 UTC
-InactiveExitTimestampMonotonic=42284104
-ActiveEnterTimestamp=Sun 2026-11-29 21:26:01 UTC
-ActiveEnterTimestampMonotonic=42448781
+StateChangeTimestamp=Tue 2026-12-01 14:33:12 UTC
+StateChangeTimestampMonotonic=35688332
+InactiveExitTimestamp=Tue 2026-12-01 14:33:12 UTC
+InactiveExitTimestampMonotonic=35545696
+ActiveEnterTimestamp=Tue 2026-12-01 14:33:12 UTC
+ActiveEnterTimestampMonotonic=35688332
 ActiveExitTimestampMonotonic=0
 InactiveEnterTimestampMonotonic=0
 CanStart=yes
@@ -286,10 +286,10 @@ JobRunningTimeoutUSec=infinity
 JobTimeoutAction=none
 ConditionResult=yes
 AssertResult=yes
-ConditionTimestamp=Sun 2026-11-29 21:26:01 UTC
-ConditionTimestampMonotonic=42281777
-AssertTimestamp=Sun 2026-11-29 21:26:01 UTC
-AssertTimestampMonotonic=42281778
+ConditionTimestamp=Tue 2026-12-01 14:33:12 UTC
+ConditionTimestampMonotonic=35543645
+AssertTimestamp=Tue 2026-12-01 14:33:12 UTC
+AssertTimestampMonotonic=35543647
 Transient=no
 Perpetual=no
 StartLimitIntervalUSec=10s
@@ -297,6 +297,6 @@ StartLimitBurst=5
 StartLimitAction=none
 FailureAction=none
 SuccessAction=none
-InvocationID=5917ea18939544288518f3ebb6690cc5
+InvocationID=e2b993df8eca48d6a81aff233803733f
 CollectMode=inactive
 DebugInvocation=no

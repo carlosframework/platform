@@ -246,6 +246,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"door_key_revisions":    {Account: "account_id", App: "app", PurgeMonotone: "revision"},
 	"app_policy_revisions":  {Account: "account_id", App: "app"}, // apppolicy_store.go; the purge never writes it (revisions only rise)
 	"plan_lapse_items":      {Account: "account_id", App: "app"},
+	"inference_apps":        {Account: "account_id", App: "app"}, // inference_store.go, keyed by app lifetime; plan_lapse_items' shape (preflight F18); inference is off on a host-claim console, so nothing writes it there
 	"pending_changes":       {Account: "account_id", App: "app"},
 	"domain_purchases":      {Account: "account_id", App: "app", FreeWhenNoApp: true}, // "Not yet" purchases carry app ''
 	"pending_confirms":      {Account: "account_id", App: "app", Via: &claimSQLVia{Parent: "pending_changes", ChildCol: "change_id", ParentCol: "id"}},
@@ -358,6 +359,13 @@ var claimSQLTables = map[string]claimSQLTable{
 	// there writes them, and the app-removal deletes match no rows.
 	"alert_copy_listings": {Sqid: "account", App: "app", Refuse: "app alerts require claims mode off: the alert engine does not run on a host-claim console"},
 	"alert_app_rules":     {Sqid: "account", App: "app", Refuse: "app alerts require claims mode off: the alert engine does not run on a host-claim console"},
+
+	// Platform inference's deployment-wide tables (inference_store.go).
+	"inference_aliases":  {NonApp: "the model names the inference gateway offers and the vendor models they map to; deployment-wide, names no account and no app"},
+	"inference_prices":   {NonApp: "inference sell prices per model alias and currency, and the vendor's cost; deployment-wide, names no account and no app"},
+	"inference_credits":  {NonApp: "operator credits to an account's inference balance, one entry per random id, keyed by account sqid; names no app"},
+	"inference_accounts": {NonApp: "an account's inference currency, fixed by its first credit, keyed by account sqid; names no app"},
+	"inference_publish":  {NonApp: "the console's one inference publication record (revision, hashes, behind and recover times, the publish obligation); names no account and no app"},
 
 	// The launch sponsorship rule (plansponsor.go).
 	"plan_launch_sponsorship": {NonApp: "the launch sponsorship rule the console started with (cutoff, plan, sponsored limits); one row, names no app"},

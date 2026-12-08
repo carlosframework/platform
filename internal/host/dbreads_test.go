@@ -124,7 +124,7 @@ func TestDBReadUnitsCarryTheSandbox(t *testing.T) {
 		"DynamicUser=yes", "PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX",
 		"TemporaryFileSystem=/data:ro /var/lib:ro /opt/carlos:ro /run/carlos:ro",
 		"BindReadOnlyPaths=/opt/carlos/carlos",
-		"InaccessiblePaths=/etc/carlos -/run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer -/run/carlos-pusher -/etc/carlos-pusher",
+		"InaccessiblePaths=/etc/carlos -/run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer -/run/carlos-pusher -/etc/carlos-pusher -/etc/carlos-inference -/var/lib/carlos-inference -/run/carlos-inference",
 		"PrivateTmp=yes", "MemoryMax=512M", "CPUQuota=100%", "TasksMax=16",
 		"LimitFSIZE=2147483648", "RuntimeMaxSec=20min",
 		"SystemCallFilter=@system-service", "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectProc=invisible",

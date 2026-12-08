@@ -46,7 +46,10 @@ useDefault = true
 # two: the fake AWS secret its managed-boot tests write and read back
 # (SECRETsentinel..., a sentinel, not a key), and the census test's pinned
 # sha256 digest of Reconcile's record-key site, which names source bytes
-# and authenticates nothing. Test files only: the same
+# and authenticates nothing. The inference app-key tests add one: the
+# fake key secret in creds_test.go (goodSecret), counting runs of letters
+# and digits (abcdefghij ABCDEFGHIJ 0123456789) in the 43-character
+# shape a real secret has. Test files only: the same
 # value in production code is still found.
 [[allowlists]]
 description = "fake credentials in tests"
@@ -82,6 +85,7 @@ regexes = [
   '''^9b2cf535f27731c974343645a3985328-12$''',
   '''^SECRETsentinelSECRETsentinel0123456789ab$''',
   '''^5937e6f269b3624196cfe5a9341c43c8027d65ccff13bae45d70c271a3133e9c$''',
+  '''^abcdefghijABCDEFGHIJ0123456789_-abcdefghij$''',
 ]
 
 # The media endpoint drill's Python test fakes ECR's authorization token:
@@ -167,3 +171,13 @@ targetRules = ["vault-service-token"]
 condition = "AND"
 paths = ['''^third_party/litestream/store\.go$''']
 regexes = ['''^s\.L0RetentionCheckInterval$''']
+
+# The config-ack inference tests' fake app key prefix: the cik1 shape with
+# made-up account, app and generation (its secret half is the literal
+# S3cr3t... beside it). That file and that value only.
+[[allowlists]]
+description = "config-ack inference test's fake cik1 key prefix"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^internal/appconfig/configack_inference_test\.go$''']
+regexes = ['''^cik1\.abc\.meet\.0123456789abcdef\.$''']

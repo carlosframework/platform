@@ -79,6 +79,10 @@ type doorRefusal struct {
 	// it; the generic writers answer Msg alone.
 	Code                 string
 	haCapacityRetryAfter int
+	// cause is the error behind the refusal, when a caller needs more than
+	// Msg: policyWriter's *lease.HeldError, which inference's doors answer
+	// in their own words (inferenceLeaseRefusal). No writer answers it.
+	cause error
 }
 
 // attachResult is what the doors report back. FirstRoute distinguishes the

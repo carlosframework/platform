@@ -307,8 +307,9 @@ anything.
   fatal. It needs `vuln.go.dev` and the module proxy; `.amadan/README.md`
   has the details.
 - `70-race` runs `make race`: `internal/edge`, `internal/activator`,
-  `internal/rootaws`, `internal/systemd` and `internal/host`'s tests named for a loop or a
-  lease, under `-race`, sharded by `.amadan/test-gate.sh` (`GATE_RACE=1`,
+  `internal/rootaws`, `internal/systemd`, `internal/inference` (gates,
+  pumps and the queue are real concurrency) and `internal/host`'s tests
+  named for a loop or a lease, under `-race`, sharded by `.amadan/test-gate.sh` (`GATE_RACE=1`,
   `RACE_SPLIT`, `RACE_ONLY`, `RACE_SKIP`). It needs cgo and a C compiler. A test
   in edge, activator or host that reads the standard log uses its
   package's `captureLog` (a locked buffer; host also has
@@ -610,11 +611,11 @@ unchanged.
   comparison spelled `"ETag"` matches nothing. Ordering is load-bearing too:
   recorder ABOVE the compressor (cache stores identity), usage counter BELOW it
   (tenants are billed for wire bytes), wrap site AFTER the upgrade branch.
-- **A credential never mints a credential, with one exception.** The
+- **A credential never mints a credential, with two exceptions.** The
   services, instance-token, door-key and email-credential doors are closed to
   every role (`closedDoors`, `mintDoors` in
   `internal/console/svcroutes_test.go`), so no credential can mint, rotate or
-  revoke one. The one exception is the platform door
+  revoke one. The first exception is the platform door
   `POST /api/cli/platform/{account}/customers/{customer}/credentials`
   (platform accounts spec §6.2, accepted by Paul 2026-11-19). Its limits:
   only the `platform` role reaches it; what it mints is bound to one customer
@@ -623,6 +624,19 @@ unchanged.
   mint door; and it is checked against the platform's grant generation on
   every request, so revoking the grant ends it. Widening any of these needs
   Paul.
+  The second exception is the inference gateway's task tokens (inference
+  spec §4.3, accepted by Paul 2026-11-30). They are not console
+  credentials: never `cli_tokens` rows, never a `svcrole`, and they reach
+  no console door. Their limits: only an app's own inference key mints or
+  renews one, at the gateway's `POST /carlos/v1/grants` and
+  `POST /carlos/v1/grants/{grant}/tokens`; what it mints is bound to that
+  app's account, app and incarnation, to a subset of its models and to a
+  spend cap charged against the same balance; it lives at most 15 minutes
+  and never past its grant's deadline of at most 24 hours, and a stream it
+  admitted ends when it does; it can mint, renew, revoke or read nothing,
+  and on any `/carlos/v1/` path it is a 403; and disabling the app, or
+  ending its incarnation, ends every grant the app minted. Widening any of
+  these needs Paul.
 - **Console security gates are ordered**: session → CSRF → owner (byte-identical
   404) → `requireFreshAuth` LAST. A non-member must never get a redirect that
   confirms an account exists.

@@ -41,7 +41,7 @@ SystemCallFilter=~@module @reboot @swap @raw-io @clock @cpu-emulation @obsolete 
 SystemCallErrorNumber=ENOSYS
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SETFCAP
 IPAddressDeny=any
-InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
+InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/carlos-inference -/etc/shadow -/etc/gshadow -/etc/ssh
 TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro
 
 # /run/systemd/system/carlos-instance-gvisor-probe.service.d/50-carlos-gvisor.conf

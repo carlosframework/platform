@@ -1376,6 +1376,11 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 		} else {
 			a.RelaySuffixes = suffixes
 		}
+		if identity, err := inferenceIdentityFromVar(m, priv, routeBinding(rt)); err != nil {
+			fmt.Printf("  %s: config updated, but CARLOS_INFERENCE could not be read for the config-ack: %v\n", rt.Host, err)
+		} else {
+			a.InferenceIdentity = identity
+		}
 		// bounce == nil (the tcp-exec-file/addr shape) leaves Restarted
 		// false and RestartError empty — see this function's own doc
 		// comment for why. bounce != nil is the socket-exec shape, and its

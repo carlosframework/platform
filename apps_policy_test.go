@@ -531,3 +531,31 @@ func TestSizeChangePrintsWarnings(t *testing.T) {
 		t.Fatalf("instances set: stdout = %q, want %q", out.String(), want)
 	}
 }
+
+// #892 PS-2-C18: the console's warnings print on the GET (apps show),
+// after the policy, and on every PUT, an egress-only one included.
+func TestPolicyWarningsPrintOnShowAndEveryPut(t *testing.T) {
+	out := captureStdout(t)
+	const warn = "warning: shop-a.example.com runs 2 copies at size 16g, which is too big for pi-1 to start a new build beside the old one, so deploys to it will fail. choose 12g or smaller"
+	c := &policyConsole{getBody: `{"policy":{"v":1,"default_size":"16g"},"etag":"e1","not_checked":[],"warnings":["` + warn + `"]}`}
+	if err := appsShowRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	if want := "egress allow   none\ndefault size   16g\n" + warn + "\n"; out.String() != want {
+		t.Fatalf("apps show: stdout = %q, want %q", out.String(), want)
+	}
+
+	out.Reset()
+	change, err := policyChangeFor(t, "--egress-allow", "10.0.5.20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = &policyConsole{getBody: `{"policy":{"v":1},"etag":"e1"}`,
+		putBody: `{"policy":{"v":1,"egress_allow":["10.0.5.20"]},"etag":"e2","not_checked":[],"warnings":["` + warn + `"]}`}
+	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf(appsSetEgressDone+"\n", "shop", "10.0.5.20") + warn + "\n"; out.String() != want {
+		t.Fatalf("apps set --egress-allow: stdout = %q, want %q", out.String(), want)
+	}
+}

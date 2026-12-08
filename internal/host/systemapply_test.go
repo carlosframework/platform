@@ -925,6 +925,122 @@ func TestApplyRollbackRestartsTheRelay(t *testing.T) {
 	}
 }
 
+// exactCallIndex is the position of the first call at or after from that is exactly
+// want, or -1. Exact, because "restart carlos-inference" is a prefix of
+// the replicator's restart.
+func exactCallIndex(calls []string, from int, want string) int {
+	for i := max(from, 0); i < len(calls); i++ {
+		if calls[i] == want {
+			return i
+		}
+	}
+	return -1
+}
+
+// The inference units ride the platform binary like the relay, so an
+// apply bounces both onto the new build after the relay: both reset-failed,
+// then one restart of the gateway (not try-restart, for the relay's
+// reason). The replicator is PartOf= the gateway and the gateway Wants= it,
+// so that one restart restarts a running replicator and starts a stopped
+// one; a second restart of the replicator would only run its flush twice
+// (Fable final P2-2).
+func TestApplyRestartsInference(t *testing.T) {
+	f, _ := applyHappy(t)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	order := []string{
+		"systemctl restart " + systemEdgeUnit,
+		"systemctl restart " + systemRelayUnit,
+		"systemctl reset-failed " + systemInferenceUnit,
+		"systemctl reset-failed " + systemInferenceReplicatorUnit,
+		"systemctl restart " + systemInferenceUnit,
+	}
+	at := -1
+	for _, want := range order {
+		i := exactCallIndex(f.calls, at+1, want)
+		if i < 0 {
+			t.Fatalf("want %q after call %d, in the order %q:\n%s", want, at, order, strings.Join(f.calls, "\n"))
+		}
+		at = i
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "systemctl try-restart carlos-inference") {
+			t.Errorf("%q cannot revive a unit reset-failed has just made inactive", c)
+		}
+		if c == "systemctl restart "+systemInferenceReplicatorUnit {
+			t.Errorf("%q: the gateway's restart already restarts the replicator", c)
+		}
+	}
+}
+
+// An inference unit that will not restart is not a failed update: the
+// commonest case is a box with no vendor key, and the edge, the binary and
+// the gate are all fine.
+func TestApplyInferenceRestartFailureDoesNotFailTheUpdate(t *testing.T) {
+	f, req := applyHappy(t)
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" && args[1] == systemInferenceUnit {
+			orig(args...) // still recorded
+			return "", errors.New("Unit " + args[1] + ".service is not loaded")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatalf("an inference unit that would not restart failed the whole update: %v", err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	if exactCallIndex(f.calls, 0, "systemctl restart "+systemInferenceUnit) < 0 {
+		t.Errorf("restart of %s never attempted:\n%s", systemInferenceUnit, strings.Join(f.calls, "\n"))
+	}
+}
+
+// The rollback bounces both too, after the edge: the box is going back to
+// the previous binary, and the gateway must not stay on the withdrawn one.
+func TestApplyRollbackRestartsInference(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.edgeUp = false
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" {
+			if b, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); strings.Contains(string(b), "carlos v1") {
+				f.edgeUp = true
+			}
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("a failed gate must exit non-zero")
+	}
+	edge := -1
+	for i, c := range f.calls {
+		if c == "systemctl restart "+systemEdgeUnit {
+			edge = i
+		}
+	}
+	// The gateway's restart takes the replicator with it (PartOf=, Wants=),
+	// so only the gateway is restarted, and both are reset-failed first.
+	n := 0
+	for _, c := range f.calls {
+		if c == "systemctl restart "+systemInferenceUnit {
+			n++
+		}
+	}
+	// Twice: the apply's restart and the rollback's.
+	if n != 2 {
+		t.Errorf("%s restarted %d times, want 2 (apply then rollback):\n%s", systemInferenceUnit, n, strings.Join(f.calls, "\n"))
+	}
+	for _, u := range []string{systemInferenceUnit, systemInferenceReplicatorUnit} {
+		if i := exactCallIndex(f.calls, edge+1, "systemctl reset-failed "+u); i < 0 || exactCallIndex(f.calls, i+1, "systemctl restart "+systemInferenceUnit) < 0 {
+			t.Errorf("the rollback did not reset-failed %s then restart the gateway after the edge:\n%s", u, strings.Join(f.calls, "\n"))
+		}
+	}
+}
+
 func TestApplyRollbackFailedLeavesPrevAndAppliedAlone(t *testing.T) {
 	// Not parallel: see TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote.
 	// Here the second run's lock miss would pass silently (it returns nil

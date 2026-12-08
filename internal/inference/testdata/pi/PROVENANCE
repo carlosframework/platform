@@ -1,0 +1,10 @@
+Hand-written 2026-11-30 from spec §2.2 (Pi `packages/ai/src/api/openai-completions.ts`, main, read 2026-11-30). Supplemental cases; the §17 evidence is `recorded/` (Task 15a).
+
+These bodies were written by hand, not recorded from Pi. They show what
+§2.2 says Pi sends; they cannot catch a field §2.2 missed. Re-recording
+them from a pinned Pi version is Task 15a, which adds `recorded/` beside
+this file and extends TestPiFixturesParse to it.
+
+Aliases: `fast` (plain), `think` (reasoning, efforts low, medium, high).
+refused/ holds plain.json plus one refused thing each; refused/expect.tsv
+maps each file to the `param` its 400 must name.

@@ -93,6 +93,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"share",
 		// Instance usage (carlos usage, instance-usage branch).
 		"usage",
+		// The inference gateway (inference plan 3, Task 4).
+		"inference",
 		// App edge rules (carlos reserved, #1689 Task 7).
 		"reserved",
 	}

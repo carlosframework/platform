@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 49 |
 | partial | 10 |
-| gap | 76 |
+| gap | 77 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 175 |
+| Total | 176 |
 
 ## account
 
@@ -155,6 +155,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | fleets-secrets-key | gap | `fleets secrets-key` |  | [wp-fleets-relay](#wp-fleets-relay) | The fleet page shows the fingerprint and prints the CLI command. |
 | links-unlink | gap |  | `POST /a/{sqid}/links/{id}/unlink` | [wp-cli-verbs](#wp-cli-verbs) |  |
 | links-ls | both | `links ls` | `GET /a/{sqid}/fleet` |  |  |
+
+## inference
+
+| Row | Status | CLI | Console | Package | Note |
+|---|---|---|---|---|---|
+| inference | gap | `inference enable`<br>`inference disable`<br>`inference status`<br>`inference models` |  | [wp-inference](#wp-inference) | The gateway has no console page yet. |
 
 ## instances
 
@@ -442,6 +448,14 @@ Discussion #1536.
 
 - `usage` (observe), CLI has `usage`
 
+<a id="wp-inference"></a>
+
+### wp-inference: Inference in the console
+
+Discussion #1645.
+
+- `inference` (inference), CLI has `inference enable`, `inference disable`, `inference status`, `inference models`
+
 ## Outside customer parity
 
 ### operator
@@ -452,6 +466,7 @@ Discussion #1536.
 | domains-cert | domains | `domains cert import`<br>`domains cert remove` |  | Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it. |
 | email-pause | email | `email pause`<br>`email resume` |  | Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
 | push-pause | push | `push pause`<br>`push resume` |  | Operator only: pause and resume need a platform operator. |
+| inference-operator | inference | `inference credit`<br>`inference credit wait`<br>`inference alias set`<br>`inference price set`<br>`inference authority recover` |  | Operator only: a system operator (CARLOS_SYSTEM_OPERATORS) credits accounts, sets aliases and prices, and recovers after a console restore. |
 | op-pages | operator |  | `GET /fleet`<br>`GET /fleet/activity`<br>`GET /fleet/index`<br>`GET /fleet/people`<br>`GET /fleet/people/{address}`<br>`GET /fleet/metrics` | Operator pages with no CLI read. |
 | op-alerts | operator |  | `GET /fleet/alerts`<br>`GET /fleet/alerts/history`<br>`/fleet/alerts/connectors`<br>`/fleet/alerts/connectors/{id}/test`<br>`/fleet/alerts/connectors/{id}/confirm-link`<br>`/fleet/alerts/connectors/{id}/delete`<br>`/fleet/alerts/rules/{rule}`<br>`/fleet/alerts/rules/copy_unhealthy/apps`<br>`/fleet/alerts/rules/copy_unhealthy/apps/delete` | Fleet alert connectors and rules, operator pages only. |
 | op-alert-links | operator |  | `GET /alerts/confirm/{token}`<br>`POST /alerts/confirm/{token}`<br>`GET /alerts/unsubscribe/{token}`<br>`POST /alerts/unsubscribe/{token}`<br>`GET /alerts/snooze/{token}`<br>`POST /alerts/snooze/{token}` | Links in fleet alert emails; the token is the credential. |
@@ -507,6 +522,8 @@ Discussion #1536.
 | relay-box | box | `relay serve`<br>`relay keygen` |  | Runs the relay, or mints a region master key. |
 | mailer-serve | box | `mailer serve` |  | Runs the box-local mailer; the unit's entry point. |
 | pusher-serve | box | `pusher serve` |  | Runs the box-local pusher; the unit's entry point. |
+| inference-box | box | `inference serve`<br>`inference replicate`<br>`inference restore confirm` |  | Runs the inference gateway and its replicator, or confirms a restored database. |
+| inference-fake-vendor | box | `inference fake-vendor` |  | Dev only: a fake model provider on loopback for a dev gateway. |
 | system-box | box | `system apply`<br>`system files`<br>`system guard-arm`<br>`system guard-exec`<br>`system floor-allows-prev`<br>`system exec-sandbox-allows-prev`<br>`system runsc-ensure`<br>`system install-channel`<br>`system host-env`<br>`system named-units install`<br>`system managed-boot`<br>`system db-worker`<br>`system journal-migrate`<br>`system group-maintenance`<br>`system edge trust-barrier`<br>`system edge trust-resume`<br>`system edge trust-status`<br>`system proxy-allows-prev`<br>`system generations-allows-prev`<br>`system box publish-record` |  | Root oneshots and units on a box. |
 | status-dry-run | box | `status [--dry-run]` |  | A leak check against a fixture fleet, run locally. |
 | devbox-serve | box | `devbox serve` |  | The devbox service under systemd. |

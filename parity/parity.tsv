@@ -163,6 +163,10 @@ push-pause	push	operator	push pause ; push resume				Operator only: pause and re
 # relay
 relay	relay	gap	relay enable ; relay status ; relay disable ; relay adopted		wp-fleets-relay		
 
+# inference
+inference	inference	gap	inference enable ; inference disable ; inference status ; inference models		wp-inference		The gateway has no console page yet.
+inference-operator	inference	operator	inference credit ; inference credit wait ; inference alias set ; inference price set ; inference authority recover				Operator only: a system operator (CARLOS_SYSTEM_OPERATORS) credits accounts, sets aliases and prices, and recovers after a console restore.
+
 # fleets
 fleets-ls	fleets	both	fleets ls	GET /a/{sqid}/fleet ; GET /a/{sqid}/fleet/byo			
 fleets-show	fleets	partial	fleets show	GET /a/{sqid}/fleets/{fleet}			The fleet page has no managed-operation progress.
@@ -267,6 +271,8 @@ proof	box	box-local	proof keygen ; proof get ; proof put ; proof history				Dev 
 relay-box	box	box-local	relay serve ; relay keygen				Runs the relay, or mints a region master key.
 mailer-serve	box	box-local	mailer serve				Runs the box-local mailer; the unit's entry point.
 pusher-serve	box	box-local	pusher serve				Runs the box-local pusher; the unit's entry point.
+inference-box	box	box-local	inference serve ; inference replicate ; inference restore confirm				Runs the inference gateway and its replicator, or confirms a restored database.
+inference-fake-vendor	box	box-local	inference fake-vendor				Dev only: a fake model provider on loopback for a dev gateway.
 system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system exec-sandbox-allows-prev ; system runsc-ensure ; system install-channel ; system host-env ; system named-units install ; system managed-boot ; system db-worker ; system journal-migrate ; system group-maintenance ; system edge trust-barrier ; system edge trust-resume ; system edge trust-status ; system proxy-allows-prev ; system generations-allows-prev ; system box publish-record				Root oneshots and units on a box.
 status-dry-run	box	box-local	status [--dry-run]				A leak check against a fixture fleet, run locally.
 devbox-serve	box	box-local	devbox serve				The devbox service under systemd.

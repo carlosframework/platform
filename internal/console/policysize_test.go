@@ -87,7 +87,7 @@ func checkSizes(t *testing.T, s *Server, acct *Account, recs []provision.Record,
 	t.Helper()
 	out := map[string]*doorRefusal{}
 	for _, n := range names {
-		_, ref := s.sizeCapacityCheck(context.Background(), acct, recs, mustSize(t, n), nil, "")
+		_, ref := s.sizeCapacityCheck(context.Background(), acct, recs, mustSize(t, n), nil, "", nil)
 		out[n] = ref
 	}
 	return out

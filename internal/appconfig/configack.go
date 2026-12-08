@@ -13,6 +13,10 @@
 // incarnation and the key while keeping the kid, and an ack naming only
 // kids would report the old credentials as adopted.
 //
+// InferenceIdentity does the same for CARLOS_INFERENCE (inference spec
+// §2.1): the identity <account>:<app>:<incarnation>:<generation> that
+// travels beside the app key, never the key itself.
+//
 // internal/appconfig importing internal/relay is one-directional and safe:
 // internal/relay does not import internal/appconfig.
 package appconfig
@@ -20,12 +24,14 @@ package appconfig
 import (
 	"context"
 	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,7 +48,19 @@ import (
 //
 // It is not the manifest schema and is not tied to it. Bump it when an
 // agent starts stating something a reader may need to depend on.
-const ConfigAckSchema = 1
+//
+// 2: the ack names the CARLOS_INFERENCE identity it rendered
+// (InferenceIdentity, inference spec §2.1 and §6).
+const ConfigAckSchema = 2
+
+// inferenceIdentitySchema is the first ack schema at which
+// InferenceIdentity is a field an agent could write. It answers "can this
+// ack speak about inference at all", for the same reason
+// instanceConfigETagSchema answers it for the overlay: an empty
+// InferenceIdentity on an ack below this schema means "this agent is too
+// old to say", never "the identity was not adopted". Read it through
+// StatesInferenceIdentity.
+const inferenceIdentitySchema = 2
 
 // instanceConfigETagSchema is the ack schema at which InstanceConfigETag
 // first became a field an agent could write — 1, the schema this plan
@@ -96,6 +114,14 @@ type ConfigAck struct {
 	// this pass rendered into CARLOS_RELAY, per region — nil if the route's
 	// manifest carries no CARLOS_RELAY entry at all.
 	RelaySuffixes map[string]string `json:"relay_suffixes,omitempty"`
+	// InferenceIdentity is the identity
+	// (<account>:<app>:<incarnation>:<generation>) this pass rendered into
+	// CARLOS_INFERENCE, empty when the route's manifest has no such entry
+	// or the entry did not decode. Only the identity is kept: the app key
+	// that travels beside it in the same value never reaches the ack. An
+	// ack below inferenceIdentitySchema cannot carry it at all, which
+	// StatesInferenceIdentity tells apart from an empty one.
+	InferenceIdentity string `json:"inference_identity,omitempty"`
 	// InstanceConfigETag is the etag of the instance overlay
 	// (apps/<acct>/<app>/instances-config/<host>.json) this pass rendered
 	// into the file, empty when the route has no overlay at all. The writer
@@ -114,6 +140,14 @@ type ConfigAck struct {
 	MoveOp      string            `json:"move_op,omitempty"`
 	FileSHA256  string            `json:"file_sha256,omitempty"`
 	BundleETags map[string]string `json:"bundle_etags,omitempty"`
+}
+
+// StatesInferenceIdentity reports whether a was written by an agent new
+// enough to name the CARLOS_INFERENCE identity it rendered. False means
+// "too old to say": a reader must not treat such an ack's empty
+// InferenceIdentity as "not adopted". A nil ack states nothing.
+func (a *ConfigAck) StatesInferenceIdentity() bool {
+	return a != nil && a.Schema >= inferenceIdentitySchema
 }
 
 // ConfigAckPrefix is where every route's config-adoption ack lives, one
@@ -363,6 +397,64 @@ func relaySuffixesFromRelayVar(m *Manifest, priv *ecdh.PrivateKey, b Binding) (m
 		suffixes[e.Region] = e.UsernameSuffix
 	}
 	return suffixes, nil
+}
+
+// carlosInferenceVar is the var inference enable seals into the app's
+// default bundle with appconfig.Apply (inference spec §2.1).
+const carlosInferenceVar = "CARLOS_INFERENCE"
+
+// inferenceIdentityFromVar reads the identity out of m's CARLOS_INFERENCE
+// var, decoded as relaySuffixesFromRelayVar decodes CARLOS_RELAY. The value
+// is standard base64 of {"url","key","identity"}; the identity must be
+// four non-empty ":"-separated parts, <account>:<app>:<incarnation>:
+// <generation>, whose first two are b's account and app. Anything else is
+// an error, and no error quotes any part of the decoded value.
+//
+// Only the identity is decoded out of the JSON. The key field is never
+// kept, logged or copied: it is a live bearer, and the ack is stored
+// unsealed and read back by status readers.
+//
+// Returns "", nil when the manifest carries no CARLOS_INFERENCE entry, an
+// app inference was never enabled for.
+func inferenceIdentityFromVar(m *Manifest, priv *ecdh.PrivateKey, b Binding) (string, error) {
+	v, ok := m.Vars[carlosInferenceVar]
+	if !ok {
+		return "", nil
+	}
+	var val string
+	switch v.Kind {
+	case "env":
+		val = v.Value
+	case "secret":
+		if priv == nil {
+			return "", fmt.Errorf("var %s: secret entry but no decryption key was supplied", carlosInferenceVar)
+		}
+		plain, err := Open(priv, b, v.Envelope)
+		if err != nil {
+			return "", fmt.Errorf("decrypt %s: %w", carlosInferenceVar, err)
+		}
+		val = string(plain)
+	default:
+		return "", fmt.Errorf("var %s: unknown kind %q", carlosInferenceVar, v.Kind)
+	}
+	raw, err := base64.StdEncoding.DecodeString(val)
+	if err != nil {
+		return "", fmt.Errorf("%s: the value is not standard base64", carlosInferenceVar)
+	}
+	var doc struct {
+		Identity string `json:"identity"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", fmt.Errorf("%s: the value is not a JSON object with a string identity", carlosInferenceVar)
+	}
+	parts := strings.Split(doc.Identity, ":")
+	if len(parts) != 4 || slices.Contains(parts, "") {
+		return "", fmt.Errorf("%s: the identity is not four non-empty parts, <account>:<app>:<incarnation>:<generation>", carlosInferenceVar)
+	}
+	if parts[0] != b.Account || parts[1] != b.App {
+		return "", fmt.Errorf("%s: the identity names another app, not %s/%s", carlosInferenceVar, b.Account, b.App)
+	}
+	return doc.Identity, nil
 }
 
 // shapeOf names which of spec §5's three delivery shapes rt is: "unit" for

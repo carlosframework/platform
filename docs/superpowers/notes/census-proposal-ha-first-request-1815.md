@@ -34,6 +34,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - new `internal/edge/forwardlearned.go:keepForLearnedHolder`: reads +whole:Route ×2; written legacy, accepted-legacy, frozen
 - new `internal/edge/forwardlearned.go:keptBody.Read`: reads +file:Read ×2; written legacy, accepted-legacy, frozen
 
-Seal: `5adeede777bab371f7050f41e9f808e2508ce04287e6866dafeac5e3fb4abac0` → `f009dab598bf0ac998868a6d780ffe6fed0a8b379e876e0ad171c7739d3d77a9`.
+Seal: `2cfcdc52d9ae5c0d5e71d80e70228927d6ee84886536e9d0ac1476b6d30c553d` → `b206e6b0f610a072bfecea495bcc08cbce69f7f81070d8c0a8f77dca67b74f04`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-ha-first-request-1815.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

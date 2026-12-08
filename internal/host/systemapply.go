@@ -49,6 +49,10 @@ import (
 const (
 	systemEdgeUnit  = "carlos-edge"
 	systemRelayUnit = "carlos-relay"
+	// The inference gateway and its replicator (platform inference design
+	// §5.1); restartInference bounces both.
+	systemInferenceUnit           = "carlos-inference"
+	systemInferenceReplicatorUnit = "carlos-inference-litestream"
 	// systemControlUnit is the root instance-control service (isolated-exec
 	// design §5). It execs /opt/carlos/carlos and stays up for weeks once
 	// the first wake activated it, so every install that changes the
@@ -837,6 +841,7 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 		return fail("restart", err)
 	}
 	a.restartRelay()
+	a.restartInference()
 	j.Phase = systemPhaseRestarted
 	if err := a.journal(j); err != nil {
 		return fail("journal", err)
@@ -1872,6 +1877,40 @@ func (a *systemApplier) restartRelay() {
 	}
 }
 
+// restartInference mirrors restartRelay for the inference gateway and its
+// replicator (platform inference design §5.1), which run the platform
+// binary too: both reset-failed, then one restart of the gateway. The
+// replicator is PartOf= the gateway and the gateway Wants= it, so that
+// restart restarts a running replicator (gateway stopped first, by the
+// units' Before= order) and starts a stopped one; restarting it again
+// would only run its flush twice. The verb is `restart`, not
+// `try-restart`, for the relay's reason: the units' own
+// ConditionPathExists (the vendor key) is what
+// keeps a box without a gateway from getting one, and try-restart after a
+// reset-failed would leave a unit that crash-looped at boot down until
+// the next update.
+//
+// The restart runs without --no-block, so it lengthens the apply and
+// its rollback on a gateway box. The gateway's stop drains for up to 35 s
+// (TimeoutStopSec=35, design §5.4), and the replicator's stop runs
+// `replicate -flush`, which can take up to 30 s more before litestream
+// gets SIGTERM. A box with no vendor key pays nothing: both conditions
+// fail and systemd starts neither.
+//
+// Every error is logged and swallowed. An inference unit that will not
+// restart is not a failure of the update: the edge, the binary and the
+// gate are all fine, and the gateway's journal is where it is read.
+func (a *systemApplier) restartInference() {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return
+	}
+	a.ops.systemctl("reset-failed", systemInferenceUnit)
+	a.ops.systemctl("reset-failed", systemInferenceReplicatorUnit)
+	if _, err := a.ops.systemctl("restart", systemInferenceUnit); err != nil {
+		a.ops.logf("system apply: %s restart: %v", systemInferenceUnit, err)
+	}
+}
+
 // gate: within gateWait the edge is active, answers on loopback, and the
 // installed binary reports the target; then a soak across which NRestarts
 // stays 0 — step 9's reset-failed zeroed it, so anything above 0 is a
@@ -2033,9 +2072,11 @@ func (a *systemApplier) gateCheck(ctx context.Context, target string) (string, e
 
 // arm enables every unit in the plan and starts the ones the plan says to
 // start: the unit types whose enable-without-start is a silent no-op until
-// the next boot, and of the services only carlos-relay, whose
-// ConditionPathExists makes the start a no-op on a box with no region master
-// (relay spec §3).
+// the next boot, and of the services only the named conditionArmed ones,
+// whose ConditionPathExists makes the start a no-op on a box the operator has
+// not armed: carlos-relay with no region master (relay spec §3), and the
+// inference gateway and its replicator with no vendor key (inference design
+// §5.1).
 //
 // It never starts the edge, which is running this very code — that is why
 // apply can call it from inside itself. Before #118 that was structural: the
@@ -2145,6 +2186,7 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 		return failed("restart", err) // journal kept: the edge is still to come back
 	}
 	a.restartRelay()
+	a.restartInference()
 	if err := a.gate(ctx, j.PrevBuild); err != nil {
 		err := failed("previous build failed its gate too", err)
 		// The journal finish, under activationGuard (moves floor and hold

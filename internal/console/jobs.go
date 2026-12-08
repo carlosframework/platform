@@ -323,6 +323,7 @@ var jobLabels = map[string]string{
 	"StartLifetimesCutoverWatch":    "Lifetime switch check",
 	"StartLifetimeRecoveryPass":     "Lifetime recovery",
 	"StartIncarnationMigrationPass": "Incarnation migration",
+	"StartInferencePublisher":       inferenceJobLabel,
 	"StartEgressReport":             "Outbound transfer report",
 	"FleetRelabel":                  "Fleet box placement",
 	"ManagedFleets":                 "Managed fleet provisioning", // COPY

@@ -491,6 +491,7 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/planlapse_inventory.go: (*Server).lapseUnreadClaims: strings.ToLower(u.Host)":                                                          {1, whyHost},
 	"internal/console/planlapse_inventory.go: lapseHosts: strings.ToLower(out[i])":                                                                           {1, whyHost},
 	"internal/console/policysize.go: policySizeChecks: strings.ToLower(req.Size.Host)":                                                                       {1, whyHost},
+	"internal/console/fleetsizeoverlap.go: policyClearedOverrideChecks: strings.ToLower(req.Size.Host)":                                                      {1, whyHost},
 	"internal/console/relayops.go: (*Server).relayDomain: strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))":                                              {1, whyHost},
 	"internal/console/relayops.go: (*Server).relayDomain: strings.ToLower(strings.TrimSpace(s.cfg.PlatformDomain))":                                          {1, whyHost},
 	"internal/console/relayops.go: (*Server).relayRegions: strings.ToLower(strings.TrimSpace(r))":                                                            {1, whyConfig},

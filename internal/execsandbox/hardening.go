@@ -190,9 +190,11 @@ var gvisorSyscallRunscNeeds = []string{"ptrace", "process_vm_readv", "mount", "u
 var gvisorCapabilities = []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_SETGID", "CAP_SETUID", "CAP_SYS_ADMIN", "CAP_SETFCAP"}
 
 // /etc/carlos is on every box and required; the rest are optional ("-"):
-// the mailer's secrets, the password hashes and the SSH host keys. Nothing
-// in these units reads them (the exit hook reads /etc/passwd only).
-const gvisorHidden = "/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh"
+// the mailer's secrets, the inference gateway's vendor key, the password
+// hashes and the SSH host keys. Nothing in these units reads them (the
+// exit hook reads /etc/passwd only). The gateway's database and socket
+// directories are under /var and /run, which gvisorEmptied empties.
+const gvisorHidden = "/etc/carlos -/etc/carlos-mailer -/etc/carlos-inference -/etc/shadow -/etc/gshadow -/etc/ssh"
 
 // The trees emptied in every runsc unit (F4 round 2, one contract with
 // GVisorView): /data (every tenant's data), /opt (every app's build in the

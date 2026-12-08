@@ -1,0 +1,61 @@
+{
+  "model": "think",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a coding assistant. Answer briefly."
+    },
+    {
+      "role": "user",
+      "content": "What does a.txt say?"
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "I need to read the file first.",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "arguments": "{\"path\":\"a.txt\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "hello from a.txt"
+    }
+  ],
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 4096,
+  "reasoning_effort": "medium",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a file from the working directory.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Path relative to the working directory."
+            }
+          },
+          "required": [
+            "path"
+          ]
+        },
+        "strict": false
+      }
+    }
+  ]
+}

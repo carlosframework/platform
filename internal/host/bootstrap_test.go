@@ -45,7 +45,10 @@ func TestSysusersCreatesMailer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "u carlos-mailer - \"CARLOS mailer\" - /usr/sbin/nologin\nu carlos-pusher - \"CARLOS pusher\" - /usr/sbin/nologin\ng carlos-sockets -\n"
+	want := "u carlos-mailer - \"CARLOS mailer\" - /usr/sbin/nologin\n" +
+		"u carlos-pusher - \"CARLOS pusher\" - /usr/sbin/nologin\n" +
+		"u carlos-inference - \"CARLOS inference gateway\" - /usr/sbin/nologin\n" +
+		"g carlos-sockets -\n"
 	if string(b) != want {
 		t.Fatalf("sysusers conf = %q, want %q", b, want)
 	}

@@ -79,6 +79,7 @@ var jobPassFuncs = map[string][]string{
 	"ManagedOrphanSweep":            {"RunManagedOrphanSweep", "managedSweepInputs", "managedSweepStamp", "noteManagedLostFromSweep"},
 	"LinkSync":                      {"linkSyncPass", "syncLinkChannel"},
 	"StartMediaPass":                {"mediaPass"},
+	"StartInferencePublisher":       {"inferencePublisherPass", "publishInference", "inferenceResume", "inferenceResumeRow", "inferenceDrift", "inferenceDriftTick"},
 }
 
 // TestJobRegistryRecordsRuns pins the registry's bookkeeping (not

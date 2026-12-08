@@ -248,6 +248,9 @@ var claimWriterReasons = map[string]string{
 		"StartMediaPass returns at once on a host-claim console, and the claim gate refuses every media_jobs write (Refuse); " +
 		"TestMediaJobsClaimSQLRefused proves writes are denied even with an app permit",
 
+	"sql/inference_apps": "platform inference is off on a host-claim console: every inference door carries gateNoHostClaim, so none is registered, " +
+		"and the inference publisher and its resume return at start; nothing on a host-claim console writes an inference_apps row, " +
+		"so forgetAppTx's and ReapAccount's deletes find none",
 	"sql/alert_copy_listings": "app alerts refuse claims mode: StartAlertEngine returns at once on a host-claim console, so no step commit writes a listing, " +
 		"and the claim gate refuses every alert_copy_listings write (Refuse); TestAlertAppTablesClaimSQLRefused proves writes are denied even with an app permit",
 	"sql/alert_app_rules": "app alerts refuse claims mode: the alert engine is off on a host-claim console, the app-removal deletes match no rows there, " +

@@ -19,7 +19,6 @@ import (
 	"io"
 	"log"
 	"math"
-	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -771,6 +770,11 @@ type Config struct {
 	// registered (it 404s) and both mint doors refuse the usage role; the
 	// boxes keep counting either way.
 	InstanceUsage bool
+	// InferenceURL (CONSOLE_INFERENCE_URL) is the inference gateway's https
+	// origin, with no path or trailing slash; "" runs no gateway (spec §5.2).
+	// InferenceBox (CONSOLE_INFERENCE_BOX) is the one box label the signed
+	// authority object lets serve (inference_publish.go).
+	InferenceURL, InferenceBox string
 	// AWSAccount (CARLOS_AWS_ACCOUNT) is the deployment's AWS account id,
 	// the trust anchor the move door checks every box's signed identity
 	// record against (boxid.Verifier.Account). Unset, no box verifies and
@@ -1336,7 +1340,7 @@ type Server struct {
 	// two steps (nil in production). The zero Server needs no setup.
 	// demoLeaseState substitutes the read-only lease observation in tests.
 	demoLeaseState      func(context.Context, string, string, string) (bool, string, time.Time, error)
-	policyLeaseMu       sync.Mutex
+	policyLeaseMu       ctxMutex
 	policyStateMu       sync.Mutex
 	policyN             uint64
 	policyCur           *policyHold
@@ -1659,6 +1663,8 @@ type Server struct {
 	relayHolder   string
 	relayHeld     atomic.Bool
 	relayAppLocks sync.Map
+	// The inference publisher's state (inference_publish.go).
+	inferenceRuntime
 	// relayEpoch counts relayInputsMoved: the lease found newly ours (at
 	// start, or regained after another console held it) and every console
 	// write to a reconcile input outside apps/. relayGate is the background
@@ -2240,41 +2246,6 @@ func (s *Server) PublishMovesConsole(ctx context.Context) error {
 // bucket, and the moves switch or a secrets key.
 func (s *Server) publishesConsoleRecord() bool {
 	return s.cfg.Releases != nil && (s.cfg.MovesEnabled || s.cfg.SecretsPub != "")
-}
-
-// StartGeoipJobs runs the orphan sweep and D1 expiry at startup and then
-// daily (geoip spec §3, D1), until ctx ends. It is the recorded worker
-// "StartGeoipJobs" (claim_workers.go) and, like every worker, blocks: cmd/console
-// starts it through RunClaimWorker, never NewServer, so constructing a Server in
-// a test never starts a goroutine. Every goroutine it starts is joined before it
-// returns, so a test that bounds it with a context leaves nothing behind. No
-// publisher (no bucket) means GeoIP is off here and it returns at once.
-func (s *Server) StartGeoipJobs(ctx context.Context) {
-	if s.geoip == nil {
-		return
-	}
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	if f, ok := newGeoipFeeder(s.cfg, s.geoip); ok {
-		log.Printf("console: geoip feed %s armed (first check in 5 minutes, then daily)", f.spec.Name)
-		wg.Add(1)
-		go func() { defer wg.Done(); f.run(ctx) }()
-	} else {
-		// Off the startup path, and bounded: a stalled bucket must not
-		// hold the console's start (code review R4-1).
-		wg.Add(1)
-		go func() { defer wg.Done(); retryClearFeedStatus(ctx, s.cfg.Releases, 30*time.Second, 10*time.Minute) }()
-	}
-	for {
-		_ = s.jobs.Run(ctx, "StartGeoipJobs", func(ctx context.Context) error { s.geoipPass(ctx); return nil })
-		t := time.NewTimer(24*time.Hour + mrand.N(time.Hour))
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
-		}
-	}
 }
 
 // ServeHTTP checks the host-based redirect BEFORE the mux on purpose: it's

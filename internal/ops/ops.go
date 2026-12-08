@@ -213,7 +213,7 @@ should no longer be replicated.`,
 	// still wants its database SET kept current (that is what carries
 	// console.db), and refusing here would withhold the fix that does work in
 	// order to protest the one that does not.
-	if v := litestreamVersionOutput(*lsBin); !SnapshotPolicySupported(v) {
+	if v := LitestreamVersionOutput(*lsBin); !SnapshotPolicySupported(v) {
 		fmt.Fprintf(os.Stderr, `litestream: WARNING — this box's litestream (%s) predates the snapshot
   policy (0.5+), so the "snapshot: retention: %s" this file now states is
   IGNORED and the real recovery window stays at litestream's 24h default.

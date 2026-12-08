@@ -20,6 +20,8 @@ Each instance of shop gets two copies on different eligible fleet boxes. The com
 
 A box is eligible only if it has room for the instance's size. Up to xlarge, a size may use at most a quarter of a box's memory. The fleet sizes 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g and 192g may use all but 1 GiB or one eighth of the box's memory, whichever is larger. An app with no size set uses standard. If too few boxes have room, or the box already serving an instance has none, the command says so and changes nothing.
 
+With more than one copy, a deploy starts each copy's new build beside its old one, so each box needs room for two of them. Until the platform can take a box out of service to deploy it, a fleet size may use at most half of a box's room: 12g on a 32 GiB box. Larger sizes are refused while copies are above 1.
+
 Raising the count adds the new copies one box at a time, on the build the instance already runs. The copy that is already running keeps serving, and the release command does not run again. Once a deploy has finished on all of an instance's copies, copies added later start on that build straight away, without waiting for each other.
 
 More than one copy needs an always-on release. Set --copies 1 and wait for removed copies to stop before selecting a hibernating release or one with a local database. Switching to stateless leaves the old database and replica untouched.

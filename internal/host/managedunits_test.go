@@ -274,9 +274,24 @@ func TestManagedUnitConditionTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFileT(t, filepath.Join(tree.root, managedboot.AdmittedMarker), "")
+	// The inference units carry their own condition too (the vendor key,
+	// inference design §5.1): admission alone does not start them.
+	inference := map[string]bool{"carlos-inference.service": true, "carlos-inference-litestream.service": true}
+	for u := range inference {
+		if !slices.Contains(gated, u) {
+			t.Errorf("%s is not gated", u)
+		}
+	}
+	for _, u := range gated {
+		if met := tree.conditionMet(t, u); met == inference[u] {
+			t.Errorf("%s: condition met=%v after admission with no vendor key", u, met)
+		}
+	}
+	// With the key as well, every gated unit's condition is met.
+	writeFileT(t, filepath.Join(tree.root, "etc/carlos-inference/vendor-key"), "")
 	for _, u := range gated {
 		if !tree.conditionMet(t, u) {
-			t.Errorf("%s: condition unmet after admission", u)
+			t.Errorf("%s: condition unmet after admission and the vendor key", u)
 		}
 	}
 	// Root's hold (2c-lite, rule 21): the held marker appears and every

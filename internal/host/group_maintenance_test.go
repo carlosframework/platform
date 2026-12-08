@@ -690,11 +690,12 @@ func TestGroupMaintenanceActionBinding(t *testing.T) {
 			_, _, err := f.a.stagePlan(t.Context(), systemBinaryPath(f.a.optDir), t.TempDir())
 			return err
 		},
-		"restart-edge":    func(f *applyFixture) error { return f.a.restartEdge() },
-		"restart-control": func(f *applyFixture) error { return f.a.restartInstanceControl() },
-		"restart-relay":   func(f *applyFixture) error { f.a.restartRelay(); return nil },
-		"arm":             func(f *applyFixture) error { return f.a.arm(currentBootstrapPlan()) },
-		"rearm":           func(f *applyFixture) error { return f.a.rearm([]string{"carlos-adopt.timer"}) },
+		"restart-edge":      func(f *applyFixture) error { return f.a.restartEdge() },
+		"restart-control":   func(f *applyFixture) error { return f.a.restartInstanceControl() },
+		"restart-relay":     func(f *applyFixture) error { f.a.restartRelay(); return nil },
+		"restart-inference": func(f *applyFixture) error { f.a.restartInference(); return nil },
+		"arm":               func(f *applyFixture) error { return f.a.arm(currentBootstrapPlan()) },
+		"rearm":             func(f *applyFixture) error { return f.a.rearm([]string{"carlos-adopt.timer"}) },
 		"rearm-pending": func(f *applyFixture) error {
 			if err := f.a.notePendingRearm([]string{"carlos-adopt.timer"}); err != nil {
 				return err
@@ -703,6 +704,10 @@ func TestGroupMaintenanceActionBinding(t *testing.T) {
 			return nil
 		},
 	}
+	// The void entries swallow their refusal (they return nothing); the
+	// no-mutation and permit-not-consumed checks below still prove they
+	// did nothing.
+	void := map[string]bool{"restart-relay": true, "restart-inference": true, "rearm-pending": true}
 	for name, entry := range entries {
 		for _, action := range []string{"install", "repair"} {
 			t.Run(name+"/"+action, func(t *testing.T) {
@@ -710,7 +715,7 @@ func TestGroupMaintenanceActionBinding(t *testing.T) {
 				p.Action = action
 				writeMaintenancePermit(t, f, p)
 				err := entry(f)
-				if name != "restart-relay" && name != "rearm-pending" && !errors.Is(err, errGroupMaintenance) {
+				if !void[name] && !errors.Is(err, errGroupMaintenance) {
 					t.Errorf("wrong action accepted: %v", err)
 				}
 				if len(f.calls) != 0 {

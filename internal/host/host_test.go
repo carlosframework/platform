@@ -83,6 +83,8 @@ var expectedUnits = []string{
 	"carlos-mailer-arm.path",
 	"carlos-mailer.service",
 	"carlos-mailer.socket",
+	"carlos-inference.service",
+	"carlos-inference-litestream.service",
 	"carlos-pusher-arm.path",
 	"carlos-pusher.service",
 	"carlos-pusher.socket",
@@ -1110,7 +1112,10 @@ func TestSystemctlPlanArmsTimers(t *testing.T) {
 		if (strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path")) && !started[u] {
 			t.Errorf("%s: enabled but never started — that is exactly the bug (enable only symlinks; the unit arms at the next boot)", u)
 		}
-		if strings.HasSuffix(u, ".service") && u != relayUnitName && started[u] {
+		// The three condition-gated services (the relay and the two
+		// inference units) are the exception: each carries a
+		// ConditionPathExists, so starting it on an unarmed box is a no-op.
+		if strings.HasSuffix(u, ".service") && !slices.Contains(conditionArmed, u) && started[u] {
 			t.Errorf("%s: bootstrap must not start a service — the binary and /etc/carlos/host.env may not be staged yet", u)
 		}
 	}
@@ -1218,6 +1223,7 @@ func TestBootstrapPrivilegedPlanEnrollsConsumers(t *testing.T) {
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos"},
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos-mailer"},
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos-pusher"},
+		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", "carlos-inference"},
 		{"groupadd", "--system", "carlos-sockets"},
 		{"chown", "-R", "carlos:carlos", "/data"},
 		{"chown", "-R", "carlos:carlos-sockets", "/run/carlos"},
@@ -1230,8 +1236,8 @@ func TestBootstrapPrivilegedPlanEnrollsConsumers(t *testing.T) {
 		t.Errorf("privilegedPlan = %v, want %v", got, want)
 	}
 	// No consumers: same plan minus the usermod tail.
-	if got := privilegedPlan(nil); !reflect.DeepEqual(got, want[:8]) {
-		t.Errorf("privilegedPlan(nil) = %v, want %v", got, want[:8])
+	if got := privilegedPlan(nil); !reflect.DeepEqual(got, want[:9]) {
+		t.Errorf("privilegedPlan(nil) = %v, want %v", got, want[:9])
 	}
 }
 
@@ -1364,13 +1370,14 @@ func TestBootstrapPlanJSONNamesWhatALiveRunArms(t *testing.T) {
 	if slices.Contains(p.Enabled, "carlos-hibernate-verify.service") {
 		t.Error("the drill's oneshot must not be enabled: its timer starts it")
 	}
-	// And systemctlPlan starts no service but the relay, whatever is
-	// enabled — the relay is safe because its ConditionPathExists gates it
-	// on a masters file the operator stages (relay spec §3).
+	// And systemctlPlan starts no service but the three condition-gated
+	// ones, whatever is enabled: the relay, gated on a masters file the
+	// operator stages (relay spec §3), and the inference gateway and its
+	// replicator, gated on the vendor key (inference design §5.1).
 	for _, args := range systemctlPlan(p.Enabled) {
 		if args[0] == "start" {
 			for _, u := range args[1:] {
-				if strings.HasSuffix(u, ".service") && u != relayUnitName {
+				if strings.HasSuffix(u, ".service") && !slices.Contains(conditionArmed, u) {
 					t.Errorf("plan starts a service: %v", args)
 				}
 			}

@@ -831,7 +831,6 @@ sleep	internal/console	TestSecondUploadIsRefusedBeforeItsBodyIsRead	time.Sleep	1
 sleep	internal/console	TestSpliceAppliesBackpressure	time.Sleep	1
 sleep	internal/console	TestStartBillingSyncPassChecksThenSyncs	time.Sleep	1
 sleep	internal/console	TestStartScanDrainRebuildsBeforeItsFirstTick	time.Sleep	1
-sleep	internal/console	TestStartupCheckGatesCreates	time.Sleep	1
 sleep	internal/console	TestStoreWalkLocksExcludePerApp	time.Sleep	1
 sleep	internal/console	TestStoreWalkLocksKeepEntryWhileWaitersQueue	time.Sleep	1
 sleep	internal/console	TestSystemDoorsRefuseAPreLayoutMoveWhileABoxIsNested	time.Sleep	2
@@ -1476,7 +1475,6 @@ db-no-context	internal/console	(*Store).LiveDomainPurchases	console.sqlHandle.Qu
 db-no-context	internal/console	(*Store).LiveEmailChallenge	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).LivePlacesNamed	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).MarkBillingDiscovery	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).MarkClaimAppRetired	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).MarkConnectorNeedsReentry	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).MarkEdgeProofSeen	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).MarkExecuted	console.sqlHandle.Exec	1
@@ -1671,7 +1669,6 @@ db-no-context	internal/console	(*Store).claimRawSetAppBuildProbe	console.sqlHand
 db-no-context	internal/console	(*Store).claimRawSetAppControlPlane	console.sqlHandle.Exec	2
 db-no-context	internal/console	(*Store).claimRawSetAppPlacement	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).claimRawSyncedAppPolicy	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).claimRawTrashAppRow	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).cliAuthPurpose	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).compareDomainPurchase	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).controlPlaneAppsIn	console.sqlHandle.Query	1
@@ -1762,7 +1759,6 @@ db-no-context	internal/console	initSQLReceipts	(*sql.DB).Exec	5
 db-no-context	internal/console	initSQLReceipts	(*sql.DB).QueryRow	2
 db-no-context	internal/console	insertAlertConnector	interface.Exec	1
 db-no-context	internal/console	insertAlertIncidentTx	(*sql.Tx).QueryRow	1
-db-no-context	internal/console	insertAlertOutbox	(*sql.Tx).Exec	1
 db-no-context	internal/console	insertAppRow	console.appExecer.Exec	1
 db-no-context	internal/console	lastOwnerGuard	(*sql.Tx).QueryRow	2
 db-no-context	internal/console	launchRuleOn	console.sqlQueryRower.QueryRow	1
@@ -2165,10 +2161,10 @@ host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
 func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
-func-lines	cmd/console	serve	-	358	# raised: public shares, Shares: shareSettings() in the console Config literal (one line; the parse lives in cmd/console/shares.go)
+func-lines	cmd/console	serve	-	346	# raised: public shares, Shares: shareSettings() in the console Config literal (one line; the parse lives in cmd/console/shares.go)
 func-lines	internal/activator	(*Service).doWakeOnce	-	571	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
-func-lines	internal/appconfig	SyncExecWithCallbacks	-	320
+func-lines	internal/appconfig	SyncExecWithCallbacks	-	319
 func-lines	internal/console	(*Server).handleAPIInstanceCreate	-	769
 func-lines	internal/console	(*Server).handleAPIShip	-	367
 func-lines	internal/console	(*Store).migrate	-	335
@@ -2194,7 +2190,7 @@ func-lines	internal/host	plan14RequiredArtifactsRootRunner	-	374
 func-lines	internal/host	plan14TimerIntention	-	315
 func-lines	internal/host	plan14TimerIntention.func1	-	311
 func-lines	internal/host	rootFilesSeedIsolatedWitness	-	308
-func-lines	internal/host	runAgent	-	685	# raised: app edge rules (#1689): the ready hook's first line arms them (armEdgeRules) before the tunnel and link loops start; the body lives in edgerules_pass.go
+func-lines	internal/host	runAgent	-	679	# raised: app edge rules (#1689): the ready hook's first line arms them (armEdgeRules) before the tunnel and link loops start; the body lives in edgerules_pass.go
 func-lines	internal/host	runFilesSeedPreparationWithLive	-	390
 func-lines	internal/host	runServingParkPeerNamespace	-	538
 func-lines	internal/host	testRootMigrationBootstrap	-	364
@@ -2207,11 +2203,11 @@ func-lines	internal/registry	(*Registry).haJournal	-	402	# raised: ha-departure-
 func-lines	internal/release	PassFilter	-	399
 func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
-file-lines	.	apimode.go	-	4120
+file-lines	.	apimode.go	-	4104
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
-file-lines	internal/console	server.go	-	4051	# raised: public shares, Config.Shares (one field; the settings type and every share function live in shares.go)
+file-lines	internal/console	server.go	-	4019	# raised: public shares, Config.Shares (one field; the settings type and every share function live in shares.go)
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
-release-importers	internal/release	-	-	66	# raised: scripts/pathmapcheck reads claims and edges files from the store (#186 pre-roll check)
+release-importers	internal/release	-	-	67	# raised: internal/inferencebox wires release.Store and CARLOS_RELEASE_PUBKEY into the inference gateway (plan 3 R1: core stays free of release)

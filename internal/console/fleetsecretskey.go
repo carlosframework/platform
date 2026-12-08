@@ -482,7 +482,9 @@ func (s *Server) fleetStaleValues(ctx context.Context, acct *Account, fleet, fp 
 //
 // CARLOS_RELAY is left out: the relay reconcile re-seals an envelope that is
 // not sealed to the app's key by itself once the app is placed (Task 6b), so
-// it is not a value the owner has to unset.
+// it is not a value the owner has to unset. CARLOS_INFERENCE is not: its key
+// is a random secret only the console saw, so it cannot be sealed again
+// (inference spec §6.2), and staleSealedRefusal names the disable step.
 //
 // It takes no lock. Callers that go on to write the placement hold the
 // account lock (and, for a place, the app lock) from this read through the
@@ -660,11 +662,11 @@ func (s *Server) appSealedVars(ctx context.Context, sqid, app string) ([]sealedV
 // mintedVarNames is the set of sealed var names the console mints for app:
 // the store's key halves and scan callback secret under each of its store
 // prefixes (the app's and each named environment's, and the default), the
-// SMTP password under each sender's prefix (and the default), and the relay
-// credential.
+// SMTP password under each sender's prefix (and the default), the relay
+// credential and the inference key (inference_identity.go).
 func (s *Server) mintedVarNames(ctx context.Context, sqid, app string, envs []string) (map[string]bool, error) {
 	st := s.cfg.Releases
-	names := map[string]bool{relayVar: true}
+	names := map[string]bool{relayVar: true, inferenceVar: true}
 	storePrefixes := []string{objstore.DefaultEnvPrefix}
 	for _, env := range append([]string{""}, envs...) {
 		rec, _, err := objstore.GetIn(ctx, st, sqid, app, env)

@@ -1,0 +1,41 @@
+1. **P1 — Task 12: an in-progress write can outlive its admitting token.**  
+   [Plan:1075](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1075) sets the write deadline to `now + 10s`; `Cut` waits for that write’s mutex. A write started just before token expiry can therefore continue after expiry while the expiry callback waits. This violates [spec:419](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/specs/2026-09-21-platform-inference-design.md:419). The planned writer test starts its write **after** expiry and misses this case.  
+   **Fix:** bound each write and flush by `min(requestDeadline, now+writeTimeout)`, handle deadline-setting failures, and test a write already blocked when the token expires.  
+   **Fault family:** downstream delivery must end with the admitting token.
+
+2. **P1 — Tasks 10–11: failed admission leaks account slots.**  
+   [Plan:885](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:885) acquires the account slot before checking the grant slot. [Plan:987](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:987) permits release only after settlement commits. A full grant, insufficient balance, or failed hold insert leaves no hold to settle. Repeating such refusals exhausts the account’s 32 slots permanently. The listed refusal tests do not check subsequent capacity.  
+   **Fix:** give admission explicit ownership of reservations and unwind every unsuccessful path. Transfer account-slot ownership to settlement only after the hold commits. Test repeated grant-cap and balance refusals followed by a successful request.  
+   **Fault family:** every acquired slot has exactly one release.
+
+3. **P1 — Tasks 9, 11 and 13: app-key admission can escape an authority cut.**  
+   App-key authentication occurs before body parsing; the later admission sequence at [plan:995](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:995) takes an account slot without revalidating the credential or serving state. Meanwhile, [plan:1161](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1161) cuts registered flights only. Pause an authenticated request while reading its body, disable the app and complete `CutWhere`, then resume the request: it can register and dial after the cut has passed. This defeats [spec:712](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/specs/2026-09-21-platform-inference-design.md:712).  
+   **Fix:** serialize final authority validation and flight registration against `CutWhere`’s registry walk. Add an interleaving test paused after initial app-key authentication; after disable, it must neither dial nor deliver a response.  
+   **Fault family:** authority removal must cover concurrent admission.
+
+4. **P1 — Tasks 11 and 13: settlement removes a request from the live set before delivery ends.**  
+   [Plan:1013](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1013) settles a buffered response before the handler writes it, while [plan:1019](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1019) removes the live-set entry on commit. An app-key response paused between settlement and delivery consequently has no specified registration for `CutWhere` to find. It can deliver after disable or lease lapse.  
+   **Fix:** separate settlement ownership from downstream-flight registration. Release the account slot on settlement, but retain the cuttable flight until its handler ends. Test an authority cut after settlement commits but before a buffered response is written.  
+   **Fault family:** every unfinished downstream response remains revocable.
+
+5. **P1 — Tasks 11 and 13: a failed first-byte commit can turn delivered output into a released hold.**  
+   [Plan:1011](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1011) explicitly continues relaying when `MarkFirstByte` fails. If the process then dies before settlement commits, recovery at [plan:1151](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1151) sees `first_byte=false` and releases the hold. The client received output, but the account pays nothing. This contradicts the recovery rule at [spec:1329](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/specs/2026-09-21-platform-inference-design.md:1329).  
+   **Fix:** make successful durable first-byte recording a barrier to downstream delivery; retry or fail closed instead of logging and continuing. Add a `MarkFirstByte` fault followed by a crash, asserting that no delivered response recovers as `restart_release`.  
+   **Fault family:** delivered output must have durable recovery accounting.
+
+6. **P1 — Task 12: client disconnect is absent from the handler’s wait conditions.**  
+   The exhaustive handler selection at [plan:1080](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1080) watches vendor events, explicit cuts, the deadline and pump completion, but not `r.Context().Done()`. If the client disconnects while the fake vendor is gated, no write detects it and the handler retains the grant slot. The reconnect assertion in [plan:1100](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1100) therefore fails until the vendor resumes or a timeout fires.  
+   **Fix:** make client-context cancellation end the handler and trigger downstream cut notification without cancelling the pump. Ensure pump channel sends can observe that notification. Test disconnect both before headers and between chunks, asserting slot release before releasing the vendor gate.  
+   **Fault family:** downstream disconnect promptly releases the grant slot while upstream accounting continues.
+
+7. **P2 — Tasks 10 and 13: renewal relies on a state that expiry updates only during sweeping.**  
+   Renewal at [plan:894](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:894) checks `open`; [plan:1157](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:1157) closes expired gates on the 30-second sweep. Between the deadline and that sweep, renewal can return 201 with an already-expired token instead of 409 `grant_closed`.  
+   **Fix:** check `now >= grant.Deadline` under the grant mutex on renewal. Test expiry without running a sweep.  
+   **Fault family:** grant eligibility follows its deadline independently of maintenance timing.
+
+8. **P2 — Tasks 6 and 15: the conformance fixtures are not the required independent evidence.**  
+   [Plan:188](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/plans/2026-11-30-inference-plan-1-core.md:188) substitutes handwritten bodies and defers recording to a follow-up. [Spec:1784](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/inference-spec-2/docs/superpowers/specs/2026-09-21-platform-inference-design.md:1784) requires bodies recorded from a pinned Pi version. Fixtures transcribed from the same field list as the parser cannot detect a mismatch between that list and Pi’s actual requests.  
+   **Fix:** make recording the specified turns from a pinned Pi version a required task before conformance is declared complete; retain handwritten fixtures as supplemental cases.  
+   **Fault family:** harness compatibility must be verified against actual harness output.
+
+**NOT READY**

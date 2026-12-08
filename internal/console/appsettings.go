@@ -1159,6 +1159,8 @@ func renameAdvice(err error, to string) string {
 		return "This app is temporary, so it cannot be renamed. Make it permanent first with carlos apps keep."
 	case errors.Is(err, ErrTemporaryNameReserved):
 		return "Names starting with tmp- are kept for temporary sites. Choose another name."
+	case errors.Is(err, errInferenceEnabled):
+		return inferenceRenamePage
 	case strings.Contains(msg, "already has an app"):
 		return "This account already has an app (or a trashed app) named " + to + "."
 	case strings.Contains(msg, "legacy owner grant"):
@@ -1866,6 +1868,9 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 func moveAdvice(err error, destName string) string {
 	if errors.Is(err, ErrTemporaryApp) {
 		return "This app is temporary, so it cannot move. Make it permanent first with carlos apps keep."
+	}
+	if errors.Is(err, errInferenceEnabled) {
+		return inferenceMovePage
 	}
 	if strings.Contains(err.Error(), "already claims") {
 		return destName + " already has a different app with this name."

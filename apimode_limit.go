@@ -1,9 +1,12 @@
 package main
 
-// The bounded GET reader behind getJSON, getJSONHeader and getJSONLimit.
+// The bounded readers behind getJSON, getJSONHeader, getJSONLimit and
+// postJSONLimit.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -23,6 +26,23 @@ func (s *apiSession) getJSONLimit(ctx context.Context, path string, limit int64)
 	return status, body, err
 }
 
+// postJSONLimit is postJSON for an answer that can pass 1 MiB: it reads at
+// most limit bytes and fails with errResponseTooLarge past them, where
+// postJSON would hand back a truncated body.
+func (s *apiSession) postJSONLimit(ctx context.Context, path string, in any, limit int64) (int, []byte, error) {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.c.base+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	status, _, body, err := s.doLimit(req, limit)
+	return status, body, err
+}
+
 // getJSONHeaderLimit is the one GET reader: it reads limit+1 bytes so an
 // answer of exactly limit bytes is whole and one byte more is an error.
 func (s *apiSession) getJSONHeaderLimit(ctx context.Context, path string, limit int64) (int, http.Header, []byte, error) {
@@ -30,6 +50,12 @@ func (s *apiSession) getJSONHeaderLimit(ctx context.Context, path string, limit 
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	return s.doLimit(req, limit)
+}
+
+// doLimit sends req with the session's bearer and reads at most limit
+// bytes of the answer: one byte more is errResponseTooLarge.
+func (s *apiSession) doLimit(req *http.Request, limit int64) (int, http.Header, []byte, error) {
 	if s.c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.c.token)
 	}

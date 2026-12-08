@@ -23,7 +23,7 @@ func TestGVisorHardening(t *testing.T) {
 		// F4: the measured host bounding set, as systemctl shows it.
 		"CapabilityBoundingSet": "cap_chown cap_dac_override cap_setgid cap_setuid cap_sys_admin cap_setfcap",
 		"IPAddressDeny":         "0.0.0.0/0 ::/0",
-		"InaccessiblePaths":     "/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh",
+		"InaccessiblePaths":     "/etc/carlos -/etc/carlos-mailer -/etc/carlos-inference -/etc/shadow -/etc/gshadow -/etc/ssh",
 		// F4 round 2: whole trees emptied (every app's build, every
 		// tenant's data, every socket and runsc state on the box, /var);
 		// each unit binds back what it is handed.
@@ -44,7 +44,7 @@ func TestGVisorHardening(t *testing.T) {
 		"SystemCallErrorNumber=ENOSYS\n" +
 		"CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SETFCAP\n" +
 		"IPAddressDeny=any\n" +
-		"InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh\n" +
+		"InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/carlos-inference -/etc/shadow -/etc/gshadow -/etc/ssh\n" +
 		"TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro\n"
 	for range 3 {
 		if got := GVisorHardeningLines(); got != lines {

@@ -45,13 +45,14 @@ run "the_existing_rules_are_unchanged" {
 
   assert {
     condition = (
-      length(aws_s3_bucket_lifecycle_configuration.deployment.rule) == 5 &&
+      length(aws_s3_bucket_lifecycle_configuration.deployment.rule) == 7 &&
       toset([for r in aws_s3_bucket_lifecycle_configuration.deployment.rule : r.id]) == toset([
         "geoip-noncurrent", "db-reads-expire", "db-reads-delete-markers",
         "media-results-expire", "media-results-delete-markers",
+        "inference-replica-noncurrent", "inference-replica-delete-markers",
       ])
     )
-    error_message = "the deployment bucket's lifecycle holds exactly the geoip, db-reads and media-results rules"
+    error_message = "the deployment bucket's lifecycle holds exactly the geoip, db-reads, media-results and inference replica rules"
   }
 
   assert {

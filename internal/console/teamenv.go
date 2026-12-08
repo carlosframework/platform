@@ -26,13 +26,14 @@ import (
 // prefix (mail.EnvNames) and the submit transport's From the switch
 // delivers in their place (mail.MailFromName, <stem>_MAIL_FROM), the
 // object-store five and the scan callback secret from each store record's
-// prefix (the app store and env's own store), plus the three fixed names:
-// the mail-events key, CARLOS_RELAY and CARLOS_MAIL. A team's PUT /config
+// prefix (the app store and env's own store), plus the four fixed names:
+// the mail-events key, CARLOS_RELAY, CARLOS_MAIL and CARLOS_INFERENCE
+// (inference_identity.go). A team's PUT /config
 // refuses any of them; adopt and fork never copy them. An app with no mail
 // or store record contributes only the fixed names: a prefix the member
 // has not chosen yet protects nothing.
 func (s *Server) platformManagedKeys(ctx context.Context, acct, app, env string) (map[string]bool, error) {
-	keys := map[string]bool{MailEventsKeyEnv: true, relayVar: true, mailTransportVar: true}
+	keys := map[string]bool{MailEventsKeyEnv: true, relayVar: true, mailTransportVar: true, inferenceVar: true}
 	if rec, _, err := mail.Get(ctx, s.cfg.Releases, acct, app); err != nil {
 		return nil, fmt.Errorf("mail record: %w", err)
 	} else if rec != nil && rec.Declared != nil && rec.Declared.EnvPrefix != "" {

@@ -43,6 +43,12 @@ var runtimeDirectorySites = map[string]runtimeDirectorySite{
 	"internal/caps/converge.go":             {"reader", 3, "scanClaims, dropInHas and RuntimeDirClaimant read claims back"},
 	"internal/host/consolefleet.go":         {"reader", 3, "root's console step reads console.service's property and names it in reasons"},
 	"internal/instancectl/gvisorunit.go":    {"reader", 1, "checks the gVisor unit's properties"},
+	// The inference gateway's own units (platform inference design §5.1):
+	// platform directories under the carlos- prefix ReservedRuntimeDir
+	// closes to every app's runtime_dir.
+	"internal/host/units/carlos-inference.service":            {"writer", 1, "carlos-inference (0700), the gateway's root-only control socket directory"},
+	"internal/host/units/carlos-inference-litestream.service": {"writer", 1, "carlos-inference-litestream (0700), the replicator's generated litestream config"},
+	"internal/inferencebox/replicate.go":                      {"reader", 1, "names RuntimeDirectory= in the replicator's error for a missing $RUNTIME_DIRECTORY; hands out nothing"},
 }
 
 // runtimeDirSite is one spelling found in a file, and the directory it

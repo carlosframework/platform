@@ -59,6 +59,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/lease"
@@ -136,6 +137,42 @@ type policyAcquisition struct {
 	done   chan struct{}
 }
 
+// ctxMutex is a mutex whose Lock gives up when ctx ends, so a caller with a
+// deadline (a door's post-commit publication, Astra inference Task 6 r1-1)
+// never waits on another holder past it. The zero value is unlocked.
+type ctxMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *ctxMutex) slot() chan struct{} {
+	m.once.Do(func() { m.ch = make(chan struct{}, 1) })
+	return m.ch
+}
+
+// Lock takes the mutex, or returns ctx's error if ctx ends first. A ctx
+// already ended never takes it.
+func (m *ctxMutex) Lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case m.slot() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Unlock releases the mutex; unlocking an unlocked one is a bug.
+func (m *ctxMutex) Unlock() {
+	select {
+	case <-m.slot():
+	default:
+		panic("console: ctxMutex: unlock of an unlocked mutex")
+	}
+}
+
 // policyWriter returns the current holding, acquiring the lease if there is
 // none or the last one was lost. The caller keeps the holding for its whole
 // write and checks it with policyAttempt before every signing and publication.
@@ -148,7 +185,11 @@ func (s *Server) policyWriter(ctx context.Context) (policyHolding, *doorRefusal)
 		return policyHolding{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyLeaseMissingMsg}
 	}
 	unavailable := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyLeaseUnavailableMsg}
-	s.policyLeaseMu.Lock()
+	// An acquisition in progress elsewhere is waited for only while ctx
+	// lasts; a caller whose ctx ends first is told the lease is unavailable.
+	if s.policyLeaseMu.Lock(ctx) != nil {
+		return policyHolding{}, unavailable
+	}
 	defer s.policyLeaseMu.Unlock()
 
 	s.policyStateMu.Lock()
@@ -210,10 +251,10 @@ func (s *Server) policyWriter(ctx context.Context) (policyHolding, *doorRefusal)
 		if strings.TrimSpace(held.Owner) == "" {
 			// A lock with no owner: name the expiry alone, never "()".
 			return policyHolding{}, &doorRefusal{Status: http.StatusServiceUnavailable,
-				Msg: fmt.Sprintf(policyLeaseHeldNoOwnerMsg, until)}
+				Msg: fmt.Sprintf(policyLeaseHeldNoOwnerMsg, until), cause: held}
 		}
 		return policyHolding{}, &doorRefusal{Status: http.StatusServiceUnavailable,
-			Msg: fmt.Sprintf(policyLeaseHeldMsg, held.Owner, until)}
+			Msg: fmt.Sprintf(policyLeaseHeldMsg, held.Owner, until), cause: held}
 	}
 	s.policyLogf("console: policy writer lease: %v", err)
 	return policyHolding{}, unavailable
