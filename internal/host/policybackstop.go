@@ -23,3 +23,19 @@ func policyBackstop(getenv func(string) string) time.Duration {
 	}
 	return 0
 }
+
+// policyRevNoter is the fast loop's policyRev (#1357): on a fleet box, which
+// has no change index, it hands each serial read's app-policy token to the
+// armed policy cache (NoteRevision), so an announced policy change is listed
+// by the full pass that same serial move runs. On any other box it is nil:
+// the change index already moves an app's generation on a policy write.
+func policyRevNoter(getenv func(string) string) func(string) {
+	if !shouldSkipPublisherElection(getenv) {
+		return nil
+	}
+	return func(rev string) {
+		if c := armedPolicyCache.Load(); c != nil {
+			c.NoteRevision(rev)
+		}
+	}
+}

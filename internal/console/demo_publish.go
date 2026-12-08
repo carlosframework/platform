@@ -44,6 +44,10 @@ func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, ou
 	defer s.lockAccount(d.AccountSqid)() // account -> app -> hostname, including allocation
 	for {
 		done := false
+		// announce: this round's policy stage wrote, or may have written, the
+		// policy object. The token moves after the round, once its policy
+		// attempt is released, whatever the round returned (#1357).
+		announce := false
 		err := s.withDemoLocked(ctx, d.ID, func(current DemoRow, life AppLife) error {
 			if !s.cfg.Demo.Enabled || s.cfg.HostClaim || !demoJobMatches(current, life, j) || d.Generation != current.Generation || d.AccountID != current.AccountID || d.AccountSqid != current.AccountSqid || d.App != current.App || d.Host != current.Host || d.Fleet != current.Fleet || d.AssignedBox != current.AssignedBox {
 				return errDemoJob
@@ -112,7 +116,9 @@ func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, ou
 			next := ""
 			switch stage {
 			case "":
-				if err := s.writeDemoPolicy(ctx, current, life); err != nil {
+				wrote, err := s.writeDemoPolicy(ctx, current, life)
+				announce = wrote
+				if err != nil {
 					return err
 				}
 				p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, j.Account, j.App)
@@ -166,6 +172,9 @@ func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, ou
 			}
 			return err
 		})
+		if announce {
+			s.bumpSerialAppPolicy(ctx) // the policy object changed, or may have (#1357)
+		}
 		if err != nil || done {
 			return err
 		}

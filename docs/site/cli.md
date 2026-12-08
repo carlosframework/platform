@@ -269,7 +269,7 @@ On your own fleet, an app can also use 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g 
 
 After a size change, the command prints each box's memory committed to awake instances, out of its total. CPU and IO change at once. A larger size's memory applies when an instance next starts or is deployed. A smaller size applies only when the instance starts cold. Restart it to apply the new memory now. `carlos status --layout` shows the size each instance runs at.
 
-The console records a change, and the app's boxes apply it. A box in your own fleet usually picks up a policy change within about 6 minutes and at most about 11; a box that follows the deployment's change index does so within seconds; any other box takes up to about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range.
+The console records the change and announces it. A box in your own fleet usually picks it up within seconds. If the announcement is missed or deferred, its 5-minute check picks it up usually within about 6 minutes, and at most about 11. A box that follows the change index picks it up within seconds. Any other box takes up to about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range.
 
 #### Interactive sessions
 

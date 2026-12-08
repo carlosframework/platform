@@ -5597,16 +5597,24 @@ func (s *Server) appPolicyPresent(ctx context.Context, acct *Account, app string
 // claims a failed delete is an issued effect: it settles uncertain and leaves
 // the name's admission closed, so later creates of the name fail closed until
 // claim recovery covers it (a follow-up for claim activation).
-func (s *Server) clearAppPolicy(ctx context.Context, acct *Account, app string) error {
+//
+// announce reports a delete that may have landed (policyWriteMayHaveLanded):
+// the caller moves the app-policy token (#1357) once it has settled the
+// clear against its holding, so a slow announcement never reads as the
+// holding ending during the clear.
+func (s *Server) clearAppPolicy(ctx context.Context, acct *Account, app string) (announce bool, err error) {
 	if present, err := s.appPolicyPresent(ctx, acct, app); err != nil || !present {
+		return false, err
+	}
+	err = s.appMutation(ctx, acct, app, "app-policy-clear", func(ctx context.Context) error {
+		err := apppolicy.Delete(ctx, s.cfg.Releases, acct.Sqid, app)
+		announce = policyWriteMayHaveLanded(err)
 		return err
+	})
+	if err != nil {
+		return announce, fmt.Errorf("%w: %w", errAppPolicyClear, err)
 	}
-	if err := s.appMutation(ctx, acct, app, "app-policy-clear", func(ctx context.Context) error {
-		return apppolicy.Delete(ctx, s.cfg.Releases, acct.Sqid, app)
-	}); err != nil {
-		return fmt.Errorf("%w: %w", errAppPolicyClear, err)
-	}
-	return nil
+	return announce, nil
 }
 
 // handleNewAppForm is the create-app page; the claim itself stays on

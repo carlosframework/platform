@@ -121,16 +121,24 @@ func (s *Server) clearForCreate(ctx context.Context, acct *Account, app string, 
 		return false, err
 	}
 	actx, done, ref := s.policyAttempt(ctx, hold)
-	defer done()
 	if ref != nil {
+		done()
 		return false, fmt.Errorf("%w: %s", errAppPolicyClear, ref.Msg)
 	}
-	if err := s.clearAppPolicy(actx, acct, app); err != nil {
-		return false, err
-	}
+	announce, err := s.clearAppPolicy(actx, acct, app)
 	// In every mode: a sole holding's attempt context is the caller's own,
 	// and a create whose context ended is not finished on a store's word.
-	if actx.Err() != nil {
+	// Settled here, before the announcement, so the serial write's latency
+	// never counts against the holding.
+	ended := actx.Err() != nil
+	done()
+	if announce {
+		s.bumpSerialAppPolicy(ctx) // the old policy is gone, or may be (#1357)
+	}
+	if err != nil {
+		return false, err
+	}
+	if ended {
 		return false, fmt.Errorf("%w: the writer holding ended during the clear", errAppPolicyClear)
 	}
 	return true, nil

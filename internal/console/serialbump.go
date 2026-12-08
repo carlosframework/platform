@@ -30,13 +30,29 @@ import (
 // clamp still applies, measured from here: detached from cancellation, not
 // from time.
 func (s *Server) bumpSerial(ctx context.Context) {
+	s.announceSerial(ctx, release.BumpSerial, "serial bump", "boxes fall back to the hourly pass")
+}
+
+// bumpSerialAppPolicy is bumpSerial for a write or delete of a
+// control/app-policy/ object (#1357): the same bump, which also gives the
+// serial a fresh app-policy token, so a fleet box lists the policies on the
+// tick that sees it. Same contract as bumpSerial.
+func (s *Server) bumpSerialAppPolicy(ctx context.Context) {
+	s.announceSerial(ctx, release.BumpSerialAppPolicy, "serial bump (app policy)", "fleet boxes fall back to the policy backstop")
+}
+
+// announceSerial is both bumps' shared contract (bumpSerial's doc): no
+// bucket, no bump; detached from the caller's cancellation and clamped to
+// 2s; a failure is logged and fails the running job, never the caller.
+// what names the bump and fallback says what a lost one costs.
+func (s *Server) announceSerial(ctx context.Context, bump func(context.Context, release.Store, time.Time) error, what, fallback string) {
 	if s.cfg.Releases == nil {
 		return // no bucket on this console: nothing to announce into
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	if err := release.BumpSerial(ctx, s.cfg.Releases, time.Now()); err != nil {
-		log.Printf("console: serial bump: %v (boxes fall back to the hourly pass)", err)
-		jobFailed(ctx, fmt.Errorf("serial bump: %w (boxes fall back to the hourly pass)", err))
+	if err := bump(ctx, s.cfg.Releases, time.Now()); err != nil {
+		log.Printf("console: %s: %v (%s)", what, err, fallback)
+		jobFailed(ctx, fmt.Errorf("%s: %w (%s)", what, err, fallback))
 	}
 }

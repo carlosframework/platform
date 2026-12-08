@@ -575,9 +575,10 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		refusal *doorRefusal
-		reply   policyReply
-		ran     bool
+		refusal  *doorRefusal
+		reply    policyReply
+		ran      bool
+		announce bool
 	)
 	errRefused := errors.New("console: app policy: refused")
 	// Check the holding before mutation admission reads SQL. A lapsed
@@ -590,12 +591,18 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	}
 	err = s.appMutation(ctx, acct, app, policyAuditAction, func(ctx context.Context) error {
 		ran = true
-		reply, refusal = s.writePolicy(ctx, acct, app, addr, hold, pol, next, etag, detail)
+		reply, announce, refusal = s.writePolicy(ctx, acct, app, addr, hold, pol, next, etag, detail)
 		if refusal != nil {
 			return errRefused
 		}
 		return nil
 	})
+	if announce {
+		// Once the mutation has settled, refused or not: the object
+		// changed, or may have (publishPolicy), so the app-policy token
+		// moves (#1357).
+		s.bumpSerialAppPolicy(ctx)
+	}
 	switch {
 	case refusal != nil:
 		jsonError(w, refusal.Status, refusal.Msg)
@@ -608,7 +615,6 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 		// Recorded and published; only the mutation's own close failed.
 		s.policyLogf("console: app policy %s/%s: after the write: %v", acct.Sqid, app, err)
 	}
-	s.bumpSerial(ctx)
 	reply.NotChecked = notChecked
 	reply.Committed = committed
 	reply.Warnings = warnings
@@ -619,51 +625,53 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 // writePolicy is the write itself, inside the app mutation: the holding
 // check, the mandatory audit, the check before signing, the signing, the
 // record, and the publication. A refusal says what the caller answers.
+// announce is publishPolicy's: the caller moves the app-policy token once
+// its own mutation has settled.
 func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr string, hold policyHolding,
-	p apppolicy.Policy, next uint64, etag, detail string) (policyReply, *doorRefusal) {
+	p apppolicy.Policy, next uint64, etag, detail string) (reply policyReply, announce bool, refusal *doorRefusal) {
 	life, lifeErr := s.store.AppLife(acct.ID, app)
 	if lifeErr != nil || life != nil && life.DemoID != "" && (p.Demo == nil || p.Demo.ID != life.DemoID || p.Demo.Lifetime != life.Lifetime || p.Demo.ExpiresAt != life.ExpiresAt) {
-		return policyReply{}, &doorRefusal{Status: http.StatusForbidden, Msg: demoCopy["DEMO-POLICY"]}
+		return policyReply{}, false, &doorRefusal{Status: http.StatusForbidden, Msg: demoCopy["DEMO-POLICY"]}
 	}
 	if p.Demo != nil && (life == nil || life.DemoID != p.Demo.ID || !life.Temporary()) {
-		return policyReply{}, &doorRefusal{Status: http.StatusForbidden, Msg: demo.ErrPolicy.Error()}
+		return policyReply{}, false, &doorRefusal{Status: http.StatusForbidden, Msg: demo.ErrPolicy.Error()}
 	}
 	_, done, ref := s.policyAttempt(ctx, hold)
 	done()
 	if ref != nil {
-		return policyReply{}, ref
+		return policyReply{}, false, ref
 	}
 	if err := s.auditRequired(ctx, acct, app, addr, detail); err != nil {
 		s.policyLogf("console: app policy %s/%s: audit: %v", acct.Sqid, app, err)
-		return policyReply{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyAuditFailedMsg}
+		return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyAuditFailedMsg}
 	}
 	p.Account, p.App, p.Revision, p.SignedAt = acct.Sqid, app, next, time.Now().UTC()
 	_, done, ref = s.policyAttempt(ctx, hold)
 	if ref != nil {
-		return policyReply{}, ref
+		return policyReply{}, false, ref
 	}
 	wire, err := apppolicy.Sign(s.cfg.Key, p)
 	done()
 	if err != nil {
 		s.policyLogf("console: app policy %s/%s: sign: %v", acct.Sqid, app, err)
-		return policyReply{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
+		return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
 	}
 	if err := s.store.RecordAppPolicyContext(ctx, acct.ID, app, next, wire); err != nil {
 		s.policyLogf("console: app policy %s/%s: record revision %d: %v", acct.Sqid, app, next, err)
-		return policyReply{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
+		return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
 	}
 	// The content this holding builds on is now the table's.
 	s.markPolicyTouched(acct.Sqid+"/"+app, hold.n)
-	newETag, ref := s.publishPolicy(ctx, acct, app, hold, wire, next, etag)
+	newETag, announce, ref := s.publishPolicy(ctx, acct, app, hold, wire, next, etag)
 	if ref != nil {
-		return policyReply{}, ref
+		return policyReply{}, announce, ref
 	}
 	if err := s.store.SyncedAppPolicyContext(ctx, acct.ID, app, next, newETag); err != nil {
 		// The row stays pending, so the re-sign pass keeps it a candidate,
 		// and the next write finds the bytes equal to the recorded ones.
 		s.policyLogf("console: app policy %s/%s: mark revision %d published: %v", acct.Sqid, app, next, err)
 	}
-	return policyReply{Policy: p, ETag: newETag}, nil
+	return policyReply{Policy: p, ETag: newETag}, announce, nil
 }
 
 // publishPolicy writes the recorded bytes, compare-and-swap on etag, each
@@ -675,8 +683,13 @@ func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr strin
 // same bytes against the new ETag, up to doorKeyPublishAttempts. An object
 // that existed at the base read and has disappeared since (a purge) is never
 // recreated; a create whose object is still absent is tried again as a create.
+//
+// landed reports whether any attempt may have changed the object, a refused
+// publication included (a write that outlived its holding or lost its
+// reply still landed): the caller moves the app-policy token (#1357) after
+// its holding and mutation have settled, never inside them.
 func (s *Server) publishPolicy(ctx context.Context, acct *Account, app string, hold policyHolding,
-	wire []byte, next uint64, etag string) (string, *doorRefusal) {
+	wire []byte, next uint64, etag string) (newETag string, landed bool, refusal *doorRefusal) {
 	lost := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyLeaseLostMsg}
 	unpublished := &doorRefusal{Status: http.StatusBadGateway, Msg: policyUnpublishedMsg}
 	pub := s.policyPub()
@@ -684,30 +697,31 @@ func (s *Server) publishPolicy(ctx context.Context, acct *Account, app string, h
 	for attempt := 0; attempt < doorKeyPublishAttempts; attempt++ {
 		actx, done, ref := s.policyAttempt(ctx, hold)
 		if ref != nil {
-			return "", ref
+			return "", landed, ref
 		}
-		newETag, err := apppolicy.PutWire(actx, s.cfg.Releases, acct.Sqid, app, wire, etag)
+		put, err := apppolicy.PutWire(actx, s.cfg.Releases, acct.Sqid, app, wire, etag)
+		landed = landed || policyWriteMayHaveLanded(err)
 		if err == nil && !hold.sole && actx.Err() != nil {
 			// The store answered after the attempt's holding check expired:
 			// a write that outlived its holding is never reported published.
 			// The row stays pending.
 			done()
 			s.policyLogf("console: app policy %s/%s: publish revision %d: the writer holding ended during the write", acct.Sqid, app, next)
-			return "", lost
+			return "", landed, lost
 		}
 		if err == nil {
 			done()
-			return newETag, nil
+			return put, landed, nil
 		}
 		if !hold.sole && actx.Err() != nil {
 			done()
 			s.policyLogf("console: app policy %s/%s: publish revision %d: the writer holding ended: %v", acct.Sqid, app, next, err)
-			return "", lost
+			return "", landed, lost
 		}
 		if !errors.Is(err, release.ErrCASConflict) {
 			done()
 			s.policyLogf("console: app policy %s/%s: publish revision %d: %v", acct.Sqid, app, next, err)
-			return "", unpublished
+			return "", landed, unpublished
 		}
 		b, got, gotETag, gerr := apppolicy.GetForUpdate(actx, s.cfg.Releases, pub, acct.Sqid, app)
 		ended := !hold.sole && actx.Err() != nil
@@ -715,25 +729,36 @@ func (s *Server) publishPolicy(ctx context.Context, acct *Account, app string, h
 		switch {
 		case ended:
 			s.policyLogf("console: app policy %s/%s: publish revision %d: the writer holding ended", acct.Sqid, app, next)
-			return "", lost
+			return "", landed, lost
 		case gerr == nil && bytes.Equal(got, wire):
-			return gotETag, nil
+			// The bucket holds these bytes; whoever wrote them, announce.
+			return gotETag, true, nil
 		case gerr == nil && b.Revision >= next:
 			s.policyLogf("console: app policy %s/%s: publish revision %d: the bucket holds another writer's revision %d",
 				acct.Sqid, app, next, b.Revision)
-			return "", lost
+			return "", landed, lost
 		case gerr == nil || errors.Is(gerr, apppolicy.ErrUnverifiable):
 			etag = gotETag
 		case errors.Is(gerr, os.ErrNotExist) && created:
 			// Still no object: the next attempt is the same create.
 		default:
 			s.policyLogf("console: app policy %s/%s: publish revision %d: re-read: %v", acct.Sqid, app, next, gerr)
-			return "", unpublished
+			return "", landed, unpublished
 		}
 	}
 	s.policyLogf("console: app policy %s/%s: publish revision %d: %d attempts lost the compare-and-swap",
 		acct.Sqid, app, next, doorKeyPublishAttempts)
-	return "", unpublished
+	return "", landed, unpublished
+}
+
+// policyWriteMayHaveLanded reports whether a policy PutWire or Delete that
+// answered err may have changed the object: anything but a lost
+// compare-and-swap or an absent object, the store's own sentinels for a
+// request refused before writing. The store has no sentinel for a denied
+// request, so a denial is treated as possibly landed: a spurious listing is
+// cheap, a missed revoke is not.
+func policyWriteMayHaveLanded(err error) bool {
+	return !errors.Is(err, release.ErrCASConflict) && !errors.Is(err, os.ErrNotExist)
 }
 
 // policyResignAction is the re-sign's app mutation.
@@ -941,14 +966,20 @@ func (s *Server) resignAppPolicy(ctx context.Context, acct *Account, app string,
 	ctx, cancel := context.WithTimeout(ctx, doorKeyPublishBudget)
 	defer cancel()
 	var (
-		res error
-		ran bool
+		res      error
+		ran      bool
+		announce bool
 	)
 	err := s.appMutation(ctx, acct, app, policyResignAction, func(ctx context.Context) error {
 		ran = true
-		res = s.resignAppPolicyLocked(ctx, acct, app, hold)
+		announce, res = s.resignAppPolicyLocked(ctx, acct, app, hold)
 		return res
 	})
+	if announce {
+		// After the mutation has settled: the repair changed what boxes
+		// read, so the app-policy token moves (#1357).
+		s.bumpSerialAppPolicy(ctx)
+	}
 	if ran && res != nil {
 		return res
 	}
@@ -957,26 +988,28 @@ func (s *Server) resignAppPolicy(ctx context.Context, acct *Account, app string,
 
 // resignAppPolicyLocked is the re-sign itself: the base read, then the
 // recorded content signed again at its recorded revision, recorded, and
-// published replace-only on the ETag just read.
-func (s *Server) resignAppPolicyLocked(ctx context.Context, acct *Account, app string, hold policyHolding) error {
+// published replace-only on the ETag just read. announce reports a repair
+// (the bucket held other bytes than the record) whose write may have
+// landed; an ordinary re-sign keeps the content and never announces.
+func (s *Server) resignAppPolicyLocked(ctx context.Context, acct *Account, app string, hold policyHolding) (announce bool, err error) {
 	r, err := s.readPolicyBase(ctx, acct, app, hold, true)
 	if s.policyAfterBase != nil {
 		s.policyAfterBase(acct.Sqid, app)
 	}
 	if err != nil {
-		return err
+		return announce, err
 	}
 	row := r.row
 	if r.etag == "" {
 		// Absent: a purge or a create-time clear. Never recreated; the row
 		// is a confirmed absence until an operator writes again.
 		if row.Revision == 0 {
-			return nil
+			return announce, nil
 		}
 		if err := s.store.SyncedAppPolicyContext(ctx, acct.ID, app, row.Revision, ""); err != nil {
-			return fmt.Errorf("mark revision %d absent: %w", row.Revision, err)
+			return announce, fmt.Errorf("mark revision %d absent: %w", row.Revision, err)
 		}
-		return nil
+		return announce, nil
 	}
 	if r.base.Revision == 0 {
 		// The base is empty: the object does not verify and there is no row
@@ -987,13 +1020,14 @@ func (s *Server) resignAppPolicyLocked(ctx context.Context, acct *Account, app s
 			s.policyLogf("console: app policy %s/%s: not re-signing an object that does not verify; an operator write repairs it",
 				acct.Sqid, app)
 		}
-		return nil
+		return announce, nil
 	}
 	p, err := apppolicy.OpenKey(s.policyPub(), row.Wire, acct.Sqid, app)
 	if err != nil {
-		return fmt.Errorf("open recorded revision %d: %w", row.Revision, err)
+		return announce, fmt.Errorf("open recorded revision %d: %w", row.Revision, err)
 	}
-	if !bytes.Equal(r.wire, row.Wire) {
+	repair := !bytes.Equal(r.wire, row.Wire)
+	if repair {
 		var held uint64
 		if r.bucket != nil {
 			held = r.bucket.Revision
@@ -1006,41 +1040,44 @@ func (s *Server) resignAppPolicyLocked(ctx context.Context, acct *Account, app s
 
 	_, done, ref := s.policyAttempt(ctx, hold)
 	if ref != nil {
-		return errPolicyResignLost
+		return announce, errPolicyResignLost
 	}
 	wire, err := apppolicy.Sign(s.cfg.Key, p)
 	done()
 	if err != nil {
-		return fmt.Errorf("sign revision %d: %w", rev, err)
+		return announce, fmt.Errorf("sign revision %d: %w", rev, err)
 	}
 	// The record never lags the bucket.
 	if err := s.store.ResignAppPolicyContext(ctx, acct.ID, app, rev, wire); err != nil {
-		return fmt.Errorf("record re-signed revision %d: %w", rev, err)
+		return announce, fmt.Errorf("record re-signed revision %d: %w", rev, err)
 	}
 	actx, done, ref := s.policyAttempt(ctx, hold)
 	if ref != nil {
-		return errPolicyResignLost
+		return announce, errPolicyResignLost
 	}
 	// One attempt, replace-only: a lost compare-and-swap is never retried.
 	newETag, err := apppolicy.PutWire(actx, s.cfg.Releases, acct.Sqid, app, wire, r.etag)
 	ended := !hold.sole && actx.Err() != nil
 	done()
+	// An ordinary re-sign keeps the content; boxes take its new ETag at
+	// their backstop.
+	announce = repair && policyWriteMayHaveLanded(err)
 	switch {
 	case ended:
 		// A write that outlived its holding is never reported published;
 		// the row stays pending.
 		s.policyLogf("console: app policy %s/%s: re-sign revision %d: the writer holding ended during the write", acct.Sqid, app, rev)
-		return errPolicyResignLost
+		return announce, errPolicyResignLost
 	case errors.Is(err, release.ErrCASConflict) || errors.Is(err, os.ErrNotExist):
 		s.policyLogf("console: app policy %s/%s: the object changed since it was read; not re-signing it in this pass", acct.Sqid, app)
-		return nil
+		return announce, nil
 	case err != nil:
-		return fmt.Errorf("publish re-signed revision %d: %w", rev, err)
+		return announce, fmt.Errorf("publish re-signed revision %d: %w", rev, err)
 	}
 	if err := s.store.SyncedAppPolicyContext(ctx, acct.ID, app, rev, newETag); err != nil {
-		return fmt.Errorf("mark re-signed revision %d published: %w", rev, err)
+		return announce, fmt.Errorf("mark re-signed revision %d published: %w", rev, err)
 	}
-	return nil
+	return announce, nil
 }
 
 // policyOtherIncarnation reports whether, under claims, the recorded policy

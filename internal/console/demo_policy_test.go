@@ -26,8 +26,12 @@ func TestDemoPolicyRoundTrip(t *testing.T) {
 	store := release.NewDirStore(t.TempDir())
 	s := &Server{store: st, cfg: Config{Demo: cfg, Key: key, Releases: store}}
 	for rev := uint64(1); rev <= 2; rev++ {
-		if err := s.writeDemoPolicy(t.Context(), row, *life); err != nil {
-			t.Fatal(err)
+		if announce, err := s.writeDemoPolicy(t.Context(), row, *life); err != nil || !announce {
+			t.Fatalf("writeDemoPolicy: announce %v, %v; want true, nil", announce, err)
+		}
+		// The caller announces, once its policy attempt is released (#1357).
+		if doc, _, err := release.ReadSerial(t.Context(), store); err != nil || doc.AppPolicyRev != "" || doc.Serial != 0 {
+			t.Fatalf("writeDemoPolicy moved the serial itself: %+v %v", doc, err)
 		}
 		p, _, err := apppolicy.Get(t.Context(), store, pub, row.AccountSqid, row.App, time.Now())
 		if err != nil || p.Demo == nil || p.Demo.ID != row.ID || p.Demo.Lifetime != life.Lifetime || p.Revision != rev || p.DefaultSize != "small" || p.EgressMode != "deny-all" {
@@ -39,7 +43,7 @@ func TestDemoPolicyRoundTrip(t *testing.T) {
 		}
 	}
 	life.Lifetime = "wrong"
-	if err := s.writeDemoPolicy(t.Context(), row, *life); err == nil {
+	if _, err := s.writeDemoPolicy(t.Context(), row, *life); err == nil {
 		t.Fatal("stale lifecycle accepted")
 	}
 }

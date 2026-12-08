@@ -2212,7 +2212,6 @@ file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed be
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
 file-lines	internal/console	server.go	-	4051	# raised: public shares, Config.Shares (one field; the settings type and every share function live in shares.go)
-file-lines	internal/host	agent.go	-	3030
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
 release-importers	internal/release	-	-	66	# raised: scripts/pathmapcheck reads claims and edges files from the store (#186 pre-roll check)

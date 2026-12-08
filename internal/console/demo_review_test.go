@@ -105,6 +105,9 @@ func TestDemoZoneRecordCreators(t *testing.T) {
 }
 
 // Fail the next matching remote operation at a durable publication boundary.
+// The serial is not one: the app-policy announcement after a round (#1357)
+// logs a failure and never fails publication, so it is never the fault's
+// target.
 type demoPublishFaultStore struct {
 	release.Store
 	stage           func() string
@@ -113,21 +116,21 @@ type demoPublishFaultStore struct {
 	hit             bool
 }
 
-func (s *demoPublishFaultStore) fail(op string) error {
-	if !s.hit && op == s.operation && s.stage() == s.want {
+func (s *demoPublishFaultStore) fail(op, key string) error {
+	if !s.hit && op == s.operation && key != release.SerialKey && s.stage() == s.want {
 		s.hit = true
 		return s.fault
 	}
 	return nil
 }
 func (s *demoPublishFaultStore) Get(ctx context.Context, key string) ([]byte, string, error) {
-	if err := s.fail("get"); err != nil {
+	if err := s.fail("get", key); err != nil {
 		return nil, "", err
 	}
 	return s.Store.Get(ctx, key)
 }
 func (s *demoPublishFaultStore) Put(ctx context.Context, key string, b []byte, etag string) (string, error) {
-	if err := s.fail("put"); err != nil {
+	if err := s.fail("put", key); err != nil {
 		return "", err
 	}
 	return s.Store.Put(ctx, key, b, etag)

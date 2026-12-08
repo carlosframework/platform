@@ -20,7 +20,9 @@ import (
 // budget is stated in: listings that reach control/app-policy/ (List and
 // ListETags) and reads of keys under it (Get, GetIfChanged, Open). Every
 // other request passes uncounted. refuseList makes the policy listing
-// refused, as an edge older than the ETag listing answers.
+// refused, as an edge older than the ETag listing answers; failList makes
+// it fail as a network error does. onList, when set, runs inside every policy
+// ETag listing, before it reads, with no lock held.
 type countingStore struct {
 	*release.DirStore
 
@@ -29,6 +31,8 @@ type countingStore struct {
 	listETags  int
 	gets       map[string]int
 	refuseList bool
+	failList   bool
+	onList     func()
 }
 
 func newCountingStore(t *testing.T) *countingStore {
@@ -64,10 +68,16 @@ func (c *countingStore) ListETags(ctx context.Context, prefix string) ([]release
 	if policyPrefixOverlap(prefix) {
 		c.mu.Lock()
 		c.listETags++
-		refuse := c.refuseList
+		refuse, fail, hook := c.refuseList, c.failList, c.onList
 		c.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		if refuse {
 			return nil, fmt.Errorf("x: %w", release.ErrRefused)
+		}
+		if fail {
+			return nil, errors.New("connection reset")
 		}
 	}
 	return c.DirStore.ListETags(ctx, prefix)
@@ -557,7 +567,7 @@ func TestAPolicyCacheDefaultsToTheChangeIndexBackstop(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	seen := map[time.Duration]bool{}
 	for i := 0; i < 50; i++ {
-		c.completeBackstop(now)
+		c.completeBackstop(now, revTicket{})
 		d := c.next.Sub(now)
 		if d < release.ChangeIndexBackstop || d >= release.ChangeIndexBackstop*11/10 {
 			t.Fatalf("default backstop scheduled %s after a listing, want 30 to 33 minutes", d)
@@ -567,4 +577,337 @@ func TestAPolicyCacheDefaultsToTheChangeIndexBackstop(t *testing.T) {
 	if len(seen) < 2 {
 		t.Fatalf("default backstop scheduled the same delay 50 times; want jitter")
 	}
+}
+
+// Serial app-policy tokens (#1357): 32 lower-case hex characters, as the
+// console writes them.
+const (
+	policyRevA = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+	policyRevB = "1b2c3d4e5f60718293a4b5c6d7e8f90a"
+	policyRevC = "2c3d4e5f60718293a4b5c6d7e8f90a1b"
+)
+
+// newFleetBudgetFixture is a fleet box: no change index, the cache built as
+// the agent builds a fleet box's, and its token seeded before the first pass.
+func newFleetBudgetFixture(t *testing.T, apps ...string) *budgetFixture {
+	t.Helper()
+	b := newBudgetFixture(t, false, apps...)
+	b.cfg.Policies = NewPolicyCache(nil).WithBackstop(FleetPolicyBackstop)
+	b.cfg.Policies.NoteRevision(policyRevA)
+	return b
+}
+
+// revPass is one fast-tick serial read handing rev to the cache, then the
+// full pass it runs.
+func (b *budgetFixture) revPass(rev string) {
+	b.t.Helper()
+	b.cfg.Policies.NoteRevision(rev)
+	b.pass()
+}
+
+// wantListings fails unless c holds exactly n ETag listings and no plain
+// LIST of control/app-policy/.
+func (b *budgetFixture) wantListings(c counts, n int, what string) {
+	b.t.Helper()
+	if c.listETags != n || c.lists != 0 {
+		b.t.Fatalf("%s: %d ETag listings, %d LISTs; want %d and 0", what, c.listETags, c.lists, n)
+	}
+}
+
+// The first token seeds; any later different one, to or from "" included,
+// marks a listing pending; an equal one changes nothing.
+func TestPolicyCacheNoteRevisionSeedsThenMarksAnyChange(t *testing.T) {
+	c := NewPolicyCache(nil)
+	c.NoteRevision(policyRevA)
+	if c.rev != policyRevA || !c.revSeen || c.revPending {
+		t.Fatalf("after the first call: rev %q seen %v pending %v; want seeded, not pending", c.rev, c.revSeen, c.revPending)
+	}
+	c.NoteRevision(policyRevA)
+	if c.revPending {
+		t.Fatal("an equal token marked a listing pending")
+	}
+	for _, rev := range []string{"", policyRevB, policyRevA} {
+		c.revPending = false
+		c.NoteRevision(rev)
+		if c.rev != rev || !c.revPending {
+			t.Fatalf("token moved to %q: rev %q pending %v; want it noted and pending", rev, c.rev, c.revPending)
+		}
+	}
+	// A cache whose first token is "" seeds "" and forces nothing.
+	c = NewPolicyCache(nil)
+	c.NoteRevision("")
+	if !c.revSeen || c.revPending {
+		t.Fatalf("an empty first token: seen %v pending %v; want seeded, not pending", c.revSeen, c.revPending)
+	}
+}
+
+// Global constraint: zero added requests when no policy changed. A fleet
+// box's serial moves every few seconds for unrelated reasons; with the token
+// unchanged its full passes list only at the 5-minute backstop.
+func TestAPolicyTokenUnchangedAddsNoRequest(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop", "cart")
+	b.putPolicy("shop", policyGrant)
+	b.putPolicy("cart", policyGrant)
+	b.revPass(policyRevA) // boot: the first backstop lists
+	b.wantListings(b.cs.take(), 1, "the first pass")
+	for range 20 { // 4 minutes, inside the backstop
+		b.fx.now = b.fx.now.Add(12 * time.Second)
+		b.revPass(policyRevA)
+	}
+	b.wantNothing(b.cs.take(), "20 full passes with the token unchanged")
+}
+
+// A moved token lists on the next full pass, inside the backstop, and that
+// pass returns the revoke: an egress entry removed and re-signed, then a
+// policy deleted. Fails if a revoke waits for the 5-minute backstop.
+func TestAMovedPolicyTokenListsAndAppliesTheRevoke(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop", "cart", "blog")
+	for _, app := range []string{"shop", "cart", "blog"} {
+		b.putPolicy(app, policyGrant)
+	}
+	b.revPass(policyRevA)
+	b.cs.take()
+	cartSigned := b.fx.now
+
+	// One minute on, shop's egress entry is removed and re-signed.
+	b.fx.now = b.fx.now.Add(PolicyRevisionClamp)
+	signed := b.fx.now
+	b.putPolicy("shop", apppolicy.Policy{Revision: 2, DefaultSize: "large"})
+	b.revPass(policyRevB)
+	c := b.cs.take()
+	b.wantListings(c, 1, "the pass after the token moved")
+	if c.totalGets() != 1 || c.gets[b.key("shop")] != 1 {
+		t.Fatalf("the pass after the token moved: GETs %v; want only shop's key", c.gets)
+	}
+	wantCols(t, b.row("shop"), "", "large", signed.Add(apppolicy.Lifetime).Unix())
+	wantCols(t, b.row("cart"), "10.0.5.20", "large", cartSigned.Add(apppolicy.Lifetime).Unix())
+
+	// A minute later cart's policy is deleted: the listing no longer names
+	// it, so it is gone with no GET.
+	b.fx.now = b.fx.now.Add(PolicyRevisionClamp)
+	if err := b.cs.DirStore.Delete(ctx, b.key("cart")); err != nil {
+		t.Fatal(err)
+	}
+	b.revPass(policyRevC)
+	c = b.cs.take()
+	b.wantListings(c, 1, "the pass after the delete moved the token")
+	if c.totalGets() != 0 {
+		t.Fatalf("the pass after a delete: GETs %v; want none", c.gets)
+	}
+	wantCols(t, b.row("cart"), "", "", 0)
+	wantCols(t, b.row("blog"), "10.0.5.20", "large", cartSigned.Add(apppolicy.Lifetime).Unix())
+
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.revPass(policyRevC)
+	b.wantNothing(b.cs.take(), "the pass after, token unchanged")
+}
+
+// A box that read A, missed B and read C still lists.
+func TestAPolicyTokenMissedInBetweenStillLists(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop")
+	b.revPass(policyRevA)
+	b.cs.take()
+	b.fx.now = b.fx.now.Add(2 * time.Minute)
+	b.revPass(policyRevA)
+	b.wantNothing(b.cs.take(), "the token unchanged")
+	b.fx.now = b.fx.now.Add(2 * time.Second)
+	b.revPass(policyRevC)
+	b.wantListings(b.cs.take(), 1, "A then C")
+}
+
+// The clamp: a moved token is honoured at most once per PolicyRevisionClamp
+// after the last listing; one that moves inside the window stays pending and
+// lists at the first full pass past it. Fails if two edits a minute cost
+// more than one listing, or if the second is dropped.
+func TestAPolicyTokenListsAtMostOncePerClamp(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop")
+	b.revPass(policyRevA)
+	b.cs.take()
+	b.fx.now = b.fx.now.Add(2 * time.Minute)
+	first := b.fx.now
+	b.revPass(policyRevB)
+	b.wantListings(b.cs.take(), 1, "the first token move")
+
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.putPolicy("shop", policyGrant)
+	signed := b.fx.now
+	b.revPass(policyRevC)
+	b.wantNothing(b.cs.take(), "a second move 10 s after the listing")
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.revPass(policyRevC)
+	b.wantNothing(b.cs.take(), "a full pass 20 s after the listing")
+	wantCols(t, b.row("shop"), "", "", 0)
+
+	b.fx.now = first.Add(PolicyRevisionClamp)
+	b.revPass(policyRevC)
+	c := b.cs.take()
+	b.wantListings(c, 1, "the first full pass a minute after the listing")
+	if c.totalGets() != 1 || c.gets[b.key("shop")] != 1 {
+		t.Fatalf("the pass past the clamp: GETs %v; want only shop's key", c.gets)
+	}
+	wantCols(t, b.row("shop"), "10.0.5.20", "large", signed.Add(apppolicy.Lifetime).Unix())
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.revPass(policyRevC)
+	b.wantNothing(b.cs.take(), "the pass after the pending listing ran")
+}
+
+// A failed listing leaves the moved token pending: the next pass lists
+// again, and once that listing succeeds nothing is pending.
+func TestAFailedPolicyListingKeepsTheTokenPending(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop")
+	b.revPass(policyRevA)
+	b.cs.take()
+	b.cs.mu.Lock()
+	b.cs.failList = true
+	b.cs.mu.Unlock()
+	b.fx.now = b.fx.now.Add(2 * time.Minute)
+	b.revPass(policyRevB)
+	b.wantListings(b.cs.take(), 1, "the failed listing")
+	if !b.cfg.Policies.revPending {
+		t.Fatal("a failed listing cleared the pending token")
+	}
+
+	b.cs.mu.Lock()
+	b.cs.failList = false
+	b.cs.mu.Unlock()
+	b.fx.now = b.fx.now.Add(2 * time.Second)
+	b.revPass(policyRevB)
+	b.wantListings(b.cs.take(), 1, "the retry")
+	if b.cfg.Policies.revPending {
+		t.Fatal("the token is still pending after a listing succeeded")
+	}
+	b.fx.now = b.fx.now.Add(PolicyRevisionClamp)
+	b.revPass(policyRevB)
+	b.wantNothing(b.cs.take(), "a pass after the retry")
+}
+
+// A scoped pass never lists, even with a token pending; the next full pass
+// does.
+func TestAScopedPassNeverListsForAPendingPolicyToken(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop")
+	b.revPass(policyRevA)
+	b.cs.take()
+	b.fx.now = b.fx.now.Add(2 * time.Minute)
+	b.cfg.PolicyScope = func(acct, app string) bool { return acct == b.sqid && app == "shop" }
+	b.revPass(policyRevB)
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.revPass(policyRevB)
+	b.wantNothing(b.cs.take(), "scoped passes with a token pending")
+	b.cfg.PolicyScope = nil
+	b.revPass(policyRevB)
+	b.wantListings(b.cs.take(), 1, "the full pass after")
+}
+
+// revPending is the cache's pending flag, read under its own lock.
+func (c *PolicyCache) revPendingNow() bool {
+	c.revMu.Lock()
+	defer c.revMu.Unlock()
+	return c.revPending
+}
+
+// Fable final P2-1: the clamp counts only token-triggered listings. A
+// periodic listing at T, then a token move at T+30s: the next full pass
+// lists exactly once. Fails if a periodic listing opens a window in which a
+// revoke waits for the next floor pass.
+func TestAPeriodicListingDoesNotClampAMovedPolicyToken(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop")
+	b.putPolicy("shop", policyGrant)
+	b.revPass(policyRevA) // boot
+	b.cs.take()
+	b.fx.now = b.fx.now.Add(FleetPolicyBackstop)
+	b.revPass(policyRevA) // the floor pass: a periodic listing at T
+	b.wantListings(b.cs.take(), 1, "the periodic listing")
+
+	b.fx.now = b.fx.now.Add(30 * time.Second)
+	b.putPolicy("shop", apppolicy.Policy{Revision: 2, DefaultSize: "large"})
+	b.revPass(policyRevB)
+	c := b.cs.take()
+	b.wantListings(c, 1, "a token move 30 s after a periodic listing")
+	if c.totalGets() != 1 || c.gets[b.key("shop")] != 1 {
+		t.Fatalf("the pass after the token moved: GETs %v; want only shop's key", c.gets)
+	}
+	wantCols(t, b.row("shop"), "", "large", b.fx.now.Add(apppolicy.Lifetime).Unix())
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.revPass(policyRevB)
+	b.wantNothing(b.cs.take(), "the pass after")
+}
+
+// Fable final P3: a listing that completed before the first token (the
+// serial was held at boot) may predate a token move, so the seed is pending:
+// one extra listing per agent start, and no more.
+func TestAPolicyTokenSeededAfterAListingListsOnce(t *testing.T) {
+	b := newBudgetFixture(t, false, "shop")
+	b.cfg.Policies = NewPolicyCache(nil).WithBackstop(FleetPolicyBackstop)
+	b.pass() // boot's listing, the serial still held: no token yet
+	b.cs.take()
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.revPass(policyRevA) // the seed
+	b.wantListings(b.cs.take(), 1, "the first token after a listing")
+	for range 5 {
+		b.fx.now = b.fx.now.Add(20 * time.Second)
+		b.revPass(policyRevA)
+	}
+	b.wantNothing(b.cs.take(), "passes after the seeded listing, token unchanged")
+}
+
+// Astra census P2: NoteRevision never waits for a listing in flight (read
+// holds c.mu across it), and a token noted during a listing stays pending:
+// the listing that began before it does not answer it. The in-flight
+// listing was token-triggered, so the newer token lists at the first full
+// pass PolicyRevisionClamp after it.
+func TestAPolicyTokenNotedDuringAListingStaysPending(t *testing.T) {
+	b := newFleetBudgetFixture(t, "shop")
+	b.revPass(policyRevA)
+	b.cs.take()
+	b.fx.now = b.fx.now.Add(2 * time.Minute)
+	listedAt := b.fx.now
+	b.cfg.Policies.NoteRevision(policyRevB)
+
+	started, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	b.cs.mu.Lock()
+	b.cs.onList = func() { once.Do(func() { close(started); <-gate }) }
+	b.cs.mu.Unlock()
+	released := false
+	unblock := func() {
+		if !released {
+			released = true
+			close(gate)
+		}
+	}
+	defer unblock()
+	passErr := make(chan error, 1)
+	go func() { passErr <- Reconcile(ctx, b.store, b.reg, b.cfg) }()
+	<-started
+
+	noted := make(chan struct{})
+	go func() { b.cfg.Policies.NoteRevision(policyRevC); close(noted) }()
+	select {
+	case <-noted:
+	case <-time.After(5 * time.Second):
+		unblock()
+		<-noted
+		t.Fatal("NoteRevision waited for a listing in flight")
+	}
+	unblock()
+	if err := <-passErr; err != nil {
+		t.Fatal(err)
+	}
+	b.wantListings(b.cs.take(), 1, "the listing token B triggered")
+	if !b.cfg.Policies.revPendingNow() {
+		t.Fatal("a listing that began before token C was noted cleared it")
+	}
+
+	b.fx.now = listedAt.Add(10 * time.Second)
+	b.pass()
+	b.wantNothing(b.cs.take(), "a full pass inside the clamp")
+	b.fx.now = listedAt.Add(PolicyRevisionClamp)
+	b.pass()
+	b.wantListings(b.cs.take(), 1, "the first full pass past the clamp")
+	if b.cfg.Policies.revPendingNow() {
+		t.Fatal("token C still pending after a listing that began after it")
+	}
+	b.fx.now = b.fx.now.Add(10 * time.Second)
+	b.revPass(policyRevC)
+	b.wantNothing(b.cs.take(), "the pass after")
 }

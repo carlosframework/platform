@@ -22,16 +22,27 @@ import (
 //
 // Ruling 11 and spec §3a: every request to the deployment bucket costs
 // money, and this feature adds no request a box makes per pass when nothing
-// changed. Steady state, a box adds at most 48 LISTs a day (the backstop's
-// one ListETags of control/app-policy/ every 30 to 33 minutes) and GETs
-// only for policies that changed. A pass reads an app's policy only when:
+// changed. The periodic backstop lists control/app-policy/ (one ListETags)
+// at most 48 times a day on the default schedule (every 30 to 33 minutes)
+// and at most 288 on a fleet box's (every FleetPolicyBackstop), and GETs
+// only for policies that changed. Two things can add listings: a moved
+// app-policy token (NoteRevision, fleet boxes) and a failed listing. An
+// unchanged token adds no request at all. A token-triggered listing is
+// eligible PolicyRevisionClamp after the last completed token-triggered
+// listing; a periodic listing does not delay it. A failed
+// attempt, periodic or token-triggered, is retried on the next full pass
+// until one completes, so failures are not bounded by either schedule or
+// by the clamp. A pass reads an app's policy only when:
 //
 //  1. the backstop is due (the first pass, then 30 to 33 minutes after the
 //     last completed one, exactly FleetPolicyBackstop after it on a fleet
-//     box (#1717), or after a failed one) and the pass is a full one
-//     (readScope.backstop). A scoped pass (the change index moved only some
-//     apps) never lists: it reads only its own apps, under rules 2 to 4, and
-//     leaves a due backstop to the next full pass. It snapshots the watch,
+//     box (#1717), after a failed one, or once the serial's app-policy token
+//     has moved (NoteRevision, #1357), at most one such listing per
+//     PolicyRevisionClamp)
+//     and the pass is a full one (readScope.backstop). A scoped pass (the
+//     change index moved only some apps) never lists: it reads only its own
+//     apps, under rules 2 to 4, and leaves a due backstop (a pending token
+//     included) to the next full pass. It snapshots the watch,
 //     lists every policy's ETag once, and GETs only the pass's apps whose
 //     listed ETag differs from the cached one. A pass app the listing does
 //     not name is known absent with no read. A refused listing (an edge
@@ -40,7 +51,11 @@ import (
 //     A store with no ETag listing at all (test fakes) falls back to one GET
 //     per pass app per backstop. Fleet boxes have no change index, so the
 //     backstop is their only periodic read, and theirs runs every
-//     FleetPolicyBackstop rather than every 30 to 33 minutes (#1717);
+//     FleetPolicyBackstop rather than every 30 to 33 minutes (#1717). A
+//     fleet box's agent hands each serial's token to NoteRevision; a moved
+//     token makes the backstop due early (PolicyRevisionClamp after the last
+//     completed token-triggered listing), and a token that has not moved
+//     changes nothing;
 //  2. the app's generation in the change index moved since its entry was
 //     read: one GET;
 //  3. the app's last read failed: one GET on the next pass, until it reads;
@@ -60,8 +75,24 @@ import (
 // disarmed box sees a policy change at the next backstop, up to about 33
 // minutes later (§3a "stated limits"). A fleet box is the exception Paul
 // ruled for #1717 (2026-12-06): its backstop runs every FleetPolicyBackstop,
-// so it sees a change usually within about 6 minutes and at most about 11,
-// for at most 288 listings a day.
+// at most 288 periodic listings a day. It also lists when the serial's
+// app-policy token moved (#1357): the console moves the token in the same
+// write that bumps the serial, so the full pass that serial move runs lists
+// and applies the change, revokes included. A token-triggered listing is
+// eligible only PolicyRevisionClamp after the last completed token-triggered
+// listing; a token that moves inside that window waits for the first full
+// pass past it. A periodic listing does not start the window. A token noted
+// while a listing is in flight stays pending after it, since that listing
+// may predate the change. The first token after a completed listing (the
+// serial was held while the boot pass listed) is pending too: at most one
+// extra listing per agent start. A failed attempt is retried on the next full pass, as a failed
+// periodic listing already is. An unchanged token adds nothing: a serial
+// move with the token unchanged lists only if the backstop is already due.
+// Barring failures, the extra cost is one listing per fleet box per policy
+// edit anywhere in the deployment, and at most one a minute. When no token
+// change triggers an earlier listing (an older console, or a box whose
+// agent does not hand it the token), the periodic backstop is the fallback:
+// the box sees a change usually within about 6 minutes and at most about 11.
 //
 // Each entry's generation is the one taken before its read, so a write that
 // lands during the read leaves the generation moved and the app due again on
@@ -76,7 +107,8 @@ import (
 // trusted under the new one; each app is then new to the cache (rule 4).
 //
 // Safe for concurrent use; a read holds the cache for its whole run, so two
-// passes never read the same app twice. Production builds one per agent
+// passes never read the same app twice. NoteRevision does not wait for a
+// read: the token state has its own lock. Production builds one per agent
 // process and hands it to every pass (ReconcileConfig.Policies).
 type PolicyCache struct {
 	watch *release.ChangeWatch
@@ -97,24 +129,93 @@ type PolicyCache struct {
 	// every is the backstop's period; zero is release.ChangeIndexBackstop.
 	// A fleet box sets FleetPolicyBackstop (#1717, WithBackstop).
 	every time.Duration
+	// revMu guards the token state below and nothing else. NoteRevision
+	// takes only revMu, never mu: read holds mu across the ETag listing and
+	// the policy GETs, and the fast tick must not wait on store I/O (Astra
+	// census P2). read takes revMu briefly, under mu; never the other way.
+	revMu sync.Mutex
+	// rev is the serial's app-policy token last handed to NoteRevision;
+	// revSeen says one was (the first call seeds it). revPending says it
+	// moved since and no listing that began after the move has completed.
+	// revGen counts the moves, so a listing clears revPending only when no
+	// token was noted after it began (revTicket). listedOnce says a listing
+	// has completed (the seed is then pending). tokenList is when the last
+	// listing that answered a pending token completed, zero before the
+	// first: the clamp's anchor. A periodic listing does not move it.
+	rev        string
+	revSeen    bool
+	revPending bool
+	revGen     uint64
+	listedOnce bool
+	tokenList  time.Time
+}
+
+// revTicket is the token state a listing began under: whether a token was
+// pending, and the move count then.
+type revTicket struct {
+	pending bool
+	gen     uint64
+}
+
+// PolicyRevisionClamp is the least time between the last completed
+// token-triggered listing (one that answered a pending token) and the next
+// one a moved app-policy token forces (#1357). A periodic listing does not
+// start the window, so a revoke announced just after a floor pass still
+// lists on the next full pass (Fable final P2-1). A token that moves inside
+// the window stays pending and lists at the first full pass past it. It
+// bounds what one account scripting policy edits costs every other fleet
+// box: at most one completed token-triggered listing of control/app-policy/
+// a minute. A failed attempt does not count as a listing: it is retried on
+// the next full pass, as a failed periodic listing is.
+const PolicyRevisionClamp = time.Minute
+
+// NoteRevision hands the cache the app-policy token (release.SerialDoc's
+// AppPolicyRev) from a serial read (#1357). The first call seeds it. Before
+// any listing has completed it forces nothing: the first pass's backstop is
+// due anyway. After one (the serial was held while the boot pass listed) the
+// token may have moved since that listing, so the seed is pending: at most
+// one extra listing per agent start (Fable final P3). A later call with a
+// different value, to or from "" included, marks a listing pending, which
+// makes the backstop due for the next full pass once PolicyRevisionClamp has
+// passed since the last token-triggered listing. An equal value changes
+// nothing. It reads nothing from the store, and never waits for a listing
+// or a policy read in flight: a token noted during one stays pending after
+// it.
+func (c *PolicyCache) NoteRevision(rev string) {
+	c.revMu.Lock()
+	defer c.revMu.Unlock()
+	if !c.revSeen {
+		c.rev, c.revSeen = rev, true
+		if c.listedOnce {
+			c.revPending = true
+			c.revGen++
+		}
+		return
+	}
+	if rev != c.rev {
+		c.rev, c.revPending = rev, true
+		c.revGen++
+	}
 }
 
 // FleetPolicyBackstop is a fleet box's backstop period (#1717, Paul
-// 2026-12-06). A fleet box has no change index, so the backstop is its only
-// read of a changed policy; at the change index's 30 minutes a size set just
-// before a deploy reached some copies only after they had started at the old
-// size.
+// 2026-12-06). A fleet box has no change index, so it reads a changed policy
+// either when the serial's app-policy token moves (NoteRevision, #1357) or at
+// this periodic backstop, the fallback when no token change triggered an
+// earlier listing. At the change index's 30 minutes a size set just before a
+// deploy reached some copies only after they had started at the old size.
 //
 // It is exact, with no jitter of its own: a fleet box's periodic full pass
 // (the instances floor) sleeps 5 to 6 minutes after each pass ends, so when
 // the floor did the last listing, every floor pass finds the backstop due and
 // the floor's own jitter spreads the boxes. A full pass from the fast loop (a
 // serial move) can also list, and then the next floor pass may come just
-// before the backstop is due: the change waits for the floor pass after, so a
-// fleet box picks up a change usually within about 6 minutes and at most
-// about 11. The period also bounds the listings: at most 288 of
-// control/app-policy/ a day per fleet box, and GETs only for policies that
-// changed.
+// before the backstop is due: the change waits for the floor pass after, so,
+// when no token change triggers an earlier listing, a fleet box picks up a
+// change usually within about 6 minutes and at most about 11. The period also
+// bounds the periodic listings: at most 288 of control/app-policy/ a day per
+// fleet box, and GETs only for policies that changed. Token-triggered
+// listings and retries of failed ones come on top (PolicyCache).
 const FleetPolicyBackstop = 5 * time.Minute
 
 // WithBackstop sets an exact backstop period, with no jitter (zero keeps
@@ -166,15 +267,37 @@ func (c *PolicyCache) gen(scope string) (uint64, bool) {
 	return c.watch.Gen(scope)
 }
 
-func (c *PolicyCache) backstopDue(now time.Time) bool {
-	return c.failed || c.next.IsZero() || !now.Before(c.next)
+// backstopDue says a full pass at now lists: the backstop is due, the last
+// listing failed, or a moved token is pending and PolicyRevisionClamp has
+// passed since the last token-triggered listing. The ticket is the token
+// state the listing begins under, for completeBackstop. Called under mu.
+func (c *PolicyCache) backstopDue(now time.Time) (bool, revTicket) {
+	c.revMu.Lock()
+	t := revTicket{pending: c.revPending, gen: c.revGen}
+	tokenDue := c.revPending && (c.tokenList.IsZero() || now.Sub(c.tokenList) >= PolicyRevisionClamp)
+	c.revMu.Unlock()
+	return tokenDue || c.failed || c.next.IsZero() || !now.Before(c.next), t
 }
 
-// completeBackstop schedules the next backstop: the default jittered upward
-// only, so a day holds at most 48; a set period exactly (FleetPolicyBackstop:
-// at most 288).
-func (c *PolicyCache) completeBackstop(now time.Time) {
+// completeBackstop records a listing completed at now that began under t,
+// and schedules the next backstop: the default jittered upward only, so a
+// day holds at most 48; a set period exactly (FleetPolicyBackstop: at most
+// 288). The listing answers a token pending when it began: it clears the
+// pending flag unless a token was noted after it began (that one stays
+// pending), and, only when a token was pending, it is a token-triggered
+// listing and anchors the clamp. A failed listing never gets here, so a
+// pending token stays pending (and c.failed retries it). Called under mu.
+func (c *PolicyCache) completeBackstop(now time.Time, t revTicket) {
 	c.failed = false
+	c.revMu.Lock()
+	c.listedOnce = true
+	if t.pending {
+		c.tokenList = now
+	}
+	if c.revGen == t.gen {
+		c.revPending = false
+	}
+	c.revMu.Unlock()
 	if c.every > 0 {
 		c.next = now.Add(c.every)
 		return
@@ -227,8 +350,10 @@ func (c *PolicyCache) read(ctx context.Context, s release.Store, pub ed25519.Pub
 
 	due := map[[2]string]uint64{} // app -> generation taken before its read
 	listedThisPass := false
-	if sc.backstop && c.backstopDue(now) {
-		listedThisPass = c.backstop(ctx, s, apps, now, due)
+	if sc.backstop {
+		if ok, t := c.backstopDue(now); ok {
+			listedThisPass = c.backstop(ctx, s, apps, now, t, due)
+		}
 	}
 	if !listedThisPass {
 		for _, a := range apps {
@@ -276,7 +401,7 @@ func (c *PolicyCache) read(ctx context.Context, s release.Store, pub ed25519.Pub
 // backstop is rule 1. It fills due with the apps to read and reports
 // whether the listing decided every pass app (false after a failed
 // listing, so the pass falls back to rules 2 to 4).
-func (c *PolicyCache) backstop(ctx context.Context, s release.Store, apps [][2]string, now time.Time, due map[[2]string]uint64) bool {
+func (c *PolicyCache) backstop(ctx context.Context, s release.Store, apps [][2]string, now time.Time, t revTicket, due map[[2]string]uint64) bool {
 	var snap map[string]uint64
 	if c.watch != nil {
 		if obs, ok := c.watch.Observed(); ok {
@@ -286,7 +411,7 @@ func (c *PolicyCache) backstop(ctx context.Context, s release.Store, apps [][2]s
 	listed, err := apppolicy.ListETags(ctx, s)
 	switch {
 	case err == nil:
-		c.completeBackstop(now)
+		c.completeBackstop(now, t)
 		c.listed, c.listSnap = listed, snap
 		for _, a := range apps {
 			scope := appScope(a)
@@ -310,7 +435,7 @@ func (c *PolicyCache) backstop(ctx context.Context, s release.Store, apps [][2]s
 	case errors.Is(err, release.ErrRefused):
 		// An edge older than the ETag listing: unreadable, and the
 		// backstop is done, so this costs one LIST per backstop.
-		c.completeBackstop(now)
+		c.completeBackstop(now, t)
 		c.listed, c.listSnap = nil, nil
 		for _, a := range apps {
 			gen, _ := c.gen(appScope(a))
@@ -319,7 +444,7 @@ func (c *PolicyCache) backstop(ctx context.Context, s release.Store, apps [][2]s
 		return true
 	case errors.Is(err, errors.ErrUnsupported):
 		// No ETag listing at all (test fakes): one GET per pass app.
-		c.completeBackstop(now)
+		c.completeBackstop(now, t)
 		c.listed, c.listSnap = nil, nil
 		for _, a := range apps {
 			gen, _ := c.gen(appScope(a))

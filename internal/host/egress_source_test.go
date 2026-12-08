@@ -466,20 +466,16 @@ func (s *failingPolicyStore) ListETags(ctx context.Context, prefix string) ([]re
 	return s.DirStore.ListETags(ctx, prefix)
 }
 
-// TestPreClaimAllowClosesWhenAStoreOutageOutlastsTheRecord is Astra plan
-// R1-3 through the agent's real converge: provision.Reconcile writes the
-// row from a policy the release key signed, the store then fails every
-// policy read, and once the clock passes SignedAt + apppolicy.Lifetime
-// root's source closes the allow from the row alone, whether or not the
-// agent ever runs again.
-func TestPreClaimAllowClosesWhenAStoreOutageOutlastsTheRecord(t *testing.T) {
-	t.Parallel()
+// seedShopInstance writes what one converge pass needs to mint host's
+// instance row: account 2's manifest, the app shop's manifest on
+// example.com, and host's record in region ie, created a day before now.
+// It returns the account's sqid and a fresh release key pair, which the
+// test signs shop's policy with and hands the pass.
+func seedShopInstance(t *testing.T, store release.Store, host string, now time.Time) (string, ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
 	ctx := context.Background()
-	reg, dd := egressRegistry(t)
-	store := &failingPolicyStore{DirStore: release.NewDirStore(t.TempDir())}
-	clock := &testClock{now: time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)}
 	sqid := domains.Sqid(2)
-	manifest, err := json.Marshal(map[string]any{"id": 2, "sqid": sqid, "name": "fixture", "created_at": clock.Now()})
+	manifest, err := json.Marshal(map[string]any{"id": 2, "sqid": sqid, "name": "fixture", "created_at": now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,9 +485,9 @@ func TestPreClaimAllowClosesWhenAStoreOutageOutlastsTheRecord(t *testing.T) {
 	if err := provision.PutManifest(ctx, store, sqid, "shop", provision.Manifest{Schema: 1, App: "shop", Domain: "example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	const host = "shop-a.example.com"
-	if err := provision.CreateRecord(ctx, store, provision.Record{Schema: 1, Host: host, Slug: "shop-a", App: "shop", Account: sqid,
-		Region: "ie", Channel: "stable", CreatedAt: clock.Now().Add(-24 * time.Hour)}); err != nil {
+	slug, _, _ := strings.Cut(host, ".")
+	if err := provision.CreateRecord(ctx, store, provision.Record{Schema: 1, Host: host, Slug: slug, App: "shop", Account: sqid,
+		Region: "ie", Channel: "stable", CreatedAt: now.Add(-24 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	seed, pubB64, err := release.GenerateKey()
@@ -506,6 +502,23 @@ func TestPreClaimAllowClosesWhenAStoreOutageOutlastsTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return sqid, priv, pub
+}
+
+// TestPreClaimAllowClosesWhenAStoreOutageOutlastsTheRecord is Astra plan
+// R1-3 through the agent's real converge: provision.Reconcile writes the
+// row from a policy the release key signed, the store then fails every
+// policy read, and once the clock passes SignedAt + apppolicy.Lifetime
+// root's source closes the allow from the row alone, whether or not the
+// agent ever runs again.
+func TestPreClaimAllowClosesWhenAStoreOutageOutlastsTheRecord(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	reg, dd := egressRegistry(t)
+	store := &failingPolicyStore{DirStore: release.NewDirStore(t.TempDir())}
+	clock := &testClock{now: time.Date(2026, 10, 25, 9, 0, 0, 0, time.UTC)}
+	const host = "shop-a.example.com"
+	sqid, priv, pub := seedShopInstance(t, store, host, clock.Now())
 	signedAt := clock.Now()
 	if err := apppolicy.PutIfMatch(ctx, store, priv, apppolicy.Policy{V: 1, Account: sqid, App: "shop", Revision: 1,
 		SignedAt: signedAt, EgressAllow: []string{"10.0.5.20"}}, ""); err != nil {

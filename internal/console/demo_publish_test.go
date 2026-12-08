@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -470,5 +472,52 @@ func TestDemoProbeStillChecksApp(t *testing.T) {
 				t.Fatalf("ready=%v err=%v requests=%d", ready, err, calls)
 			}
 		})
+	}
+}
+
+// demoOrderStore records every Get and Put key, in order.
+type demoOrderStore struct {
+	release.Store
+	mu  *sync.Mutex
+	ops *[]string
+}
+
+func (s demoOrderStore) note(op string) {
+	s.mu.Lock()
+	*s.ops = append(*s.ops, op)
+	s.mu.Unlock()
+}
+
+func (s demoOrderStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.note("get " + key)
+	return s.Store.Get(ctx, key)
+}
+
+func (s demoOrderStore) Put(ctx context.Context, key string, body []byte, etag string) (string, error) {
+	s.note("put " + key)
+	return s.Store.Put(ctx, key, body, etag)
+}
+
+// Fable final P3 (#1357): the demo's deny-all policy is announced after its
+// policy attempt is released, as every other writer's is, so the bump never
+// spends the attempt's window before the pipeline read. Fails if the serial
+// moves before the stage's pipeline read.
+func TestDemoPublishAnnouncesThePolicyAfterItsAttempt(t *testing.T) {
+	s, d, j, out := demoPublishFixture(t)
+	var mu sync.Mutex
+	var ops []string
+	s.cfg.Releases = demoOrderStore{Store: s.cfg.Releases, mu: &mu, ops: &ops}
+	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+		t.Fatal(err)
+	}
+	doc, _, err := release.ReadSerial(t.Context(), s.cfg.Releases)
+	if err != nil || doc.AppPolicyRev == "" {
+		t.Fatalf("the demo policy write was not announced: %+v %v", doc, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	pipeline, serial := slices.Index(ops, "get "+release.PipelineKey(j.Account, j.App)), slices.Index(ops, "put "+release.SerialKey)
+	if pipeline < 0 || serial < 0 || serial < pipeline {
+		t.Fatalf("the serial moved at op %d, the pipeline was read at op %d; want the announcement after the policy stage: %q", serial, pipeline, ops)
 	}
 }

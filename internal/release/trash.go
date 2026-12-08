@@ -387,7 +387,9 @@ func purgeSweep(ctx context.Context, s Store, acct, app string, keep func(string
 	// a delete is sent even for an absent key, so an unconditional one would
 	// fail the purge of every app that never had a policy. A present policy
 	// that cannot be deleted fails the purge before the marker, so the next
-	// pass retries until permissions allow.
+	// pass retries until permissions allow. The delete moves no app-policy
+	// token (#1357): the app is gone, and a box's policy cache forgets an
+	// app that leaves its pass, so a recreated name is read afresh.
 	policyKey := AppPolicyKey(acct, app)
 	if _, _, err := s.Get(ctx, policyKey); err == nil {
 		if err := s.Delete(ctx, policyKey); err != nil {
