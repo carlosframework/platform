@@ -1,34 +1,69 @@
 package activator
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // #1815, the activator's half: a request whose wake here meets another
 // live box's HA lease, through the real HA acquire, is handed to the edge
 // (forwardLearned, edge.ForwardToLearnedHolder) once learnLeaseHolder has
-// made the holder cache name that box; the edge's half is
-// internal/edge/forwardlearned_test.go. Nothing else is handed over, and
-// what the edge does not take gets today's answer.
+// made the holder cache name that box, with a decision read from memory
+// only; the edge's half is internal/edge/forwardlearned_test.go. Nothing
+// else is handed over, what the edge does not take gets today's answer, and
+// a request the holder hands back is served here with begin once more.
 
-// handOff replaces forwardLearned for the test: it counts the calls and
-// answers each with take, writing "forwarded" when take is true.
-func handOff(t *testing.T, take bool) *atomic.Int64 {
+// handOffs is the test's forwardLearned: it records each call and answers
+// with outcome, running before (when set) first.
+type handOffs struct {
+	mu      sync.Mutex
+	calls   []edge.ForwardDecision
+	hosts   []string
+	outcome edge.LearnedOutcome
+	before  func()
+}
+
+func (h *handOffs) n() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.calls)
+}
+
+func (h *handOffs) last() edge.ForwardDecision {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls[len(h.calls)-1]
+}
+
+// handOff replaces forwardLearned for the test with h answering outcome;
+// an answered hand-off writes "forwarded".
+func handOff(t *testing.T, outcome edge.LearnedOutcome) *handOffs {
 	t.Helper()
-	var calls atomic.Int64
-	setKnob(t, &forwardLearned, func(w http.ResponseWriter, r *http.Request) bool {
-		calls.Add(1)
-		if take {
+	h := &handOffs{outcome: outcome}
+	setKnob(t, &forwardLearned, func(w http.ResponseWriter, r *http.Request, rt registry.Route, d edge.ForwardDecision) edge.LearnedOutcome {
+		h.mu.Lock()
+		h.calls = append(h.calls, d)
+		h.hosts = append(h.hosts, rt.Host)
+		before, outcome := h.before, h.outcome
+		h.mu.Unlock()
+		if before != nil {
+			before()
+		}
+		if outcome == edge.LearnedAnswered {
 			io.WriteString(w, "forwarded")
 		}
-		return take
+		return outcome
 	})
-	return &calls
+	return h
 }
 
 // heldByBCold is the host held by b's live HA lease, with this box's
@@ -40,29 +75,36 @@ func heldByBCold(t *testing.T) *haSvc {
 	return s
 }
 
-func TestWakeMeetingALiveHolderHandsTheRequestOver(t *testing.T) {
-	calls := handOff(t, true)
-	s := heldByBCold(t)
+func serveOnce(s *haSvc, proxy http.Handler) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	if !s.a.ServeHTTP(rec, httptest.NewRequest("GET", "http://shop.example.com/", nil), s.rt, mustNotProxy(t)) {
-		t.Fatal("not handled")
+	s.a.ServeHTTP(rec, httptest.NewRequest("GET", "http://shop.example.com/", nil), s.rt, proxy)
+	return rec
+}
+
+func TestWakeMeetingALiveHolderHandsTheRequestOver(t *testing.T) {
+	h := handOff(t, edge.LearnedAnswered)
+	s := heldByBCold(t)
+	reads := lockGets(s.b, s.rt)
+	rec := serveOnce(s, mustNotProxy(t))
+	if h.n() != 1 || rec.Code != 200 || rec.Body.String() != "forwarded" {
+		t.Fatalf("%d hand-offs, answer %d %q; want the request handed over once", h.n(), rec.Code, rec.Body)
 	}
-	if calls.Load() != 1 || rec.Code != 200 || rec.Body.String() != "forwarded" {
-		t.Fatalf("%d hand-offs, answer %d %q; want the request handed over once", calls.Load(), rec.Code, rec.Body)
+	if d := h.last(); d.Ref != "b" || d.Kind != edge.Holder || d.Gen == 0 || d.Refuse || d.Unavailable || h.hosts[0] != s.rt.Host {
+		t.Fatalf("handed %+v for %s, want b's holder entry for %s", d, h.hosts[0], s.rt.Host)
 	}
-	if ref, positive, _ := s.a.holders.get(s.rt.Host); ref != "b" || !positive {
-		t.Fatalf("holder cache: %q (positive %v), want b", ref, positive)
+	// The wake read the lock to acquire; the hand-off reads nothing more.
+	if got := lockGets(s.b, s.rt) - reads; got != 1 {
+		t.Fatalf("%d lock reads, want the acquire's one", got)
 	}
 }
 
 // What the edge does not take gets today's answer.
 func TestWakeMeetingALiveHolderNotTakenAnswersAsBefore(t *testing.T) {
-	calls := handOff(t, false)
+	h := handOff(t, edge.LearnedDeclined)
 	s := heldByBCold(t)
-	rec := httptest.NewRecorder()
-	s.a.ServeHTTP(rec, httptest.NewRequest("GET", "http://shop.example.com/", nil), s.rt, mustNotProxy(t))
-	if calls.Load() != 1 || rec.Code != 503 || rec.Header().Get("Retry-After") != "10" || rec.Header().Get("X-Carlos-Answer") != "waking-elsewhere" {
-		t.Fatalf("%d hand-offs, answer %d Retry-After %q %q; want today's waking-elsewhere 503", calls.Load(), rec.Code, rec.Header().Get("Retry-After"), rec.Header().Get("X-Carlos-Answer"))
+	rec := serveOnce(s, mustNotProxy(t))
+	if h.n() != 1 || rec.Code != 503 || rec.Header().Get("Retry-After") != "10" || rec.Header().Get("X-Carlos-Answer") != "waking-elsewhere" {
+		t.Fatalf("%d hand-offs, answer %d Retry-After %q %q; want today's waking-elsewhere 503", h.n(), rec.Code, rec.Header().Get("Retry-After"), rec.Header().Get("X-Carlos-Answer"))
 	}
 }
 
@@ -71,7 +113,7 @@ func TestWakeMeetingALiveHolderNotTakenAnswersAsBefore(t *testing.T) {
 func TestWakeMeetingAnUnlearnedHolderHandsNothingOver(t *testing.T) {
 	for _, c := range []string{"unreachable", "drained"} {
 		t.Run(c, func(t *testing.T) {
-			calls := handOff(t, true)
+			h := handOff(t, edge.LearnedAnswered)
 			s := heldByBCold(t)
 			if c == "unreachable" {
 				s.a.holders.mu.Lock()
@@ -81,12 +123,24 @@ func TestWakeMeetingAnUnlearnedHolderHandsNothingOver(t *testing.T) {
 			} else {
 				s.a.holders.dropRef("b")
 			}
-			rec := httptest.NewRecorder()
-			s.a.ServeHTTP(rec, httptest.NewRequest("GET", "http://shop.example.com/", nil), s.rt, mustNotProxy(t))
-			if calls.Load() != 0 || rec.Code != 503 || rec.Header().Get("X-Carlos-Answer") != "waking-elsewhere" {
-				t.Fatalf("%d hand-offs, answer %d %q; want none and today's 503", calls.Load(), rec.Code, rec.Header().Get("X-Carlos-Answer"))
+			rec := serveOnce(s, mustNotProxy(t))
+			if h.n() != 0 || rec.Code != 503 || rec.Header().Get("X-Carlos-Answer") != "waking-elsewhere" {
+				t.Fatalf("%d hand-offs, answer %d %q; want none and today's 503", h.n(), rec.Code, rec.Header().Get("X-Carlos-Answer"))
 			}
 		})
+	}
+}
+
+// A drained publication is refused by the cache insertion itself, so a
+// learning that races it installs nothing and marks nothing learned.
+func TestLearnedOnlyWhenTheHolderIsInstalled(t *testing.T) {
+	s := haService(t, "shop.example.com")
+	s.a.holders.dropRef("b")
+	if s.a.holders.set(s.rt.Host, "b") {
+		t.Fatal("set installed a drained holder")
+	}
+	if !s.a.holders.set(s.rt.Host, "c") {
+		t.Fatal("set refused a live holder")
 	}
 }
 
@@ -94,11 +148,80 @@ func TestWakeMeetingAnUnlearnedHolderHandsNothingOver(t *testing.T) {
 // (I4): 503, Retry-After 1, X-Carlos-Holder, and nothing handed over.
 func TestHopMeetingALiveHolderIsNotHandedOver(t *testing.T) {
 	asForwarded(t)
-	calls := handOff(t, true)
+	h := handOff(t, edge.LearnedAnswered)
 	s := heldByBCold(t)
-	rec := httptest.NewRecorder()
-	s.a.ServeHTTP(rec, httptest.NewRequest("GET", "http://shop.example.com/", nil), s.rt, mustNotProxy(t))
-	if calls.Load() != 0 || rec.Code != 503 || rec.Header().Get("Retry-After") != "1" || rec.Header().Get(holderHeader) != "b" {
-		t.Fatalf("%d hand-offs, answer %d Retry-After %q holder %q; want the hop's diagnostic", calls.Load(), rec.Code, rec.Header().Get("Retry-After"), rec.Header().Get(holderHeader))
+	rec := serveOnce(s, mustNotProxy(t))
+	if h.n() != 0 || rec.Code != 503 || rec.Header().Get("Retry-After") != "1" || rec.Header().Get(holderHeader) != "b" {
+		t.Fatalf("%d hand-offs, answer %d Retry-After %q holder %q; want the hop's diagnostic", h.n(), rec.Code, rec.Header().Get("Retry-After"), rec.Header().Get(holderHeader))
+	}
+}
+
+// The hand-off is decided from the holder entry the refused wake
+// installed, in memory: a new wake of the host started since (which makes
+// ForwardTarget answer "serve here") does not hide it from the refused
+// wake's waiters, and an entry gone since declines without a lock read.
+func TestLearnedHolderCheckedFromMemory(t *testing.T) {
+	h := handOff(t, edge.LearnedAnswered)
+	s := heldByBCold(t)
+	_, err := s.wakeForTest(context.Background())
+	var held *errLeaseHeld
+	if !errors.As(err, &held) || held.learned != "b" {
+		t.Fatalf("wake: %v, want b's lease learned", err)
+	}
+	// A new wake of the host, started after the refused one ended.
+	s.a.mu.Lock()
+	s.a.entries[s.rt.Host] = &actEntry{host: s.rt.Host, route: s.rt, state: actWaking, ready: make(chan struct{})}
+	s.a.mu.Unlock()
+	t.Cleanup(func() {
+		s.a.mu.Lock()
+		delete(s.a.entries, s.rt.Host)
+		s.a.mu.Unlock()
+	})
+	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); d.Ref != "" {
+		t.Fatalf("ForwardTarget with a new wake: %+v, want serve here (the mask)", d)
+	}
+	reads := lockGets(s.b, s.rt)
+	req := httptest.NewRequest("GET", "http://shop.example.com/", nil)
+	if _, answered, _ := s.a.beginAfterLearned(httptest.NewRecorder(), req, s.rt, true, err); !answered || h.n() != 1 || h.last().Ref != "b" {
+		t.Fatalf("a waiter after the new wake: answered %v, %d hand-offs; want handed to b", answered, h.n())
+	}
+	// The entry gone: declined, and no lock read either way.
+	s.a.holders.drop(s.rt.Host)
+	if _, answered, got := s.a.beginAfterLearned(httptest.NewRecorder(), req, s.rt, true, err); answered || h.n() != 1 || got != err {
+		t.Fatalf("with the entry gone: answered %v, %d hand-offs, err %v; want today's answer", answered, h.n(), got)
+	}
+	if got := lockGets(s.b, s.rt) - reads; got != 0 {
+		t.Fatalf("the hand-offs read the lock %d times", got)
+	}
+}
+
+// A request the holder hands back (a handover answer naming this box) is
+// served here: begin runs once more, finds the host released to it, and
+// the request reaches the app once.
+func TestHandedBackRequestIsServedHere(t *testing.T) {
+	h := handOff(t, edge.LearnedServeHere)
+	s := heldByBCold(t)
+	// The holder released the host while it held the request.
+	h.before = func() {
+		putLockFor(t, s.b, s.rt, markerBody(t, "b", "i-b", haFixOf(s.b).lifetime, 5, true))
+	}
+	var proxied int
+	rec := serveOnce(s, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxied++
+		io.WriteString(w, "here")
+	}))
+	if h.n() != 1 || proxied != 1 || rec.Code != 200 || rec.Body.String() != "here" {
+		t.Fatalf("%d hand-offs, proxied %d, answer %d %q; want served here once", h.n(), proxied, rec.Code, rec.Body)
+	}
+}
+
+// A handed-back request whose second begin fails is answered today's way,
+// and is never handed over again (I4).
+func TestHandedBackRequestIsNeverHandedAgain(t *testing.T) {
+	h := handOff(t, edge.LearnedServeHere)
+	s := heldByBCold(t)
+	rec := serveOnce(s, mustNotProxy(t))
+	if h.n() != 1 || rec.Code != 503 || rec.Header().Get("X-Carlos-Answer") != "waking-elsewhere" {
+		t.Fatalf("%d hand-offs, answer %d %q; want one hand-off and today's 503", h.n(), rec.Code, rec.Header().Get("X-Carlos-Answer"))
 	}
 }

@@ -208,7 +208,8 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		return m.wakeSnapshot(up.route, time.Now())
 	}
 	var d ForwardDecision
-	if markedRequest(r) && up.route.Hibernate {
+	marked := markedRequest(r) && up.route.Hibernate
+	if marked {
 		// A marked request to a hibernating HA route (edge-held streams
 		// T6 review finding 4) is routed from memory only: the hold path
 		// reads no bucket. One that is not a held-stream request is left to
@@ -228,9 +229,6 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 			e.answerHeldRetry(w)
 			return r, true
 		}
-		// Never kept for a learned holder: a marked request is routed
-		// from memory only, and its hold path is its own.
-		d.Wakes = false
 	} else {
 		d = fw.ForwardTarget(r.Context(), up.route, snapshot)
 	}
@@ -242,9 +240,11 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		answerHolderUnreachable(w, r)
 		return r, true
 	}
+	// A marked request is never kept for a learned holder: it is routed
+	// from memory only, and its hold path is its own.
 	if d.Ref == "" {
-		if d.Wakes {
-			r = keepForLearnedHolder(e, r, host, up.route, fw, snapshot)
+		if d.Wakes && !marked {
+			r = keepForLearnedHolder(e, r, host, up.route, fw)
 		}
 		return r, false
 	}
@@ -262,6 +262,12 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	if res.Outcome == ForwardNotInView && d.Kind == Placement {
 		answerHolderUnreachable(w, r)
 		return r, true
+	}
+	if res.Outcome == ForwardNotInView && !here && !marked {
+		// The box named is not in view, so nothing was sent and no attempt
+		// spent: served here by waking, and kept for the holder that wake
+		// may learn (#1815), as a miss is.
+		return keepForLearnedHolder(e, r, host, up.route, fw), false
 	}
 	return r, res.Outcome != ForwardNotInView
 }

@@ -2941,25 +2941,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.guard = e.newGuardState(up.route)
 			out.guard.acct, out.guard.app = release.RouteAccount(up.route), up.route.App
 		}
-		defer func() {
-			// An acknowledged home fill is billed by the far edge that
-			// delivers it (assetcatch.go); every other observer below
-			// still sees it.
-			if m := e.usageMeter.Load(); m != nil && !out.unbilled {
-				m.Record(up.route, up.route.Host, 1, bytes, hopped)
-			}
-			if ob.status >= 500 && !out.answered {
-				e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)
-			}
-			e.observeAnalytics(up.route, r, ob, bytes)
-			e.observeRecords(up.route, up.viaTunnel, r, ob, out)
-			// Protection counts follow the records: one per request the
-			// guard ran for, beside the call that files its Match. Not
-			// under !out.unbilled: an acknowledged home fill is checked
-			// and recorded here, so it is counted here too.
-			e.observeGuardCount(up.route, out)
-			e.noteBurst(up.route, r, ob.status, out)
-		}()
+		// Late-bound: up and r as they are when the request ends.
+		defer func() { e.observeServed(up, r, ob, out, hopped) }()
 	}
 
 	// The hard and probe checks (internal/edgeguard; edge protection spec
@@ -3293,6 +3276,35 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	up.proxy.ServeHTTP(assetInformationalScrub{w}, r)
+}
+
+// observeServed is ServeHTTP's observer for a request it answered: the
+// usage meter, the edge error, analytics, request records, the guard count
+// and the probe-burst note, each once, when the request is done (a defer,
+// so a panic through the handler is observed too). A request the activator
+// relayed to its holder (#1815, out.relayed) is none of this box's: the
+// holder observes the request it served, so nothing is done here.
+func (e *Edge) observeServed(up upstream, r *http.Request, ob *countingWriter, out *outcome, hopped bool) {
+	if out.relayed {
+		return
+	}
+	bytes := *ob.n
+	// An acknowledged home fill is billed by the far edge that delivers it
+	// (assetcatch.go); every other observer below still sees it.
+	if m := e.usageMeter.Load(); m != nil && !out.unbilled {
+		m.Record(up.route, up.route.Host, 1, bytes, hopped)
+	}
+	if ob.status >= 500 && !out.answered {
+		e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)
+	}
+	e.observeAnalytics(up.route, r, ob, bytes)
+	e.observeRecords(up.route, up.viaTunnel, r, ob, out)
+	// Protection counts follow the records: one per request the guard ran
+	// for, beside the call that files its Match. Not under !out.unbilled:
+	// an acknowledged home fill is checked and recorded here, so it is
+	// counted here too.
+	e.observeGuardCount(up.route, out)
+	e.noteBurst(up.route, r, ob.status, out)
 }
 
 // isUpgradeRequest reports whether r is a protocol-upgrade request (e.g. a

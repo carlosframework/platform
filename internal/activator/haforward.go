@@ -563,29 +563,63 @@ func (a *Service) learnLeaseHolder(rt registry.Route, held *errLeaseHeld) bool {
 		log.Printf("activator: LEASE HELD for %s by box %s, which is not reachable; refusing to wake", rt.Host, ref)
 		return true
 	}
-	a.holders.set(rt.Host, ref)
-	held.learned = true
+	if !a.holders.set(rt.Host, ref) {
+		log.Printf("activator: LEASE HELD for %s by box %s, which has drained; refusing to wake", rt.Host, ref)
+		return true
+	}
+	held.learned = ref
 	log.Printf("activator: LEASE HELD for %s by box %s; forwarding its requests there", rt.Host, ref)
 	return true
 }
 
-// forwardToLearnedHolder is #1815: a request whose wake here met the lease
-// of a live box that learnLeaseHolder has just made the holder cache name
-// goes to that box itself, instead of answering 503 and leaving only the
-// requests after it to be forwarded. The edge does the forward
-// (edge.ForwardToLearnedHolder): it asks ForwardTarget again and sends the
-// request as it arrived, once, as a request with a warm cache goes. It
-// reports whether the request was answered; false leaves today's answer to
-// the caller. Every waiter coalesced on the refused wake carries the same
-// error, so each forwards itself. Never for a verified hop (I4: the hop's
-// holder diagnostic stands, answerForwarded), nor for a holder this box
-// refused to learn (not reachable, or drained): learned is unset there.
-func (a *Service) forwardToLearnedHolder(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+// beginAfterLearned is serve's second look at a begin error err (#1815).
+// A wake that met the lease of a live box which learnLeaseHolder made the
+// holder cache name hands its request to that box itself, instead of
+// answering 503 and leaving only the requests after it to be forwarded.
+// Every waiter coalesced on the refused wake carries the same error, so
+// each hands itself over, once.
+//
+// The holder is checked again from memory only (learnedHolder): the entry
+// this wake installed, still naming that box, not suspect and not drained.
+// No lock is read, and a new wake of the host since does not hide it. The
+// edge forwards the request as it arrived (edge.ForwardToLearnedHolder).
+//
+// answered is true when the edge wrote the answer. When the holder handed
+// the request back to this box (a handover answer naming it, §25.5), it is
+// served here: local eligibility and the lease-loss latch are checked
+// again and begin runs once more, and release and err are that begin's.
+// The request has had its forward (I4), so whatever this begin answers is
+// final. Otherwise err comes back unchanged for today's answer. Never for a
+// verified hop (answerForwarded's diagnostic stands), and never for a
+// holder this box refused to learn.
+func (a *Service) beginAfterLearned(w http.ResponseWriter, r *http.Request, rt registry.Route, stamp bool, err error) (release func(), answered bool, _ error) {
 	var held *errLeaseHeld
-	if !rt.HA || forwardedHop(r) || !errors.As(err, &held) || !held.learned {
-		return false
+	if !rt.HA || forwardedHop(r) || !errors.As(err, &held) || held.learned == "" {
+		return nil, false, err
 	}
-	return forwardLearned(w, r)
+	gen, ok := a.holders.learnedHolder(rt.Host, held.learned)
+	if !ok {
+		return nil, false, err
+	}
+	token, _ := a.peers.holderToken(held.learned, a.holders.clock())
+	switch forwardLearned(w, r, rt, edge.ForwardDecision{Ref: held.learned, Gen: gen, PeerGen: token}) {
+	case edge.LearnedAnswered:
+		return nil, true, nil
+	case edge.LearnedServeHere:
+		if !a.LocalEligible(rt) {
+			return nil, false, err
+		}
+		a.mu.Lock()
+		refusal := a.haLeaseRefusalLocked(rt)
+		a.mu.Unlock()
+		if refusal != nil {
+			a.retryHALostHost(rt)
+			return nil, false, refusal
+		}
+		here, herr := a.begin(r.Context(), rt, stamp, r)
+		return here, false, herr
+	}
+	return nil, false, err
 }
 
 // leaseHeldRetryAfter is the Retry-After, in seconds, of a wake refused by

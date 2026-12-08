@@ -358,10 +358,11 @@ type errLeaseHeld struct {
 	retryAfter time.Duration
 	// gen is the held lock's generation, when the HA acquire read it.
 	gen int64
-	// learned is set by learnLeaseHolder, before the wake's waiters are
-	// released, when it made the holder cache name the lease's holder: a
-	// live box this box can forward to (#1815, forwardToLearnedHolder).
-	learned bool
+	// learned is the holder ref learnLeaseHolder installed in the holder
+	// cache for this refusal, before the wake's waiters are released: a
+	// live box this box can forward to (#1815, beginAfterLearned). "" when
+	// it installed nothing.
+	learned string
 }
 
 func (e *errLeaseHeld) Error() string {

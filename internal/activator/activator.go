@@ -7004,7 +7004,12 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 	release, err := a.begin(r.Context(), rt, stamp, r)
 	if err != nil {
 		// A wake that met a live holder's lease hands it there (#1815).
-		return a.forwardToLearnedHolder(w, r, rt, err) || a.serveWakeErrorBeforeApp(w, r, rt, err)
+		var answered bool
+		if release, answered, err = a.beginAfterLearned(w, r, rt, stamp, err); answered {
+			return true
+		} else if err != nil {
+			return a.serveWakeErrorBeforeApp(w, r, rt, err)
+		}
 	}
 	defer release()
 	// A move of the host ends it early if its response is a stream

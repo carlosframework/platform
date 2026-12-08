@@ -24,26 +24,28 @@ import (
 // when a request's wake meets betty's lease (internal/activator's
 // haleaseheld_forward_test.go drives that half with the real HA acquire).
 
-// learnAct is annie's activator for #1815: the holder cache misses, so
-// ForwardTarget serves here by waking, until the wake meets the holder's
-// lease and learns it (#1763); ServeHTTP is that wake. It then hands the
-// request to ForwardToLearnedHolder and gives today's 503 when that does
-// not take it. A verified hop gets the hop's holder diagnostic instead, as
-// answerForwarded writes it.
+// learnAct is annie's activator for #1815: before the wake, ForwardTarget
+// answers first (by default, serve here by waking); ServeHTTP is the wake,
+// which meets the holder's lease and learns it (#1763). It then hands the
+// request to ForwardToLearnedHolder as beginAfterLearned does: answered,
+// served here (false: the edge's proxy serves it, as begin once more
+// would), or today's 503. A verified hop gets the hop's holder diagnostic,
+// as answerForwarded writes it.
 type learnAct struct {
 	*fwAct
 	holder  string
+	first   ForwardDecision
 	learned atomic.Bool
 	// waking, when set, holds every wake until it is closed; inWake counts
 	// the requests waiting on it (waiters coalesced on one wake).
 	waking chan struct{}
 	inWake atomic.Int64
 	mu     sync.Mutex
-	handed []bool
+	handed []LearnedOutcome
 }
 
 func newLearnAct(holder string) *learnAct {
-	return &learnAct{fwAct: &fwAct{}, holder: holder}
+	return &learnAct{fwAct: &fwAct{}, holder: holder, first: ForwardDecision{Wakes: true}}
 }
 
 func (a *learnAct) ForwardTarget(context.Context, registry.Route, func() boxchoice.WakeSnapshot) ForwardDecision {
@@ -51,21 +53,27 @@ func (a *learnAct) ForwardTarget(context.Context, registry.Route, func() boxchoi
 	if a.learned.Load() {
 		return ForwardDecision{Ref: a.holder, Gen: 1}
 	}
-	return ForwardDecision{Wakes: true}
+	return a.first
 }
 
-func (a *learnAct) ServeHTTP(w http.ResponseWriter, r *http.Request, _ registry.Route, _ http.Handler) bool {
+func (a *learnAct) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, _ http.Handler) bool {
 	if a.waking != nil {
 		a.inWake.Add(1)
 		<-a.waking
 	}
+	if a.learned.Load() && !HopVerified(r) && r.Context().Value(learnedForwardKey{}) == nil {
+		return false // awake here: a request handed back earlier woke it
+	}
 	a.learned.Store(true)
-	handed := ForwardToLearnedHolder(w, r)
+	got := ForwardToLearnedHolder(w, r, rt, ForwardDecision{Ref: a.holder, Gen: 1})
 	a.mu.Lock()
-	a.handed = append(a.handed, handed)
+	a.handed = append(a.handed, got)
 	a.mu.Unlock()
-	if handed {
+	switch got {
+	case LearnedAnswered:
 		return true
+	case LearnedServeHere:
+		return false
 	}
 	MarkAnswered(r)
 	if HopVerified(r) {
@@ -77,17 +85,17 @@ func (a *learnAct) ServeHTTP(w http.ResponseWriter, r *http.Request, _ registry.
 	return true
 }
 
-func (a *learnAct) handedOff() []bool {
+func (a *learnAct) handedOff() []LearnedOutcome {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return append([]bool(nil), a.handed...)
+	return append([]LearnedOutcome(nil), a.handed...)
 }
 
-// learnScene is the forward scene with annie's activator act, and every
-// forward dial counted.
-func learnScene(t *testing.T, act *learnAct) (*fwScene, *atomic.Int64) {
+// learnScene is the forward scene with annie's activator act (betty's bAct
+// when not nil), and every forward dial counted.
+func learnScene(t *testing.T, act *learnAct, bAct Activator) (*fwScene, *atomic.Int64) {
 	t.Helper()
-	x := newFwScene(t, fwOpts{aAct: act})
+	x := newFwScene(t, fwOpts{aAct: act, bAct: bAct})
 	var dials atomic.Int64
 	countDials(t, &dials, x.b.tlsAddr)
 	return x, &dials
@@ -103,6 +111,17 @@ func countDials(t *testing.T, n *atomic.Int64, addr string) {
 		return d.DialContext(ctx, network, addr)
 	}
 	t.Cleanup(func() { forwardDial = old })
+}
+
+// armRules gives the scene's app edge rules on annie, so annie wraps every
+// request body to scrub its trailers (edgeRulesAdmit).
+func armRules(t *testing.T, x *fwScene) {
+	t.Helper()
+	if err := x.a.reg.SetEdgeRules(context.Background(), registry.EdgeRulesRow{Account: "abc", App: "shop",
+		Rules: []byte(`{"schema":1,"headers":["X-Learned-Test-*"]}`)}); err != nil {
+		t.Fatal(err)
+	}
+	x.a.edge.EnableEdgeRules(nil)
 }
 
 // visit is one visitor request through annie: method, host and path, a
@@ -138,18 +157,31 @@ func tryVisit(x *fwScene, method, host, path, body string, hdr ...string) (*http
 	return resp, string(b), err
 }
 
+func wantHanded(t *testing.T, act *learnAct, want ...LearnedOutcome) {
+	t.Helper()
+	got := act.handedOff()
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("hand-offs %v, want %v", got, want)
+	}
+}
+
+// echoOf is fwApp's /echo-body answer from box for body.
+func echoOf(box, body string) string {
+	sum := sha256.Sum256([]byte(body))
+	return fmt.Sprintf("%s|%d|%x", box, len(body), sum[:8])
+}
+
 func TestLearnedHolderGetsTheFirstRequest(t *testing.T) {
 	act := newLearnAct("betty")
-	x, dials := learnScene(t, act)
+	x, dials := learnScene(t, act, nil)
+	want := "betty|" + fwHost + "|/"
 	resp, body := visit(t, x, "GET", fwHost, "/", "")
-	if resp.StatusCode != 200 || body != "betty|"+fwHost+"|/" {
+	if resp.StatusCode != 200 || body != want {
 		t.Fatalf("the first request: %d %q (answer %q), want betty's 200", resp.StatusCode, body, resp.Header.Get(answerHeader))
 	}
-	if got := act.handedOff(); len(got) != 1 || !got[0] {
-		t.Fatalf("handed to the learned holder: %v, want once", got)
-	}
-	if a, b := x.aApp.n.Load(), x.bApp.n.Load(); a != 0 || b != 1 || dials.Load() != 1 || act.asked.Load() != 2 {
-		t.Fatalf("apps annie %d betty %d, %d dials, %d decisions; want 0, 1, 1 and 2 (the front door's, then the learned one)", a, b, dials.Load(), act.asked.Load())
+	wantHanded(t, act, LearnedAnswered)
+	if a, b := x.aApp.n.Load(), x.bApp.n.Load(); a != 0 || b != 1 || dials.Load() != 1 || act.asked.Load() != 1 {
+		t.Fatalf("apps annie %d betty %d, %d dials, %d decisions; want 0, 1, 1 and 1 (the front door's)", a, b, dials.Load(), act.asked.Load())
 	}
 	// The forward's outcome reached the activator as a warm-cache
 	// forward's does.
@@ -157,38 +189,40 @@ func TestLearnedHolderGetsTheFirstRequest(t *testing.T) {
 	if len(notes) != 1 || notes[0].res.Kind != Holder || notes[0].res.Outcome != ForwardDone || notes[0].res.Ref != "betty" || notes[0].res.Status != 200 {
 		t.Fatalf("notes %+v, want betty's 200 as a holder forward", notes)
 	}
-	// The holder bills the request it served; annie does not.
+	// One delivery, observed by the box that served it and by nobody else.
 	annie, betty := x.take(t, fwHost)
-	if annie.use.Requests != 0 || betty.use.Requests != 1 {
-		t.Fatalf("billed: annie %d, betty %d; want 0 and 1", annie.use.Requests, betty.use.Requests)
-	}
+	wantNothing(t, "the relaying box", annie)
+	wantOneDelivery(t, "the holder", betty, len(want), 200)
 	// The next request is forwarded at the front door, as before.
 	if resp, body := visit(t, x, "GET", fwHost, "/next", ""); resp.StatusCode != 200 || body != "betty|"+fwHost+"|/next" {
 		t.Fatalf("the next request: %d %q", resp.StatusCode, body)
 	}
-	if got := act.handedOff(); len(got) != 1 {
-		t.Fatalf("the next request reached annie's activator: %v", got)
-	}
+	wantHanded(t, act, LearnedAnswered)
 }
 
 // The body reaches the holder whole and once: a small one, copied whole
-// for a replay, and one past the copy's 64 KiB, which streams.
+// for a replay, and one past the copy's 64 KiB, which streams; with the
+// app's edge rules armed on annie, whose trailer scrub wraps the body.
 func TestLearnedHolderGetsTheBodyOnce(t *testing.T) {
-	for _, size := range []int{5000, 100 << 10} {
-		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			act := newLearnAct("betty")
-			x, _ := learnScene(t, act)
-			sent := strings.Repeat("0123456789abcdef", size/16)
-			sum := sha256.Sum256([]byte(sent))
-			want := fmt.Sprintf("betty|%d|%x", len(sent), sum[:8])
-			resp, body := visit(t, x, "POST", fwHost, "/echo-body", sent)
-			if resp.StatusCode != 200 || body != want {
-				t.Fatalf("POST: %d %q (answer %q), want %q", resp.StatusCode, body, resp.Header.Get(answerHeader), want)
-			}
-			if a, b := x.aApp.n.Load(), x.bApp.n.Load(); a != 0 || b != 1 {
-				t.Fatalf("apps annie %d betty %d, want the body at betty once", a, b)
-			}
-		})
+	for _, rules := range []bool{false, true} {
+		for _, size := range []int{5000, 100 << 10} {
+			t.Run(fmt.Sprintf("rules=%v/%d", rules, size), func(t *testing.T) {
+				act := newLearnAct("betty")
+				x, _ := learnScene(t, act, nil)
+				if rules {
+					armRules(t, x)
+				}
+				sent := strings.Repeat("0123456789abcdef", size/16)
+				resp, body := visit(t, x, "POST", fwHost, "/echo-body", sent)
+				if resp.StatusCode != 200 || body != echoOf("betty", sent) {
+					t.Fatalf("POST: %d %q (answer %q), want betty's echo", resp.StatusCode, body, resp.Header.Get(answerHeader))
+				}
+				wantHanded(t, act, LearnedAnswered)
+				if a, b := x.aApp.n.Load(), x.bApp.n.Load(); a != 0 || b != 1 {
+					t.Fatalf("apps annie %d betty %d, want the body at betty once", a, b)
+				}
+			})
+		}
 	}
 }
 
@@ -197,7 +231,7 @@ func TestLearnedHolderGetsTheBodyOnce(t *testing.T) {
 // admits it.
 func TestLearnedHolderGetsTheRequestAsItArrived(t *testing.T) {
 	act := newLearnAct("betty")
-	x, _ := learnScene(t, act)
+	x, _ := learnScene(t, act, nil)
 	cookie := gate.CookieName + "=" + gate.Mint(fwGatedHost, x.hash, time.Now().Add(time.Hour))
 	resp, body := visit(t, x, "GET", fwGatedHost, "/in", "", "Cookie", cookie)
 	if resp.StatusCode != 200 || body != "betty|"+fwGatedHost+"|/in" {
@@ -210,7 +244,7 @@ func TestLearnedHolderGetsTheRequestAsItArrived(t *testing.T) {
 func TestLearnedHolderGetsEveryCoalescedWaiter(t *testing.T) {
 	act := newLearnAct("betty")
 	act.waking = make(chan struct{})
-	x, _ := learnScene(t, act)
+	x, _ := learnScene(t, act, nil)
 	const n = 4
 	type answer struct {
 		status int
@@ -238,11 +272,7 @@ func TestLearnedHolderGetsEveryCoalescedWaiter(t *testing.T) {
 	if got := x.bApp.n.Load(); got != n {
 		t.Fatalf("betty's app was sent %d requests, want %d", got, n)
 	}
-	for _, h := range act.handedOff() {
-		if !h {
-			t.Fatalf("handed: %v, want every waiter forwarded", act.handedOff())
-		}
-	}
+	wantHanded(t, act, LearnedAnswered, LearnedAnswered, LearnedAnswered, LearnedAnswered)
 }
 
 // A learned holder that cannot be reached keeps the fail-closed answer
@@ -253,7 +283,7 @@ func TestLearnedHolderUnreachableFailsClosed(t *testing.T) {
 	for _, blackholed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("blackholed=%v", blackholed), func(t *testing.T) {
 			act := newLearnAct("betty")
-			x, _ := learnScene(t, act)
+			x, _ := learnScene(t, act, nil)
 			if blackholed {
 				old := forwardDial
 				forwardDial = func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -290,7 +320,7 @@ func TestLearnedHolderUnreachableFailsClosed(t *testing.T) {
 // nobody.
 func TestLearnedHolderNeverTakesAHop(t *testing.T) {
 	act := newLearnAct("betty")
-	x, dials := learnScene(t, act)
+	x, dials := learnScene(t, act, nil)
 	countDials(t, dials, x.a.tlsAddr) // betty's forward to annie
 	req, err := http.NewRequest("GET", "https://"+fwHost+"/", nil)
 	if err != nil {
@@ -305,9 +335,7 @@ func TestLearnedHolderNeverTakesAHop(t *testing.T) {
 	if resp.StatusCode != 503 {
 		t.Fatalf("the hop's answer through betty: %d, want 503", resp.StatusCode)
 	}
-	if got := act.handedOff(); len(got) != 1 || got[0] {
-		t.Fatalf("handed: %v, want the hop refused once", got)
-	}
+	wantHanded(t, act, LearnedDeclined)
 	notes := x.bAct.noted()
 	if len(notes) != 1 || notes[0].res.Status != 503 || notes[0].res.Holder != "carol" {
 		t.Fatalf("betty was told %+v, want annie's 503 naming carol", notes)
@@ -317,21 +345,112 @@ func TestLearnedHolderNeverTakesAHop(t *testing.T) {
 	}
 }
 
-// ForwardToLearnedHolder writes nothing and asks nothing when it cannot
-// forward: nothing kept, a second call, a body read here, or a decision
-// that is not a holder to forward to.
+// The holder's answer is not this box's to store: a cacheable response
+// relayed from the holder leaves annie's response cache empty.
+func TestLearnedHolderAnswerIsNotStoredHere(t *testing.T) {
+	act := newLearnAct("betty")
+	x, _ := learnScene(t, act, nil)
+	resp, body := visit(t, x, "GET", fwHost, "/assets/a.js", "")
+	if resp.StatusCode != 200 || body != fwAssetBody || resp.Header.Get("Cache-Control") == "" {
+		t.Fatalf("the first request: %d %q, want betty's cacheable asset", resp.StatusCode, body)
+	}
+	wantHanded(t, act, LearnedAnswered)
+	x.take(t, fwHost)
+	if hosts := x.a.edge.cache.cachedHosts(); len(hosts) != 0 {
+		t.Fatalf("annie stored the holder's answer for %v", hosts)
+	}
+}
+
+// An asset fill's own allow-listed request inherits the visitor's context
+// but is not the request the front door kept: it is never handed over, so
+// the visitor's credentials never reach the holder on it and nothing it
+// fetched is stored for the next visitor. The asset cache is armed on annie
+// only, so betty's app sees whatever reaches betty.
+func TestLearnedHolderNeverTakesAnAssetFill(t *testing.T) {
+	act := newLearnAct("betty")
+	x, _ := learnScene(t, act, nil)
+	x.b.edge.stopAssetSweep()
+	x.b.edge.assets.Store(nil)
+	resp, _ := visit(t, x, "GET", fwAssetHost, "/assets/app.js", "",
+		"Cookie", "session=visitor-secret", "Authorization", "Bearer visitor-secret")
+	x.take(t, fwAssetHost)
+	if got := act.handedOff(); len(got) == 0 || got[0] != LearnedDeclined {
+		t.Fatalf("hand-offs %v, want the fill's declined first", got)
+	}
+	if c := x.bApp.creds.Load(); c != 0 {
+		t.Fatalf("%d requests reached the holder's app with the visitor's credentials (answer %d)", c, resp.StatusCode)
+	}
+	if n := x.aStore.Stats().Entries; n != 0 {
+		t.Fatalf("annie's asset store holds %d entries", n)
+	}
+	if hosts := x.a.edge.cache.cachedHosts(); len(hosts) != 0 {
+		t.Fatalf("annie's response cache holds %v", hosts)
+	}
+}
+
+// A handover answer naming this box (the draining holder moved the host
+// here, §25.5) returns the request here, where it is served once with its
+// whole body: the two-member swap.
+func TestLearnedHolderHandsTheRequestBackHere(t *testing.T) {
+	for _, rules := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rules=%v", rules), func(t *testing.T) {
+			act := newLearnAct("betty")
+			drain := &rpMover{fwAct: &fwAct{}, mode: "handover", ref: "annie"}
+			x, dials := learnScene(t, act, drain)
+			if rules {
+				armRules(t, x)
+			}
+			sent := strings.Repeat("x", 1000)
+			resp, body := visit(t, x, "POST", fwHost, "/echo-body", sent)
+			if resp.StatusCode != 200 || body != echoOf("annie", sent) {
+				t.Fatalf("%d %q (answer %q), want annie's own echo", resp.StatusCode, body, resp.Header.Get(answerHeader))
+			}
+			wantHanded(t, act, LearnedServeHere)
+			if a, b := x.aApp.n.Load(), x.bApp.n.Load(); a != 1 || b != 0 || dials.Load() != 1 {
+				t.Fatalf("apps annie %d betty %d, %d dials; want the body at annie once and one dial", a, b, dials.Load())
+			}
+			if m := drain.marks(); len(m) != 1 || !m[0] {
+				t.Fatalf("betty was asked about %v, want one replayable hop", m)
+			}
+		})
+	}
+}
+
+// A cached holder out of view sends nothing and spends no attempt, so the
+// request is served here by waking and kept: the holder that wake learns
+// still gets it.
+func TestLearnedHolderAfterAnOutOfViewEntry(t *testing.T) {
+	act := newLearnAct("betty")
+	act.first = ForwardDecision{Ref: "carol", Gen: 1}
+	x, dials := learnScene(t, act, nil)
+	resp, body := visit(t, x, "GET", fwHost, "/", "")
+	if resp.StatusCode != 200 || body != "betty|"+fwHost+"|/" {
+		t.Fatalf("%d %q (answer %q), want betty's 200", resp.StatusCode, body, resp.Header.Get(answerHeader))
+	}
+	wantHanded(t, act, LearnedAnswered)
+	if dials.Load() != 1 || x.aApp.n.Load() != 0 {
+		t.Fatalf("%d dials, annie's app %d; want one dial to betty and none here", dials.Load(), x.aApp.n.Load())
+	}
+}
+
+// ForwardToLearnedHolder writes nothing when it cannot forward: nothing
+// kept, another request that only shares the context, another host, a
+// second call, a body something here started to read, or a decision that
+// is not a holder to forward to.
 func TestForwardToLearnedHolderRefusals(t *testing.T) {
 	x := newFwScene(t, fwOpts{})
 	up, ok := x.a.edge.lookupUpstream(fwHost)
 	if !ok {
 		t.Fatal("no route")
 	}
-	kept := func(fw HAForwarder, body string) *http.Request {
+	betty := ForwardDecision{Ref: "betty", Gen: 1}
+	fw := &fwAct{target: "betty"}
+	kept := func(body string) *http.Request {
 		var rd io.Reader
 		if body != "" {
 			rd = strings.NewReader(body)
 		}
-		return keepForLearnedHolder(x.a.edge, httptest.NewRequest("POST", "https://"+fwHost+"/echo-body", rd), fwHost, up.route, fw, nil)
+		return keepForLearnedHolder(x.a.edge, httptest.NewRequest("POST", "https://"+fwHost+"/echo-body", rd), fwHost, up.route, fw)
 	}
 	untouched := func(t *testing.T, rec *httptest.ResponseRecorder) {
 		t.Helper()
@@ -339,70 +458,52 @@ func TestForwardToLearnedHolderRefusals(t *testing.T) {
 			t.Fatalf("wrote %d %q %v", rec.Code, rec.Body.String(), rec.Header())
 		}
 	}
+	declines := func(t *testing.T, r *http.Request, rt registry.Route, d ForwardDecision) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		if got := ForwardToLearnedHolder(rec, r, rt, d); got != LearnedDeclined {
+			t.Fatalf("answered %v, want declined", got)
+		}
+		untouched(t, rec)
+	}
 
 	t.Run("nothing kept", func(t *testing.T) {
-		rec := httptest.NewRecorder()
-		if ForwardToLearnedHolder(rec, httptest.NewRequest("GET", "https://"+fwHost+"/", nil)) {
-			t.Fatal("forwarded")
-		}
-		untouched(t, rec)
+		declines(t, httptest.NewRequest("GET", "https://"+fwHost+"/", nil), up.route, betty)
+	})
+	t.Run("another request on its context", func(t *testing.T) {
+		r := kept("")
+		declines(t, httptest.NewRequest("GET", "https://"+fwHost+"/", nil).WithContext(r.Context()), up.route, betty)
+	})
+	t.Run("another host", func(t *testing.T) {
+		other := up.route
+		other.Host = fwGatedHost
+		declines(t, kept(""), other, betty)
 	})
 	t.Run("once", func(t *testing.T) {
-		fw := &fwAct{target: "betty"}
-		r := kept(fw, "abc")
+		r := kept("abc")
 		rec := httptest.NewRecorder()
-		if !ForwardToLearnedHolder(rec, r) || rec.Code != 200 || !strings.HasPrefix(rec.Body.String(), "betty|3|") {
-			t.Fatalf("the first call: %d %q", rec.Code, rec.Body.String())
+		if got := ForwardToLearnedHolder(rec, r.WithContext(r.Context()), up.route, betty); got != LearnedAnswered || rec.Code != 200 || rec.Body.String() != echoOf("betty", "abc") {
+			t.Fatalf("the first call: %v %d %q", got, rec.Code, rec.Body.String())
 		}
-		rec = httptest.NewRecorder()
-		if ForwardToLearnedHolder(rec, r) || fw.asked.Load() != 1 {
-			t.Fatalf("the second call forwarded, or asked (%d decisions)", fw.asked.Load())
-		}
-		untouched(t, rec)
+		declines(t, r, up.route, betty)
 	})
 	t.Run("body read here", func(t *testing.T) {
-		fw := &fwAct{target: "betty"}
-		r := kept(fw, "abc")
-		r.Body = io.NopCloser(strings.NewReader("abc"))
-		rec := httptest.NewRecorder()
-		if ForwardToLearnedHolder(rec, r) || fw.asked.Load() != 0 {
-			t.Fatalf("forwarded a replaced body (%d decisions)", fw.asked.Load())
+		r := kept("abc")
+		if _, err := r.Body.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
 		}
-		untouched(t, rec)
+		declines(t, r, up.route, betty)
 	})
-	for name, fw := range map[string]*fwAct{
+	for name, d := range map[string]ForwardDecision{
 		"serve here":  {},
-		"refuse":      {target: "betty", refuse: true},
-		"unavailable": {unavailable: true},
-		"placement":   {target: "betty", kind: Placement},
+		"refuse":      {Ref: "betty", Refuse: true},
+		"unavailable": {Unavailable: true},
+		"placement":   {Ref: "betty", Kind: Placement},
+		"not in view": {Ref: "carol"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			if ForwardToLearnedHolder(rec, kept(fw, "")) || fw.asked.Load() != 1 {
-				t.Fatalf("forwarded (%d decisions)", fw.asked.Load())
-			}
-			untouched(t, rec)
-			if n := x.bApp.n.Load(); n != 1 {
-				t.Fatalf("betty's app has %d requests, want only the once case's", n)
-			}
-		})
+		t.Run(name, func(t *testing.T) { declines(t, kept("abc"), up.route, d) })
 	}
-}
-
-// The holder's answer is not this box's to store: a cacheable response
-// relayed from the holder leaves annie's response cache empty.
-func TestLearnedHolderAnswerIsNotStoredHere(t *testing.T) {
-	act := newLearnAct("betty")
-	x, _ := learnScene(t, act)
-	resp, body := visit(t, x, "GET", fwHost, "/assets/a.js", "")
-	if resp.StatusCode != 200 || body != fwAssetBody || resp.Header.Get("Cache-Control") == "" {
-		t.Fatalf("the first request: %d %q, want betty's cacheable asset", resp.StatusCode, body)
-	}
-	if got := act.handedOff(); len(got) != 1 || !got[0] {
-		t.Fatalf("handed to the learned holder: %v, want once", got)
-	}
-	x.take(t, fwHost)
-	if hosts := x.a.edge.cache.cachedHosts(); len(hosts) != 0 {
-		t.Fatalf("annie stored the holder's answer for %v", hosts)
+	if n := x.bApp.n.Load(); n != 1 {
+		t.Fatalf("betty's app has %d requests, want only the once case's", n)
 	}
 }

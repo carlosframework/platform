@@ -163,6 +163,9 @@ type fwAppServer struct {
 	started                     chan struct{}
 	wait, release               func()
 	heldRequests, assetRequests atomic.Int64
+	// creds counts the requests that reached the app with a Cookie or an
+	// Authorization header.
+	creds atomic.Int64
 }
 
 func fwApp(t *testing.T, box string) *fwAppServer {
@@ -173,6 +176,9 @@ func fwApp(t *testing.T, box string) *fwAppServer {
 	echo := upgradeEchoHandler(box)
 	a.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.n.Add(1)
+		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
+			a.creds.Add(1)
+		}
 		switch {
 		case isUpgradeRequest(r):
 			echo.ServeHTTP(w, r)
