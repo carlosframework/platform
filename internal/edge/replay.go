@@ -50,6 +50,15 @@ func withForwardAttempts(r *http.Request) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), forwardAttemptsKey{}, new(atomic.Int32)))
 }
 
+// forwardAttemptsSpent is how many forward attempts r has spent: none for
+// a request that carries no counter.
+func forwardAttemptsSpent(r *http.Request) int {
+	if c, ok := r.Context().Value(forwardAttemptsKey{}).(*atomic.Int32); ok {
+		return int(c.Load())
+	}
+	return 0
+}
+
 // nextForwardAttempt spends one of r's forward attempts and answers its
 // number. ok is false once maxForwardAttempts are spent: the request is
 // never sent a third time. A request with no counter is treated as on its

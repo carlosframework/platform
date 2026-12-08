@@ -248,6 +248,9 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		}
 		return r, false
 	}
+	// The attempt counter rides the request from here, so the request that
+	// goes on to the local path carries what it has spent (I4).
+	r = withForwardAttempts(r)
 	res, here := e.forwardHAFollow(w, r, host, up.route, fw, d)
 	if here && e.localPoolEligible(up.route) {
 		// A handover answer named this box: served here, through the
@@ -263,10 +266,12 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		answerHolderUnreachable(w, r)
 		return r, true
 	}
-	if res.Outcome == ForwardNotInView && !here && !marked {
-		// The box named is not in view, so nothing was sent and no attempt
-		// spent: served here by waking, and kept for the holder that wake
-		// may learn (#1815), as a miss is.
+	if res.Outcome == ForwardNotInView && !here && !marked && forwardAttemptsSpent(r) == 0 {
+		// The box named was not in view, so nothing was sent and the
+		// request has spent no attempt: served here by waking, and kept for
+		// the holder that wake may learn (#1815), as a miss is. A request
+		// that did spend one (a handover whose box left the view before the
+		// second attempt) is not kept: its late forward would need a third.
 		return keepForLearnedHolder(e, r, host, up.route, fw), false
 	}
 	return r, res.Outcome != ForwardNotInView

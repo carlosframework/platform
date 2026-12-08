@@ -92,8 +92,10 @@ func (b *keptBody) reset(rc io.ReadCloser) {
 
 // keepForLearnedHolder is r carrying what ForwardToLearnedHolder needs.
 // Called only on the wake path (ForwardDecision.Wakes), or on a forward
-// that ended before it spent an attempt, so a request for a host awake here
-// copies nothing.
+// whose request has spent no attempt (its box was not in view), so a
+// request for a host awake here copies nothing. The late forward runs on
+// r's context, so it spends from the attempt counter r carries, if any,
+// never a fresh one (I4).
 func keepForLearnedHolder(e *Edge, r *http.Request, host string, rt registry.Route, fw HAForwarder) *http.Request {
 	lf := &learnedForward{e: e, host: host, rt: rt, fw: fw}
 	out := r.WithContext(context.WithValue(r.Context(), learnedForwardKey{}, lf))
@@ -131,8 +133,10 @@ const (
 //     tunnel delivery, a linked request, a regional name, a marked request,
 //     a platform call that never came through the front door (a scheduled
 //     tick), or a request that already had its forward;
-//   - r is not the request frontForwardHA returned (an asset fill's own
-//     request, for one), or not for rt's host;
+//   - r is not the request frontForwardHA returned, or not for rt's host.
+//     An asset fill's own request for the kept one is not declined but
+//     aborted (http.ErrAbortHandler), so the fill delivers nothing and
+//     falls back to the visitor's own request, which is then handed over;
 //   - r was handed here before (one hand-off per request);
 //   - any step here has started to read r's body (a login POST passed
 //     through, for one): it can no longer be sent whole;
@@ -145,6 +149,16 @@ const (
 // naming this box returns it here (LearnedServeHere).
 func ForwardToLearnedHolder(w http.ResponseWriter, r *http.Request, rt registry.Route, d ForwardDecision) LearnedOutcome {
 	lf, _ := r.Context().Value(learnedForwardKey{}).(*learnedForward)
+	if lf != nil && !sameHeader(r.Header, lf.header) && lf.rt.Host == rt.Host && !lf.used.Load() && learnedHolderDecision(d) {
+		if fill, _ := r.Context().Value(assetFillKey{}).(bool); fill {
+			// An asset fill for the kept request: it is never handed over,
+			// and its answer would be today's 503. It ends here having
+			// delivered nothing (runAssetFill's dispatch takes the abort),
+			// so the fill falls back to the visitor's own request
+			// (leadAssetFill's forward), which is the kept one.
+			panic(http.ErrAbortHandler)
+		}
+	}
 	if lf == nil || !sameHeader(r.Header, lf.header) || lf.rt.Host != rt.Host || !lf.used.CompareAndSwap(false, true) {
 		return LearnedDeclined
 	}
@@ -152,7 +166,7 @@ func ForwardToLearnedHolder(w http.ResponseWriter, r *http.Request, rt registry.
 		lf.e.logThrottled("forward-learned-body "+rt.Host, "forward "+rt.Host+": the request body was read here before the holder was learned; not forwarding it")
 		return LearnedDeclined
 	}
-	if d.Unavailable || d.Refuse || d.Ref == "" || d.Kind != Holder {
+	if !learnedHolderDecision(d) {
 		return LearnedDeclined
 	}
 	// Relayed from here on, so a stream that aborts mid-answer (a panic
@@ -182,6 +196,11 @@ func ForwardToLearnedHolder(w http.ResponseWriter, r *http.Request, rt registry.
 		return LearnedDeclined
 	}
 	return LearnedAnswered
+}
+
+// learnedHolderDecision is whether d names a holder to forward to.
+func learnedHolderDecision(d ForwardDecision) bool {
+	return !d.Unavailable && !d.Refuse && d.Ref != "" && d.Kind == Holder
 }
 
 // sameHeader is whether a and b are the same header map.

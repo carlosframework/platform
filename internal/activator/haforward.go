@@ -133,7 +133,7 @@ func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot
 	a.mu.Lock()
 	refusal := a.haLeaseRefusalLocked(rt)
 	e := a.entries[rt.Host]
-	here := eligible && samePoolRoute(e, rt) && !e.retired && !e.probeHeld && e.err == nil && a.fences[rt.Host] == 0 && !a.shuttingDown && (e.state == actWaking || (e.state == actAwake && e.proc != nil && !e.proc.Exited() && servingError(e) == nil))
+	here := eligible && a.servesHereLocked(e, rt)
 	waking := here && e.state == actWaking
 	// Health can fail between the first check and the shortcut's own read.
 	if !here && refusal == nil {
@@ -180,6 +180,13 @@ func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot
 		}
 	}
 	return a.decideForward(rt, r, resolved, snapshot), true
+}
+
+// servesHereLocked is whether e, rt's entry, serves rt here now: the same
+// route, healthy, not fenced, and waking or awake with its process
+// running. a.mu is held.
+func (a *Service) servesHereLocked(e *actEntry, rt registry.Route) bool {
+	return samePoolRoute(e, rt) && !e.retired && !e.probeHeld && e.err == nil && a.fences[rt.Host] == 0 && !a.shuttingDown && (e.state == actWaking || (e.state == actAwake && e.proc != nil && !e.proc.Exited() && servingError(e) == nil))
 }
 
 // liveHolderProof is the termination confirmer as the forward path asks
@@ -599,27 +606,46 @@ func (a *Service) beginAfterLearned(w http.ResponseWriter, r *http.Request, rt r
 	}
 	gen, ok := a.holders.learnedHolder(rt.Host, held.learned)
 	if !ok {
-		return nil, false, err
+		// The entry went. When this box has taken the host itself since (a
+		// handover's take succeeded here, and its acquire dropped the
+		// entry), a waiter released late is served here; otherwise today's
+		// answer.
+		a.mu.Lock()
+		here := a.servesHereLocked(a.entries[rt.Host], rt)
+		a.mu.Unlock()
+		if !here {
+			return nil, false, err
+		}
+		return a.beginOnceMore(r, rt, stamp)
 	}
 	token, _ := a.peers.holderToken(held.learned, a.holders.clock())
 	switch forwardLearned(w, r, rt, edge.ForwardDecision{Ref: held.learned, Gen: gen, PeerGen: token}) {
 	case edge.LearnedAnswered:
 		return nil, true, nil
 	case edge.LearnedServeHere:
-		if !a.LocalEligible(rt) {
-			return nil, false, err
-		}
-		a.mu.Lock()
-		refusal := a.haLeaseRefusalLocked(rt)
-		a.mu.Unlock()
-		if refusal != nil {
-			a.retryHALostHost(rt)
-			return nil, false, refusal
-		}
-		here, herr := a.begin(r.Context(), rt, stamp, r)
-		return here, false, herr
+		return a.beginOnceMore(r, rt, stamp)
 	}
 	return nil, false, err
+}
+
+// beginOnceMore is the one more begin beginAfterLearned allows a request
+// it serves here, after local eligibility (a box that no longer serves the
+// pool answers as the front door does for it: HA-unavailable) and the
+// lease-loss latch are checked again. Whatever it answers is final: the
+// request is never handed over again (I4).
+func (a *Service) beginOnceMore(r *http.Request, rt registry.Route, stamp bool) (func(), bool, error) {
+	if !a.LocalEligible(rt) {
+		return nil, false, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
+	a.mu.Lock()
+	refusal := a.haLeaseRefusalLocked(rt)
+	a.mu.Unlock()
+	if refusal != nil {
+		a.retryHALostHost(rt)
+		return nil, false, refusal
+	}
+	release, err := a.begin(r.Context(), rt, stamp, r)
+	return release, false, err
 }
 
 // leaseHeldRetryAfter is the Retry-After, in seconds, of a wake refused by

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -185,7 +186,11 @@ func TestLearnedHolderCheckedFromMemory(t *testing.T) {
 	if _, answered, _ := s.a.beginAfterLearned(httptest.NewRecorder(), req, s.rt, true, err); !answered || h.n() != 1 || h.last().Ref != "b" {
 		t.Fatalf("a waiter after the new wake: answered %v, %d hand-offs; want handed to b", answered, h.n())
 	}
-	// The entry gone: declined, and no lock read either way.
+	// The new wake gone, and the holder's entry gone: declined (with no
+	// local acquisition to serve it either), and no lock read either way.
+	s.a.mu.Lock()
+	delete(s.a.entries, s.rt.Host)
+	s.a.mu.Unlock()
 	s.a.holders.drop(s.rt.Host)
 	if _, answered, got := s.a.beginAfterLearned(httptest.NewRecorder(), req, s.rt, true, err); answered || h.n() != 1 || got != err {
 		t.Fatalf("with the entry gone: answered %v, %d hand-offs, err %v; want today's answer", answered, h.n(), got)
@@ -223,5 +228,59 @@ func TestHandedBackRequestIsNeverHandedAgain(t *testing.T) {
 	rec := serveOnce(s, mustNotProxy(t))
 	if h.n() != 1 || rec.Code != 503 || rec.Header().Get("X-Carlos-Answer") != "waking-elsewhere" {
 		t.Fatalf("%d hand-offs, answer %d %q; want one hand-off and today's 503", h.n(), rec.Code, rec.Header().Get("X-Carlos-Answer"))
+	}
+}
+
+// A waiter coalesced on a refused wake, released only after this box took
+// the host itself (the handover's take succeeded here and dropped the
+// learned holder's entry), is served here: the same single begin a hand-back
+// gets, with its checks, and no hand-off.
+func TestWaiterAfterTheLocalTakeIsServedHere(t *testing.T) {
+	h := handOff(t, edge.LearnedAnswered)
+	s := heldByBCold(t)
+	_, err := s.wakeForTest(context.Background())
+	var held *errLeaseHeld
+	if !errors.As(err, &held) || held.learned != "b" {
+		t.Fatalf("wake: %v, want b's lease learned", err)
+	}
+	// b releases the host and this box takes it: its acquire drops b's entry.
+	putLockFor(t, s.b, s.rt, markerBody(t, "b", "i-b", haFixOf(s.b).lifetime, 5, true))
+	if _, err := s.wakeForTest(context.Background()); err != nil {
+		t.Fatalf("the local take: %v", err)
+	}
+	if _, _, found := s.a.holders.get(s.rt.Host); found {
+		t.Fatal("the local take left b's entry")
+	}
+	req := httptest.NewRequest("GET", "http://shop.example.com/", nil)
+	release, answered, got := s.a.beginAfterLearned(httptest.NewRecorder(), req, s.rt, true, err)
+	if got != nil || answered || release == nil || h.n() != 0 {
+		t.Fatalf("the late waiter: err %v, answered %v, release %v, %d hand-offs; want admitted here", got, answered, release != nil, h.n())
+	}
+	release()
+}
+
+// A late waiter with neither the learned holder nor a local acquisition
+// keeps today's answer.
+func TestWaiterWithNeitherHolderNorLocalTakeAnswersAsBefore(t *testing.T) {
+	h := handOff(t, edge.LearnedAnswered)
+	s := heldByBCold(t)
+	_, err := s.wakeForTest(context.Background())
+	s.a.holders.drop(s.rt.Host)
+	req := httptest.NewRequest("GET", "http://shop.example.com/", nil)
+	if release, answered, got := s.a.beginAfterLearned(httptest.NewRecorder(), req, s.rt, true, err); got != err || answered || release != nil || h.n() != 0 {
+		t.Fatalf("err %v, answered %v, %d hand-offs; want today's answer", got, answered, h.n())
+	}
+}
+
+// A hand-back to a box that no longer serves the host's pool answers as
+// the front door does for that box: the HA-unavailable 503, not "waking
+// elsewhere".
+func TestHandedBackToAnIneligibleBoxIsUnavailable(t *testing.T) {
+	h := handOff(t, edge.LearnedServeHere)
+	s := heldByBCold(t)
+	h.before = func() { s.b.ServedPools = func() edgesfile.PoolEvidence { return edgesfile.PoolEvidence(`[]`) } }
+	rec := serveOnce(s, mustNotProxy(t))
+	if h.n() != 1 || rec.Code != 503 || rec.Header().Get("X-Carlos-Answer") != "ha-unavailable" {
+		t.Fatalf("%d hand-offs, answer %d %q; want the HA-unavailable 503", h.n(), rec.Code, rec.Header().Get("X-Carlos-Answer"))
 	}
 }

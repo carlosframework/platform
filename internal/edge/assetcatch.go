@@ -690,8 +690,12 @@ func assetFillRequest(ctx context.Context, r *http.Request) *http.Request {
 		}
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	return req.WithContext(ctx)
+	return req.WithContext(context.WithValue(ctx, assetFillKey{}, true))
 }
+
+// assetFillKey marks an asset fill's own request (assetFillRequest), for
+// ForwardToLearnedHolder.
+type assetFillKey struct{}
 
 // assetFillWriter is the ResponseWriter a fill's upstream writes into. The
 // handler runs on the request's own goroutine; abandon and clientLeft run

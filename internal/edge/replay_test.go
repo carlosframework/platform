@@ -167,13 +167,20 @@ type rpScene struct {
 	dials   []string
 }
 
-func newRpScene(t *testing.T) *rpScene {
+func newRpScene(t *testing.T) *rpScene { return newRpSceneWith(t, nil) }
+
+// newRpSceneWith is newRpScene with aAct as annie's activator (nil: rpFirst).
+func newRpSceneWith(t *testing.T, aAct Activator) *rpScene {
 	t.Helper()
 	x := &rpScene{
 		first: &rpFirst{fwAct: &fwAct{target: "betty"}},
 		drain: &rpMover{fwAct: &fwAct{}, mode: "handover", ref: "dora"},
 	}
-	x.fwScene = newFwScene(t, fwOpts{aAct: x.first, bAct: x.drain, certs: []string{hoAlias}})
+	annie := Activator(x.first)
+	if aAct != nil {
+		annie = aAct
+	}
+	x.fwScene = newFwScene(t, fwOpts{aAct: annie, bAct: x.drain, certs: []string{hoAlias}})
 	x.aAct = x.first.fwAct
 	x.doraApp = fwApp(t, "dora")
 	x.doraAct = &rpMover{fwAct: &fwAct{}}
@@ -221,6 +228,24 @@ func (x *rpScene) publishDora(t *testing.T, region string) {
 	for _, be := range []*backhaulEdge{x.a, x.b, x.dora} {
 		refreshHomeMap(t, be.homes)
 	}
+}
+
+// doraOutOfView moves dora's edges file to another region and folds it on
+// annie only, so annie no longer has dora in view. It returns errors rather
+// than failing, for a call from a handler.
+func (x *rpScene) doraOutOfView() error {
+	ctx := context.Background()
+	key := "control/edges/dora.json"
+	_, etag, err := x.seed.Get(ctx, key)
+	if err != nil {
+		return err
+	}
+	body := fmt.Sprintf(`{"v":1,"box":"dora","eip":%q,"region":"us","placement":"p","generation":%q,"data_bucket":"bkt","secrets_key_fp":"fp","hosts":{}}`,
+		rpDoraEIP, time.Now().UTC().Format(time.RFC3339Nano))
+	if _, err := x.seed.Put(ctx, key, []byte(body), etag); err != nil {
+		return err
+	}
+	return x.a.homes.Refresh(ctx)
 }
 
 func (x *rpScene) dialled() []string {

@@ -42,6 +42,15 @@ type learnAct struct {
 	inWake atomic.Int64
 	mu     sync.Mutex
 	handed []LearnedOutcome
+	// onNote, when set, runs after each forward's outcome is noted.
+	onNote func(ForwardResult)
+}
+
+func (a *learnAct) NoteForward(host string, res ForwardResult) {
+	a.fwAct.NoteForward(host, res)
+	if a.onNote != nil {
+		a.onNote(res)
+	}
 }
 
 func newLearnAct(holder string) *learnAct {
@@ -362,29 +371,70 @@ func TestLearnedHolderAnswerIsNotStoredHere(t *testing.T) {
 }
 
 // An asset fill's own allow-listed request inherits the visitor's context
-// but is not the request the front door kept: it is never handed over, so
-// the visitor's credentials never reach the holder on it and nothing it
-// fetched is stored for the next visitor. The asset cache is armed on annie
-// only, so betty's app sees whatever reaches betty.
+// but is not the request the front door kept: it is never handed over.
+// The fill ends having delivered nothing, and the visitor's own request
+// goes to the holder instead (assetForward), so the first request on a
+// declared asset path gets the asset, and annie stores nothing from it:
+// the holder's own asset catch decides that. The asset cache is armed on
+// annie only, so betty's app sees whatever reaches betty: one request, the
+// visitor's own, with its credentials as any forward of it carries them;
+// the fill never reaches betty.
 func TestLearnedHolderNeverTakesAnAssetFill(t *testing.T) {
 	act := newLearnAct("betty")
 	x, _ := learnScene(t, act, nil)
 	x.b.edge.stopAssetSweep()
 	x.b.edge.assets.Store(nil)
-	resp, _ := visit(t, x, "GET", fwAssetHost, "/assets/app.js", "",
+	resp, body := visit(t, x, "GET", fwAssetHost, "/assets/app.js", "",
 		"Cookie", "session=visitor-secret", "Authorization", "Bearer visitor-secret")
 	x.take(t, fwAssetHost)
-	if got := act.handedOff(); len(got) == 0 || got[0] != LearnedDeclined {
-		t.Fatalf("hand-offs %v, want the fill's declined first", got)
+	if resp.StatusCode != 200 || body != fwAssetBody {
+		t.Fatalf("the first request: %d %q (answer %q), want the asset from betty", resp.StatusCode, body, resp.Header.Get(answerHeader))
 	}
-	if c := x.bApp.creds.Load(); c != 0 {
-		t.Fatalf("%d requests reached the holder's app with the visitor's credentials (answer %d)", c, resp.StatusCode)
+	wantHanded(t, act, LearnedAnswered)
+	if n, c := x.bApp.n.Load(), x.bApp.creds.Load(); n != 1 || c != 1 {
+		t.Fatalf("betty's app got %d requests, %d with credentials; want the visitor's own only", n, c)
 	}
 	if n := x.aStore.Stats().Entries; n != 0 {
 		t.Fatalf("annie's asset store holds %d entries", n)
 	}
 	if hosts := x.a.edge.cache.cachedHosts(); len(hosts) != 0 {
 		t.Fatalf("annie's response cache holds %v", hosts)
+	}
+}
+
+// I4 across the late forward: a first attempt that a handover sent on to
+// a third box whose view entry went between the handover check and the
+// second attempt's own check has spent an attempt, so the request is not
+// kept, and its local wake's learned holder never gets a fresh first
+// attempt: betty sees one hop, marked replayable, and nothing more is sent.
+func TestLearnedHolderNotKeptAfterASpentAttempt(t *testing.T) {
+	act := newLearnAct("betty")
+	act.first = ForwardDecision{Ref: "betty", Gen: 1}
+	x := newRpSceneWith(t, act)
+	var dropped atomic.Bool
+	var dropErr error
+	act.onNote = func(ForwardResult) {
+		// The first attempt's outcome is noted after its handover answer
+		// passed handoverInRegion and before the follow checks its view.
+		if dropped.CompareAndSwap(false, true) {
+			dropErr = x.doraOutOfView()
+		}
+	}
+	resp, _ := visit(t, x.fwScene, "GET", fwHost, "/", "")
+	if !dropped.Load() || dropErr != nil {
+		t.Fatalf("dora never left the view between the checks (ran %v, %v)", dropped.Load(), dropErr)
+	}
+	if m := x.drain.marks(); len(m) != 1 || !m[0] {
+		t.Fatalf("betty was asked about hops marked %v, want one replayable hop", m)
+	}
+	if b, d := x.counts(t); b != 1 || d != 0 {
+		t.Fatalf("betty saw %d requests and dora %d, want 1 and 0", b, d)
+	}
+	if got := act.handedOff(); len(got) > 0 && got[0] != LearnedDeclined {
+		t.Fatalf("hand-offs %v: the request was kept after a spent attempt", got)
+	}
+	if resp.StatusCode != 503 {
+		t.Fatalf("answer %d, want today's 503", resp.StatusCode)
 	}
 }
 
