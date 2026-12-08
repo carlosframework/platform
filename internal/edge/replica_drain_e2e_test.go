@@ -716,7 +716,13 @@ func TestReplicaGapRequestsServedBySurvivor(t *testing.T) {
 	var gap []<-chan drainResult
 	gap = append(gap, fast)
 	// The refusal took box-00 out of the live set; it is still up, so it
-	// comes back, and the next gap requests wait on its wake.
+	// comes back, and the next gap requests wait on its wake. Wait for the
+	// hub to see the refusal first, or relive finds both copies live and
+	// returns before box-00 is ejected (#1833).
+	replicaAwait(t, "box-00 ejected after the refusal", func() bool {
+		live := r.edge.replicaProbes.Live("shop.example.com")
+		return len(live) == 1
+	})
 	r.relive(t)
 	gap = append(gap, parkOn(t, r.url, "POST", "/", "waits", func() bool { return act.parked.Load() >= 1 }))
 	gap = append(gap, parkOn(t, r.url, "GET", "/", "", func() bool { return act.parked.Load() >= 2 }))

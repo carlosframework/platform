@@ -196,13 +196,13 @@ func replicaAwait(t *testing.T, what string, f func() bool) {
 	}
 }
 
-// tickUntil steps clock a second at a time until cond holds (#1833). A
-// step waits for the probes the last tick started to finish, so ticks do
-// not pile up in a probe job's one-slot ticker or time out a probe in
-// flight: back-to-back advances could do both under -race, and a copy then
-// missed the two passes it needs to go live. A probe still in flight after
-// a second (one that ends only at its timeout, on this clock) is stepped
-// over, as before.
+// tickUntil steps clock a second at a time until cond holds (#1833). It
+// steps only when no probe timeout is registered (advanceIdle), so an idle
+// step never times out a probe in flight; after a second without an idle
+// moment it steps anyway, as before, which can time one out. A job can
+// still miss a tick (its one-slot ticker); stepping until cond holds is
+// what tolerates that. Back-to-back advances under -race left a copy short
+// of the two passes it needs to go live.
 func tickUntil(t *testing.T, clock *replicaTestClock, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
