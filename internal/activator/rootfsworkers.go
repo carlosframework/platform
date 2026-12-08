@@ -776,7 +776,10 @@ func (a *Service) restartRootfsWorkerLocked(e *actEntry, wk *rootfsWorker) {
 	}
 	wk.starting = true
 	wk.startDone = make(chan struct{})
-	rt, g, web := e.route, e.gen, e.proc
+	// The route as this start reads it: the entry's, with the process
+	// sizes the size pass last read (workerRouteLocked), so an awake copy
+	// takes a changed size at this start. Nothing else of it differs.
+	rt, g, web := a.workerRouteLocked(e), e.gen, e.proc
 	handles := workerHandlesLocked(e, wk.name)
 	needProof := len(handles) > 0 || slices.ContainsFunc(e.strayRootfsWorkers, func(s *rootfsWorker) bool { return s.name == wk.name })
 	go func() {

@@ -98,7 +98,13 @@ func (u ClaimUnits) show(ctx context.Context, unit string, props ...string) (map
 	return parseShow(out), nil
 }
 
-// cgroupEmpty reads the unit's cgroup.events: an absent group is empty.
+// cgroupEmpty reads the unit's cgroup.events, where an absent group is
+// empty, and then every worker slice of the host's copy physically
+// present (HostSlices, spec §6.5). A claim host runs no worker, so a
+// populated worker slice is a stray, and a copy with a stray still
+// running is not idle: this grants a start, and Gone's answer that the
+// invocation ended. A listing or read error is returned, never read as
+// empty; an absent parent slice is no worker slices.
 func (u ClaimUnits) cgroupEmpty(host string) error {
 	_, group, err := u.Placement(host)
 	if err != nil {
@@ -106,16 +112,17 @@ func (u ClaimUnits) cgroupEmpty(host string) error {
 	}
 	events := filepath.Join(u.CgroupRoot, group, "cgroup.events")
 	b, err := os.ReadFile(events)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if strings.Contains(string(b), "populated 0") {
-		return nil
+	if err == nil && !strings.Contains(string(b), "populated 0") {
+		return ErrClaimUnitBusy
 	}
-	return ErrClaimUnitBusy
+	all, err := HostSlices(u.CgroupRoot, host)
+	if err != nil {
+		return fmt.Errorf("%s: could not list its slices: %w", host, err) // PZ-R21
+	}
+	return slicesIdle(u.CgroupRoot, all[1:])
 }
 
 func idleState(state string) bool { return state == "inactive" || state == "failed" }
@@ -249,7 +256,9 @@ func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, che
 }
 
 // Stop stops host's run unit and returns once systemd reports it inactive or
-// failed and its cgroup is empty, bounded by ctx and WaitBudget.
+// failed, its cgroup is empty and so is every worker slice of the host's
+// copy (HostSlices, spec §6.5), bounded by ctx and WaitBudget. The launch
+// state is cleared only after that, so the wait grants it.
 func (u ClaimUnits) Stop(ctx context.Context, host string) error {
 	if u.Systemctl == nil || u.CgroupRoot == "" || !provision.ValidHostShape(host) {
 		return ErrClaimUnit
@@ -276,6 +285,26 @@ func (u ClaimUnits) Stop(ctx context.Context, host string) error {
 	}
 	if err := WaitCgroupEmpty(ctx, u.CgroupRoot, SliceName(host), unit, u.poll()); err != nil {
 		return err
+	}
+	// Listed again on every pass: what is physically present, whatever
+	// any setting says. A listing or read error ends the wait at once.
+	for {
+		all, err := HostSlices(u.CgroupRoot, host)
+		if err != nil {
+			return fmt.Errorf("%s: could not list its slices: %w", host, err) // PZ-R21
+		}
+		err = slicesIdle(u.CgroupRoot, all[1:])
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrClaimUnitBusy) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(u.poll()):
+		}
 	}
 	return u.clearLaunch(ctx, host)
 }

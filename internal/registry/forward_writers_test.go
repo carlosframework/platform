@@ -422,7 +422,7 @@ func routeWriterCases() []writerCase {
 		errCase("SetPages", true, nil, func(r *Registry, h string) error { return r.SetPages(h, true) }),
 		errCase("SetUpdateSettings", true, nil, func(r *Registry, h string) error { return r.SetUpdateSettings(h, `{"x":1}`) }),
 		errCase("SetPolicy", true, nil, func(r *Registry, h string) error {
-			return r.SetPolicy(h, "api.example.com", "small", "2026-12-01T00:00:00Z")
+			return r.SetPolicy(h, "api.example.com", "small", "", "2026-12-01T00:00:00Z")
 		}),
 		errCase("SetBuildState", true, nil, func(r *Registry, h string) error { return r.SetBuildState(h, `{"state":"built"}`) }),
 		errCase("SetReplicas", true, nil, func(r *Registry, h string) error { return r.SetReplicas(h, "away") }),

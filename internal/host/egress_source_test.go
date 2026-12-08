@@ -219,7 +219,7 @@ func upsertRows(t *testing.T, reg *registry.Registry, rows ...registry.Route) {
 
 func setAllow(t *testing.T, reg *registry.Registry, host, allow string, expires string) {
 	t.Helper()
-	if err := reg.SetPolicy(host, allow, "", expires); err != nil {
+	if err := reg.SetPolicy(host, allow, "", "", expires); err != nil {
 		t.Fatal(err)
 	}
 }

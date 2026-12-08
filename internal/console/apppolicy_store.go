@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 var (
@@ -58,6 +59,10 @@ type AppPolicyRow struct {
 	Wire       []byte
 	SyncedETag string
 	Pending    bool
+	// ProcessSizesTracked: the live app under this name has had a process
+	// size set or adopted in its lifetime (#1743, ruling F2;
+	// app_process_sizes_tracked). Read with the row, never cleared.
+	ProcessSizesTracked bool
 }
 
 // appPolicyRevisionOK refuses a revision SQLite's signed INTEGER cannot hold,
@@ -70,22 +75,29 @@ func appPolicyRevisionOK(rev uint64) error {
 }
 
 // AppPolicyRecordContext is the app's row: the zero row (Revision 0) and a
-// nil error when there is none. A read: it takes no app mutation.
+// nil error when there is none. ProcessSizesTracked is read in the same
+// statement, row or no row (a renamed app's new name has none yet): the
+// live app's lifetime is marked (#1743, ruling F2). A read: it takes no app
+// mutation.
 func (s *Store) AppPolicyRecordContext(ctx context.Context, accountID int64, app string) (AppPolicyRow, error) {
 	row := AppPolicyRow{AccountID: accountID, App: app}
-	var rev int64
-	var pending int
-	var sqid sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT a.sqid, r.revision, r.wire, r.synced_etag, r.pending
-FROM app_policy_revisions r LEFT JOIN accounts a ON a.id = r.account_id
-WHERE r.account_id = ? AND r.app = ?`, accountID, app).Scan(&sqid, &rev, &row.Wire, &row.SyncedETag, &pending)
-	if errors.Is(err, sql.ErrNoRows) {
-		return AppPolicyRow{AccountID: accountID, App: app}, nil
-	}
+	var rev sql.NullInt64
+	var pending sql.NullInt64
+	var sqid, etag sql.NullString
+	var wire []byte
+	err := s.db.QueryRowContext(ctx, `SELECT a.sqid, r.revision, r.wire, r.synced_etag, r.pending,
+  EXISTS (SELECT 1 FROM apps p JOIN app_process_sizes_tracked t ON t.lifetime = p.lifetime
+    WHERE p.account_id = k.account_id AND p.app = k.app AND p.deleted_at = 0 AND p.lifetime != '')
+FROM (SELECT ? AS account_id, ? AS app) k
+LEFT JOIN app_policy_revisions r ON r.account_id = k.account_id AND r.app = k.app
+LEFT JOIN accounts a ON a.id = r.account_id`, accountID, app).Scan(&sqid, &rev, &wire, &etag, &pending, &row.ProcessSizesTracked)
 	if err != nil {
 		return AppPolicyRow{}, err
 	}
-	row.Sqid, row.Revision, row.Pending = sqid.String, uint64(rev), pending != 0
+	if !rev.Valid {
+		return row, nil
+	}
+	row.Sqid, row.Revision, row.Wire, row.SyncedETag, row.Pending = sqid.String, uint64(rev.Int64), wire, etag.String, pending.Int64 != 0
 	return row, nil
 }
 
@@ -143,10 +155,47 @@ func (s *Store) claimRawAdoptAppPolicy(accountID int64, app string, rev uint64, 
 	if err := appPolicyRevisionOK(rev); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO app_policy_revisions (account_id, app, revision, wire, synced_etag, pending) VALUES (?, ?, ?, ?, ?, 0)
+	return adoptAppPolicyQ(context.Background(), s.db, accountID, app, rev, wire, etag)
+}
+
+// adoptAppPolicyQ is AdoptAppPolicy's statement, on a handle or inside a
+// transaction.
+func adoptAppPolicyQ(ctx context.Context, ex psExecer, accountID int64, app string, rev uint64, wire []byte, etag string) error {
+	_, err := ex.ExecContext(ctx, `INSERT INTO app_policy_revisions (account_id, app, revision, wire, synced_etag, pending) VALUES (?, ?, ?, ?, ?, 0)
 ON CONFLICT (account_id, app) DO UPDATE SET revision = MAX(app_policy_revisions.revision, excluded.revision),
   wire = excluded.wire, synced_etag = excluded.synced_etag, pending = 0`, accountID, app, int64(rev), wire, etag)
 	return err
+}
+
+// AdoptSizedAppPolicyContext is AdoptAppPolicy for a record that carries
+// process sizes (#1743, ruling F2): in the same transaction it marks the
+// live app's lifetime tracked, so from this adoption on its writes and
+// re-signs keep the table the authority over those sizes. A record with
+// none is adopted by AdoptAppPolicyContext, exactly as before.
+func (s *Store) AdoptSizedAppPolicyContext(claimContext context.Context, accountID int64, app string, rev uint64, wire []byte, etag string, now time.Time) (claimResult0 error) {
+	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.AdoptSizedAppPolicy", func(claimView *Store) error {
+		claimResult0 = claimView.claimRawAdoptSizedAppPolicy(claimContext, accountID, app, rev, wire, etag, now)
+		return claimResult0
+	})
+	return
+}
+
+func (s *Store) claimRawAdoptSizedAppPolicy(ctx context.Context, accountID int64, app string, rev uint64, wire []byte, etag string, now time.Time) error {
+	if err := appPolicyRevisionOK(rev); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := adoptAppPolicyQ(ctx, tx, accountID, app, rev, wire, etag); err != nil {
+		return err
+	}
+	if err := trackAppProcessSizesTx(ctx, tx, accountID, app, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SyncedAppPolicy marks a publication of revision rev confirmed (etag the

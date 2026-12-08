@@ -97,6 +97,21 @@ type fleetBoxView struct {
 	// pair: the heartbeat's release at the floor; its prev_release at the
 	// floor or "none", or its last apply finished.
 	AtFleetSizesFloor, RollbackAtFleetSizesFloor bool
+	// AtProcessSizesFloor and RollbackAtProcessSizesFloor are the same pair
+	// at release.ProcessSizesFloor (#1743, spec §6.8).
+	AtProcessSizesFloor, RollbackAtProcessSizesFloor bool
+	// HostClaims and GVisor are the two box modes in which workers do not
+	// run, so a process size cannot be honoured (spec §3): the heartbeat's
+	// host_claim_enabled, and an effective execution sandbox of gVisor.
+	//
+	// GVisor false alone does not say the box runs without gVisor. A box
+	// at the floor can report metrics with no exec_sandbox (a transport
+	// failure to root, a stale build, an older root), and a missing report
+	// is unknown (status.ExecSandbox). SandboxKnown is true only when the
+	// heartbeat names an effective sandbox this console knows; a box whose
+	// sandbox is unknown may not take a process size
+	// (processSizeAdmissible).
+	HostClaims, GVisor, SandboxKnown bool
 }
 
 // fleetBoxViewOf is an active registry box before its heartbeat is read.
@@ -135,6 +150,10 @@ func joinBeats(boxes []fleetBoxView, hbs []status.Box, now time.Time) (unheard b
 			boxes[i].RollbackAtReplicaFloor = b.Metrics.PrevRelease == "none" || atReplicaFloor(b.Metrics.PrevRelease) || b.Metrics.ApplyFinished
 			boxes[i].AtFleetSizesFloor = atFleetSizesFloor(b.Metrics.Release)
 			boxes[i].RollbackAtFleetSizesFloor = fleetSizesRollbackAtFloor(b.Metrics)
+			boxes[i].AtProcessSizesFloor = atProcessSizesFloor(b.Metrics.Release)
+			boxes[i].RollbackAtProcessSizesFloor = processSizesRollbackAtFloor(b.Metrics)
+			boxes[i].HostClaims = b.Metrics.HostClaimEnabled
+			boxes[i].SandboxKnown, boxes[i].GVisor = boxSandbox(b.Metrics)
 		}
 	}
 	return unheard

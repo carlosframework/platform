@@ -1,0 +1,6 @@
+# systemctl
+stop carlos-instance-rootfs-worker@shop\x2da.example.com:sidekiq.service
+show -p ActiveState --value carlos-instance-rootfs-worker@shop\x2da.example.com:sidekiq.service
+show -p ControlGroup --value carlos-instance-rootfs-worker@shop\x2da.example.com:sidekiq.service
+# answer
+204 

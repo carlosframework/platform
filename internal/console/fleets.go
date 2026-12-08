@@ -1078,18 +1078,20 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	if s.replicaFloorHooks.placeNameLocked != nil {
 		s.replicaFloorHooks.placeNameLocked(acct.Sqid, app)
 	}
-	// An app with a fleet size moves only to a fleet of the account's own
-	// whose every box has room for it (#892 S2 P7, PS-2-C14), and passes
-	// the FleetSizesFloor barrier over that fleet's boxes (#892 S2 P3,
-	// coordinator ruling on Task 3), under replicaFloorMu from the barrier
-	// through the record walk or Start, so a system publication below the
-	// floor to a channel they follow and this move never both pass. The
-	// size is read once (the memo) and cannot change while the name lock is
-	// held. All of it before anything is written.
+	// An app with a fleet-size requirement (web's fleet size or any
+	// process size, appFleetSizeAnswer.required; #1743) moves only to a
+	// fleet of the account's own whose every box has room for it (#892 S2
+	// P7, PS-2-C14; PZ-19), and passes its floor barrier over that fleet's
+	// boxes (#892 S2 P3, coordinator ruling on Task 3), under replicaFloorMu
+	// from the barrier through the record walk or Start, so a system
+	// publication below the floor to a channel they follow and this move
+	// never both pass. The requirement is read once (the memo) and cannot
+	// change while the name lock is held. All of it before anything is
+	// written.
 	ctx = withAppPolicyMemo(ctx)
-	if _, sized, ref := s.appFleetSizeOf(ctx, acct, app); ref != nil {
+	if need, ref := s.appFleetRequirement(ctx, acct, app); ref != nil {
 		return ref.Status, ref.Msg
-	} else if _, toFleet := registry.FleetPlacement(target); sized && toFleet {
+	} else if _, toFleet := registry.FleetPlacement(target); need.required() && toFleet {
 		defer s.lockFleetSizes()()
 	}
 	ref, pending := s.placementTargetCheck(ctx, acct, app, target, recs)

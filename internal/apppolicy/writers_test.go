@@ -34,7 +34,10 @@ var policyWriterSites = map[string][]string{
 	"apppolicy.PutIfMatch":     {"internal/console/apipolicy.go"},
 	"apppolicy.PutIfMatchETag": {"internal/console/apipolicy.go"},
 	"apppolicy.PutWire":        {"internal/console/apipolicy.go"},
-	"apppolicy.Sign":           {"internal/console/apipolicy.go"},
+	// And process sizes (#1743): the process-size door (apiprocesssize.go)
+	// and the re-sign pass's repair (processsizeresign.go) sign a revision
+	// and publish it through apipolicy.go's writers.
+	"apppolicy.Sign": {"internal/console/apipolicy.go", "internal/console/apiprocesssize.go", "internal/console/processsizeresign.go"},
 	// The create-time clear (Task 11).
 	"apppolicy.Delete": {"internal/console/server.go"},
 	// The purge, the box's store door and the mutation classifier.

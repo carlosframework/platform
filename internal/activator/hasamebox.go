@@ -51,8 +51,9 @@ import (
 //     every unit that process started was swept (2). A lock this process
 //     wrote is settled by its own stop and marker, and is refused here
 //     whatever its pid says (pids repeat across boots).
-//  4. hostSliceEmpty: the host slice reads absent or unpopulated. Every
-//     nested unit of the host runs under it, so one read covers them all.
+//  4. hostSliceEmpty: every slice of the host's copy, its own and each
+//     capped worker's physically present, reads absent or unpopulated.
+//     Every nested unit of the host runs under one of them.
 //  5. The host's flat cgroup (under the agent's delegated subtree) reads
 //     absent or unpopulated, which needs delegation.
 //

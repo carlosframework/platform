@@ -52,6 +52,12 @@ func atFleetSizesFloor(build string) bool {
 	return atReleaseFloor(build, release.FleetSizesFloor)
 }
 
+// atProcessSizesFloor: build is a release at release.ProcessSizesFloor or
+// later (#1743, spec §6.8).
+func atProcessSizesFloor(build string) bool {
+	return atReleaseFloor(build, release.ProcessSizesFloor)
+}
+
 // atReleaseFloor: build is a release at floor or later. A build that is
 // not a release version is below every floor.
 func atReleaseFloor(build, floor string) bool {
@@ -434,16 +440,31 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 // fleet, one acct owns, that v views.
 func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app, fleet string, v fleetView, n int, recs []provision.Record, rootfs, raising bool) *doorRefusal {
 	// One policy read for the whole door (#892): the published policy
-	// below and every fleet-size gate share appFleetSizeOf's memo.
+	// below and every fleet-size gate share appFleetSizeAnswerOf's memo.
 	gate := withAppPolicyMemo(ctx)
 	policy, ref := s.copiesPublishedPolicy(gate, acct, app)
 	if ref != nil {
 		return ref
 	}
-	_, fleetSized, ref := s.appFleetSizeOf(gate, acct, app)
+	need, ref := s.appFleetRequirement(gate, acct, app)
 	if ref != nil {
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
 	}
+	// A process size needs the console at release.ProcessSizesFloor, and
+	// that refusal (PZ-12) is this door's answer: left to the boxes below,
+	// a console under the floor would refuse every one of them and the
+	// door would count none with room.
+	if len(need.workers) > 0 && !s.processSizesConsoleAtFloor() {
+		_, refusal := need.floor()
+		return &doorRefusal{Status: http.StatusConflict, Msg: refusal}
+	}
+	// Web's fleet size only: a process size is judged box by box
+	// (DestRefused, below) and at the copies door's own barrier
+	// (copiesFleetSizesBarrier). Box by box is whole because the
+	// process-size door refuses while any record of the app is neither
+	// labelled nor assigned (PZ-32), and a create keeps it so
+	// (sizedCreate).
+	fleetSized := need.ok
 	// A fleet size needs every box of the fleet, each a possible
 	// destination, and the console at FleetSizesFloor (#892 S2 P3).
 	if fleetSized {

@@ -269,6 +269,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}":         linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/policy":                                linkedRefuse,
 	"PUT /api/cli/apps/{account}/{app}/policy":                                linkedRefuse,
+	"PUT /api/cli/apps/{account}/{app}/policy/process-size":                   linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/store":                                linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/store":                                 linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/store/provision":                      linkedRefuse,

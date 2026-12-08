@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -69,7 +70,7 @@ func TestSizeWritesOnlyCPUAndIO(t *testing.T) {
 		if err := json.Unmarshal([]byte(body), &rb); err != nil {
 			t.Fatal(err)
 		}
-		if rb != tc.want {
+		if !reflect.DeepEqual(rb, tc.want) {
 			t.Errorf("%s: read-back = %+v, want %+v", tc.size, rb, tc.want)
 		}
 	}
@@ -147,7 +148,7 @@ func TestSizeReadBackServesTheSlice(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&rb) != nil {
 		t.Fatalf("GET /size: %d", resp.StatusCode)
 	}
-	if want := (SizeReadBack{SliceMemoryMax: 536870912, CPUQuotaPercent: 100, CPUWeight: 100, IOWeight: 100}); rb != want {
+	if want := (SizeReadBack{SliceMemoryMax: 536870912, CPUQuotaPercent: 100, CPUWeight: 100, IOWeight: 100}); !reflect.DeepEqual(rb, want) {
 		t.Errorf("read-back = %+v, want %+v", rb, want)
 	}
 	if got := ctl.joined(); got != sizeReadBack {
@@ -185,7 +186,7 @@ func TestSizeReadBackParsesSystemd(t *testing.T) {
 			SizeReadBack{SliceMemoryMax: 805306368, CPUWeight: 100, IOWeight: 100}},
 		{"MemoryMax=x\nCPUQuotaPerSecUSec=3s\n", SizeReadBack{}},
 	} {
-		if got := parseSizeShow(tc.slice); got != tc.want {
+		if got := parseSizeShow(tc.slice); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("parseSizeShow(%q) = %+v, want %+v", tc.slice, got, tc.want)
 		}
 	}

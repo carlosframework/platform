@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,7 +79,7 @@ func TestExecBackendSizesThroughSizeControl(t *testing.T) {
 	b, rt := nestedBackend(t, ctl, &fakeUnit{})
 	b.Control = fakeSizeControl{fakeGenControl: fakeGenControl{ctl}, rb: rb}
 	got, err := b.ResizeLive(ctx, rt, large)
-	if err != nil || got != rb {
+	if err != nil || !reflect.DeepEqual(got, rb) {
 		t.Fatalf("ResizeLive = %+v, %v; want %+v", got, err, rb)
 	}
 	if calls, want := strings.Join(ctl.calls, "\n"), "size h.example.com large"; calls != want {

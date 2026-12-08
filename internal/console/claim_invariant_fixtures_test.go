@@ -2821,6 +2821,14 @@ var claimFixtures = map[string]claimFixture{
 		do: claimAPIWith(http.MethodPut, "/api/cli/apps/bab/titogo/policy", `{"default_size":"small"}`,
 			map[string]string{"If-None-Match": "*"}),
 	}},
+	// A process size (#1743, apiprocesssize.go): no worker runs under host
+	// claims, so a host-claim console refuses the door before any write.
+	"route PUT /api/cli/apps/{account}/{app}/policy/process-size": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPut, "/api/cli/apps/bab/titogo/policy/process-size", `{"type":"sidekiq","size":"12g"}`),
+		status: http.StatusConflict,
+		msg:    processSizeClaimConsoleMsg,
+	}},
 	"route PUT /api/cli/apps/{account}/{app}/telemetry": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/telemetry", `{"errors":{"log_level":"warn"}}`),

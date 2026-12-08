@@ -311,6 +311,15 @@ var claimSQLTables = map[string]claimSQLTable{
 	// console refuses every interactive session, so the policy is never read
 	// there.
 	"interactive_policies": {NonApp: "interactive session policy keyed by app lifetime; names no app or account, and a host-claim console refuses interactive sessions"},
+	// Process sizes (processsizes_store.go). The first two are keyed by the
+	// app row's lifetime id, like interactive_policies, and carry no app
+	// column and no account; the third is the deployment's. Process sizes
+	// are refused under host claims (spec §3 of the process sizes design),
+	// so a host-claim console writes no size and no publication state.
+	"app_process_sizes":            {NonApp: "wanted process sizes keyed by app lifetime and process; names no app or account, and process sizes are refused under host claims"},
+	"app_process_size_publication": {NonApp: "publication state of the process sizes keyed by app lifetime; names no app or account, and process sizes are refused under host claims"},
+	"app_process_sizes_tracked":    {NonApp: "marker that an app lifetime has had a process size, keyed by app lifetime; names no app or account, and process sizes are refused under host claims"},
+	"console_obligations":          {NonApp: "what the deployment owes whatever its apps do next (the process sizes console floor); one row per obligation, names no app or account"},
 
 	"platform_grants":        {NonApp: "an account's platform grant and its generation, keyed by account; names no app"},
 	"platform_pending_mints": {NonApp: "customer account creates a platform has been promised, keyed by mint id and platform sqid; names no app"},

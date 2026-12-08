@@ -38,6 +38,13 @@ func hostProcs(root, host, unit string) (int, error) {
 	return n, nil
 }
 
+func sliceProcs(dir string) (int, error) {
+	if !filepath.IsAbs(dir) {
+		return 0, fmt.Errorf("cgroup: the slice cgroup %q is not an absolute path", dir)
+	}
+	return countProcs(filepath.Clean(dir), 0)
+}
+
 // countProcs is the number of pids listed in dir's cgroup.procs and in every
 // cgroup below it. An absent dir is 0. Symlinks are never followed: cgroupfs
 // has none, so a link is not a cgroup.

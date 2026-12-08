@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/updatewords"
 )
 
@@ -319,10 +320,12 @@ func runAppsSet(args []string) error {
 	defMajor := fs.String("default-major", "", updatewords.Text("settings.cli.apps-set-flag-major"))
 	egress := fs.String("egress-allow", "", appsSetFlagEgress)
 	size := fs.String("size", "", appsSetFlagSize)
+	process := fs.String("process", "", appsSetFlagProcess)
 	ix := addInteractiveFlags(fs)
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, appsSetUsage+"\n\n  "+appsSetInteractiveUsage+"\n  "+appsSetPasskeyUsage+"\n  "+appsSetOwnerUsage+"\n  "+appsSetLimitUsage+
-		"\n\n"+updatewords.Text("settings.cli.apps-set-usage")+"\n\n"+appsSetPolicyUsage)
+		"\n\n"+updatewords.Text("settings.cli.apps-set-usage")+"\n\n"+appsSetPolicyUsage+
+		"\n\n"+fillLinkCopy(appsSetProcessUsage, "floor", release.ProcessSizesFloor))
 	fs.Parse(args)
 	app, err := appsSetApp(lead, *appF, fs.Args())
 	if err != nil {
@@ -330,6 +333,24 @@ func runAppsSet(args []string) error {
 	}
 	if err := validAppName(app); err != nil {
 		return appsSetFailed(fmt.Errorf(appsSetError, err))
+	}
+	// --process with --size is one worker's process size and nothing else
+	// (#1743): its own door, never combined with another setting.
+	if processSize, err := appsProcessSizeFrom(fs, *process, *size); err != nil || processSize != nil {
+		if err != nil {
+			return appsSetFailed(err)
+		}
+		sess, err := resolveMode(*consoleFlag)
+		if err != nil {
+			return appsSetFailed(err)
+		}
+		if sess == nil {
+			return appsSetFailed(errors.New(appsSetDirectMode))
+		}
+		if err := appsSetProcessSizeRun(context.Background(), sess, resolvedAccount(sess, acctRaw, acctIDRaw), app, *processSize); err != nil {
+			return appsSetFailed(err)
+		}
+		return nil
 	}
 	var swapReq *swapPolicyReq
 	if flagWasSet(fs, "swap") || flagWasSet(fs, "swap-concurrency") {

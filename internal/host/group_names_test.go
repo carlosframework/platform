@@ -258,7 +258,7 @@ func TestGroupNameClassCensus(t *testing.T) {
 		value  any
 		fields string
 	}{
-		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
+		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt ProcessSizes BuildState Replicas Replica CreatedAt"},
 		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove RegionChangedAt ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
 		{edgeHost{}, "Role Platform Alias Replica Fleet Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing RouteAccount RouteApp PathFront PathTarget"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances AccountNamespace RetiredAt Revision Placements Pending PendingUntil"},
@@ -687,10 +687,18 @@ var groupNameProducerInventory = map[string]string{
 	// filter changes which slots are read, not which names are produced: a
 	// judged record derives, mints and publishes the same names; a skipped
 	// one is one this box would not act on. No name-class consequence.
-	"../provision/reconcile.go:Reconcile": "fac84094c3b42b7d66f474f70429269611b4f5c69257b738a0d59a16eb0e7adc",
+	// Process sizes (#1743, Task 7): a minted row also carries the app
+	// policy's process_sizes column beside its other policy columns; a
+	// policy column only, no name derived, minted or published, same class.
+	// Then (#1743, code-health): the four policy columns are stamped by
+	// appPolicyCols.stamp instead of three assignments; same columns.
+	"../provision/reconcile.go:Reconcile": "d2ff23430d48d71d86bcd64ec1c6b8c3fc99f2ec22506e89aaf0409e768291c6",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
-	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
-	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
+	"../provision/reconcile.go:RouteFor": "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
+	// Process sizes (#1743, Task 7): a held mint also carries the app
+	// policy's process_sizes column; a policy column only, same class.
+	// Then stamped by appPolicyCols.stamp (#1743, code-health); same columns.
+	"../provision/reconcile.go:mintHeld":                  "27436b089e53d633cde2451758606540a97a8bc5cffba152c2c16ca55b8471ac",
 	"../provision/seedreconcile.go:purgeAbortedFromLocal": "889e93e6fbd74adf614ba184bcd2f554196eccc4506829c65326a3502e98d89a",
 	"../provision/seedrollback.go:removeOrphanedLocal":    "6dd05836ac1d346de23ad555d50bb6c8fcd574cf05b6dfbf916eb0b220d88586",
 	// B6 retains the synthetic sidecar name and Kind. HA affects lifetime and

@@ -32,7 +32,8 @@ func (s *Server) tierAllowed(tier cgroup.Limit) error {
 
 // parseTierRequest is parseRequest with the tier judged by this box's
 // fleet gate: a fleet size the box cannot run is a 400 before any write,
-// as a tier that is no size is.
+// as a tier that is no size is. A capped worker's own size
+// (worker_memory_max) is judged the same way.
 func (s *Server) parseTierRequest(r *http.Request, v verbShape) (request, error) {
 	req, err := parseRequest(r, v)
 	if err != nil {
@@ -41,6 +42,11 @@ func (s *Server) parseTierRequest(r *http.Request, v verbShape) (request, error)
 	if v.tier {
 		if err := s.tierAllowed(req.tier); err != nil {
 			return request{}, err
+		}
+		if req.workerTier != (cgroup.Limit{}) {
+			if err := s.tierAllowed(req.workerTier); err != nil {
+				return request{}, err
+			}
 		}
 	}
 	return req, nil

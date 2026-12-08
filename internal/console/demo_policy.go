@@ -42,7 +42,7 @@ func (s *Server) writeDemoPolicy(ctx context.Context, d DemoRow, life AppLife) (
 	if ref != nil {
 		return false, demoPublishRefusal(ref)
 	}
-	base, etag, next, _, err := s.policyBase(ctx, acct, d.App, hold, true)
+	base, etag, next, row, err := s.policyBase(ctx, acct, d.App, hold, true)
 	if err != nil {
 		return false, err
 	}
@@ -54,7 +54,7 @@ func (s *Server) writeDemoPolicy(ctx context.Context, d DemoRow, life AppLife) (
 	base.DefaultSize = "small"
 	base.EgressAllow = nil
 	base.Sizes = nil
-	_, announce, ref = s.writePolicy(ctx, acct, d.App, "demo", hold, base, next, etag, "demo deny-all small policy")
+	_, announce, ref = s.writePolicy(ctx, acct, d.App, "demo", hold, base, next, etag, "demo deny-all small policy", row.ProcessSizesTracked)
 	if ref != nil {
 		return announce, demoPublishRefusal(ref)
 	}

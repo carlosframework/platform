@@ -30,6 +30,7 @@ var controlDirReaders = map[string]bool{
 	"instancectl.TrustedDropinReader.Read":     true,
 	"instancectl.TrustedDropinReader.ReadPath": true,
 	"host.claimNudgeDropinPath":                true, // the claim checks' read of root's nudge, through ReadPath
+	"instancectl.Server.workerSliceResidue":    true, // one Lstat of a worker slice's directory there; `systemctl revert` does the removing (process sizes, spec §6.6; ruling C6)
 }
 
 const controlDirLiteral = "/run/systemd/system.control"

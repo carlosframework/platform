@@ -49,6 +49,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -59,6 +60,7 @@ import (
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/egressaddr"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // EgressPolicy is one host's desired allow as a source reads it. Root
@@ -152,6 +154,9 @@ type EgressAsserter struct {
 	// RuntimeControlDir). Tests answer for it, or point a reader at a tree
 	// of their own.
 	readDropin func(sub, name string) ([]byte, error)
+	// afterIdleObserved is a test seam: dischargeIdle calls it between
+	// reading that nothing runs in a slice and clearing what it owes.
+	afterIdleObserved func()
 }
 
 // egressDue is what a slice still owes its running services.
@@ -179,17 +184,22 @@ const hostSlicePrefix = "carlos-instances-"
 // before every further failing sweep logs the streak.
 const egressFailingSweeps = 3
 
-// Assert brings host's slice to its policy and records the report. It
-// returns an error only when the slice could not be read or written, or
-// a write did not hold. A read that fails with nothing wanted writes
-// nothing (no difference is established) and is an error, so the caller
+// Assert brings every slice of host's copy to its policy and records the
+// one report: the copy's own slice and each of its capped workers' slices
+// physically present (HostSlices; process sizes, spec §6.4, §6.5), under
+// the copy's one lock. It returns an error only when a slice could not be
+// read or written, a write did not hold, or the copy's slices could not
+// be listed; one slice's failure never stops the others being asserted,
+// and the first error is the one returned. A read that fails with
+// nothing wanted writes nothing (no difference is established) and is an
+// error, so the caller
 // and the loop retry; with an allow wanted, the allow is written and the
 // read after it decides. A policy that cannot be read or vouched for is
 // not an error: the slice is closed (or kept at the last policy read) and
 // the report says why. The sweep and POST /egress use it; start paths use
 // AssertStart.
 func (e *EgressAsserter) Assert(ctx context.Context, host string) error {
-	return e.assert(ctx, host, false)
+	return e.assert(ctx, host, assertSweep)
 }
 
 // AssertStart is Assert for a start path, which refuses the start on its
@@ -202,27 +212,306 @@ func (e *EgressAsserter) Assert(ctx context.Context, host string) error {
 // refuses, as Assert does, since the start could otherwise run under an
 // allow that is being revoked.
 func (e *EgressAsserter) AssertStart(ctx context.Context, host string) error {
-	return e.assert(ctx, host, true)
+	return e.assert(ctx, host, assertStart)
 }
 
-func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) error {
+// assertMode is who asks for an assert, which decides what a failed
+// read-back of the slice means.
+type assertMode int
+
+const (
+	// assertSweep is Assert (the sweep, POST /egress): every failed read
+	// is an error, and with an allow wanted the allow is written blind and
+	// the read after it decides.
+	assertSweep assertMode = iota
+	// assertStart is AssertStart, a start path of the copy's own slice:
+	// assertSweep, but a read that fails with nothing wanted is no error
+	// unless the slice may hold an allow (startMayHold).
+	assertStart
+	// assertStrict is a capped worker's start (AssertWorkerStart; process
+	// sizes, spec §6.3 step 2): the read-back is mandatory. Any failed
+	// read, before or after the write, is an error; nothing is written
+	// blind, and startMayHold is never consulted.
+	assertStrict
+)
+
+// LockCopy takes the lock of host's copy and returns its unlock: the one
+// Assert holds, keyed by the copy's slice, which serialises every egress
+// operation on any slice of the copy (spec §6.5). A capped worker's start
+// holds it from before its slice's first write through systemctl start,
+// so the sweep and any other start path of the copy wait behind it. It is
+// not reentrant: nothing that holds it calls Assert or AssertStart for the
+// same host. A nil asserter has nothing to serialise and returns a no-op.
+func (e *EgressAsserter) LockCopy(host string) (unlock func()) {
+	if e == nil {
+		return func() {}
+	}
+	return e.lockSlice(CopySliceOf(SliceName(host)))
+}
+
+// AssertWorkerStart establishes, before a capped worker starts, that its
+// own slice and every other slice of its copy hold one and the same allow
+// (process sizes, spec §6.3 step 2, §6.4: the copy's allow, identical).
+// The caller holds LockCopy(host) and refuses the start on any error.
+//
+// It is a whole assert of the copy (assertCopyLocked) in assertStrict,
+// with the worker's slice added to the copy's slices, which do not list
+// it until something runs in it: the policy is read once, its accepted
+// addresses are derived once, and the copy's own slice, each worker slice
+// present and this one are brought to that one list, the copy's running
+// units nudged or restarted by the rules any change follows (reach). So a
+// policy that changed since web's last assert reaches web before the
+// worker execs under it, never after (review A P1-1). It returns nil only
+// when every one of those slices was read back holding exactly that list
+// and every change reached the units running under it; otherwise parity
+// is not established and the start is refused.
+//
+// The host's report is recorded, as by any assert of the copy, and with
+// it the host's name for its instance id: a long host whose id is hashed,
+// first seen here, must be one the next sweep can name, or the sweep
+// would close the worker's slice as an orphan's (review A P1-2).
+//
+// A nil asserter is an error, where Assert's is nil: with no asserter the
+// slice's allow cannot be read back, and a capped start is never made on
+// that (ruling C4).
+func (e *EgressAsserter) AssertWorkerStart(ctx context.Context, host, worker string) error {
+	if e == nil {
+		return errors.New("this control service has no egress asserter, so the worker slice's egress allow cannot be read back") // PZ-R10
+	}
+	if !provision.ValidHostShape(host) {
+		return fmt.Errorf("%q is not a host", host)
+	}
+	if !release.ValidWorkerName(worker) {
+		return fmt.Errorf("%q is not a worker name", worker)
+	}
+	return e.assertCopyLocked(ctx, host, assertStrict, WorkerSliceName(host, worker))
+}
+
+func (e *EgressAsserter) assert(ctx context.Context, host string, mode assertMode) error {
 	if e == nil {
 		return nil
 	}
 	if !provision.ValidHostShape(host) {
 		return fmt.Errorf("%q is not a host", host)
 	}
-	slice := SliceName(host)
-	unlock := e.lockSlice(slice)
-	defer unlock()
+	defer e.LockCopy(host)()
+	return e.assertCopyLocked(ctx, host, mode, "")
+}
 
+// assertCopyLocked brings every slice of host's copy to one allow and
+// records the host's one report. The caller holds the copy's lock. The
+// policy is read once and what it allows is derived once (wantedFor), so
+// every slice is compared with, and written from, the same list: two
+// slices of one copy never differ because the box's addresses read
+// differently between them (review A P1-3). starting, when set, is a
+// capped worker's slice about to be started in, asserted with the rest
+// though nothing runs in it yet.
+func (e *EgressAsserter) assertCopyLocked(ctx context.Context, host string, mode assertMode, starting string) error {
 	var rep EgressReport
+	pol, err := e.policyFor(ctx, host, mode, &rep)
+	if err != nil {
+		return err
+	}
+	want, claims := e.wantedFor(host, pol, &rep)
+	// The copy's own slice first, then every worker slice present. With
+	// no cgroup root nothing can be listed, and it is the copy's slice
+	// alone. A listing that fails still asserts the copy's slice (a
+	// revoke is never held back by an unreadable tree), and then fails:
+	// a worker slice may be there, unseen, under an older allow.
+	all := []string{SliceName(host)}
+	var listErr, first error
+	if e.CgroupRoot != "" {
+		if listed, err := HostSlices(e.CgroupRoot, host); err != nil {
+			listErr = err
+			first = fmt.Errorf("%s: could not list the copy's slices: %w", host, err) // PZ-R11
+		} else {
+			all = listed
+		}
+	}
+	if starting != "" && !slices.Contains(all, starting) {
+		all = append(all, starting)
+	}
+	// One invariant for every caller, the sweep, a copy's start and a
+	// capped start alike (review A rounds 2 and 3, Paul's rulings): a
+	// worker slice's allow is always a subset of what web's slice, the
+	// copy's own, reads back at that moment. The copy's slice is asserted
+	// first, and what it was last read to hold bounds every worker slice
+	// (workerBound). It is never judged from a worker slice's own
+	// listing: that says what the slice is configured with, not what its
+	// running units took, and a change it still owes them can be a grant
+	// web never got. With the copy's slice as wanted the bound is the
+	// whole of want, so grants flow as ever. Addresses that left the
+	// policy are in no bound, so every revoke lands on every slice
+	// whatever else fails. The copy's error is returned, so a capped start
+	// is refused.
+	workerWant := want
+	base := rep
+	for i, slice := range all {
+		sub := base
+		var err error
+		if i == 0 {
+			var seen sliceSeen
+			err = e.assertSliceLocked(ctx, slice, want, claims, mode, false, &seen, &sub)
+			rep = sub
+			if len(all) > 1 {
+				var why string
+				if workerWant, why = e.workerBound(slice, want, seen); why != "" {
+					e.logf("egress: %s: %s; its worker slices are held to %s", host, why, prefixesText(workerWant)) // PZ-R14
+				}
+			}
+		} else {
+			// A worker slice already there is written its bound even when
+			// it cannot be read first (blind): a running sibling's revoke
+			// never waits on its own read-back (branch review R1). The
+			// slice a capped worker is about to start in keeps the
+			// mandatory read-back (spec §6.3 step 2).
+			err = e.assertSliceLocked(ctx, slice, workerWant, claims, mode, slice != starting, nil, &sub)
+			mergeSliceReport(&rep, slice, sub)
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	if listErr != nil {
+		e.logf("egress: %s: could not list the copy's slices: %v", host, listErr) // PZ-R12
+		// PZ-R13
+		failSlice(&rep, "", fmt.Sprintf("could not list the copy's slices: %v; its worker slices, if any, were not asserted", listErr))
+	}
+	e.record(host, rep)
+	return first
+}
+
+// sliceSeen is what an assert of one slice last read it to hold, when
+// nothing was written to it since that read.
+type sliceSeen struct {
+	held  heldSet
+	known bool
+}
+
+// workerBound is what the worker slices of a copy may hold in one assert:
+// the part of want that the copy's own slice was just read back holding
+// (seen, from its assert), which is all of want once that slice is as
+// wanted. It is nothing when web's slice could not be read. It is nothing,
+// too, when that listing is not known to be what web's running units run
+// under, because the slice still owes them a change: a listing says what
+// a slice is configured with, and only a change that reached its units
+// says what they run under. why is empty when the bound is the whole of
+// want.
+func (e *EgressAsserter) workerBound(copySlice string, want []netip.Prefix, seen sliceSeen) (bound []netip.Prefix, why string) {
+	switch {
+	case !seen.known:
+		return nil, "the copy's own slice could not be read back" // PZ-R15
+	case e.dueOf(copySlice) != dueNone:
+		return nil, "the copy's own slice has running units that need a change" // PZ-R16
+	}
+	for _, p := range want {
+		if seen.held.set[p] {
+			bound = append(bound, p)
+		}
+	}
+	if len(bound) != len(want) {
+		why = fmt.Sprintf("the copy's own slice holds %s, not %s", seen.held.text(), prefixesText(want)) // PZ-R17
+	}
+	return bound, why
+}
+
+// wantedFor derives, once for one assert of host's copy, what pol allows:
+// the accepted prefixes to hold on every slice, with the refusals and any
+// closed state in rep, and whether the copy's revokes restart (claims).
+// It reads the box's own addresses, which can fail or change, so it is
+// never called per slice.
+func (e *EgressAsserter) wantedFor(host string, pol EgressPolicy, rep *EgressReport) (want []netip.Prefix, claims bool) {
+	// Under host claims every write is a reset, and a claim unit's start
+	// refuses drop-ins it did not write, so its revokes restart (reach).
+	claims = e.UnderClaims || pol.Closed == EgressUnderClaims
+	if pol.Closed != "" {
+		if rep.State == "" {
+			rep.State, rep.Detail = pol.Closed, pol.Detail
+		}
+		return nil, claims
+	}
+	var tooMany string
+	want, rep.Refused, tooMany = e.desired(host, pol.Allow)
+	if tooMany != "" && rep.State == "" {
+		rep.State, rep.Detail = EgressUnreadable, tooMany
+	}
+	return want, claims
+}
+
+// mergeSliceReport folds a worker slice's read-back into its host's one
+// report (rep, so far the copy's own slice's and any earlier worker's).
+// The report stays truthful for the whole copy:
+//
+//   - Allowed is every address any slice of the copy was read to hold,
+//     so one a worker slice failed to give up is still listed;
+//   - State is failing when any slice is, and Detail then names each
+//     failing worker slice before what went wrong on it;
+//   - a revoke closed by restarting a worker slice's units says so once.
+//
+// With every slice as wanted this changes nothing: the report is the
+// copy's slice's, as it was before worker slices.
+func mergeSliceReport(rep *EgressReport, slice string, sub EgressReport) {
+	added := false
+	for _, a := range sub.Allowed {
+		if !slices.Contains(rep.Allowed, a) {
+			rep.Allowed, added = append(rep.Allowed, a), true
+		}
+	}
+	if added {
+		// In the order one slice's list has (heldSet.addrs): what parses
+		// in the stored order, then anything else as systemd printed it.
+		slices.SortFunc(rep.Allowed, func(a, b string) int {
+			pa, oka := parseHeld(a)
+			pb, okb := parseHeld(b)
+			switch {
+			case oka && okb:
+				return comparePrefix(pa, pb)
+			case oka != okb:
+				if oka {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a, b)
+		})
+	}
+	switch {
+	case sub.State == EgressFailing:
+		failSlice(rep, slice, sub.Detail)
+	case strings.HasSuffix(sub.Detail, egressRestarted) && rep.State != EgressFailing && !strings.HasSuffix(rep.Detail, egressRestarted):
+		if rep.Detail == "" {
+			rep.Detail = egressRestarted
+		} else {
+			rep.Detail += "; " + egressRestarted
+		}
+	}
+}
+
+// failSlice marks rep failing for detail, prefixed with slice when it is
+// not the copy's own (""), after any failure already in it.
+func failSlice(rep *EgressReport, slice, detail string) {
+	if slice != "" {
+		detail = fmt.Sprintf("%s: %s", slice, detail) // PZ-R18
+	}
+	if rep.State == EgressFailing {
+		rep.Detail += "; " + detail
+		return
+	}
+	rep.State, rep.Detail = EgressFailing, detail
+}
+
+// policyFor reads host's policy for an assert, under the copy's lock: the
+// source's answer, remembered; or, when the source cannot be read, the
+// last policy remembered for the host, and with none a closed one, with
+// rep saying unreadable either way. rep takes the policy's tenant. The
+// error is the demo refusal alone, which only a start path gets.
+func (e *EgressAsserter) policyFor(ctx context.Context, host string, mode assertMode, rep *EgressReport) (EgressPolicy, error) {
 	pol, err := e.readSource(ctx, host)
 	// Demo boxes do not use this asserter. On an ordinary root, only a
 	// successful existing registry read adds the demo refusal; read errors
 	// retain the ordinary fallback below.
-	if start && err == nil && pol.Closed == demo.ErrPolicy.Error() {
-		return demo.ErrPolicy
+	if mode != assertSweep && err == nil && pol.Closed == demo.ErrPolicy.Error() {
+		return EgressPolicy{}, demo.ErrPolicy
 	}
 	if err != nil {
 		rep.State, rep.Detail = EgressUnreadable, err.Error()
@@ -238,24 +527,36 @@ func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) er
 		e.remember(host, pol)
 	}
 	rep.Account, rep.App = pol.Account, pol.App
+	return pol, nil
+}
 
-	// Under host claims every write is a reset, and a claim unit's start
-	// refuses drop-ins it did not write, so its revokes restart (reach).
-	claims := e.UnderClaims || pol.Closed == EgressUnderClaims
-	var want []netip.Prefix
-	if pol.Closed != "" {
-		if rep.State == "" {
-			rep.State, rep.Detail = pol.Closed, pol.Detail
-		}
-	} else {
-		var tooMany string
-		want, rep.Refused, tooMany = e.desired(host, pol.Allow)
-		if tooMany != "" && rep.State == "" {
-			rep.State, rep.Detail = EgressUnreadable, tooMany
-		}
+// assertSliceLocked brings one physical slice of a copy, its own or a
+// capped worker's, to want, and fills rep with what it read and did. The
+// caller holds the copy's lock (LockCopy) and derived want and claims
+// once for every slice of the copy (wantedFor); nothing here reads the
+// policy or the box's addresses, and nothing here records. mode says what
+// a failed read-back means (assertMode).
+//
+// seen, when not nil, is filled with what the slice was last read to
+// hold, known only while nothing was written to it after that read: the
+// copy's own slice's bounds its worker slices (workerBound).
+//
+// blind is a worker slice already there, other than the one a capped
+// worker is about to start in. When its read fails it is written want
+// all the same, whatever the mode and even when want is empty, and the
+// change is owed as a revoke (its before is not known): want is its
+// bound, a subset of what web's slice read back, so the write opens
+// nothing web lacks, and a revoke never waits on the slice's own
+// read-back (branch review R1, Astra P1; Paul's ruling: revocations
+// always proceed on every slice). The read after the write still
+// decides, so a slice that cannot be read back is never reported as
+// asserted, and a capped start is refused on it.
+func (e *EgressAsserter) assertSliceLocked(ctx context.Context, slice string, want []netip.Prefix, claims bool, mode assertMode, blind bool, seen *sliceSeen, rep *EgressReport) error {
+	if seen == nil {
+		seen = &sliceSeen{}
 	}
-
 	held, readErr := e.readBack(ctx, slice)
+	*seen = sliceSeen{held: held, known: readErr == nil}
 	if readErr == nil {
 		// The last successful read-back stands in the report until a
 		// later read replaces it, so a failed write never hides what the
@@ -266,35 +567,40 @@ func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) er
 			// services yet is retried here.
 			if d := e.dueOf(slice); d != dueNone {
 				revoke := d == dueRevoke
-				if err := e.reach(ctx, slice, revoke, revoke && len(want) == 0, claims, &rep); err != nil {
+				if err := e.reach(ctx, slice, revoke, revoke && len(want) == 0, claims, rep); err != nil {
 					rep.State, rep.Detail = EgressFailing, err.Error()
-					e.record(host, rep)
 					e.logf("egress: %s: %v", slice, err)
 					return fmt.Errorf("%s: %v", slice, err)
 				}
 			}
-			e.record(host, rep)
 			return nil
 		}
 	}
 	readBefore := readErr == nil
 	fail := func(detail string) error {
 		rep.State, rep.Detail = EgressFailing, detail
-		e.record(host, rep)
 		e.logf("egress: %s: %s", slice, detail)
 		return fmt.Errorf("%s: %s", slice, detail)
 	}
-	if !readBefore {
+	if !readBefore && !blind {
+		if mode == assertStrict {
+			// A capped worker's start (spec §6.3 step 2): the read-back of
+			// the slice it starts in, and of the copy's own, is mandatory,
+			// whatever is wanted. Nothing is written blind there, and
+			// the exception a copy's start has below (startMayHold) is not
+			// consulted.
+			return fail(fmt.Sprintf("read back: %v; wrote nothing; a capped worker starts only after its slice's allow is read back", readErr)) // PZ-R19
+		}
 		if len(want) == 0 {
 			// No difference is established and nothing is wanted: a
 			// reset written blind would leave a runtime override on a
 			// slice that may hold nothing. The caller and the loop retry,
 			// and a revoke lands as soon as the slice can be read.
 			detail := "read back: " + readErr.Error() + "; nothing written"
-			if start {
+			if mode == assertStart {
 				why, refuse := e.startMayHold(slice)
 				if !refuse {
-					_ = fail(detail) // recorded and logged; the loop retries
+					_ = fail(detail) // reported and logged; the loop retries
 					e.logf("egress: %s: starting anyway: %s", slice, why)
 					return nil
 				}
@@ -302,7 +608,10 @@ func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) er
 			}
 			return fail(detail)
 		}
-		// An allow is wanted: write it, and the read after it decides.
+	}
+	if !readBefore {
+		// An allow is wanted, or the slice is a worker slice whose bound
+		// is written blind: write it, and the read after it decides.
 		e.logf("egress: %s: read back: %v; writing the allow", slice, readErr)
 	}
 
@@ -316,8 +625,9 @@ func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) er
 	// ahead, owed in memory: refusing it would leave a revoke's address
 	// open, where the file only guards against this service exiting before
 	// the change reaches the running units.
+	owedBefore := e.dueOf(slice)
 	owe := dueGrant
-	if !readBefore || held.removes(want) || e.dueOf(slice) == dueRevoke {
+	if !readBefore || held.removes(want) || owedBefore == dueRevoke {
 		owe = dueRevoke
 	}
 	if err := e.setDue(slice, owe); err != nil {
@@ -331,10 +641,27 @@ func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) er
 		}
 		args = append(args, "IPAddressAllow="+strings.Join(list, " "))
 	}
+	seen.known = false // written from here on: only a read after it counts
 	if out, err := e.Systemctl(ctx, args...); err != nil {
 		detail := fmt.Sprintf("set-property: %s: %v", strings.TrimSpace(out), err)
 		// The write may have changed the slice in part: read it once more.
 		after, rerr := e.readBack(ctx, slice)
+		if rerr == nil {
+			*seen = sliceSeen{held: after, known: true}
+			if readBefore && owedBefore == dueNone && len(held.unknown) == 0 && len(after.unknown) == 0 && maps.Equal(held.set, after.set) {
+				// The write failed and the slice reads exactly as before
+				// it, on a slice that owed nothing: nothing changed, so
+				// nothing is owed for it. Exactly is the parsed sets,
+				// with no token either read could not parse: a before
+				// that is not known is never "the same" (rendered text
+				// would call an unknown token "nothing" equal to empty). The next assert writes again
+				// and records what that write owes. Without this a web
+				// slice that only failed to be written would read, from
+				// then on, as one whose units may not match it, and its
+				// worker slices would be closed (workerBound).
+				e.clearDue(slice)
+			}
+		}
 		if rerr != nil {
 			return fail(detail + "; read back: " + rerr.Error() + "; " + heldUncertain(readBefore))
 		}
@@ -345,16 +672,16 @@ func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) er
 	if readErr != nil {
 		return fail("read back after the write: " + readErr.Error() + "; " + heldUncertain(readBefore))
 	}
+	*seen = sliceSeen{held: held, known: true}
 	rep.Allowed = held.addrs()
 	if !held.equal(want) {
 		return fail(fmt.Sprintf("after the write the slice holds %s, not %s", held.text(), prefixesText(want)))
 	}
 	e.logf("egress: %s: allow is now %s", slice, prefixesText(want))
 	revoke := e.dueOf(slice) == dueRevoke
-	if err := e.reach(ctx, slice, revoke, revoke && len(want) == 0, claims, &rep); err != nil {
+	if err := e.reach(ctx, slice, revoke, revoke && len(want) == 0, claims, rep); err != nil {
 		return fail(err.Error())
 	}
-	e.record(host, rep)
 	return nil
 }
 
@@ -813,6 +1140,8 @@ func (e *EgressAsserter) localAddrs() ([]netip.Prefix, error) {
 // the last write is always from the last read. It is keyed by the slice,
 // not the host, so the sweep's reset of a slice it cannot name waits for
 // an Assert of that slice's host and sees the name that Assert recorded.
+// The slice is always the copy's (CopySliceOf at every call): one
+// identity per copy, whichever of its slices is acted on (spec §6.5).
 func (e *EgressAsserter) lockSlice(slice string) func() {
 	e.mu.Lock()
 	if e.busy == nil {
@@ -942,6 +1271,19 @@ func EgressSweep(ctx context.Context) (id uint64, ok bool) {
 // id that is not hashed, the id itself. A slice it cannot name is
 // closed. It reads cgroupfs and asks Source, which reads no store.
 //
+// A capped worker's slice is named by its copy's host (hostOf), and an
+// Assert of a host covers every slice of its copy, so a host is asserted
+// once a sweep however many of its slices are populated: the sweep never
+// resets a worker slice or restarts its workers because it took a named
+// copy's sibling for an orphan (process sizes, spec §4 anti-goal 3).
+//
+// That is all anti-goal 3 rules out. A named host's worker slices follow
+// the host's policy exactly as its own slice does (spec §6.4): a policy
+// that is closed, or revoked, or cannot be read with none remembered,
+// resets every slice of the copy and nudges or restarts what runs in
+// each by the usual rules (reach). Sparing the worker there would leave
+// it an address its web has just lost.
+//
 // It reads DueDir first, so a change an earlier control service wrote but
 // did not finish is finished by the Assert of its slice (the first sweep
 // runs as Loop starts); a slice that owes a change and in which nothing
@@ -972,6 +1314,9 @@ func (e *EgressAsserter) Sweep(ctx context.Context) {
 				continue
 			}
 		}
+		if swept[host] {
+			continue // asserted already, with this slice among its copy's
+		}
 		swept[host] = true
 		e.noteSweep(host, e.Assert(ctx, host))
 	}
@@ -994,11 +1339,13 @@ func (e *EgressAsserter) Sweep(ctx context.Context) {
 
 // dischargeIdle drops what slice owes when nothing runs in it: no running
 // service holds an old filter, and a unit started later compiles its
-// filter from the slice as it is. It holds the slice's lock, so a start
-// path's Assert of it finishes first; a slice found running again is left
-// for the next sweep's Assert.
+// filter from the slice as it is. It holds the lock of the slice's copy
+// from reading that nothing runs to clearing what is owed, so a start
+// path's Assert, or a capped worker's start in this very slice, finishes
+// first or waits; a slice found running again is left for the next
+// sweep's Assert. What is owed stays per physical slice.
 func (e *EgressAsserter) dischargeIdle(slice string) {
-	unlock := e.lockSlice(slice)
+	unlock := e.lockSlice(CopySliceOf(slice))
 	defer unlock()
 	if e.dueOf(slice) == dueNone {
 		return
@@ -1011,12 +1358,48 @@ func (e *EgressAsserter) dischargeIdle(slice string) {
 	if populated {
 		return
 	}
+	if e.afterIdleObserved != nil {
+		e.afterIdleObserved()
+	}
 	e.clearDue(slice)
+}
+
+// ForgetSlice drops what this asserter keeps for one physical slice that
+// is going away (a worker slice's teardown, spec §6.6): the change it
+// owes, with its file in DueDir, and whether it was last read holding an
+// allow. The caller holds the copy's lock (LockCopy) and has proven the
+// slice empty, so no running service is owed anything. Only a worker
+// slice is forgotten: a copy's slice is never torn down, and what it owes
+// stays owed. A nil asserter keeps nothing.
+func (e *EgressAsserter) ForgetSlice(slice string) {
+	if e == nil {
+		return
+	}
+	if _, _, ok := ParseWorkerSliceName(slice); !ok {
+		return
+	}
+	e.clearDue(slice)
+	e.setHeldSome(slice, false)
 }
 
 // hostOf names a slice, or reports false. The name must give the slice
 // back through SliceName, so an Assert of it acts on this slice.
+//
+// A capped worker's slice (ParseWorkerSliceName) is named by its copy's
+// host: its decoded instance id is resolved exactly as a copy's slice's
+// is, and the host must give the slice back through WorkerSliceNameOf, so
+// an Assert of that host, which lists the copy's slices by the same name,
+// acts on this slice. One whose host cannot be named (a deleted app, a
+// stray, a hashed id after a restart) reports false and is closed as an
+// unnamed copy's slice is.
 func (e *EgressAsserter) hostOf(slice string) (string, bool) {
+	if iid, worker, ok := ParseWorkerSliceName(slice); ok {
+		host, ok := e.hostOfID(iid)
+		if !ok || WorkerSliceNameOf(provision.InstanceID(host), worker) != slice {
+			return "", false
+		}
+		return host, true
+	}
 	esc, ok := strings.CutPrefix(slice, hostSlicePrefix)
 	if !ok {
 		return "", false
@@ -1028,13 +1411,24 @@ func (e *EgressAsserter) hostOf(slice string) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	host, ok := e.hostOfID(id)
+	if !ok || SliceName(host) != slice {
+		return "", false
+	}
+	return host, true
+}
+
+// hostOfID is the host recorded for a decoded instance id, or, for an id
+// that is not hashed and has no record, the id itself. An id two hosts
+// share, or one that is no host, reports false.
+func (e *EgressAsserter) hostOfID(id string) (string, bool) {
 	e.mu.Lock()
 	host, known := e.names[id]
 	e.mu.Unlock()
 	if !known && !strings.HasPrefix(id, "_") {
 		host = id
 	}
-	if host == "" || !provision.ValidHostShape(host) || SliceName(host) != slice {
+	if host == "" || !provision.ValidHostShape(host) {
 		return "", false
 	}
 	return host, true
@@ -1042,11 +1436,12 @@ func (e *EgressAsserter) hostOf(slice string) (string, bool) {
 
 // closeUnnamed resets the allow of a slice no host is known for, and
 // only when it holds something: an allow is never left open on a guess,
-// and a slice holding nothing is never written. It holds the slice's
-// lock and names it again first, so an Assert that just named it wins:
-// then it returns that host for the sweep to assert.
+// and a slice holding nothing is never written. It holds the lock of
+// the slice's copy and names it again first, so an Assert that just
+// named it wins: then it returns that host for the sweep to assert. An
+// unnamed worker slice is closed exactly as an unnamed copy's slice.
 func (e *EgressAsserter) closeUnnamed(ctx context.Context, slice string) (string, bool) {
-	unlock := e.lockSlice(slice)
+	unlock := e.lockSlice(CopySliceOf(slice))
 	defer unlock()
 	if host, ok := e.hostOf(slice); ok {
 		return host, true

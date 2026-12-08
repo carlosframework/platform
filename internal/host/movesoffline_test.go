@@ -1265,14 +1265,20 @@ func mustETag(t *testing.T, s release.Store, key string) string {
 	return etag
 }
 
-// hostSliceCgroup is the slice instancectl's units run in.
+// hostSliceCgroups' first is the slice instancectl's units run in. With
+// no parent slice under the root it is the only one.
 func TestOfflineHostSliceIsInstancectlsSlice(t *testing.T) {
-	got := hostSliceCgroup("/sys/fs/cgroup", offHost)
-	want := filepath.Join("/sys/fs/cgroup", "carlos.slice", "carlos-instances.slice", instancectl.SliceName(offHost))
-	if got != want {
-		t.Fatalf("hostSliceCgroup = %s, want %s", got, want)
+	root := t.TempDir()
+	dirs, err := hostSliceCgroups(root, offHost)
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("hostSliceCgroups = %q, %v; want the copy's slice alone", dirs, err)
 	}
-	if filepath.Dir(filepath.Join("/sys/fs/cgroup", filepath.FromSlash(instancectl.ClaimUnitControlGroup(offHost)))) != got {
+	got := dirs[0]
+	want := filepath.Join(root, "carlos.slice", "carlos-instances.slice", instancectl.SliceName(offHost))
+	if got != want {
+		t.Fatalf("hostSliceCgroups[0] = %s, want %s", got, want)
+	}
+	if filepath.Dir(filepath.Join(root, filepath.FromSlash(instancectl.ClaimUnitControlGroup(offHost)))) != got {
 		t.Fatal("the run unit is not in the slice")
 	}
 }

@@ -236,7 +236,7 @@ op-accounts-migrate	operator	operator	accounts migrate				A one-off migration of
 op-accounts-subdomain	operator	operator	accounts subdomain set ; accounts subdomain remove ; accounts subdomain show ; accounts subdomain inventory				Platform operators only. The account settings page shows the subdomain, read-only.
 op-billing	operator	operator	billing problems ; billing close ; billing house				Billing problems and house accounts.
 op-billing-pages	operator	operator		/fleet/billing ; /fleet/billing/accounts ; /fleet/billing/payments ; /fleet/billing/sync ; /fleet/billing/sync/status			The operator Billing pages: the overview, paying accounts and payments, and their background sync.
-op-instance-policy	operator	operator	apps set [--egress-allow,--size] ; instances set [--size]				Instance policy is set by an operator.
+op-instance-policy	operator	operator	apps set [--egress-allow,--size,--process] ; instances set [--size]				Instance policy is set by an operator.
 op-upstreams	operator	operator	instances set-upstreams ; instances create [--addr]				TCP backends are set by an operator.
 op-digests	operator	operator	channels digests [on, off]				The digest signing switch.
 channels-digests	operator	operator	channels digests [report]				Operator only: the report needs a system operator (apiSystemRoller). Shows which channel pointers are digest-signed.

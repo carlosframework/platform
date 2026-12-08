@@ -26,3 +26,14 @@ var ErrUnknown = errors.New("cgroup: the host's processes cannot be counted on t
 func HostProcs(root, host, unit string) (int, error) {
 	return hostProcs(root, host, unit)
 }
+
+// SliceProcs counts the processes in the cgroup directory dir names and in
+// every cgroup below it: the walk HostProcs does for its unit argument, for
+// one more slice of a host's copy (a capped worker's own slice, process
+// sizes spec §6.5). dir is an absolute path in the cgroup filesystem. A
+// cgroup that does not exist holds no process and counts 0; any other
+// error is returned, never counted as 0. Off Linux the answer is
+// ErrUnknown. Reading never writes, moves or signals anything.
+func SliceProcs(dir string) (int, error) {
+	return sliceProcs(dir)
+}

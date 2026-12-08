@@ -531,8 +531,9 @@ func TestFleetFloorListErrorRefuses(t *testing.T) {
 	}
 	// Moves that pass on the version alone read no fleets. Below the
 	// stateless replicas floor or the fleet sizes floor that judge lists
-	// them too (replicafloor.go), so these targets are at or above every
-	// floor, release.FleetSizesFloor the highest.
+	// them too (replicafloor.go), so these targets are at or above both.
+	// They are below release.ProcessSizesFloor, which no app here uses: that
+	// judgment reads the console's table first and lists nothing.
 	if _, err := s.systemFloorGate(t.Context(), "router", "canary", release.FleetSizesFloor, false, false, false); err != nil {
 		t.Fatalf("a first publication at the floor = %v", err)
 	}

@@ -2165,7 +2165,7 @@ func-lines	cmd/console	serve	-	346	# raised: public shares, Shares: shareSetting
 func-lines	internal/activator	(*Service).doWakeOnce	-	571	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	319
-func-lines	internal/console	(*Server).handleAPIInstanceCreate	-	769
+func-lines	internal/console	(*Server).handleAPIInstanceCreate	-	776	# raised: #1743 Review D P2-2, process-size create admission before any paid store: two one-call checks (sizedCreateRefused, seed doors and the ordinary create) and one late-refusal call (lateCreateRefusal), after folding 22 lines into helpers
 func-lines	internal/console	(*Server).handleAPIShip	-	367
 func-lines	internal/console	(*Store).migrate	-	335
 func-lines	internal/console	TestDemoProtectionsSourceToLimitAndTakedown	-	412
@@ -2207,7 +2207,7 @@ file-lines	.	apimode.go	-	4104
 file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
 file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
-file-lines	internal/console	server.go	-	4019	# raised: public shares, Config.Shares (one field; the settings type and every share function live in shares.go)
+file-lines	internal/console	server.go	-	4023	# raised: #1743 merge of main, four Server fields the branch added (processSizeHooks, psBeforePersist and policyBeforeForget, nil test seams in production, and policyDiscoveredGen, the PZ-59 work list generation); main lowered the record to 4019 meanwhile
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
 release-importers	internal/release	-	-	67	# raised: internal/inferencebox wires release.Store and CARLOS_RELEASE_PUBKEY into the inference gateway (plan 3 R1: core stays free of release)

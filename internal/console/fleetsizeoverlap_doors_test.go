@@ -186,7 +186,7 @@ func (s *policyGetCounter) Get(ctx context.Context, key string) ([]byte, string,
 
 // Review round 1, finding 2: the copies door sizes and judges every
 // instance on one read of the policy object, the readPolicyBase behind
-// appFleetSizeOf's memo, so eligibility and the overlap rule see one
+// appFleetSizeAnswerOf's memo, so eligibility and the overlap rule see one
 // revision: a raise reads it once, at 16g as at xlarge.
 func TestOverlapCopiesDoorReadsPolicyOnce(t *testing.T) {
 	gets := func(size string) int {

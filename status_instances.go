@@ -254,10 +254,72 @@ type statusLayoutBox struct {
 	RegionName string `json:"region_name"`
 }
 
+// statusProcessSizePublication is one app's process sizes publication
+// state in the layout reply (the console's processSizePublicationRow,
+// #1743): the app, by its account's sqid, and the state's view.
+type statusProcessSizePublication struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	apiProcessSizePublication
+}
+
+// statusLayoutAnswer is the layout door's reply: the boxes, and one row per
+// app whose process sizes are not simply published (absent from an older
+// console, and when there is none).
+type statusLayoutAnswer struct {
+	Boxes                   []statusLayoutBox              `json:"boxes"`
+	ProcessSizePublications []statusProcessSizePublication `json:"process_size_publications"`
+}
+
+// Copy for the process sizes under `carlos status --layout` (#1743): rows
+// of docs/superpowers/plans/2026-12-07-process-sizes-copy.md, approved by
+// Luna.
+const (
+	statusProcessSizeLine = "process sizes of app {app} in account {account}: {state}"                                                                                                                                                                                      // PZ-48
+	statusProcessShared   = "a worker shown as shared has a process size set but no slice of its own at that size. it may be running in its copy's slice, not running, or on a box that does not know the size. it takes the size at its next start on a box that knows it" // PZ-26
+)
+
+// printProcessSizeStatus is what `carlos status --layout` says of process
+// sizes after the table and the box notes: one line per app whose
+// publication state has a line (PZ-48 with processSizeStateText), in the
+// console's order, then the shared note (PZ-26) once, last, when any SIZE
+// cell names a worker as shared. Nothing when neither applies, so a
+// deployment with no process size prints what it always did.
+func printProcessSizeStatus(w io.Writer, boxes []statusLayoutBox, pubs []statusProcessSizePublication) {
+	first := true
+	for i := range pubs {
+		state := processSizeStateText(&pubs[i].apiProcessSizePublication, nil)
+		if state == "" {
+			continue
+		}
+		if first {
+			fmt.Fprintln(w)
+			first = false
+		}
+		fmt.Fprintln(w, fillLinkCopy(statusProcessSizeLine, "app", pubs[i].App, "account", pubs[i].Account, "state", state))
+	}
+	for _, b := range boxes {
+		for _, r := range b.Rows {
+			for _, cell := range strings.Fields(r.Size) {
+				if strings.HasSuffix(cell, ":shared") {
+					fmt.Fprintf(w, "\n%s\n", statusProcessShared)
+					return
+				}
+			}
+		}
+	}
+}
+
 func (s *apiSession) statusLayoutList(ctx context.Context) ([]statusLayoutBox, error) {
+	got, err := s.statusLayoutRead(ctx)
+	return got.Boxes, err
+}
+
+// statusLayoutRead is the layout door's whole reply.
+func (s *apiSession) statusLayoutRead(ctx context.Context) (statusLayoutAnswer, error) {
 	status, body, err := s.getJSON(ctx, "/api/cli/status/layout")
 	if err != nil {
-		return nil, err
+		return statusLayoutAnswer{}, err
 	}
 	if status != http.StatusOK {
 		if status == http.StatusNotFound {
@@ -265,18 +327,16 @@ func (s *apiSession) statusLayoutList(ctx context.Context) ([]statusLayoutBox, e
 			// reason statusInstanceList's own comment gives: the answer
 			// names every box's own layout, so the refusal must say
 			// nothing about whether the caller holds the operator bit.
-			return nil, errors.New("not found. this needs the fleet-operator bit on your account, " +
+			return statusLayoutAnswer{}, errors.New("not found. this needs the fleet-operator bit on your account, " +
 				"or this console predates `carlos status --layout` (deploy a console built from current main)")
 		}
-		return nil, apiErrorFromBody(status, body)
+		return statusLayoutAnswer{}, apiErrorFromBody(status, body)
 	}
-	var out struct {
-		Boxes []statusLayoutBox `json:"boxes"`
-	}
+	var out statusLayoutAnswer
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("status layout: unreadable response: %w", err)
+		return statusLayoutAnswer{}, fmt.Errorf("status layout: unreadable response: %w", err)
 	}
-	return out.Boxes, nil
+	return out, nil
 }
 
 func statusLayout(w io.Writer, consoleFlag string) error {
@@ -289,11 +349,12 @@ func statusLayout(w io.Writer, consoleFlag string) error {
 			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run:\n" +
 			"carlos auth login --console <url>")
 	}
-	boxes, err := sess.statusLayoutList(context.Background())
+	got, err := sess.statusLayoutRead(context.Background())
 	if err != nil {
 		return fmt.Errorf("status --layout: %w", err)
 	}
-	printStatusLayout(w, boxes)
+	printStatusLayout(w, got.Boxes)
+	printProcessSizeStatus(w, got.Boxes, got.ProcessSizePublications)
 	return nil
 }
 

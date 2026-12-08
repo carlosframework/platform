@@ -11,9 +11,13 @@
 package console
 
 import (
+	"context"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/status"
@@ -146,6 +150,7 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	conflicts := s.egressConflicts()
+	wanted := s.processSizesByHost(r.Context())
 	out := make([]apiStatusLayoutBox, 0, len(boxes))
 	for _, b := range boxes {
 		if b.Metrics == nil || b.Metrics.Layout == nil {
@@ -157,7 +162,7 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 		for host, rl := range b.Metrics.Layout.Rows {
 			eg, ok := b.Metrics.Egress[host]
 			rows = append(rows, apiStatusLayoutRow{Host: host, Layout: rl.Layout, Reason: rl.Reason, Note: rl.Note,
-				Egress: egressView(eg, ok, conflicts), Size: rl.Size, Sandbox: rl.Sandbox})
+				Egress: egressView(eg, ok, conflicts), Size: sizeCellWithShared(rl.Size, wanted[host]), Sandbox: rl.Sandbox})
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
 		region, regionName := s.boxRegion(b.Label)
@@ -176,5 +181,130 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Box < out[j].Box })
-	writeJSON(w, http.StatusOK, map[string]any{"boxes": out})
+	writeJSON(w, http.StatusOK, apiStatusLayoutReply{Boxes: out, ProcessSizePublications: s.processSizePublicationRows(r.Context())})
+}
+
+// apiStatusLayoutReply is the door's answer. ProcessSizePublications
+// (#1743) is one row per live app whose process sizes are not simply
+// published: owed, dropped, being repaired, repaired or removed. It is left
+// out when there is none, so a deployment with no process size gets the
+// reply it always got. Additive; an old CLI ignores it.
+type apiStatusLayoutReply struct {
+	Boxes                   []apiStatusLayoutBox        `json:"boxes"`
+	ProcessSizePublications []processSizePublicationRow `json:"process_size_publications,omitempty"`
+}
+
+// processSizePublicationRows is the reply's publication rows, from the
+// console's own table: one local read, and nothing from a console that
+// ignores process sizes (processSizesIgnored). A read that fails is logged
+// and the rows left out: they are information.
+func (s *Server) processSizePublicationRows(ctx context.Context) []processSizePublicationRow {
+	if s.processSizesIgnored() {
+		return nil
+	}
+	pubs, err := s.store.ProcessSizePublications(ctx)
+	if err != nil {
+		log.Printf("console: api status layout: process size publications: %v", err)
+		return nil
+	}
+	var rows []processSizePublicationRow
+	for _, p := range pubs {
+		if v := p.Publication.view(); v != nil {
+			rows = append(rows, processSizePublicationRow{Account: p.Sqid, App: p.App, processSizePublicationView: *v})
+		}
+	}
+	return rows
+}
+
+// workerSharedCell is a worker's size cell while it has no size of its own
+// in force: the box's own word (PZ-25, internal/host/sizestatus.go), which
+// the console writes for a worker the box's cell does not name.
+const workerSharedCell = "shared"
+
+// sizeCellWithShared is a row's size cell as its box sent it, with
+// " <worker>:shared" added for each worker of wanted (the app's process
+// sizes, worker to size) the cell has no entry for (spec §6.7): a box whose
+// agent predates process sizes sends web's cell alone, and a row the size
+// has not reached yet does not name the worker. A cell that already names
+// every wanted worker passes through, as does every cell when nothing is
+// wanted, and the cell of a row with no size read-back ("" and "-": not
+// awake, not nested, or a box from before sizes; or only whitespace, which
+// names no size either).
+func sizeCellWithShared(cell string, wanted map[string]string) string {
+	if len(wanted) == 0 || cell == "" || cell == "-" {
+		return cell
+	}
+	fields := strings.Fields(cell)
+	if len(fields) == 0 {
+		return cell
+	}
+	named := map[string]bool{}
+	for _, f := range fields[1:] {
+		if worker, _, ok := strings.Cut(f, ":"); ok {
+			named[worker] = true
+		}
+	}
+	for _, worker := range slices.Sorted(maps.Keys(wanted)) {
+		if !named[worker] {
+			cell += " " + worker + ":" + workerSharedCell
+		}
+	}
+	return cell
+}
+
+// processInForceCell is the worker half of a row's size cell, for the
+// instances list's process_in_force: "sidekiq:12g", "sidekiq:8g>12g" or
+// "sidekiq:shared" for each worker the box reports or the app sizes
+// (sizeCellWithShared); "" for a row with no size read-back or no worker
+// cell.
+func processInForceCell(cell string, wanted map[string]string) string {
+	fields := strings.Fields(sizeCellWithShared(cell, wanted))
+	if len(fields) < 2 {
+		return ""
+	}
+	return strings.Join(fields[1:], " ")
+}
+
+// processSizesByHost is each live host of an app with a process size, to
+// that app's wanted sizes: what handleAPIStatusLayout adds shared cells
+// from. It reads the console's table, and for each sized app its records;
+// a deployment with no process size reads the one table and nothing else,
+// and a console that ignores process sizes (processSizesIgnored) nothing
+// at all. An app whose account or records cannot be read is logged and
+// left out: its rows keep the cell their box sent.
+func (s *Server) processSizesByHost(ctx context.Context) map[string]map[string]string {
+	if s.processSizesIgnored() {
+		return nil
+	}
+	apps, err := s.store.ProcessSizeApps(ctx)
+	if err != nil {
+		log.Printf("console: api status layout: process size apps: %v", err)
+		return nil
+	}
+	var out map[string]map[string]string
+	for _, ref := range apps {
+		acct, err := s.store.AccountBySqid(ref.Sqid)
+		if err != nil || acct == nil {
+			log.Printf("console: api status layout: process sizes of %s/%s: account: %v", ref.Sqid, ref.App, err)
+			continue
+		}
+		_, sizes, err := s.store.AppProcessSizes(ctx, acct.ID, ref.App)
+		if err != nil || len(sizes) == 0 {
+			if err != nil {
+				log.Printf("console: api status layout: process sizes of %s/%s: %v", ref.Sqid, ref.App, err)
+			}
+			continue
+		}
+		recs, ok := s.policySizeRecords(ctx, acct, ref.App, "")
+		if !ok {
+			continue
+		}
+		for _, rec := range processSizeRecords(recs) {
+			if out == nil {
+				out = map[string]map[string]string{}
+			}
+			out[rec.Host] = sizes
+		}
+	}
+	return out
 }

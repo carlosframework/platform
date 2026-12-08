@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // TestPrintStatusInstancesLabelsPlatformAndStatesItsLimits is the CLI half of
@@ -420,5 +422,173 @@ func TestStatusLayoutSameBoxCalls(t *testing.T) {
 	}
 	if n := strings.Count(out.String(), "same-box calls:"); n != 5 {
 		t.Fatalf("%d same-box lines, want one per box:\n%s", n, &out)
+	}
+}
+
+// TestStatusLayoutShowsWorkerCells (#1743): SIZE carries web's size and
+// then each sized worker's cell as the console sends it; the PZ-26 note on
+// shared follows once, last, when any cell says shared, and not otherwise.
+func TestStatusLayoutShowsWorkerCells(t *testing.T) {
+	boxes := []statusLayoutBox{
+		{Box: "box-a", Mode: "nested", Rows: []statusLayoutRow{{Host: "shop-a.example.com", Layout: "nested", Size: "12g sidekiq:12g"}}},
+		{Box: "box-b", Mode: "nested", Rows: []statusLayoutRow{{Host: "shop-b.example.com", Layout: "nested", Size: "12g sidekiq:shared"}}},
+		{Box: "box-c", Mode: "nested", Rows: []statusLayoutRow{{Host: "shop-c.example.com", Layout: "nested", Size: "12g sidekiq:shared mail-jobs:shared"}}},
+	}
+	var buf bytes.Buffer
+	printStatusLayout(&buf, boxes)
+	printProcessSizeStatus(&buf, boxes, nil)
+	out := buf.String()
+	for _, want := range []string{
+		"box-a  -  shop-a.example.com  nested  -  12g sidekiq:12g  -  -\n",
+		"box-b  -  shop-b.example.com  nested  -  12g sidekiq:shared  -  -\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	note := "\na worker shown as shared has a process size set but no slice of its own at that size. it may be running in its copy's slice, not running, or on a box that does not know the size. it takes the size at its next start on a box that knows it\n"
+	if n := strings.Count(out, note); n != 1 || !strings.HasSuffix(out, note) {
+		t.Fatalf("the shared note printed %d times, or not last:\n%s", n, out)
+	}
+
+	// No shared cell: no note, and nothing after the table.
+	buf.Reset()
+	printProcessSizeStatus(&buf, boxes[:1], nil)
+	if buf.Len() != 0 {
+		t.Fatalf("with no shared cell: %q", buf.String())
+	}
+}
+
+// TestStatusShowsEachPublicationState (#1743): a line under the table for
+// each of the five reported states (PZ-48 with the state's text), in the
+// order the console sends them, and nothing for an unconfirmed removal or
+// with no row at all. The reply's rows decode from the console's wire.
+func TestStatusShowsEachPublicationState(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"boxes":[],"process_size_publications":[
+		  {"account":"bab","app":"owed-app","state":"owed","revision":3},
+		  {"account":"bab","app":"shop","state":"dropped","revision":4,"detected_at":"2026-12-07T14:02:31Z","missing":["sidekiq"]},
+		  {"account":"bab","app":"pending-app","state":"repair-pending","revision":42,"detected_at":"2026-12-07T14:02:31Z","missing":["sidekiq"]},
+		  {"account":"bab","app":"repaired-app","state":"repaired","revision":42,"detected_at":"2026-12-07T14:02:31Z","confirmed":true},
+		  {"account":"bab","app":"removed-app","state":"removed","revision":2,"detected_at":"2026-12-07T14:02:31Z","confirmed":true,"removed":["old=4g"]},
+		  {"account":"bab","app":"deciding-app","state":"removed","revision":2,"detected_at":"2026-12-07T14:02:31Z","removed":["old=4g"]}]}`)
+	}))
+	defer ts.Close()
+	got, err := newTestSession(ts.URL).statusLayoutRead(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	printProcessSizeStatus(&buf, got.Boxes, got.ProcessSizePublications)
+	want := "\n" +
+		"process sizes of app owed-app in account bab: not published yet. if this stays, run the same carlos apps set again\n" +
+		"process sizes of app shop in account bab: dropped at 2026-12-07 14:02 UTC: an older console wrote the policy without sidekiq. this console puts them back when it next signs the policy\n" +
+		"process sizes of app pending-app in account bab: dropped at 2026-12-07 14:02 UTC. republished at revision 42, not confirmed yet\n" +
+		"process sizes of app repaired-app in account bab: dropped at 2026-12-07 14:02 UTC. republished at revision 42\n" +
+		"process sizes of app removed-app in account bab: removed at revision 2: old 4g. the published policy had them, and this console's settings did not\n"
+	if buf.String() != want {
+		t.Fatalf("stdout =\n%s\nwant\n%s", buf.String(), want)
+	}
+
+	buf.Reset()
+	printProcessSizeStatus(&buf, nil, got.ProcessSizePublications[5:])
+	if buf.Len() != 0 {
+		t.Fatalf("an unconfirmed removal printed %q", buf.String())
+	}
+	buf.Reset()
+	printProcessSizeStatus(&buf, nil, nil)
+	if buf.Len() != 0 {
+		t.Fatalf("no rows printed %q", buf.String())
+	}
+}
+
+// TestStatusInstancesIncludesWorkerSliceUse (#1743, spec §6.7): a sized
+// worker runs in its own slice, and the box counts that slice's CPU and
+// memory into its copy's one reading (internal/host
+// TestNestedUnitReadingsIncludeWorkerSlices). The CLI's half: the host's
+// one row shows the figure the console sent, worker slices included, and
+// no row of its own appears for the worker.
+func TestStatusInstancesIncludesWorkerSliceUse(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// 1 GiB in the copy's slice and 12 GiB in sidekiq's.
+		fmt.Fprint(w, `{"instances":[{"box":"box-a","host":"shop-a.example.com","account":"bab","app":"shop","cpu":1.5,"mem_bytes":13958643712}]}`)
+	}))
+	defer ts.Close()
+	got, err := newTestSession(ts.URL).statusInstanceList(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	printStatusInstances(&buf, got.Rows, "")
+	out := buf.String()
+	if !strings.Contains(out, "shop-a.example.com") || !strings.Contains(out, "1.500") || !strings.Contains(out, "13.0GB") {
+		t.Fatalf("the host's row does not carry its worker slice's use:\n%s", out)
+	}
+	if n := strings.Count(out, "shop-a.example.com"); n != 1 || strings.Contains(out, "sidekiq") {
+		t.Fatalf("the worker has a row of its own (%d rows for the host):\n%s", n, out)
+	}
+}
+
+// TestStatusLayoutEndToEnd (#1743) runs `carlos status --layout` whole,
+// logged in to a fake console, as a real run resolves its session: the
+// table with a shared worker cell, then one PZ-48 line per publication row
+// (two accounts each with an app named shop, told apart by the account),
+// then the PZ-26 note once, last. Without statusLayout's call to
+// printProcessSizeStatus none of the lines after the table would print.
+func TestStatusLayoutEndToEnd(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/api/cli/status/layout" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"boxes":[
+		  {"box":"box-a","mode":"nested","region":"ie","rows":[{"host":"shop-a.example.com","layout":"nested","size":"12g sidekiq:12g"}]},
+		  {"box":"box-b","mode":"nested","region":"ie","rows":[{"host":"shop-b.example.com","layout":"nested","size":"12g sidekiq:shared"}]}],
+		 "process_size_publications":[
+		  {"account":"bab","app":"shop","state":"owed","revision":3},
+		  {"account":"cdef","app":"shop","state":"repaired","revision":42,"detected_at":"2026-12-07T14:02:31Z","confirmed":true}]}`)
+	}))
+	defer ts.Close()
+	useIsolatedConfig(t)
+	clearDeploymentEnv(t)
+	f, _ := loadCredentials()
+	f.put(credential{Console: ts.URL, Address: "op@example.com", Token: "t1", ExpiresAt: time.Now().Add(time.Hour)})
+	if err := f.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := statusLayout(&out, ts.URL); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := strings.Join(paths, ",")
+	mu.Unlock()
+	if got != "GET /api/cli/status/layout" {
+		t.Fatalf("requests = %s, want the one layout read", got)
+	}
+	want := "BOX  REGION  HOST  LAYOUT  INSTANCE-SANDBOX  SIZE  EGRESS  REASON\n" +
+		"box-a  ie  shop-a.example.com  nested  -  12g sidekiq:12g  -  -\n" +
+		"box-b  ie  shop-b.example.com  nested  -  12g sidekiq:shared  -  -\n"
+	if !strings.HasPrefix(out.String(), want) {
+		t.Fatalf("the table:\n%s\nwant it to start\n%s", out.String(), want)
+	}
+	tail := "\n" +
+		"process sizes of app shop in account bab: not published yet. if this stays, run the same carlos apps set again\n" +
+		"process sizes of app shop in account cdef: dropped at 2026-12-07 14:02 UTC. republished at revision 42\n" +
+		"\n" +
+		"a worker shown as shared has a process size set but no slice of its own at that size. it may be running in its copy's slice, not running, or on a box that does not know the size. it takes the size at its next start on a box that knows it\n"
+	if !strings.HasSuffix(out.String(), tail) {
+		t.Fatalf("stdout =\n%s\nwant it to end\n%s", out.String(), tail)
 	}
 }

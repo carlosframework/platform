@@ -65,8 +65,15 @@ func genDropInHeader(host string) string {
 // hostMountLines are the Slice=, BindPaths=, ReadWritePaths= and
 // WorkingDirectory= lines every per-start drop-in carries for host.
 func hostMountLines(host string) string {
+	return sliceMountLines(SliceName(host), host)
+}
+
+// sliceMountLines is hostMountLines with the Slice= line naming slice:
+// the copy's for every unit but a capped worker, whose own slice it is
+// (CappedWorkerDropIn).
+func sliceMountLines(slice, host string) string {
 	iid := provision.InstanceID(host)
-	return "Slice=" + SliceName(host) + "\n" +
+	return "Slice=" + slice + "\n" +
 		"BindPaths=/data/instances/" + iid + " /run/carlos/instances/" + iid + "\n" +
 		"ReadWritePaths=/data/instances/" + iid + " /run/carlos/instances/" + iid + "\n" +
 		"WorkingDirectory=/data/instances/" + iid + "\n"
@@ -662,7 +669,11 @@ func (s *Server) sweepGenLeftovers(ctx context.Context, failed map[string]string
 		}
 	}
 	for _, unit := range units {
-		s.sweepGenLeftover(ctx, unit)
+		// A leftover whose start or removal is in flight is not swept,
+		// and the sweep says so: it does not succeed over a held lock.
+		if err := s.sweepGenLeftover(ctx, unit); err != nil && failed != nil {
+			failed[unit] = err.Error()
+		}
 	}
 }
 
@@ -724,14 +735,20 @@ func workerUnitOfExeKey(key string) (string, bool) {
 	return unit, true
 }
 
-func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
+// sweepGenLeftover removes the files of one leftover unit that is proven
+// gone. It returns an error only for a unit whose start or removal is in
+// flight (a binary generation being laid out, or a rootfs unit's lock
+// held): the caller fails the sweep on it. A unit that still runs, or is
+// not proven empty, keeps its files and is no error here: the sweep's
+// first pass stops what systemd lists.
+func (s *Server) sweepGenLeftover(ctx context.Context, unit string) error {
 	// Held across the check and the removal, so a binary generation start
 	// of the same unit cannot write fresh files in between. A rootfs unit's
 	// lock does the same for it below.
 	s.genMu.Lock()
 	defer s.genMu.Unlock()
 	if s.genStarting[unit] > 0 {
-		return
+		return errRootfsUnitInFlight(unit)
 	}
 	// A rootfs unit's files go only under the unit's lock (task 11 fix
 	// E6): a start in flight holds it, and the sweep leaves the files.
@@ -739,12 +756,12 @@ func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
 	if IsRootfsUnit(unit) {
 		var ok bool
 		if hold, ok = s.tryHoldRootfsUnit(unit); !ok {
-			return
+			return errRootfsUnitInFlight(unit)
 		}
 		defer hold.release()
 	}
 	if state := s.showValue(ctx, "ActiveState", unit); state != "inactive" && state != "failed" {
-		return
+		return nil
 	}
 	_, esc, _ := ParseUnitName(unit)
 	// One look at the cgroup, no wait: a populated one is not swept.
@@ -755,6 +772,9 @@ func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
 	var rerr error
 	if IsRootfsUnit(unit) {
 		// And only through the one proof (task 11 fix E2), looked at once.
+		// slice is the copy's, from the unit's name; a worker may run in
+		// a slice of its own, so its group there is looked at too (spec
+		// §6.5).
 		sctx, scancel := context.WithTimeout(ctx, DeadlineControl)
 		err := s.removeRootfsUnitFilesWith(sctx, wctx, hold, slice, unit, time.Millisecond, func() {
 			if strings.HasPrefix(unit, UnitPrefixRootfsWorker) {
@@ -762,24 +782,28 @@ func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
 			} else {
 				removed, rerr = s.removeRootfsGenFiles(unit)
 			}
-		})
+		}, workerUnitGroups(unit)...)
 		scancel()
 		if err != nil {
-			return
+			return nil
 		}
+		// A proven worker's own slice, if it had one, goes with it (spec
+		// §6.6).
+		s.revertStoppedWorkerSlice(ctx, hold, unit)
 	} else {
 		if err := WaitCgroupEmpty(wctx, s.CgroupRoot, slice, unit, time.Millisecond); err != nil {
-			return
+			return nil
 		}
 		removed, rerr = s.removeGenFiles(unit)
 	}
 	if rerr != nil {
 		s.logf("instance-control: sweep: could not remove the files of %s: %v", unit, rerr)
-		return
+		return nil
 	}
 	if removed {
 		s.logf("instance-control: sweep: removed the files of %s", unit)
 	}
+	return nil
 }
 
 // handleParent sets the host slice's memory: the generation parent's

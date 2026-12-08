@@ -555,11 +555,15 @@ var (
 // directories, records and log listener (prepareWorker); its launch file,
 // the composed environment alone (rootfsWorkerVars through
 // rootfsLaunchEnv); the caller's exec gate, the last thing before root is
-// asked; then StartRootfsWorker at g's memory.max. Root's answers given
-// before systemctl start are refusals: the launch file goes and the
-// listener closes. Any other failure, or no invocation, may have started
-// the unit: a handle comes back with the error and the files stay, for
-// the caller's RootfsWorkerGone.
+// asked; then StartRootfsWorker at g's memory.max, or for a worker with a
+// process size on a root that starts worker slices (workerSizingFor)
+// StartRootfsWorkerSized with that size, the worker's memoryVar being its
+// own limit. Root's answers given before systemctl start are refusals: the
+// launch file goes and the listener closes, unless the worker's own slice
+// holds something (workerSliceHeld). Any other failure, no invocation, or
+// a slice other than the one asked for may have started the unit: a handle
+// comes back with the error and the files stay, for the caller's
+// RootfsWorkerGone.
 func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route, name string, g Gen, web Proc) (Proc, error) {
 	if err := b.sandboxLaunch(rt, "worker", 0, true); err != nil {
 		return nil, err
@@ -610,8 +614,18 @@ func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route,
 		logs.Close()
 		return nil, err
 	}
-	env := rootfsLaunchEnv(b.rootfsWorkerVars(rt, g, p.dbPath, genEnv, haveControl))
-	if err := b.writeRootfsWorkerLaunch(p, rt.Host, name, env); err != nil {
+	// The worker's process size (#1743): its own slice at its own size
+	// when the row names one and root can do it, else the shared shape.
+	// Root is asked for the capability only when a size is named.
+	sizing, err := b.workerSizingFor(ctx, rt, name)
+	if err != nil {
+		return fail(refuseRootfs(err))
+	}
+	vars := b.rootfsWorkerVars(rt, g, p.dbPath, genEnv, haveControl)
+	if sizing.capped {
+		vars = b.rootfsCappedWorkerVars(rt, g, p.dbPath, genEnv, haveControl, sizing.size.Limit.MemoryMax)
+	}
+	if err := b.writeRootfsWorkerLaunch(p, rt.Host, name, rootfsLaunchEnv(vars)); err != nil {
 		return fail(err)
 	}
 	// The caller's exec gate, right before root is asked: a refusal starts
@@ -620,11 +634,31 @@ func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route,
 		return fail(err)
 	}
 	unit := rootfsUnitFor(rt, instancectl.RoleWorker, 0, name)
-	inv, err := rc.StartRootfsWorker(ctx, rt.Host, name, g.Tier.MemoryMax, img)
+	var inv instancectl.StartResponse
+	if sizing.capped {
+		inv, err = sizing.wc.StartRootfsWorkerSized(ctx, rt.Host, name, g.Tier.MemoryMax, sizing.size.Limit.MemoryMax, img)
+	} else {
+		inv, err = rc.StartRootfsWorker(ctx, rt.Host, name, g.Tier.MemoryMax, img)
+	}
 	if err == nil {
 		err = instancectl.ValidateStartIdentity(inv, b.SandboxEffective, rt.Host, instancectl.RoleWorker, 0, true, name)
 	}
+	if err == nil {
+		// The slice root started it in is the one this start asked for,
+		// checked here so that any other takes the uncertain path below
+		// with a handle that keeps the listener.
+		err = workerStartSlice(rt.Host, name, inv.Slice, sizing.capped)
+	}
 	if errors.Is(err, instancectl.ErrStagedImage) || errors.Is(err, instancectl.ErrStartRefused) {
+		if held := b.workerSliceHeld(rt, name); held != nil {
+			// Refused before systemctl start, but not over nothing: the
+			// worker's own slice holds something (a capped start asked
+			// again after a lost answer, or a worker of the name this
+			// launch did not start). It may run, so its files and its
+			// listener stay with a handle the caller proves gone by name.
+			log.Printf("activator: %s: start of %s (worker %s of build %s) was refused: %v; stopping the worker before it starts again: %v", rt.Host, unit, name, id.Version, held, err) // PZ-R29
+			return &uncertainWorkerProc{b: b, rt: rt, name: name, logs: logs}, markStartUncertain(fmt.Errorf("%s: start %s: %w; %v", rt.Host, unit, err, held))
+		}
 		// Answered before systemctl start: nothing of the build ran
 		// (INV-4).
 		return fail(refuseRootfs(fmt.Errorf("%s: start %s: %w", rt.Host, unit, err)))
@@ -642,10 +676,16 @@ func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route,
 		}
 		return up, markStartUncertain(fmt.Errorf("%s: start %s: %w", rt.Host, unit, err))
 	}
-	log.Printf("activator: %s: started %s (worker %s of build %s) memory.max=%d", rt.Host, unit, name, id.Version, g.Tier.MemoryMax)
+	if sizing.capped {
+		log.Printf("activator: %s: started %s (worker %s of build %s) in its own slice at %s, memory.max=%d", rt.Host, unit, name, id.Version, sizing.size.Name, sizing.size.Limit.MemoryMax) // PZ-R30
+	} else {
+		log.Printf("activator: %s: started %s (worker %s of build %s) memory.max=%d", rt.Host, unit, name, id.Version, g.Tier.MemoryMax)
+	}
 	up, err := b.newRootfsWorkerProc(rt, name, p, inv, logs)
 	if err != nil {
-		return nil, markStartUncertain(err)
+		// The unit runs and nothing observes it: the handle keeps the
+		// listener until the caller has proven the worker gone.
+		return &uncertainWorkerProc{b: b, rt: rt, name: name, logs: logs}, markStartUncertain(err)
 	}
 	return up, nil
 }

@@ -47,6 +47,13 @@ const (
 	fleetSizeMoveMsg = "%s uses size %s, which needs a fleet of your own whose every box has room for it. choose such a fleet, or set a size of xlarge or smaller first"
 	// PS-2-C04 (the reworked SR-4-C20)
 	fleetSizeFloorMsg = "this size needs a complete memory report and a platform release that supports it on every box the app can run on and in the console. update the boxes and try again"
+	// processSizeFloorMsg takes release.ProcessSizesFloor.
+	processSizeFloorMsg = "process sizes need %s or later in the console, on every box the app can run on, and on the channels those boxes follow. update them and try again" // PZ-12
+	// processSizeWarnMsg takes the box, the committed figure and the box's
+	// budget, as fleetSizeWarnMsg does.
+	processSizeWarnMsg = "warning: during a deploy, web twice and the process sizes on %s may add up to %d MiB, more than the %d MiB it can give. a process there may run out of memory" // PZ-17
+	// processSizeMoveMsg takes the worker, the app and the worker's size.
+	processSizeMoveMsg = "%s of %s has process size %s, which needs a box of your own fleet with room for it and without host claims or gVisor. choose a fleet whose every box has that, or clear the process size first" // PZ-19
 )
 
 // fleetSizesRollbackAtFloor is RollbackAtFleetSizesFloor, mirroring
@@ -89,15 +96,24 @@ func (s *Server) fleetSizesFloorRefusal(boxes []sizeBox) *doorRefusal {
 }
 
 // fleetSizesChannelBarrier is the FleetSizesFloor barrier over boxes, the
-// possible destinations of an app with a fleet size (#892 S2 P3, R11): the
-// system channel each box's heartbeat follows (stable when it names none),
-// one router pointer GET per channel, in key order. A pointer below the
-// floor, or one that does not parse, is PS-2-C04 (409). A box with no
-// report, or a pointer that cannot be read or verified, is sizeUnreadMsg
-// (503). A followed channel with no pointer passes; a channel no box
-// follows is never read. The caller holds replicaFloorMu (lockFleetSizes)
-// through its write, so a publication judged after it sees the size.
+// possible destinations of an app with a fleet size (#892 S2 P3, R11):
+// fleetFloorChannelBarrier at release.FleetSizesFloor, refusing with
+// PS-2-C04.
 func (s *Server) fleetSizesChannelBarrier(ctx context.Context, boxes []sizeBox) *doorRefusal {
+	return s.fleetFloorChannelBarrier(ctx, boxes, release.FleetSizesFloor, fleetSizeFloorMsg)
+}
+
+// fleetFloorChannelBarrier is a release floor's barrier over boxes, the
+// possible destinations of an app that needs floor (a fleet size: #892 S2
+// P3, R11; a process size: #1743, spec §6.8): the system channel each
+// box's heartbeat follows (stable when it names none), one router pointer
+// GET per channel, in key order. A pointer below floor, or one that does
+// not parse, is refusal (409). A box with no report, or a pointer that
+// cannot be read or verified, is sizeUnreadMsg (503). A followed channel
+// with no pointer passes; a channel no box follows is never read. The
+// caller holds replicaFloorMu (lockFleetSizes) through its write, so a
+// publication judged after it sees what it wrote.
+func (s *Server) fleetFloorChannelBarrier(ctx context.Context, boxes []sizeBox, floor string, refusal string) *doorRefusal {
 	unread := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 	if s.cfg.Releases == nil {
 		return unread
@@ -105,7 +121,7 @@ func (s *Server) fleetSizesChannelBarrier(ctx context.Context, boxes []sizeBox) 
 	followed := map[string]bool{}
 	for _, b := range boxes {
 		if b.report == nil || b.report.Metrics == nil {
-			s.policyLogf("console: fleet sizes barrier: box %s has not reported its system channel", b.Box)
+			s.policyLogf("console: floor %s barrier: box %s has not reported its system channel", floor, b.Box)
 			return unread
 		}
 		ch := b.report.Metrics.SystemChannel
@@ -125,22 +141,37 @@ func (s *Server) fleetSizesChannelBarrier(ctx context.Context, boxes []sizeBox) 
 			continue
 		}
 		if err != nil {
-			s.policyLogf("console: fleet sizes barrier: system pointer %s: %v", ch, err)
+			s.policyLogf("console: floor %s barrier: system pointer %s: %v", floor, ch, err)
 			return unread
 		}
-		if !atFleetSizesFloor(p.Current.Version) {
-			return &doorRefusal{Status: http.StatusConflict, Msg: fleetSizeFloorMsg}
+		if !atReleaseFloor(p.Current.Version, floor) {
+			return &doorRefusal{Status: http.StatusConflict, Msg: refusal}
 		}
 	}
 	return nil
 }
 
-// fleetSizesPolicyBarrier is replicaPolicyBarrier at FleetSizesFloor:
-// fleetSizesChannelBarrier over every possible destination of every record
-// of the app (sizeBoxes over all its records, or the fleet it is placed on
-// when it has none), the set the policy door's size check judged. A read
-// that is not whole is sizeUnreadMsg (503).
+// fleetSizesPolicyBarrier is replicaPolicyBarrier for an app with a
+// fleet-size requirement: fleetFloorPolicyBarrier at the floor the
+// requirement needs (appFleetSizeAnswer.floor). An app with a process size
+// is held to release.ProcessSizesFloor (PZ-12) whichever size the caller
+// is changing; any other is held to FleetSizesFloor (PS-2-C04), as before.
+// A requirement that cannot be read refuses.
 func (s *Server) fleetSizesPolicyBarrier(ctx context.Context, acct *Account, app string) *doorRefusal {
+	a, ref := s.appFleetRequirement(ctx, acct, app)
+	if ref != nil {
+		return ref
+	}
+	floor, refusal := a.floor()
+	return s.fleetFloorPolicyBarrier(ctx, acct, app, floor, refusal)
+}
+
+// fleetFloorPolicyBarrier is fleetFloorChannelBarrier over every possible
+// destination of every record of the app (sizeBoxes over all its records,
+// or the fleet it is placed on when it has none), the set the policy
+// door's size check judged. A read that is not whole is sizeUnreadMsg
+// (503).
+func (s *Server) fleetFloorPolicyBarrier(ctx context.Context, acct *Account, app string, floor, refusal string) *doorRefusal {
 	unread := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 	recs, ok := s.policySizeRecords(ctx, acct, app, "")
 	if !ok {
@@ -150,29 +181,32 @@ func (s *Server) fleetSizesPolicyBarrier(ctx context.Context, acct *Account, app
 	if len(recs) == 0 {
 		placement, err := s.sizeAppPlacement(acct, app)
 		if err != nil {
-			s.policyLogf("console: fleet sizes barrier %s/%s: placement: %v", acct.Sqid, app, err)
+			s.policyLogf("console: floor %s barrier %s/%s: placement: %v", floor, acct.Sqid, app, err)
 			return unread
 		}
 		appFleet, _ = registry.FleetPlacement(placement)
 	}
 	boxes, complete, _, err := s.sizeBoxes(ctx, acct, recs, nil, appFleet)
 	if err != nil || !complete {
-		s.policyLogf("console: fleet sizes barrier %s/%s: boxes (complete %t): %v", acct.Sqid, app, complete, err)
+		s.policyLogf("console: floor %s barrier %s/%s: boxes (complete %t): %v", floor, acct.Sqid, app, complete, err)
 		return unread
 	}
-	return s.fleetSizesChannelBarrier(ctx, boxes)
+	return s.fleetFloorChannelBarrier(ctx, boxes, floor, refusal)
 }
 
-// copiesFleetSizesBarrier is the copies door's FleetSizesFloor barrier,
-// under the replicaFloorMu it already holds: for an app with a fleet size,
-// replicaPolicyBarrier at FleetSizesFloor, an unread answer given as the
-// door's own copiesUnread. An app with no fleet size passes.
+// copiesFleetSizesBarrier is the copies door's floor barrier for an app
+// with a fleet-size requirement (appFleetSizeAnswer.required: web's fleet
+// size or any process size), under the replicaFloorMu it already holds:
+// fleetSizesPolicyBarrier, at ProcessSizesFloor when the app has a process
+// size and at FleetSizesFloor otherwise, an unread answer given as the
+// door's own copiesUnread. An app with no requirement passes.
 func (s *Server) copiesFleetSizesBarrier(ctx context.Context, acct *Account, app string) *doorRefusal {
-	_, ok, ref := s.appFleetSizeOf(withAppPolicyMemo(ctx), acct, app)
+	ctx = withAppPolicyMemo(ctx)
+	a, ref := s.appFleetRequirement(ctx, acct, app)
 	if ref != nil {
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
 	}
-	if !ok {
+	if !a.required() {
 		return nil
 	}
 	if ref := s.replicaPolicyBarrier(ctx, acct, app, release.FleetSizesFloor); ref != nil {
@@ -184,19 +218,21 @@ func (s *Server) copiesFleetSizesBarrier(ctx context.Context, acct *Account, app
 	return nil
 }
 
-// appTargetFloorBarrier is placement's FleetSizesFloor barrier (#892 S2,
-// coordinator ruling on Task 3): for an app with a fleet size moving to
-// fleet region, fleetSizesChannelBarrier over that fleet's active boxes,
-// so a channel already below the floor that they follow refuses the move.
-// Anything else passes (appTargetRefusal judges it). The caller holds
-// replicaFloorMu (lockFleetSizes) through its record walk.
+// appTargetFloorBarrier is placement's floor barrier (#892 S2,
+// coordinator ruling on Task 3; #1743): for an app with a fleet-size
+// requirement moving to fleet region, fleetFloorChannelBarrier over that
+// fleet's active boxes at the floor the requirement needs
+// (appFleetSizeAnswer.floor), so a channel already below the floor that
+// they follow refuses the move. Anything else passes (appTargetRefusal
+// judges it). The caller holds replicaFloorMu (lockFleetSizes) through its
+// record walk.
 func (s *Server) appTargetFloorBarrier(ctx context.Context, acct *Account, app, region string) *doorRefusal {
-	_, ok, ref := s.appFleetSizeOf(withAppPolicyMemo(ctx), acct, app)
+	a, ref := s.appFleetRequirement(withAppPolicyMemo(ctx), acct, app)
 	if ref != nil {
 		return ref
 	}
 	fleet, placed := registry.FleetPlacement(region)
-	if !ok || !placed {
+	if !a.required() || !placed {
 		return nil
 	}
 	boxes, complete, _, err := s.sizeBoxes(ctx, acct, nil, nil, fleet)
@@ -204,7 +240,8 @@ func (s *Server) appTargetFloorBarrier(ctx context.Context, acct *Account, app, 
 		s.policyLogf("console: fleet sizes barrier %s/%s: boxes of %s (complete %t): %v", acct.Sqid, app, fleet, complete, err)
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 	}
-	return s.fleetSizesChannelBarrier(ctx, boxes)
+	floor, refusal := a.floor()
+	return s.fleetFloorChannelBarrier(ctx, boxes, floor, refusal)
 }
 
 // appFleetSizeStrict is the downgrade inventory's read of one app's policy
@@ -420,7 +457,7 @@ func appFleetSize(p apppolicy.Policy) (cgroup.Size, bool) {
 	return best, ok
 }
 
-// appPolicyMemoKey holds a per-pass memo of appFleetSizeOf's answers, so a
+// appPolicyMemoKey holds a per-pass memo of appFleetRequirement's answers, so a
 // door or worker judging many boxes reads each app's policy once.
 type appPolicyMemoKey struct{}
 
@@ -429,10 +466,19 @@ type appPolicyMemo struct {
 	answers map[string]appFleetSizeAnswer
 }
 
+// appFleetSizeAnswer is an app's fleet-size requirement (spec
+// 2026-12-06-process-formation-design.md §6.1, "one requirement
+// predicate"): web's fleet size, and each worker's process size.
 type appFleetSizeAnswer struct {
+	// size is web's largest fleet size (appFleetSize); ok is false when
+	// the app's policy names none.
 	size cgroup.Size
 	ok   bool
-	ref  *doorRefusal
+	// workers is each worker with a process size: per worker the largest
+	// of the wanted value (the console's table), the published one (the
+	// bucket's policy) and the recorded one (the console's policy row).
+	workers map[string]cgroup.Size
+	ref     *doorRefusal
 	// read: base, bucket and wire are the readPolicyBase read the answer
 	// came from (the copies door sizes each instance on them, #892); false
 	// for an answer seeded without them. wire is the object's bytes as
@@ -441,6 +487,91 @@ type appFleetSizeAnswer struct {
 	base   apppolicy.Policy
 	bucket *apppolicy.Policy
 	wire   []byte
+}
+
+// required is the one requirement predicate: the app has a fleet-size
+// requirement when web has a fleet size or any worker has a process size.
+// Every early return, every lockFleetSizes and every floor barrier asks
+// it, so a standard web with a 12g worker is gated as a 12g web is.
+func (a appFleetSizeAnswer) required() bool {
+	return a.ok || len(a.workers) > 0
+}
+
+// floor is the release a's requirement needs on the console, the boxes and
+// the channels they follow, and the refusal for a place below it:
+// release.ProcessSizesFloor (PZ-12) with any process size, else
+// release.FleetSizesFloor (PS-2-C04).
+func (a appFleetSizeAnswer) floor() (floor, refusal string) {
+	if len(a.workers) > 0 {
+		return release.ProcessSizesFloor, fmt.Sprintf(processSizeFloorMsg, release.ProcessSizesFloor)
+	}
+	return release.FleetSizesFloor, fleetSizeFloorMsg
+}
+
+// workerNames is a's workers, the largest size first and then by name: the
+// order the destination gate judges them in, so the worker a refusal names
+// does not depend on map order.
+func (a appFleetSizeAnswer) workerNames() []string {
+	names := make([]string, 0, len(a.workers))
+	for name := range a.workers {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		si, sj := a.workers[names[i]].Limit.MemoryMax, a.workers[names[j]].Limit.MemoryMax
+		if si != sj {
+			return si > sj
+		}
+		return names[i] < names[j]
+	})
+	return names
+}
+
+// moveRefusal is the refusal for a destination that cannot take app at
+// all: PS-2-C14 for web's fleet size, else PZ-19 naming the worker with
+// the largest process size.
+func (a appFleetSizeAnswer) moveRefusal(app string) *doorRefusal {
+	if a.ok {
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(fleetSizeMoveMsg, app, a.size.Name)}
+	}
+	return a.workerRefusal(app, a.workerNames()[0])
+}
+
+// workerRefusal is PZ-19 naming worker, one of a's.
+func (a appFleetSizeAnswer) workerRefusal(app, worker string) *doorRefusal {
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(processSizeMoveMsg, worker, app, a.workers[worker].Name)}
+}
+
+// raiseWorkerSizes raises each worker's entry in into to its size in
+// sizes when that is larger, and returns into (made when nil and needed).
+// Every value is a fleet size (the door and apppolicy.Validate check it);
+// one that is not is an error, so a gate refuses rather than skip a
+// requirement it cannot read.
+func raiseWorkerSizes(into map[string]cgroup.Size, sizes map[string]string) (map[string]cgroup.Size, error) {
+	for worker, name := range sizes {
+		sz, found := cgroup.SizeByName(name)
+		if !found || !cgroup.FleetSize(name) {
+			return into, fmt.Errorf("process size %q of %s is not a fleet size", name, worker)
+		}
+		if cur, ok := into[worker]; ok && cur.Limit.MemoryMax >= sz.Limit.MemoryMax {
+			continue
+		}
+		if into == nil {
+			into = map[string]cgroup.Size{}
+		}
+		into[worker] = sz
+	}
+	return into, nil
+}
+
+// wantedWorkerSizes is app's wanted process sizes, from the console's
+// table (Store.AppProcessSizes): one local read, nil for none. They count
+// from the moment the door commits them, whatever is published.
+func (s *Server) wantedWorkerSizes(ctx context.Context, acct *Account, app string) (map[string]string, error) {
+	_, sizes, err := s.store.AppProcessSizes(ctx, acct.ID, app)
+	if err != nil {
+		return nil, fmt.Errorf("process sizes: %w", err)
+	}
+	return sizes, nil
 }
 
 // withAppPolicyMemo is ctx with a policy memo, or ctx itself when it
@@ -452,25 +583,39 @@ func withAppPolicyMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, appPolicyMemoKey{}, &appPolicyMemo{answers: map[string]appFleetSizeAnswer{}})
 }
 
-// appFleetSizeOf is the one conservative requirement every destination
-// gate asks (#892 S2 P7, review round 1): the larger of appFleetSize of the
-// policy the door builds on (the recorded one, which a write not yet
-// published leaves ahead of the bucket) and of the policy the boxes read
-// (the bucket's object), both from the one readPolicyBase read the policy
-// GET makes (nothing recorded, no holding marked). So a pending increase
-// is enforced at once, and a decrease unlocks moves only once it is
-// published. Never from provision.Record, which carries no size, and never
-// from fleetView.ReplicaSizes, which skips unassigned records. A policy
-// that cannot be read refuses (fail closed): 503 policyReadFailedMsg.
-func (s *Server) appFleetSizeOf(ctx context.Context, acct *Account, app string) (cgroup.Size, bool, *doorRefusal) {
+// appFleetRequirement is the one conservative requirement every
+// destination gate, lock and barrier asks (#892 S2 P7, review round 1;
+// #1743, spec §6.1): appFleetSizeAnswerOf's answer, with its refusal.
+func (s *Server) appFleetRequirement(ctx context.Context, acct *Account, app string) (appFleetSizeAnswer, *doorRefusal) {
 	a := s.appFleetSizeAnswerOf(ctx, acct, app)
-	return a.size, a.ok, a.ref
+	return a, a.ref
 }
 
-// appFleetSizeAnswerOf is appFleetSizeOf's whole answer, with the recorded
-// and published policies it was judged from (read is false for an answer
+// appFleetSizeAnswerOf is the whole requirement, with the recorded and
+// published policies it was judged from (read is false for an answer
 // seeded without them, withAppPolicyPublished): ctx's memo's, else one
-// readPolicyBase read, memoized when ctx carries a memo.
+// readPolicyBase read, memoized when ctx carries a memo. The overlap rule
+// (#892) reads web's part of it alone (appPolicyReadOf): a deploy starts
+// web's new build beside the old one, while a worker is swapped
+// stop-then-start, so only web needs room twice.
+//
+// Web's fleet size is the larger of appFleetSize of the policy the door
+// builds on (the recorded one, which a write not yet published leaves
+// ahead of the bucket) and of the policy the boxes read (the bucket's
+// object), both from the one readPolicyBase read the policy GET makes
+// (nothing recorded, no holding marked). So a pending increase is enforced
+// at once, and a decrease unlocks moves only once it is published. Never
+// from provision.Record, which carries no size, and never from
+// fleetView.ReplicaSizes, which skips unassigned records.
+//
+// Each worker's process size is the largest of the wanted value (the
+// console's table), that recorded policy's and that published policy's, so
+// a size counts from the moment the door commits it and until a clear is
+// published. Whether a release still declares the worker is not asked: an
+// entry counts until it is cleared.
+//
+// A policy or a table that cannot be read refuses (fail closed): 503
+// policyReadFailedMsg, kept in the answer as ref, with nothing else.
 func (s *Server) appFleetSizeAnswerOf(ctx context.Context, acct *Account, app string) appFleetSizeAnswer {
 	key := acct.Sqid + "/" + app
 	memo, _ := ctx.Value(appPolicyMemoKey{}).(*appPolicyMemo)
@@ -484,17 +629,21 @@ func (s *Server) appFleetSizeAnswerOf(ctx context.Context, acct *Account, app st
 	}
 	var a appFleetSizeAnswer
 	r, err := s.readPolicyBase(ctx, acct, app, s.policyReadHolding(), false)
-	if err != nil {
-		s.policyLogf("console: fleet size %s/%s: policy: %v", acct.Sqid, app, err)
-		a.ref = &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyReadFailedMsg}
-	} else {
+	if err == nil {
 		a.read, a.base, a.bucket, a.wire = true, r.base, r.bucket, r.wire
 		a.size, a.ok = appFleetSize(r.base)
+		published := map[string]string(nil)
 		if r.bucket != nil {
 			if pub, ok := appFleetSize(*r.bucket); ok && (!a.ok || pub.Limit.MemoryMax > a.size.Limit.MemoryMax) {
 				a.size, a.ok = pub, true
 			}
+			published = r.bucket.ProcessSizes
 		}
+		a.workers, err = s.requiredWorkerSizes(ctx, acct, app, r.row.ProcessSizesTracked, r.base.ProcessSizes, published)
+	}
+	if err != nil {
+		s.policyLogf("console: fleet size %s/%s: policy: %v", acct.Sqid, app, err)
+		a = appFleetSizeAnswer{ref: &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyReadFailedMsg}}
 	}
 	if memo != nil {
 		memo.mu.Lock()
@@ -504,8 +653,32 @@ func (s *Server) appFleetSizeAnswerOf(ctx context.Context, acct *Account, app st
 	return a
 }
 
+// requiredWorkerSizes is appFleetSizeAnswer.workers: per worker the
+// largest of the wanted size, the recorded one and the published one. The
+// wanted sizes are read from the table only for a tracked app (tracked,
+// the marker its policy row was read with, ruling F2): the marker is
+// written with an app's first size, so an untracked app's table is empty
+// and it reads neither size table.
+func (s *Server) requiredWorkerSizes(ctx context.Context, acct *Account, app string, tracked bool, recorded, published map[string]string) (map[string]cgroup.Size, error) {
+	var wanted map[string]string
+	if tracked {
+		var err error
+		if wanted, err = s.wantedWorkerSizes(ctx, acct, app); err != nil {
+			return nil, err
+		}
+	}
+	var err error
+	var workers map[string]cgroup.Size
+	for _, sizes := range []map[string]string{wanted, recorded, published} {
+		if workers, err = raiseWorkerSizes(workers, sizes); err != nil {
+			return nil, err
+		}
+	}
+	return workers, nil
+}
+
 // seedAppFleetSize puts a into ctx's memo (which ctx must carry, see
-// withAppPolicyMemo) as app's appFleetSizeOf answer, so the gates that
+// withAppPolicyMemo) as app's appFleetRequirement answer, so the gates that
 // follow read nothing more.
 func seedAppFleetSize(ctx context.Context, acct *Account, app string, a appFleetSizeAnswer) {
 	memo, _ := ctx.Value(appPolicyMemoKey{}).(*appPolicyMemo)
@@ -523,26 +696,33 @@ type recordedPolicy struct {
 	size cgroup.Size
 	ok   bool   // the recorded policy names a fleet size
 	rev  uint64 // 0: no row
+	// workers is the recorded policy's process sizes, nil for none.
+	workers map[string]string
+	// tracked is the app's process-sizes marker, read with the row
+	// (AppPolicyRow.ProcessSizesTracked, ruling F2), row or no row.
+	tracked bool
 }
 
-// recordedFleetSize is appFleetSize of app's recorded policy row. A row
+// recordedFleetSize is appFleetSize of app's recorded policy row, with the
+// row's process sizes. A row
 // that does not open is an error. Unlike readPolicyBase it keeps a
 // predecessor's row under claims, which only makes a gate refuse more.
 func (s *Server) recordedFleetSize(ctx context.Context, acct *Account, app string) (recordedPolicy, error) {
 	row, err := s.store.AppPolicyRecordContext(ctx, acct.ID, app)
 	if err != nil || row.Revision == 0 {
-		return recordedPolicy{}, err
+		return recordedPolicy{tracked: row.ProcessSizesTracked}, err
 	}
-	r := recordedPolicy{rev: row.Revision}
+	r := recordedPolicy{rev: row.Revision, tracked: row.ProcessSizesTracked}
 	p, err := apppolicy.OpenKey(s.policyPub(), row.Wire, acct.Sqid, app)
 	if err != nil {
 		return r, fmt.Errorf("recorded policy: %w", err)
 	}
 	r.size, r.ok = appFleetSize(p)
+	r.workers = p.ProcessSizes
 	return r, nil
 }
 
-// withAppPolicyPublished is withAppPolicyMemo holding app's appFleetSizeOf
+// withAppPolicyPublished is withAppPolicyMemo holding app's appFleetRequirement
 // answer judged from published, the bucket's policy as the caller has just
 // read it (nil: the object is absent), beside the recorded row (a database
 // read), so a worker that already read the policy for its own use (replica
@@ -551,53 +731,93 @@ func (s *Server) recordedFleetSize(ctx context.Context, acct *Account, app strin
 // below the bucket's revision is not the base (the bucket's is adopted);
 // otherwise the larger of the two, so a pending increase is enforced at
 // once and a pending decrease only once published.
+//
+// The process sizes follow the same rule for the recorded and published
+// policies, and the wanted ones (the console's table, a database read for
+// a tracked app only) count whatever is published, as in
+// appFleetRequirement.
 func (s *Server) withAppPolicyPublished(ctx context.Context, acct *Account, app string, published *apppolicy.Policy) context.Context {
 	ctx = withAppPolicyMemo(ctx)
 	var a appFleetSizeAnswer
 	r, err := s.recordedFleetSize(ctx, acct, app)
-	switch {
-	case err != nil:
+	if err == nil {
+		var recorded, pub map[string]string
+		if published != nil {
+			if r.rev >= published.Revision {
+				a.size, a.ok = r.size, r.ok
+				recorded = r.workers
+			}
+			if sz, pok := appFleetSize(*published); pok && (!a.ok || sz.Limit.MemoryMax > a.size.Limit.MemoryMax) {
+				a.size, a.ok = sz, true
+			}
+			pub = published.ProcessSizes
+		}
+		a.workers, err = s.requiredWorkerSizes(ctx, acct, app, r.tracked, recorded, pub)
+	}
+	if err != nil {
 		s.policyLogf("console: fleet size %s/%s: policy: %v", acct.Sqid, app, err)
-		a.ref = &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyReadFailedMsg}
-	case published == nil:
-	default:
-		if r.ok && r.rev >= published.Revision {
-			a.size, a.ok = r.size, true
-		}
-		if pub, pok := appFleetSize(*published); pok && (!a.ok || pub.Limit.MemoryMax > a.size.Limit.MemoryMax) {
-			a.size, a.ok = pub, true
-		}
+		a = appFleetSizeAnswer{ref: &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyReadFailedMsg}}
 	}
 	seedAppFleetSize(ctx, acct, app, a)
 	return ctx
 }
 
 // appDestinationRefusal is the one destination gate (P7): whether any
-// instance of app may be put on dest, judged against the app's whole policy
-// (appFleetSizeOf), whichever instance is moving and whatever its own size.
-// dest.fleet is "" for a platform box and otherwise a fleet acct owns. An
-// app whose policy names no fleet size passes exactly as before. One that
-// does needs dest to be an owned fleet's box with room for its largest
-// fleet size (sizeFits), else PS-2-C14.
+// instance of app may be put on dest, judged against the app's whole
+// requirement (appFleetRequirement), whichever instance is moving and
+// whatever its own size. dest.fleet is "" for a platform box and otherwise
+// a fleet acct owns. An app with no requirement passes exactly as before.
+// One whose policy names a fleet size needs dest to be an owned fleet's
+// box with room for its largest fleet size (sizeFits), else PS-2-C14.
+//
+// One with a process size (#1743, spec §6.1 "every destination is checked
+// too") also needs dest to be a box that can start each capped worker in a
+// slice of its own, with room for it:
+//
+//   - a platform box is PZ-19;
+//   - a console or a box below release.ProcessSizesFloor is PZ-12, asked
+//     before the box's other facts, which a box below the floor may not
+//     report;
+//   - a box that is not admissible (sizeBox.processSizeAdmissible: under
+//     host claims, on gVisor, or with a sandbox it did not name) is PZ-19;
+//   - a box where some worker's size alone does not fit (sizeFits) is
+//     PZ-19 naming that worker.
 func (s *Server) appDestinationRefusal(ctx context.Context, acct *Account, app string, dest sizeBox) *doorRefusal {
-	size, ok, ref := s.appFleetSizeOf(ctx, acct, app)
+	a, ref := s.appFleetRequirement(ctx, acct, app)
 	if ref != nil {
 		return ref
 	}
-	if !ok {
+	if !a.required() {
 		return nil
 	}
-	move := &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(fleetSizeMoveMsg, app, size.Name)}
 	if dest.fleet == "" {
-		return move
+		return a.moveRefusal(app)
 	}
-	// The FleetSizesFloor condition (#892 S2 P3), on dest and on the
-	// console, so every caller asks it: PS-2-C04.
-	if !s.fleetSizesConsoleAtFloor() || !dest.atFleetFloor {
-		return &doorRefusal{Status: http.StatusConflict, Msg: fleetSizeFloorMsg}
+	if a.ok {
+		// The FleetSizesFloor condition (#892 S2 P3), on dest and on the
+		// console, so every caller asks it: PS-2-C04.
+		if !s.fleetSizesConsoleAtFloor() || !dest.atFleetFloor {
+			return &doorRefusal{Status: http.StatusConflict, Msg: fleetSizeFloorMsg}
+		}
+		if !sizeFits(dest.TotalMiB, a.size) {
+			return a.moveRefusal(app)
+		}
 	}
-	if !sizeFits(dest.TotalMiB, size) {
-		return move
+	if len(a.workers) == 0 {
+		return nil
+	}
+	workers := a.workerNames()
+	if !s.processSizesConsoleAtFloor() || !dest.atProcessFloor {
+		_, refusal := a.floor()
+		return &doorRefusal{Status: http.StatusConflict, Msg: refusal}
+	}
+	if !dest.processSizeAdmissible() {
+		return a.workerRefusal(app, workers[0])
+	}
+	for _, worker := range workers {
+		if !sizeFits(dest.TotalMiB, a.workers[worker]) {
+			return a.workerRefusal(app, worker)
+		}
 	}
 	return nil
 }
@@ -606,8 +826,9 @@ func (s *Server) appDestinationRefusal(ctx context.Context, acct *Account, app s
 // app placed at region can run on: a platform region is one platform
 // destination; a fleet is each active roster row of it (sizeBoxes, spare
 // rows included), and an incomplete read, a fleet with no active box or a
-// fleet acct does not own is refused. App placement and create ask it. An app with no fleet size reads
-// nothing more than its policy.
+// fleet acct does not own is refused. App placement and create ask it. An
+// app with no fleet-size requirement reads nothing more than its policy
+// and its process sizes.
 func (s *Server) appTargetRefusal(ctx context.Context, acct *Account, app, region string) *doorRefusal {
 	return s.appTargetRefusalOver(ctx, acct, app, region, nil)
 }
@@ -617,11 +838,11 @@ func (s *Server) appTargetRefusal(ctx context.Context, acct *Account, app, regio
 // so both judge one snapshot; nil reads it here.
 func (s *Server) appTargetRefusalOver(ctx context.Context, acct *Account, app, region string, snap *sizeBoxRead) *doorRefusal {
 	ctx = withAppPolicyMemo(ctx)
-	size, ok, ref := s.appFleetSizeOf(ctx, acct, app)
+	a, ref := s.appFleetRequirement(ctx, acct, app)
 	if ref != nil {
 		return ref
 	}
-	if !ok {
+	if !a.required() {
 		return nil
 	}
 	fleet, placed := registry.FleetPlacement(region)
@@ -636,7 +857,7 @@ func (s *Server) appTargetRefusalOver(ctx context.Context, acct *Account, app, r
 		if err != nil {
 			s.policyLogf("console: fleet size %s/%s: boxes of %s: %v", acct.Sqid, app, fleet, err)
 		}
-		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(fleetSizeMoveMsg, app, size.Name)}
+		return a.moveRefusal(app)
 	}
 	for _, b := range boxes {
 		if ref := s.appDestinationRefusal(ctx, acct, app, b); ref != nil {
@@ -648,7 +869,8 @@ func (s *Server) appTargetRefusalOver(ctx context.Context, acct *Account, app, r
 
 // sizeBox is the box as appDestinationRefusal judges it, on fleet.
 func (b fleetBoxView) sizeBox(fleet string) sizeBox {
-	return sizeBox{Box: b.Label, TotalMiB: b.TotalMiB, fleet: fleet, atFleetFloor: b.AtFleetSizesFloor && b.RollbackAtFleetSizesFloor}
+	return sizeBox{Box: b.Label, TotalMiB: b.TotalMiB, fleet: fleet, atFleetFloor: b.AtFleetSizesFloor && b.RollbackAtFleetSizesFloor,
+		atProcessFloor: b.AtProcessSizesFloor && b.RollbackAtProcessSizesFloor, hostClaims: b.HostClaims, gvisor: b.GVisor, sandboxKnown: b.SandboxKnown}
 }
 
 // appDestinationsRefused is the labels of boxes, active boxes of fleet,
@@ -694,23 +916,51 @@ func (s *Server) recordDestinationsRefused(ctx context.Context, rec provision.Re
 // budget. The heartbeat carries only the box's total, so this app's
 // current share is counted twice: an upper bound, which may warn early but
 // never misses a crossing.
+//
+// With process sizes in next (#1743, spec §6.1, §5 ruling 6) each such
+// instance counts as it stands during one web overlap of a deploy: web's
+// size twice and each worker's size once, and the line is PZ-17. With none
+// the figure and the line are as they were.
+//
+// The overlap is counted on top of the committed figure even for an
+// instance the box reports awake, whose share that figure may already
+// hold (Paul's ruling W1, 2026-12-08; Review C/D R3): the box samples its
+// layout, its rollout and its committed memory at different moments, so
+// no report says how much of the sum was this copy's when it was taken,
+// and subtracting any share can take away another workload's and lose a
+// crossing. The figure is an upper bound, which may warn early but never
+// misses one, and it stays a warning.
 func fleetSizeWarnings(boxes []sizeBox, recs []provision.Record, next apppolicy.Policy) []string {
+	var workers int64
+	for _, name := range next.ProcessSizes {
+		if sz, ok := cgroup.SizeByName(name); ok {
+			workers += sz.Limit.MemoryMax >> 20
+		}
+	}
+	capped := len(next.ProcessSizes) > 0
 	var out []string
 	for _, b := range boxes {
 		if b.fleet == "" || b.TotalMiB <= 0 || b.report == nil || b.report.Metrics == nil || b.report.Metrics.SizeCommittedMiB == nil {
 			continue
 		}
 		projected := *b.report.Metrics.SizeCommittedMiB
+		msg := fleetSizeWarnMsg
 		for _, rec := range recs {
 			if f, ok := registry.FleetPlacement(rec.Region); !ok || f != b.fleet || !recordOnBox(rec, b.Box) {
 				continue
 			}
+			var web int64
 			if sz, ok := cgroup.SizeByName(replicaSizeName(next.SizeFor(rec.Host, rec.CreatedAt))); ok {
-				projected += sz.Limit.MemoryMax >> 20
+				web = sz.Limit.MemoryMax >> 20
+			}
+			projected += web
+			if capped {
+				projected += web + workers
+				msg = processSizeWarnMsg
 			}
 		}
 		if budget := cgroup.FleetMemoryBudget(b.TotalMiB<<20) >> 20; projected > budget {
-			out = append(out, fmt.Sprintf(fleetSizeWarnMsg, b.Box, projected, budget))
+			out = append(out, fmt.Sprintf(msg, b.Box, projected, budget))
 		}
 	}
 	return out

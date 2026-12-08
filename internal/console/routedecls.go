@@ -1162,6 +1162,10 @@ var routeDecls = []routeDecl{
 	// always passes cliRoute's Set.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/policy", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPolicyGet},
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/policy", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPolicyPut},
+	// One worker's process size (#1743, apiprocesssize.go): the policy
+	// door's gate and its ZERO Set. Its own route, so a console from before
+	// process sizes answers 404.
+	{Pattern: "PUT /api/cli/apps/{account}/{app}/policy/process-size", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIProcessSizePut},
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,

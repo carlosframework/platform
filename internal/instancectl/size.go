@@ -30,11 +30,18 @@ var ErrSizeRefused = errors.New("instance control: size refused before any write
 // SizeReadBack is what the host slice holds, as systemd reports it. A
 // value systemd reports as unlimited, or in a form this binary does not
 // read, is 0. SliceMemoryMax is for information: /size never writes it.
+//
+// Workers is each worker slice of the copy physically present with a
+// memory limit of its own (process sizes, #1743 spec §6.5), keyed by the
+// worker's name, read the same way. A slice whose MemoryMax is infinity, a
+// reverted residue, has no size of its own and is left out; a copy with
+// none has no workers key, so its answer is the one it always was.
 type SizeReadBack struct {
-	SliceMemoryMax  int64 `json:"slice_memory_max"`
-	CPUQuotaPercent int   `json:"cpu_quota_percent"`
-	CPUWeight       int   `json:"cpu_weight"`
-	IOWeight        int   `json:"io_weight"`
+	SliceMemoryMax  int64                   `json:"slice_memory_max"`
+	CPUQuotaPercent int                     `json:"cpu_quota_percent"`
+	CPUWeight       int                     `json:"cpu_weight"`
+	IOWeight        int                     `json:"io_weight"`
+	Workers         map[string]SizeReadBack `json:"workers,omitempty"`
 }
 
 // parseSizeHost validates a /size query's host. memory_max and gen are
@@ -104,16 +111,39 @@ func (s *Server) handleSizeReadBack(w http.ResponseWriter, r *http.Request) {
 	s.writeSizeReadBack(r.Context(), w, host)
 }
 
-// writeSizeReadBack reads the slice's memory, CPU and IO and answers them.
-// A read that fails is a 502: after a write, the caller cannot tell what
-// is in force.
+// writeSizeReadBack reads the memory, CPU and IO of every slice of the
+// copy (HostSlices: the copy's own first, then each worker slice present,
+// whatever the setting says) and answers them, the worker slices with a
+// size of their own under Workers. A read that fails, or a listing that
+// does, is a 502: after a write, the caller cannot tell what is in force.
+// A copy with no worker slice makes the one show it always made.
 func (s *Server) writeSizeReadBack(ctx context.Context, w http.ResponseWriter, host string) {
-	slice, err := s.Systemctl(ctx, "show", "-p", "MemoryMax", "-p", "CPUQuotaPerSecUSec", "-p", "CPUWeight", "-p", "IOWeight", SliceName(host))
+	all, err := HostSlices(s.CgroupRoot, host)
 	if err != nil {
-		http.Error(w, "show "+SliceName(host)+": "+strings.TrimSpace(slice+" "+err.Error()), http.StatusBadGateway)
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, http.StatusOK, parseSizeShow(slice))
+	var rb SizeReadBack
+	for i, slice := range all {
+		show, err := s.Systemctl(ctx, "show", "-p", "MemoryMax", "-p", "CPUQuotaPerSecUSec", "-p", "CPUWeight", "-p", "IOWeight", slice)
+		if err != nil {
+			http.Error(w, "show "+slice+": "+strings.TrimSpace(show+" "+err.Error()), http.StatusBadGateway)
+			return
+		}
+		if i == 0 {
+			rb = parseSizeShow(show)
+			continue
+		}
+		_, worker, ok := ParseWorkerSliceName(slice)
+		if !ok || parseShow(show)["MemoryMax"] == "infinity" {
+			continue
+		}
+		if rb.Workers == nil {
+			rb.Workers = map[string]SizeReadBack{}
+		}
+		rb.Workers[worker] = parseSizeShow(show)
+	}
+	writeJSON(w, http.StatusOK, rb)
 }
 
 // parseSizeShow reads systemctl show's answer for the slice.

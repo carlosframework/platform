@@ -813,6 +813,12 @@ func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Rec
 	if err := s.ownedBindingRecheck(ctx, rec); err != nil {
 		return nil, err
 	}
+	// An app with a process size (#1743, apiprocesssize.go): under the app
+	// lock, on the record about to be written, which it may label. An app
+	// with none reads one row and goes on.
+	if ref := s.sizedCreateRecord(ctx, &rec); ref != nil {
+		return nil, &hostsUsedError{*ref}
+	}
 	if rec.DataKind() {
 		if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
 			return nil, &hostsUsedError{*ref}

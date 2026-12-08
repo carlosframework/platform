@@ -458,6 +458,7 @@ route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route PUT /api/cli/apps/{account}/{app}/interactive
 route PUT /api/cli/apps/{account}/{app}/pipeline
 route PUT /api/cli/apps/{account}/{app}/policy
+route PUT /api/cli/apps/{account}/{app}/policy/process-size
 route PUT /api/cli/apps/{account}/{app}/region
 route PUT /api/cli/apps/{account}/{app}/sidecars-manifest
 route PUT /api/cli/apps/{account}/{app}/swap

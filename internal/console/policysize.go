@@ -55,6 +55,13 @@ type sizeBox struct {
 	// atFleetFloor: the box's heartbeat says it can read a fleet size
 	// (fleetSizesBoxAtFloor; #892 S2 P3).
 	atFleetFloor bool
+	// atProcessFloor: the box's heartbeat says it runs a sized worker in a
+	// slice of its own (processSizesBoxAtFloor; #1743, spec §6.8).
+	// hostClaims, gvisor and sandboxKnown are fleetBoxView's HostClaims,
+	// GVisor and SandboxKnown: the box modes in which no worker runs, and
+	// whether the box said which sandbox it runs. Ask processSizeAdmissible,
+	// which fails closed on an unknown sandbox, not the flags one by one.
+	atProcessFloor, hostClaims, gvisor, sandboxKnown bool
 	// draining: a fleet box's roster row is draining (DrainingSince set).
 	draining bool
 }
@@ -174,6 +181,7 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 			if sb.report != nil {
 				sb.Region = sb.report.Region
 				sb.atFleetFloor = fleetSizesBoxAtFloor(sb.report.Metrics)
+				sb.setProcessFacts(sb.report.Metrics)
 			}
 			boxes = append(boxes, sb)
 		}
@@ -253,7 +261,9 @@ func (s *Server) sizePlatformBoxes(ctx context.Context, recs []provision.Record,
 			}
 		}
 		seen[b.Label] = true
-		boxes = append(boxes, sizeBox{Box: b.Label, Region: b.Region, TotalMiB: f.total, report: &reports[i], atFleetFloor: fleetSizesBoxAtFloor(b.Metrics)})
+		sb := sizeBox{Box: b.Label, Region: b.Region, TotalMiB: f.total, report: &reports[i], atFleetFloor: fleetSizesBoxAtFloor(b.Metrics)}
+		sb.setProcessFacts(b.Metrics)
+		boxes = append(boxes, sb)
 	}
 	return boxes, complete, nil
 }

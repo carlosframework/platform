@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -303,7 +304,7 @@ func sizeReadBackIs(t *testing.T, step string, got instancectl.SizeReadBack, sha
 		t.Fatal("no size", shares.name)
 	}
 	want := instancectl.SizeReadBack{SliceMemoryMax: memory, CPUQuotaPercent: s.Shares.CPUQuotaPercent, CPUWeight: s.Shares.CPUWeight, IOWeight: s.Shares.IOWeight}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("%s: read-back %+v, want %+v", step, got, want)
 	}
 }

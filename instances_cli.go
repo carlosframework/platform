@@ -752,9 +752,24 @@ func anyHeld(recs []apiInstanceRecord) bool {
 }
 
 // printInstancesList is `carlos instances list`'s table.
+// The two columns `carlos instances list` appends for an app with process
+// sizes (#1743), after WORKERS, so every column a script reads stays where
+// it was.
+const (
+	instancesColProcessSizes   = "PROCESS-SIZES"    // PZ-27
+	instancesColProcessInForce = "PROCESS-IN-FORCE" // PZ-34
+)
+
 func printInstancesList(out io.Writer, recs []apiInstanceRecord) {
 	w := newTable(out)
-	fmt.Fprintln(w, instancesListHeader+"\t"+"SEED"+"\t"+instancesColRuntime+"\t"+instancesColWorkers)
+	// The process size columns only when a listed record has a size: a
+	// list with none is the table it always was.
+	sized := slices.ContainsFunc(recs, func(r apiInstanceRecord) bool { return len(r.ProcessSizes) > 0 })
+	head := instancesListHeader + "\t" + "SEED" + "\t" + instancesColRuntime + "\t" + instancesColWorkers
+	if sized {
+		head += "\t" + instancesColProcessSizes + "\t" + instancesColProcessInForce
+	}
+	fmt.Fprintln(w, head)
 	for _, r := range recs {
 		rowHealth := r.Health
 		if rowHealth == "" {
@@ -767,9 +782,13 @@ func printInstancesList(out io.Writer, recs []apiInstanceRecord) {
 			}
 			reason += er
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.shown(), instanceRegionCell(r), r.Channel, r.Pool,
+		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s", r.shown(), instanceRegionCell(r), r.Channel, r.Pool,
 			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
 			egressCell(r.Egress), r.CreatedAt, r.CreatedBy, reason, seedCell(r), runtimeCell(r), workersCell(r))
+		if sized {
+			row += "\t" + processSizesCell(r) + "\t" + processInForceCell(r)
+		}
+		fmt.Fprintln(w, row)
 	}
 	w.Flush()
 	printCopiesTable(out, recs)

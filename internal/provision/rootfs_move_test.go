@@ -132,6 +132,40 @@ func TestSetRecordRegionRefusesARootfsMove(t *testing.T) {
 	}
 }
 
+// TestSetRecordRegionKeepsASizedAppsBoxLabel (#1743, Task 14 review
+// ruling a): `carlos apps place` repoints each record with SetRecordRegion,
+// which would clear a record's box label on a region change. An app with
+// a process size is rootfs (the door refuses any other record, PZ-05), and
+// a rootfs record never changes region, so a sized app's labelled record
+// keeps its label: every place to another region is refused and leaves the
+// stored record byte for byte, and a place onto its own fleet keeps it.
+func TestSetRecordRegionKeepsASizedAppsBoxLabel(t *testing.T) {
+	s, sqid := rootfsSetup(t)
+	rec := rootfsRecord(sqid, rootfsHost, false)
+	rec.Region, rec.FleetBox, rec.FleetBoxAt = "fleet/pi", "pi-1", time.Now().UTC().Format(time.RFC3339Nano)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	key := RecordKey(sqid, "shop", rootfsHost)
+	stored, _, err := s.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"fleet/big", "ie", ""} {
+		wantRootfsMoveError(t, "place onto "+target, SetRecordRegion(ctx, s, sqid, "shop", rootfsHost, target), rootfsHost)
+		if got, _, err := s.Get(ctx, key); err != nil || !bytes.Equal(got, stored) {
+			t.Fatalf("onto %q: the stored record changed: %s, %v", target, got, err)
+		}
+	}
+	if err := SetRecordRegion(ctx, s, sqid, "shop", rootfsHost, "fleet/pi"); err != nil {
+		t.Fatalf("its own fleet: %v", err)
+	}
+	got, err := GetRecord(ctx, s, sqid, "shop", rootfsHost)
+	if err != nil || got.FleetBox != "pi-1" || got.FleetBoxAt != rec.FleetBoxAt {
+		t.Fatalf("after a place onto its own fleet: %+v, %v; want it still labelled to pi-1", got, err)
+	}
+}
+
 // The invariant in one place: WriteRecord refuses a write that changes the
 // region of a stored record with a runtime, or gives it a move, whichever
 // writer built the body (hostops, a console door, a transition this test

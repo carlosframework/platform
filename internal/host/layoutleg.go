@@ -215,7 +215,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			}
 			// The size cell (#329, spec §5.6): the agent's own cgroupfs
 			// read against the activator's state, no root call.
-			size, sandbox := rowSizeCell(sizes, rt.Host, word)
+			size, sandbox := rowSizeCell(sizes, rt, word)
 			rows[rt.Host] = status.RowLayout{Layout: string(word), Reason: reason, Note: pass.Note(rt.Host), Size: size, Sandbox: sandbox}
 		case rt.Platform && rt.Socket != "" && !rt.Hibernate:
 			rows[rt.Host] = aliasLayout(rt, liveSocket)

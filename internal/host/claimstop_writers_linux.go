@@ -18,7 +18,6 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostguard"
-	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/stopevidence"
 	"github.com/carlosframework/platform/internal/systemd"
@@ -399,7 +398,11 @@ func agentUnitCgroup(ctx context.Context) (string, error) {
 	return filepath.Join("/sys/fs/cgroup", rel), nil
 }
 
-// noProcessGroups includes every isolated role beneath the host slice.
+// noProcessGroups includes every isolated role beneath the host slice, and
+// every worker slice of the host's copy physically present
+// (hostSliceCgroups, process sizes spec §6.5): a claim host runs no worker,
+// so one is a stray, and a stray still running is a process of this host.
+// A copy with no worker slice answers the two identities it always has.
 func noProcessGroups(ctx context.Context, roots stopKernelRoots, host string, records ...hostbox.LaunchInventory) ([]string, error) {
 	legacy, err := hostContainmentEmpty(ctx, roots.AgentCgroup, host)
 	if err != nil {
@@ -408,12 +411,22 @@ func noProcessGroups(ctx context.Context, roots stopKernelRoots, host string, re
 	if !filepath.IsAbs(roots.Cgroup) {
 		return nil, ErrClaimStopUnavailable
 	}
-	rel := filepath.Dir(instancectl.ClaimUnitControlGroup(host))
-	isolated, err := emptyContainmentAt(ctx, filepath.Join(roots.Cgroup, rel), rel)
+	dirs, err := hostSliceCgroups(roots.Cgroup, host)
 	if err != nil {
 		return nil, err
 	}
-	out := []string{legacy, isolated}
+	out := []string{legacy}
+	for _, dir := range dirs {
+		rel, err := filepath.Rel(roots.Cgroup, dir)
+		if err != nil {
+			return nil, err
+		}
+		isolated, err := emptyContainmentAt(ctx, dir, rel)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, isolated)
+	}
 	seen := map[string]bool{}
 	for _, in := range records {
 		name := cgroup.ExecName(claimContainmentName(in.Target))
@@ -428,6 +441,185 @@ func noProcessGroups(ctx context.Context, roots stopKernelRoots, host string, re
 		out = append(out, observed)
 	}
 	return out, nil
+}
+
+// stoppedHostSlicesAt is the fresh physical proof every stopped receipt
+// built from a journal carries beside its journal's groups (process sizes
+// spec §6.5; Review B rounds 1 and 2). It reads every slice of t.Host's
+// copy physically present under cgroupRoot (hostSliceCgroups):
+//
+//   - Each worker slice is walked and holds no populated cgroup. A claim
+//     host runs no worker and no claim launch journals a worker slice, so
+//     a populated one is a stray only this read can see.
+//   - Each child of the copy's own slice is empty, or is the unit of an
+//     independently identified successor (copySliceAccountedAt). The
+//     stopped session's own groups are the journal's, already proven
+//     empty; anything else that holds a process there is unknown, and an
+//     unknown process of the host refuses the receipt.
+//
+// It returns one identity per worker slice and per accepted successor,
+// none for a copy with neither, so a plain receipt's bytes do not change.
+// Anything populated and unaccounted refuses with ErrClaimStopInventory;
+// a parent that cannot be listed, or a group that cannot be read, is an
+// error. launches is root's launch journal by host; nil (a journal that
+// cannot list a host's launches) identifies no successor, so any
+// populated child of the copy's slice then refuses.
+func stoppedHostSlicesAt(ctx context.Context, cgroupRoot string, t hostguard.FenceTarget, launches stopLaunchHosts) ([]string, error) {
+	dirs, err := hostSliceCgroups(cgroupRoot, t.Host)
+	if err != nil {
+		return nil, err
+	}
+	out, err := copySliceAccountedAt(ctx, cgroupRoot, dirs[0], t, launches)
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range dirs[1:] {
+		rel, err := filepath.Rel(cgroupRoot, dir)
+		if err != nil {
+			return nil, err
+		}
+		observed, err := emptyContainmentAt(ctx, dir, rel)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, observed)
+	}
+	return out, nil
+}
+
+// copySliceAccountedAt reads the children of the copy's own slice, dir.
+// A child with no populated cgroup below it is nothing. A populated one
+// is accepted only as a successor's unit: root's launch journal holds,
+// for this host and for another installation generation than t's (its
+// incarnation or stamp differs), a unit reservation not yet settled
+// whose group is exactly that child, and whose recorded cgroup identity,
+// when it has one, is the directory's. That is the bound unit a handover
+// starts before the old generation's stop is receipted. Everything else
+// populated (an unjournaled worker in the copy's slice, a stray, a later
+// start of t's own generation) refuses with ErrClaimStopInventory.
+//
+// The journal is read only when a populated child is found. An absent
+// slice holds nothing.
+func copySliceAccountedAt(ctx context.Context, cgroupRoot, dir string, t hostguard.FenceTarget, launches stopLaunchHosts) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	var records []hostbox.LaunchInventory
+	read := false
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil, ErrClaimStopInventory
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		child := filepath.Join(dir, entry.Name())
+		rel, err := filepath.Rel(cgroupRoot, child)
+		if err != nil {
+			return nil, err
+		}
+		_, err = emptyContainmentAt(ctx, child, rel)
+		if err == nil {
+			continue
+		}
+		populated, perr := containmentPopulated(ctx, child)
+		if perr != nil {
+			return nil, perr
+		}
+		if !populated {
+			return nil, err // unreadable or malformed, never a successor
+		}
+		if !read {
+			read = true
+			if launches == nil {
+				return nil, fmt.Errorf("%w: %s is populated and no launch journal identifies it", ErrClaimStopInventory, child) // PZ-R27
+			}
+			if records, err = launches.HostLaunches(ctx, t.Host); err != nil {
+				return nil, errors.Join(ErrClaimStopInventory, err)
+			}
+		}
+		info, err := os.Lstat(child)
+		if err != nil {
+			return nil, err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return nil, ErrClaimStopInventory
+		}
+		if !stopSuccessorUnit(records, t, filepath.ToSlash(rel), uint64(st.Dev), st.Ino) {
+			return nil, fmt.Errorf("%w: %s is populated and is not a journaled successor's unit", ErrClaimStopInventory, child) // PZ-R28
+		}
+		out = append(out, fmt.Sprintf("successor:%s:%d:%d", rel, st.Dev, st.Ino))
+	}
+	return out, nil
+}
+
+// stopSuccessorUnit reports whether records hold an unsettled unit
+// reservation of another installation generation of t.Host whose group is
+// rel, with the given cgroup identity where the reservation recorded one.
+func stopSuccessorUnit(records []hostbox.LaunchInventory, t hostguard.FenceTarget, rel string, dev, ino uint64) bool {
+	for _, in := range records {
+		if in.Target.Host != t.Host || (in.Target.Incarnation == t.Incarnation && in.Target.Stamp == t.Stamp) {
+			continue
+		}
+		for _, r := range in.Reservations {
+			if !hostbox.IsUnitReservation(r) || (r.State != hostbox.UnitIntended && r.State != hostbox.UnitStarted) || r.Group.RelativePath != rel {
+				continue
+			}
+			if r.Group.Inode != 0 && (r.Group.Inode != ino || r.Group.Device != dev) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// containmentPopulated reports whether any cgroup at or below dir reads
+// populated. Every cgroup.events must be readable and well formed.
+func containmentPopulated(ctx context.Context, dir string) (bool, error) {
+	populated := false
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return ErrClaimStopInventory
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		events, err := os.ReadFile(filepath.Join(path, "cgroup.events"))
+		if err != nil {
+			return err
+		}
+		value := ""
+		for _, line := range strings.Split(string(events), "\n") {
+			if f := strings.Fields(line); len(f) == 2 && f[0] == "populated" {
+				if value != "" {
+					return ErrClaimStopInventory
+				}
+				value = f[1]
+			}
+		}
+		switch value {
+		case "0":
+		case "1":
+			populated = true
+		default:
+			return ErrClaimStopInventory
+		}
+		return nil
+	})
+	return populated, err
 }
 
 func rootStopAgentCgroup(ctx context.Context) (string, error) {

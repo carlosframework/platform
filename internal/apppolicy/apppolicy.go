@@ -15,7 +15,9 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,6 +47,16 @@ func validSize(name string) bool {
 	return false
 }
 
+// fleetSizeNames is the sizes a process may run at (process_sizes, #1743):
+// sizeNames after the four shared sizes, cgroup's fleet sizes.
+// TestFleetSizeNamesAreCgroupFleetSizes holds them to cgroup.FleetSize.
+func fleetSizeNames() []string { return sizeNames[4:] }
+
+// validFleetSize is whether name is one of fleetSizeNames, matched exactly.
+func validFleetSize(name string) bool {
+	return slices.Contains(fleetSizeNames(), name)
+}
+
 // Key is one app's policy object.
 func Key(sqid, app string) string { return release.AppPolicyKey(sqid, app) }
 
@@ -62,6 +74,10 @@ type Policy struct {
 	EgressAllow []string                `json:"egress_allow,omitempty"`
 	DefaultSize string                  `json:"default_size,omitempty"`
 	Sizes       map[string]SizeOverride `json:"sizes,omitempty"`
+	// ProcessSizes is each capped worker's fleet size, keyed by worker
+	// name (spec §6.2, #1743). Additive: nil is today's bytes, and an
+	// older box decodes the field away.
+	ProcessSizes map[string]string `json:"process_sizes,omitempty"`
 }
 
 // SizeOverride is one host's size, bound to the instance it was set on by
@@ -79,9 +95,12 @@ type SizeOverride struct {
 // egressaddr.ComparePrefix's order, at most egressaddr.MaxAllow). It does
 // not look at the signing fields. A box whose Validate predates prefixes
 // refuses a policy holding one (#1357), and its reader then fails closed.
+// Each process size (#1743) names a valid worker (release.ValidWorkerName,
+// so never web, release or console) and a fleet size, at most
+// release.MaxWorkers of them; a demo policy carries none.
 func (p Policy) Validate() error {
 	if p.Demo != nil || p.EgressMode != "" {
-		if p.Demo == nil || p.EgressMode != "deny-all" || p.DefaultSize != "small" || len(p.EgressAllow) != 0 || len(p.Sizes) != 0 {
+		if p.Demo == nil || p.EgressMode != "deny-all" || p.DefaultSize != "small" || len(p.EgressAllow) != 0 || len(p.Sizes) != 0 || len(p.ProcessSizes) != 0 {
 			return demo.ErrPolicy
 		}
 		if err := demo.ValidateBinding(*p.Demo, p.Account, p.App, p.Demo.Host, p.Demo.Lifetime, "demo"); err != nil {
@@ -106,6 +125,17 @@ func (p Policy) Validate() error {
 		}
 		if o.CreatedAt.IsZero() {
 			return fmt.Errorf("%w: size for %s has no created_at", ErrInvalid, host)
+		}
+	}
+	if len(p.ProcessSizes) > release.MaxWorkers {
+		return fmt.Errorf("%w: %d process sizes, at most %d", ErrInvalid, len(p.ProcessSizes), release.MaxWorkers) // PZ-R42
+	}
+	for worker, size := range p.ProcessSizes {
+		if !release.ValidWorkerName(worker) {
+			return fmt.Errorf("%w: process size for %q", ErrInvalid, worker) // PZ-R43
+		}
+		if !validFleetSize(size) {
+			return fmt.Errorf("%w: process size %q for %s", ErrInvalid, size, worker) // PZ-R44
 		}
 	}
 	if len(p.EgressAllow) > egressaddr.MaxAllow {
@@ -148,6 +178,20 @@ func (p *Policy) EgressColumn() string {
 		return ""
 	}
 	return strings.Join(p.EgressAllow, " ")
+}
+
+// ProcessSizesColumn is ProcessSizes as the registry stores it
+// (registry.Route.ProcessSizes): name=size pairs sorted by name and joined
+// by ",", or "" for none. Nil-safe: no policy is no process sizes.
+func (p *Policy) ProcessSizesColumn() string {
+	if p == nil || len(p.ProcessSizes) == 0 {
+		return ""
+	}
+	pairs := make([]string, 0, len(p.ProcessSizes))
+	for _, worker := range slices.Sorted(maps.Keys(p.ProcessSizes)) {
+		pairs = append(pairs, worker+"="+p.ProcessSizes[worker])
+	}
+	return strings.Join(pairs, ",")
 }
 
 // Get is every box-side reader's read of an app's policy. An absent object

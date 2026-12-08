@@ -3570,6 +3570,12 @@ type apiInstanceRecord struct {
 	// measured it (instanceListRecord.DBBytes). nil when unknown, or from a
 	// console that predates the field — the DB column prints a dash.
 	DBBytes *int64 `json:"db_bytes,omitempty"`
+	// ProcessSizes is the app's process sizes, worker to size, and
+	// ProcessInForce what the record's box reports for its workers
+	// ("sidekiq:12g", "sidekiq:8g>12g", "sidekiq:shared", space-separated)
+	// (#1743). Absent for an app with none, and from an older console.
+	ProcessSizes   map[string]string `json:"process_sizes,omitempty"`
+	ProcessInForce string            `json:"process_in_force,omitempty"`
 	// PrivateStoreBucket is the bucket the CREATE door provisioned for this
 	// instance under the app's private-storage policy (issue #412). Set on
 	// exactly one response — the create that minted it — and empty

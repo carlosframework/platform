@@ -481,21 +481,23 @@ func rootfsRootImage(key string, role Role) string {
 }
 
 // rootfsView is genView for a rootfs gen or worker unit: one show of the
-// unit and its host slice. applied reports whether systemd's view of the
+// unit and the slice its drop-in names, which the caller gives: the copy's,
+// or a capped worker's own (process sizes, spec §6.3). applied reports
+// whether systemd's view of the
 // unit is the drop-in just written: its slice, its RootImage (a gen or
 // worker template has none without the drop-in, Task 4's carry, so a
 // start on a stale view would mount nothing), no reload pending, and for a
 // gen (withTier) the tier's memory lines. tierSet reports whether the
 // slice already carries every value setTier would give it. Any failure to
 // answer is a no to both.
-func (s *Server) rootfsView(ctx context.Context, host, unit, image string, tier cgroup.Limit, withTier bool) (slice string, applied, tierSet bool) {
-	out, err := s.Systemctl(ctx, "show", "-p", strings.TrimPrefix(rootfsViewShow, "show -p "), unit, SliceName(host))
+func (s *Server) rootfsView(ctx context.Context, slice, unit, image string, tier cgroup.Limit, withTier bool) (got string, applied, tierSet bool) {
+	out, err := s.Systemctl(ctx, "show", "-p", strings.TrimPrefix(rootfsViewShow, "show -p "), unit, slice)
 	if err != nil {
 		return "", false, false
 	}
 	blocks := strings.SplitN(strings.TrimLeft(out, "\n"), "\n\n", 2)
 	m := parseShow(blocks[0])
-	applied = m["Slice"] == SliceName(host) && m["RootImage"] == image && m["NeedDaemonReload"] == "no"
+	applied = m["Slice"] == slice && m["RootImage"] == image && m["NeedDaemonReload"] == "no"
 	if withTier {
 		max := strconv.FormatInt(tier.MemoryMax, 10)
 		applied = applied && m["MemoryMax"] == max && m["MemorySwapMax"] == max && m["MemoryHigh"] == strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
@@ -630,6 +632,14 @@ func (s *Server) rootfsPreflight(w http.ResponseWriter, host string, role Role, 
 // never on an ordinary start, wake latency 1 and 2c), the tier, the start,
 // and the post-start check of the unit's placement and its
 // MemoryDenyWriteExecute.
+//
+// A worker with a process size (worker_memory_max; spec §6.3) starts in
+// its own slice. Under the unit's lock and then the copy's egress lock,
+// and before anything is laid out, that slice is found empty, given its
+// size, and given the copy's egress allow, which must read back
+// (prepareWorkerSlice); a refusal there never reaches systemctl start. Its
+// drop-in names the worker slice, its view and its placement are checked
+// against it, and the copy's slice's tier is not written.
 func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request) {
 	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
 		http.Error(w, execsandbox.ErrRootfs.Error(), 503)
@@ -705,6 +715,40 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 		return s.removeRootfsUnitFiles(ctx, hold, req.host, unit, files, extra...)
 	}
 	removeOnce := func() { _ = s.removeRootfsUnitFilesOnce(ctx, hold, req.host, unit, files) }
+	// The slice the unit's drop-in names and its placement is checked
+	// against: the copy's, or for a worker with a process size its own
+	// (spec §6.3), which is made ready first, under the copy's lock.
+	slice := SliceName(req.host)
+	capped := req.role == RoleWorker && req.workerTier != (cgroup.Limit{})
+	if capped {
+		slice = WorkerSliceName(req.host, req.worker)
+		// Held through systemctl start and the placement check, which are
+		// short for these Type=simple units: the sweep and every other
+		// start path of the copy wait behind it.
+		defer s.Egress.LockCopy(req.host)()
+		if status, msg := s.prepareWorkerSlice(ctx, req.host, req.worker, req.workerTier); status != 0 {
+			// Nothing of this start is laid out yet.
+			s.logf("instance-control: %s: not starting %s: %s", req.host, unit, msg)
+			http.Error(w, "not starting "+unit+": "+msg, status)
+			return
+		}
+	} else if req.role == RoleWorker && s.workerSliceResidue(req.host, req.worker) {
+		// The setting was cleared and the worker's old slice is still
+		// there (spec §6.6): it is reverted and stopped, proven empty,
+		// before anything of this start is laid out. One that still holds
+		// something is a stray, and the start is refused as a capped one
+		// is. This start does not hold the copy's lock.
+		if err := s.revertWorkerSlice(ctx, hold, req.host, req.worker); err != nil {
+			status := http.StatusBadGateway
+			if errors.Is(err, errWorkerSliceNotEmpty) {
+				status = http.StatusConflict
+			}
+			msg := fmt.Sprintf("its previous slice: %v", err) // PZ-R5
+			s.logf("instance-control: %s: not starting %s: %s", req.host, unit, msg)
+			http.Error(w, "not starting "+unit+": "+msg, status)
+			return
+		}
+	}
 	began := time.Now()
 	if s.refuseStart(w, req.host, unit, func() error {
 		err := s.ensureRootfsExe(key, req.role, req.image.Path, launch)
@@ -729,7 +773,11 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 	withTier := false
 	switch {
 	case req.role == RoleWorker:
-		if _, err := s.writeDropInIfChanged(unit, DropInName, WorkerDropIn(req.host, req.worker, req.tier)); err != nil {
+		dropIn := WorkerDropIn(req.host, req.worker, req.tier)
+		if capped {
+			dropIn = CappedWorkerDropIn(req.host, req.worker)
+		}
+		if _, err := s.writeDropInIfChanged(unit, DropInName, dropIn); err != nil {
 			fail(http.StatusBadGateway, "drop-in: "+err.Error())
 			return
 		}
@@ -746,10 +794,9 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 		fail(http.StatusBadGateway, "jit drop-in: "+err.Error())
 		return
 	}
-	var slice string
 	applied, tierSet := true, false
 	if perStart {
-		_, applied, tierSet = s.rootfsView(ctx, req.host, unit, image, req.tier, withTier)
+		_, applied, tierSet = s.rootfsView(ctx, slice, unit, image, req.tier, withTier)
 	}
 	reload := "skipped"
 	if !applied || changed || s.jitReloadOwed() {
@@ -759,8 +806,9 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 			return
 		}
 		if perStart {
-			if slice, applied, tierSet = s.rootfsView(ctx, req.host, unit, image, req.tier, withTier); !applied {
-				fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(slice)+")")
+			var got string
+			if got, applied, tierSet = s.rootfsView(ctx, slice, unit, image, req.tier, withTier); !applied {
+				fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(got)+")")
 				return
 			}
 		}
@@ -769,8 +817,10 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 	// The tier (Astra R1 finding 5): a gen-0 run start sets the host
 	// slice's tier, as a cold instance's start does. A generation or a
 	// worker leaves a populated slice alone, as startGen does: it may carry
-	// the swap's raised limit for two generations.
-	if req.role == RoleRun && req.gen == 0 || !s.slicePopulated(req.host) && !tierSet {
+	// the swap's raised limit for two generations. A capped worker never
+	// writes the copy's slice's tier (spec §6.3): it is not in that slice,
+	// and its own slice's size was set above.
+	if req.role == RoleRun && req.gen == 0 || !capped && !s.slicePopulated(req.host) && !tierSet {
 		if err := s.setTier(ctx, req.host, req.tier); err != nil {
 			fail(http.StatusBadGateway, "set-property: "+err.Error())
 			return
@@ -791,13 +841,21 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 		http.Error(w, msg, http.StatusBadGateway)
 		return
 	}
-	inv, ok := s.rootfsPlaced(ctx, w, req.host, unit, launch.JIT, perStart, remove)
+	inv, ok := s.rootfsPlaced(ctx, w, req.host, slice, unit, launch.JIT, perStart, remove)
 	if !ok {
 		return
 	}
-	s.logf("instance-control: %s: started %s from %s memory.max=%d (prepared in %s, reload %s, start %s)", req.host, unit, launch.Version, req.tier.MemoryMax,
-		startAt.Sub(began).Round(time.Millisecond), reload, time.Since(startAt).Round(time.Millisecond))
-	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv})
+	resp := StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv}
+	if capped {
+		resp.Slice = slice
+		// PZ-R6
+		s.logf("instance-control: %s: started %s from %s in its own slice %s memory.max=%d (prepared in %s, reload %s, start %s)", req.host, unit, launch.Version, slice, req.workerTier.MemoryMax,
+			startAt.Sub(began).Round(time.Millisecond), reload, time.Since(startAt).Round(time.Millisecond))
+	} else {
+		s.logf("instance-control: %s: started %s from %s memory.max=%d (prepared in %s, reload %s, start %s)", req.host, unit, launch.Version, req.tier.MemoryMax,
+			startAt.Sub(began).Round(time.Millisecond), reload, time.Since(startAt).Round(time.Millisecond))
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // rootfsStartFailure is the 502 text of a failed systemctl start: when
@@ -841,7 +899,8 @@ func rootfsMountFailure(out string) (string, bool) {
 // rootfsPlaced is the post-start check of every rootfs start (C5, C10): one
 // show of the unit's invocation, slice, control group and
 // MemoryDenyWriteExecute. The control group must be the unit's own under
-// the host slice (a unit that has already exited has none, so its
+// slice, which the caller gives: the copy's, or a capped worker's own
+// (process sizes, spec §6.3; a unit that has already exited has none, so its
 // configured Slice stands in); MemoryDenyWriteExecute must be no when the
 // release declares jit and yes otherwise. On a mismatch the unit is
 // stopped and proven gone (endMisplaced, through removeRootfsUnitFiles), a
@@ -853,7 +912,7 @@ func rootfsMountFailure(out string) (string, bool) {
 // says so: a generation or worker (perStart) answers statusGenUnproven, as
 // abandonGen does, so the client knows the unit may live. ok is false when
 // it answered.
-func (s *Server) rootfsPlaced(ctx context.Context, w http.ResponseWriter, host, unit string, jit, perStart bool, remove func(extra ...string) error) (inv string, ok bool) {
+func (s *Server) rootfsPlaced(ctx context.Context, w http.ResponseWriter, host, slice, unit string, jit, perStart bool, remove func(extra ...string) error) (inv string, ok bool) {
 	var m map[string]string
 	end := func(msg string) (string, bool) {
 		if err := s.endMisplaced(ctx, unit, m["ControlGroup"], remove); err != nil {
@@ -874,7 +933,6 @@ func (s *Server) rootfsPlaced(ctx context.Context, w http.ResponseWriter, host, 
 		return end("show: " + err.Error())
 	}
 	m = parseShow(out)
-	slice := SliceName(host)
 	own := "/" + parentSlices + "/" + slice + "/" + unit
 	if cg := m["ControlGroup"]; cg != "" && cg != own || cg == "" && m["Slice"] != slice {
 		return end("not serving " + unit + ": its control group is " + strconv.Quote(cg) + " in slice " + strconv.Quote(m["Slice"]) + ", not " + own)
@@ -913,31 +971,39 @@ func (s *Server) endMisplaced(ctx context.Context, unit, cg string, remove func(
 // 11 fix E6; a start passes its own, a removal takes one with
 // tryHoldRootfsUnit). Otherwise every file stays, for the sweep, and the
 // refusal is returned.
+//
+// The proof's slice is the copy's. A worker unit may run in a slice of its
+// own instead (process sizes, spec §6.3), so its group there is one more
+// group to find empty (workerUnitGroups), whatever the setting says now
+// (spec §6.5): the kernel half of a worker's proof never rests on the
+// copy-slice path alone, which is absent for a capped worker.
 func (s *Server) removeRootfsUnitFiles(ctx context.Context, hold *rootfsUnitHold, host, unit string, files func(), extra ...string) error {
 	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeadlineControl+s.waitBudget())
 	defer cancel()
 	wctx, wcancel := context.WithTimeout(qctx, s.waitBudget())
 	defer wcancel()
-	return s.removeRootfsUnitFilesWith(qctx, wctx, hold, SliceName(host), unit, 50*time.Millisecond, files, extra...)
+	return s.removeRootfsUnitFilesWith(qctx, wctx, hold, SliceName(host), unit, 50*time.Millisecond, files, append(workerUnitGroups(unit), extra...)...)
 }
 
 // removeRootfsUnitFilesOnce is removeRootfsUnitFiles with a single look
 // and no wait (the leftover sweep's shape): for a start that failed before
 // it asked systemd to start the unit (task 11 fix W1). Its callers are
 // the two start paths, before their systemctl start; the guard
-// (rootfs_removal_guard_test.go) holds them to that.
+// (rootfs_removal_guard_test.go) holds them to that. A worker unit's group
+// in its own slice is looked at too, as removeRootfsUnitFiles does.
 func (s *Server) removeRootfsUnitFilesOnce(ctx context.Context, hold *rootfsUnitHold, host, unit string, files func(), extra ...string) error {
 	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeadlineControl)
 	defer cancel()
 	wctx, wcancel := context.WithTimeout(qctx, time.Millisecond)
 	defer wcancel()
-	return s.removeRootfsUnitFilesWith(qctx, wctx, hold, SliceName(host), unit, time.Millisecond, files, extra...)
+	return s.removeRootfsUnitFilesWith(qctx, wctx, hold, SliceName(host), unit, time.Millisecond, files, append(workerUnitGroups(unit), extra...)...)
 }
 
 // removeRootfsUnitFilesWith is removeRootfsUnitFiles with its contexts,
 // slice and poll given: the sweeps call it with the slice a unit name
 // gives and, for the leftover sweep, a single look. Nothing is removed
-// without the unit's hold.
+// without the unit's hold. Every caller passes a worker unit's group in
+// its own slice in extra (workerUnitGroups; spec §6.5).
 func (s *Server) removeRootfsUnitFilesWith(query, wait context.Context, hold *rootfsUnitHold, slice, unit string, every time.Duration, files func(), extra ...string) error {
 	if !s.holdsRootfsUnit(hold, unit) {
 		err := errRootfsUnitNotHeld(unit)
@@ -1127,7 +1193,9 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 	deadline := time.Now().Add(s.cmdStartWait())
 	for {
 		if inv := s.showValue(ctx, "InvocationID", unit); inv != "" && inv != before {
-			if _, ok := s.rootfsPlaced(ctx, w, req.host, unit, launch.JIT, false, remove); !ok {
+			// A command or session is a one-shot unit: it stays in the
+			// copy's slice whatever its workers' sizes (spec §6.3).
+			if _, ok := s.rootfsPlaced(ctx, w, req.host, SliceName(req.host), unit, launch.JIT, false, remove); !ok {
 				return
 			}
 			s.logf("instance-control: %s: started %s (%s) from %s memory.max=%d", req.host, unit, launch.Process, launch.Version, req.tier.MemoryMax)
@@ -1154,7 +1222,8 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 // unit's jit drop-in. Every role's go only once it is proven gone
 // (removeRootfsUnitFiles); unproven, they stay for the sweep and the
 // answer is statusGenUnproven for a generation, a worker or a kill, 502
-// for the run, cmd or tty unit's plain stop.
+// for the run, cmd or tty unit's plain stop. A proven worker that had a
+// slice of its own has it reverted and stopped (revertStoppedWorkerSlice).
 func (s *Server) stopRootfs(w http.ResponseWriter, r *http.Request, req request) {
 	ctx := r.Context()
 	unit := rootfsUnitOf(req)
@@ -1199,12 +1268,18 @@ func (s *Server) stopRootfs(w http.ResponseWriter, r *http.Request, req request)
 	} else {
 		err = func() error {
 			defer hold.release() // on every path, a panic's included (fix L1)
-			return s.removeRootfsUnitFiles(ctx, hold, req.host, unit, func() {
+			if err := s.removeRootfsUnitFiles(ctx, hold, req.host, unit, func() {
 				if req.gen != 0 {
 					s.resetGenFailed(ctx, unit)
 				}
 				s.removeRootfsFiles(unit)
-			})
+			}); err != nil {
+				return err
+			}
+			// A proven worker's own slice, if it had one, goes with it
+			// (spec §6.6), under the same hold.
+			s.revertStoppedWorkerSlice(ctx, hold, unit)
+			return nil
 		}()
 	}
 	if err != nil {
@@ -1380,6 +1455,9 @@ func (s *Server) handleReadyRootfs(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(BuildHeader, s.Build)
 	}
 	rep, ready := s.ReadyRootfs()
+	// The process sizes capability (spec §6.3), on every answer: what this
+	// control service can do does not depend on the probes.
+	rep.WorkerSlices = true
 	if ready {
 		writeJSON(w, http.StatusOK, rep)
 		return

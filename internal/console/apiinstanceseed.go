@@ -82,6 +82,9 @@ type seedCreate struct {
 // today's create-only write otherwise. Both mark the hostname first
 // (hostsused.go).
 func (s *Server) createSeedRecord(ctx context.Context, c seedCreate, rec provision.Record) error {
+	// The writers ask which door this is: an app with a process size takes
+	// no seeded or imported instance (sizedCreate, PZ-41).
+	ctx = withCreateDoor(ctx, seedCreateDoor(rec))
 	if lifetimesUnit(ctx) {
 		_, err := s.createRecordWithLifetime(ctx, rec, c.lifetime)
 		return err

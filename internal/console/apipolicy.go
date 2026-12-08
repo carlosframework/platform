@@ -80,6 +80,17 @@ const (
 	policySizeValueDefault = "default"
 )
 
+// The audit rows of a process-size repair (#1743;
+// docs/superpowers/plans/2026-12-07-process-sizes-copy.md), each the
+// record's text byte for byte, its {name} words filled by pzFill.
+const (
+	processSizeRepublishedMsg = "republished process sizes {sizes} at revision {revision}: an older console had written the policy without them"             // PZ-28
+	processSizeRemovedMsg     = "removed process sizes {removed} at revision {revision}: the published policy had them, and this console's settings did not" // PZ-38
+	// A repair that removes entries and puts others back, as when the
+	// published policy held another size for a worker.
+	processSizeRemovedRepublishedMsg = "removed process sizes {removed} and republished {sizes} at revision {revision}: the published policy differed from this console's settings" // PZ-60
+)
+
 // policyPutReq is the PUT body. null or absent leaves a field as it is; []
 // clears the allow; "" clears the default size; a size value of "default"
 // removes that host's override.
@@ -118,6 +129,17 @@ type policyReply struct {
 	// every PUT, PS-2-C18 for each instance already too big to deploy
 	// beside itself at the app's copies (fleetOverlapWarnings, #892).
 	Warnings []string `json:"warnings,omitempty"`
+	// The process sizes (#1743, apiprocesssize.go), each left out for an
+	// app that has none. WantedProcessSizes is the console's table, which
+	// every policy write publishes; UndeclaredProcessSizes (GET only) is
+	// its workers that no serving release declares; ProcessSizePublication
+	// is the publication state when it is not published; FirstProcessSize
+	// (the process-size door only) is on the first 200 since the
+	// deployment's console floor was confirmed, and on no reply after it.
+	WantedProcessSizes     map[string]string           `json:"wanted_process_sizes,omitempty"`
+	UndeclaredProcessSizes []string                    `json:"undeclared_process_sizes,omitempty"`
+	ProcessSizePublication *processSizePublicationView `json:"process_size_publication,omitempty"`
+	FirstProcessSize       bool                        `json:"first_process_size,omitempty"`
 }
 
 // policyLock is the app's policy mutex, the store's (Store.AppPolicyLock), so
@@ -214,6 +236,12 @@ type policyBaseRead struct {
 	cur    string
 	bucket *apppolicy.Policy
 	wire   []byte
+	// bucketAhead: a read without commit chose the bucket's record (bucket,
+	// wire, etag) where a read with commit adopts it into the table, and
+	// did not persist it: the bucket is ahead of the database. The
+	// process-size door refuses then (ruling F3), and the next re-sign
+	// adopts it.
+	bucketAhead bool
 }
 
 func (s *Server) readPolicyBase(ctx context.Context, acct *Account, app string, h policyHolding, commit bool) (policyBaseRead, error) {
@@ -245,15 +273,27 @@ func (s *Server) readPolicyBase(ctx context.Context, acct *Account, app string, 
 	if b != nil {
 		bucketRev = b.Revision
 	}
+	bucketAhead := false
 	adopt := func() error {
 		if !commit {
+			bucketAhead = true
 			return nil
 		}
-		if err := s.store.AdoptAppPolicyContext(ctx, acct.ID, app, b.Revision, wire, etag); err != nil {
+		// A record that carries process sizes marks the app tracked in the
+		// adoption's own write (ruling F2); one that carries none is
+		// adopted exactly as before.
+		sized := len(b.ProcessSizes) > 0 && !s.processSizesIgnored()
+		record := s.store.AdoptAppPolicyContext
+		if sized {
+			record = func(ctx context.Context, accountID int64, app string, rev uint64, wire []byte, etag string) error {
+				return s.store.AdoptSizedAppPolicyContext(ctx, accountID, app, rev, wire, etag, s.now())
+			}
+		}
+		if err := record(ctx, acct.ID, app, b.Revision, wire, etag); err != nil {
 			return &policyRefusal{http.StatusServiceUnavailable, policyRecordFailedMsg, err}
 		}
 		row = AppPolicyRow{AccountID: acct.ID, Sqid: acct.Sqid, App: app, Revision: max(recorded, b.Revision),
-			Wire: wire, SyncedETag: etag}
+			Wire: wire, SyncedETag: etag, ProcessSizesTracked: row.ProcessSizesTracked || sized}
 		return nil
 	}
 	// durable is false when the base chosen is not represented in the
@@ -337,7 +377,7 @@ func (s *Server) readPolicyBase(ctx context.Context, acct *Account, app string, 
 		s.markPolicyTouched(key, h.n)
 	}
 	return policyBaseRead{base: base, etag: etag, next: max(recorded, bucketRev) + 1, row: row, cur: cur,
-		bucket: b, wire: wire}, nil
+		bucket: b, wire: wire, bucketAhead: bucketAhead}, nil
 }
 
 // samePolicyPayload reports whether two signed records carry the same
@@ -420,8 +460,16 @@ func (s *Server) policyRefuse(w http.ResponseWriter, acct *Account, app string, 
 // handleAPIPolicyGet answers the policy a write would build on now (the
 // recorded content, {v:1} for an absent or unusable object, {v:1} for another
 // incarnation's policy under claims), the bucket's ETag, and the overrides
-// whose instance is gone or was recreated. It records nothing and takes no
-// lease. An expired record is shown as stored; its signed_at says when.
+// whose instance is gone or was recreated. It records no policy and takes
+// no lease. An expired record is shown as stored; its signed_at says when.
+//
+// For an app with process sizes it also stores what it saw of their
+// publication (processSizeObserveRead, #1743): a drop is found by a read
+// while another console holds the writer lease. It only detects: it never
+// settles a state and never marks a row synced (ruling F1). It reads the
+// stored state before the bucket and writes by compare-and-set on it, so a
+// read that a writer overtook changes nothing and answers the writer's
+// state.
 func (s *Server) handleAPIPolicyGet(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.apiSystemRoller(w, r); !ok {
 		return
@@ -436,15 +484,32 @@ func (s *Server) handleAPIPolicyGet(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), doorKeyPublishBudget)
 	defer cancel()
-	base, etag, _, _, err := s.policyBase(ctx, acct, app, s.policyReadHolding(), false)
+	seen, err := s.processSizeSeenBefore(ctx, acct, app)
+	if err != nil {
+		jsonError(w, http.StatusServiceUnavailable, policyReadFailedMsg)
+		return
+	}
+	read, err := s.readPolicyBase(ctx, acct, app, s.policyReadHolding(), false)
 	if err != nil {
 		s.policyRefuse(w, acct, app, err)
 		return
 	}
-	w.Header().Set("ETag", etag)
-	writeJSON(w, http.StatusOK, policyReply{Policy: base, ETag: etag, NotChecked: []string{},
+	s.processSizeObserveRead(ctx, acct, app, seen, read)
+	base, etag := read.base, read.etag
+	reply := policyReply{Policy: base, ETag: etag, NotChecked: []string{},
 		Stale: s.staleOverrides(ctx, acct, app, base), EgressConflicts: policyEgressConflicts(base, s.egressConflicts()),
-		Warnings: s.fleetOverlapWarnings(ctx, acct, app, base)})
+		Warnings: s.fleetOverlapWarnings(ctx, acct, app, base)}
+	if seen.tracked {
+		// An untracked app reads neither size table (ruling F2): its reply
+		// is the one it was before #1743. A tracked app's reply carries its
+		// publication state, or the GET refuses (Review C R3 P2-2).
+		if err := s.policyProcessSizeView(ctx, acct, app, &reply, true); err != nil {
+			jsonError(w, http.StatusServiceUnavailable, policyReadFailedMsg)
+			return
+		}
+	}
+	w.Header().Set("ETag", etag)
+	writeJSON(w, http.StatusOK, reply)
 }
 
 // policyEgressConflicts is p's allowed addresses that are in the report's
@@ -529,7 +594,7 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	old, etag, next, _, cur, err := s.policyBaseFor(ctx, acct, app, hold, true)
+	old, etag, next, row, cur, err := s.policyBaseFor(ctx, acct, app, hold, true)
 	if s.policyAfterBase != nil {
 		s.policyAfterBase(acct.Sqid, app)
 	}
@@ -604,7 +669,7 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	}
 	err = s.appMutation(ctx, acct, app, policyAuditAction, func(ctx context.Context) error {
 		ran = true
-		reply, announce, refusal = s.writePolicy(ctx, acct, app, addr, hold, pol, next, etag, detail)
+		reply, announce, refusal = s.writePolicy(ctx, acct, app, addr, hold, pol, next, etag, detail, row.ProcessSizesTracked)
 		if refusal != nil {
 			return errRefused
 		}
@@ -638,22 +703,56 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 
 // writePolicy is the write itself, inside the app mutation: the holding
 // check, the mandatory audit, the check before signing, the signing, the
-// record, and the publication. A refusal says what the caller answers.
-// announce is publishPolicy's: the caller moves the app-policy token once
-// its own mutation has settled.
+// record, and the publication. marked is the app's process-sizes marker
+// as the base read found it (AppPolicyRow.ProcessSizesTracked). A refusal
+// says what the caller answers. announce is publishPolicy's: the caller
+// moves the app-policy token once its own mutation has settled.
 func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr string, hold policyHolding,
-	p apppolicy.Policy, next uint64, etag, detail string) (reply policyReply, announce bool, refusal *doorRefusal) {
-	life, lifeErr := s.store.AppLife(acct.ID, app)
-	if lifeErr != nil || life != nil && life.DemoID != "" && (p.Demo == nil || p.Demo.ID != life.DemoID || p.Demo.Lifetime != life.Lifetime || p.Demo.ExpiresAt != life.ExpiresAt) {
-		return policyReply{}, false, &doorRefusal{Status: http.StatusForbidden, Msg: demoCopy["DEMO-POLICY"]}
-	}
-	if p.Demo != nil && (life == nil || life.DemoID != p.Demo.ID || !life.Temporary()) {
-		return policyReply{}, false, &doorRefusal{Status: http.StatusForbidden, Msg: demo.ErrPolicy.Error()}
+	p apppolicy.Policy, next uint64, etag, detail string, marked bool) (reply policyReply, announce bool, refusal *doorRefusal) {
+	if ref := s.policyDemoRefusal(acct, app, p); ref != nil {
+		return policyReply{}, false, ref
 	}
 	_, done, ref := s.policyAttempt(ctx, hold)
 	done()
 	if ref != nil {
 		return policyReply{}, false, ref
+	}
+	// Every policy write of a tracked app publishes the process sizes the
+	// console's table holds (#1743, spec §6.2). An untracked app is
+	// written exactly as before: tracked is false, and nothing below reads
+	// or writes either size table.
+	sizes, lifetime, tracked, err := s.writePolicyProcessSizes(ctx, acct, app, p.ProcessSizes, marked)
+	if err != nil {
+		s.policyLogf("console: app policy %s/%s: process sizes: %v", acct.Sqid, app, err)
+		return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
+	}
+	// The table is the authority: what the base carried and the table
+	// lacks goes, and what the table holds is put back. What goes is a
+	// removal (spec §6.2): it is audited here, before the signature as this
+	// door's own row is, and recorded in the state with the revision. A
+	// wanted entry the base lacks is put back: a repair (Review D P2-1),
+	// audited before the signature too (PZ-28, ruling C16) and recorded as
+	// a drop the revision repairs.
+	var removed, restored []string
+	if tracked {
+		_, removed = psDiff(sizes, p.ProcessSizes)
+		restored = processSizesRestored(sizes, p.ProcessSizes, sizes, etag != "" && p.Revision != 0)
+	}
+	if !maps.Equal(p.ProcessSizes, sizes) {
+		s.policyLogf("console: app policy %s/%s: process sizes %v -> %v, the console's settings", acct.Sqid, app, p.ProcessSizes, sizes)
+	}
+	p.ProcessSizes = sizes
+	if len(removed) > 0 {
+		if err := s.auditRequired(ctx, acct, app, addr, processSizeRemovedDetail(removed, next)); err != nil {
+			s.policyLogf("console: app policy %s/%s: audit: %v", acct.Sqid, app, err)
+			return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyAuditFailedMsg}
+		}
+	}
+	if len(restored) > 0 {
+		if err := s.auditRequired(ctx, acct, app, addr, processSizeRepairDetail(psEvent{Missing: restored}, sizes, next)); err != nil {
+			s.policyLogf("console: app policy %s/%s: audit: %v", acct.Sqid, app, err)
+			return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyAuditFailedMsg}
+		}
 	}
 	if err := s.auditRequired(ctx, acct, app, addr, detail); err != nil {
 		s.policyLogf("console: app policy %s/%s: audit: %v", acct.Sqid, app, err)
@@ -670,13 +769,30 @@ func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr strin
 		s.policyLogf("console: app policy %s/%s: sign: %v", acct.Sqid, app, err)
 		return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
 	}
-	if err := s.store.RecordAppPolicyContext(ctx, acct.ID, app, next, wire); err != nil {
+	if tracked {
+		// The revision and the publication state in one transaction. The
+		// audit row is the one written above, before the signature.
+		err = s.recordPolicyTracked(ctx, acct, app, policyRecording{lifetime: lifetime, rev: next, wire: wire,
+			absent: etag == "", wantedEmpty: len(sizes) == 0, extra: removed, missing: restored}, s.now())
+	} else {
+		err = s.store.RecordAppPolicyContext(ctx, acct.ID, app, next, wire)
+	}
+	if err != nil {
 		s.policyLogf("console: app policy %s/%s: record revision %d: %v", acct.Sqid, app, next, err)
 		return policyReply{}, false, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
 	}
 	// The content this holding builds on is now the table's.
 	s.markPolicyTouched(acct.Sqid+"/"+app, hold.n)
 	newETag, announce, ref := s.publishPolicy(ctx, acct, app, hold, wire, next, etag)
+	if tracked {
+		// The one definition of published: the synced mark, then the state.
+		// A failed mark is logged there and leaves the state owed.
+		_, _ = s.confirmPublished(ctx, acct, app, lifetime, next, newETag, refusalErr(ref))
+		if ref != nil {
+			return policyReply{}, announce, ref
+		}
+		return policyReply{Policy: p, ETag: newETag}, announce, nil
+	}
 	if ref != nil {
 		return policyReply{}, announce, ref
 	}
@@ -686,6 +802,48 @@ func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr strin
 		s.policyLogf("console: app policy %s/%s: mark revision %d published: %v", acct.Sqid, app, next, err)
 	}
 	return policyReply{Policy: p, ETag: newETag}, announce, nil
+}
+
+// writePolicyProcessSizes is the process sizes a policy write publishes,
+// given the ones the policy it builds on carries (base) and the app's
+// marker as the base read found it (marked): for a tracked app
+// (processSizesTracked, ruling F2) the console's table, with the app's
+// lifetime, and tracked true, so the write moves the publication state.
+// A tracked app fails closed: a table or state that cannot be read
+// refuses the write before it audits, signs or records anything (the
+// state is read here for that alone; recordPolicyTracked reads it again
+// for its compare-and-set). An untracked app carries base, which holds no
+// size, and reads neither table: it is written exactly as before #1743.
+//
+// A console that ignores process sizes (processSizesIgnored: host claims,
+// or a gated store) carries base unchanged, as its re-sign does: it reads
+// no table, writes no state and audits nothing, so rows left from before
+// claims were armed are neither published nor stripped.
+func (s *Server) writePolicyProcessSizes(ctx context.Context, acct *Account, app string, base map[string]string, marked bool) (sizes map[string]string, lifetime string, tracked bool, err error) {
+	if !s.processSizesTracked(marked, base) {
+		return base, "", false, nil
+	}
+	sizes, lifetime, err = s.policyProcessSizes(ctx, acct, app)
+	if err != nil || lifetime == "" {
+		return sizes, "", false, err
+	}
+	if _, err := s.store.ProcessSizePublication(ctx, lifetime); err != nil {
+		return nil, "", false, fmt.Errorf("publication state: %w", err)
+	}
+	return sizes, lifetime, true, nil
+}
+
+// policyDemoRefusal is the write's demo rule: a demo app's policy is its
+// demo's and nothing else, and no other app's policy names a demo.
+func (s *Server) policyDemoRefusal(acct *Account, app string, p apppolicy.Policy) *doorRefusal {
+	life, lifeErr := s.store.AppLife(acct.ID, app)
+	if lifeErr != nil || life != nil && life.DemoID != "" && (p.Demo == nil || p.Demo.ID != life.DemoID || p.Demo.Lifetime != life.Lifetime || p.Demo.ExpiresAt != life.ExpiresAt) {
+		return &doorRefusal{Status: http.StatusForbidden, Msg: demoCopy["DEMO-POLICY"]}
+	}
+	if p.Demo != nil && (life == nil || life.DemoID != p.Demo.ID || !life.Temporary()) {
+		return &doorRefusal{Status: http.StatusForbidden, Msg: demo.ErrPolicy.Error()}
+	}
+	return nil
 }
 
 // publishPolicy writes the recorded bytes, compare-and-swap on etag, each
@@ -783,12 +941,14 @@ const policyResignAction = "app-policy-resign"
 var errPolicyResignLost = errors.New("console: app policies: the writer lease was lost")
 
 // policyCandidate is one app the re-sign pass reads. discovered is a
-// listed key with no row: it stays in policyDiscovered until a pass
-// processes it.
+// work-list entry with no row (policyDiscovered): it stays there until a
+// pass processes it, and gen is the generation the pass took, the only one
+// its cleanup may remove.
 type policyCandidate struct {
 	acct       *Account
 	app        string
 	discovered bool
+	gen        uint64
 }
 
 // resignAppPolicies re-signs every live app policy with a fresh SignedAt, as
@@ -820,14 +980,34 @@ type policyCandidate struct {
 // state costs one Get per live policy per pass and no listing (spec §3a).
 // A listed policy with no row is kept as a candidate across passes until one
 // processes it: a failed read or adoption is retried by the next pass, never
-// by another listing.
+// by another listing. Each entry of that work list carries the generation
+// of its latest enqueue, and the pass removes one only while it is still
+// the generation the pass took (Paul's ruling B, Review C/D R4): a PZ-59
+// refusal that queues the app again while the pass works on it survives
+// the pass, so once the door has refused, a later pass adopts the revision
+// the bucket holds without another request. A new console process lists
+// on its first pass (policyListedN starts at no holding), which is how the
+// in-memory list is recovered after a restart.
 //
 // Nothing is signed without the writer lease (ruling 10): with candidates
 // the pass takes one holding, and every app's signing and publication is
 // bound to it through policyAttempt, so a holding lost part way through
 // stops the pass and nothing more is read or written (Astra plan R3-1).
+//
+// Before anything else the pass meets the process sizes' first-use
+// obligation (#1743, spec §6.8; ensureProcessSizesConsoleFloor): it needs
+// no signing key, no candidate and no lease, so a floor put that failed at
+// the door is finished here whatever was cleared or purged since. Once the
+// obligation is confirmed, or when there is none, that is one local read.
 func (s *Server) resignAppPolicies(ctx context.Context) {
-	if len(s.cfg.Key) == 0 || s.cfg.Releases == nil {
+	if s.cfg.Releases == nil {
+		return
+	}
+	if _, err := s.ensureProcessSizesConsoleFloor(ctx); err != nil {
+		s.policyLogf("console: process sizes: the console floor: %v", err)
+		jobFailed(ctx, fmt.Errorf("process sizes: the console floor: %w", err))
+	}
+	if len(s.cfg.Key) == 0 {
 		return
 	}
 	cands, err := s.policyResignCandidates(ctx)
@@ -858,8 +1038,11 @@ func (s *Server) resignAppPolicies(ctx context.Context) {
 		if c.discovered {
 			// Processed: adopted into the table, found absent, or left
 			// alone as unverifiable. The row, or the next listing, carries
-			// it from here.
-			s.forgetDiscoveredPolicy(c.acct.Sqid, c.app)
+			// it from here, unless the app was queued again meanwhile.
+			if s.policyBeforeForget != nil {
+				s.policyBeforeForget(c.acct.Sqid, c.app)
+			}
+			s.forgetDiscoveredPolicy(c.acct.Sqid, c.app, c.gen)
 		}
 	}
 }
@@ -897,10 +1080,7 @@ func (s *Server) policyResignCandidates(ctx context.Context) ([]policyCandidate,
 					continue
 				}
 				if !seen[sqid+"/"+app] {
-					if s.policyDiscovered == nil {
-						s.policyDiscovered = map[[2]string]bool{}
-					}
-					s.policyDiscovered[[2]string{sqid, app}] = true
+					s.queueDiscoveredPolicyLocked(sqid, app)
 				}
 			}
 			s.policyStateMu.Unlock()
@@ -908,13 +1088,14 @@ func (s *Server) policyResignCandidates(ctx context.Context) ([]policyCandidate,
 	}
 	// Every listed key with no row, from this listing or an earlier one not
 	// yet processed.
+	// The generation each entry has now is the one this pass takes.
 	s.policyStateMu.Lock()
-	discovered := slices.Collect(maps.Keys(s.policyDiscovered))
+	discovered := maps.Clone(s.policyDiscovered)
 	s.policyStateMu.Unlock()
-	for _, k := range discovered {
-		sqid, app := k[0], k[1]
+	for _, k := range slices.Collect(maps.Keys(discovered)) {
+		sqid, app, gen := k[0], k[1], discovered[k]
 		if seen[sqid+"/"+app] {
-			s.forgetDiscoveredPolicy(sqid, app) // a row carries it now
+			s.forgetDiscoveredPolicy(sqid, app, gen) // a row carries it now
 			continue
 		}
 		acct, err := s.store.AccountBySqid(sqid)
@@ -924,10 +1105,10 @@ func (s *Server) policyResignCandidates(ctx context.Context) ([]policyCandidate,
 		}
 		if acct == nil {
 			s.policyLogf("console: app policy %s/%s: no such account; skipped (the purge sweep owns it)", sqid, app)
-			s.forgetDiscoveredPolicy(sqid, app)
+			s.forgetDiscoveredPolicy(sqid, app, gen)
 			continue
 		}
-		out = append(out, policyCandidate{acct: acct, app: app, discovered: true})
+		out = append(out, policyCandidate{acct: acct, app: app, discovered: true, gen: gen})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].acct.Sqid != out[j].acct.Sqid {
@@ -938,10 +1119,40 @@ func (s *Server) policyResignCandidates(ctx context.Context) ([]policyCandidate,
 	return out, nil
 }
 
-// forgetDiscoveredPolicy drops a listed key from policyDiscovered.
-func (s *Server) forgetDiscoveredPolicy(sqid, app string) {
+// queueDiscoveredPolicy adds {sqid, app} to policyDiscovered, the pass's
+// candidates with no row, as a listing would: for the process-size door,
+// which has seen a verified bucket record the database has not adopted
+// (PZ-59) that a pass which listed earlier in this holding would never
+// see (Review D R3 P1, Paul's ruling A). In memory only: the refusal
+// writes nothing durable. A key a row carries by the next pass is dropped
+// there.
+func (s *Server) queueDiscoveredPolicy(sqid, app string) {
 	s.policyStateMu.Lock()
-	delete(s.policyDiscovered, [2]string{sqid, app})
+	s.queueDiscoveredPolicyLocked(sqid, app)
+	s.policyStateMu.Unlock()
+}
+
+// queueDiscoveredPolicyLocked is queueDiscoveredPolicy under policyStateMu.
+// Every enqueue takes a fresh generation, an app already queued included,
+// so a pass that took the older one leaves this one (Paul's ruling B).
+func (s *Server) queueDiscoveredPolicyLocked(sqid, app string) {
+	if s.policyDiscovered == nil {
+		s.policyDiscovered = map[[2]string]uint64{}
+	}
+	s.policyDiscoveredGen++
+	s.policyDiscovered[[2]string{sqid, app}] = s.policyDiscoveredGen
+}
+
+// forgetDiscoveredPolicy drops {sqid, app} from policyDiscovered if its
+// entry is still generation gen, the one the caller took; a newer enqueue
+// stays for the next pass. Under the lock every enqueue takes, so the
+// check and the removal are one step.
+func (s *Server) forgetDiscoveredPolicy(sqid, app string, gen uint64) {
+	k := [2]string{sqid, app}
+	s.policyStateMu.Lock()
+	if s.policyDiscovered[k] == gen {
+		delete(s.policyDiscovered, k)
+	}
 	s.policyStateMu.Unlock()
 }
 
@@ -1002,14 +1213,31 @@ func (s *Server) resignAppPolicy(ctx context.Context, acct *Account, app string,
 
 // resignAppPolicyLocked is the re-sign itself: the base read, then the
 // recorded content signed again at its recorded revision, recorded, and
-// published replace-only on the ETag just read. announce reports a repair
-// (the bucket held other bytes than the record) whose write may have
-// landed; an ordinary re-sign keeps the content and never announces.
+// published replace-only on the ETag just read. announce reports a write
+// that changed what boxes read, or may have: a repair (the bucket held other
+// bytes than the record) or a process-size republish at the next revision,
+// whose write may have landed. An ordinary re-sign keeps the content and
+// never announces. The caller moves the app-policy token (#1357) once its
+// mutation has settled.
+//
+// An app with process sizes (in the console's table, its publication state
+// or its recorded policy) is re-asserted on the way (#1743, spec §6.2;
+// processsizeresign.go): what the read saw goes through the publication
+// states, and the pass does what they ask. psMarkAbsent is the absent
+// branch below, unchanged. psRepublishRecorded is the same-revision path
+// below, with the repair stored before it publishes and confirmPublished
+// after. psRepublishNext signs the table's set at the next revision
+// (republishProcessSizes). Every other app takes the path it always took:
+// two local reads decide that, and no bucket call and no write is added.
 func (s *Server) resignAppPolicyLocked(ctx context.Context, acct *Account, app string, hold policyHolding) (announce bool, err error) {
 	r, err := s.readPolicyBase(ctx, acct, app, hold, true)
 	if s.policyAfterBase != nil {
 		s.policyAfterBase(acct.Sqid, app)
 	}
+	if err != nil {
+		return announce, err
+	}
+	sizes, err := s.resignProcessSizeObservation(ctx, acct, app, r)
 	if err != nil {
 		return announce, err
 	}
@@ -1049,8 +1277,26 @@ func (s *Server) resignAppPolicyLocked(ctx context.Context, acct *Account, app s
 		s.policyLogf("console: app policy %s/%s: the bucket held revision %d, not the recorded %d; publishing the recorded one",
 			acct.Sqid, app, held, row.Revision)
 	}
+	if sizes.has(psRepublishNext) {
+		return s.republishProcessSizes(ctx, acct, app, hold, r, p, sizes)
+	}
 	rev := row.Revision
 	p.Revision, p.SignedAt = rev, time.Now().UTC()
+	if sizes.has(psRepublishRecorded) {
+		// The bucket lacks what the recorded revision carries: publishing
+		// it again is a repair, stored as begun before it is published.
+		if err := s.resignRepairStarted(ctx, sizes.lifetime, rev); err != nil {
+			return announce, err
+		}
+	}
+	// unpublished is the publication's outcome for a tracked app: the
+	// state stays as it is (psPublishFailed) until a publication is
+	// confirmed.
+	unpublished := func(why error) {
+		if sizes.tracked {
+			_, _ = s.confirmPublished(ctx, acct, app, sizes.lifetime, rev, "", why)
+		}
+	}
 
 	_, done, ref := s.policyAttempt(ctx, hold)
 	if ref != nil {
@@ -1081,18 +1327,45 @@ func (s *Server) resignAppPolicyLocked(ctx context.Context, acct *Account, app s
 		// A write that outlived its holding is never reported published;
 		// the row stays pending.
 		s.policyLogf("console: app policy %s/%s: re-sign revision %d: the writer holding ended during the write", acct.Sqid, app, rev)
+		unpublished(errPolicyResignLost)
 		return announce, errPolicyResignLost
 	case errors.Is(err, release.ErrCASConflict) || errors.Is(err, os.ErrNotExist):
 		s.policyLogf("console: app policy %s/%s: the object changed since it was read; not re-signing it in this pass", acct.Sqid, app)
+		unpublished(err)
 		return announce, nil
 	case err != nil:
+		unpublished(err)
 		return announce, fmt.Errorf("publish re-signed revision %d: %w", rev, err)
+	}
+	if sizes.tracked {
+		// psPublished carries the table's set. A recorded revision that
+		// lacks it, published again because nothing verified was there to
+		// compare (an object that does not verify: no event), is not
+		// published in the state's sense: the state stays as it is
+		// (psPublishFailed) and the row unmarked, so the next pass, over an
+		// object that now verifies, repairs it (branch review R1, Fable
+		// P2-1).
+		if missing, extra := psDiff(sizes.wanted, p.ProcessSizes); len(missing)+len(extra) > 0 {
+			unpublished(errResignLacksProcessSizes)
+			return announce, nil
+		}
+		// The one definition of published: the synced mark, then the
+		// state. A failed mark is this app's failure, as it is below.
+		if _, err := s.confirmPublished(ctx, acct, app, sizes.lifetime, rev, newETag, nil); err != nil {
+			return announce, fmt.Errorf("mark re-signed revision %d published: %w", rev, err)
+		}
+		return announce, nil
 	}
 	if err := s.store.SyncedAppPolicyContext(ctx, acct.ID, app, rev, newETag); err != nil {
 		return announce, fmt.Errorf("mark re-signed revision %d published: %w", rev, err)
 	}
 	return announce, nil
 }
+
+// errResignLacksProcessSizes is the outcome confirmPublished is given for
+// a re-signed revision that does not carry the table's process sizes: it
+// applies psPublishFailed. It is never shown.
+var errResignLacksProcessSizes = errors.New("console: the re-signed revision lacks the table's process sizes")
 
 // policyOtherIncarnation reports whether, under claims, the recorded policy
 // belongs to another incarnation of the app than cur.

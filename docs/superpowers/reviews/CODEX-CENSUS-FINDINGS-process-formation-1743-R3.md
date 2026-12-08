@@ -1,0 +1,5 @@
+**APPROVE `Server.trackStart` (`accepted-legacy`).** Request fields supply diagnostic labels. The tracker covers the handler through its return and passes the original request to it. [startsinflight.go, lines 176–189](/home/paulca/.cache/platform-1743-rr/internal/instancectl/startsinflight.go:176)
+
+**APPROVE `internal/instancectl` envelope.** The tracker caps retained ended-start labels at 64 and prunes them as sweeps exit. The start counter still forces a sweep failure when an overlapping start’s label was dropped. These changes add no root read or execution authority. [Retention, lines 55–83](/home/paulca/.cache/platform-1743-rr/internal/instancectl/startsinflight.go:55) · [Pruning, lines 113–129](/home/paulca/.cache/platform-1743-rr/internal/instancectl/startsinflight.go:113) · [Counter check, lines 161–171](/home/paulca/.cache/platform-1743-rr/internal/instancectl/startsinflight.go:161) · [Failure recording, lines 198–209](/home/paulca/.cache/platform-1743-rr/internal/instancectl/startsinflight.go:198)
+
+CENSUS VERDICT: APPROVE ALL

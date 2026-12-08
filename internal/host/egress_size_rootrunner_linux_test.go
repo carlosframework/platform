@@ -36,7 +36,7 @@ func TestEgressSurvivesALiveSizeRootRunner(t *testing.T) {
 	}
 
 	// Widen, then narrow: 10.0.5.21 was allowed and is revoked.
-	if err := b.reg.SetPolicy(b.host, "10.0.5.20 10.0.5.21", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.20 10.0.5.21", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.client.Egress(ctx, b.host); err != nil {
@@ -48,7 +48,7 @@ func TestEgressSurvivesALiveSizeRootRunner(t *testing.T) {
 			t.Fatalf("widen: %s not reachable 2 s after POST /egress", a)
 		}
 	}
-	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.client.Egress(ctx, b.host); err != nil {

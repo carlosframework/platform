@@ -140,6 +140,7 @@ func newRootfsBox(t *testing.T, sh *rootfsShared) *rootfsBox {
 		ExeRoot:        sh.exe,
 		OptDir:         sh.opt,
 		DropInDir:      sh.dropins,
+		ControlDir:     filepath.Join(filepath.Dir(sh.cgroup), "system.control"),
 		ResolvConf:     sh.resolv,
 		HostApp: func(host string) (string, string, error) {
 			if host != rootfsHost {

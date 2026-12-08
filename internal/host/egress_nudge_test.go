@@ -277,7 +277,7 @@ func TestEgressNudgeWatchesTheSnapshotFingerprint(t *testing.T) {
 	wantNudged(t, "first tick, no policy", c.take())
 
 	fp0, snap0 := fingerprints()
-	if err := reg.SetPolicy("shop-a.example.com", "10.0.5.20", "", "1900000000"); err != nil {
+	if err := reg.SetPolicy("shop-a.example.com", "10.0.5.20", "", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 	fp1, snap1 := fingerprints()
@@ -293,7 +293,7 @@ func TestEgressNudgeWatchesTheSnapshotFingerprint(t *testing.T) {
 	wantNudged(t, "quiet tick", c.take())
 
 	// egress_allow alone.
-	if err := reg.SetPolicy("shop-a.example.com", "10.0.5.21", "", "1900000000"); err != nil {
+	if err := reg.SetPolicy("shop-a.example.com", "10.0.5.21", "", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 	fp2, snap2 := fingerprints()
@@ -305,7 +305,7 @@ func TestEgressNudgeWatchesTheSnapshotFingerprint(t *testing.T) {
 
 	// policy_expires_at alone (a re-sign): the snapshot moves, and the
 	// new expiry reaches root, which may have closed the host as expired.
-	if err := reg.SetPolicy("shop-a.example.com", "10.0.5.21", "", "1900043200"); err != nil {
+	if err := reg.SetPolicy("shop-a.example.com", "10.0.5.21", "", "", "1900043200"); err != nil {
 		t.Fatal(err)
 	}
 	fp3, snap3 := fingerprints()
@@ -318,7 +318,7 @@ func TestEgressNudgeWatchesTheSnapshotFingerprint(t *testing.T) {
 	wantNudged(t, "quiet tick after the re-sign", c.take())
 
 	// The revoke reaches root on the next tick.
-	if err := reg.SetPolicy("shop-a.example.com", "", "", ""); err != nil {
+	if err := reg.SetPolicy("shop-a.example.com", "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	n.tick(ctx, reg)

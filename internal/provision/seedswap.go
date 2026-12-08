@@ -190,6 +190,7 @@ func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cf
 
 	next := importRow(rec, cfg.DataDir, policy)
 	next.EgressAllow, next.Size, next.PolicyExpiresAt = ap.EgressAllow, ap.Size, ap.expiresCol()
+	next.ProcessSizes = ap.ProcessSizes
 	if why := importUngateable(rec, next, cfg.DataDir); why != "" {
 		log.Printf("provision: %s: not swapping for import %s: %s", rec.Host, rec.Seed.ID, why)
 		return

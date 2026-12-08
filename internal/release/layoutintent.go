@@ -445,3 +445,19 @@ const StatelessReplicasFloor = "v0.35.0"
 // policy that names one, so the console allows a fleet size only while it
 // and every box that can host the app are at it.
 const FleetSizesFloor = "v0.43.0"
+
+// ProcessSizesFloor is the first release that runs a sized worker in a
+// slice of its own (#1743, spec 2026-12-06-process-formation-design.md
+// §6.8). A box below it ignores the policy's process sizes and starts the
+// worker in the copy's slice, so the console allows the first process size
+// only while it and every box that can host the app are at it, and refuses
+// a platform publication below it while any app has one. It is also the
+// release the permanent console floor names (consolefloor.go).
+//
+// It is the release that first carries #1743. v0.52.0 to v0.55.0 were cut
+// without it, so that is v0.56.0; if another release is cut before #1743
+// merges, re-pin this to the one that carries it.
+// TestProcessSizesFloorIsPinned pins it, and
+// TestProcessSizesFloorTagCarriesTheFloor fails once its tag exists without
+// the commit that added it.
+const ProcessSizesFloor = "v0.56.0"

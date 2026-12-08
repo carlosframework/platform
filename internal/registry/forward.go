@@ -126,7 +126,7 @@ var forwardShape = map[string]string{
 	"Backing": "forbidden", "Unit": "forbidden", "Platform": "forbidden",
 	"Seed": "forbidden", "Args": "forbidden", "IdleSeconds": "forbidden",
 	"MaxRunSeconds": "forbidden", "Steering": "forbidden", "UpdateSettings": "forbidden",
-	"EgressAllow": "forbidden", "Size": "forbidden", "PolicyExpiresAt": "forbidden",
+	"EgressAllow": "forbidden", "Size": "forbidden", "PolicyExpiresAt": "forbidden", "ProcessSizes": "forbidden",
 	"BuildState": "forbidden", "Replicas": "forbidden", "Replica": "forbidden",
 	"ClaimIncarnation": "forbidden", "ClaimStamp": "forbidden", "ClaimOwner": "forbidden",
 	"ClaimRowID": "forbidden", "Assigned": "forbidden", "Moved": "forbidden",
@@ -189,6 +189,7 @@ var ForwardForbidden = []ForwardColumn{
 	{"EgressAllow", "egress_allow", "TEXT"},
 	{"Size", "size", "TEXT"},
 	{"PolicyExpiresAt", "policy_expires_at", "TEXT"},
+	{"ProcessSizes", "process_sizes", "TEXT"},
 	{"BuildState", "build_state", "TEXT"},
 	{"Replicas", "replicas", "TEXT"},
 	{"Replica", "replica", "INTEGER"},
@@ -250,6 +251,7 @@ func (t Route) InertForward() bool {
 		t.EgressAllow == "" &&
 		t.Size == "" &&
 		t.PolicyExpiresAt == "" &&
+		t.ProcessSizes == "" &&
 		t.BuildState == "" &&
 		t.Replicas == "" &&
 		!t.Replica &&

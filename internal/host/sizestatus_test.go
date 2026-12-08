@@ -23,6 +23,9 @@ import (
 // records every NoteSize.
 type fakeSizeStater struct {
 	states map[string]activator.SizeState
+	// shared holds "<host>/<worker>" for each worker that runs shared, in
+	// its copy's slice, while its row names a size for it (WorkerShared).
+	shared map[string]bool
 
 	mu    sync.Mutex
 	noted []string
@@ -31,6 +34,10 @@ type fakeSizeStater struct {
 func (f *fakeSizeStater) SizeState(host string) (activator.SizeState, bool) {
 	st, ok := f.states[host]
 	return st, ok
+}
+
+func (f *fakeSizeStater) WorkerShared(host, worker string) bool {
+	return f.shared[host+"/"+worker]
 }
 
 func (f *fakeSizeStater) NoteSize(host string) {

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -492,13 +493,23 @@ func (b *ExecBackend) killFailedRootfsGen(ctx context.Context, rt registry.Route
 }
 
 // unitEvents is the cgroup evidence for unit of rt: its cgroup.events
-// under the host slice, which is every unit's proof; and for a rootfs
-// unit also the group systemd reports for it, when that is anywhere else.
-// Root refuses a rootfs unit its post-start check finds outside the host
-// slice (instancectl's rootfsPlaced) and stops it there. If that stop is
-// not proven (a 502 "termination unproven"), the unit's processes are in
-// the group systemd reports, and the host-slice path names no cgroup at
-// all, which reads as empty. A binary row's proof is unchanged.
+// under the host slice, which is every unit's proof; for a rootfs worker
+// unit also its group in that worker's own slice; and for a rootfs unit
+// also the group systemd reports for it, when that is anywhere else.
+//
+// A capped worker runs in a sibling of the copy's slice (process sizes,
+// spec §6.3). Its proof reads both paths every time, the copy's and the
+// canonical worker-slice path built from the unit's own decoded ID and
+// name, whatever the setting says and whatever slice a handle recorded
+// (spec §6.5, C3): a worker re-adopted after an agent restart, or one
+// still running after its size was cleared, is in its own slice, and the
+// copy-slice path alone would read it as gone.
+//
+// Root refuses a rootfs unit its post-start check finds outside the slice
+// it asked for (instancectl's rootfsPlaced) and stops it there. If that
+// stop is not proven (a 502 "termination unproven"), the unit's processes
+// are in the group systemd reports, and the expected paths name no cgroup
+// at all, which reads as empty. A binary row's proof is unchanged.
 func (b *ExecBackend) unitEvents(ctx context.Context, rt registry.Route, unit string) (exists, populated bool, err error) {
 	events := b.CgroupEvents
 	if events == nil {
@@ -509,6 +520,25 @@ func (b *ExecBackend) unitEvents(ctx context.Context, rt registry.Route, unit st
 	if err != nil || exists && populated || rt.Runtime != registry.RuntimeRootfsV1 {
 		return exists, populated, err
 	}
+	read := []string{"/carlos.slice/carlos-instances.slice/" + slice + "/" + unit}
+	if esc, name, ok := instancectl.ParseWorkerUnitName(unit); ok {
+		// The decoded ID: joining the escaped one would escape it twice
+		// and name a path that never exists, which reads as empty.
+		iid, ok := instancectl.Unescape(esc)
+		if !ok {
+			return true, true, fmt.Errorf("worker unit %s: its instance id cannot be decoded", unit) // PZ-R32
+		}
+		own := instancectl.WorkerSliceNameOf(iid, name)
+		e, p, err := events(own, unit)
+		if err != nil {
+			return true, true, fmt.Errorf("%s in %s: %w", unit, own, err)
+		}
+		if e && p {
+			return true, true, nil
+		}
+		exists = exists || e
+		read = append(read, "/carlos.slice/carlos-instances.slice/"+own+"/"+unit)
+	}
 	controlGroup := b.ControlGroup
 	if controlGroup == nil {
 		controlGroup = systemctlControlGroup
@@ -517,8 +547,8 @@ func (b *ExecBackend) unitEvents(ctx context.Context, rt registry.Route, unit st
 	if err != nil {
 		return true, true, fmt.Errorf("control group of %s: %w", unit, err)
 	}
-	if cg == "" || cg == "/carlos.slice/carlos-instances.slice/"+slice+"/"+unit {
-		// Released by systemd (it removes an empty group), or the path
+	if cg == "" || slices.Contains(read, cg) {
+		// Released by systemd (it removes an empty group), or a path
 		// already read.
 		return exists, populated, nil
 	}

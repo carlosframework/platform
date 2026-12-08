@@ -1001,7 +1001,7 @@ func newEgressPreClaimBoxWith(t *testing.T, o egressBoxOptions) *egressBox {
 		t.Fatal(err)
 	}
 	if !o.noPolicy {
-		if err := reg.SetPolicy(host, "10.0.5.20", "", egressExpiry()); err != nil {
+		if err := reg.SetPolicy(host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 			t.Fatal(err)
 		}
 	}

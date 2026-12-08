@@ -36,9 +36,10 @@ func storeWriteCredentialsOn(getenv func(string) string) (bool, error) {
 }
 
 // logConsoleCapabilities names what this console build knows, at boot. It
-// is also what keeps release.ConsoleStoreWritersCapability in the binary's
-// bytes, which is how an adopting box tells this build from one that
-// predates store writers (release/consolefloor.go).
+// is also what keeps release.ConsoleStoreWritersCapability and
+// release.ConsoleProcessSizesCapability in the binary's bytes, which is how
+// an adopting box tells this build from one that predates store writers or
+// process sizes (release/consolefloor.go).
 func logConsoleCapabilities() {
-	log.Printf("console: capabilities: %s", release.ConsoleStoreWritersCapability)
+	log.Printf("console: capabilities: %s %s", release.ConsoleStoreWritersCapability, release.ConsoleProcessSizesCapability)
 }

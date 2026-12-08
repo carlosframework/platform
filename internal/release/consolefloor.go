@@ -13,6 +13,13 @@
 // The floor object is a deployment-bucket record any region host can
 // write. A forged one only makes boxes refuse console builds from before
 // the floor: a refusal, never an admission.
+//
+// Process sizes have a floor of the same kind (#1743, spec
+// 2026-12-06-process-formation-design.md §6.8, Paul's ruling 7): once a
+// deployment has set a process size, no box points a console build from
+// before process sizes live. Such a console re-signs an app's policy
+// without the sizes. Its key is created after the first successful set and
+// nothing deletes it, so the floor outlives every size being cleared.
 package release
 
 import (
@@ -42,6 +49,15 @@ const (
 	// first write-credential mint, before any writer exists. It is never
 	// deleted: once a deployment has had a writer, the floor stays.
 	ConsoleStoreWritersFloorKey = "control/console-floors/store-writers.json"
+	// ConsoleProcessSizesCapability is in the bytes of every console build
+	// that knows process sizes (#1743), kept there as the store-writers one
+	// is. No console build from before them carries it.
+	ConsoleProcessSizesCapability = "carlos-console-capability:process-sizes.v1"
+	// ConsoleProcessSizesFloorKey is written, create-only, by the console
+	// after the deployment's first successful process size. It is never
+	// deleted and this package has no function that would: the floor is
+	// permanent, whatever is cleared or purged afterwards.
+	ConsoleProcessSizesFloorKey = "control/console-floors/process-sizes.json"
 	// consoleFloorScanChunk is the scanner's read size.
 	consoleFloorScanChunk = 1 << 20
 )
@@ -63,49 +79,91 @@ func PutConsoleStoreWritersFloor(ctx context.Context, s Store, now time.Time) er
 	return nil
 }
 
+// PutConsoleProcessSizesFloor records the process sizes floor. A floor
+// already there is kept as it is and counts as success: another console
+// put it. Create-only, and there is no function that deletes it.
+func PutConsoleProcessSizesFloor(ctx context.Context, s Store, now time.Time) error {
+	body, err := json.Marshal(struct {
+		Schema     int       `json:"schema"`
+		Capability string    `json:"capability"`
+		At         time.Time `json:"at"`
+	}{1, ConsoleProcessSizesCapability, now.UTC()})
+	if err != nil {
+		return err
+	}
+	if _, err := s.Put(ctx, ConsoleProcessSizesFloorKey, append(body, '\n'), ""); err != nil && !errors.Is(err, ErrCASConflict) {
+		return fmt.Errorf("release: record the process sizes console floor: %w", err)
+	}
+	return nil
+}
+
+// ConsoleProcessSizesFloorExists reports whether the permanent process
+// sizes floor key exists, by the same one-key listing the box's admission
+// makes (consoleFloorExists), never reading its body. The console's
+// publication judge asks it when its own database holds no first-use
+// obligation: a database restored from before the first set does not
+// lift the floor the bucket still records (branch review R1). Root never
+// calls it.
+func ConsoleProcessSizesFloorExists(ctx context.Context, s Store) (bool, error) {
+	return consoleFloorExists(ctx, s, ConsoleProcessSizesFloorKey)
+}
+
+// consoleProcessSizesFloorRefusal (PZ-33) takes the floor's key and
+// ProcessSizesFloor.
+const consoleProcessSizesFloorRefusal = "this console build predates process sizes, and this deployment has set one (%s), so it cannot run here. promote a console build of %s or later" // PZ-33
+
 // consoleFloorRefusal is why the staged build at path, whose Go program is
-// program, may not be pointed live: "" when it may. An error (the floor or
+// program, may not be pointed live: "" when it may. An error (a floor or
 // the build could not be read) refuses for this pass; the next asks again.
+//
+// Two rules, each a floor key and the capability a build must carry while
+// that key exists: store writers, then process sizes. A build is refused
+// by the first rule it fails.
 func consoleFloorRefusal(ctx context.Context, s Store, path, program string) (string, error) {
 	if program != ConsoleProgram {
 		return "", nil
 	}
-	present, err := consoleFloorExists(ctx, s)
-	if err != nil {
-		return "", fmt.Errorf("read %s: %w", ConsoleStoreWritersFloorKey, err)
+	for _, rule := range []struct{ key, capability, refusal string }{
+		{ConsoleStoreWritersFloorKey, ConsoleStoreWritersCapability, "this console build predates write credentials, and this deployment has had a store writer (" +
+			ConsoleStoreWritersFloorKey + "), so it would leave writers behind. Promote a console build that knows store writers"},
+		{ConsoleProcessSizesFloorKey, ConsoleProcessSizesCapability, fmt.Sprintf(consoleProcessSizesFloorRefusal, ConsoleProcessSizesFloorKey, ProcessSizesFloor)},
+	} {
+		present, err := consoleFloorExists(ctx, s, rule.key)
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", rule.key, err)
+		}
+		if !present {
+			continue
+		}
+		has, err := fileContains(path, []byte(rule.capability))
+		if err != nil {
+			return "", err
+		}
+		if !has {
+			return rule.refusal, nil
+		}
 	}
-	if !present {
-		return "", nil
-	}
-	has, err := fileContains(path, []byte(ConsoleStoreWritersCapability))
-	if err != nil {
-		return "", err
-	}
-	if has {
-		return "", nil
-	}
-	return "this console build predates write credentials, and this deployment has had a store writer (" +
-		ConsoleStoreWritersFloorKey + "), so it would leave writers behind. Promote a console build that knows store writers", nil
+	return "", nil
 }
 
-// consoleFloorExists reports whether the floor object exists, without
+// consoleFloorExists reports whether the floor object at key exists, without
 // reading its body: any region host can write that key, so its size is not
 // root's to trust (Astra code round 1). A one-key bounded listing whose
 // prefix is the key itself answers it, because the key sorts before any
 // longer key that starts with it. A store with no bounded listing degrades
 // to List, as PageLister's other callers do.
-func consoleFloorExists(ctx context.Context, s Store) (bool, error) {
+func consoleFloorExists(ctx context.Context, s Store, key string) (bool, error) {
 	var keys []string
 	var err error
 	if pl, ok := s.(PageLister); ok {
-		keys, err = pl.ListPage(ctx, ConsoleStoreWritersFloorKey, "", 1)
+		keys, err = pl.ListPage(ctx, key, "", 1)
 	} else {
-		keys, err = s.List(ctx, ConsoleStoreWritersFloorKey)
+		keys, err = s.List(ctx, key)
 	}
 	if err != nil {
 		return false, err
 	}
-	return slices.Contains(keys, ConsoleStoreWritersFloorKey), nil
+	return slices.Contains(keys, key), nil
 }
 
 // fileContains reports whether the file at path holds needle, reading it in
@@ -165,7 +223,7 @@ func (e *ConsoleFloorError) Is(target error) bool { return target == ErrConsoleF
 // their Go program, and only for the console, the floor's key and the
 // marker. nil admits; a *ConsoleFloorError refuses.
 //
-// The rule is consoleFloorRefusal's, unchanged: the floor's existence is a
+// The rules are consoleFloorRefusal's: each floor's existence is a
 // one-key bounded listing and its body is never read.
 func admitConsoleFloor(ctx context.Context, s Store, optDir, host, acct, ver, app string) error {
 	path := VersionPath(optDir, acct, ver, app)

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/layout"
@@ -407,11 +408,56 @@ func fenceAsWith(svc *activator.Service) func(ctx context.Context, host string, 
 	}
 }
 
-// hostSliceCgroup is the absolute cgroup directory of a nested host's
-// systemd slice under cgroupRoot (the cgroup v2 mount): every role and
-// generation unit of the host runs in it.
-func hostSliceCgroup(cgroupRoot, host string) string {
-	return filepath.Join(cgroupRoot, filepath.FromSlash(path.Dir(instancectl.RunUnitControlGroup(host))))
+// hostSliceCgroups is the absolute cgroup directory of every slice of a
+// nested host's copy under cgroupRoot (the cgroup v2 mount). The first is
+// the copy's own systemd slice, which every role and generation unit of
+// the host runs in; the rest are its capped workers' slices physically
+// present (instancectl.HostSlices), whatever the process-size setting
+// says now (process sizes spec §6.5). An absent parent slice is the copy's
+// slice alone; any other listing error is returned, so a caller never
+// reads an unlistable tree as a copy with no workers.
+func hostSliceCgroups(cgroupRoot, host string) ([]string, error) {
+	all, err := instancectl.HostSlices(cgroupRoot, host)
+	if err != nil {
+		return nil, fmt.Errorf("%s: could not list its slices: %w", host, err) // PZ-R22
+	}
+	parent := filepath.Dir(filepath.Join(cgroupRoot, filepath.FromSlash(path.Dir(instancectl.RunUnitControlGroup(host)))))
+	dirs := make([]string, 0, len(all))
+	for _, slice := range all {
+		dirs = append(dirs, filepath.Join(parent, slice))
+	}
+	return dirs, nil
+}
+
+// hostProcsEverySlice is the offline move's count of the processes left
+// for host on this box: its flat exec cgroup under execRoot and its
+// copy's own slice (cgroup.HostProcs), plus each of its worker slices
+// (cgroup.SliceProcs). A source box reports stopped on zero, so a capped
+// worker still running in its own slice counts, and a slice that cannot
+// be listed or read is an error, never zero.
+//
+// The slices are listed once. Zero grants nothing on its own: the flip
+// and the park also need the fence installed and Service.Quiesced, and
+// the agent admits no worker start once the fence is in, and is not
+// quiesced until any start it had admitted has ended and is proven gone
+// (the fence at activator's hostSlicesEvents).
+func hostProcsEverySlice(execRoot, cgroupRoot, host string) (int, error) {
+	dirs, err := hostSliceCgroups(cgroupRoot, host)
+	if err != nil {
+		return 0, err
+	}
+	n, err := cgroup.HostProcs(execRoot, host, dirs[0])
+	if err != nil {
+		return 0, err
+	}
+	for _, dir := range dirs[1:] {
+		m, err := cgroup.SliceProcs(dir)
+		if err != nil {
+			return 0, err
+		}
+		n += m
+	}
+	return n, nil
 }
 
 // offlineRound is the moves pass's round for a record with an offline move,

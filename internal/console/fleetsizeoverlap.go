@@ -232,7 +232,7 @@ func policyClearedOverrideChecks(old, next apppolicy.Policy, req policyPutReq) [
 // with v's destination gate) must pass fleetOverlapRefusal at its
 // effective size: the larger of its size under the recorded policy base
 // and under the published policy, from the one readPolicyBase read
-// appFleetSizeOf already made for ctx's memo (appPolicyReadOf), so a size
+// appFleetSizeAnswerOf already made for ctx's memo (appPolicyReadOf), so a size
 // recorded but not yet published counts at once. An app whose policies
 // name no fleet size reads nothing more. A read that fails is 503
 // copiesUnread.
@@ -298,7 +298,7 @@ func (s *Server) copiesPublishedPolicy(ctx context.Context, acct *Account, app s
 	return &p, nil
 }
 
-// appPolicyReadOf is app's appFleetSizeOf answer with the recorded and
+// appPolicyReadOf is app's appFleetSizeAnswerOf answer with the recorded and
 // published policies it was judged from (appFleetSizeAnswerOf), from ctx's
 // policy memo (added when ctx has none): one readPolicyBase per memo. No
 // overlap door's memo is seeded (withAppPolicyPublished is the replica
@@ -368,7 +368,7 @@ func (s *Server) placementTargetCheck(ctx context.Context, acct *Account, app, r
 // read is returned for appTargetRefusal. A box
 // read that fails or is incomplete, and a placement, copies (not a
 // retry's) or pending-operation read that fails, is 503 sizeUnreadMsg; a
-// policy read that fails is appFleetSizeOf's refusal.
+// policy read that fails is appFleetSizeAnswerOf's refusal.
 func (s *Server) appTargetOverlapRefusal(ctx context.Context, acct *Account, app, region string, recs []provision.Record) (*doorRefusal, *sizeBoxRead, string) {
 	fleet, placed := registry.FleetPlacement(region)
 	if !placed {

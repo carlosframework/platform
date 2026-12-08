@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -207,7 +208,7 @@ func TestClientSizeMapsRefusalsToErrSizeRefused(t *testing.T) {
 	ok := sizeCtl("MemoryMax=536870912\nCPUQuotaPerSecUSec=2s\nCPUWeight=100\nIOWeight=100\n")
 	_, c := newClient(t, ok)
 	rb, err := c.Size(ctx, sizeHost, "large")
-	if want := (SizeReadBack{SliceMemoryMax: 536870912, CPUQuotaPercent: 200, CPUWeight: 100, IOWeight: 100}); err != nil || rb != want {
+	if want := (SizeReadBack{SliceMemoryMax: 536870912, CPUQuotaPercent: 200, CPUWeight: 100, IOWeight: 100}); err != nil || !reflect.DeepEqual(rb, want) {
 		t.Fatalf("Size = %+v, %v; want %+v", rb, err, want)
 	}
 	if want := "set-property --runtime " + sizeSlice + " CPUWeight=100 CPUQuota=200% IOWeight=100\n" + sizeReadBack; ok.joined() != want {

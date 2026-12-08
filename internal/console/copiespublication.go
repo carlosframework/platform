@@ -226,8 +226,9 @@ func (s *Server) copiesRecordRefusal(ctx context.Context, acct *Account, rec pro
 }
 
 // copiesCreateCheck is every create door's admission (copiesCreateChecked),
-// plus the FleetSizesFloor barrier for an app with a fleet size created on
-// a fleet (#892 S2 P3, R11, review round 1): replicaFloorMu
+// plus the floor barrier for an app with a fleet-size requirement (web's
+// fleet size or any process size, appFleetSizeAnswer.required) created on
+// a fleet (#892 S2 P3, R11, review round 1; #1743): replicaFloorMu
 // (lockFleetSizes) is taken after the caller's app, hostname and name
 // locks, the barrier runs over the target fleet's boxes under it, and on
 // success the returned unlock keeps it held until the caller has written
@@ -243,10 +244,11 @@ func (s *Server) copiesCreateCheck(ctx context.Context, rec *provision.Record) (
 	ctx = withAppPolicyMemo(ctx)
 	acct := &Account{ID: admitted.account, Sqid: rec.Account}
 	unlock = noop
-	_, sized, ref := s.appFleetSizeOf(ctx, acct, rec.App)
+	need, ref := s.appFleetRequirement(ctx, acct, rec.App)
 	if ref != nil {
 		return noop, &statelessSelectionError{ref}
 	}
+	sized := need.required()
 	if _, toFleet := registry.FleetPlacement(rec.Region); sized && toFleet {
 		unlock = s.lockFleetSizes()
 	}
@@ -272,6 +274,13 @@ func (s *Server) copiesCreateCheckHolding(ctx context.Context, rec *provision.Re
 	unlockFloor, err := s.copiesCreateCheck(ctx, rec)
 	if err != nil {
 		return err
+	}
+	// An app with a process size (#1743, sizedCreate), under the same hold
+	// as the serving judgement that follows. A host-claim console refuses
+	// the process-size door, so its table is empty and this reads one row.
+	if ref := s.sizedCreateRecord(ctx, rec); ref != nil {
+		unlockFloor()
+		return &statelessSelectionError{ref}
 	}
 	unlockCreate := *hold
 	*hold = func() { unlockFloor(); unlockCreate() }
@@ -445,6 +454,12 @@ func (s *Server) finishCopiesClaimCreate(w http.ResponseWriter, q *claimCreateRe
 		return false
 	}
 	if ref := s.copiesRecordRefusal(ctx, acct, rec, true); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return false
+	}
+	// The registered body is not changed here, so this only refuses: a
+	// host-claim console labels nothing for a process size (sizedCreate).
+	if ref := s.sizedCreate(ctx, acct, app, &rec, ""); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return false
 	}

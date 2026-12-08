@@ -79,6 +79,20 @@ type RootfsControl interface {
 
 var _ RootfsControl = (*instancectl.Client)(nil)
 
+// WorkerSliceControl is the process sizes half of the rootfs channel
+// (#1743, spec §6.3): the capability a control service advertises, and the
+// worker start that carries a size. It is apart from RootfsControl, as
+// SizeControl is from GenControl, so a Control without it (a fake, an
+// older client) is still a RootfsControl; one that lacks it has no worker
+// slices, and a worker with a size starts in the copy's slice (pre-flight
+// C5).
+type WorkerSliceControl interface {
+	RootfsWorkerSlices(ctx context.Context) (bool, error)
+	StartRootfsWorkerSized(ctx context.Context, host, name string, memoryMax, workerMemoryMax int64, img instancectl.StagedImage) (instancectl.StartResponse, error)
+}
+
+var _ WorkerSliceControl = (*instancectl.Client)(nil)
+
 // TTYControl is the session half of the instance-control channel (rootfs
 // apps Plan 6, PF-6): the tty unit's start, with or without the serving
 // build named, and its long-poll, on a binary row (TTY, TTYExe,

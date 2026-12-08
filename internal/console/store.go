@@ -778,6 +778,10 @@ func (s *Store) migrateFeatures() error {
 		// The interactive session policy (interactivepolicy.go), keyed by
 		// apps.lifetime, for the same reason.
 		s.migrateInteractivePolicies,
+		// Process sizes, their publication state and the deployment's
+		// first-use obligation (processsizes_store.go). The first two are
+		// keyed by apps.lifetime too.
+		s.migrateProcessSizes,
 		// Its passkey approvals (sessionapprovals.go), for the same reason.
 		s.migrateSessionApprovals,
 		// Platform grants, pending customer mints and customer links

@@ -19,7 +19,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
-	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -394,7 +393,7 @@ func armOffline(cfg *moveCfg, dataDir string, reg *registry.Registry, svc *activ
 		}
 		execRoot := eb.Cgroups.Root()
 		cfg.Procs = func(host string) (int, error) {
-			return cgroup.HostProcs(execRoot, host, hostSliceCgroup(cgRoot, host))
+			return hostProcsEverySlice(execRoot, cgRoot, host)
 		}
 	}
 	if raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY")); raw != "" {

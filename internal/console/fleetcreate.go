@@ -90,12 +90,26 @@ func (s *Server) fleetCreateApplies(v fleetView, verr error, rec provision.Recor
 // FleetBoxAt). A new record has no data, so it is not FleetBoxMoved: an
 // empty first start is right for it.
 func (s *Server) fleetCreateLabel(ctx context.Context, reg consoleRegistry, fleet string, v fleetView, verr error, rec *provision.Record, head *channelHead, headErr error) *doorRefusal {
+	return s.fleetCreateLabelIn(ctx, reg, fleet, v, verr, rec, head, headErr, v.Boxes, msgFleetCreateUnplaceable)
+}
+
+// fleetCreateLabelIn is fleetCreateLabel choosing among boxes, the active
+// boxes of fleet the caller admits: all of the view's for D1, and the one
+// box of a one-box fleet for a create of an app with a process size
+// (sizedCreate, #1743), which D1 does not decide. Everything else is the
+// same decision: the box is marked labelled, the record's label time is
+// stamped, and the movable, sidecar and label-floor checks run.
+// unplaceable words a record the platform cannot place, from its host and
+// C46's reason: C42 for D1, and PZ-58 for the sized create, whose fleet
+// has one box.
+func (s *Server) fleetCreateLabelIn(ctx context.Context, reg consoleRegistry, fleet string, v fleetView, verr error, rec *provision.Record, head *channelHead, headErr error, boxes []fleetBoxView, unplaceable func(host, reason string) string) *doorRefusal {
+	v.Boxes = boxes
 	unavailable := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetCreateUnavailable(fleet)}
 	tag := fmt.Sprintf("console: api instances create %s/%s/%s: fleet %s", rec.Account, rec.App, rec.Host, fleet)
 	// A system unit is never placed on one box. movable refuses it too
 	// (M2 review P1); this answers first, before the manifest is read.
 	if rec.Unit != "" {
-		return &doorRefusal{Status: http.StatusConflict, Msg: msgFleetCreateUnplaceable(rec.Host, unmovableReasonText["unit"])}
+		return &doorRefusal{Status: http.StatusConflict, Msg: unplaceable(rec.Host, unmovableReasonText["unit"])}
 	}
 	if headErr != nil {
 		log.Printf("%s: selected release cannot be read (%v); refused", tag, headErr)
@@ -117,7 +131,7 @@ func (s *Server) fleetCreateLabel(ctx context.Context, reg consoleRegistry, flee
 		ok = movable(*rec, m)
 	}
 	if !ok {
-		return &doorRefusal{Status: http.StatusConflict, Msg: msgFleetCreateUnplaceable(rec.Host, unmovableReasonText[unmovableReason(*rec)])}
+		return &doorRefusal{Status: http.StatusConflict, Msg: unplaceable(rec.Host, unmovableReasonText[unmovableReason(*rec)])}
 	}
 	switch {
 	case verr != nil || !v.Complete:

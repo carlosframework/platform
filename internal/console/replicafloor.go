@@ -50,6 +50,14 @@ import (
 // under the mutex it already holds. Whole order: account, app (lockApp),
 // the app's name lock, fleetFloorMu, replicaFloorMu, regionalMu.
 //
+// Process sizes (#1743, spec §6.8, Paul's ruling 7) are judged under the
+// same mutex, but not by use: once the deployment has set a process size
+// (the first-use obligation exists, confirmed or not) every system
+// publication below release.ProcessSizesFloor is refused (PZ-49), on every
+// channel, and clearing every size does not lift it. The process-size door
+// holds replicaFloorMu from its ProcessSizesFloor barrier through the
+// write that records the obligation.
+//
 // The box itself has no backstop (R16): a manual root downgrade on a box
 // with copies is not prevented, and the docs say so.
 
@@ -62,6 +70,14 @@ const copiesChannelBelow = "this deployment is on %s in its %s channel, below %s
 
 // consoleFleetSizesFloorRefusal (PS-2-C15) takes the floor.
 const consoleFleetSizesFloorRefusal = "sizes from 4g up are in use, so the platform cannot move below %s. set those apps and instances to xlarge or smaller first"
+
+// consoleProcessSizesFloorRefusal (PZ-18) takes the floor.
+const consoleProcessSizesFloorRefusal = "process sizes are in use, so the platform cannot move below %s. clear every process size first. making apps smaller does not help" // PZ-18
+
+// consoleProcessSizesPermanentRefusal (PZ-49) is the refusal once the
+// deployment's first-use obligation exists: the floor is permanent, so the
+// line names nothing to clear. pzFill fills its {floor}.
+const consoleProcessSizesPermanentRefusal = "this console refuses to publish a platform release older than {floor}: the deployment once set a process size, and clearing every process size does not lift this permanent floor" // PZ-49
 
 // copiesNoBaseline (SR-4-C61; R13).
 const copiesNoBaseline = "every instance needs one successful deploy of a stateless release before it can run more than one copy. deploy once, then set copies"
@@ -104,12 +120,15 @@ type replicaFloorHooks struct {
 // that does not parse, while copies are in use (replicaAppsInUse) on an
 // app whose fleet has a box that follows channel (B1, #511 final wave
 // item 7). A channel no box of such a fleet follows reaches no copy, so
-// it neither blocks nor is blocked here. A target at or above the floor,
-// and a pointer that already names target (nothing moves), pass without
-// reading anything. Copies live only on fleets, so a console with no fleet
-// passes too. Anything that cannot be read refuses, a relevant box whose
-// channel is unknown among them: the console cannot tell whether the move
-// strands a copy.
+// it neither blocks nor is blocked here. A target at or above the floor
+// passes without reading anything, and a pointer that already names target
+// (nothing moves) passes after the permanent process-sizes floor is read
+// (the local obligation, then the bucket key when there is none); a target
+// below only the process-sizes floor passes on the console's own tables
+// and that key when the deployment has never set a process size. Copies live
+// only on fleets, so a console with no fleet passes too. Anything that
+// cannot be read refuses, a relevant box whose channel is unknown among
+// them: the console cannot tell whether the move strands a copy.
 //
 // Every read here bypasses the request's write memo (withoutReqMemo,
 // #511 final wave item 6): the judgment under replicaFloorMu binds, so it
@@ -119,9 +138,62 @@ type replicaFloorHooks struct {
 // same way: a target below release.FleetSizesFloor is refused (PS-2-C15)
 // while an app uses a fleet size (fleetSizeAppsInUse) on a fleet with a
 // box that follows channel.
+//
+// The process-sizes floor (#1743, spec §6.8, ruling 7) is judged first and
+// differently: it is permanent. A target at or above
+// release.ProcessSizesFloor skips it, with no read. A target below it is
+// refused (PZ-49) on every channel once the first-use obligation exists
+// in the console's database, or, with none there, once the bucket's
+// permanent floor key does: a one-key listing of
+// release.ConsoleProcessSizesFloorKey (processSizesFloorOwed), so a
+// database restored from before the first set does not lift the floor
+// (branch review R1). A listing that fails refuses too, even on a
+// deployment that never set a size: after a restore, local absence cannot
+// tell the two apart. The refusal holds whatever sizes remain and
+// whichever boxes follow the channel, the console host's included, and
+// whether or not the pointer already names target (Review D P1-1: a
+// channel left below the floor is not republished there). With no
+// obligation and no key, sizes in the table still refuse as the
+// fleet-sizes arm does (PZ-18; processSizeAppsInUse: a table a writer
+// filled without the obligation).
 func (s *Server) replicaFloorJudge(ctx context.Context, channel string, cur *release.SystemPointer, target string) error {
-	if (atReplicaFloor(target) && atFleetSizesFloor(target)) || (cur != nil && cur.Current.Version == target) {
+	if atReplicaFloor(target) && atFleetSizesFloor(target) && atProcessSizesFloor(target) {
 		return nil
+	}
+	// The permanent floor, before any fleet or bucket read and before the
+	// same-version shortcut: a deployment that has ever set a process size
+	// moves no channel below it, and signs no fresh pointer for a channel
+	// that was already below it when the first size was set.
+	if !atProcessSizesFloor(target) {
+		owed, err := s.processSizesFloorOwed(ctx)
+		if err != nil {
+			return fmt.Errorf("process sizes floor: %w", err)
+		}
+		if owed {
+			return replicaFloorError{msg: pzFill(consoleProcessSizesPermanentRefusal, "{floor}", release.ProcessSizesFloor)}
+		}
+	}
+	// Nothing moves: with the permanent floor judged, a pointer that already
+	// names target strands no copy the current release does not.
+	if cur != nil && cur.Current.Version == target {
+		return nil
+	}
+	// A target that is only below the process-sizes floor, on a deployment
+	// with no obligation, no floor key and no process size, passes on the
+	// console's own tables and the one-key listing above, with no fleet
+	// read: the publication of a release from before process sizes is as it
+	// was until the first one is set, plus that listing.
+	if atReplicaFloor(target) && atFleetSizesFloor(target) {
+		if s.store == nil {
+			return nil
+		}
+		sized, err := s.store.ProcessSizeApps(ctx)
+		if err != nil {
+			return fmt.Errorf("process sizes floor: cannot read the process size inventory: %w", err)
+		}
+		if len(sized) == 0 {
+			return nil
+		}
 	}
 	_, fleets, err := s.systemFleets()
 	if err != nil {
@@ -170,6 +242,17 @@ func (s *Server) replicaFloorJudge(ctx context.Context, channel string, cur *rel
 			return err
 		} else if hit {
 			return replicaFloorError{msg: fmt.Sprintf(consoleFleetSizesFloorRefusal, release.FleetSizesFloor)}
+		}
+	}
+	if !atProcessSizesFloor(target) {
+		apps, err := s.processSizeAppsInUse(ctx, fleets)
+		if err != nil {
+			return fmt.Errorf("process sizes floor: cannot read the process size inventory: %w", err)
+		}
+		if hit, err := follows(apps, "process sizes floor"); err != nil {
+			return err
+		} else if hit {
+			return replicaFloorError{msg: fmt.Sprintf(consoleProcessSizesFloorRefusal, release.ProcessSizesFloor)}
 		}
 	}
 	return nil
@@ -410,10 +493,14 @@ func (s *Server) lockReplicaFloor() func() {
 // floor is the release the channels must be at: StatelessReplicasFloor
 // for the copies door, as above; FleetSizesFloor for a fleet size (#892
 // S2 P3), whose boxes are every possible destination of every record of
-// the app (fleetSizesPolicyBarrier).
+// the app (fleetSizesPolicyBarrier); ProcessSizesFloor for a process size
+// (#1743, spec §6.8), over the same boxes, refusing with PZ-12.
 func (s *Server) replicaPolicyBarrier(ctx context.Context, acct *Account, app string, floor string) *doorRefusal {
-	if floor == release.FleetSizesFloor {
+	switch floor {
+	case release.FleetSizesFloor:
 		return s.fleetSizesPolicyBarrier(ctx, acct, app)
+	case release.ProcessSizesFloor:
+		return s.fleetFloorPolicyBarrier(ctx, acct, app, floor, fmt.Sprintf(processSizeFloorMsg, floor))
 	}
 	unread := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
 	if s.store == nil {

@@ -252,7 +252,7 @@ func egressRevokeToEmpty(t *testing.T, parentAllow, rewrite bool) {
 
 	// Revoke: the agent clears the column (SetPolicy, ruling C2) and
 	// nudges root.
-	if err := b.reg.SetPolicy(b.host, "", "", ""); err != nil {
+	if err := b.reg.SetPolicy(b.host, "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	before := b.runInvocation(t)
@@ -262,7 +262,7 @@ func egressRevokeToEmpty(t *testing.T, parentAllow, rewrite bool) {
 	b.closed(t, "revoke", c, target, before, restarted, egressRevokeDeadline(restarted))
 
 	// Regrant, so the failing revoke below has an allow to remove.
-	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	before = b.runInvocation(t)
@@ -278,7 +278,7 @@ func egressRevokeToEmpty(t *testing.T, parentAllow, rewrite bool) {
 	b.wantAllowed(t, "regrant")
 
 	// A revoke whose write fails: nothing is written, nothing restarts.
-	if err := b.reg.SetPolicy(b.host, "", "", ""); err != nil {
+	if err := b.reg.SetPolicy(b.host, "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	b.ctl.armed.Store(true)
@@ -319,7 +319,7 @@ func egressRevokeNarrowed(t *testing.T, rewrite bool) {
 		egressParentAllow(t, "fd00:5::20/128")
 		egressRewriteParent(t, "fd00:5::20/128")
 	}
-	if err := b.reg.SetPolicy(b.host, "10.0.5.20 10.0.5.21", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.20 10.0.5.21", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.client.Egress(ctx, b.host); err != nil {
@@ -331,7 +331,7 @@ func egressRevokeNarrowed(t *testing.T, rewrite bool) {
 			t.Fatalf("widen: %s not reachable 2 s after POST /egress", a)
 		}
 	}
-	if err := b.reg.SetPolicy(b.host, "10.0.5.21", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.21", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	before := b.runInvocation(t)
@@ -436,7 +436,7 @@ func plan14EgressClaimSetup(t *testing.T, host, dir string, uid, gid int) (targe
 	if err := reg.Upsert(egressNestedRow(data, host)); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetPolicy(host, "10.0.5.20", "", egressExpiry()); err != nil {
+	if err := reg.SetPolicy(host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	egressMustCtl(t, "set-property", "--runtime", slice, "IPAddressAllow=", "IPAddressAllow=10.0.5.20/32")
@@ -552,7 +552,7 @@ func (w *egressUnderClaimsWitness) prepare(t *testing.T) {
 		reg.Close()
 		t.Fatal(err)
 	}
-	if err := reg.SetPolicy(w.host, "10.0.5.20", "", egressExpiry()); err != nil {
+	if err := reg.SetPolicy(w.host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 		reg.Close()
 		t.Fatal(err)
 	}
@@ -770,7 +770,7 @@ func TestRootEgressIsolation(t *testing.T) {
 
 	// Each refusal was the fence. B, granted through the production path,
 	// reaches the address within 2 s of POST /egress returning.
-	if err := b.reg.SetPolicy(other.host, "10.0.5.20", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(other.host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.client.Egress(ctx, other.host); err != nil {
@@ -979,7 +979,7 @@ func egressGrantNotLiveDiag(t *testing.T, b *egressBox, other, third egressOther
 		cc := egressTenantClient(filepath.Join(provision.InstanceRunDir(third.host), "run.sock"))
 		egressServing(t, thirdUnit, cc)
 		t.Logf("discriminator: app C before its grant reaches 10.0.5.20: %v", egressReach(t, cc, target))
-		if err := b.reg.SetPolicy(third.host, "10.0.5.20", "", egressExpiry()); err != nil {
+		if err := b.reg.SetPolicy(third.host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 			t.Fatal(err)
 		}
 		if err := b.client.Egress(ctx, third.host); err != nil {
@@ -991,7 +991,7 @@ func egressGrantNotLiveDiag(t *testing.T, b *egressBox, other, third egressOther
 	}
 
 	before := b.runInvocation(t)
-	if err := b.reg.SetPolicy(b.host, "", "", ""); err != nil {
+	if err := b.reg.SetPolicy(b.host, "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.client.Egress(ctx, b.host); err != nil {

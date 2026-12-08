@@ -126,7 +126,17 @@ func (c *ClaimRoleRootClient) KindCapability(ctx context.Context, kind string) e
 	return nil
 }
 
+// UnitInputs asks root for route's unit launch inputs. The request carries
+// the row, and root decodes it strictly, so it carries no process sizes
+// (#1743, Review C round 1): they are refused under host claims, so no
+// claim host starts a worker in its own slice, but a policy recorded
+// before claims were armed keeps its process_sizes, a gated console
+// re-signs it unchanged, and the row keeps the column. route is this
+// call's own copy; clearing the column on it leaves the caller's row
+// alone, and the field's omitempty then sends the request an older root
+// already reads, byte for byte.
 func (c *ClaimRoleRootClient) UnitInputs(ctx context.Context, route registry.Route) (*hostbox.UnitLaunchInputs, error) {
+	route.ProcessSizes = ""
 	out, err := c.call(ctx, hostbox.RoleLaunchRequest{V: hostbox.RoleLaunchV, Op: hostbox.RoleLaunchInputs, Route: &route})
 	if err != nil {
 		return nil, err

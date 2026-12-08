@@ -958,8 +958,9 @@ func shapeMismatch(existing, want registry.Route) string {
 // sites are safe by construction, not by each one remembering to check.
 //
 // ap is the row's app policy columns (apppolicy_reconcile.go), converged in
-// one SetPolicy when Known. policyMoved reports whether the egress allow or
-// size moved, so the caller can tell cfg.PolicyChanged.
+// one SetPolicy when Known. policyMoved reports whether the egress allow,
+// the size or the process sizes moved, so the caller can tell
+// cfg.PolicyChanged.
 //
 // A failed write is logged where it happens and the remaining columns still
 // converge; the failures come back joined (astra P7-1), so the caller can
@@ -1164,26 +1165,28 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			}
 		}
 	}
-	// The app's signed operator policy (#328, #329): all three columns in
-	// one write, both directions, including down to "". Left alone when the
-	// policy is unknown this pass (Known false, which Reconcile has already
-	// turned into a clear for a row past its own expiry). An expiry-only
-	// change, which every re-sign causes, writes silently.
+	// The app's signed operator policy (#328, #329, #1743): all four columns
+	// in one write, both directions, including down to "". Left alone when
+	// the policy is unknown this pass (Known false, which Reconcile has
+	// already turned into a clear for a row past its own expiry). An
+	// expiry-only change, which every re-sign causes, writes silently. A
+	// process_sizes change alone is a move: the agent's size pass records
+	// it for an awake copy (spec §6.2).
 	if ap.Known {
 		exp := ap.expiresCol()
-		moved := existing.EgressAllow != ap.EgressAllow || existing.Size != ap.Size
+		moved := existing.EgressAllow != ap.EgressAllow || existing.Size != ap.Size || existing.ProcessSizes != ap.ProcessSizes
 		if moved || existing.PolicyExpiresAt != exp {
 			if dryRun {
 				if moved {
-					log.Printf("provision: dry-run: would converge %s policy egress %q -> %q, size %q -> %q",
-						rec.Host, existing.EgressAllow, ap.EgressAllow, existing.Size, ap.Size)
+					log.Printf("provision: dry-run: would converge %s policy egress %q -> %q, size %q -> %q%s",
+						rec.Host, existing.EgressAllow, ap.EgressAllow, existing.Size, ap.Size, processSizesMove(existing.ProcessSizes, ap.ProcessSizes))
 				}
-			} else if err := reg.SetPolicy(rec.Host, ap.EgressAllow, ap.Size, exp); err != nil {
+			} else if err := reg.SetPolicy(rec.Host, ap.EgressAllow, ap.Size, ap.ProcessSizes, exp); err != nil {
 				log.Printf("provision: converge policy on %s: %v", rec.Host, err)
 				errs = append(errs, fmt.Errorf("converge policy on %s: %w", rec.Host, err))
 			} else if moved {
-				log.Printf("provision: converged %s policy egress %q -> %q, size %q -> %q",
-					rec.Host, existing.EgressAllow, ap.EgressAllow, existing.Size, ap.Size)
+				log.Printf("provision: converged %s policy egress %q -> %q, size %q -> %q%s",
+					rec.Host, existing.EgressAllow, ap.EgressAllow, existing.Size, ap.Size, processSizesMove(existing.ProcessSizes, ap.ProcessSizes))
 				policyMoved = true
 			}
 		}
@@ -2213,7 +2216,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			ap = policies.forRow(rec, existing)
 		} else {
 			ap = policies.cols(rec)
-			nr.EgressAllow, nr.Size, nr.PolicyExpiresAt = ap.EgressAllow, ap.Size, ap.expiresCol()
+			ap.stamp(&nr)
 		}
 		// A box that cannot provide this instance's config must not
 		// admit it: it would start without its secrets, and a keyed
@@ -2947,7 +2950,7 @@ func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, 
 	}
 	nr := RouteFor(rec, cfg.DataDir, seed, false, policy)
 	nr.Status, nr.HoldOp = status, op
-	nr.EgressAllow, nr.Size, nr.PolicyExpiresAt = ap.EgressAllow, ap.Size, ap.expiresCol()
+	ap.stamp(&nr)
 	// The hold's lifetime pair lands with the hold, in the INSERT.
 	if cfg.PairOf != nil {
 		pair := cfg.PairOf(rec)

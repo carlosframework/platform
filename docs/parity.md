@@ -484,7 +484,7 @@ Discussion #1645.
 | op-accounts-subdomain | operator | `accounts subdomain set`<br>`accounts subdomain remove`<br>`accounts subdomain show`<br>`accounts subdomain inventory` |  | Platform operators only. The account settings page shows the subdomain, read-only. |
 | op-billing | operator | `billing problems`<br>`billing close`<br>`billing house` |  | Billing problems and house accounts. |
 | op-billing-pages | operator |  | `/fleet/billing`<br>`/fleet/billing/accounts`<br>`/fleet/billing/payments`<br>`/fleet/billing/sync`<br>`/fleet/billing/sync/status` | The operator Billing pages: the overview, paying accounts and payments, and their background sync. |
-| op-instance-policy | operator | `apps set [--egress-allow,--size]`<br>`instances set [--size]` |  | Instance policy is set by an operator. |
+| op-instance-policy | operator | `apps set [--egress-allow,--size,--process]`<br>`instances set [--size]` |  | Instance policy is set by an operator. |
 | op-upstreams | operator | `instances set-upstreams`<br>`instances create [--addr]` |  | TCP backends are set by an operator. |
 | op-digests | operator | `channels digests [on, off]` |  | The digest signing switch. |
 | channels-digests | operator | `channels digests [report]` |  | Operator only: the report needs a system operator (apiSystemRoller). Shows which channel pointers are digest-signed. |

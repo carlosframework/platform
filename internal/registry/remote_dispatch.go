@@ -118,9 +118,10 @@ type remoteRequest struct {
 	ExpectGood        GoodBuild
 	NextGood          GoodBuild
 
-	// SetPolicy's three columns (#328, #329).
+	// SetPolicy's four columns (#328, #329, #1743).
 	EgressAllow     string
 	Size            string
+	ProcessSizes    string
 	PolicyExpiresAt string
 
 	// SetFleetAssignment's two columns (managed fleets 1b).
@@ -391,7 +392,7 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 	case "SetUpdateSettings":
 		err = r.SetUpdateSettings(q.Host, q.UpdateSettings)
 	case "SetPolicy":
-		err = r.SetPolicy(q.Host, q.EgressAllow, q.Size, q.PolicyExpiresAt)
+		err = r.SetPolicy(q.Host, q.EgressAllow, q.Size, q.ProcessSizes, q.PolicyExpiresAt)
 	case "SetBuildState":
 		err = r.SetBuildState(q.Host, q.BuildState)
 	case "SetReplicas":

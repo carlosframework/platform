@@ -2,7 +2,8 @@ package provision
 
 // The agent's converge of an app's signed operator policy
 // (control/app-policy/<sqid>/<app>.json, #328, #329) into its instance rows'
-// egress_allow, size and policy_expires_at columns: spec §3 and §4.3
+// egress_allow, size, process_sizes and policy_expires_at columns: spec §3
+// and §4.3 (process_sizes: process formation spec §6.2, #1743)
 // "before claims". Root reads the columns (plans 2 and 3); this pass is the
 // only writer.
 //
@@ -90,14 +91,18 @@ func classifyPolicyGet(p *apppolicy.Policy, err error) policyRead {
 	return policyRead{state: policyTransient, err: err}
 }
 
-// appPolicyCols is what one instance row's three policy columns should
+// appPolicyCols is what one instance row's four policy columns should
 // hold. Known false means "this pass cannot say": an existing row keeps its
 // columns (subject to its own expiry, policyPass.forRow) and a new row is
 // minted with none.
 type appPolicyCols struct {
 	EgressAllow, Size string
-	ExpiresAt         int64
-	Known             bool
+	// ProcessSizes is the policy's process_sizes as the registry column
+	// (apppolicy.Policy.ProcessSizesColumn); "" = none. It takes the
+	// same failure classes as the other columns.
+	ProcessSizes string
+	ExpiresAt    int64
+	Known        bool
 }
 
 // expiresCol is ExpiresAt as the registry stores it: decimal unix seconds,
@@ -108,6 +113,13 @@ func (c appPolicyCols) expiresCol() string {
 		return ""
 	}
 	return strconv.FormatInt(c.ExpiresAt, 10)
+}
+
+// stamp sets c's four policy columns on a row about to be minted: the
+// egress allow, the size, the process sizes (#1743) and the expiry.
+func (c appPolicyCols) stamp(nr *registry.Route) {
+	nr.EgressAllow, nr.Size, nr.PolicyExpiresAt = c.EgressAllow, c.Size, c.expiresCol()
+	nr.ProcessSizes = c.ProcessSizes
 }
 
 // policyColsFor is rec's row's columns under r.
@@ -126,16 +138,26 @@ func policyColsFor(r policyRead, rec Record) appPolicyCols {
 			return appPolicyCols{Known: true}
 		}
 		return appPolicyCols{
-			EgressAllow: r.p.EgressColumn(),
-			Size:        r.p.SizeFor(rec.Host, rec.CreatedAt),
-			ExpiresAt:   r.p.SignedAt.Add(apppolicy.Lifetime).Unix(),
-			Known:       true,
+			EgressAllow:  r.p.EgressColumn(),
+			Size:         r.p.SizeFor(rec.Host, rec.CreatedAt),
+			ProcessSizes: r.p.ProcessSizesColumn(),
+			ExpiresAt:    r.p.SignedAt.Add(apppolicy.Lifetime).Unix(),
+			Known:        true,
 		}
 	case policyTransient:
 		return appPolicyCols{}
 	}
 	// Refused, unverifiable, expired: fail closed.
 	return appPolicyCols{Known: true}
+}
+
+// processSizesMove is the log text for a process_sizes change: "" when
+// neither side has any, so a pass with no process sizes logs today's line.
+func processSizesMove(from, to string) string {
+	if from == "" && to == "" {
+		return ""
+	}
+	return fmt.Sprintf(", process sizes %q -> %q", from, to) // PZ-R45
 }
 
 // rowPolicyExpiry is the row's recorded policy expiry, 0 for none or for a
@@ -216,7 +238,7 @@ func (pp *policyPass) forRow(rec Record, existing registry.Route) appPolicyCols 
 		return ap
 	}
 	exp := rowPolicyExpiry(existing)
-	stale := exp == 0 && (existing.EgressAllow != "" || existing.Size != "")
+	stale := exp == 0 && (existing.EgressAllow != "" || existing.Size != "" || existing.ProcessSizes != "")
 	if exp != 0 && !pp.now.Before(time.Unix(exp, 0)) {
 		stale = true
 	}

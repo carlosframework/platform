@@ -279,7 +279,7 @@ func TestResidentProcessInstallsGoThroughOnePlace(t *testing.T) {
 // StartRootfsWorker is the control-level launch (RootfsControl's, root's
 // own door), so a launch that skips LaunchRootfsWorker is refused too.
 var workerStartFuncs = []string{"superviseRootfsLocked", "restartRootfsWorkerLocked", "runWorkerStart",
-	"installRootfsWorkerLocked", "LaunchRootfsWorker", "StartRootfsWorker", "rootfsTick"}
+	"installRootfsWorkerLocked", "LaunchRootfsWorker", "StartRootfsWorker", "StartRootfsWorkerSized", "rootfsTick"}
 
 // funcGraph is the package's static reference graph over the files it
 // reads (the package's own non-test files; its guard fixtures too when

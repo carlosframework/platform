@@ -158,6 +158,12 @@ type Server struct {
 	// (/run/systemd/system). Empty refuses every generation start: the
 	// template alone runs nothing (zero-downtime plan 2 D1).
 	DropInDir string
+	// ControlDir is where systemd keeps the drop-ins `systemctl
+	// set-property --runtime` writes (process sizes, spec §6.6): "" is
+	// RuntimeControlDir; tests point it at a fixture tree. Root only looks
+	// there for a worker slice's directory (workerSliceResidue); it never
+	// writes there, and nothing but `systemctl revert` removes from it.
+	ControlDir string
 	// ResolvConf is the box's resolv.conf and ResolvedConf resolved's
 	// upstream list; whichever an instance sees (resolverFile) has its
 	// nameservers re-opened through the egress fence before every probe
@@ -244,6 +250,9 @@ type Server struct {
 	// genStarting counts the binary generation starts of each unit in
 	// flight.
 	genStarting map[string]int
+	// starts is every start request being served now, for the sweep
+	// (startsinflight.go).
+	starts startsInFlight
 	// rootfsLocks holds one lock entry per rootfs unit name being started
 	// or removed right now (rootfs_unitlock.go, task 11 fix E6): a start
 	// holds it from its layout through systemctl start and its own
@@ -630,17 +639,17 @@ func (s *Server) Handler() http.Handler {
 	if groupHairpinMarker() {
 		mux.HandleFunc("POST /group-hairpin", s.handleHairpin)
 	}
-	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.handleStart))
-	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.handleSeed))
+	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.trackStart(s.handleStart)))
+	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.trackStart(s.handleSeed)))
 	mux.HandleFunc("POST /stop", s.claimAwareLegacy(s.handleStop))
 	mux.HandleFunc("POST /reset", s.claimAwareLegacy(s.handleReset))
 	mux.HandleFunc("POST /sweep", s.claimAwareLegacy(s.handleSweep))
 	mux.HandleFunc("POST /parent", s.claimAwareLegacy(s.handleParent))
-	mux.HandleFunc("POST /cmd", s.claimAwareLegacy(s.handleOneShot(RoleCmd)))
+	mux.HandleFunc("POST /cmd", s.claimAwareLegacy(s.trackStart(s.handleOneShot(RoleCmd))))
 	mux.HandleFunc("GET /cmd/{host}", s.claimAwareLegacy(s.handleOneShotStatus(RoleCmd)))
 	// An interactive session (rootfs apps design §5.10): /cmd's behaviour
 	// exactly, on the tty role's unit, exe sources and lock.
-	mux.HandleFunc("POST /tty", s.claimAwareLegacy(s.handleOneShot(RoleTTY)))
+	mux.HandleFunc("POST /tty", s.claimAwareLegacy(s.trackStart(s.handleOneShot(RoleTTY))))
 	mux.HandleFunc("GET /tty/{host}", s.claimAwareLegacy(s.handleOneShotStatus(RoleTTY)))
 	// A live size is a legacy verb: with host claims on there is no live
 	// change, and a new size waits for the next start (#329, spec §5.4).
@@ -689,9 +698,13 @@ type request struct {
 	host string
 	role Role
 	tier cgroup.Limit
-	gen  uint64 // a generation of the run role (zero-downtime spec §7.6); 0 is none
-	kill bool
-	exe  StagedExe // a staged build to mount (zero-downtime plan 3); Path "" is none
+	// workerTier is a capped worker's own size (process sizes, spec §6.3):
+	// /start's worker_memory_max, a fleet size. Zero is the shared shape: the
+	// worker runs in the copy's slice, under the copy's tier, as before.
+	workerTier cgroup.Limit
+	gen        uint64 // a generation of the run role (zero-downtime spec §7.6); 0 is none
+	kill       bool
+	exe        StagedExe // a staged build to mount (zero-downtime plan 3); Path "" is none
 	// runtime is "rootfs" when the verb is about a rootfs unit (rootfs apps
 	// plan 2), "" otherwise; image is the staged image a rootfs launch
 	// names, and worker the worker name a RoleWorker request carries.
@@ -851,6 +864,24 @@ func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 		}
 		req.tier = cgroup.Limit{MemoryMax: n}
 	}
+	if q.Has("worker_memory_max") {
+		// A capped worker's size (process sizes, spec §6.3): a rootfs worker
+		// start only, and a fleet size only. Whether this box can run it is
+		// the fleet gate's to judge (parseTierRequest), as for memory_max.
+		if !v.worker || !v.tier || req.role != RoleWorker || !req.rootfs() {
+			return request{}, errors.New("worker_memory_max is only valid for a rootfs worker start") // PZ-R7
+		}
+		raw := q.Get("worker_memory_max")
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return request{}, fmt.Errorf("worker_memory_max %q is not a number", raw) // PZ-R8
+		}
+		size, ok := cgroup.SizeOf(cgroup.Limit{MemoryMax: n})
+		if !ok || !cgroup.FleetSize(size.Name) {
+			return request{}, fmt.Errorf("worker_memory_max %d is not a fleet size this box knows", n) // PZ-R9
+		}
+		req.workerTier = size.Limit
+	}
 	if q.Has("gen") {
 		raw := q.Get("gen")
 		if !v.gen {
@@ -934,18 +965,27 @@ func sliceTier(ctx context.Context, systemctl func(context.Context, ...string) (
 	return sliceTierFor(ctx, systemctl, host, tier, execsandbox.FamilySystemd)
 }
 func sliceTierFor(ctx context.Context, systemctl func(context.Context, ...string) (string, error), host string, logical cgroup.Limit, family execsandbox.Family) error {
+	_, err := systemctl(ctx, sliceTierArgs(SliceName(host), logical, family)...)
+	return err
+}
+
+// sliceTierArgs is the one set-property call that gives slice a tier: its
+// memory caps and the CPU and IO shares that follow from the same size.
+// The copy's slice (sliceTierFor) and a capped worker's
+// (applyWorkerSliceProperties) both take their rows from it, so the two
+// cannot drift (process sizes, spec §6.4).
+func sliceTierArgs(slice string, logical cgroup.Limit, family execsandbox.Family) []string {
 	tier := logical
 	if family == execsandbox.FamilyGVisor {
 		tier = execsandbox.Physical(logical)
 	}
 	max := strconv.FormatInt(tier.MemoryMax, 10)
 	sh := cgroup.SharesOf(logical)
-	args := []string{"set-property", "--runtime", SliceName(host), "MemoryMax=" + max, "MemoryHigh=" + strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10), "MemorySwapMax=" + max, "CPUWeight=" + strconv.Itoa(sh.CPUWeight), "CPUQuota=" + strconv.Itoa(sh.CPUQuotaPercent) + "%", "IOWeight=" + strconv.Itoa(sh.IOWeight)}
+	args := []string{"set-property", "--runtime", slice, "MemoryMax=" + max, "MemoryHigh=" + strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10), "MemorySwapMax=" + max, "CPUWeight=" + strconv.Itoa(sh.CPUWeight), "CPUQuota=" + strconv.Itoa(sh.CPUQuotaPercent) + "%", "IOWeight=" + strconv.Itoa(sh.IOWeight)}
 	if family == execsandbox.FamilyGVisor {
 		args = append(args, "TasksMax=320")
 	}
-	_, err := systemctl(ctx, args...)
-	return err
+	return args
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -954,8 +994,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// startVerb is what /start's query may carry.
+var startVerb = verbShape{roles: []Role{RoleRun, RoleSidecar, RoleWorker}, tier: true, gen: true, exe: true, rootfs: true, worker: true}
+
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
-	req, err := s.parseTierRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar, RoleWorker}, tier: true, gen: true, exe: true, rootfs: true, worker: true})
+	req, err := s.parseTierRequest(r, startVerb)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1359,8 +1402,17 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 // inactive or has a job, keyed on the names systemd reports, so a unit
 // whose identifier is hashed and whose row is gone is still stopped
 // (design §6.7, codex R7-1).
+//
+// It answers success only when it can account for everything: a start
+// root was serving when it began, began while it ran, or is serving when
+// it ends, a unit lock
+// held or waited on, and a generation start in flight are each reported
+// failed (sweepUnsettled), as a unit that would not stop is. No held lock
+// is passed over in silence.
 func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	startsBefore, unwatch := s.starts.watch()
+	defer unwatch()
 	targets := map[string]bool{}
 	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
 		UnitPrefixGVisor+"*.service", UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixTTY+"*.service", UnitPrefixGen+"*.service",
@@ -1431,7 +1483,15 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 			if hold, ok := s.tryHoldRootfsUnit(unit); ok {
 				err = func() error {
 					defer hold.release() // on every path, a panic's included (fix L1)
-					return s.removeRootfsUnitFilesWith(ctx, wctx, hold, slice, unit, 50*time.Millisecond, func() { s.removeRootfsFiles(unit) })
+					// slice is the copy's, from the unit's name. A worker
+					// may run in a slice of its own, so its group there
+					// is proven empty too (spec §6.5), and that slice
+					// goes with a proven worker (spec §6.6).
+					if err := s.removeRootfsUnitFilesWith(ctx, wctx, hold, slice, unit, 50*time.Millisecond, func() { s.removeRootfsFiles(unit) }, workerUnitGroups(unit)...); err != nil {
+						return err
+					}
+					s.revertStoppedWorkerSlice(ctx, hold, unit)
+					return nil
 				}()
 			}
 			cancel()
@@ -1465,6 +1525,7 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.sweepGenLeftovers(ctx, failed)
+	s.sweepUnsettled(startsBefore, failed)
 	if len(failed) > 0 {
 		writeJSON(w, http.StatusBadGateway, SweepResponse{Units: stopped, Failed: failed})
 		return

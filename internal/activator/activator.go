@@ -763,10 +763,11 @@ type actEntry struct {
 	sizeSeenSet    bool
 	pendingSize    string
 	pendingSizeSet bool
-	sizeDirty      bool
-	sizeOwed       bool
-	sizeChecking   bool
-	sizeCheckedAt  time.Time
+	// The same view of the process_sizes column (#1743, spec §6.2), all
+	// written under a.mu: processSizeState (workersize.go).
+	processSizeState
+	sizeDirty, sizeOwed, sizeChecking bool
+	sizeCheckedAt                     time.Time
 	// genReaping is true while reapCurrentGen is running for this pending
 	// stop, so finishPendingStops does not start a second one. Written
 	// under a.mu.

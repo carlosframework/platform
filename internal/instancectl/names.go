@@ -397,6 +397,54 @@ func WorkerLogSocket(host, name string) string {
 	return filepath.Join(provision.SocketDir, "logs", WorkerKey(host, name)+".worker.sock")
 }
 
+// WorkerSliceName is a capped worker's own slice (process sizes, spec
+// §6.3): carlos-instances-<Escape(WorkerInstance(iid, name))>.slice. Escape
+// emits a raw "-" only for "/", which neither part holds, so systemd reads
+// it as a child of carlos-instances.slice: a sibling of the copy's
+// SliceName, inheriting nothing from it.
+func WorkerSliceName(host, worker string) string {
+	return WorkerSliceNameOf(provision.InstanceID(host), worker)
+}
+
+// WorkerSliceNameOf is WorkerSliceName keyed by the DECODED instance ID;
+// ParseWorkerUnitName's escaped one would be escaped twice.
+func WorkerSliceNameOf(iid, worker string) string {
+	return "carlos-instances-" + Escape(WorkerInstance(iid, worker)) + ".slice"
+}
+
+// ParseWorkerSliceName recognises a worker slice and returns its decoded
+// instance ID and worker name. Only the name WorkerSliceNameOf builds is
+// accepted; a copy's slice is not a worker slice.
+func ParseWorkerSliceName(slice string) (iid, worker string, ok bool) {
+	body, found := strings.CutSuffix(slice, ".slice")
+	if !found {
+		return "", "", false
+	}
+	esc, found := strings.CutPrefix(body, "carlos-instances-")
+	if !found {
+		return "", "", false
+	}
+	raw, valid := Unescape(esc)
+	if !valid {
+		return "", "", false
+	}
+	iid, worker, ok = ParseWorkerInstance(raw)
+	if !ok || Escape(WorkerInstance(iid, worker)) != esc {
+		return "", "", false
+	}
+	return iid, worker, true
+}
+
+// CopySliceOf is the copy's slice of a worker slice, and any other name
+// unchanged.
+func CopySliceOf(slice string) string {
+	iid, _, ok := ParseWorkerSliceName(slice)
+	if !ok {
+		return slice
+	}
+	return "carlos-instances-" + Escape(iid) + ".slice"
+}
+
 // IsRootfsUnit reports whether unit is an instance of any rootfs
 // template. The probe unit and the templates themselves are not.
 func IsRootfsUnit(unit string) bool {
@@ -659,6 +707,12 @@ type ProbeReport struct {
 	// deny last applied; the probe never sets it. Absent from an older
 	// control service.
 	EdgeFence *EdgeFenceReport `json:"edge_fence,omitempty"`
+	// WorkerSlices is the process sizes capability (#1743, spec §6.3):
+	// this control service starts a worker in its own slice when /start
+	// carries worker_memory_max. True on every GET /ready/rootfs answer;
+	// absent from an older control service, which the agent must not send
+	// the parameter to.
+	WorkerSlices bool `json:"worker_slices,omitempty"`
 }
 
 // EdgeFenceReport is whether instances on this box can call other apps on
@@ -689,6 +743,10 @@ type StartResponse struct {
 	Unit         string                `json:"unit,omitempty"`
 	Sandbox      execsandbox.Effective `json:"sandbox,omitempty"`
 	InvocationID string                `json:"invocation_id"`
+	// Slice is the worker slice a capped worker was started in (process
+	// sizes, spec §6.3). Absent for every other start, which runs in the
+	// copy's slice.
+	Slice string `json:"slice,omitempty"`
 }
 
 type SeedResponse struct {

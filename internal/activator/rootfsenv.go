@@ -69,8 +69,18 @@ func (b *ExecBackend) rootfsReleaseVars(rt registry.Route, fileEnv map[string]st
 // rootfsVars with the row's canonical socket and dbPath. So a worker's
 // launch file is web's, CARLOS_SOCKET aside: a worker serves nothing, and
 // names the instance's socket, never a generation's. Its memoryVar is g's
-// tier, the limit LaunchRootfsWorker asks root for.
+// tier, the limit LaunchRootfsWorker asks root for; a worker with a slice
+// of its own gets its own limit instead (rootfsCappedWorkerVars).
 func (b *ExecBackend) rootfsWorkerVars(rt registry.Route, g Gen, dbPath string, genEnv map[string]string, haveControl bool) map[string]string {
 	rt.Stateless = g.Stateless
 	return withMemoryVar(storageVars(rt, rootfsVars(b.agentOwnedVars(rt, g.Control, genEnv, haveControl), rt.Socket, dbPath)), g.Tier.MemoryMax)
+}
+
+// rootfsCappedWorkerVars is rootfsWorkerVars for a worker root is asked to
+// start in a slice of its own (process sizes, #1743): its memoryVar is the
+// worker's own limit, workerMemoryMax, the figure the start carries as
+// worker_memory_max, not g's tier, which is web's. Everything else is
+// rootfsWorkerVars's.
+func (b *ExecBackend) rootfsCappedWorkerVars(rt registry.Route, g Gen, dbPath string, genEnv map[string]string, haveControl bool, workerMemoryMax int64) map[string]string {
+	return withMemoryVar(b.rootfsWorkerVars(rt, g, dbPath, genEnv, haveControl), workerMemoryMax)
 }

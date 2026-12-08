@@ -291,6 +291,13 @@ type ExecBackend struct {
 	// CgroupRoot overrides where cgroup v2 is mounted, for the default
 	// CgroupEvents reader. Nil (empty): /sys/fs/cgroup.
 	CgroupRoot string
+	// HostSlices lists every slice of a host's copy for the host-empty
+	// proofs (hostSlicesEvents): the copy's own and each capped worker's.
+	// Nil: instancectl.HostSlices under CgroupRoot. A test seam.
+	HostSlices func(host string) ([]string, error)
+	// now is the clock a worker start judges its signed policy's expiry
+	// by (workerSizingFor). Nil: time.Now. A test seam.
+	now func() time.Time
 	// ControlGroup answers the cgroup systemd reports for a unit, read by
 	// a rootfs unit's termination proof (unitEvents): root refuses a
 	// rootfs unit it finds outside the host slice, and that unit's

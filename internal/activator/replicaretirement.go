@@ -4,7 +4,6 @@ import (
 	"errors"
 
 	"github.com/carlosframework/platform/internal/cgroup"
-	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/replicas"
 )
@@ -15,11 +14,8 @@ func (b *ExecBackend) ReplicaRetirementEmpty(rt registry.Route) error {
 	if rt.Host == "" || rt.IsSidecar() || rt.Unit != "" || rt.Backing != "" {
 		return replicas.ErrFenced
 	}
-	events := b.CgroupEvents
-	if events == nil {
-		events = cgroupEventsUnder(b.cgroupRoot())
-	}
-	_, populated, err := events(instancectl.SliceName(rt.Host), "")
+	// Every slice of the copy, a capped worker's own included (spec §6.5).
+	_, populated, err := b.hostSlicesEvents(rt)
 	if err != nil {
 		return err
 	}

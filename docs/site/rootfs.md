@@ -63,6 +63,8 @@ The image is the instance's root filesystem, and it is read-only. An instance wr
 
 All of an instance's processes share one memory and CPU limit, the same tiers a binary instance gets, 1 GB by default. A process that goes over it is stopped and started again.
 
+On your own fleet, a system operator can give a worker its own memory limit with `carlos apps set --process`. In every copy, that worker then runs in its own cgroup slice at that size. If it runs out of memory, it is killed and restarted while web keeps serving. Web keeps the app's size. The first process size a deployment sets is permanent: from then on the deployment cannot run a console older than v0.56.0, even after every process size is cleared.
+
 ## JIT compilers
 
 Memory is never writable and executable at once, unless the release is shipped with carlos ship --jit. A JIT compiler needs that: Node, Bun and Deno, the JVM, Ruby's YJIT and PHP's opcache JIT. Ruby, PHP and Python run well without one.

@@ -78,6 +78,10 @@ const (
 	// before any lock (ruled 2026-11-14: it now judges under the app lock at
 	// the record write); no lock is held.
 	instanceCreateAfterChannelCheck = "after-channel-check"
+	// instanceCreateAfterSizeCheck: the door's early process-size check
+	// (sizedCreateEarly) has passed, before anything is provisioned; the
+	// fleet's lock may be held, the app lock is not (#1743).
+	instanceCreateAfterSizeCheck = "after-size-check"
 	// instanceCreateAfterRecordWrite: the record write returned with the
 	// record written, still inside the app lock and the host exclusion
 	// (createRecordMarked, createRecordWithLifetime).
@@ -279,6 +283,15 @@ type instanceListRecord struct {
 	// (memberEgressView). Absent when no fresh box reports one, which is
 	// most hosts: a host with no allow and nothing to say is not reported.
 	Egress *memberEgress `json:"egress,omitempty"`
+	// ProcessSizes is the app's process sizes, worker to size, as the
+	// console's table holds them (#1743, spec §6.7): the same on every
+	// record of the app, and absent for an app with none. ProcessInForce
+	// is what the record's box reports for its workers, from the worker
+	// half of its size cell ("sidekiq:12g", "sidekiq:8g>12g",
+	// "sidekiq:shared"; processInForceCell), absent when no fresh box
+	// reports the host awake. Both additive; an old CLI ignores them.
+	ProcessSizes   map[string]string `json:"process_sizes,omitempty"`
+	ProcessInForce string            `json:"process_in_force,omitempty"`
 	// RouteHeld is FPR-C08 naming the record's fleet when the record is
 	// placed on a fleet and a row at its host on the console's box, the hub,
 	// is not served toward that fleet for the record's app and account
@@ -680,6 +693,9 @@ type boxJoin struct {
 	egress    map[string]status.HostEgress
 	rollouts  map[string]rolloutView
 	updates   map[string]updatesJoinView
+	// sizeCells is each host's size cell (status.RowLayout.Size) and the
+	// box that sent it (#1743): what processInForce reads.
+	sizeCells map[string]boxSizeCell
 	// refusals is each host's config refusal as the freshest box reporting
 	// one gave it. capped is the customer fleet boxes (cappedKey) whose refusal list
 	// was shorter than their total (status.BoxMetrics.ConfigRefusalsTotal),
@@ -901,6 +917,44 @@ func (j boxJoin) dbSize(host string) *int64 {
 	return &n
 }
 
+// boxSizeCell is one host's size cell as box sent it.
+type boxSizeCell struct{ box, cell string }
+
+// foldSizeCells adds box b's size cells to the join, a later box's word
+// replacing an earlier one's only when override is set (foldRollout's
+// rule, so the cell and the rollout view of a host come from one box).
+func (j *boxJoin) foldSizeCells(b status.Box, override bool) {
+	if b.Metrics.Layout == nil {
+		return
+	}
+	for host, rl := range b.Metrics.Layout.Rows {
+		if rl.Size == "" {
+			continue
+		}
+		if _, had := j.sizeCells[host]; had && !override {
+			continue
+		}
+		if j.sizeCells == nil {
+			j.sizeCells = map[string]boxSizeCell{}
+		}
+		j.sizeCells[host] = boxSizeCell{box: b.Label, cell: rl.Size}
+	}
+}
+
+// processInForce is host's process_in_force for an app whose wanted
+// process sizes are wanted: the worker half of the size cell its box sent
+// (processInForceCell), "" when no fresh box sent one. A size cell names
+// no tenant, so it is read only from the box whose rollout view ro
+// vouches for the host as this account's and this app's (rollout): a host
+// name that passed to another tenant shows nothing of the last one's.
+func (j boxJoin) processInForce(host string, ro *rolloutView, wanted map[string]string) string {
+	c, ok := j.sizeCells[host]
+	if !ok || ro == nil || ro.refused || ro.Box != c.box {
+		return ""
+	}
+	return processInForceCell(c.cell, wanted)
+}
+
 // egressFor is the join's member view of host's egress, nil when no fresh
 // box reported one (memberEgressView), or when the entry is not this
 // account's and this app's (final review F3): a host name can pass to
@@ -1112,6 +1166,7 @@ func joinBoxes(boxes []status.Box, now time.Time) boxJoin {
 		j.foldRollout(b, true)
 		j.foldUpdates(b, true)
 		j.foldRefusals(b, "")
+		j.foldSizeCells(b, true)
 	}
 	return j
 }
@@ -1240,7 +1295,26 @@ func (j *boxJoin) joinFleet(fleet string, boxes []status.Box, now time.Time) {
 		j.foldRollout(b, false)
 		j.foldUpdates(b, false)
 		j.foldRefusals(b, fleet)
+		j.foldSizeCells(b, false)
 	}
+}
+
+// listProcessSizes is the app's wanted process sizes for the instances
+// list, nil for none, none on a console that ignores process sizes. It
+// reads the app's tracked marker first (sizedCreateSizes), and the
+// console's table only for a tracked app, so a never-sized app reads
+// neither size table (ruling F2, Review D R3 P2-3). A read that fails is
+// logged and answers nil: the columns are information.
+func (s *Server) listProcessSizes(ctx context.Context, acct *Account, app string) map[string]string {
+	if s.processSizesIgnored() {
+		return nil
+	}
+	sizes, err := s.sizedCreateSizes(ctx, acct.ID, app)
+	if err != nil {
+		log.Printf("console: api instances list %s/%s: process sizes: %v", acct.Sqid, app, err)
+		return nil
+	}
+	return sizes
 }
 
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
@@ -1343,6 +1417,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		health[host] = replicaHealthWord(v)
 	}
 	canon := s.canon(ctx) // one namespace listing for every row
+	wantedSizes := s.listProcessSizes(ctx, acct, app)
 	counts := map[string]int{}
 	matched := make([]instanceListRecord, 0, len(recs))
 	home, names := s.regionHome(), s.regionNames()
@@ -1378,6 +1453,11 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			DeployStatus:    replicaDeployStatus(rec),
 			DesiredCopies:   views[rec.Host].Desired,
 			Copies:          views[rec.Host].Copies})
+		if row := &matched[len(matched)-1]; processCapable(rec) {
+			// Left out for an app with no process size and no worker
+			// cell: the plain record is the one it always was.
+			row.ProcessSizes, row.ProcessInForce = wantedSizes, join.processInForce(rec.Host, ro, wantedSizes)
+		}
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -2544,6 +2624,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// unlabelled, as on main, and the relabel pass labels it by its binding
 	// once it has run (Task 6).
 	if req.From != nil || req.Import != nil {
+		// A sized app's seed or import is refused (PZ-41) before the seed
+		// door does any paid work (Review D P2-2); its writer asks again
+		// under the app lock.
+		if s.sizedCreateRefused(ctx, w, acct, app, &rec, seedRequestDoor(req.Import != nil), fleetName) {
+			return
+		}
 		unlockFleet()
 		unlockFleet = func() {}
 	}
@@ -2602,6 +2688,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		} else {
 			log.Printf("console: api instances create %s/%s/%s: fleet %s has no box to label it to; created unlabelled", acct.Sqid, app, host, placed)
 		}
+	}
+	// An app with a process size (#1743): its size and label rule, after
+	// the labeller above and before anything is provisioned, so a refusal
+	// leaves no paid store (Review D P2-2). A record it labels (a one-box
+	// fleet) is written labelled; the writer asks again under the app lock.
+	if s.sizedCreateRefused(ctx, w, acct, app, &rec, "", fleetName) {
+		return
 	}
 	// A fresh budget for the write and its rollback: validation and the
 	// rail's listings may have spent most of the original one.
@@ -2755,6 +2848,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			if !errors.Is(err, errLifetimeSettling) && !errors.As(err, new(*hostHeldError)) {
 				log.Printf("console: api instances create %s/%s/%s: %v", acct.Sqid, app, host, err)
 			}
+			lateCreateRefusal(w, ref, fleetName, privateBucket, acct.Sqid, app, host)
 			writeDoorRefusalJSON(w, r, ref)
 			return
 		}

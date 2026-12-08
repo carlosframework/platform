@@ -106,6 +106,13 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if err := s.regionalRecheck(ctx, rec); err != nil {
 		return nil, err
 	}
+	// An app with a process size (#1743, apiprocesssize.go): under the app
+	// lock the caller holds, on the record about to be written, which it
+	// may label, and before the allocation begins, since a refusal after
+	// that would leave a pending allocation.
+	if ref := s.sizedCreate(ctx, acct, rec.App, &rec, createDoorOf(ctx)); ref != nil {
+		return nil, &hostsUsedError{*ref}
+	}
 	// A restore's deciding evaluation (instance restore #658, spec §3 items
 	// 1 and 5): both stages again, under the app lock and the hostname
 	// exclusion held here, about the record about to be written, and before

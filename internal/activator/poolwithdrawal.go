@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hafresh"
-	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -243,12 +242,11 @@ func samePoolWithdrawalRoute(a, b registry.Route) bool {
 	return maps.EqualFunc(av, bv, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) })
 }
 
+// poolWithdrawalEmpty proves both layouts empty: every slice of the copy,
+// a capped worker's own included (hostSlicesEvents, spec §6.5), and the
+// flat cgroup. A listing or read error is unproven.
 func (b *ExecBackend) poolWithdrawalEmpty(rt registry.Route) error {
-	events := b.CgroupEvents
-	if events == nil {
-		events = cgroupEventsUnder(b.cgroupRoot())
-	}
-	exists, populated, err := events(instancectl.SliceName(rt.Host), "")
+	exists, populated, err := b.hostSlicesEvents(rt)
 	if err != nil || (exists && populated) {
 		return ErrStopUnproven
 	}

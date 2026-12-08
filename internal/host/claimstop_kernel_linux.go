@@ -40,6 +40,25 @@ func (k LinuxStopKernel) VerifyStopped(ctx context.Context, t hostguard.FenceTar
 	if err := verifyStopKernelMounts(k.CgroupRoot, k.ProcRoot); err != nil {
 		return StopKernelEvidence{}, err
 	}
+	return k.verifyStoppedAt(ctx, t, inv, ack)
+}
+
+// verifyStoppedAt is VerifyStopped once the real mounts are checked: the
+// journal is settled, every journaled containment is empty, no worker
+// slice of the host's copy physically present holds a process
+// (stoppedHostSlicesAt), and no descriptor remains; the journal and both
+// cgroup reads are taken again after the descriptor scan and must agree.
+//
+// The journal names what the session launched. A capped worker's slice is
+// a sibling of the copy's slice that no claim launch journals, and a
+// reservation already settled is not asked again (settleUnits), so the
+// journal alone cannot show a stray worker gone. The fresh read of the
+// tree does (process sizes spec §6.5, anti-goal 2). In the copy's own
+// slice it accepts only what the journal names: this session's groups,
+// empty, and a successor generation's unit. It runs under the
+// stop's fence, which holds start admission for the host closed until the
+// receipt is written.
+func (k LinuxStopKernel) verifyStoppedAt(ctx context.Context, t hostguard.FenceTarget, inv StopInventory, ack DrainAcknowledgement) (StopKernelEvidence, error) {
 	j, err := k.readContainedJournal(ctx, t)
 	if err != nil {
 		return StopKernelEvidence{}, err
@@ -66,6 +85,11 @@ func (k LinuxStopKernel) VerifyStopped(ctx context.Context, t hostguard.FenceTar
 	if err != nil {
 		return StopKernelEvidence{}, err
 	}
+	launches, _ := k.Journal.(stopLaunchHosts)
+	workers, err := stoppedHostSlicesAt(ctx, k.CgroupRoot, t, launches)
+	if err != nil {
+		return StopKernelEvidence{}, err
+	}
 	paths, err := k.stopDescriptorPaths(inv)
 	if err != nil {
 		return StopKernelEvidence{}, err
@@ -80,6 +104,10 @@ func (k LinuxStopKernel) VerifyStopped(ctx context.Context, t hostguard.FenceTar
 	if _, err := scanStopCgroups(ctx, k.CgroupRoot, j.Cgroups); err != nil {
 		return StopKernelEvidence{}, err
 	}
+	if seen, err := stoppedHostSlicesAt(ctx, k.CgroupRoot, t, launches); err != nil || !reflect.DeepEqual(seen, workers) {
+		return StopKernelEvidence{}, errors.Join(ErrClaimStopInventory, err)
+	}
+	groups = append(groups, workers...)
 	if raw, ok := k.Journal.(stopLaunchHosts); ok && k.rootAuthority {
 		records, err := raw.HostLaunches(ctx, t.Host)
 		if err != nil {
@@ -455,6 +483,14 @@ func (k LinuxStopKernel) recoverAfterReboot(ctx context.Context, t hostguard.Fen
 	if _, err := scanRebootCgroups(ctx, k.CgroupRoot, j.Cgroups, t.BootID, observedBoot); err != nil {
 		return refuse(err)
 	}
+	// This boot's tree: a worker slice of the host that holds a process
+	// now was started after the reboot, and is not stopped.
+	launches, _ := k.Journal.(stopLaunchHosts)
+	workers, err := stoppedHostSlicesAt(ctx, k.CgroupRoot, t, launches)
+	if err != nil {
+		return refuse(err)
+	}
+	groups = append(groups, workers...)
 	if err := checkBoot(); err != nil {
 		return refuse(err)
 	}

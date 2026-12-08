@@ -271,6 +271,25 @@ After a size change, the command prints each box's memory committed to awake ins
 
 The console records the change and announces it. A box in your own fleet usually picks it up within seconds. If the announcement is missed or deferred, its 5-minute check picks it up usually within about 6 minutes, and at most about 11. A box that follows the change index picks it up within seconds. Any other box takes up to about 33 minutes. `carlos apps show` prints the egress allow, the app's size, and every instance with a size of its own. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range.
 
+On your own fleet, a system operator can also give one worker of a rootfs app a memory limit of its own. In every copy, that worker then runs in its own cgroup slice at that size, so it cannot take memory from web. Web keeps the app's size.
+
+```sh
+carlos apps set shop --process sidekiq --size 12g
+carlos apps set shop --process sidekiq --size ""
+```
+
+The size is one of `4g`, `6g`, `8g`, `12g`, `16g`, `24g`, `32g`, `48g`, `96g` or `192g`. `--size ""` clears it, for any worker, declared or not. A change applies at the worker's next start: a deploy, a restart or a crash. The console warns when web twice, as during a deploy, and the process sizes on one box add up to more than the box can give.
+
+The console refuses a process size for a worker the serving release does not declare, for web, release or console, and for an app that is not rootfs, runs on a platform box, or has a box under host claims or gVisor. Every instance of the app must first be labelled to a box (`carlos instances label`), and a sized app's instances cannot be created from a seed or an import. The console and every box must run v0.56.0 or later.
+
+Setting the first process size is permanent for the deployment: no console older than v0.56.0 can run on it again, even after every process size is cleared. If the command says the console floor is not confirmed, run it again.
+
+`carlos apps show` prints the process sizes and marks one the serving release does not declare. When the published policy and the console's settings differ, it says how: not published yet, dropped by an older console, republished at a revision, or removed. While an older console holds the policy writer lease, a drop is found only when someone reads the policy, and it is put back once a newer console holds the lease.
+
+If you restore the console's database from before a process size was set, the console removes the sizes the published policies still carry, and `carlos apps show` lists them as removed. Set them again to put them back.
+
+Under host claims, no worker runs. If a worker slice still holds a process on such a box, the box refuses to start the instance and cannot finish stopping it. Both errors name the slice. The platform does not remove it. As root on that box, run `systemctl stop <slice name>`, then start the instance again.
+
 #### Interactive sessions
 
 Every terminal session, from `carlos run -it` or `carlos console`, needs a passkey approval in the console before it opens. This is on for every app with interactive sessions on, so a stolen CLI credential alone cannot open a shell on your instances. [carlos run](#carlos-run) shows what you see when you open one.
@@ -1504,6 +1523,8 @@ For an instance with more than one copy, `carlos instances list` prints a second
 When a box refuses an instance's config, REASON in `carlos instances list` says why and what to do. A box without a secrets key needs `CARLOS_SECRETS_KEY` in its `host.env` and a restart with `systemctl restart carlos-edge`. A box that cannot open a secret needs its key compared with the fleet's using `carlos secrets fingerprint` and `carlos fleets ls`. If the keys match, run `carlos secrets set` for the listed values and rotate any credential the console minted.
 
 For a rootfs app, RUNTIME says `rootfs`, or `rootfs, hibernates` for an instance that sleeps when idle. WORKERS counts the instance's running workers out of the ones it declares, and names a worker that keeps crashing. A binary instance shows `binary` and a dash.
+
+For an app with process sizes, `carlos instances list` adds PROCESS-SIZES, the size given to each worker (`sidekiq:12g`), and PROCESS-IN-FORCE, what the box reports: `sidekiq:12g`, `sidekiq:8g>12g` while a new size waits for the worker's next start, `sidekiq:?` when its slice cannot be read, or `sidekiq:shared` when the worker has a size but no slice of its own at that size.
 
 `--environment <e>` on `create`, and `set-environment` on a route that
 already exists, bind one instance to one of the app's named config bundles.
@@ -3910,6 +3931,8 @@ socket does not exist. Requests to that address then fail. Like
 The REGION column names where each route or box runs, such as London (UK).
 
 The `SIZE` column is the size an awake nested instance runs at: `swap` while a deploy is swapping it, `?` when its box could not read it, and `-` for anything else. `standard>large` means it runs at standard and its policy asks for large; a note under the table says when that takes effect. The `EGRESS` column is the instance's egress allow as its box applies it. A `!` before an entry means one of the deployment's boxes now holds that address, or an address in that range. A word after `!` means the allow is not in force: `failing`, `policy unreadable`, `policy unverifiable`, `policy expired`, `box not wholly nested`, `not yet supported under claims`, or `refused` when the box dropped an entry. `REASON` gives the detail after `egress:`.
+
+With process sizes, SIZE under `--layout` shows the web size and then each sized worker's, such as `12g sidekiq:12g`. `shared` means the worker has a size set but no slice of its own at that size; it may be running in its copy's slice, not running, or on a box that does not know process sizes. It takes the size at its next start on a box that knows it.
 
 A box that runs `nested` instances beside `flat`, `foreign` or `external`
 ones gets a warning after the table. Each of those still shares the agent's

@@ -114,7 +114,7 @@ func TestRootEgressInterruptedRevoke(t *testing.T) {
 	egressParentAllow(t, "fd00:5::20/128")
 
 	// The grant: applied by POST /egress's nudge, the last unit-level write.
-	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.client.Egress(ctx, b.host); err != nil {
@@ -133,7 +133,7 @@ func TestRootEgressInterruptedRevoke(t *testing.T) {
 	}
 
 	// The revoke, and the control service that dies doing it.
-	if err := b.reg.SetPolicy(b.host, "", "", ""); err != nil {
+	if err := b.reg.SetPolicy(b.host, "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	before := b.runInvocation(t)

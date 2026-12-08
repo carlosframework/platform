@@ -1,0 +1,15 @@
+# systemctl
+show -p Slice,RootImage,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight carlos-instance-rootfs-worker@shop\x2da.example.com:sidekiq.service carlos-instances-shop\x2da.example.com.slice
+set-property --runtime carlos-instances-shop\x2da.example.com.slice MemoryMax=1073741824 MemoryHigh=966367638 MemorySwapMax=1073741824 CPUWeight=100 CPUQuota=200% IOWeight=100
+start carlos-instance-rootfs-worker@shop\x2da.example.com:sidekiq.service
+show -p InvocationID,Slice,ControlGroup,MemoryDenyWriteExecute carlos-instance-rootfs-worker@shop\x2da.example.com:sidekiq.service
+# drop-in
+# Written by carlos instance-control for one rootfs worker; removed when it stops (rootfs apps plan 2).
+[Service]
+Slice=carlos-instances-shop\x2da.example.com.slice
+BindPaths=/data/instances/shop-a.example.com /run/carlos/instances/shop-a.example.com
+ReadWritePaths=/data/instances/shop-a.example.com /run/carlos/instances/shop-a.example.com
+WorkingDirectory=/data/instances/shop-a.example.com
+RootImage=/run/carlos-control/exe/shop-a.example.com@sidekiq/rootfs/worker/image
+BindReadOnlyPaths=/run/carlos-control/exe/shop-a.example.com@sidekiq/rootfs/worker/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/shop-a.example.com@sidekiq/rootfs/worker/resolv.conf:/etc/resolv.conf
+StandardOutput=file:/run/carlos/logs/shop-a.example.com@sidekiq.worker.sock

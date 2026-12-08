@@ -10,7 +10,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostfiles"
-	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -47,13 +46,15 @@ type haReleaser interface {
 	writeHARecord(rt registry.Route, m hafresh.Marker, files hostfiles.Baseline) error
 }
 
-// hostSliceEmpty reads the host slice's cgroup.events
-// (CgroupEvents(instancectl.SliceName(host), "")): every nested unit of the
-// host, of every role, runs under that slice, and root checks systemd
-// placed it there before it starts anything, so one read covers them all.
-// An absent slice holds nothing: systemd removes a slice once its last unit
-// is gone. A read error is not empty. A row outside the nested layout has
-// no slice that proves anything, and is an error.
+// hostSliceEmpty reads the cgroup.events of every slice of the host's copy
+// (hostSlicesEvents): its own slice, which every nested unit of the host
+// runs under unless it is a capped worker, and each capped worker's slice
+// physically present, whatever the process-size setting says (spec §6.5).
+// Root checks systemd placed a unit in the slice it asked for before it
+// starts anything, so those reads cover them all. An absent slice holds
+// nothing: systemd removes a slice once its last unit is gone. A listing
+// or read error is not empty. A row outside the nested layout has no
+// slice that proves anything, and is an error.
 func (b *ExecBackend) hostSliceEmpty(rt registry.Route) (bool, error) {
 	if rt.Backing == registry.BackingUnit {
 		return false, errors.New("the row is unit-backed")
@@ -61,11 +62,7 @@ func (b *ExecBackend) hostSliceEmpty(rt registry.Route) (bool, error) {
 	if p := b.pathsFor(rt); p.layout != LayoutNested {
 		return false, fmt.Errorf("the row's layout is %s, not nested", p.layout)
 	}
-	events := b.CgroupEvents
-	if events == nil {
-		events = cgroupEventsUnder(b.cgroupRoot())
-	}
-	exists, populated, err := events(instancectl.SliceName(rt.Host), "")
+	exists, populated, err := b.hostSlicesEvents(rt)
 	if err != nil {
 		return false, err
 	}

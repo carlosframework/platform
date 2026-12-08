@@ -692,8 +692,11 @@ func TestSweepKeepsAnExeOnlyGenerationNotProvenGone(t *testing.T) {
 			if err := s.ensureGenExe(genHost, 7); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := NewClient(sock).Sweep(context.Background()); err != nil {
-				t.Fatal(err)
+			// A start in flight keeps its files and fails the sweep
+			// (#1743: no sweep succeeds over a start it cannot account
+			// for); the other two keep their files and are no failure.
+			if _, err := NewClient(sock).Sweep(context.Background()); (err != nil) != (name == "starting") {
+				t.Fatalf("sweep: %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); err != nil {
 				t.Errorf("the exe of a generation not proven gone was removed: %v", err)

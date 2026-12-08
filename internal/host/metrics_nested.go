@@ -11,6 +11,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 // cgroupInstancesSliceDir is the nested layout's parent slice
@@ -77,28 +78,39 @@ func snapshotNestedUnits(root string) nestedStart {
 // no slice (not nested here) is skipped. The reading is a leftover when
 // any unit in it was there when the agent started, its id cannot be read,
 // or the start could not be swept.
+//
+// A host's units are those of its copy's slice and of each of its worker
+// slices (process sizes, #1743 spec §6.5): a capped worker runs in a
+// sibling of the copy's slice, and its use is the host's. The worker
+// slices are the ones physically present, found in one listing of root
+// per call (nestedWorkerSlices), whatever the setting says. A root that
+// cannot be listed leaves every reading a leftover: it may lack a worker.
 func nestedUnitReadings(root string, hosts []string, start nestedStart) map[string]unitRaw {
+	workers, listed := nestedWorkerSlices(root)
 	out := map[string]unitRaw{}
 	for _, host := range hosts {
-		dir := filepath.Join(root, instancectl.SliceName(host))
-		units, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
+		own := append([]string{instancectl.SliceName(host)}, workers[provision.InstanceID(host)]...)
 		var parts []unitRaw
 		var members []string
-		leftover := start.unswept
-		for _, u := range units {
-			if !u.IsDir() || !strings.HasSuffix(u.Name(), ".service") {
+		leftover := start.unswept || !listed
+		for _, slice := range own {
+			dir := filepath.Join(root, slice)
+			units, err := os.ReadDir(dir)
+			if err != nil {
 				continue
 			}
-			ud := filepath.Join(dir, u.Name())
-			id, ok := cgroupID(ud)
-			if !ok || start.ids[id] {
-				leftover = true
+			for _, u := range units {
+				if !u.IsDir() || !strings.HasSuffix(u.Name(), ".service") {
+					continue
+				}
+				ud := filepath.Join(dir, u.Name())
+				id, ok := cgroupID(ud)
+				if !ok || start.ids[id] {
+					leftover = true
+				}
+				members = append(members, u.Name()+"#"+strconv.FormatUint(id, 10))
+				parts = append(parts, readUnitRaw(ud))
 			}
-			members = append(members, u.Name()+"#"+strconv.FormatUint(id, 10))
-			parts = append(parts, readUnitRaw(ud))
 		}
 		if len(parts) == 0 {
 			continue
@@ -110,6 +122,29 @@ func nestedUnitReadings(root string, hosts []string, start nestedStart) map[stri
 		out[cgroup.ExecName(host)] = sum
 	}
 	return out
+}
+
+// nestedWorkerSlices lists root once: the worker slices in it, by the
+// decoded instance ID of their copy (instancectl.ParseWorkerSliceName,
+// which accepts only the name WorkerSliceNameOf builds). An absent root
+// holds none; listed is false when root could not be listed otherwise.
+func nestedWorkerSlices(root string) (workers map[string][]string, listed bool) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, errors.Is(err, fs.ErrNotExist)
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		if iid, _, ok := instancectl.ParseWorkerSliceName(ent.Name()); ok {
+			if workers == nil {
+				workers = map[string][]string{}
+			}
+			workers[iid] = append(workers[iid], ent.Name())
+		}
+	}
+	return workers, true
 }
 
 // sumUnitRaw adds readings of one host's cgroups. A field is summed only

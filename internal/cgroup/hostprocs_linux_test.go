@@ -113,3 +113,45 @@ func TestHostProcsSeesARealProcess(t *testing.T) {
 		t.Fatalf("after the sleep exited: (%d, %v), want (0, nil)", n, err)
 	}
 }
+
+// SliceProcs is the same walk for one more slice of a host's copy: the
+// directory and every group below it count; an absent directory counts 0;
+// anything unreadable is an error, never 0.
+func TestSliceProcsCountsTheSliceAndBelow(t *testing.T) {
+	slice := filepath.Join(t.TempDir(), "carlos.slice", "carlos-instances.slice", `carlos-instances-shop\x2da.example.com:sidekiq.slice`)
+	if n, err := SliceProcs(slice); err != nil || n != 0 {
+		t.Fatalf("an absent slice: (%d, %v), want (0, nil)", n, err)
+	}
+	writeProcs(t, slice)
+	if n, err := SliceProcs(slice); err != nil || n != 0 {
+		t.Fatalf("an empty slice: (%d, %v), want (0, nil)", n, err)
+	}
+	writeProcs(t, filepath.Join(slice, "worker.service"), 201, 202)
+	writeProcs(t, filepath.Join(slice, "worker.service", "inner"), 203)
+	// A sibling slice is not below it.
+	writeProcs(t, filepath.Join(filepath.Dir(slice), "other.slice"), 999)
+	if n, err := SliceProcs(slice); err != nil || n != 3 {
+		t.Fatalf("a populated slice: (%d, %v), want (3, nil)", n, err)
+	}
+	if n, err := SliceProcs("carlos.slice/x.slice"); err == nil {
+		t.Fatalf("a relative path counted %d", n)
+	}
+	// A file where the slice should be, and an unreadable cgroup.procs.
+	file := filepath.Join(t.TempDir(), "file.slice")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := SliceProcs(file); err == nil {
+		t.Fatalf("a file counted %d", n)
+	}
+	procs := filepath.Join(slice, "worker.service", "cgroup.procs")
+	if err := os.Remove(procs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(procs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := SliceProcs(slice); err == nil {
+		t.Fatalf("an unreadable cgroup.procs counted %d", n)
+	}
+}

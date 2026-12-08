@@ -222,6 +222,8 @@ During a deploy the old worker stops once the new web is healthy, and then the n
 
 The platform starts the app when its box starts, starts web or a worker again when it crashes, and never waits for a visitor to do it. A worker that keeps crashing is started again with a growing delay, and never takes web down with it.
 
+A busy job worker can use memory web needs. On your own fleet, give it a limit of its own with `carlos apps set shop --process worker --size 8g`, so a spike kills and restarts the worker, not web. It applies at the worker's next start, such as the next deploy. [carlos apps](/docs/cli#carlos-apps) has the details.
+
 ## Limits
 
 [Rootfs apps](/docs/rootfs) lists the limits. The ones a Rails app meets first: one memory limit for all its processes together, 120 seconds for web to answer after it starts, and at most four workers.

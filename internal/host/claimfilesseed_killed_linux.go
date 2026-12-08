@@ -84,7 +84,15 @@ func (k LinuxStopKernel) recoverUnlaunchedAbsent(ctx context.Context, t hostguar
 	if err := check(settled); err != nil {
 		return refuse(err)
 	}
+	// Nothing was launched in the journaled group; a worker slice of the
+	// host's copy is not journaled and must hold nothing either, and the
+	// copy's own slice only a journaled successor's unit.
+	launches, _ := k.Journal.(stopLaunchHosts)
+	workers, err := stoppedHostSlicesAt(ctx, k.CgroupRoot, t, launches)
+	if err != nil {
+		return refuse(err)
+	}
 	group := j.Cgroups[0]
-	evidence := StopKernelEvidence{ObservedBootID: t.BootID, InventorySHA256: digestStop(in), LocalJournalSHA256: digestStop(settled), CgroupIdentities: []string{fmt.Sprintf("unlaunched-absent=%s;previous_identity=%d:%d;controller=%s", group.RelativePath, group.Device, group.Inode, t.ControllerID)}, UnitInvocationIDs: []string{}}
+	evidence := StopKernelEvidence{ObservedBootID: t.BootID, InventorySHA256: digestStop(in), LocalJournalSHA256: digestStop(settled), CgroupIdentities: append([]string{fmt.Sprintf("unlaunched-absent=%s;previous_identity=%d:%d;controller=%s", group.RelativePath, group.Device, group.Inode, t.ControllerID)}, workers...), UnitInvocationIDs: []string{}}
 	return evidence, DrainClaimAcknowledgement(t.FenceID, t.ControllerID, j.ProcessStart, j.ProducerIDs, j.Completed), nil
 }

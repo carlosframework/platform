@@ -283,6 +283,8 @@ var policyTokenExempt = map[string]string{
 	"Server.resignAppPolicyLocked": "runs inside resignAppPolicy's mutation; reports a repair, which resignAppPolicy announces after it",
 	"Server.clearAppPolicy":        "reports the delete; clearForCreate bumps after settling it against the holding",
 	"Server.writeDemoPolicy":       "reports whether its write may have landed; publishDemo bumps after the round that holds its policy attempt",
+	"Server.recordProcessSize":     "runs inside writeProcessSize's mutation; reports whether its write may have landed, which writeProcessSize announces after it (#1743)",
+	"Server.republishProcessSizes": "runs inside resignAppPolicy's mutation (through resignAppPolicyLocked); reports whether its repair may have landed, which resignAppPolicy announces after it (#1743)",
 }
 
 // TestPolicyWritersMoveTheToken is a source scan: every function in the
@@ -406,11 +408,13 @@ func TestPolicyWritersMoveTheToken(t *testing.T) {
 			t.Errorf("%s: %s writes a policy object and does not call bumpSerialAppPolicy", info.pos, key)
 		}
 	}
-	// The door, the demo write, the re-sign and the create-time clear write
-	// today: a scan that misses one of them is broken, not clean.
+	// The door, the demo write, the re-sign, the create-time clear and the
+	// process-size door and repair (#1743) write today: a scan that misses
+	// one of them is broken, not clean.
 	for _, want := range []string{"Server.publishPolicy", "Server.writePolicy", "Server.handleAPIPolicyPut",
 		"Server.writeDemoPolicy", "Server.publishDemo", "Server.resignAppPolicyLocked", "Server.resignAppPolicy",
-		"Server.clearAppPolicy", "Server.clearForCreate"} {
+		"Server.clearAppPolicy", "Server.clearForCreate",
+		"Server.recordProcessSize", "Server.writeProcessSize", "Server.processSizeSettled", "Server.republishProcessSizes"} {
 		if !slices.Contains(writers, want) {
 			slices.Sort(writers)
 			t.Errorf("the scan found no policy write in %s (found %v): it is broken", want, writers)

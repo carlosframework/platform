@@ -71,3 +71,33 @@ func instanceRuntimeLine(rec apiInstanceRecord) string {
 	}
 	return "rootfs, always on. it starts as soon as its box picks it up, and does not wait for a request" // RFS-4-C18
 }
+
+// processSizesCell is the PROCESS-SIZES column (#1743): the size each
+// worker was given, "sidekiq:12g", sorted and comma-joined so the cell is
+// one field; a dash for a record without.
+func processSizesCell(r apiInstanceRecord) string {
+	if len(r.ProcessSizes) == 0 {
+		return "-"
+	}
+	cells := make([]string, 0, len(r.ProcessSizes))
+	for worker, size := range r.ProcessSizes {
+		cells = append(cells, worker+":"+size)
+	}
+	slices.Sort(cells)
+	return strings.Join(cells, ",")
+}
+
+// processInForceCell is the PROCESS-IN-FORCE column (#1743): what the box
+// reports for each worker, comma-joined; a dash for a record without a
+// size or with no report from its box.
+func processInForceCell(r apiInstanceRecord) string {
+	if len(r.ProcessSizes) == 0 {
+		return "-"
+	}
+	cells := strings.Fields(r.ProcessInForce)
+	if len(cells) == 0 {
+		return "-"
+	}
+	slices.Sort(cells)
+	return strings.Join(cells, ",")
+}

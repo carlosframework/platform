@@ -436,6 +436,17 @@ type Route struct {
 	Size            string
 	PolicyExpiresAt string
 
+	// ProcessSizes is the converge of the same policy's process_sizes
+	// (spec §6.2, #1743): each capped worker's fleet size as name=size
+	// pairs, sorted by name and joined by "," (apppolicy's
+	// ProcessSizesColumn), "" = none. Read it with ProcessSize. Written by
+	// SetPolicy with the three columns above and cleared with them; NOT in
+	// Fingerprint() for the same reason. omitempty: a Route travels as JSON
+	// to root (hostbox.RoleLaunchRequest), whose decoder refuses unknown
+	// fields, so a row with none must encode exactly as before the field
+	// existed. Not "-": claimmoveaccess deep-copies a Route through JSON.
+	ProcessSizes string `json:",omitempty"`
+
 	// BuildState is the agent's copy of the build-state object (JSON of
 	// release.BuildStateCopy; "" = never read), refreshed at reconcile and
 	// before every wake. Root reads it. Deliberately NOT in Fingerprint():
@@ -771,6 +782,9 @@ var routeAddedColumns = []addedColumn{
 	// Managed fleets 1b, rule 3: a forward row's record label
 	// (Route.FleetLabel).
 	{Name: "fleet_label", Type: "TEXT", Default: "''"},
+	// Process sizes (#1743): the app policy's process_sizes
+	// (Route.ProcessSizes).
+	{Name: "process_sizes", Type: "TEXT", Default: "''"},
 	// Host claims' ownership (migrateClaimOwnership, routes and timers).
 	{Name: "claim_incarnation", Type: "TEXT", Default: "''", Claim: true},
 	{Name: "claim_stamp", Type: "INTEGER", Default: "0", Claim: true},
@@ -1145,10 +1159,11 @@ provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, pages_off, incarnation, serving_seq,
-egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at`
+egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at,
+process_sizes`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 78
+const routeColCount = 79
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1167,7 +1182,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &pagesOff, &t.Incarnation, &t.ServingSeq,
-		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.FleetBoxes, &t.Copies, &t.ReplicaRevision, &t.ReplicaIncarnation, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt)
+		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.FleetBoxes, &t.Copies, &t.ReplicaRevision, &t.ReplicaIncarnation, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt,
+		&t.ProcessSizes)
 	t.Stateless = stateless != 0
 	t.HA = ha != 0
 	t.Moved = moved != 0
@@ -1462,8 +1478,8 @@ func (r *Registry) Delete(host string) error {
 // included, and never inherits the previous tenant's generation or opt-out.
 // `update_settings` and `build_state` keep an existing value only while the
 // row's tenant (effective account, app) stays the same; so do `egress_allow`,
-// `size` and `policy_expires_at` (#328, #329: one tenant's allow is never
-// another's). An Upsert that moves the hostname to another tenant takes the
+// `size`, `policy_expires_at` and `process_sizes` (#328, #329, #1743: one
+// tenant's allow is never another's). An Upsert that moves the hostname to another tenant takes the
 // incoming values, empty included:
 // one tenant's manual or major hold, or its build state, is never another
 // tenant's (settings-5 task 8). The account compared is the effective one
@@ -1667,6 +1683,8 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.size = '' THEN routes.size ELSE excluded.size END,
   policy_expires_at=CASE WHEN `+tenantChangedSQL+` THEN excluded.policy_expires_at
     WHEN excluded.policy_expires_at = '' THEN routes.policy_expires_at ELSE excluded.policy_expires_at END,
+  process_sizes=CASE WHEN `+tenantChangedSQL+` THEN excluded.process_sizes
+    WHEN excluded.process_sizes = '' THEN routes.process_sizes ELSE excluded.process_sizes END,
   ha=MAX(routes.ha, excluded.ha),
   fleet_assigned=CASE WHEN `+tenantChangedSQL+` THEN excluded.fleet_assigned
     WHEN excluded.fleet_assigned = '' THEN routes.fleet_assigned ELSE excluded.fleet_assigned END,
@@ -1746,6 +1764,7 @@ func routeArgs(t Route) []any {
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, b2iDB(t.PagesOff), t.Incarnation, t.ServingSeq,
 		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless), t.FleetBoxes, t.Copies, t.ReplicaRevision, t.ReplicaIncarnation, t.DemoID, t.DemoHost, t.DemoLifetime, t.DemoExpiresAt,
+		t.ProcessSizes,
 	}
 }
 
@@ -2630,18 +2649,18 @@ func (r *Registry) SetUpdateSettings(host, col string) error {
 }
 
 // SetPolicy converges a route's app policy columns (Route.EgressAllow, Size,
-// PolicyExpiresAt) as one narrow UPDATE: the agent's converge of
-// control/app-policy/ writes all three every pass, in both directions,
+// ProcessSizes, PolicyExpiresAt) as one narrow UPDATE: the agent's converge
+// of control/app-policy/ writes all four every pass, in both directions,
 // including down to "". It validates nothing (the rails are at the door and
 // in root). Errors on an unmatched host, like SetUpdateSettings.
-func (r *Registry) SetPolicy(host, egressAllow, size, expiresAt string) error {
+func (r *Registry) SetPolicy(host, egressAllow, size, processSizes, expiresAt string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetPolicy", Host: host, EgressAllow: egressAllow, Size: size, PolicyExpiresAt: expiresAt}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetPolicy", Host: host, EgressAllow: egressAllow, Size: size, ProcessSizes: processSizes, PolicyExpiresAt: expiresAt}, nil)
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET egress_allow = ?, size = ?, policy_expires_at = ? WHERE host = ? AND kind <> 'forward'`,
-		egressAllow, size, expiresAt, host)
+	res, err := r.sql.Exec(`UPDATE routes SET egress_allow = ?, size = ?, process_sizes = ?, policy_expires_at = ? WHERE host = ? AND kind <> 'forward'`,
+		egressAllow, size, processSizes, expiresAt, host)
 	if err != nil {
 		return err
 	}
@@ -4514,6 +4533,7 @@ var snapshotWhenSetCols = map[string]bool{
 	"egress_allow":        true,
 	"size":                true,
 	"policy_expires_at":   true,
+	"process_sizes":       true,
 	"fleet_assigned":      true,
 	"fleet_label":         true,
 	"fleet_boxes":         true,

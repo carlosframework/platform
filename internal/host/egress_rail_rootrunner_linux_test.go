@@ -170,7 +170,7 @@ func TestRootEgressFlatProcessFalsifiedRow(t *testing.T) {
 	if err := b.reg.Delete(egressFlatHost); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.reg.SetPolicy(b.host, "10.0.5.20 10.0.5.21", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.20 10.0.5.21", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := b.reg.List()
@@ -229,7 +229,7 @@ func TestRootEgressFlatProcessFalsifiedRow(t *testing.T) {
 			t.Fatal("the flat child did not exit")
 		}
 	}
-	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", egressExpiry()); err != nil {
+	if err := b.reg.SetPolicy(b.host, "10.0.5.20", "", "", egressExpiry()); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.client.Egress(ctx, b.host); err != nil {

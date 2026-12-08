@@ -1361,14 +1361,28 @@ type Server struct {
 	// the PUT door after it found the app and before it takes the lock.
 	// policyListedN, under policyStateMu, is the holding the re-sign pass
 	// last listed control/app-policy/ in (0: not holding, never counted);
-	// policyDiscovered, also under policyStateMu, is every listed
-	// {sqid, app} with no row that no pass has processed yet.
+	// policyDiscovered, also under policyStateMu, is the pass's work list:
+	// every listed or PZ-59-refused {sqid, app} with no row that no pass
+	// has processed yet, each with the generation of its latest enqueue
+	// (policyDiscoveredGen, the last one given).
 	policySyncedMu   sync.Mutex
 	policySynced     map[string]uint64
 	policyAfterBase  func(sqid, app string)
 	policyBeforeLock func(sqid, app string)
-	policyListedN    uint64
-	policyDiscovered map[[2]string]bool
+	// processSizeHooks are TEST SEAMS around the process-size door and the
+	// sized create (apiprocesssize.go); every field is nil in production.
+	processSizeHooks processSizeHooks
+	// psBeforePersist is a TEST SEAM (nil in production), called by the
+	// policy GET between computing an app's process-size publication state
+	// and writing it (processSizeObserveRead).
+	psBeforePersist     func()
+	policyListedN       uint64
+	policyDiscovered    map[[2]string]uint64
+	policyDiscoveredGen uint64
+	// policyBeforeForget is a TEST SEAM (nil in production), called by the
+	// re-sign pass after it processed a work-list candidate and before it
+	// removes the candidate's entry.
+	policyBeforeForget func(sqid, app string)
 	// sendApp is how the per-operator notices (claim_runtime.go,
 	// storenotify.go) deliver keymail: km.SendApp in production, a capture
 	// in tests. A field rather than a direct call so a test needs no

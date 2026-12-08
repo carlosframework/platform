@@ -36,7 +36,7 @@ func TestPolicyColumns(t *testing.T) {
 	wantPolicy(t, policyRow(t, reg), "", "", "")
 	f0, s0 := claimFingerprints(t, reg)
 
-	if err := reg.SetPolicy(policyHost, "10.0.5.20 fd00:5::20", "large", "1900000000"); err != nil {
+	if err := reg.SetPolicy(policyHost, "10.0.5.20 fd00:5::20", "large", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 	wantPolicy(t, policyRow(t, reg), "10.0.5.20 fd00:5::20", "large", "1900000000")
@@ -55,7 +55,7 @@ func TestPolicyColumns(t *testing.T) {
 	wantPolicy(t, policyRow(t, reg), "10.0.5.20 fd00:5::20", "large", "1900000000")
 
 	// An expiry-only change (the re-sign) is a different restore.
-	if err := reg.SetPolicy(policyHost, "10.0.5.20 fd00:5::20", "large", "1900043200"); err != nil {
+	if err := reg.SetPolicy(policyHost, "10.0.5.20 fd00:5::20", "large", "", "1900043200"); err != nil {
 		t.Fatal(err)
 	}
 	if _, s2 := claimFingerprints(t, reg); s2 == s1 {
@@ -63,7 +63,7 @@ func TestPolicyColumns(t *testing.T) {
 	}
 
 	// SetPolicy is authoritative in both directions, down to none.
-	if err := reg.SetPolicy(policyHost, "", "", ""); err != nil {
+	if err := reg.SetPolicy(policyHost, "", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	wantPolicy(t, policyRow(t, reg), "", "", "")
@@ -71,7 +71,7 @@ func TestPolicyColumns(t *testing.T) {
 		t.Fatal("a cleared policy did not restore the digests of a row that never had one")
 	}
 
-	if err := reg.SetPolicy("nobody.example.com", "10.0.5.20", "large", "1900000000"); err == nil {
+	if err := reg.SetPolicy("nobody.example.com", "10.0.5.20", "large", "", "1900000000"); err == nil {
 		t.Fatal("SetPolicy on an unknown host succeeded")
 	}
 }
@@ -136,7 +136,7 @@ func TestTenantChangeUpsertTakesTheNewTenantsPolicy(t *testing.T) {
 	if err := reg.Upsert(Route{Host: policyHost, Kind: "instance", Account: "abc", App: "shop"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "1900000000"); err != nil {
+	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Upsert(Route{Host: policyHost, Kind: "instance", Account: "abc", App: "other"}); err != nil {
@@ -145,7 +145,7 @@ func TestTenantChangeUpsertTakesTheNewTenantsPolicy(t *testing.T) {
 	wantPolicy(t, policyRow(t, reg), "", "", "")
 
 	// And the account half of the tenant.
-	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "1900000000"); err != nil {
+	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Upsert(Route{Host: policyHost, Kind: "instance", Account: "zzz", App: "other"}); err != nil {
@@ -161,11 +161,11 @@ func TestRemoteSetPolicy(t *testing.T) {
 	if err := r.Upsert(Route{Host: policyHost, Kind: "instance", Status: "ready", Account: "abc", App: "shop"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.SetPolicy(policyHost, "10.0.5.20 fd00:5::20", "large", "1900000000"); err != nil {
+	if err := r.SetPolicy(policyHost, "10.0.5.20 fd00:5::20", "large", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 	wantPolicy(t, policyRow(t, r), "10.0.5.20 fd00:5::20", "large", "1900000000")
-	if err := r.SetPolicy("nobody.example.com", "", "", ""); err == nil {
+	if err := r.SetPolicy("nobody.example.com", "", "", "", ""); err == nil {
 		t.Fatal("remote SetPolicy on an unknown host succeeded")
 	}
 }
@@ -181,7 +181,7 @@ func TestUpsertReplacesThePolicyWithNonEmptyValues(t *testing.T) {
 	if err := reg.Upsert(base); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "1900000000"); err != nil {
+	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -217,7 +217,7 @@ func TestUpsertReplacesThePolicyWithNonEmptyValues(t *testing.T) {
 	wantPolicy(t, policyRow(t, reg), "", "small", "")
 
 	// Another account, with values: exactly its own.
-	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "1900000000"); err != nil {
+	if err := reg.SetPolicy(policyHost, "10.0.5.20", "xlarge", "", "1900000000"); err != nil {
 		t.Fatal(err)
 	}
 	foreign := Route{Host: policyHost, Kind: "instance", Account: "zzz", App: "blog",

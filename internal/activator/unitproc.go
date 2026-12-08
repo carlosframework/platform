@@ -244,7 +244,14 @@ func (b *ExecBackend) newRootfsWorkerProc(rt registry.Route, name string, p inst
 	if unit == "" {
 		return nil, fmt.Errorf("%s: %q is not a worker name", rt.Host, name)
 	}
-	up := &unitProc{b: b, rt: rt, role: instancectl.RoleWorker, worker: name, unit: unit, slice: instancectl.SliceName(rt.Host),
+	// The slice root reported for a capped start, validated; the copy's
+	// otherwise (spec §6.5). It is the handle's record only: a rootfs
+	// unit's proof is unitEvents, which reads both paths itself.
+	slice, err := workerProcSlice(rt.Host, name, started.Slice)
+	if err != nil {
+		return nil, err
+	}
+	up := &unitProc{b: b, rt: rt, role: instancectl.RoleWorker, worker: name, unit: unit, slice: slice,
 		invocation: started.InvocationID, sandbox: started.Sandbox, runDir: p.runDir, dataDir: p.dataDir, logs: logs, done: make(chan struct{})}
 	go b.observe(up)
 	return up, nil

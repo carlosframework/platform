@@ -58,6 +58,11 @@ func (k migrationStopKernel) RecoverStopped(ctx context.Context, target hostguar
 	if err != nil {
 		return fail(err)
 	}
+	workers, err := stoppedHostSlicesAt(ctx, "/sys/fs/cgroup", target, k.launches)
+	if err != nil {
+		return fail(err)
+	}
+	groups = append(groups, workers...)
 	after, err := k.launches.ReadStopKernelJournal(ctx, target)
 	if err != nil {
 		return fail(err)

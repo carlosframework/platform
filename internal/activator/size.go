@@ -160,6 +160,23 @@ func (a *Service) sizedRouteLocked(e *actEntry) registry.Route {
 	return rt
 }
 
+// workerRouteLocked is e's route with the process_sizes column the size
+// pass last read (pendingProcessSizes) and the signed policy's expiry read
+// with it (pendingPolicyExpiresAt), or e.route as it woke when no pass has
+// read one: the route a worker start reads its size from (#1743), and
+// judges that size's expiry by (workerSizingFor). Only those two are
+// overlaid, always together: Size stays the wake's, as for every other
+// spawn on the running host (see pendingSize), and sizedRouteLocked's
+// swap of it is the successor's alone. It is a copy; e.route is not
+// changed. The caller holds a.mu.
+func (a *Service) workerRouteLocked(e *actEntry) registry.Route {
+	rt := e.route
+	if e.pendingProcessSizesSet {
+		rt.ProcessSizes, rt.PolicyExpiresAt = e.pendingProcessSizes, e.pendingPolicyExpiresAt
+	}
+	return rt
+}
+
 // NoteSize says host's size column may have moved (the agent's
 // PolicyChanged): the next sweep compares it at once rather than at the
 // backstop. It never blocks on anything but a.mu.
@@ -190,6 +207,10 @@ type sizeSnap struct {
 	seen  string
 	dirty bool
 	owed  bool
+	// procSeen is the process_sizes column the entry last acted on, and
+	// expSeen the policy_expires_at column read with it.
+	procSeen string
+	expSeen  string
 }
 
 // retrySizeLocked starts a live size pass for e when one is due (#329,
@@ -211,6 +232,7 @@ func (a *Service) retrySizeLocked(e *actEntry) {
 	if !e.sizeSeenSet {
 		// The wake's fresh row: the size the entry was started at.
 		e.sizeSeen, e.sizeSeenSet, e.sizeCheckedAt = e.route.Size, true, now
+		e.processSizesSeen, e.policyExpirySeen = e.route.ProcessSizes, e.route.PolicyExpiresAt
 	}
 	dirty, owed := e.sizeDirty, e.sizeOwed
 	if !dirty && !owed && now.Sub(e.sizeCheckedAt) < sizeBackstop {
@@ -218,7 +240,7 @@ func (a *Service) retrySizeLocked(e *actEntry) {
 	}
 	e.sizeChecking, e.sizeDirty, e.sizeCheckedAt = true, false, now
 	go a.sizePass(e, sizeSnap{sb: sb, gt: a.tierSource(), rt: e.route, g: e.gen,
-		seen: e.sizeSeen, dirty: dirty, owed: owed})
+		seen: e.sizeSeen, dirty: dirty, owed: owed, procSeen: e.processSizesSeen, expSeen: e.policyExpirySeen})
 }
 
 // endSizeCheck ends a pass that wrote nothing. redo keeps the change marked
@@ -235,8 +257,14 @@ func (a *Service) endSizeCheck(e *actEntry, redo bool) {
 // sizePass is one live size pass, off a.mu. It reads only snapshots of the
 // entry; every entry field is read and written under a.mu.
 //
-// With no operator change (the column is what the entry last acted on) and
-// no write owed it ends after the registry read, with no root call.
+// With no operator change (the size and process_sizes columns are what the
+// entry last acted on) and no write owed it ends after the registry read,
+// with no root call. A change of process_sizes is recorded for the
+// workers' next starts and is never a root call either (#1743); so is a
+// row with process sizes whose policy expiry alone moved (a re-sign that
+// kept the sizes), so a renewed grant is not judged by the old expiry. A
+// row with no process sizes never records an expiry: the plain pass is
+// today's.
 // Otherwise it sends the effective size once: root sets the slice's CPU
 // and IO shares and never memory (spec §5.4 rev 10). Before the call the
 // size is recorded as pending, whatever the call's outcome: the next swap's
@@ -265,12 +293,35 @@ func (a *Service) sizePass(e *actEntry, s sizeSnap) {
 		}
 		fresh = *r
 	}
-	if !s.owed && fresh.Size == s.seen {
+	sizesMoved := fresh.ProcessSizes != s.procSeen
+	workersMoved := sizesMoved || (fresh.ProcessSizes != "" && fresh.PolicyExpiresAt != s.expSeen)
+	if !s.owed && fresh.Size == s.seen && !workersMoved {
 		a.endSizeCheck(e, false)
 		return
 	}
 
 	a.mu.Lock()
+	if workersMoved && a.entries[e.host] == e && e.state == actAwake {
+		// The workers' column, or its policy's expiry, moved (#1743). It
+		// is recorded first, and whatever else this pass does: it is no
+		// write to the copy's parent, so it waits for no swap, restore or
+		// resize, and a web write that fails below is retried without it.
+		// Each worker takes its size at its own next start
+		// (workerRouteLocked), judged by the expiry read with it; nothing
+		// is asked of root here, and e.route is never written.
+		e.processSizesSeen, e.policyExpirySeen = fresh.ProcessSizes, fresh.PolicyExpiresAt
+		e.pendingProcessSizes, e.pendingPolicyExpiresAt, e.pendingProcessSizesSet = fresh.ProcessSizes, fresh.PolicyExpiresAt, true
+		if sizesMoved {
+			log.Printf("activator: %s: process sizes %q: each worker takes its size at its next start", host, fresh.ProcessSizes) // PZ-R33
+		}
+	}
+	if !s.owed && fresh.Size == s.seen {
+		// A workers-only change: no web resize is owed, so the pass ends
+		// here, before the resize mark and with no size call.
+		e.sizeChecking = false
+		a.mu.Unlock()
+		return
+	}
 	if !a.sizeEligibleLocked(e) || e.gen.N != s.g.N {
 		// A swap, a restore or a stop began since the snapshot: the change
 		// stays marked, and the next sweep that finds the entry eligible

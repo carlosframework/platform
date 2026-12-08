@@ -222,15 +222,20 @@ func (s *Store) PutInteractivePolicy(ctx context.Context, lifetime string, p Int
 	return tx.Commit()
 }
 
-// forgetDeadLifetimesTx removes, inside tx, the interactive state of every
-// app lifetime that no longer names an app row: its policy row, and its
-// live approvals (cancelled). Each path that deletes an app row runs it in
+// forgetDeadLifetimesTx removes, inside tx, the state of every app lifetime
+// that no longer names an app row: its interactive policy row, its live
+// approvals (cancelled), and its process sizes with their publication state
+// (processsizes_store.go). Each path that deletes an app row runs it in
 // the transaction of the delete, after it; the sweep runs it as the
 // backstop. A lifetime that still names a row, trashed included, is not
-// touched.
+// touched, and neither is anything that has no lifetime (the deployment's
+// console_obligations).
 func forgetDeadLifetimesTx(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM interactive_policies
 WHERE NOT EXISTS (SELECT 1 FROM apps WHERE apps.lifetime = interactive_policies.lifetime)`); err != nil {
+		return err
+	}
+	if err := forgetDeadProcessSizesTx(ctx, tx); err != nil {
 		return err
 	}
 	return cancelDeadLifetimeApprovalsTx(ctx, tx, now)

@@ -427,6 +427,21 @@ func (c *Client) Ready(ctx context.Context) error { return c.ready(ctx, "/ready"
 // report (rootfs apps plan 2).
 func (c *Client) ReadyRootfs(ctx context.Context) error { return c.ready(ctx, RootfsReadyPath, false) }
 
+// RootfsWorkerSlices reports whether the control service starts a capped
+// worker in its own slice (process sizes, spec §6.3): the worker_slices
+// capability of GET /ready/rootfs. The agent sends worker_memory_max only
+// to a service that says so; one from before process sizes answers without
+// the field, which is false. A box that is not ready still says what it
+// can do; any other failure to read the answer is the error.
+func (c *Client) RootfsWorkerSlices(ctx context.Context) (bool, error) {
+	rep, err := c.readyReport(ctx, RootfsReadyPath, false)
+	var notReady *NotReadyError
+	if err != nil && !errors.As(err, &notReady) {
+		return false, err
+	}
+	return rep.WorkerSlices, nil
+}
+
 // ReadyDemo requires the current root service to enforce demo box isolation.
 func (c *Client) ReadyDemo(ctx context.Context) error { return c.ready(ctx, "/ready", true) }
 
@@ -558,6 +573,19 @@ func (c *Client) StartRootfs(ctx context.Context, host string, gen uint64, memor
 func (c *Client) StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img StagedImage) (StartResponse, error) {
 	q := hostRole(host, RoleWorker)
 	q.Set("worker", name)
+	return c.startRootfsQuery(ctx, q, memoryMax, img)
+}
+
+// StartRootfsWorkerSized is StartRootfsWorker for a worker with a process
+// size (spec §6.3): workerMemoryMax, a fleet size, rides as
+// worker_memory_max and root starts the worker in its own slice, named in
+// the answer's Slice. Only for a control service that advertises the
+// capability (RootfsWorkerSlices): an older one would ignore the
+// parameter and start the worker in the copy's slice.
+func (c *Client) StartRootfsWorkerSized(ctx context.Context, host, name string, memoryMax, workerMemoryMax int64, img StagedImage) (StartResponse, error) {
+	q := hostRole(host, RoleWorker)
+	q.Set("worker", name)
+	q.Set("worker_memory_max", strconv.FormatInt(workerMemoryMax, 10))
 	return c.startRootfsQuery(ctx, q, memoryMax, img)
 }
 
