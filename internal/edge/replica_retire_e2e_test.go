@@ -154,34 +154,11 @@ func retireBox00(t *testing.T, b0 *replicaDrainBox) (retire func()) {
 	}
 }
 
-// tickUntil steps the hub's probe clock a second at a time until cond
-// holds, letting the probes each tick starts finish before the next tick
-// could time them out (relive's three back-to-back ticks can, under -race).
-func tickUntil(t *testing.T, r *drainRig, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out: " + what)
-		}
-		r.clock.advance(time.Second)
-		time.Sleep(5 * time.Millisecond)
-		for settle := time.Now().Add(time.Second); time.Now().Before(settle); time.Sleep(time.Millisecond) {
-			r.clock.mu.Lock()
-			idle := r.clock.started == r.clock.completed
-			r.clock.mu.Unlock()
-			if idle {
-				break
-			}
-		}
-	}
-}
-
 // reliveSteady brings box-00's copy back into the hub's live set after a
 // refusal ejected it, as relive does.
 func reliveSteady(t *testing.T, r *drainRig) {
 	t.Helper()
-	tickUntil(t, r, "both copies live again", func() bool { return len(r.edge.replicaProbes.Live("shop.example.com")) == 2 })
+	r.relive(t)
 }
 
 // TestReplicaRetiredCopyServedBySurvivor is #511 R28's witness, drill 4's
@@ -349,7 +326,7 @@ func TestRetiredCopyNeverServedHost404(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Its probing job starts with the reload: tick until it has passed.
-	tickUntil(t, r, "box-00's copy of never.example.com live at the hub", func() bool { return len(r.edge.replicaProbes.Live("never.example.com")) == 1 })
+	tickUntil(t, r.clock, "box-00's copy of never.example.com live at the hub", func() bool { return len(r.edge.replicaProbes.Live("never.example.com")) == 1 })
 	for _, method := range []string{"GET", "POST"} {
 		reached := b0.reached.Load()
 		res := retireDo(r.url, "never.example.com", method, "x")

@@ -256,11 +256,9 @@ func newReplicaDrainRig(t *testing.T, opts drainRigOpts) *drainRig {
 		waitForTunnelState(t, hub, "pi/"+label, "connected", 10*time.Second)
 	}
 	// The jobs started before the boxes connected; let each find its
-	// channel and pass twice.
-	for n := 1; n <= 3; n++ {
-		clock.advance(time.Second)
-	}
-	replicaAwait(t, "both copies live", func() bool { return len(e.replicaProbes.Live("shop.example.com")) == 2 })
+	// channel and pass twice (#1833: a tick at a time, never over a probe
+	// in flight).
+	tickUntil(t, clock, "both copies live", func() bool { return len(e.replicaProbes.Live("shop.example.com")) == 2 })
 	rig.url, rig.hub, rig.edge, rig.clock = srv.URL, hub, e, clock
 	return rig
 }
@@ -269,10 +267,7 @@ func newReplicaDrainRig(t *testing.T, opts drainRigOpts) *drainRig {
 // live set after a refusal ejected it: two passing probes.
 func (r *drainRig) relive(t *testing.T) {
 	t.Helper()
-	r.clock.advance(time.Second)
-	r.clock.advance(time.Second)
-	r.clock.advance(time.Second)
-	replicaAwait(t, "both copies live again", func() bool { return len(r.edge.replicaProbes.Live("shop.example.com")) == 2 })
+	tickUntil(t, r.clock, "both copies live again", func() bool { return len(r.edge.replicaProbes.Live("shop.example.com")) == 2 })
 }
 
 // goAwayHold is the hub's view of a box's tunnel with every GOAWAY frame
@@ -718,11 +713,16 @@ func TestReplicaGapRequestsServedBySurvivor(t *testing.T) {
 	act.stopApp()
 	// A gap request whose wake fails at once.
 	fast := parkOn(t, r.url, "POST", "/", "fast", func() bool { return act.refused.Load() >= 1 })
-	var gap []<-chan drainResult
-	gap = append(gap, fast)
-	// The refusal took box-00 out of the live set; it is still up, so it
-	// comes back, and the next gap requests wait on its wake.
+	// The refusal took box-00 out of the live set and the hub retried the
+	// POST on box-01. Its answer shows the hub has processed the refusal,
+	// so relive below brings box-00 back rather than finding both copies
+	// still live (#1833). box-00 is still up, so it comes back, and the
+	// next gap requests wait on its wake.
+	if res := <-fast; res.code != 200 || res.got != "box-01 "+res.method+" "+res.body {
+		t.Errorf("the fast gap request: %s %d %q, want box-01's answer", res.method, res.code, res.got)
+	}
 	r.relive(t)
+	var gap []<-chan drainResult
 	gap = append(gap, parkOn(t, r.url, "POST", "/", "waits", func() bool { return act.parked.Load() >= 1 }))
 	gap = append(gap, parkOn(t, r.url, "GET", "/", "", func() bool { return act.parked.Load() >= 2 }))
 

@@ -150,6 +150,24 @@ func (c *replicaTestClock) Timeout(parent context.Context, d time.Duration) (con
 }
 func (c *replicaTestClock) advance(d time.Duration) {
 	c.mu.Lock()
+	c.advanceLocked(d)
+	c.mu.Unlock()
+}
+
+// advanceIdle is advance when no probe is in flight, checked and done under
+// one lock: a probe's timeout is registered under the same lock, so a step
+// never times out a probe it raced with. It reports whether it stepped.
+func (c *replicaTestClock) advanceIdle(d time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.started != c.completed {
+		return false
+	}
+	c.advanceLocked(d)
+	return true
+}
+
+func (c *replicaTestClock) advanceLocked(d time.Duration) {
 	c.now = c.now.Add(d)
 	c.mono += d
 	for timer := range c.timers {
@@ -166,7 +184,6 @@ func (c *replicaTestClock) advance(d time.Duration) {
 			tick.next = c.now.Add(tick.every)
 		}
 	}
-	c.mu.Unlock()
 }
 func replicaAwait(t *testing.T, what string, f func() bool) {
 	t.Helper()
@@ -176,6 +193,35 @@ func replicaAwait(t *testing.T, what string, f func() bool) {
 			t.Fatal("timed out: " + what)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// tickUntil steps clock a second at a time until cond holds (#1833). It
+// steps only when no probe timeout is registered (advanceIdle), so an idle
+// step never times out a probe in flight; after a second without an idle
+// moment it steps anyway, as before, which can time one out. A job can
+// still miss a tick (its one-slot ticker); stepping until cond holds is
+// what tolerates that. Back-to-back advances under -race left a copy short
+// of the two passes it needs to go live.
+func tickUntil(t *testing.T, clock *replicaTestClock, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	stepped := time.Now()
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out: " + what)
+		}
+		switch {
+		case clock.advanceIdle(time.Second):
+		case time.Since(stepped) > time.Second:
+			clock.advance(time.Second)
+		default:
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		stepped = time.Now()
+		// Let the jobs take the tick before the next idle check.
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 func replicaSettled(t *testing.T, clock *replicaTestClock, n int) {
