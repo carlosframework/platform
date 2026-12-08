@@ -256,11 +256,9 @@ func newReplicaDrainRig(t *testing.T, opts drainRigOpts) *drainRig {
 		waitForTunnelState(t, hub, "pi/"+label, "connected", 10*time.Second)
 	}
 	// The jobs started before the boxes connected; let each find its
-	// channel and pass twice.
-	for n := 1; n <= 3; n++ {
-		clock.advance(time.Second)
-	}
-	replicaAwait(t, "both copies live", func() bool { return len(e.replicaProbes.Live("shop.example.com")) == 2 })
+	// channel and pass twice (#1833: a tick at a time, never over a probe
+	// in flight).
+	tickUntil(t, clock, "both copies live", func() bool { return len(e.replicaProbes.Live("shop.example.com")) == 2 })
 	rig.url, rig.hub, rig.edge, rig.clock = srv.URL, hub, e, clock
 	return rig
 }
@@ -269,10 +267,7 @@ func newReplicaDrainRig(t *testing.T, opts drainRigOpts) *drainRig {
 // live set after a refusal ejected it: two passing probes.
 func (r *drainRig) relive(t *testing.T) {
 	t.Helper()
-	r.clock.advance(time.Second)
-	r.clock.advance(time.Second)
-	r.clock.advance(time.Second)
-	replicaAwait(t, "both copies live again", func() bool { return len(r.edge.replicaProbes.Live("shop.example.com")) == 2 })
+	tickUntil(t, r.clock, "both copies live again", func() bool { return len(r.edge.replicaProbes.Live("shop.example.com")) == 2 })
 }
 
 // goAwayHold is the hub's view of a box's tunnel with every GOAWAY frame
