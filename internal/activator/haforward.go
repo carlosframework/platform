@@ -46,6 +46,10 @@ const holderNone = "none"
 // another box. A var only so a test can make a request one.
 var forwardedHop = edge.HopVerified
 
+// forwardLearned is edge.ForwardToLearnedHolder, forwardToLearnedHolder's
+// hand-off. A var only so a test can see the call.
+var forwardLearned = edge.ForwardToLearnedHolder
+
 // readHolderLock is lease.ReadLock, the miss's one lock read. A var only so
 // a test can hold the read open.
 var readHolderLock = lease.ReadLock
@@ -130,6 +134,7 @@ func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot
 	refusal := a.haLeaseRefusalLocked(rt)
 	e := a.entries[rt.Host]
 	here := eligible && samePoolRoute(e, rt) && !e.retired && !e.probeHeld && e.err == nil && a.fences[rt.Host] == 0 && !a.shuttingDown && (e.state == actWaking || (e.state == actAwake && e.proc != nil && !e.proc.Exited() && servingError(e) == nil))
+	waking := here && e.state == actWaking
 	// Health can fail between the first check and the shortcut's own read.
 	if !here && refusal == nil {
 		refusal = a.haLeaseRefusalLocked(rt)
@@ -155,7 +160,9 @@ func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot
 		return edge.ForwardDecision{Unavailable: !eligible}, true
 	}
 	if here {
-		return edge.ForwardDecision{}, true
+		// Joining a wake under way: that wake can still meet another
+		// box's lease (#1815).
+		return edge.ForwardDecision{Wakes: waking}, true
 	}
 	var resolved holderResolution
 	if memoryOnly {
@@ -169,7 +176,7 @@ func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot
 		if failed && a.deadHolderServedHere(rt, r, resolved.View, snapshot) {
 			// #1765: served here, so the local wake's acquire runs the
 			// `fast` row that takes a terminated holder's lock.
-			return edge.ForwardDecision{}, true
+			return edge.ForwardDecision{Wakes: true}, true
 		}
 	}
 	return a.decideForward(rt, r, resolved, snapshot), true
@@ -360,7 +367,7 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	}
 	if d.Kind == Base || d.Ref == s.Self {
 		a.observePlacement(rt.Host, d, s, resolved.View, now)
-		return edge.ForwardDecision{}
+		return edge.ForwardDecision{Wakes: true}
 	}
 	kind := edge.Placement
 	if d.Kind == Recovery {
@@ -372,7 +379,7 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 		// 503 when local service is denied; log that final rule decision.
 		fallback := DecidePlacement(rt, r.self(), nil, s, local, pv, now)
 		a.observePlacement(rt.Host, fallback, s, nil, now)
-		return edge.ForwardDecision{Unavailable: fallback.Kind == Refuse}
+		return edge.ForwardDecision{Unavailable: fallback.Kind == Refuse, Wakes: fallback.Kind != Refuse}
 	}
 	a.observePlacement(rt.Host, d, s, resolved.View, now)
 	return edge.ForwardDecision{Ref: d.Ref, Kind: kind, Gen: gen, PeerGen: token}
@@ -557,8 +564,28 @@ func (a *Service) learnLeaseHolder(rt registry.Route, held *errLeaseHeld) bool {
 		return true
 	}
 	a.holders.set(rt.Host, ref)
+	held.learned = true
 	log.Printf("activator: LEASE HELD for %s by box %s; forwarding its requests there", rt.Host, ref)
 	return true
+}
+
+// forwardToLearnedHolder is #1815: a request whose wake here met the lease
+// of a live box that learnLeaseHolder has just made the holder cache name
+// goes to that box itself, instead of answering 503 and leaving only the
+// requests after it to be forwarded. The edge does the forward
+// (edge.ForwardToLearnedHolder): it asks ForwardTarget again and sends the
+// request as it arrived, once, as a request with a warm cache goes. It
+// reports whether the request was answered; false leaves today's answer to
+// the caller. Every waiter coalesced on the refused wake carries the same
+// error, so each forwards itself. Never for a verified hop (I4: the hop's
+// holder diagnostic stands, answerForwarded), nor for a holder this box
+// refused to learn (not reachable, or drained): learned is unset there.
+func (a *Service) forwardToLearnedHolder(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+	var held *errLeaseHeld
+	if !rt.HA || forwardedHop(r) || !errors.As(err, &held) || !held.learned {
+		return false
+	}
+	return forwardLearned(w, r)
 }
 
 // leaseHeldRetryAfter is the Retry-After, in seconds, of a wake refused by

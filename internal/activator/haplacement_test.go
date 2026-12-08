@@ -270,7 +270,7 @@ func TestPlacementProbeFailureUsesBase(t *testing.T) {
 	setKnob(t, &readHolderLock, func(context.Context, string, string, string) (hafresh.View, error) {
 		return hafresh.View{}, errors.New("unavailable")
 	})
-	if d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return placementSnapshot(time.Now()) }); d != (edge.ForwardDecision{}) {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return placementSnapshot(time.Now()) }); d != (edge.ForwardDecision{Wakes: true}) {
 		t.Fatal(d)
 	}
 }
@@ -336,7 +336,7 @@ func TestPlacementSwitchOff(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	s.rt.HA = true
 	s.a.OnHAOverCapacity = func(string, string, string) { t.Error("switch off paged") }
-	if d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return boxchoice.WakeSnapshot{} }); d != (edge.ForwardDecision{}) {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return boxchoice.WakeSnapshot{} }); d != (edge.ForwardDecision{Wakes: true}) {
 		t.Fatal(d)
 	}
 	if _, err := s.wakeForTest(context.Background()); err != nil {
@@ -482,7 +482,7 @@ func TestPlacementNoCapacityStillWakes(t *testing.T) {
 	snap.Serving = snap.Serving[:1]
 	project := func() boxchoice.WakeSnapshot { return snap }
 	for range 4 {
-		if d := s.a.ForwardTarget(context.Background(), s.rt, project); d != (edge.ForwardDecision{}) {
+		if d := s.a.ForwardTarget(context.Background(), s.rt, project); d != (edge.ForwardDecision{Wakes: true}) {
 			t.Fatal(d)
 		}
 	}
@@ -546,7 +546,7 @@ func TestPlacementStaleSelfUsesBase(t *testing.T) {
 	snap := placementSnapshot(time.Now())
 	snap.Usable = false
 	d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return snap })
-	if d != (edge.ForwardDecision{}) {
+	if d != (edge.ForwardDecision{Wakes: true}) {
 		t.Fatal(d)
 	}
 	putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, time.Now().Add(time.Minute)))
@@ -561,7 +561,7 @@ func TestPlacementStaleSelfUsesBase(t *testing.T) {
 func TestPlacementNoSnapshotUsesBase(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	s.rt.HA = true
-	if d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return boxchoice.WakeSnapshot{Enabled: true} }); d != (edge.ForwardDecision{}) {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, func() boxchoice.WakeSnapshot { return boxchoice.WakeSnapshot{Enabled: true} }); d != (edge.ForwardDecision{Wakes: true}) {
 		t.Fatal(d)
 	}
 	if _, err := s.wakeForTest(context.Background()); err != nil {

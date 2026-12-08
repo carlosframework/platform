@@ -1012,7 +1012,7 @@ func TestFrontForwardSkips(t *testing.T) {
 	direct := func(t *testing.T, r *http.Request, up upstream, hopped, isDoor bool) {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		if x.a.edge.frontForwardHA(rec, r, fwHost, up, hopped, isDoor) {
+		if _, answered := x.a.edge.frontForwardHA(rec, r, fwHost, up, hopped, isDoor); answered {
 			t.Fatal("frontForwardHA answered")
 		}
 		if rec.Code != http.StatusOK || rec.Body.Len() != 0 || len(rec.Header()) != 0 {

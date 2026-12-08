@@ -349,6 +349,25 @@ func (b *ExecBackend) acquireLegacy(ctx context.Context, prefix string) (*lease.
 	return lease.AcquireAs(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, ttl, b.LeaseIdentity)
 }
 
+// errLeaseHeld: the per-host lease is held elsewhere. On one box this means a
+// previous incarnation hasn't released (crashed agent; lease expires within
+// ~lease.LeaseTTL) — the edge answers 503 with Retry-After. leaseError,
+// below, makes one from the lease package's.
+type errLeaseHeld struct {
+	holder     string
+	retryAfter time.Duration
+	// gen is the held lock's generation, when the HA acquire read it.
+	gen int64
+	// learned is set by learnLeaseHolder, before the wake's waiters are
+	// released, when it made the holder cache name the lease's holder: a
+	// live box this box can forward to (#1815, forwardToLearnedHolder).
+	learned bool
+}
+
+func (e *errLeaseHeld) Error() string {
+	return fmt.Sprintf("instance lease held by %q (retry in %s)", e.holder, e.retryAfter)
+}
+
 // leaseError maps a lease package error onto the activator's: a held lease
 // is errLeaseHeld (503 with the holder's Retry-After), an HA acquire's
 // refusal errLeaseRefused, and anything else as it is (an obligation that

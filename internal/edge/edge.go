@@ -2690,14 +2690,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// route this box serves, right before the front forward and every
 	// per-request step below. A host that is not moving here goes on as
 	// today, carrying its admission ticket while it is in this handler.
+	var answered bool
 	if up.route.HA && up.hibernating {
-		var answered bool
 		if r, answered = e.moveGate(w, r, host, up.route, true, up.regional == regionalNone && !isDoor && !fromTunnel(r.Context()) && !pinned); answered {
 			return
 		}
 		defer ReleaseMoveTicket(r)
 	}
-	if e.frontForwardHA(w, r, host, up, hopped, isDoor) {
+	if r, answered = e.frontForwardHA(w, r, host, up, hopped, isDoor); answered {
 		return
 	}
 	if movePauseHook != nil && up.route.HA {
@@ -3492,6 +3492,11 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		return
 	}
 	if rec.status < 200 || rec.status >= 300 {
+		return
+	}
+	// Another box's answer, relayed after this box's wake met its lease
+	// (#1815): that box served it, and stores it if it may.
+	if o := outcomeFrom(rec.request); o != nil && o.relayed {
 		return
 	}
 	cc := joinHeader(rec.Header(), "Cache-Control")
