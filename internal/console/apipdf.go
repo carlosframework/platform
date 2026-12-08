@@ -1,7 +1,9 @@
 package console
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -14,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 var pdfRoutes = map[string]bool{
@@ -131,7 +134,7 @@ func (s *Server) handleAPIPDF(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	release, refusal := s.pdfLimiter.acquire(acct.Sqid, now)
+	release, refusal := s.pdfLimiter.acquire(acct.Sqid, app, now)
 	if refusal != nil {
 		out.Header().Set("Retry-After", strconv.Itoa(refusal.RetryAfter))
 		jsonError(out, refusal.Status, refusal.Msg)
@@ -208,7 +211,7 @@ func (s *Server) handleAPIPDF(w http.ResponseWriter, r *http.Request) {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				row.Outcome = pdfRendered
 			}
-			return nil
+			return pdfExplainEngineError(resp)
 		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			var tooLarge *http.MaxBytesError
@@ -470,6 +473,67 @@ func (w *pdfIdleWatchdog) stop() pdfOutcome {
 	w.stopped = true
 	w.timer.Stop()
 	return w.expired
+}
+
+// pdfEngineErrorKeys are the engine answers the door rewords (#1816), so
+// the caller can tell its own input (400), its own page (409) and the
+// engine's trouble (503) apart. Other statuses pass through as sent.
+var pdfEngineErrorKeys = map[int]string{
+	http.StatusBadRequest:         "pdf.engine_bad_request",
+	http.StatusConflict:           "pdf.engine_page_failed",
+	http.StatusServiceUnavailable: "pdf.engine_unavailable",
+}
+
+// pdfExplainEngineError replaces a 400, 409 or 503 engine body with the
+// door's JSON error carrying the engine's reason. A 503 gains the same
+// Retry-After as the door's own busy refusal.
+func pdfExplainEngineError(resp *http.Response) error {
+	key, ok := pdfEngineErrorKeys[resp.StatusCode]
+	if !ok {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]string{"error": pdfText(key, pdfEngineReason(raw, resp.StatusCode))})
+	if err != nil {
+		return err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Del("Content-Disposition")
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		resp.Header.Set("Retry-After", "2")
+	}
+	return nil
+}
+
+// pdfEngineReason turns an engine's plain-text error into one line for the
+// door's message: control characters dropped, whitespace runs folded to a
+// space, a final full stop dropped (the message adds its own), at most 500
+// characters including a closing "..." when cut.
+func pdfEngineReason(raw []byte, status int) string {
+	text := strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case unicode.IsControl(r):
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(string(raw), ""))
+	text = strings.TrimRight(strings.Join(strings.Fields(text), " "), ". ")
+	if text == "" {
+		return http.StatusText(status)
+	}
+	if runes := []rune(text); len(runes) > 500 {
+		text = string(runes[:497]) + "..."
+	}
+	return text
 }
 
 func pdfFilterResponseHeaders(header http.Header) {

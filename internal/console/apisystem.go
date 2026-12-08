@@ -275,6 +275,14 @@ func (s *Server) handleAPISystemPDFGet(w http.ResponseWriter, r *http.Request) {
 		"rendered_24h": rendered,
 		"refused_24h":  refused,
 		"failed_24h":   failed,
+		"limits": map[string]int{
+			"app_inflight":     s.pdfLimiter.limits.AppInflight,
+			"account_inflight": s.pdfLimiter.limits.AccountInflight,
+			"per_minute":       s.pdfLimiter.limits.PerMinute,
+			"burst":            s.pdfLimiter.limits.Burst,
+			"total_inflight":   s.pdfLimiter.limits.TotalInflight,
+		},
+		"running": s.pdfLimiter.inflight(),
 	}
 	if s.cfg.PDFEngine != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)

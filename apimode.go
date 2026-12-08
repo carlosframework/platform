@@ -2161,32 +2161,6 @@ func (s *apiSession) systemAntivirusStatus(ctx context.Context) (apiSystemAntivi
 	return out, nil
 }
 
-type systemPDFStatus struct {
-	Configured  bool   `json:"configured"`
-	Addr        string `json:"addr"`
-	Healthy     bool   `json:"healthy"`
-	Version     string `json:"version"`
-	Error       string `json:"error"`
-	Rendered24h int64  `json:"rendered_24h"`
-	Refused24h  int64  `json:"refused_24h"`
-	Failed24h   int64  `json:"failed_24h"`
-}
-
-func (a *apiSession) systemPDFStatus(ctx context.Context) (systemPDFStatus, error) {
-	status, body, err := a.getJSON(ctx, "/api/cli/system/pdf")
-	if err != nil {
-		return systemPDFStatus{}, err
-	}
-	if status != http.StatusOK {
-		return systemPDFStatus{}, apiErrorFromBody(status, body)
-	}
-	var out systemPDFStatus
-	if err := json.Unmarshal(body, &out); err != nil {
-		return systemPDFStatus{}, err
-	}
-	return out, nil
-}
-
 func storeOperatorError(status int, body []byte) error {
 	var e struct {
 		Error string `json:"error"`

@@ -951,6 +951,14 @@ func printSystemPDF(w io.Writer, st systemPDFStatus) {
 			fmt.Fprintf(w, "health: not answering (%s)\n", clean(st.Error))
 		}
 	}
+	if l := st.Limits; l.AppInflight > 0 {
+		if l.AccountInflight > 0 {
+			fmt.Fprintf(w, "limits: %d running per app, %d per account, %d across the deployment; %d a minute per account, burst %d\n", l.AppInflight, l.AccountInflight, l.TotalInflight, l.PerMinute, l.Burst)
+		} else {
+			fmt.Fprintf(w, "limits: %d running per app, no account cap, %d across the deployment; %d a minute per account, burst %d\n", l.AppInflight, l.TotalInflight, l.PerMinute, l.Burst)
+		}
+		fmt.Fprintf(w, "running now: %d\n", st.Running)
+	}
 	fmt.Fprintf(w, "last 24 hours: %d rendered, %d refused, %d failed\n", st.Rendered24h, st.Refused24h, st.Failed24h)
 }
 
