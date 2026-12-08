@@ -256,12 +256,14 @@ func TestEdgeRulesPutAudits(t *testing.T) {
 	if status, _, body := edgeRulesReq(t, fx, http.MethodPut, owner, `{"headers":["Host"]}`, map[string]string{"If-Match": etag}); status != http.StatusBadRequest {
 		t.Fatalf("Host = %d %s, want 400", status, body)
 	}
+	etag = put(`{"headers":[],"paths":[],"cdn_client_ip":true}`, map[string]string{"If-Match": etag})
 	put(`{"headers":[],"paths":[]}`, map[string]string{"If-Match": etag})
 
 	want := []string{ // newest first
-		"removed all reserved headers and private paths (cli)",
-		"set reserved headers to X-Tito-Partner-Brand and private paths to none (cli)",
-		"set reserved headers to X-Tito-Auth-*, X-Tito-Partner-Brand and private paths to /__internal, /ops (cli)",
+		"removed all reserved headers and private paths, and stopped passing CDN address headers (cli)",
+		"set reserved headers to none, private paths to none and CDN address headers to passed (cli)",
+		"set reserved headers to X-Tito-Partner-Brand, private paths to none and CDN address headers to removed (cli)",
+		"set reserved headers to X-Tito-Auth-*, X-Tito-Partner-Brand, private paths to /__internal, /ops and CDN address headers to removed (cli)",
 	}
 	got := rows()
 	if len(got) != len(want) {
@@ -784,12 +786,12 @@ func edgeRulesInstance(t *testing.T, fx *consoleFixture, host, region string) {
 // (both lists empty, or zero bytes) stays allowed, and an app whose
 // instances are all off fleets is unaffected.
 func TestEdgeRulesPutRefusesFleetApps(t *testing.T) {
-	const want = `{"error":"titogo runs on a fleet, and reserved headers and private paths don't work on fleets yet"}`
+	const want = `{"error":"titogo runs on a fleet, and reserved headers, private paths and CDN address headers don't work on fleets yet"}`
 	t.Run("fleet", func(t *testing.T) {
 		fx, owner := edgeRulesOwner(t, "code-edgerules-fleet")
 		edgeRulesInstance(t, fx, "acme.go.tito.io", "ie")
 		edgeRulesInstance(t, fx, "fleet.go.tito.io", "fleet/acme")
-		for _, b := range []string{`{"headers":["X-Tito-Partner-Brand"]}`, `{"paths":["/__internal"]}`} {
+		for _, b := range []string{`{"headers":["X-Tito-Partner-Brand"]}`, `{"paths":["/__internal"]}`, `{"cdn_client_ip":true}`} {
 			status, _, body := edgeRulesReq(t, fx, http.MethodPut, owner, b, map[string]string{"If-None-Match": "*"})
 			if status != http.StatusConflict || strings.TrimSpace(body) != want {
 				t.Errorf("%s on a fleet app = %d %s, want 409 %s", b, status, body, want)
@@ -828,7 +830,7 @@ func TestEdgeRulesPutRefusesFleetApps(t *testing.T) {
 // legacy placement (legacyFleetFromRoutes), and another account's or
 // another app's fleet row is not this app's, so neither refuses.
 func TestEdgeRulesPutRefusesLegacyFleetApps(t *testing.T) {
-	const want = `{"error":"titogo runs on a fleet, and reserved headers and private paths don't work on fleets yet"}`
+	const want = `{"error":"titogo runs on a fleet, and reserved headers, private paths and CDN address headers don't work on fleets yet"}`
 	t.Run("legacy route", func(t *testing.T) {
 		fx, owner := edgeRulesOwner(t, "code-edgerules-legacy")
 		reg := openTestReg(t, fx)
@@ -884,7 +886,7 @@ func TestEdgeRulesPutRefusesLegacyFleetApps(t *testing.T) {
 // the stored object's ETag unchanged and no audit row. Clearing stays
 // allowed.
 func TestEdgeRulesPutRefusesStoredFleetPlacementWithoutRegistry(t *testing.T) {
-	const want = `{"error":"titogo runs on a fleet, and reserved headers and private paths don't work on fleets yet"}`
+	const want = `{"error":"titogo runs on a fleet, and reserved headers, private paths and CDN address headers don't work on fleets yet"}`
 	fx, owner := edgeRulesOwner(t, "code-edgerules-stored-fleet")
 	fx.srv.cfg.Registry = ""
 	status, h, body := edgeRulesReq(t, fx, http.MethodPut, owner, `{"headers":[],"paths":[]}`, map[string]string{"If-None-Match": "*"})

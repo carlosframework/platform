@@ -115,6 +115,8 @@ func normalizeHairpin(r *http.Request) {
 			delete(r.Header, key)
 		}
 	}
+	// Every other address claim, in every spelling (clientip.go, #1791).
+	stripLocalClaims(r)
 }
 
 // ConfigureGroupHairpin preserves the exact fixed-box listener/server objects.

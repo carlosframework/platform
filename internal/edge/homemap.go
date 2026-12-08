@@ -89,6 +89,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clientip"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/lbhealth"
@@ -1819,8 +1820,19 @@ func (m *homeMap) logStaleHop(host string) {
 // TLS, so both are correct as computed here and need no restore. It touches
 // only pr.Out, so reading the inbound chain after it is the same read as
 // before it.
+//
+// It also removes every client address claim from what it sends
+// (clientip.go, #1791): CF-Connecting-IP and True-Client-IP stay only for
+// a request edgeRulesAdmit released to an app that opted in.
 func setForwarded(pr *httputil.ProxyRequest) {
+	forwardHeaders(pr, cdnReleased(pr.In.Context()))
+}
+
+// forwardHeaders is setForwarded's body, with the CDN pair's fate given.
+func forwardHeaders(pr *httputil.ProxyRequest, keepCDN bool) {
 	pr.SetXForwarded()
+	clientip.Strip(pr.Out.Header, keepCDN)
+	clientip.Strip(pr.Out.Trailer, false)
 	// Last, whichever branch below returns: the proof signs the chain as it
 	// finally leaves (forwardproof.go).
 	defer signForwarded(pr)

@@ -242,6 +242,12 @@ func (e *Edge) edgeRulesAdmit(w http.ResponseWriter, r *http.Request, up upstrea
 		http.Error(w, "404 page not found", http.StatusNotFound)
 		return false
 	}
+	// The app's CDN opt-in (#1791, clientip.go): the pair arrival set
+	// aside goes back on the header before the app's reserved headers are
+	// stripped, so a reservation still wins.
+	if up.rules.KeepsCDNClientIP() {
+		releaseCDN(r)
+	}
 	up.rules.StripHeaders(r.Header)
 	up.rules.StripHeaders(r.Trailer)
 	if r.Body != nil && r.Body != http.NoBody {

@@ -28,10 +28,10 @@ const edgeRulesCopyRecordPath = "docs/superpowers/plans/2026-12-04-edge-reserved
 
 var edgeRulesCopyIDPattern = regexp.MustCompile(`^ER-[0-9]+$`)
 
-// edgeRulesCopyIDs is the record's inventory, pinned: ER-1 to ER-27.
+// edgeRulesCopyIDs is the record's inventory, pinned: ER-1 to ER-35.
 var edgeRulesCopyIDs = func() []string {
-	ids := make([]string, 0, 27)
-	for i := 1; i <= 27; i++ {
+	ids := make([]string, 0, 35)
+	for i := 1; i <= 35; i++ {
 		ids = append(ids, "ER-"+strconv.Itoa(i))
 	}
 	return ids

@@ -43,19 +43,27 @@ const fileName = "edge-rules.json"
 // ErrSchema is Parse's answer for a body whose schema is not Schema.
 var ErrSchema = errors.New("edgerules: unsupported schema")
 
-// Rules is the object's body: {"schema":1,"headers":[...],"paths":[...]}.
+// Rules is the object's body: {"schema":1,"headers":[...],"paths":[...]},
+// with "cdn_client_ip":true when the app keeps its CDN's address headers.
 //
 // A header entry is an HTTP token. A trailing * makes it a prefix. A path
 // entry starts with /, is not / alone, and equals its own path.Clean.
+//
+// CDNClientIP is the app's opt-in (#1791) to receive CF-Connecting-IP and
+// True-Client-IP, which the edge otherwise removes with every other header
+// that claims a visitor's address (internal/clientip). It is omitted while
+// false, so the stored object of an app that never turns it on is
+// byte-for-byte what a box from before the field parses (Parse is strict).
 type Rules struct {
-	Schema  int      `json:"schema"`
-	Headers []string `json:"headers"`
-	Paths   []string `json:"paths"`
+	Schema      int      `json:"schema"`
+	Headers     []string `json:"headers"`
+	Paths       []string `json:"paths"`
+	CDNClientIP bool     `json:"cdn_client_ip,omitempty"`
 }
 
-// Empty reports whether r reserves nothing. An empty object reads the same
-// as an absent one.
-func (r Rules) Empty() bool { return len(r.Headers) == 0 && len(r.Paths) == 0 }
+// Empty reports whether r sets nothing: no list entry and the CDN headers
+// off. An empty object reads the same as an absent one.
+func (r Rules) Empty() bool { return len(r.Headers) == 0 && len(r.Paths) == 0 && !r.CDNClientIP }
 
 // Key is the app's edge-rules object, release.AppPrefix(acct, app) +
 // "edge-rules.json" (TestKeyIsUnderTheAppPrefix pins the two together;
@@ -273,7 +281,7 @@ func dropControls(p string) string {
 // kept), paths lower-cased, Schema set. The lists come back non-nil, so an
 // empty setting marshals as [] rather than null.
 func Normalize(r Rules) Rules {
-	out := Rules{Schema: Schema, Headers: make([]string, 0, len(r.Headers)), Paths: make([]string, 0, len(r.Paths))}
+	out := Rules{Schema: Schema, Headers: make([]string, 0, len(r.Headers)), Paths: make([]string, 0, len(r.Paths)), CDNClientIP: r.CDNClientIP}
 	for _, h := range r.Headers {
 		name, prefix := strings.CutSuffix(h, "*")
 		name = textproto.CanonicalMIMEHeaderKey(name)
@@ -330,11 +338,12 @@ type Matcher struct {
 	names    map[string]bool // folded exact header names
 	prefixes []string        // folded header prefixes, * cut
 	paths    []string        // lower-cased path prefixes
+	cdn      bool            // Rules.CDNClientIP
 }
 
 // Compile builds the Matcher for r. r must already be Valid.
 func Compile(r Rules) *Matcher {
-	m := &Matcher{names: make(map[string]bool, len(r.Headers))}
+	m := &Matcher{names: make(map[string]bool, len(r.Headers)), cdn: r.CDNClientIP}
 	for _, h := range r.Headers {
 		if name, prefix := strings.CutSuffix(h, "*"); prefix {
 			m.prefixes = append(m.prefixes, foldHeader(name))
@@ -355,13 +364,20 @@ func (m *Matcher) Equal(o *Matcher) bool {
 	if m == nil || o == nil {
 		return m == o
 	}
-	return maps.Equal(m.names, o.names) && slices.Equal(m.prefixes, o.prefixes) && slices.Equal(m.paths, o.paths)
+	return maps.Equal(m.names, o.names) && slices.Equal(m.prefixes, o.prefixes) && slices.Equal(m.paths, o.paths) && m.cdn == o.cdn
 }
 
-// Empty reports whether m reserves nothing: no header and no path. A nil
-// m is empty.
+// KeepsCDNClientIP reports whether the app opted in to CF-Connecting-IP
+// and True-Client-IP (Rules.CDNClientIP). A nil m does not.
+func (m *Matcher) KeepsCDNClientIP() bool { return m != nil && m.cdn }
+
+// Empty reports whether m sets nothing: no header, no path and the CDN
+// opt-in off. An app with the opt-in is not empty, so, like an app with
+// rules, it is never held and never served from the far cache: those
+// deliveries outlive the admission that decided the request's headers
+// (#1791 R1). A nil m is empty.
 func (m *Matcher) Empty() bool {
-	return m == nil || len(m.names) == 0 && len(m.prefixes) == 0 && len(m.paths) == 0
+	return m == nil || len(m.names) == 0 && len(m.prefixes) == 0 && len(m.paths) == 0 && !m.cdn
 }
 
 // StripHeaders deletes every key in h that a header entry matches, folding

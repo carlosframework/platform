@@ -164,7 +164,7 @@ func TestReservedShowPrintsTheApprovedLines(t *testing.T) {
 	if err := reservedShow(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", &out); err != nil {
 		t.Fatal(err)
 	}
-	want := "reserved headers\n  X-Tito-Auth-*\n  X-Tito-Partner-Brand\nprivate paths\n  none\n" + erPickup
+	want := "reserved headers\n  X-Tito-Auth-*\n  X-Tito-Partner-Brand\nprivate paths\n  none\nCDN address headers\n  removed\n" + erPickup
 	if out.String() != want {
 		t.Fatalf("show printed\n%q\nwant\n%q", out.String(), want)
 	}
@@ -175,7 +175,7 @@ func TestReservedShowPrintsTheApprovedLines(t *testing.T) {
 	if err := reservedShow(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", &out); err != nil {
 		t.Fatal(err)
 	}
-	if want := "reserved headers\n  none\nprivate paths\n  none\n" + erPickup; out.String() != want {
+	if want := "reserved headers\n  none\nprivate paths\n  none\nCDN address headers\n  removed\n" + erPickup; out.String() != want {
 		t.Fatalf("show of nothing printed %q, want %q", out.String(), want)
 	}
 }
@@ -187,7 +187,7 @@ func TestReservedSetPathKeepsHeaders(t *testing.T) {
 	fc.store(edgerules.Rules{Headers: []string{"X-Tito-Partner-Brand"}, Paths: []string{"/old"}})
 	etag := fc.etag
 	var out bytes.Buffer
-	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, []string{"/__internal"}, &out); err != nil {
+	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, []string{"/__internal"}, nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	puts := fc.putsSeen()
@@ -206,7 +206,7 @@ func TestReservedSetPathKeepsHeaders(t *testing.T) {
 
 	// -header alone keeps the paths, and several -header values are the list.
 	out.Reset()
-	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-A-One", "X-B-Two"}, nil, &out); err != nil {
+	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-A-One", "X-B-Two"}, nil, nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	puts = fc.putsSeen()
@@ -220,7 +220,7 @@ func TestReservedSetPathKeepsHeaders(t *testing.T) {
 func TestReservedSetCreates(t *testing.T) {
 	fc := newERConsole(t)
 	var out bytes.Buffer
-	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-Tito-Partner-Brand"}, nil, &out); err != nil {
+	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-Tito-Partner-Brand"}, nil, nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	puts := fc.putsSeen()
@@ -238,7 +238,7 @@ func TestReservedSetRetriesA412(t *testing.T) {
 	fc.store(edgerules.Rules{Headers: []string{"X-Tito-Partner-Brand"}})
 	fc.putAnswers = []erAnswer{{http.StatusPreconditionFailed, `{"error":"Precondition Failed"}`}}
 	var out bytes.Buffer
-	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, []string{"/__internal"}, &out); err != nil {
+	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, []string{"/__internal"}, nil, &out); err != nil {
 		t.Fatalf("412 then 200: %v", err)
 	}
 	if puts := fc.putsSeen(); len(puts) != 2 {
@@ -265,7 +265,7 @@ func TestReservedSetThree412sIsBusy(t *testing.T) {
 	lost := erAnswer{http.StatusPreconditionFailed, `{"error":"Precondition Failed"}`}
 	fc.putAnswers = []erAnswer{lost, lost, lost, {http.StatusOK, `{}`}}
 	var out bytes.Buffer
-	err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-Tito-Partner-Brand"}, nil, &out)
+	err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-Tito-Partner-Brand"}, nil, nil, &out)
 	if err == nil || err.Error() != "someone else changed these lists while this ran. Run it again to apply yours on top." {
 		t.Fatalf("err = %v, want the approved busy sentence", err)
 	}
@@ -294,7 +294,7 @@ func TestReservedClearSendsEmptyListsWithETag(t *testing.T) {
 	if want := `{"schema":1,"headers":[],"paths":[]}`; strings.TrimSpace(puts[0].body) != want {
 		t.Errorf("PUT body = %s, want %s", puts[0].body, want)
 	}
-	if want := "reserved headers and private paths removed for shop\n" + erPickup; out.String() != want {
+	if want := "reserved headers and private paths removed for shop\nthe edge now removes CF-Connecting-IP and True-Client-IP for shop\n" + erPickup; out.String() != want {
 		t.Errorf("clear printed %q, want %q", out.String(), want)
 	}
 }
@@ -312,7 +312,7 @@ func TestReservedUnreadableObject(t *testing.T) {
 	if err := reservedShow(t.Context(), sess, erAcct, "shop", &out); err == nil || err.Error() != unreadable {
 		t.Errorf("show err = %v, want %q", err, unreadable)
 	}
-	if err := reservedSet(t.Context(), sess, erAcct, "shop", nil, []string{"/x"}, &out); err == nil || err.Error() != unreadable {
+	if err := reservedSet(t.Context(), sess, erAcct, "shop", nil, []string{"/x"}, nil, &out); err == nil || err.Error() != unreadable {
 		t.Errorf("set err = %v, want %q", err, unreadable)
 	}
 	if out.Len() != 0 || len(fc.putsSeen()) != 0 {
@@ -361,7 +361,7 @@ func TestReservedRelaysConsoleRefusals(t *testing.T) {
 		fc.putAnswers = []erAnswer{{c.status, string(b)}}
 		// A valid header, so the CLI's own check (reservedApply) sends it
 		// and the console's answer is what comes back.
-		err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-Tito-Partner-Brand"}, nil, io.Discard)
+		err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-Tito-Partner-Brand"}, nil, nil, io.Discard)
 		if err == nil || err.Error() != c.msg {
 			t.Errorf("%d: err = %v, want %q", c.status, err, c.msg)
 		}
@@ -442,7 +442,7 @@ func erLogLine(text string) *regexp.Regexp {
 // 1, before the CLI looks for a console.
 func TestReservedSetNeedsAFlag(t *testing.T) {
 	out, errOut, code := reservedBin(t, nil, "reserved", "set", "-app", "shop")
-	if code != 1 || out != "" || !erLogLine("nothing to set: name at least one -header or -path").MatchString(errOut) {
+	if code != 1 || out != "" || !erLogLine(reservedSetNothing).MatchString(errOut) {
 		t.Fatalf("set with no flags: exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
@@ -461,6 +461,8 @@ func TestReservedUsage(t *testing.T) {
 		{[]string{"reserved", "show", "-bogus"}, 2},
 		{[]string{"reserved", "set", "-app", "shop", "-headr", "X-A-One"}, 2},
 		{[]string{"reserved", "clear", "-app"}, 2},
+		{[]string{"reserved", "set", "-app", "shop", "-cdn-ip", "yes"}, 2},
+		{[]string{"reserved", "set", "-app", "shop", "-cdn-ip"}, 2},
 	} {
 		out, errOut, code := reservedBin(t, nil, c.args...)
 		if code != c.code || out != "" || errOut != reservedUsage {
@@ -517,7 +519,7 @@ func TestReservedEvery403IsOwnerOnly(t *testing.T) {
 		}
 		fc = newERConsole(t)
 		fc.putAnswers = []erAnswer{{http.StatusForbidden, body}}
-		if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, []string{"/__internal"}, io.Discard); err == nil || err.Error() != ownerOnly {
+		if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, []string{"/__internal"}, nil, io.Discard); err == nil || err.Error() != ownerOnly {
 			t.Errorf("PUT 403 %s: err = %v, want %q", body, err, ownerOnly)
 		}
 	}
@@ -684,5 +686,67 @@ func TestRunReservedDirectBucketPrintsUsage(t *testing.T) {
 		if code != 1 || out != "" || errOut != reservedUsage {
 			t.Errorf("%v in direct bucket mode: exit %d, stdout %q, stderr %q, want the usage alone and exit 1", args, code, out, errOut)
 		}
+	}
+}
+
+// -cdn-ip (#1791): on and off are written on top of what is stored, the
+// lists untouched; a set that names no list leaves both lists alone and
+// says only the CDN line; the stored setting survives a later -header.
+func TestReservedSetCDN(t *testing.T) {
+	fc := newERConsole(t)
+	fc.store(edgerules.Rules{Headers: []string{"X-Tito-Partner-Brand"}})
+	on, off := true, false
+	var out bytes.Buffer
+	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, nil, &on, &out); err != nil {
+		t.Fatal(err)
+	}
+	puts := fc.putsSeen()
+	if want := `{"schema":1,"headers":["X-Tito-Partner-Brand"],"paths":[],"cdn_client_ip":true}`; len(puts) != 1 || strings.TrimSpace(puts[0].body) != want {
+		t.Fatalf("PUTs = %+v, want one with body %s", puts, want)
+	}
+	if want := "shop now gets CF-Connecting-IP and True-Client-IP from your CDN\n" + erPickup; out.String() != want {
+		t.Errorf("set -cdn-ip on printed %q, want %q", out.String(), want)
+	}
+
+	// A later -header keeps the setting.
+	out.Reset()
+	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", []string{"X-A-One"}, nil, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"schema":1,"headers":["X-A-One"],"paths":[],"cdn_client_ip":true}`; strings.TrimSpace(fc.putsSeen()[1].body) != want {
+		t.Errorf("PUT body = %s, want %s", fc.putsSeen()[1].body, want)
+	}
+
+	// show says so.
+	out.Reset()
+	if err := reservedShow(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := "reserved headers\n  X-A-One\nprivate paths\n  none\nCDN address headers\n  passed to the app\n" + erPickup; out.String() != want {
+		t.Errorf("show printed %q, want %q", out.String(), want)
+	}
+
+	// off: the field is omitted, as a console from before it stores.
+	out.Reset()
+	if err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, nil, &off, &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"schema":1,"headers":["X-A-One"],"paths":[]}`; strings.TrimSpace(fc.putsSeen()[2].body) != want {
+		t.Errorf("PUT body = %s, want %s", fc.putsSeen()[2].body, want)
+	}
+	if want := "the edge now removes CF-Connecting-IP and True-Client-IP for shop\n" + erPickup; out.String() != want {
+		t.Errorf("set -cdn-ip off printed %q, want %q", out.String(), want)
+	}
+}
+
+// A console from before the setting refuses the field by name; the CLI
+// says so in its own words rather than relaying the decode error.
+func TestReservedSetCDNOldConsole(t *testing.T) {
+	fc := newERConsole(t)
+	fc.putAnswers = []erAnswer{{http.StatusBadRequest, `{"error":"json: unknown field \"cdn_client_ip\""}`}}
+	on := true
+	err := reservedSet(t.Context(), newTestSession(fc.ts.URL), erAcct, "shop", nil, nil, &on, io.Discard)
+	if err == nil || err.Error() != reservedCDNOld {
+		t.Fatalf("set -cdn-ip on against an old console: %v, want %q", err, reservedCDNOld)
 	}
 }

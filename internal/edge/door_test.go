@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/carlosframework/platform/internal/clientip"
 	"io"
 	"net"
 	"net/http"
@@ -512,11 +513,11 @@ func TestDoorPresentsTheBoxAddress(t *testing.T) {
 	}
 }
 
-// allAlternates sets every name in doorAddressHeaders, plus the four
+// allAlternates sets every name in clientip.Headers (the edge's one list), plus the four
 // stripForwardedHeaders names, to addr.
 func allAlternates(addr string) map[string]string {
 	h := map[string]string{"Forwarded": "for=" + addr, "X-Forwarded-For": addr, "X-Forwarded-Host": "evil.test", "X-Forwarded-Proto": "http"}
-	for _, n := range doorAddressHeaders {
+	for _, n := range clientip.Headers {
 		h[n] = addr
 	}
 	return h
@@ -528,16 +529,16 @@ func TestDoorStripsAlternateAddressHeaders(t *testing.T) {
 	for _, want := range []string{"X-Forwarded", "Forwarded-For", "Client-IP", "X-Real-IP", "True-Client-IP",
 		"CF-Connecting-IP", "Fastly-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "X-Originating-IP"} {
 		found := false
-		for _, n := range doorAddressHeaders {
+		for _, n := range clientip.Headers {
 			found = found || n == want
 		}
 		if !found {
-			t.Fatalf("doorAddressHeaders lacks %s", want)
+			t.Fatalf("clientip.Headers lacks %s", want)
 		}
 	}
 	wantServed(t, s.do(t, http.MethodGet, doorOwnHost, "/", s.key, allAlternates("8.8.8.8"), nil), doorOwnBody, "door request")
 	_, hdr, _ := s.own.seen()
-	for _, n := range doorAddressHeaders {
+	for _, n := range clientip.Headers {
 		if v := hdr.Values(n); len(v) != 0 {
 			t.Fatalf("%s = %q reached the app", n, v)
 		}
@@ -868,7 +869,7 @@ func TestDoorBackhaulPresentsTheBoxAddress(t *testing.T) {
 		if got := hdr.Values("X-Forwarded-Proto"); len(got) != 1 || got[0] != "https" {
 			t.Fatalf("%s: X-Forwarded-Proto = %q, want https", what, got)
 		}
-		for _, n := range append([]string{"Forwarded", doorkey.Header, hopHeader, hopAuthHeader}, doorAddressHeaders...) {
+		for _, n := range append([]string{"Forwarded", doorkey.Header, hopHeader, hopAuthHeader}, clientip.Headers...) {
 			if v := hdr.Values(n); len(v) != 0 {
 				t.Fatalf("%s: %s = %q reached the far app", what, n, v)
 			}

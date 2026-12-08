@@ -80,13 +80,6 @@ func (e *Edge) doorReservedHost(host string) bool {
 	return e.steeringHost != "" && h == strings.ToLower(strings.TrimSuffix(e.steeringHost, "."))
 }
 
-// doorAddressHeaders are the client-address headers beyond the four
-// stripForwardedHeaders deletes, each read as the visitor's address by some
-// framework (Rails reads Client-IP; python-ipware reads X-Forwarded and
-// Forwarded-For among others).
-var doorAddressHeaders = []string{"X-Forwarded", "Forwarded-For", "Client-IP", "X-Real-IP", "True-Client-IP",
-	"CF-Connecting-IP", "Fastly-Client-IP", "X-Client-IP", "X-Cluster-Client-IP", "X-Originating-IP"}
-
 // serveDoor is the door's handler: authenticate, rewrite, and hand the
 // request to ServeHTTP marked as a door caller.
 func (e *Edge) serveDoor(w http.ResponseWriter, r *http.Request) {
@@ -119,10 +112,10 @@ func (e *Edge) doorRequest(r *http.Request) (*http.Request, bool) {
 	// No visitor address is believed: every header that claims one goes,
 	// and the request comes from this box's own public address, exactly as
 	// it would through the public URL.
+	// The claim list is the edge's one list (clientip.go, #1791), every
+	// spelling; a box-local caller keeps none of it, the CDN pair included.
 	stripForwardedHeaders(r)
-	for _, h := range doorAddressHeaders {
-		r.Header.Del(h)
-	}
+	stripLocalClaims(r)
 	r.RemoteAddr = net.JoinHostPort(e.doorAddr, "0")
 	return r.WithContext(context.WithValue(r.Context(), doorCallerKey{}, doorCaller{Account: tok.Account, App: tok.App})), true
 }

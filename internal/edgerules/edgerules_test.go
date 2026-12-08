@@ -1,6 +1,7 @@
 package edgerules
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -339,5 +340,48 @@ func TestKeyIsUnderTheAppPrefix(t *testing.T) {
 		if ok != release.ValidApp(app) {
 			t.Errorf("KeyFor accepts app %q: %v, release.ValidApp says %v", app, ok, release.ValidApp(app))
 		}
+	}
+}
+
+// The CDN opt-in (#1791): parsed, carried through Normalize and Compile,
+// compared by Equal, and omitted from the stored form while off, so an
+// app that never sets it stores exactly what a box from before the field
+// parses.
+func TestCDNClientIP(t *testing.T) {
+	r, err := Parse([]byte(`{"schema":1,"headers":[],"paths":[],"cdn_client_ip":true}`))
+	if err != nil || !r.CDNClientIP || r.Empty() {
+		t.Fatalf("Parse = %+v, %v; want the opt-in set and not Empty", r, err)
+	}
+	n, err := NormalizeValid(r)
+	if err != nil || !n.CDNClientIP {
+		t.Fatalf("NormalizeValid = %+v, %v; want the opt-in kept", n, err)
+	}
+	m := Compile(n)
+	if !m.KeepsCDNClientIP() {
+		t.Fatal("Compile dropped the opt-in")
+	}
+	if m.Empty() {
+		t.Fatal("a matcher with the opt-in is not Empty: an opted-in app is never held or far-served")
+	}
+	off := Compile(Normalize(Rules{}))
+	if off.KeepsCDNClientIP() || (*Matcher)(nil).KeepsCDNClientIP() {
+		t.Fatal("the opt-in is off by default")
+	}
+	if m.Equal(off) || off.Equal(m) {
+		t.Fatal("Equal must tell the opt-in apart, so a change reloads held streams")
+	}
+	b, err := json.Marshal(Normalize(Rules{Headers: []string{"X-A"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(b), `{"schema":1,"headers":["X-A"],"paths":[]}`; got != want {
+		t.Fatalf("stored form with the opt-in off = %s, want %s", got, want)
+	}
+	b, _ = json.Marshal(n)
+	if got, want := string(b), `{"schema":1,"headers":[],"paths":[],"cdn_client_ip":true}`; got != want {
+		t.Fatalf("stored form with the opt-in on = %s, want %s", got, want)
+	}
+	if _, err := Parse([]byte(`{"schema":1,"cdn_client_ip":"yes"}`)); err == nil {
+		t.Fatal("a non-boolean opt-in parsed")
 	}
 }

@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/apperr"
+	"github.com/carlosframework/platform/internal/clientip"
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/consolefleet"
 	"github.com/carlosframework/platform/internal/demo"
@@ -2125,6 +2126,9 @@ func linkedRequest(ctx context.Context) bool {
 // want comes from the home's own registry (the published set), never from
 // the request.
 func (e *Edge) ServeLinked(w http.ResponseWriter, r *http.Request, want LinkedTarget) {
+	// A linked caller is another app, never a CDN: no address claim, the
+	// CDN pair included (clientip.go, #1791).
+	stripLocalClaims(r)
 	ctx := gate.WithPublicHost(withLinkPin(r.Context(), want), want.PublicHost)
 	if visitor, _, ok := hubVisitor(r.Header); ok {
 		ctx = gate.WithClientAddr(ctx, visitor)
@@ -2407,7 +2411,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// through the bounded exit, with today's answer: never forwarded.
 	// The tracked request's body ends at its declared length
 	// (withDeclaredBodyEnd, #1032): everything below may proxy it.
-	r, untrack, admitted := e.conns.track(w, withDeclaredBodyEnd(r))
+	//
+	// Client address claims (#1791, clientip.go) leave the request first,
+	// before any branch below reads or forwards it, on every path in. The
+	// CDN pair waits in the context for edgeRulesAdmit to decide.
+	r, untrack, admitted := e.conns.track(w, withDeclaredBodyEnd(stripArrivingClaims(r)))
 	if !admitted {
 		handoverExit(w, r, answerHolderUnreachable)
 		return
@@ -6220,6 +6228,9 @@ func envOr(key, fallback string) string {
 // metadata for all tunnel dispatchers, after ReverseProxy removes hop headers.
 func tunnelRewrite(pr *httputil.ProxyRequest) {
 	setForwarded(pr)
+	// No leg to another box carries the CDN pair, released or not: the
+	// box past the tunnel would not release it (#1791 R3, clientip.go).
+	clientip.Strip(pr.Out.Header, false)
 	setGeo(pr, true)
 	pr.Out.URL.Scheme = "https"
 	pr.Out.URL.Host = pr.In.Host

@@ -38,13 +38,17 @@ const (
 	// api.reserved.ownerOnly
 	msgEdgeRulesOwnerOnly = "only an account owner can read or change an app's reserved headers and private paths"
 	// audit.reserved.set
-	auditEdgeRulesSet = "set reserved headers to {headers} and private paths to {paths} (cli)"
+	auditEdgeRulesSet = "set reserved headers to {headers}, private paths to {paths} and CDN address headers to {cdn} (cli)"
+	// audit.reserved.cdnPassed
+	auditEdgeRulesCDNPassed = "passed"
+	// audit.reserved.cdnRemoved
+	auditEdgeRulesCDNRemoved = "removed"
 	// audit.reserved.clear
-	auditEdgeRulesClear = "removed all reserved headers and private paths (cli)"
+	auditEdgeRulesClear = "removed all reserved headers and private paths, and stopped passing CDN address headers (cli)"
 	// audit.reserved.none
 	auditEdgeRulesNone = "none"
 	// api.reserved.fleet
-	msgEdgeRulesFleet = "{app} runs on a fleet, and reserved headers and private paths don't work on fleets yet"
+	msgEdgeRulesFleet = "{app} runs on a fleet, and reserved headers, private paths and CDN address headers don't work on fleets yet"
 )
 
 // errEdgeRulesOnFleet is the PUT's refusal of rules for an app with an
@@ -114,7 +118,11 @@ func edgeRulesAuditDetail(n edgerules.Rules) string {
 		}
 		return strings.Join(xs, ", ")
 	}
-	return strings.NewReplacer("{headers}", list(n.Headers), "{paths}", list(n.Paths)).Replace(auditEdgeRulesSet)
+	cdn := auditEdgeRulesCDNRemoved
+	if n.CDNClientIP {
+		cdn = auditEdgeRulesCDNPassed
+	}
+	return strings.NewReplacer("{headers}", list(n.Headers), "{paths}", list(n.Paths), "{cdn}", cdn).Replace(auditEdgeRulesSet)
 }
 
 // handleAPIEdgeRulesGet answers an app's edge rules (#1689) as stored, with

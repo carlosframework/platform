@@ -2192,16 +2192,22 @@ The box picks a change up within seconds of the next converge tick.
 ```text
 usage: carlos reserved <show|set|clear> [flags]
 
-  show  -app <a>  the app's reserved headers and private paths
-  set   -app <a> [-header <name>]... [-path </prefix>]...
-                  replace the list you name; the other stays as it is
-  clear -app <a>  remove both lists
+  show  -app <a>  the app's reserved headers, private paths and CDN setting
+  set   -app <a> [-header <name>]... [-path </prefix>]... [-cdn-ip on|off]
+                  replace what you name; the rest stays as it is
+  clear -app <a>  remove both lists and turn -cdn-ip off
 
   -header <name>  a request header only the app's own callers may send,
                   such as X-Internal-Token. End it with * to reserve every
                   header that starts with it, such as X-Internal-*
   -path </prefix> a path the app only answers for its own callers, such as
                   /internal. Visitors get 404 for it and everything under it
+  -cdn-ip on|off  on passes CF-Connecting-IP and True-Client-IP from your
+                  CDN to the app. Turn it on only when every request comes
+                  through that CDN: anyone else can send these headers too.
+                  They only arrive on requests the CDN sends to the box that
+                  runs the app; a request another box passes on has none.
+                  Off by default, so the edge removes them
 
   -account    <a>       account (sqid or name; default "ops")
   -account-id <id>      account sqid, matched as a sqid ONLY
@@ -2209,8 +2215,9 @@ usage: carlos reserved <show|set|clear> [flags]
 
 Signed-in only (carlos auth login). The edge removes reserved headers from
 every request to the app, including requests from the app's own processes,
-and answers 404 for private paths before the app sees them. Boxes pick a
-change up within about 6 minutes.
+and answers 404 for private paths before the app sees them. It always
+removes the headers a visitor could send to claim an address, such as
+X-Real-IP and Client-IP. Boxes pick a change up within about 6 minutes.
 ```
 
 ### carlos logs

@@ -30,16 +30,22 @@ const (
 	// cli.reserved.usage
 	reservedUsage = `usage: carlos reserved <show|set|clear> [flags]
 
-  show  -app <a>  the app's reserved headers and private paths
-  set   -app <a> [-header <name>]... [-path </prefix>]...
-                  replace the list you name; the other stays as it is
-  clear -app <a>  remove both lists
+  show  -app <a>  the app's reserved headers, private paths and CDN setting
+  set   -app <a> [-header <name>]... [-path </prefix>]... [-cdn-ip on|off]
+                  replace what you name; the rest stays as it is
+  clear -app <a>  remove both lists and turn -cdn-ip off
 
   -header <name>  a request header only the app's own callers may send,
                   such as X-Internal-Token. End it with * to reserve every
                   header that starts with it, such as X-Internal-*
   -path </prefix> a path the app only answers for its own callers, such as
                   /internal. Visitors get 404 for it and everything under it
+  -cdn-ip on|off  on passes CF-Connecting-IP and True-Client-IP from your
+                  CDN to the app. Turn it on only when every request comes
+                  through that CDN: anyone else can send these headers too.
+                  They only arrive on requests the CDN sends to the box that
+                  runs the app; a request another box passes on has none.
+                  Off by default, so the edge removes them
 
   -account    <a>       account (sqid or name; default "ops")
   -account-id <id>      account sqid, matched as a sqid ONLY
@@ -47,8 +53,9 @@ const (
 
 Signed-in only (carlos auth login). The edge removes reserved headers from
 every request to the app, including requests from the app's own processes,
-and answers 404 for private paths before the app sees them. Boxes pick a
-change up within about 6 minutes.
+and answers 404 for private paths before the app sees them. It always
+removes the headers a visitor could send to claim an address, such as
+X-Real-IP and Client-IP. Boxes pick a change up within about 6 minutes.
 `
 	reservedShowHeaders = "reserved headers"                                                                         // cli.reserved.show.headers
 	reservedShowPaths   = "private paths"                                                                            // cli.reserved.show.paths
@@ -56,10 +63,16 @@ change up within about 6 minutes.
 	reservedPickup      = "boxes pick a change up within about 6 minutes"                                            // cli.reserved.pickup
 	reservedSetOK       = "reserved headers and private paths saved for {app}"                                       // cli.reserved.set.ok
 	reservedClearOK     = "reserved headers and private paths removed for {app}"                                     // cli.reserved.clear.ok
-	reservedSetNothing  = "nothing to set: name at least one -header or -path"                                       // cli.reserved.set.nothing
+	reservedSetNothing  = "nothing to set: name at least one -header, -path or -cdn-ip"                              // cli.reserved.set.nothing
 	reservedSetBusy     = "someone else changed these lists while this ran. Run it again to apply yours on top."     // cli.reserved.set.busy
 	reservedConsoleOld  = "this console does not know about reserved headers yet. It needs a newer carlos."          // cli.reserved.consoleTooOld
 	reservedUnreadable  = "the saved lists for {app} can't be read. Run carlos reserved clear, then set them again." // api.reserved.unreadable
+	reservedShowCDN     = "CDN address headers"                                                                      // cli.reserved.show.cdn
+	reservedShowCDNOn   = "  passed to the app"                                                                      // cli.reserved.show.cdnOn
+	reservedShowCDNOff  = "  removed"                                                                                // cli.reserved.show.cdnOff
+	reservedCDNOn       = "{app} now gets CF-Connecting-IP and True-Client-IP from your CDN"                         // cli.reserved.cdn.on
+	reservedCDNOff      = "the edge now removes CF-Connecting-IP and True-Client-IP for {app}"                       // cli.reserved.cdn.off
+	reservedCDNOld      = "this console does not know about -cdn-ip yet. It needs a newer carlos."                   // cli.reserved.cdn.consoleTooOld
 	// api.reserved.ownerOnly: the console's owner refusal (ER-22), which the
 	// CLI prints for every 403 from the door, the route's role refusal of
 	// an app token included. Pinned to the record by
@@ -162,33 +175,62 @@ func runReservedShow(args []string) error {
 	return reservedShow(context.Background(), sess, acct, app2, stdout)
 }
 
+// onOffFlag is -cdn-ip's value: exactly on or off. Anything else is a bad
+// flag, which reservedParse answers with the usage.
+type onOffFlag struct{ v bool }
+
+func (f *onOffFlag) String() string {
+	if f != nil && f.v {
+		return "on"
+	}
+	return "off"
+}
+
+func (f *onOffFlag) Set(s string) error {
+	switch s {
+	case "on":
+		f.v = true
+	case "off":
+		f.v = false
+	default:
+		return errors.New("want on or off")
+	}
+	return nil
+}
+
 func runReservedSet(args []string) error {
 	fs, app, consoleFlag, acctRaw, acctIDRaw := reservedFlags("set")
 	var headers, paths multiFlag
+	var cdn onOffFlag
 	fs.Var(&headers, "header", "")
 	fs.Var(&paths, "path", "")
+	fs.Var(&cdn, "cdn-ip", "")
 	if err := reservedParse(fs, args); err != nil {
 		return err
 	}
-	// A list is replaced only when its flag was given; nil leaves it.
+	// A list is replaced only when its flag was given; nil leaves it. So
+	// is the CDN setting: nil leaves it as stored.
 	var setHeaders, setPaths []string
+	var setCDN *bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "header":
 			setHeaders = []string(headers)
 		case "path":
 			setPaths = []string(paths)
+		case "cdn-ip":
+			setCDN = &cdn.v
 		}
 	})
 	// Refused before anything is read or sent.
-	if setHeaders == nil && setPaths == nil {
+	if setHeaders == nil && setPaths == nil && setCDN == nil {
 		return errors.New(reservedSetNothing)
 	}
 	sess, acct, app2, err := reservedTarget(*consoleFlag, app, acctRaw, acctIDRaw)
 	if err != nil {
 		return err
 	}
-	return reservedSet(context.Background(), sess, acct, app2, setHeaders, setPaths, stdout)
+	return reservedSet(context.Background(), sess, acct, app2, setHeaders, setPaths, setCDN, stdout)
 }
 
 func runReservedClear(args []string) error {
@@ -223,13 +265,21 @@ func reservedShow(ctx context.Context, sess *apiSession, acct apiAcct, app strin
 			fmt.Fprintln(w, "  "+e)
 		}
 	}
+	fmt.Fprintln(w, reservedShowCDN)
+	if r.CDNClientIP {
+		fmt.Fprintln(w, reservedShowCDNOn)
+	} else {
+		fmt.Fprintln(w, reservedShowCDNOff)
+	}
 	mutedf(w, "%s", reservedPickup)
 	return nil
 }
 
-// reservedSet replaces the lists given (a nil list is left as stored) on
-// top of what the console has now.
-func reservedSet(ctx context.Context, sess *apiSession, acct apiAcct, app string, headers, paths []string, w io.Writer) error {
+// reservedSet replaces the lists given (a nil list is left as stored) and
+// the CDN setting when given (nil leaves it), on top of what the console
+// has now. It says what it saved: the lists' line when a list was given,
+// the CDN line when the setting was.
+func reservedSet(ctx context.Context, sess *apiSession, acct apiAcct, app string, headers, paths []string, cdn *bool, w io.Writer) error {
 	err := reservedApply(ctx, sess, acct, app, false, func(cur edgerules.Rules) edgerules.Rules {
 		if headers != nil {
 			cur.Headers = headers
@@ -237,14 +287,30 @@ func reservedSet(ctx context.Context, sess *apiSession, acct apiAcct, app string
 		if paths != nil {
 			cur.Paths = paths
 		}
+		if cdn != nil {
+			cur.CDNClientIP = *cdn
+		}
 		return cur
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(w, reservedCopy(reservedSetOK, "app", app))
+	if headers != nil || paths != nil {
+		fmt.Fprintln(w, reservedCopy(reservedSetOK, "app", app))
+	}
+	if cdn != nil {
+		fmt.Fprintln(w, reservedCDNLine(*cdn, app))
+	}
 	mutedf(w, "%s", reservedPickup)
 	return nil
+}
+
+// reservedCDNLine is what set and clear say about the CDN setting.
+func reservedCDNLine(on bool, app string) string {
+	if on {
+		return reservedCopy(reservedCDNOn, "app", app)
+	}
+	return reservedCopy(reservedCDNOff, "app", app)
 }
 
 // reservedClear writes both lists empty. It writes the empty object rather
@@ -259,6 +325,7 @@ func reservedClear(ctx context.Context, sess *apiSession, acct apiAcct, app stri
 		return err
 	}
 	fmt.Fprintln(w, reservedCopy(reservedClearOK, "app", app))
+	fmt.Fprintln(w, reservedCDNLine(false, app))
 	mutedf(w, "%s", reservedPickup)
 	return nil
 }
@@ -350,7 +417,10 @@ func (s *apiSession) edgeRulesGet(ctx context.Context, a apiAcct, app string) (e
 // takes six bytes, which would push the largest valid lists past the
 // console's 16 KiB body cap.
 func (s *apiSession) edgeRulesPut(ctx context.Context, a apiAcct, app string, r edgerules.Rules, etag string) (string, error) {
-	body := edgerules.Rules{Schema: edgerules.Schema, Headers: r.Headers, Paths: r.Paths}
+	// The CDN setting rides only when on (omitempty): a console from
+	// before it decodes strictly and refuses the field, and an off setting
+	// is what it stores anyway.
+	body := edgerules.Rules{Schema: edgerules.Schema, Headers: r.Headers, Paths: r.Paths, CDNClientIP: r.CDNClientIP}
 	if body.Headers == nil {
 		body.Headers = []string{}
 	}
@@ -376,6 +446,12 @@ func (s *apiSession) edgeRulesPut(ctx context.Context, a apiAcct, app string, r 
 		return rh.Get("ETag"), nil
 	case http.StatusPreconditionFailed:
 		return "", errEdgeRulesConflict
+	case http.StatusBadRequest:
+		// A console from before the CDN setting refuses the unknown field
+		// by name (its strict decode); say so in the CLI's words.
+		if r.CDNClientIP && bytes.Contains(resp, []byte("cdn_client_ip")) {
+			return "", errors.New(reservedCDNOld)
+		}
 	}
 	return "", s.edgeRulesError(ctx, a, app, status, resp)
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httputil"
 
 	"github.com/carlosframework/platform/internal/apperr"
+	"github.com/carlosframework/platform/internal/clientip"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 )
@@ -36,6 +37,10 @@ func linkProxy(linkID, app string, hub *TunnelHub) *httputil.ReverseProxy {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			tunnelRewrite(pr)
 			pr.Out.Header.Set(tunnelclient.LinkAppHeader, app)
+			// A link carries no address claim, the CDN pair included: the
+			// home answers it as a linked request (ServeLinked), which keeps
+			// none (#1791).
+			clientip.Strip(pr.Out.Header, false)
 		},
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			if !hub.linkLive(name) {
