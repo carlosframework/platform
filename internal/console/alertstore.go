@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -129,6 +130,36 @@ func (s *Store) migrateAlerts() error {
   until   INTEGER NOT NULL,
   PRIMARY KEY (scope, rule, subject)
 );`,
+		// The hub that last listed each app copy (app alerts addendum §3.2):
+		// the copy key, the incarnation listed and the hub's sample time,
+		// in Unix NANOseconds (0 unknown), since the omission test compares
+		// it with a later report's. Written in the heartbeat pass's step
+		// commit; a row goes when its copy is judged gone, not with the
+		// app (alertappstore.go).
+		`CREATE TABLE IF NOT EXISTS alert_copy_listings (
+  account     TEXT NOT NULL,
+  app         TEXT NOT NULL,
+  host        TEXT NOT NULL,
+  fleet       TEXT NOT NULL,
+  box         TEXT NOT NULL,
+  incarnation TEXT NOT NULL DEFAULT '',
+  hub         TEXT NOT NULL DEFAULT '',
+  sampled_at  INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, app, host, fleet, box)
+);`,
+		// One app's setting for a rule in a scope (addendum §5), account
+		// being the sqid. No row: the scope's alert_rules setting applies; a
+		// NULL threshold keeps the scope's threshold and only sets enabled.
+		// Deleted with the app (forgetAppAlertRulesTx).
+		`CREATE TABLE IF NOT EXISTS alert_app_rules (
+  scope     TEXT NOT NULL,
+  account   TEXT NOT NULL,
+  app       TEXT NOT NULL,
+  rule      TEXT NOT NULL,
+  enabled   INTEGER NOT NULL,
+  threshold REAL,
+  PRIMARY KEY (scope, account, app, rule)
+);`,
 		// One-shot markers; cutover_done is the watcher-to-engine cutover's.
 		`CREATE TABLE IF NOT EXISTS alert_meta (
   k TEXT PRIMARY KEY,
@@ -138,6 +169,15 @@ func (s *Store) migrateAlerts() error {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
 		}
+	}
+	// told: a fire, update or reminder row was queued for the incident at
+	// least once (insertAlertOutbox sets it in the same transaction). A copy
+	// incident's clear is owed only then (app alerts addendum §5.1). Added,
+	// not in the CREATE above, so an older database gains it; 0 on every
+	// row it had, none of which is a copy incident.
+	if _, err := s.db.ExecContext(context.Background(), `ALTER TABLE alert_incidents ADD COLUMN told INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		return err
 	}
 	return nil
 }
@@ -232,6 +272,10 @@ type alertIncident struct {
 	Members                                  []string
 	Flapping, Notified                       bool
 	LastReminderAt, LastUpdateAt             time.Time
+	// Told is the told column: a fire, update or reminder row was queued
+	// for it at least once. Read by AlertStepInputs and set only by
+	// insertAlertOutbox, never by writeAlertIncident.
+	Told bool
 }
 
 // quiet reports whether an open flapping incident is in its quiet hold: no
@@ -316,7 +360,7 @@ func (s *Store) AlertStepInputs(now time.Time) (open []alertIncident, recentFire
 		return nil, nil, err
 	}
 	rows, err := s.db.Query(`SELECT id, scope, rule, level, opened_at, notify_at, last_seen_at, close_reason, members,
- flapping, notified, last_reminder_at, last_update_at FROM alert_incidents WHERE closed_at IS NULL ORDER BY id`)
+ flapping, notified, last_reminder_at, last_update_at, told FROM alert_incidents WHERE closed_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -326,7 +370,7 @@ func (s *Store) AlertStepInputs(now time.Time) (open []alertIncident, recentFire
 		var opened, notify, seen, reminder, update int64
 		var members string
 		if err := rows.Scan(&in.ID, &in.Scope, &in.Rule, &in.Level, &opened, &notify, &seen, &in.CloseReason, &members,
-			&in.Flapping, &in.Notified, &reminder, &update); err != nil {
+			&in.Flapping, &in.Notified, &reminder, &update, &in.Told); err != nil {
 			return nil, nil, err
 		}
 		if err := json.Unmarshal([]byte(members), &in.Members); err != nil {
@@ -358,13 +402,26 @@ func (s *Store) AlertStepInputs(now time.Time) (open []alertIncident, recentFire
 	return open, recentFires, frows.Err()
 }
 
-// CommitAlertStep writes one pass's incident changes, fires and outbox rows
-// in one transaction (spec §6.1): either the transition and every message
-// it owes are recorded, or none of it is, so a crash can lose no clear. An
+// alertStepExtras is what a step commits beside its incidents: the copy
+// listings it moved and the ones it dropped (app alerts addendum §3.2).
+type alertStepExtras struct {
+	Listings     []copyListing
+	DropListings []copyID
+}
+
+// CommitAlertStep is CommitAlertStepWith with no extras.
+func (s *Store) CommitAlertStep(changed []alertIncident, fires []alertFire, outbox []alertOutboxRow) error {
+	return s.CommitAlertStepWith(context.Background(), changed, fires, outbox, alertStepExtras{})
+}
+
+// CommitAlertStepWith writes one pass's incident changes, fires, outbox rows
+// and extras in one transaction (spec §6.1): either the transition and every
+// message it owes are recorded, or none of it is, so a crash can lose no
+// clear, and a copy listing never moves without the step that read it. An
 // incident with ID 0 is inserted; any other is updated, and one that is not
 // there refuses the whole step.
-func (s *Store) CommitAlertStep(changed []alertIncident, fires []alertFire, outbox []alertOutboxRow) error {
-	tx, err := s.db.Begin()
+func (s *Store) CommitAlertStepWith(ctx context.Context, changed []alertIncident, fires []alertFire, outbox []alertOutboxRow, extras alertStepExtras) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -375,15 +432,21 @@ func (s *Store) CommitAlertStep(changed []alertIncident, fires []alertFire, outb
 		}
 	}
 	for _, f := range fires {
-		if _, err := tx.Exec(`INSERT INTO alert_fires (scope, rule, subject, fired_at) VALUES (?, ?, ?, ?)`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO alert_fires (scope, rule, subject, fired_at) VALUES (?, ?, ?, ?)`,
 			f.Key.Scope, f.Key.Rule, f.Key.Subject, f.At.Unix()); err != nil {
 			return err
 		}
 	}
 	for _, r := range outbox {
-		if err := insertAlertOutbox(tx, r); err != nil {
+		if err := insertAlertOutbox(ctx, tx, r); err != nil {
 			return err
 		}
+	}
+	if err := upsertCopyListings(ctx, tx, extras.Listings); err != nil {
+		return err
+	}
+	if err := deleteCopyListings(ctx, tx, extras.DropListings); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -420,7 +483,7 @@ func writeAlertIncident(tx *sql.Tx, in alertIncident) error {
 // insertAlertOutbox queues r inside tx, minting a delivery id when r has
 // none. A repeated delivery id is an error. AlertCutover's callback queues
 // through it too.
-func insertAlertOutbox(tx *sql.Tx, r alertOutboxRow) error {
+func insertAlertOutbox(ctx context.Context, tx *sql.Tx, r alertOutboxRow) error {
 	if !alertOutboxKinds[r.Kind] {
 		return fmt.Errorf("alert outbox: unknown kind %q", r.Kind)
 	}
@@ -435,10 +498,23 @@ func insertAlertOutbox(tx *sql.Tx, r alertOutboxRow) error {
 	if body == nil {
 		body = []byte{}
 	}
-	_, err := tx.Exec(`INSERT INTO alert_outbox (delivery_id, incident_id, connector_id, kind, body_json, attempts, next_at)
- VALUES (?, ?, ?, ?, ?, ?, ?)`, r.DeliveryID, r.IncidentID, r.ConnectorID, r.Kind, body, r.Attempts, alertUnix(r.NextAt))
-	return err
+	if _, err := tx.ExecContext(ctx, `INSERT INTO alert_outbox (delivery_id, incident_id, connector_id, kind, body_json, attempts, next_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?)`, r.DeliveryID, r.IncidentID, r.ConnectorID, r.Kind, body, r.Attempts, alertUnix(r.NextAt)); err != nil {
+		return err
+	}
+	// The incident's told flag, in the same transaction as the row: once
+	// told, a clear is owed whatever later happens to the row.
+	if alertToldKinds[r.Kind] && r.IncidentID != 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE alert_incidents SET told = 1 WHERE id = ? AND told = 0`, r.IncidentID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
+
+// alertToldKinds are the outbox kinds that tell a connector an incident is
+// open, and so set its told flag.
+var alertToldKinds = map[string]bool{alertKindFire: true, alertKindUpdate: true, alertKindReminder: true}
 
 // AlertCutover runs f and records cutover_done in one transaction, only when
 // the marker is absent: the watcher-to-engine cutover runs once, and a
@@ -760,7 +836,7 @@ func (s *Store) AddAlertConnectorVerify(c alertConnector, sealed []byte, plain s
 	if err != nil {
 		return 0, err
 	}
-	if err := insertAlertOutbox(tx, alertOutboxRow{ConnectorID: id, Kind: "verify", Body: verify, NextAt: now}); err != nil {
+	if err := insertAlertOutbox(context.Background(), tx, alertOutboxRow{ConnectorID: id, Kind: "verify", Body: verify, NextAt: now}); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1022,7 +1098,9 @@ func (s *Store) SetAlertRule(scope, rule string, st alertRuleSetting) error {
 ON CONFLICT(scope, rule) DO UPDATE SET enabled = excluded.enabled, threshold = excluded.threshold`, scope, rule, st.Enabled, th); err != nil {
 		return err
 	}
-	if !st.Enabled {
+	// A rule admitted at its signals keeps its queued rows: they go out as
+	// written (ruling P2-C), and the switch-off acts from the next pass.
+	if !st.Enabled && !alertRulesAdmittedAtSignal[alertRuleKind(rule)] {
 		if _, err := tx.Exec(`DELETE FROM alert_outbox WHERE sent_at IS NULL AND kind IN ('fire', 'clear', 'update', 'reminder')
  AND incident_id IN (SELECT id FROM alert_incidents WHERE scope = ? AND rule = ?)`, scope, rule); err != nil {
 			return err
@@ -1048,16 +1126,22 @@ ON CONFLICT(scope, rule) DO UPDATE SET enabled = excluded.enabled, threshold = e
 
 // AlertIncidentRuleOff reports whether incident id's rule is switched off
 // in its scope, for the drain's check before it sends (ruling R-42). A rule
-// with no settings row is on; an incident no longer there is not off.
+// with no settings row is on; an incident no longer there is not off. A
+// rule admitted at its signals (alertRulesAdmittedAtSignal) is never off
+// here: what was queued for it goes out as written (ruling P2-C).
 func (s *Store) AlertIncidentRuleOff(id int64) (bool, error) {
+	var rule string
 	var enabled sql.NullBool
-	err := s.db.QueryRow(`SELECT r.enabled FROM alert_incidents i
- LEFT JOIN alert_rules r ON r.scope = i.scope AND r.rule = i.rule WHERE i.id = ?`, id).Scan(&enabled)
+	err := s.db.QueryRow(`SELECT i.rule, r.enabled FROM alert_incidents i
+ LEFT JOIN alert_rules r ON r.scope = i.scope AND r.rule = i.rule WHERE i.id = ?`, id).Scan(&rule, &enabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if alertRulesAdmittedAtSignal[alertRuleKind(rule)] {
+		return false, nil
 	}
 	return enabled.Valid && !enabled.Bool, nil
 }
@@ -1320,20 +1404,43 @@ func (s *Store) RecentAlertIncidents(scope string, limit int) ([]alertIncident, 
 	defer rows.Close()
 	var out []alertIncident
 	for rows.Next() {
-		in := alertIncident{Scope: scope}
-		var opened int64
-		var closed sql.NullInt64
-		var members string
-		if err := rows.Scan(&in.ID, &in.Rule, &in.Level, &opened, &closed, &in.CloseReason, &members, &in.Flapping); err != nil {
+		in, err := scanHistoryIncident(rows, scope)
+		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(members), &in.Members); err != nil {
-			return nil, fmt.Errorf("alert incident %d members: %w", in.ID, err)
-		}
-		in.OpenedAt, in.ClosedAt = alertTime(opened), alertNullTime(closed)
 		out = append(out, in)
 	}
 	return out, rows.Err()
+}
+
+// HistoryAlertIncident is incident id as History shows it, if it is
+// scope's: a message's incident link names it, wherever it falls in the
+// window RecentAlertIncidents reads. found is false for an id that is not
+// there or is another scope's.
+func (s *Store) HistoryAlertIncident(ctx context.Context, scope string, id int64) (in alertIncident, found bool, err error) {
+	row := s.db.QueryRowContext(ctx, `SELECT id, rule, level, opened_at, closed_at, close_reason, members, flapping
+ FROM alert_incidents WHERE scope = ? AND id = ?`, scope, id)
+	in, err = scanHistoryIncident(row, scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return alertIncident{}, false, nil
+	}
+	return in, err == nil, err
+}
+
+// scanHistoryIncident reads one row of History's columns.
+func scanHistoryIncident(row interface{ Scan(...any) error }, scope string) (alertIncident, error) {
+	in := alertIncident{Scope: scope}
+	var opened int64
+	var closed sql.NullInt64
+	var members string
+	if err := row.Scan(&in.ID, &in.Rule, &in.Level, &opened, &closed, &in.CloseReason, &members, &in.Flapping); err != nil {
+		return alertIncident{}, err
+	}
+	if err := json.Unmarshal([]byte(members), &in.Members); err != nil {
+		return alertIncident{}, fmt.Errorf("alert incident %d members: %w", in.ID, err)
+	}
+	in.OpenedAt, in.ClosedAt = alertTime(opened), alertNullTime(closed)
+	return in, nil
 }
 
 // alertNoise is one rule's incidents opened since a time, and how many of

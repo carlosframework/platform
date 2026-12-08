@@ -89,7 +89,9 @@
   <dt>{{alertText "rules.col.noise"}}</dt><dd>{{.Noise}}</dd>
   <dt>{{alertText "rules.col.state"}}</dt><dd>{{if .Enabled}}{{alertText "rules.state.on"}}{{else}}{{alertText "rules.state.off"}}{{end}}</dd>
 </dl>
-<div co-actions>
+{{with .OffDefault}}<p co-note>{{.}}</p>{{end}}
+{{range .Notes}}<p><span rst-badge="warning" aria-hidden="true">!</span> {{.}}</p>
+{{end}}<div co-actions>
 <form method="post" action="/fleet/alerts/rules/{{.Rule}}">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
   {{if .Editable}}<label>{{.ThresholdLabel}} <input rst-input type="number" name="threshold" min="{{.ThresholdMin}}" max="{{.ThresholdMax}}" step="1" value="{{.ThresholdValue}}"></label>{{end}}
@@ -102,6 +104,30 @@
   <button rst-btn type="submit">{{alertText "rules.th.save"}}</button>
 </form>
 </div>
+{{with .Apps}}{{$apps := .}}
+<h4 id="{{.Anchor}}">{{alertText "rules.apps.heading"}}</h4>
+<p co-note>{{alertText "rules.apps.help"}}</p>
+{{if .Rows}}<ul>
+  {{range .Rows}}<li><form method="post" action="{{$apps.Action}}/delete">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="account" value="{{.Account}}">
+    <input type="hidden" name="app" value="{{.App}}">
+    <span>{{.Text}}</span> <button rst-btn type="submit">{{alertText "rules.apps.remove"}}</button>
+  </form></li>
+  {{end}}
+</ul>{{end}}
+<div co-actions>
+<form method="post" action="{{.Action}}">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <label>{{alertText "rules.apps.account"}} <input rst-input type="text" name="account" required autocomplete="off"></label>
+  <label>{{alertText "rules.apps.app"}} <input rst-input type="text" name="app" required autocomplete="off"></label>
+  <label>{{.ThresholdLabel}} <input rst-input type="number" name="threshold" min="{{.ThresholdMin}}" max="{{.ThresholdMax}}" step="1"></label>
+  <label><span><input type="radio" name="state" value="on" checked> {{alertText "rules.apps.on"}}</span></label>
+  <label><span><input type="radio" name="state" value="off"> {{alertText "rules.apps.off"}}</span></label>
+  <button rst-btn type="submit">{{alertText "rules.apps.save"}}</button>
+</form>
+</div>
+{{end}}
 </section>
 {{end}}
 {{end}}

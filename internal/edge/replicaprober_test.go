@@ -84,8 +84,13 @@ func (t *replicaTestTicker) Stop() {
 }
 
 type replicaTestClock struct {
-	mu        sync.Mutex
-	now       time.Time
+	mu  sync.Mutex
+	now time.Time
+	// mono is the monotonic reading, kept apart from now (the wall
+	// reading) so a test can step the wall clock alone; marks holds the
+	// monotonic reading at each wall reading Now handed out, for Since.
+	mono      time.Duration
+	marks     map[int64]time.Duration
 	tickers   map[*replicaTestTicker]bool
 	timers    map[*replicaTestTimer]bool
 	completed int
@@ -93,9 +98,33 @@ type replicaTestClock struct {
 }
 
 func newReplicaTestClock() *replicaTestClock {
-	return &replicaTestClock{now: time.Unix(100, 0), tickers: make(map[*replicaTestTicker]bool), timers: make(map[*replicaTestTimer]bool)}
+	return &replicaTestClock{now: time.Unix(100, 0), marks: make(map[int64]time.Duration), tickers: make(map[*replicaTestTicker]bool), timers: make(map[*replicaTestTimer]bool)}
 }
-func (c *replicaTestClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *replicaTestClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.marks[c.now.UnixNano()] = c.mono
+	return c.now
+}
+
+// Since is the monotonic time elapsed since t, a time Now gave: like
+// time.Since, a step of the wall reading does not move it.
+func (c *replicaTestClock) Since(t time.Time) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m, ok := c.marks[t.UnixNano()]
+	if !ok {
+		panic("replica test clock: Since of a time Now never gave")
+	}
+	return c.mono - m
+}
+
+// jumpWall steps the wall reading alone, as an NTP correction would.
+func (c *replicaTestClock) jumpWall(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
 func (c *replicaTestClock) Ticker(d time.Duration) replicaProbeTicker {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -122,6 +151,7 @@ func (c *replicaTestClock) Timeout(parent context.Context, d time.Duration) (con
 func (c *replicaTestClock) advance(d time.Duration) {
 	c.mu.Lock()
 	c.now = c.now.Add(d)
+	c.mono += d
 	for timer := range c.timers {
 		if !timer.at.After(c.now) {
 			timer.cancel(context.DeadlineExceeded)
@@ -1089,6 +1119,368 @@ func TestReplicaProbeNeverRisenReadsStarting(t *testing.T) {
 		replicaSettled(t, clock, 3)
 		if s, r := state(p, rt); s != "failed" || r != replicaFailed {
 			t.Fatalf("never risen at the cap = %q %q, want failed %q", s, r, replicaFailed)
+		}
+	})
+}
+
+// replicaWantRun checks the copy's run of not running began at since, and
+// that NotRunningFor is the clock's monotonic time since then.
+func replicaWantRun(t *testing.T, clock *replicaTestClock, p *replicaProber, host string, since time.Time, what string) {
+	t.Helper()
+	c := p.Snapshot(host).Copies[0]
+	if c.NotRunningSince == nil || !c.NotRunningSince.Equal(since) || c.NotRunningFor != int64(clock.Since(since)/time.Second) {
+		t.Fatalf("%s: not running since %v for %d s, want since %v for %d s (state %q)", what, c.NotRunningSince, c.NotRunningFor, since, int64(clock.Since(since)/time.Second), c.State)
+	}
+}
+
+// replicaFlipProbe answers a healthy copy, or a failed probe while failing
+// is set.
+func replicaFlipProbe(rt registry.Route, failing *atomic.Bool) replicaProbeFunc {
+	return func(context.Context, string, string) (replicas.Copy, error) {
+		if failing.Load() {
+			return replicas.Copy{}, fmt.Errorf("%s", replicaFailed)
+		}
+		return replicaTestCopy(rt, "box-00"), nil
+	}
+}
+
+// replicaStep advances the clock one probe interval and waits for probe n.
+func replicaStep(t *testing.T, clock *replicaTestClock, n int) {
+	t.Helper()
+	clock.advance(time.Second)
+	replicaSettled(t, clock, n)
+}
+
+func TestReplicaNotRunningSetAtJobStart(t *testing.T) {
+	clock := newReplicaTestClock()
+	hub, rt := replicaHubFixture(t, 1)
+	failing := &atomic.Bool{}
+	failing.Store(true)
+	p := newReplicaProber(hub, replicaFlipProbe(rt, failing), clock)
+	t.Cleanup(p.Stop)
+	start := clock.Now()
+	p.Sync([]registry.Route{rt})
+	if c := p.Snapshot(rt.Host).Copies[0]; c.NotRunningFor != 0 || c.NotRunningSince == nil || !c.NotRunningSince.Equal(start) {
+		t.Fatalf("new job: not running since %v for %d s, want since %v for 0 s", c.NotRunningSince, c.NotRunningFor, start)
+	}
+	replicaSettled(t, clock, 1)
+	clock.advance(3 * time.Second)
+	replicaSettled(t, clock, 2)
+	if c := p.Snapshot(rt.Host).Copies[0]; c.NotRunningFor != 3 {
+		t.Fatalf("not running for %d s, want 3", c.NotRunningFor)
+	}
+	replicaWantRun(t, clock, p, rt.Host, start, "after 3 s")
+}
+
+func TestReplicaNotRunningClearsOnRunning(t *testing.T) {
+	clock := newReplicaTestClock()
+	hub, rt := replicaHubFixture(t, 1)
+	p := newReplicaProber(hub, func(context.Context, string, string) (replicas.Copy, error) {
+		// A box's answer cannot carry its own run: the hub measures it.
+		c := replicaTestCopy(rt, "box-00")
+		forged := time.Unix(1, 0)
+		c.NotRunningFor, c.NotRunningSince = 99, &forged
+		return c, nil
+	}, clock)
+	t.Cleanup(p.Stop)
+	p.Sync([]registry.Route{rt})
+	replicaSettled(t, clock, 1)
+	replicaStep(t, clock, 2)
+	c := p.Snapshot(rt.Host).Copies[0]
+	if c.State != "running" || c.NotRunningFor != 0 || c.NotRunningSince != nil {
+		t.Fatalf("running copy: state %q, not running since %v for %d s", c.State, c.NotRunningSince, c.NotRunningFor)
+	}
+}
+
+func TestReplicaNotRunningSurvivesNonRunningChanges(t *testing.T) {
+	clock := newReplicaTestClock()
+	hub, rt := replicaHubFixture(t, 1)
+	failing := &atomic.Bool{}
+	p := newReplicaProber(hub, replicaFlipProbe(rt, failing), clock)
+	t.Cleanup(p.Stop)
+	p.Sync([]registry.Route{rt})
+	replicaSettled(t, clock, 1)
+	replicaStep(t, clock, 2)
+	failing.Store(true)
+	replicaStep(t, clock, 3)
+	if c := p.Snapshot(rt.Host).Copies[0]; c.State != "running" || c.NotRunningSince != nil {
+		t.Fatalf("one failure left running: state %q since %v", c.State, c.NotRunningSince)
+	}
+	replicaStep(t, clock, 4)
+	t1 := clock.Now()
+	if s := p.Snapshot(rt.Host).Copies[0].State; s != "failed" {
+		t.Fatalf("after two failures = %q, want failed", s)
+	}
+	replicaWantRun(t, clock, p, rt.Host, t1, "failed")
+	replicaStep(t, clock, 5)
+	replicaWantRun(t, clock, p, rt.Host, t1, "still failed")
+	hub.CloseChannel("pi/box-00")
+	if s := p.Snapshot(rt.Host).Copies[0].State; s != "down" {
+		t.Fatalf("closed channel = %q, want down", s)
+	}
+	replicaWantRun(t, clock, p, rt.Host, t1, "down")
+	replicaConnect(hub, "pi/box-00")
+	if c := p.Snapshot(rt.Host).Copies[0]; c.State != "unknown" || c.Reason != replicaWaiting {
+		t.Fatalf("reconnected = %q %q, want unknown %q", c.State, c.Reason, replicaWaiting)
+	}
+	replicaWantRun(t, clock, p, rt.Host, t1, "reconnected")
+	replicaStep(t, clock, 6)
+	replicaWantRun(t, clock, p, rt.Host, t1, "first failure after reconnect")
+	replicaStep(t, clock, 7)
+	if s := p.Snapshot(rt.Host).Copies[0].State; s != "failed" {
+		t.Fatalf("after reconnect and two failures = %q, want failed", s)
+	}
+	replicaWantRun(t, clock, p, rt.Host, t1, "failed again")
+}
+
+func TestReplicaNotRunningSurvivesStaleEvidence(t *testing.T) {
+	clock := newReplicaTestClock()
+	hub, rt := replicaHubFixture(t, 1)
+	var stale atomic.Bool
+	p := newReplicaProber(hub, func(context.Context, string, string) (replicas.Copy, error) {
+		c := replicaTestCopy(rt, "box-00")
+		if stale.Load() {
+			c.Incarnation = "old"
+		}
+		return c, nil
+	}, clock)
+	t.Cleanup(p.Stop)
+	p.Sync([]registry.Route{rt})
+	replicaSettled(t, clock, 1)
+	replicaStep(t, clock, 2)
+	if c := p.Snapshot(rt.Host).Copies[0]; c.State != "running" || c.NotRunningSince != nil {
+		t.Fatalf("risen copy: state %q since %v", c.State, c.NotRunningSince)
+	}
+	stale.Store(true)
+	replicaStep(t, clock, 3)
+	staleAt := clock.Now()
+	if c := p.Snapshot(rt.Host).Copies[0]; c.Reason != replicaStale {
+		t.Fatalf("stale answer reason = %q, want %q", c.Reason, replicaStale)
+	}
+	replicaWantRun(t, clock, p, rt.Host, staleAt, "stale evidence")
+	stale.Store(false)
+	replicaStep(t, clock, 4)
+	if c := p.Snapshot(rt.Host).Copies[0]; c.State == "running" {
+		t.Fatal("one good probe after stale evidence read running")
+	}
+	replicaWantRun(t, clock, p, rt.Host, staleAt, "good probe, not yet running")
+}
+
+func TestReplicaNotRunningSurvivesEject(t *testing.T) {
+	clock := newReplicaTestClock()
+	hub, rt := replicaHubFixture(t, 1)
+	failing := &atomic.Bool{}
+	p := newReplicaProber(hub, replicaFlipProbe(rt, failing), clock)
+	t.Cleanup(p.Stop)
+	p.Sync([]registry.Route{rt})
+	replicaSettled(t, clock, 1)
+	replicaStep(t, clock, 2)
+	failing.Store(true)
+	replicaStep(t, clock, 3)
+	replicaStep(t, clock, 4)
+	t1 := clock.Now()
+	replicaWantRun(t, clock, p, rt.Host, t1, "failed")
+	replicaStep(t, clock, 5)
+	p.Eject(rt.Host, "box-00")
+	if s := p.Snapshot(rt.Host).Copies[0].State; s != "down" {
+		t.Fatalf("ejected = %q, want down", s)
+	}
+	replicaWantRun(t, clock, p, rt.Host, t1, "ejected")
+	p.EjectConn(rt.Host, "box-00", hub.probeConnection("pi/box-00").generation)
+	replicaWantRun(t, clock, p, rt.Host, t1, "ejected by connection")
+}
+
+func TestReplicaNotRunningIsMonotonic(t *testing.T) {
+	clock := newReplicaTestClock()
+	hub, rt := replicaHubFixture(t, 1)
+	failing := &atomic.Bool{}
+	failing.Store(true)
+	p := newReplicaProber(hub, replicaFlipProbe(rt, failing), clock)
+	t.Cleanup(p.Stop)
+	start := clock.Now()
+	p.Sync([]registry.Route{rt})
+	replicaSettled(t, clock, 1)
+	clock.jumpWall(10 * time.Minute)
+	clock.advance(5 * time.Second)
+	replicaSettled(t, clock, 2)
+	c := p.Snapshot(rt.Host).Copies[0]
+	if c.NotRunningFor != 5 || c.NotRunningSince == nil || !c.NotRunningSince.Equal(start) {
+		t.Fatalf("after a 10 min wall step and 5 s: not running since %v for %d s, want since %v for 5 s", c.NotRunningSince, c.NotRunningFor, start)
+	}
+}
+
+// TestReplicaSocketProjectionHasNoTimings is Astra branch R1 P2-4: the
+// health socket's table (ReplicaSnapshots) is today's projection, with no
+// not-running fields, so it encodes no larger than before them and a
+// table the console's bounded reader took still fits; the heartbeat's
+// (ReplicaSampled) carries them, and reading the socket's leaves them be.
+func TestReplicaSocketProjectionHasNoTimings(t *testing.T) {
+	e, rt := replicaSampleEdge(t)
+	e.syncReplicaProbes([]registry.Route{rt})
+	socket := e.ReplicaSnapshots()
+	if c := socket[rt.Host].Copies; len(c) != 1 || c[0].NotRunningFor != 0 || c[0].NotRunningSince != nil {
+		t.Fatalf("socket copies = %+v, want one with no timings", c)
+	}
+	b, err := json.Marshal(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "not_running") {
+		t.Fatalf("the socket's table carries the heartbeat's fields: %s", b)
+	}
+	sampled := e.ReplicaSampled().Snapshots[rt.Host].Copies
+	if len(sampled) != 1 || sampled[0].NotRunningSince == nil {
+		t.Fatalf("heartbeat copies = %+v, want one not running since its sync", sampled)
+	}
+	hb, err := json.Marshal(e.ReplicaSampled().Snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hb), `"not_running_since"`) {
+		t.Fatalf("the heartbeat's table lacks not_running_since: %s", hb)
+	}
+}
+
+// TestReplicaShutdownSignalAfterIncomplete is Astra branch R1 P2-5:
+// beginShutdown makes the table incomplete before it closes the shutdown
+// signal, so a sample taken by anyone who has seen the signal is
+// incomplete. Holding e.replicaMu holds the publication; the signal must
+// wait for it.
+func TestReplicaShutdownSignalAfterIncomplete(t *testing.T) {
+	e, rt := replicaSampleEdge(t)
+	e.syncReplicaProbes([]registry.Route{rt})
+	if s := e.ReplicaSampled(); !s.Complete {
+		t.Fatalf("before shutdown: %+v, want complete", s)
+	}
+	begun := e.shutdownBegun()
+	e.replicaMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.beginShutdown()
+	}()
+	select {
+	case <-begun:
+		e.replicaMu.Unlock()
+		<-done
+		t.Fatal("the shutdown signal closed before the copy table was marked incomplete")
+	case <-time.After(100 * time.Millisecond):
+	}
+	e.replicaMu.Unlock()
+	<-begun
+	if s := e.ReplicaSampled(); s.Complete {
+		t.Fatalf("sampled after the shutdown signal: %+v, want incomplete", s)
+	}
+	<-done
+}
+
+// replicaSampleEdge is an edge with a tunnel hub whose copies never answer.
+func replicaSampleEdge(t *testing.T) (*Edge, registry.Route) {
+	t.Helper()
+	hub, rt := replicaHubFixture(t, 1)
+	e, err := New(openReg(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.probers.Stop)
+	t.Cleanup(e.stopReplicaProbes)
+	e.EnableTunnels(hub)
+	e.ReplicaProbe = func(context.Context, string, string) (replicas.Copy, error) {
+		return replicas.Copy{}, fmt.Errorf("%s", replicaFailed)
+	}
+	return e, rt
+}
+
+func TestReplicaCompleteOnlyWhenSyncedAndRunning(t *testing.T) {
+	t.Run("before any sync", func(t *testing.T) {
+		// New's startup Reload syncs, so only a bare edge has never synced.
+		e := &Edge{}
+		if s := e.ReplicaSampled(); s.Complete || s.Snapshots == nil || len(s.Snapshots) != 0 {
+			t.Fatalf("before any sync: %+v, want incomplete and empty", s)
+		}
+		// Replica routes with no tunnel hub make no prober: not a sync of
+		// those routes, so still incomplete.
+		_, rt := replicaHubFixture(t, 1)
+		e.syncReplicaProbes([]registry.Route{rt})
+		if s := e.ReplicaSampled(); s.Complete {
+			t.Fatalf("routes left unprobed: %+v, want incomplete", s)
+		}
+		e.syncReplicaProbes(nil)
+		if s := e.ReplicaSampled(); !s.Complete || s.Snapshots == nil || len(s.Snapshots) != 0 || s.SampledAt.IsZero() {
+			t.Fatalf("synced with no routes: %+v, want complete and empty", s)
+		}
+	})
+	t.Run("synced, then stopping", func(t *testing.T) {
+		e, rt := replicaSampleEdge(t)
+		if s := e.ReplicaSampled(); !s.Complete || len(s.Snapshots) != 0 {
+			t.Fatalf("after New's empty sync: %+v, want complete and empty", s)
+		}
+		e.syncReplicaProbes([]registry.Route{rt})
+		if s := e.ReplicaSampled(); !s.Complete || len(s.Snapshots[rt.Host].Copies) != 1 {
+			t.Fatalf("synced with a route: %+v, want complete with one copy", s)
+		}
+		e.replicaMu.Lock()
+		p := e.replicaProbes
+		e.replicaMu.Unlock()
+		p.markStopping()
+		if s := e.ReplicaSampled(); s.Complete || len(s.Snapshots[rt.Host].Copies) != 1 {
+			t.Fatalf("stopping: %+v, want incomplete with its jobs", s)
+		}
+	})
+	t.Run("prober before its first sync", func(t *testing.T) {
+		e, rt := replicaSampleEdge(t)
+		e.syncReplicaProbes(nil)
+		// A prober made for routing, not yet synced, answers incomplete
+		// though the edge synced an empty set before it existed.
+		e.replicaProberForRouting()
+		if s := e.ReplicaSampled(); s.Complete {
+			t.Fatalf("unsynced prober: %+v, want incomplete", s)
+		}
+		e.syncReplicaProbes([]registry.Route{rt})
+		if s := e.ReplicaSampled(); !s.Complete {
+			t.Fatalf("synced prober: %+v, want complete", s)
+		}
+	})
+	t.Run("stop interleaved", func(t *testing.T) {
+		e, rt := replicaSampleEdge(t)
+		e.syncReplicaProbes([]registry.Route{rt})
+		if s := e.ReplicaSampled(); !s.Complete || len(s.Snapshots) != 1 {
+			t.Fatalf("before stop: %+v", s)
+		}
+		var stopped, bad atomic.Bool
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for after := 0; after < 100; {
+				if stopped.Load() {
+					after++
+				}
+				if s := e.ReplicaSampled(); s.Complete && len(s.Snapshots) == 0 {
+					bad.Store(true)
+				}
+			}
+		}()
+		e.stopReplicaProbes()
+		stopped.Store(true)
+		<-done
+		if bad.Load() {
+			t.Fatal("a sample read an empty table as complete")
+		}
+		if s := e.ReplicaSampled(); s.Complete || len(s.Snapshots) != 0 {
+			t.Fatalf("after stop: %+v, want incomplete and empty", s)
+		}
+	})
+	t.Run("shutdown before the first prober", func(t *testing.T) {
+		e, rt := replicaSampleEdge(t)
+		e.syncReplicaProbes(nil)
+		e.beginShutdown()
+		if s := e.ReplicaSampled(); s.Complete {
+			t.Fatalf("shutting down with no prober: %+v, want incomplete", s)
+		}
+		e.syncReplicaProbes([]registry.Route{rt})
+		s := e.ReplicaSampled()
+		if s.Complete || len(s.Snapshots[rt.Host].Copies) != 1 {
+			t.Fatalf("prober made and synced after shutdown began: %+v, want incomplete with its copy", s)
 		}
 	})
 }

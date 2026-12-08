@@ -11,7 +11,18 @@ func WithShutdownStarted(started func(time.Time)) RunOption {
 }
 
 func (e *Edge) beginShutdown() {
-	// First, so no handoff (ArmUnlessStopping) lands once it has begun.
+	// The copy table stops being complete: a stopping prober's empty table
+	// must never read as every copy gone (ReplicaSampled). Published before
+	// the shutdown signal below, so a sample taken by anyone who has seen
+	// the signal is already incomplete. Lock order: e.replicaMu, then p.mu.
+	e.replicaMu.Lock()
+	e.replicaStopping = true
+	if e.replicaProbes != nil {
+		e.replicaProbes.markStopping()
+	}
+	e.replicaMu.Unlock()
+	// Before the hooks below, so no handoff (ArmUnlessStopping) lands once
+	// the shutdown has begun.
 	e.handoffMu.Lock()
 	if !e.stopping && e.stopped != nil {
 		close(e.stopped)

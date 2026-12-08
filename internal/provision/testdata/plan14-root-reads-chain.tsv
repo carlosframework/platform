@@ -366,3 +366,4 @@ plan14-root-reads-ha-gens-point-fallback-1764.tsv	6edbd82cc535d938bcedce798ac77d
 plan14-root-reads-litestream-s3-seek-1781.tsv	6edbd82cc535d938bcedce798ac77d2b992b7d30f295a7c7a001d7d718e1beb0
 plan14-root-reads-backfill-shutdown-cas.tsv	ac27b6eb282e4deadd484a687464eca1657c4ef2084ed9ccd72b792b0c538e12
 plan14-root-reads-edge-ipstrip-1791.tsv	14d6493aa849f8db635cc509ff76c5ac5d0c4180798510819ad747d0e332d7fd
+plan14-root-reads-app-alerts-1.tsv	2b7188b4dfc89c13ac41b4290085f5c83c728d3648f5bdeecb14393aa498159e

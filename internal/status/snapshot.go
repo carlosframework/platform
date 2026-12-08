@@ -177,6 +177,11 @@ type Probes struct {
 	Upstreams map[string][]UpstreamState
 	// ReplicaCopies is historical copy evidence, separate from tenant upstreams.
 	ReplicaCopies map[string][]replicas.Copy
+	// ReplicaCopiesSampledAt is the hub's wall time of the read that filled
+	// ReplicaCopies, nil when no copy source answered (app alerts addendum
+	// §3.1). ReplicaCopiesComplete says that read was the whole table.
+	ReplicaCopiesSampledAt *time.Time
+	ReplicaCopiesComplete  bool
 
 	// Aliases is this box's route_aliases rows (registry.RouteAlias), the
 	// agent's reg.ListAliases() read at statusTick — carried through raw so
@@ -876,6 +881,20 @@ type BoxMetrics struct {
 	Upstreams map[string][]UpstreamState `json:"upstreams,omitempty"`
 	// ReplicaCopies stays private until a separate console/CLI view is designed.
 	ReplicaCopies map[string][]replicas.Copy `json:"replica_copies,omitempty"`
+	// ReplicaCopiesSampledAt is the hub's wall time of the copy read, written
+	// whenever a copy source answered, complete or not; display and ordering
+	// only, never a threshold (app alerts addendum §3.1).
+	ReplicaCopiesSampledAt *time.Time `json:"replica_copies_sampled_at,omitempty"`
+	// ReplicaCopiesComplete says the hub's prober had synced and was not
+	// stopping when it answered, so a copy missing from ReplicaCopies is gone.
+	ReplicaCopiesComplete bool `json:"replica_copies_complete,omitempty"`
+	// CopyFieldsDropped marks a heartbeat that WriteBox wrote without the
+	// copy sample fields to stay under AdditiveHeartbeatLimit (§3.4).
+	CopyFieldsDropped bool `json:"copy_fields_dropped,omitempty"`
+	// sampleOnly is set by CollectBox when the copy sample is the block's
+	// only reason to exist: today's rule would have attached no block, so
+	// withoutCopyFields drops it again.
+	sampleOnly bool
 	// Aliases is issue #151's per-hostname DNS/cert status, keyed by the
 	// alias hostname — the box's own route_aliases rows only (CollectBox is
 	// called per-box, same scope as RouteVersions above), never a fleet-wide
@@ -1435,17 +1454,24 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// that predates Metrics entirely. An EMPTY (non-nil) probe or alias table
 	// counts as nothing known for exactly the same reason an empty
 	// routeVersions map does: a box with no multi-upstream route (or no
-	// alias) has nothing to say, not something empty to say. The one
-	// exception is AliasesRead (#447): a successful read of no alias rows IS
-	// something to say, so it attaches the block on its own.
-	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
+	// alias) has nothing to say, not something empty to say. There are two
+	// exceptions, each of which attaches the block on its own: AliasesRead
+	// (#447), since a successful read of no alias rows IS something to say,
+	// and the copy sample (sampled, below), since a complete, empty copy
+	// table is too.
+	legacyKnown := p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.DiskFullETAHours != nil || p.Release != "" || p.PrevRelease != "" || p.ApplyFinished || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(routeChannels) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 || len(p.ReplicaCopies) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
-		p.MailerArmed || p.PusherArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil || p.DemoDisk != nil {
+		p.MailerArmed || p.PusherArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil || p.DemoDisk != nil
+	// The copy sample attaches the block on its own (a complete, empty
+	// table is something to say), but heartbeat tiers that drop it must
+	// fall back to today's shape, so whether the legacy rule held is kept.
+	sampled := p.ReplicaCopiesSampledAt != nil || p.ReplicaCopiesComplete
+	if legacyKnown || sampled {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1488,10 +1514,13 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			// for a later probe tick to mutate under the marshaller. An empty
 			// map (rather than nil) reaching this line can only happen
 			// alongside another known field above, and omitempty drops it.
-			Upstreams:     p.Upstreams,
-			ReplicaCopies: p.ReplicaCopies,
-			RouteDBBytes:  routeDBBytes,
-			Layout:        p.Layout,
+			Upstreams:              p.Upstreams,
+			ReplicaCopies:          p.ReplicaCopies,
+			ReplicaCopiesSampledAt: p.ReplicaCopiesSampledAt,
+			ReplicaCopiesComplete:  p.ReplicaCopiesComplete,
+			sampleOnly:             !legacyKnown,
+			RouteDBBytes:           routeDBBytes,
+			Layout:                 p.Layout,
 			// A fresh copy: the guard's own slice is its to mutate.
 			ConfigRefusals:      append([]ConfigRefusal(nil), p.ConfigRefusals...),
 			ConfigRefusalsTotal: p.ConfigRefusalsTotal,
@@ -1519,6 +1548,62 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	return box
 }
 
+// AdditiveHeartbeatLimit is the size a heartbeat may reach with fields
+// added since the console's 1 MiB read cap was set: new fields never make
+// a heartbeat that would be readable without them unreadable (§3.4).
+const AdditiveHeartbeatLimit = 768 << 10
+
+// heartbeatTiers is what WriteBox tries, in order: the whole box; the box
+// without the copy sample but marked as having dropped it; today's
+// heartbeat. Slice 1b inserts its tier first.
+func heartbeatTiers(b Box) []Box {
+	marked := stripCopyFields(b)
+	if marked.Metrics != nil {
+		marked.Metrics.CopyFieldsDropped = true
+	}
+	return []Box{b, marked, b.withoutCopyFields()}
+}
+
+// withoutCopyFields is b as a writer before the copy sample would have
+// built it: a deep copy with the sample time, completeness, drop marker and
+// every copy's not-running fields cleared, and no Metrics block at all when
+// the sample was the block's only reason to exist. b is never altered.
+func (b Box) withoutCopyFields() Box {
+	out := stripCopyFields(b)
+	if out.Metrics != nil && out.Metrics.sampleOnly {
+		out.Metrics = nil
+	}
+	return out
+}
+
+// stripCopyFields is withoutCopyFields keeping the Metrics block: a new
+// BoxMetrics, a new copies map and new copy slices, so b is never altered.
+func stripCopyFields(b Box) Box {
+	if b.Metrics == nil {
+		return b
+	}
+	m := *b.Metrics
+	m.ReplicaCopiesSampledAt, m.ReplicaCopiesComplete, m.CopyFieldsDropped = nil, false, false
+	if m.ReplicaCopies != nil {
+		copies := make(map[string][]replicas.Copy, len(m.ReplicaCopies))
+		for host, list := range m.ReplicaCopies {
+			if list == nil {
+				copies[host] = nil
+				continue
+			}
+			fresh := make([]replicas.Copy, len(list))
+			for i, c := range list {
+				c.NotRunningFor, c.NotRunningSince = 0, nil
+				fresh[i] = c
+			}
+			copies[host] = fresh
+		}
+		m.ReplicaCopies = copies
+	}
+	b.Metrics = &m
+	return b
+}
+
 // WriteBox marshals a Box indented (human-diffable in the bucket) and writes
 // it to its label-derived key, last-writer-wins. Each box republishes its own
 // snapshot every 5 minutes to the SAME key, so a bare create-only Put (ifMatch
@@ -1533,10 +1618,22 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 // targeting its own label's key, so two conflicts in a row means something
 // else collided on this label (clock-skewed duplicate machine id, a bug
 // elsewhere) — that deserves a loud failure, not a silent third attempt.
+//
+// The body is the first of heartbeatTiers(b) that marshals to at most
+// AdditiveHeartbeatLimit; the last tier, today's heartbeat, is written
+// whatever its size (app alerts addendum §3.4, the one place that bound
+// is enforced).
 func WriteBox(ctx context.Context, s release.Store, b Box) error {
-	body, err := json.MarshalIndent(b, "", "  ")
-	if err != nil {
-		return err
+	var body []byte
+	for _, tier := range heartbeatTiers(b) {
+		var err error
+		body, err = json.MarshalIndent(tier, "", "  ")
+		if err != nil {
+			return err
+		}
+		if len(body) <= AdditiveHeartbeatLimit {
+			break
+		}
 	}
 	key := "status/boxes/" + b.Label + ".json"
 

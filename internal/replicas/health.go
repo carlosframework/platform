@@ -22,7 +22,13 @@ type Copy struct {
 	ObservedAt         time.Time `json:"observed_at"`
 	WorkersRunning     int       `json:"workers_running"`
 	WorkersDeclared    int       `json:"workers_declared"`
-	Socket             string    `json:"-"`
+	// NotRunningFor is how long, in whole seconds, the hub has seen this
+	// copy not running, on its monotonic clock; zero while it runs.
+	// NotRunningSince is the same start as a wall time, for display only.
+	// The hub writes both on every read; a box's own answer never sets them.
+	NotRunningFor   int64      `json:"not_running_for,omitempty"`
+	NotRunningSince *time.Time `json:"not_running_since,omitempty"`
+	Socket          string     `json:"-"`
 }
 
 type Snapshot struct {

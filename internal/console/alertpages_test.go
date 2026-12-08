@@ -1,6 +1,8 @@
 package console
 
 import (
+	"context"
+	"fmt"
 	"html"
 	"io"
 	"maps"
@@ -88,9 +90,9 @@ func TestFleetAlertsNotOperator404(t *testing.T) {
 		t.Fatal(err)
 	}
 	csrf := sessionToken(t, af.consoleFixture, notOperator)
-	gets := []string{"/fleet/alerts", "/fleet/alerts/history"}
+	gets := []string{"/fleet/alerts", "/fleet/alerts/history", "/fleet/alerts/history?incident=1"}
 	posts := []string{"/fleet/alerts/connectors", "/fleet/alerts/connectors/1/test", "/fleet/alerts/connectors/1/delete",
-		"/fleet/alerts/connectors/1/confirm-link", "/fleet/alerts/rules/box_silent"}
+		"/fleet/alerts/connectors/1/confirm-link", "/fleet/alerts/rules/box_silent", copyAppsPath, copyAppsDelete}
 	for who, c := range map[string]*http.Client{"signed out": out, "not an operator": notOperator} {
 		for _, p := range gets {
 			if st, _, body := get(t, c, af.ts.URL+p); st != http.StatusNotFound || body != ghost {
@@ -911,6 +913,49 @@ func TestFleetAlertsHistoryLimitOnlyWhenHidden(t *testing.T) {
 	}
 }
 
+// Astra branch R2 P2-3: a message's incident link names its incident, and
+// History shows it after 200 newer ones, behind the operator gate (see
+// TestFleetAlertsNotOperator404). An unknown id, another scope's or one
+// that does not parse shows the page as it is, with no error.
+func TestFleetAlertHistoryShowsLinkedIncident(t *testing.T) {
+	af := newAlertsPageFixture(t)
+	commit := func(ins ...alertIncident) {
+		t.Helper()
+		if err := af.st.CommitAlertStep(ins, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := alertIncident{Scope: alertScopeFleet, Rule: copyUnhealthyKind + "@r10r/b1", Level: alertRuleLevel(copyUnhealthyKind),
+		OpenedAt: af.now, NotifyAt: af.now, Members: []string{opsSqid + "/shop/shop.example.com"}}
+	commit(old)
+	foreign := old
+	foreign.Scope = "account:acct7"
+	commit(foreign)
+	newer := make([]alertIncident, alertHistoryLimit)
+	for i := range newer {
+		newer[i] = alertIncident{Scope: alertScopeFleet, Rule: "disk", Level: "incident", OpenedAt: af.now, NotifyAt: af.now,
+			ClosedAt: af.now, CloseReason: alertCloseCleared, Members: []string{"box-1"}}
+	}
+	commit(newer...)
+
+	link := "/fleet/alerts/history?incident=1#incident-1"
+	body := af.page(t, link)
+	if !strings.Contains(body, `id="incident-1"`) || !strings.Contains(body, opsSqid+"/shop (shop.example.com)") ||
+		strings.Count(body, `id="incident-`) != alertHistoryLimit+1 {
+		t.Fatalf("the linked incident 1 is not shown after the %d newer ones", alertHistoryLimit)
+	}
+	plain := af.page(t, "/fleet/alerts/history")
+	if strings.Contains(plain, `id="incident-1"`) || strings.Count(plain, `id="incident-`) != alertHistoryLimit {
+		t.Fatal("the page without the link shows the old incident")
+	}
+	for _, q := range []string{"?incident=999999", "?incident=2", "?incident=x", "?incident=-1", fmt.Sprintf("?incident=%d", alertHistoryLimit+2)} {
+		body := af.page(t, "/fleet/alerts/history"+q)
+		if body != plain {
+			t.Errorf("%s: the page differs from the plain one", q)
+		}
+	}
+}
+
 // The restore drill's three box rules have a place in the Rules section,
 // after restarts, and their levels: a failed restore test is an incident,
 // like restarts; a test that is not running or is behind is a warning,
@@ -983,6 +1028,294 @@ func TestAlertRuleBackhaulShed(t *testing.T) {
 		alerting.BackhaulShedWhat, alerting.BackhaulShedWhatNone, alerting.BackhaulShedWhen, alerting.BackhaulShedThreshold, alerting.BackhaulShedValue} {
 		if strings.ContainsAny(s, "—–") {
 			t.Errorf("dash in %q", s)
+		}
+	}
+}
+
+// ---- the copy unhealthy rule's card (app alerts addendum §5, §8) ----------------
+
+const (
+	copyAppsPath   = "/fleet/alerts/rules/" + copyUnhealthyKind + "/apps"
+	copyAppsDelete = copyAppsPath + "/delete"
+)
+
+// copyCard is the copy rule's card as the operator sees it, unescaped, and
+// the page's flash with it.
+func (af *alertsPageFixture) copyCard(t *testing.T) string {
+	t.Helper()
+	return html.UnescapeString(ruleSection(t, af.page(t, "/fleet/alerts"), copyUnhealthyKind))
+}
+
+// copyFlash posts a per-app form and returns the page it lands on, which
+// must be the Alerts page at the rule's per-app section.
+func (af *alertsPageFixture) copyFlash(t *testing.T, path string, kv ...string) string {
+	t.Helper()
+	st, loc := af.post(t, path, kv...)
+	if st != http.StatusSeeOther || loc != "/fleet/alerts#apps-"+copyUnhealthyKind {
+		t.Fatalf("POST %s %v = %d %q, want back to the per-app section", path, kv, st, loc)
+	}
+	return html.UnescapeString(af.page(t, "/fleet/alerts"))
+}
+
+func (af *alertsPageFixture) copyAppRules(t *testing.T) map[[2]string]appRuleSetting {
+	t.Helper()
+	got, err := af.st.AppRuleSettings(context.Background(), alertScopeFleet, copyUnhealthyKind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// The card with no settings: the rule off with no settings row, the
+// off-by-default note under it, the per-app section and its form, no
+// per-app rows and no notes.
+func TestFleetAlertsCopyCardDefaults(t *testing.T) {
+	af := newAlertsPageFixture(t)
+	card := af.copyCard(t)
+	for _, want := range []string{
+		alertPageCopy["rules.off_default.copy_unhealthy"],
+		"<dd>" + alertPageCopy["rules.state.off"] + "</dd>",
+		alertPageCopy["rules.apps.heading"], alertPageCopy["rules.apps.help"],
+		alertPageCopy["rules.apps.account"], alertPageCopy["rules.apps.app"],
+		alertPageCopy["rules.apps.on"], alertPageCopy["rules.apps.off"], alertPageCopy["rules.apps.save"],
+		`id="apps-` + copyUnhealthyKind + `"`, `action="` + copyAppsPath + `"`,
+		`name="account"`, `name="app"`, `name="state" value="on" checked`, `name="state" value="off"`,
+		`min="3" max="60"`,
+	} {
+		if !strings.Contains(card, want) {
+			t.Errorf("the copy card has no %q:\n%s", want, card)
+		}
+	}
+	for _, not := range []string{`action="` + copyAppsDelete + `"`, alertPageCopy["rules.apps.remove"], `rst-badge`} {
+		if strings.Contains(card, not) {
+			t.Errorf("the copy card with no settings shows %q:\n%s", not, card)
+		}
+	}
+	if settings, err := af.st.AlertRuleSettings(alertScopeFleet); err != nil || len(settings) != 0 {
+		t.Fatalf("settings = %+v, %v; want no rule row", settings, err)
+	}
+	// The note is there only while the rule is off: on hides it, off with
+	// a row shows it again.
+	af.post(t, "/fleet/alerts/rules/"+copyUnhealthyKind, "enabled", "on", "threshold", "5")
+	if card := af.copyCard(t); strings.Contains(card, alertPageCopy["rules.off_default.copy_unhealthy"]) {
+		t.Errorf("the off-by-default note shows with the rule on:\n%s", card)
+	}
+	af.post(t, "/fleet/alerts/rules/"+copyUnhealthyKind, "threshold", "5")
+	if card := af.copyCard(t); !strings.Contains(card, alertPageCopy["rules.off_default.copy_unhealthy"]) {
+		t.Errorf("no off-by-default note with the rule's row off:\n%s", card)
+	}
+	// Only the copy rule starts off, so only it has the note.
+	if strings.Contains(html.UnescapeString(ruleSection(t, af.page(t, "/fleet/alerts"), "box_silent")), alertPageCopy["rules.off_default.copy_unhealthy"]) {
+		t.Error("box_silent carries the copy rule's off-by-default note")
+	}
+}
+
+// A per-app setting round-trips: on with its own threshold, on at the
+// rule's, and off each save and show their row; a threshold outside 3 to
+// 60 and an app that does not exist are refused in words and store
+// nothing; Remove puts the app back on the rule's own setting.
+func TestFleetAlertsCopyAppSettings(t *testing.T) {
+	af := newAlertsPageFixture(t)
+	for _, app := range []string{"shop", "blog", "docs"} {
+		if _, err := af.st.CreateApp(app, "test", af.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	label := func(app string) string { return opsSqid + "/" + app }
+	rangeErr := fmt.Sprintf(alertPageCopy["rules.th.err"], 3, 60)
+	for _, bad := range []string{"2", "61", "2.5", "x", "-5"} {
+		if body := af.copyFlash(t, copyAppsPath, "account", opsSqid, "app", "shop", "state", "on", "threshold", bad); !strings.Contains(body, rangeErr) {
+			t.Errorf("threshold %q not refused with the range", bad)
+		}
+	}
+	for _, c := range [][2]string{{opsSqid, "nosuch"}, {"zzzzz", "shop"}} {
+		want := fmt.Sprintf(alertPageCopy["rules.apps.err.unknown"], c[0], c[1])
+		if body := af.copyFlash(t, copyAppsPath, "account", c[0], "app", c[1], "state", "on", "threshold", "10"); !strings.Contains(body, want) {
+			t.Errorf("%s/%s not refused as unknown (%q)", c[0], c[1], want)
+		}
+	}
+	// An empty account or app is not a form this page sends (both are
+	// required): refused before any lookup.
+	for _, c := range [][2]string{{"", "shop"}, {opsSqid, " "}, {"", ""}} {
+		if st, _ := af.post(t, copyAppsPath, "account", c[0], "app", c[1], "state", "on"); st != http.StatusBadRequest {
+			t.Errorf("account %q app %q = %d, want 400", c[0], c[1], st)
+		}
+	}
+	if got := af.copyAppRules(t); len(got) != 0 {
+		t.Fatalf("a refused form stored %+v", got)
+	}
+
+	saves := []struct {
+		app   string
+		kv    []string
+		want  appRuleSetting
+		row   string
+		label string
+	}{
+		{"shop", []string{"state", "on", "threshold", " 15 "}, appRuleSetting{Enabled: true, Threshold: new(15.0)},
+			fmt.Sprintf(alertPageCopy["rules.apps.row.minutes"], label("shop"), 15), "on with its own threshold"},
+		{"blog", []string{"state", "on", "threshold", ""}, appRuleSetting{Enabled: true},
+			fmt.Sprintf(alertPageCopy["rules.apps.row.on"], label("blog")), "on at the rule's threshold"},
+		{"docs", []string{"state", "off", "threshold", "20"}, appRuleSetting{},
+			fmt.Sprintf(alertPageCopy["rules.apps.row.off"], label("docs")), "off"},
+	}
+	for _, c := range saves {
+		body := af.copyFlash(t, copyAppsPath, append([]string{"account", " " + opsSqid + " ", "app", c.app}, c.kv...)...)
+		if want := fmt.Sprintf(alertPageCopy["rules.apps.saved"], label(c.app)); !strings.Contains(body, want) {
+			t.Errorf("%s: no %q", c.label, want)
+		}
+		got, ok := af.copyAppRules(t)[[2]string{opsSqid, c.app}]
+		if !ok || got.Enabled != c.want.Enabled || (got.Threshold == nil) != (c.want.Threshold == nil) ||
+			(got.Threshold != nil && *got.Threshold != *c.want.Threshold) {
+			t.Fatalf("%s: stored %+v (%v), want %+v", c.label, got, ok, c.want)
+		}
+	}
+	card := af.copyCard(t)
+	for _, c := range saves {
+		if !strings.Contains(card, c.row) {
+			t.Errorf("%s: the card has no row %q:\n%s", c.label, c.row, card)
+		}
+	}
+	if !strings.Contains(card, `action="`+copyAppsDelete+`"`) || !strings.Contains(card, alertPageCopy["rules.apps.remove"]) {
+		t.Errorf("the rows have no Remove:\n%s", card)
+	}
+	// Saving again replaces the app's row.
+	af.copyFlash(t, copyAppsPath, "account", opsSqid, "app", "shop", "state", "on", "threshold", "30")
+	if got := af.copyAppRules(t)[[2]string{opsSqid, "shop"}]; got.Threshold == nil || *got.Threshold != 30 {
+		t.Fatalf("shop after a second save = %+v, want 30", got)
+	}
+
+	// Remove: the row goes and shop follows the rule again, at whatever
+	// the rule says.
+	af.post(t, "/fleet/alerts/rules/"+copyUnhealthyKind, "enabled", "on", "threshold", "8")
+	scope, err := af.st.AlertRuleSettings(alertScopeFleet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := map[[2]string]bool{{opsSqid, "shop"}: true}
+	if on, n := copyAdmitted(copyUnhealthyKind, opsSqid, "shop", scope, af.copyAppRules(t), live); !on || n != 30 {
+		t.Fatalf("before Remove: on %v at %v, want shop's own 30", on, n)
+	}
+	body := af.copyFlash(t, copyAppsDelete, "account", opsSqid, "app", "shop")
+	if want := fmt.Sprintf(alertPageCopy["rules.apps.removed"], label("shop")); !strings.Contains(body, want) {
+		t.Errorf("no %q after Remove", want)
+	}
+	if _, ok := af.copyAppRules(t)[[2]string{opsSqid, "shop"}]; ok {
+		t.Fatal("Remove left shop's row")
+	}
+	if on, n := copyAdmitted(copyUnhealthyKind, opsSqid, "shop", scope, af.copyAppRules(t), live); !on || n != 8 {
+		t.Fatalf("after Remove: on %v at %v, want the rule's own 8", on, n)
+	}
+	if card := af.copyCard(t); strings.Contains(card, label("shop")+":") {
+		t.Errorf("the removed row still shows:\n%s", card)
+	}
+
+	// A form whose state is neither on nor off is not read as either.
+	if st, _ := af.post(t, copyAppsPath, "account", opsSqid, "app", "blog", "state", "maybe"); st != http.StatusBadRequest {
+		t.Fatalf("state maybe = %d, want 400", st)
+	}
+	if got := af.copyAppRules(t)[[2]string{opsSqid, "blog"}]; !got.Enabled {
+		t.Fatalf("a refused state changed blog: %+v", got)
+	}
+}
+
+// Each note under the rule renders only while its copyDiag list has
+// something in it, naming what is in it.
+func TestFleetAlertsCopyNotes(t *testing.T) {
+	af := newAlertsPageFixture(t)
+	notes := map[string]string{"old": alertPageCopy["rules.copy.note.old"], "size": alertPageCopy["rules.copy.note.size"],
+		"multihub": alertPageCopy["rules.copy.note.multihub"]}
+	stem := func(note string) string { return strings.Split(note, "%s")[0] }
+	for _, c := range []struct {
+		name string
+		diag copyDiag
+		want map[string]string
+	}{
+		{"none", copyDiag{}, nil},
+		{"old", copyDiag{OldHubs: []string{"box-1", "box-2"}}, map[string]string{"old": "box-1, box-2"}},
+		{"size", copyDiag{DroppedHubs: []string{"box-3"}}, map[string]string{"size": "box-3"}},
+		{"multihub", copyDiag{MultiHub: []string{passLabel("shop"), passLabel("blog")}},
+			map[string]string{"multihub": passLabel("shop") + ", " + passLabel("blog")}},
+		{"all", copyDiag{OldHubs: []string{"box-1"}, DroppedHubs: []string{"box-3"}, MultiHub: []string{passLabel("shop")}},
+			map[string]string{"old": "box-1", "size": "box-3", "multihub": passLabel("shop")}},
+		{"escaped", copyDiag{OldHubs: []string{"<i>box</i>"}}, map[string]string{"old": "<i>box</i>"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := c.diag
+			af.srv.copyDiag.Store(&d)
+			card := af.copyCard(t)
+			for key, note := range notes {
+				list, want := c.want[key]
+				switch {
+				case want && !strings.Contains(card, fmt.Sprintf(note, list)):
+					t.Errorf("no %s note naming %q:\n%s", key, list, card)
+				case !want && strings.Contains(card, stem(note)):
+					t.Errorf("the %s note shows with an empty list:\n%s", key, card)
+				}
+			}
+			if raw := ruleSection(t, af.page(t, "/fleet/alerts"), copyUnhealthyKind); strings.Contains(raw, "<i>") {
+				t.Errorf("a hub label is rendered as markup:\n%s", raw)
+			}
+			if got := strings.Count(card, `rst-badge="warning"`); got != len(c.want) {
+				t.Errorf("%d warning badges, want %d", got, len(c.want))
+			}
+		})
+	}
+}
+
+// The per-app forms are operator POSTs with the session's CSRF token: a
+// missing or wrong token is refused and nothing is stored or removed.
+func TestFleetAlertsCopyAppFormsNeedCSRF(t *testing.T) {
+	af := newAlertsPageFixture(t)
+	if _, err := af.st.CreateApp("shop", "test", af.now); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{copyAppsPath, copyAppsDelete} {
+		for _, token := range []string{"", "not-the-token"} {
+			v := url.Values{"account": {opsSqid}, "app": {"shop"}, "state": {"on"}, "threshold": {"10"}}
+			if token != "" {
+				v.Set("csrf", token)
+			}
+			if st, _, _ := postForm(t, af.c, af.ts.URL+path, v); st != http.StatusForbidden {
+				t.Errorf("POST %s with csrf %q = %d, want 403", path, token, st)
+			}
+		}
+	}
+	if got := af.copyAppRules(t); len(got) != 0 {
+		t.Fatalf("a form without its token stored %+v", got)
+	}
+	af.copyFlash(t, copyAppsPath, "account", opsSqid, "app", "shop", "state", "off")
+	v := url.Values{"account": {opsSqid}, "app": {"shop"}, "csrf": {"not-the-token"}}
+	if st, _, _ := postForm(t, af.c, af.ts.URL+copyAppsDelete, v); st != http.StatusForbidden {
+		t.Fatalf("delete with a wrong token = %d, want 403", st)
+	}
+	if _, ok := af.copyAppRules(t)[[2]string{opsSqid, "shop"}]; !ok {
+		t.Fatal("a delete without its token removed shop's row")
+	}
+}
+
+// The per-app doors are not registered on a host-claim console, where the
+// claim gate refuses every alert_app_rules write, and the card leaves the
+// per-app section out there.
+func TestFleetAlertsCopyAppsOffOnHostClaim(t *testing.T) {
+	for _, p := range []string{copyAppsPath, copyAppsDelete} {
+		i := slices.IndexFunc(routeDecls, func(d routeDecl) bool { return d.Pattern == p })
+		if i < 0 {
+			t.Fatalf("%s is not declared", p)
+		}
+		if d := routeDecls[i]; d.Gate != gateNoHostClaim || d.Kind != kindPlain {
+			t.Errorf("%s: gate %v kind %v, want a methodless browser door with gateNoHostClaim", p, d.Gate, d.Kind)
+		}
+	}
+	af := newAlertsPageFixture(t)
+	af.srv.cfg.HostClaim = true
+	v, err := af.srv.alertsView(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range v.Rules {
+		if r.Apps != nil {
+			t.Fatalf("%s offers per-app settings on a host-claim console", r.Rule)
 		}
 	}
 }

@@ -1171,6 +1171,10 @@ type Server struct {
 	// (alertwatch.go). Only the engine's worker touches it, one pass at a
 	// time.
 	alertEngine alertEngineState
+	// copyDiag is the copy unhealthy rule's last diagnostics, published by
+	// each heartbeat pass whose root listing was read (copyhealth_pass.go),
+	// for the Rules page. nil until the first one after a start.
+	copyDiag atomic.Pointer[copyDiag]
 	// The alert senders (alertnotify.go). alertHTTP is built once, on first
 	// use, as newAlertHTTPClient(refusedAddr); a test sets it first.
 	// alertSeal opens connector targets once the engine has read its key;

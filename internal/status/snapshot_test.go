@@ -3,6 +3,7 @@ package status
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // TestBoxMetricsCarryThePlatformSelfUpdateState proves Task 5's three new
@@ -537,5 +539,217 @@ func TestCollectBoxCarriesSeedsFloor(t *testing.T) {
 	}
 	if b := CollectBox(nil, Probes{MachineID: "m"}, time.Now()); b.Metrics != nil {
 		t.Fatalf("an all-unknown probe attached Metrics: %+v", b.Metrics)
+	}
+}
+
+// legacyCopyBox is a heartbeat as today's writer makes it: a Metrics block
+// whose copies carry every legacy field (state, reason, observed time,
+// workers) and none of slice 1's, padded through Name to exactly size
+// bytes of json.MarshalIndent output.
+func legacyCopyBox(t *testing.T, copies, size int) Box {
+	t.Helper()
+	at := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	b := CollectBox(nil, Probes{Release: "v1", ReplicaCopies: copyFixture(copies, at)}, at)
+	b.Label = "box-legacy"
+	if size > 0 {
+		b.Name = "x"
+		n := len(indentJSON(t, b))
+		if n > size {
+			t.Fatalf("fixture is %d bytes before padding, over %d", n, size)
+		}
+		b.Name = strings.Repeat("x", 1+size-n)
+		if got := len(indentJSON(t, b)); got != size {
+			t.Fatalf("fixture is %d bytes, want %d", got, size)
+		}
+	}
+	return b
+}
+
+// copyFixture is n down copies over ten hosts, legacy fields only.
+func copyFixture(n int, at time.Time) map[string][]replicas.Copy {
+	out := map[string][]replicas.Copy{}
+	for i := range n {
+		host := fmt.Sprintf("app-%d.example.com", i%10)
+		out[host] = append(out[host], replicas.Copy{
+			Host: host, Account: "acct", App: "shop", Fleet: "fleet-a", Box: fmt.Sprintf("box-%d", i),
+			BootID: "boot", Incarnation: "inc", AssignmentRevision: 3, Generation: 2, Version: "v1", Digest: "sha256:abc",
+			State: "down", Reason: "probe failed", ObservedAt: at.Add(-time.Minute), WorkersRunning: 1, WorkersDeclared: 2,
+		})
+	}
+	return out
+}
+
+// addCopySample puts slice 1's fields on b in place, at their widest:
+// ten-digit durations and offset timestamps with nanoseconds.
+func addCopySample(b *Box, complete bool) {
+	zone := time.FixedZone("", -(9*3600 + 30*60))
+	at := time.Date(2026, 12, 7, 9, 0, 0, 123456789, zone)
+	b.Metrics.ReplicaCopiesSampledAt = &at
+	b.Metrics.ReplicaCopiesComplete = complete
+	for host, copies := range b.Metrics.ReplicaCopies {
+		for i := range copies {
+			since := at.Add(-time.Duration(i+1) * time.Second)
+			copies[i].NotRunningFor = 9_000_000_000 + int64(i)
+			copies[i].NotRunningSince = &since
+		}
+		b.Metrics.ReplicaCopies[host] = copies
+	}
+}
+
+func indentJSON(t *testing.T, b Box) []byte {
+	t.Helper()
+	out, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func writtenBox(t *testing.T, b Box) []byte {
+	t.Helper()
+	s := release.NewDirStore(t.TempDir())
+	if err := WriteBox(context.Background(), s, b); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(context.Background(), "status/boxes/"+b.Label+".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+var copySampleKeys = []string{`"replica_copies_sampled_at":`, `"replica_copies_complete":`, `"copy_fields_dropped":`, `"not_running_for":`, `"not_running_since":`}
+
+// legacyWriteMatchesCapture is the capture-first check: the legacy bytes are
+// taken before any new field exists, and never from withoutCopyFields.
+func legacyWriteMatchesCapture(t *testing.T, copies, size int) {
+	t.Helper()
+	b := legacyCopyBox(t, copies, size)
+	want := indentJSON(t, b)
+	addCopySample(&b, true)
+	if len(indentJSON(t, b)) <= len(want) {
+		t.Fatal("the sample added nothing")
+	}
+	got := writtenBox(t, b)
+	if string(got) != string(want) {
+		t.Fatalf("written %d bytes, not the legacy %d", len(got), len(want))
+	}
+	for _, key := range copySampleKeys {
+		if strings.Contains(string(got), key) {
+			t.Errorf("legacy heartbeat carries %s", key)
+		}
+	}
+}
+
+func TestWriteBoxKeepsLegacyHeartbeatNearCap(t *testing.T) {
+	legacyWriteMatchesCapture(t, 500, 800<<10)
+}
+
+func TestWriteBoxKeepsLegacyHeartbeatJustUnderReadCap(t *testing.T) {
+	legacyWriteMatchesCapture(t, 500, 1<<20-1<<10)
+}
+
+func TestCollectBoxAttachesSampleAlone(t *testing.T) {
+	at := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	b := CollectBox(nil, Probes{ReplicaCopiesSampledAt: &at, ReplicaCopiesComplete: true}, at)
+	if b.Metrics == nil || b.Metrics.ReplicaCopiesSampledAt == nil || !b.Metrics.ReplicaCopiesSampledAt.Equal(at) || !b.Metrics.ReplicaCopiesComplete {
+		t.Fatalf("the sample alone must attach a metrics block carrying it: %+v", b.Metrics)
+	}
+	out, _ := json.Marshal(b)
+	if !strings.Contains(string(out), `"replica_copies_complete":true`) || strings.Contains(string(out), `"replica_copies":`) {
+		t.Fatalf("json = %s", out)
+	}
+	if none := CollectBox(nil, Probes{}, at); none.Metrics != nil {
+		t.Fatalf("no source must keep today's shape: %+v", none.Metrics)
+	}
+	if legacy := CollectBox(nil, Probes{Release: "v1"}, at); legacy.Metrics == nil || legacy.Metrics.ReplicaCopiesSampledAt != nil || legacy.Metrics.ReplicaCopiesComplete {
+		t.Fatalf("no source must carry no sample: %+v", legacy.Metrics)
+	}
+}
+
+func TestWriteBoxSampleOnlyLastTierHasNoEmptyMetrics(t *testing.T) {
+	at := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	pad := strings.Repeat("x", 800<<10)
+	none := CollectBox(nil, Probes{}, at)
+	none.Label, none.Name = "box-sample-only", pad
+	want := indentJSON(t, none)
+
+	sampled := CollectBox(nil, Probes{ReplicaCopiesSampledAt: &at, ReplicaCopiesComplete: true}, at)
+	sampled.Label, sampled.Name = "box-sample-only", pad
+	if sampled.Metrics == nil {
+		t.Fatal("fixture: the sample must attach a block")
+	}
+	if got := writtenBox(t, sampled); string(got) != string(want) {
+		t.Fatalf("last tier is %d bytes, not the no-source %d: %s", len(got), len(want), got[len(got)-200:])
+	}
+}
+
+func TestHeartbeatGrowthBound(t *testing.T) {
+	const copies = 500
+	b := legacyCopyBox(t, copies, 0)
+	legacy := len(indentJSON(t, b))
+	addCopySample(&b, true)
+	grown := len(indentJSON(t, b)) - legacy
+	if limit := 112*copies + 160; grown > limit {
+		t.Fatalf("the sample added %d bytes, over %d", grown, limit)
+	}
+	t.Logf("the sample added %d bytes for %d copies", grown, copies)
+}
+
+func TestWriteBoxMarksDroppedCopyFields(t *testing.T) {
+	b := legacyCopyBox(t, 500, AdditiveHeartbeatLimit-8<<10)
+	addCopySample(&b, true)
+	if len(indentJSON(t, b)) <= AdditiveHeartbeatLimit {
+		t.Fatal("fixture: the full heartbeat must be over the bound")
+	}
+	got := writtenBox(t, b)
+	if len(got) > AdditiveHeartbeatLimit {
+		t.Fatalf("written %d bytes, over the bound", len(got))
+	}
+	if !strings.Contains(string(got), `"copy_fields_dropped": true`) {
+		t.Fatal("no drop marker")
+	}
+	for _, key := range copySampleKeys[:2] {
+		if strings.Contains(string(got), key) {
+			t.Errorf("dropped heartbeat carries %s", key)
+		}
+	}
+	for _, key := range copySampleKeys[3:] {
+		if strings.Contains(string(got), key) {
+			t.Errorf("dropped heartbeat carries %s", key)
+		}
+	}
+	var back Box
+	if err := json.Unmarshal(got, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Metrics == nil || !back.Metrics.CopyFieldsDropped || len(back.Metrics.ReplicaCopies["app-0.example.com"]) != 50 || back.Metrics.ReplicaCopies["app-0.example.com"][0].State != "down" {
+		t.Fatalf("legacy copies must stay: %+v", back.Metrics)
+	}
+}
+
+func TestWriteBoxKeepsNewFieldsUnderLimit(t *testing.T) {
+	b := legacyCopyBox(t, 3, 0)
+	addCopySample(&b, true)
+	before := indentJSON(t, b)
+	got := writtenBox(t, b)
+	if string(got) != string(before) {
+		t.Fatalf("a small heartbeat must be written whole: %s", got)
+	}
+	for _, key := range append(copySampleKeys[:2:2], copySampleKeys[3:]...) {
+		if !strings.Contains(string(got), key) {
+			t.Errorf("written heartbeat lacks %s", key)
+		}
+	}
+	if strings.Contains(string(got), `"copy_fields_dropped":`) {
+		t.Error("marker on a heartbeat that dropped nothing")
+	}
+	// Building every tier leaves b as it was.
+	_ = heartbeatTiers(b)
+	if after := indentJSON(t, b); string(after) != string(before) {
+		t.Fatal("building the tiers altered the box")
+	}
+	if b.Metrics.CopyFieldsDropped || b.Metrics.ReplicaCopies["app-0.example.com"][0].NotRunningSince == nil {
+		t.Fatal("building the tiers altered the box's copies")
 	}
 }

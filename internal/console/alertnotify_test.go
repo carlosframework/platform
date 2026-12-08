@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // notifyFixture is a console whose alert senders reach a recording TLS
@@ -254,6 +256,151 @@ func TestRenderSlack(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "\u2014") || strings.Contains(text, "\u2014") {
 		t.Errorf("an em dash in the Slack message: %s", raw)
+	}
+}
+
+// slackBlocks decodes a Slack body's blocks and the text of each section.
+func slackBlocks(t *testing.T, raw []byte) (blocks []map[string]any, sections []string) {
+	t.Helper()
+	var got struct {
+		Blocks []map[string]any `json:"blocks"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("renderSlack is not JSON: %v\n%s", err, raw)
+	}
+	for _, b := range got.Blocks {
+		if b["type"] == "section" {
+			sections = append(sections, b["text"].(map[string]any)["text"].(string))
+		}
+	}
+	return got.Blocks, sections
+}
+
+// TestRenderSlackSplitsLongListsWithinLimits is Astra branch R1 P1: a box
+// outage's sixty copies, labelled as on a real fleet, listed under Affected
+// on the fire and as "now also affected" on the update, are split over
+// sections Slack accepts (at most 3,000 characters each, 50 blocks a
+// message), and every copy is still named.
+func TestRenderSlackSplitsLongListsWithinLimits(t *testing.T) {
+	now := alertT0.Add(time.Hour)
+	var keys []string
+	for i := range 60 {
+		app := fmt.Sprintf("payments-worker-%02d", i)
+		keys = append(keys, "bab/"+app+"/"+app+".production.example.com")
+	}
+	in := alertIncident{ID: 7, Scope: alertScopeFleet, Rule: copyUnhealthyKind + "@r10r/b1", Level: alertRuleLevel(copyUnhealthyKind),
+		Members: keys, OpenedAt: now.Add(-time.Hour)}
+	for _, kind := range []string{alertKindFire, alertKindUpdate} {
+		n := alertDisplayNote(alertEmitNote(alertEmit{Incident: in, Kind: kind, Joined: keys}, newAlertSignals(), now))
+		n.IncidentURL = "https://console.example/fleet/alerts/history#incident-7"
+		raw := renderSlack(n)
+		blocks, sections := slackBlocks(t, raw)
+		if len(blocks) > 50 {
+			t.Errorf("%s: %d blocks, Slack takes at most 50", kind, len(blocks))
+		}
+		all := strings.Join(sections, " ")
+		for i, sec := range sections {
+			if utf8.RuneCountInString(sec) > 3000 || len(sec) > slackSectionMax {
+				t.Errorf("%s: section %d is %d bytes, over the limit", kind, i, len(sec))
+			}
+		}
+		if len(sections) < 3 {
+			t.Errorf("%s: %d sections, want the list split over more than one", kind, len(sections))
+		}
+		for _, k := range keys {
+			if label := copyMemberLabel(k); !strings.Contains(all, label) {
+				t.Errorf("%s: %s is not listed", kind, label)
+			}
+		}
+		if !strings.Contains(string(raw), n.IncidentURL) {
+			t.Errorf("%s: the incident link is missing", kind)
+		}
+	}
+}
+
+// TestRenderSlackStopsListingAtTheBlockCap: a list too long for 50 blocks
+// is cut short and the message keeps its incident link (the whole list).
+func TestRenderSlackStopsListingAtTheBlockCap(t *testing.T) {
+	n := fireNote()
+	n.Members = nil
+	for i := range 3000 {
+		n.Members = append(n.Members, fmt.Sprintf("acct/app-%04d (app-%04d.production.example.com)", i, i))
+	}
+	n.IncidentURL = "https://console.example/fleet/alerts/history#incident-7"
+	raw := renderSlack(n)
+	blocks, sections := slackBlocks(t, raw)
+	if len(blocks) != 50 {
+		t.Errorf("%d blocks, want the cap of 50", len(blocks))
+	}
+	for i, sec := range sections {
+		if len(sec) > slackSectionMax {
+			t.Errorf("section %d is %d bytes", i, len(sec))
+		}
+	}
+	if last := blocks[len(blocks)-1]; last["type"] != "context" || !strings.Contains(fmt.Sprint(last["elements"]), "<"+n.IncidentURL+"|") {
+		t.Errorf("the incident link block is not kept: last block %v", last)
+	}
+}
+
+// TestRenderSlackCappedUpdateKeepsItsLines is Astra branch R2 P2-2: an
+// update whose joined list alone would fill more than the 48 sections a
+// message has room for. Only the lists are cut: the rest of what is wrong,
+// how long and what to do all survive, within Slack's limits, with the
+// incident link last.
+func TestRenderSlackCappedUpdateKeepsItsLines(t *testing.T) {
+	now := alertT0.Add(time.Hour)
+	var keys []string
+	for i := range 3000 {
+		app := fmt.Sprintf("payments-worker-%04d", i)
+		keys = append(keys, "bab/"+app+"/"+app+".production.example.com")
+	}
+	in := alertIncident{ID: 7, Scope: alertScopeFleet, Rule: copyUnhealthyKind + "@r10r/b1", Level: alertRuleLevel(copyUnhealthyKind),
+		Members: keys, OpenedAt: now.Add(-time.Hour)}
+	n := alertDisplayNote(alertEmitNote(alertEmit{Incident: in, Kind: alertKindUpdate, Joined: keys}, newAlertSignals(), now))
+	n.IncidentURL = "https://console.example/fleet/alerts/history?incident=7#incident-7"
+	joined := slackSections([]string{alertSlackEscaper.Replace(fmt.Sprintf(alertCopy["update.what"], strings.Join(n.Joined, ", ")))}, slackSectionMax)
+	if len(joined) <= slackMaxBlocks-2 {
+		t.Fatalf("the joined list takes %d sections, want more than %d for this test", len(joined), slackMaxBlocks-2)
+	}
+	blocks, sections := slackBlocks(t, renderSlack(n))
+	if len(blocks) > slackMaxBlocks {
+		t.Fatalf("%d blocks, Slack takes at most %d", len(blocks), slackMaxBlocks)
+	}
+	for i, sec := range sections {
+		if len(sec) > slackSectionMax {
+			t.Errorf("section %d is %d bytes", i, len(sec))
+		}
+	}
+	all := strings.Join(sections, "\n")
+	rest := alertRuleCopy(in.Rule, "what")
+	for _, want := range []string{fmt.Sprintf(rest, copyRuleBox(in.Rule)), n.HowLong, n.WhatToDo, "Now also affected: " + copyMemberLabel(keys[0])} {
+		if !strings.Contains(all, alertSlackEscaper.Replace(want)) {
+			t.Errorf("the capped update lost %q", want)
+		}
+	}
+	if last := blocks[len(blocks)-1]; last["type"] != "context" || !strings.Contains(fmt.Sprint(last["elements"]), n.IncidentURL) {
+		t.Errorf("the incident link block is not last: %v", last)
+	}
+	// Not capped, an update's what line reads as one line, as before.
+	small := alertDisplayNote(alertEmitNote(alertEmit{Incident: alertIncident{ID: 7, Scope: alertScopeFleet, Rule: in.Rule,
+		Level: in.Level, Members: keys[:2], OpenedAt: in.OpenedAt}, Kind: alertKindUpdate, Joined: keys[1:2]}, newAlertSignals(), now))
+	if _, secs := slackBlocks(t, renderSlack(small)); !strings.Contains(strings.Join(secs, "\n"), alertSlackEscaper.Replace(small.What)) {
+		t.Errorf("an uncapped update's what line is split: %v", secs)
+	}
+}
+
+// TestSlackCutKeepsEscapesWhole: a line with no comma or space to break at
+// is cut at a character boundary outside an escape.
+func TestSlackCutKeepsEscapesWhole(t *testing.T) {
+	line := strings.Repeat("é", 4) + "&amp;" + strings.Repeat("x", 20)
+	for limit := 3; limit < len(line)-1; limit++ {
+		piece, rest := slackCut(line, limit)
+		if piece+rest != line || len(piece) > limit || piece == "" || !utf8.ValidString(piece) {
+			t.Fatalf("limit %d: cut %q | %q", limit, piece, rest)
+		}
+		if strings.HasSuffix(piece, "&") || strings.HasSuffix(piece, "&a") || strings.HasSuffix(piece, "&am") || strings.HasSuffix(piece, "&amp") {
+			t.Errorf("limit %d: cut inside an escape: %q", limit, piece)
+		}
 	}
 }
 
@@ -747,7 +894,7 @@ func TestRenderWebhookCarriesContent(t *testing.T) {
 		t.Errorf("content = %v", got)
 	}
 	origin := nf.srv.cfg.Origin
-	if got["incident_url"] != origin+"/fleet/alerts/history#incident-1" {
+	if got["incident_url"] != origin+"/fleet/alerts/history?incident=1#incident-1" {
 		t.Errorf("incident_url = %v", got["incident_url"])
 	}
 	snooze, _ := got["snooze_url"].(string)

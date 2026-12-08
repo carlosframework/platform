@@ -135,6 +135,10 @@ var routeDecls = []routeDecl{
 	{Pattern: "/fleet/alerts/connectors/{id}/confirm-link", Handler: (*Server).handleAlertConnectorConfirmLink},
 	{Pattern: "/fleet/alerts/connectors/{id}/delete", Handler: (*Server).handleAlertConnectorDelete},
 	{Pattern: "/fleet/alerts/rules/{rule}", Handler: (*Server).handleAlertRuleSave},
+	// The copy rule's per-app settings (app alerts addendum §5), off on a
+	// host-claim console, where the claim gate refuses their writes.
+	{Pattern: "/fleet/alerts/rules/copy_unhealthy/apps", Gate: gateNoHostClaim, Handler: (*Server).handleAlertCopyAppSave},
+	{Pattern: "/fleet/alerts/rules/copy_unhealthy/apps/delete", Gate: gateNoHostClaim, Handler: (*Server).handleAlertCopyAppDelete},
 	// The links alert messages carry, public: the token is the credential.
 	// Each GET shows a page and acts on nothing; only the POST acts, so a
 	// scanner that opens every link in a mail changes nothing.

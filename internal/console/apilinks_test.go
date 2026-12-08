@@ -500,6 +500,11 @@ var linkedBodyAppDoors = map[string]string{
 	"POST /a/{sqid}/services/new":      "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
 	"POST /api/cli/services/{account}": "mints a credential scoped to the app; every door the credential reaches is an {app} door the policy guards",
 	"POST /api/cli/link/publications":  "the home console's own publish of a home app through its link; no serving-side app",
+	// Operator-only alert settings: they store or remove an alert_app_rules
+	// row keyed by the account's sqid and the app's name, and never act on
+	// the app or its linked copy.
+	"/fleet/alerts/rules/copy_unhealthy/apps":        "operator-only; stores the app's copy alert setting (an alert_app_rules row by sqid and name), never acts on the app or its linked copy",
+	"/fleet/alerts/rules/copy_unhealthy/apps/delete": "operator-only; removes the app's copy alert setting (an alert_app_rules row by sqid and name), never acts on the app or its linked copy",
 }
 
 // TestLinkedPolicyCoversBodyAppDoors finds every declared non-link route

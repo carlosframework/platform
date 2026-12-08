@@ -1403,8 +1403,6 @@ db-no-context	internal/console	(*Store).ClearLaunchSponsorship	console.sqlHandle
 db-no-context	internal/console	(*Store).ClearStepUp	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).CloseBillingProblem	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).CloseBillingProblemsByReason	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).CommitAlertStep	(*sql.Tx).Exec	1
-db-no-context	internal/console	(*Store).CommitAlertStep	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).ConfirmAlertConnector	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).ConfirmAlertConnectorByToken	(*sql.Tx).Exec	3
 db-no-context	internal/console	(*Store).ConfirmAlertConnectorByToken	(*sql.Tx).QueryRow	1

@@ -353,6 +353,11 @@ var claimSQLTables = map[string]claimSQLTable{
 	"alert_tokens":        {NonApp: "alert confirm, unsubscribe and snooze links, keyed by token hash; names no app"},
 	"alert_snoozes":       {NonApp: "alert snoozes per scope, rule and subject; no app state"},
 	"alert_meta":          {NonApp: "the alert engine's one-shot markers"},
+	// The per-app alert tables (alertappstore.go) name apps by account
+	// sqid. The alert engine is off on a host-claim console, so nothing
+	// there writes them, and the app-removal deletes match no rows.
+	"alert_copy_listings": {Sqid: "account", App: "app", Refuse: "app alerts require claims mode off: the alert engine does not run on a host-claim console"},
+	"alert_app_rules":     {Sqid: "account", App: "app", Refuse: "app alerts require claims mode off: the alert engine does not run on a host-claim console"},
 
 	// The launch sponsorship rule (plansponsor.go).
 	"plan_launch_sponsorship": {NonApp: "the launch sponsorship rule the console started with (cutoff, plan, sponsored limits); one row, names no app"},

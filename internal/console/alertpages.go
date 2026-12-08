@@ -1,12 +1,14 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -200,6 +202,28 @@ var alertPageCopy = map[string]string{
 	// The backhaul refusal rule (#1535); its words are alerting's.
 	"rules.when.backhaul_shed": alerting.BackhaulShedWhen,
 	"rules.th.backhaul_shed":   alerting.BackhaulShedThreshold,
+
+	// Approved copy (Paul, copy review 2026-12-08): docs/superpowers/notes/copy-app-alerts-1.md. Change it there first.
+	"rules.when.copy_unhealthy":        "A copy of a replicated app has not been running for longer than the threshold. Each box is its own alert, listing the app copies on it.",
+	"rules.th.copy_unhealthy":          "Not running for (minutes)",
+	"rules.off_default.copy_unhealthy": "Off until you turn it on. On a fleet that hosts other people's apps, it reports their copies too.",
+	"rules.apps.heading":               "Per-app settings",
+	"rules.apps.help":                  "Give one app its own threshold, or turn the rule on or off for that app alone. Every other app follows the rule above.",
+	"rules.apps.account":               "Account",
+	"rules.apps.app":                   "App",
+	"rules.apps.on":                    "On for this app",
+	"rules.apps.off":                   "Off for this app",
+	"rules.apps.save":                  "Save for this app",
+	"rules.apps.row.minutes":           "%[1]s: %[2]d minutes",
+	"rules.apps.row.off":               "%s: off",
+	"rules.apps.row.on":                "%s: on",
+	"rules.apps.remove":                "Remove",
+	"rules.apps.saved":                 "Saved for %s.",
+	"rules.apps.removed":               "Removed. %s follows the rule again.",
+	"rules.apps.err.unknown":           "There is no app %[2]s in account %[1]s.",
+	"rules.copy.note.old":              "These hubs need a newer release before their copies are checked: %s.",
+	"rules.copy.note.size":             "These hubs report too much to include copy health, so their copies are not checked: %s.",
+	"rules.copy.note.multihub":         "More than one hub reports these copies, so they are not checked: %s.",
 }
 
 // The operator Alerts pages (fleet alerts spec §5, plan 1 Task 10):
@@ -231,11 +255,13 @@ const (
 // (TestAlertRuleOrderCoversEveryRule).
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
 	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed",
-	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", "seal_key"}
+	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", copyUnhealthyKind,
+	"seal_key"}
 
-// alertThresholdBounds are the editable thresholds' whole-number bounds:
-// box_silent in minutes, cert_expiring in days (ruling R-29).
-var alertThresholdBounds = map[string][2]int{"box_silent": {5, 1440}, "cert_expiring": {1, 60}}
+// alertThresholdBounds are the editable thresholds' whole-number bounds, by
+// kind: box_silent in minutes, cert_expiring in days (ruling R-29),
+// copy_unhealthy in minutes (app alerts addendum §5).
+var alertThresholdBounds = map[string][2]int{"box_silent": {5, 1440}, "cert_expiring": {1, 60}, copyUnhealthyKind: {3, 60}}
 
 // alertBoxEnvRules are the box rules whose threshold each box sets in its
 // host.env, shown read-only with the variable's name (spec §5.2).
@@ -322,7 +348,29 @@ type alertRuleView struct {
 	ThresholdMin, ThresholdMax int
 	Enabled                    bool
 	Connectors                 []alertRuleConnectorView
+	// OffDefault is the note under a rule that starts off, while it is.
+	OffDefault string
+	// Notes are what the rule says about its own evidence, each only while
+	// it applies (the copy rule's hubs and copies it cannot judge).
+	Notes []string
+	// Apps is the rule's per-app settings section: nil for a rule without
+	// one, and on a host-claim console, where the doors are not registered.
+	Apps *alertAppsView
 }
+
+// alertAppsView is a rule's per-app settings (app alerts addendum §5): the
+// saved rows, each with its Remove, and the form that adds or replaces one.
+// The form's threshold is the rule's, named and bounded as the rule's is.
+type alertAppsView struct {
+	Anchor, Action             string
+	Rows                       []alertAppRow
+	ThresholdLabel             string
+	ThresholdMin, ThresholdMax int
+}
+
+// alertAppRow is one saved per-app setting: Text says it, and Account and
+// App are what its Remove posts.
+type alertAppRow struct{ Account, App, Text string }
 
 type alertRuleConnectorView struct {
 	ID      int64
@@ -358,7 +406,7 @@ func (s *Server) handleFleetAlerts(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v, err := s.alertsView()
+	v, err := s.alertsView(r.Context())
 	if err != nil {
 		log.Printf("console: alerts page: %v", err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Unavailable", alertPageCopy["page.err"])
@@ -372,7 +420,7 @@ func (s *Server) handleFleetAlerts(w http.ResponseWriter, r *http.Request) {
 
 // alertsView reads the fleet's connectors, rule settings and noise, and the
 // signing key (made on first use, as the first webhook would).
-func (s *Server) alertsView() (*alertsView, error) {
+func (s *Server) alertsView(ctx context.Context) (*alertsView, error) {
 	conns, err := s.store.AlertConnectors(alertScopeFleet)
 	if err != nil {
 		return nil, err
@@ -415,10 +463,64 @@ func (s *Server) alertsView() (*alertsView, error) {
 		byKind[alertRuleKind(rule)] = k
 	}
 	for _, rule := range alertRuleOrder {
-		v.Rules = append(v.Rules, alertRuleRow(rule, settings, conns, byKind[rule]))
+		row := alertRuleRow(rule, settings, conns, byKind[rule])
+		if rule == copyUnhealthyKind {
+			row.Notes = copyRuleNotes(s.copyDiagNow())
+			// The claim gate refuses every per-app write on a host-claim
+			// console, so the section is not offered there.
+			if !s.cfg.HostClaim {
+				apps, err := s.store.AppRuleSettings(ctx, alertScopeFleet, rule)
+				if err != nil {
+					return nil, err
+				}
+				row.Apps = alertAppsSection(row, apps)
+			}
+		}
+		v.Rules = append(v.Rules, row)
 	}
 	return v, nil
 }
+
+// copyRuleNotes is what the copy rule says about the evidence it cannot
+// judge, from the last heartbeat pass: one note per list with something in
+// it.
+func copyRuleNotes(d copyDiag) []string {
+	var notes []string
+	for _, n := range []struct {
+		key  string
+		list []string
+	}{{"rules.copy.note.old", d.OldHubs}, {"rules.copy.note.size", d.DroppedHubs}, {"rules.copy.note.multihub", d.MultiHub}} {
+		if len(n.list) > 0 {
+			notes = append(notes, fmt.Sprintf(alertPageCopy[n.key], strings.Join(n.list, ", ")))
+		}
+	}
+	return notes
+}
+
+// alertAppsSection is rule row's per-app section from its saved settings,
+// keyed {account sqid, app}, listed by account and app.
+func alertAppsSection(row alertRuleView, apps map[[2]string]appRuleSetting) *alertAppsView {
+	v := &alertAppsView{Anchor: "apps-" + row.Rule, Action: alertAppsPath(row.Rule),
+		ThresholdLabel: row.ThresholdLabel, ThresholdMin: row.ThresholdMin, ThresholdMax: row.ThresholdMax}
+	for _, key := range slices.SortedFunc(maps.Keys(apps), func(a, b [2]string) int {
+		return strings.Compare(a[0]+"/"+a[1], b[0]+"/"+b[1])
+	}) {
+		st, label := apps[key], key[0]+"/"+key[1]
+		text := fmt.Sprintf(alertPageCopy["rules.apps.row.off"], label)
+		switch {
+		case st.Enabled && st.Threshold != nil:
+			text = fmt.Sprintf(alertPageCopy["rules.apps.row.minutes"], label, int(*st.Threshold))
+		case st.Enabled:
+			text = fmt.Sprintf(alertPageCopy["rules.apps.row.on"], label)
+		}
+		v.Rows = append(v.Rows, alertAppRow{Account: key[0], App: key[1], Text: text})
+	}
+	return v
+}
+
+// alertAppsPath is the path of rule's per-app settings form; its Remove is
+// the same path with /delete.
+func alertAppsPath(rule string) string { return "/fleet/alerts/rules/" + rule + "/apps" }
 
 // alertConnectorRow is c's row. unsubscribedAt is when its recipient turned
 // it off from an unsubscribe link, zero when they did not: a suspension
@@ -446,11 +548,15 @@ func alertConnectorRow(c alertConnector, unsubscribedAt time.Time) alertConnecto
 }
 
 func alertRuleRow(rule string, settings map[string]alertRuleSetting, conns []alertConnector, noise alertNoise) alertRuleView {
-	st, set := settings[rule]
+	st := settings[rule]
 	v := alertRuleView{Rule: rule, Title: alertRuleTitle(rule), Level: alertPageCopy["rules.level."+alertRuleLevel(rule)],
-		When: alertPageCopy["rules.when."+rule], Enabled: !set || st.Enabled,
+		When: alertPageCopy["rules.when."+rule], Enabled: alertRuleEnabled(settings, rule),
 		Noise: fmt.Sprintf(alertPageCopy["rules.noise"], noise.Fired, noise.QuickClears)}
-	if b, ok := alertThresholdBounds[rule]; ok {
+	// A rule that starts off says so only while it is off.
+	if !v.Enabled {
+		v.OffDefault = alertPageCopy["rules.off_default."+rule]
+	}
+	if b, ok := alertThresholdBounds[alertRuleKind(rule)]; ok {
 		v.Editable, v.ThresholdLabel = true, alertPageCopy["rules.th."+rule]
 		v.ThresholdValue, v.ThresholdMin, v.ThresholdMax = int(alertThreshold(settings, rule)), b[0], b[1]
 	} else if th, ok := alertPageCopy["rules.th."+rule]; ok {
@@ -738,8 +844,10 @@ func (s *Server) handleAlertRuleSave(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.alertOperatorForm(w, r); !ok {
 		return
 	}
+	// A rule is saved by its kind: a per-subject rule's incident name
+	// ("copy_unhealthy@<box>") is not a rule anyone sets.
 	rule := r.PathValue("rule")
-	if _, known := alertRuleLevels[rule]; !known {
+	if _, known := alertRuleLevels[alertRuleKind(rule)]; !known || alertRuleKind(rule) != rule {
 		http.NotFound(w, r)
 		return
 	}
@@ -766,7 +874,7 @@ func (s *Server) handleAlertRuleSave(w http.ResponseWriter, r *http.Request) {
 		}
 		st.ConnectorIDs = append(st.ConnectorIDs, id)
 	}
-	if b, ok := alertThresholdBounds[rule]; ok {
+	if b, ok := alertThresholdBounds[alertRuleKind(rule)]; ok {
 		// No threshold in the form keeps the one stored (ruling R-35).
 		st.Threshold = settings[rule].Threshold
 		if raw := strings.TrimSpace(r.PostFormValue("threshold")); raw != "" {
@@ -787,10 +895,76 @@ func (s *Server) handleAlertRuleSave(w http.ResponseWriter, r *http.Request) {
 	s.alertsBack(w, r, anchor, "ok", alertPageCopy["rules.saved.rule"])
 }
 
+// handleAlertCopyAppSave sets one app's own copy unhealthy setting
+// (addendum §5): on at its own threshold, on at the rule's (no threshold),
+// or off. The account and app must be live; a threshold is a whole number
+// in the rule's bounds and is kept only with on. Not registered on a
+// host-claim console (gateNoHostClaim): the claim gate refuses the write.
+func (s *Server) handleAlertCopyAppSave(w http.ResponseWriter, r *http.Request) {
+	addr, ok := s.alertOperatorForm(w, r)
+	if !ok {
+		return
+	}
+	account, app := strings.TrimSpace(r.PostFormValue("account")), strings.TrimSpace(r.PostFormValue("app"))
+	anchor := "apps-" + copyUnhealthyKind
+	state := r.PostFormValue("state")
+	if account == "" || app == "" || (state != "on" && state != "off") {
+		// The form requires both and always sends a state: anything else
+		// is not a form this page made.
+		s.renderMessage(w, r, http.StatusBadRequest, "Refused", "Could not read the form. Please try again.")
+		return
+	}
+	st := appRuleSetting{Enabled: state == "on"}
+	if raw := strings.TrimSpace(r.PostFormValue("threshold")); raw != "" && st.Enabled {
+		b := alertThresholdBounds[copyUnhealthyKind]
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < b[0] || n > b[1] {
+			s.alertsBack(w, r, anchor, "err", fmt.Sprintf(alertPageCopy["rules.th.err"], b[0], b[1]))
+			return
+		}
+		th := float64(n)
+		st.Threshold = &th
+	}
+	switch err := s.store.SetAppRuleForLiveApp(r.Context(), alertScopeFleet, account, app, copyUnhealthyKind, st); {
+	case errors.Is(err, errAlertAppUnknown):
+		s.alertsBack(w, r, anchor, "err", fmt.Sprintf(alertPageCopy["rules.apps.err.unknown"], account, app))
+	case err != nil:
+		log.Printf("console: copy rule for %q/%q: %v", account, app, err)
+		s.alertsBack(w, r, anchor, "err", alertPageCopy["conn.err.failed"])
+	default:
+		log.Printf("console: %s set the copy rule for %q/%q", addr, account, app)
+		s.alertsBack(w, r, anchor, "ok", fmt.Sprintf(alertPageCopy["rules.apps.saved"], account+"/"+app))
+	}
+}
+
+// handleAlertCopyAppDelete removes one app's own copy unhealthy setting,
+// so the rule's applies to it again. Removing a setting that is not there
+// changes nothing and says the same. Not registered on a host-claim
+// console, as the save is not.
+func (s *Server) handleAlertCopyAppDelete(w http.ResponseWriter, r *http.Request) {
+	addr, ok := s.alertOperatorForm(w, r)
+	if !ok {
+		return
+	}
+	account, app := strings.TrimSpace(r.PostFormValue("account")), strings.TrimSpace(r.PostFormValue("app"))
+	anchor := "apps-" + copyUnhealthyKind
+	if err := s.store.DeleteAppRule(r.Context(), alertScopeFleet, account, app, copyUnhealthyKind); err != nil {
+		log.Printf("console: copy rule for %q/%q: remove: %v", account, app, err)
+		s.alertsBack(w, r, anchor, "err", alertPageCopy["conn.err.failed"])
+		return
+	}
+	log.Printf("console: %s removed the copy rule setting for %q/%q", addr, account, app)
+	s.alertsBack(w, r, anchor, "ok", fmt.Sprintf(alertPageCopy["rules.apps.removed"], account+"/"+app))
+}
+
 // ---- History -------------------------------------------------------------------
 
 // handleFleetAlertHistory is the fleet's last alertHistoryLimit incidents,
-// each at #incident-<id>, where a message's incident link lands.
+// each at #incident-<id>, where a message's incident link lands. That link
+// also names its incident (?incident=<id>), which is shown after them when
+// it is older than the window (Astra branch R2 P2-3): a message whose list
+// was cut leads to the whole list. An id that is not a fleet incident's,
+// or does not parse, shows the page as it is.
 func (s *Server) handleFleetAlertHistory(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.operatorOnly(w, r)
 	if !ok {
@@ -810,6 +984,15 @@ func (s *Server) handleFleetAlertHistory(w http.ResponseWriter, r *http.Request)
 	for _, in := range ins {
 		v.Rows = append(v.Rows, alertHistoryRowOf(in, now))
 	}
+	if id, err := strconv.ParseInt(r.URL.Query().Get("incident"), 10, 64); err == nil && id > 0 &&
+		!slices.ContainsFunc(ins, func(in alertIncident) bool { return in.ID == id }) {
+		switch in, found, err := s.store.HistoryAlertIncident(r.Context(), alertScopeFleet, id); {
+		case err != nil:
+			log.Printf("console: alert history: incident %d: %v", id, err)
+		case found:
+			v.Rows = append(v.Rows, alertHistoryRowOf(in, now))
+		}
+	}
 	p := s.opPage(addr, raw, "alerts")
 	p.Title = alertPageCopy["hist.heading"]
 	p.AlertHistory = v
@@ -819,12 +1002,13 @@ func (s *Server) handleFleetAlertHistory(w http.ResponseWriter, r *http.Request)
 func alertHistoryRowOf(in alertIncident, now time.Time) alertHistoryRow {
 	row := alertHistoryRow{ID: in.ID, Rule: alertRuleTitle(in.Rule), Level: alertPageCopy["rules.level."+in.Level],
 		Opened: alertPageTime(in.OpenedAt)}
-	switch len(in.Members) {
+	members := copyMemberLabels(in.Rule, in.Members)
+	switch len(members) {
 	case 0:
 	case 1:
-		row.Affected = in.Members[0]
+		row.Affected = members[0]
 	default:
-		row.Affected = fmt.Sprintf(alertPageCopy["hist.affected.many"], len(in.Members), strings.Join(in.Members, ", "))
+		row.Affected = fmt.Sprintf(alertPageCopy["hist.affected.many"], len(members), strings.Join(members, ", "))
 	}
 	lasted := in.ClosedAt.Sub(in.OpenedAt)
 	switch {
@@ -1009,6 +1193,12 @@ func (s *Server) handleAlertUnsubscribe(w http.ResponseWriter, r *http.Request) 
 	s.renderAlertDoor(w, http.StatusOK, alertDoorView{Done: fmt.Sprintf(alertPageCopy["door.unsub.done"], alertConnectorName(c))})
 }
 
+// alertSubjectLabel is a snooze subject as people read it: a copy rule's
+// member key by label (copyMemberLabel), any other subject as it is.
+func alertSubjectLabel(rule, subject string) string {
+	return copyMemberLabels(rule, []string{subject})[0]
+}
+
 // handleAlertSnoozePage is a snooze link's page: the rule and subject, and
 // one button per length (ruling R-28). A for in the link is not read here.
 func (s *Server) handleAlertSnoozePage(w http.ResponseWriter, r *http.Request) {
@@ -1019,7 +1209,7 @@ func (s *Server) handleAlertSnoozePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := alertDoorView{
-		Heading: fmt.Sprintf(alertPageCopy["door.snooze.heading"], alertMidSentence(alertRuleTitle(t.Rule)), t.Subject),
+		Heading: fmt.Sprintf(alertPageCopy["door.snooze.heading"], alertMidSentence(alertRuleTitle(t.Rule)), alertSubjectLabel(t.Rule, t.Subject)),
 		Body:    alertPageCopy["door.snooze.choose"],
 		Note:    alertPageCopy["door.snooze.body"],
 		Action:  "/alerts/snooze/" + url.PathEscape(raw),

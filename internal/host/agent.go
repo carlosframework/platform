@@ -4670,7 +4670,7 @@ func shouldSkipPublisherElection(getenv func(string) string) bool {
 var upstreamSource atomic.Value // func() map[string][]status.UpstreamState
 
 // Separate from upstreamSource: the console already publishes upstreams to tenants.
-var replicaSource atomic.Value // func() map[string]replicas.Snapshot
+var replicaSource atomic.Value // func() edge.ReplicaSample
 
 // geoIPSource is the edge's GeoIP state for the heartbeat, published from
 // the edge-ready callback like upstreamSource (geoip spec §5.5).
@@ -4745,28 +4745,31 @@ func setUpstreamSource(fn func() map[string][]status.UpstreamState) {
 	upstreamSource.Store(fn)
 }
 
-func setReplicaSource(fn func() map[string]replicas.Snapshot) {
-	if fn == nil {
-		fn = func() map[string]replicas.Snapshot { return nil }
-	}
+// setReplicaSource publishes the edge's copy sample; nil withdraws it. A
+// typed nil func is stored (atomic.Value refuses an untyped nil), which
+// replicaCopies reads as no source.
+func setReplicaSource(fn func() edge.ReplicaSample) {
 	replicaSource.Store(fn)
 }
 
+// replicaCopies reads the copy sample for the heartbeat: the copies, the
+// hub's wall time of the read and whether the table was whole. No source
+// answers nil, nil and false, so the heartbeat carries none of the three.
 // The source copies maps and samples under the edge's prober lock.
-func replicaCopies() map[string][]replicas.Copy {
-	fn, _ := replicaSource.Load().(func() map[string]replicas.Snapshot)
+func replicaCopies() (copies map[string][]replicas.Copy, sampledAt *time.Time, complete bool) {
+	fn, _ := replicaSource.Load().(func() edge.ReplicaSample)
 	if fn == nil {
-		return nil
+		return nil, nil, false
 	}
-	snapshots := fn()
-	if len(snapshots) == 0 {
-		return nil
+	sample := fn()
+	at := sample.SampledAt
+	if len(sample.Snapshots) > 0 {
+		copies = make(map[string][]replicas.Copy, len(sample.Snapshots))
+		for host, snapshot := range sample.Snapshots {
+			copies[host] = snapshot.Copies
+		}
 	}
-	out := make(map[string][]replicas.Copy, len(snapshots))
-	for host, snapshot := range snapshots {
-		out[host] = snapshot.Copies
-	}
-	return out
+	return copies, &at, sample.Complete
 }
 
 // upstreamStates reads the current probe table for the heartbeat, or nil when
@@ -4997,8 +5000,7 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			// leaves no ghost behind in the next snapshot. nil until the
 			// edge-ready callback publishes the source, and on any box that
 			// probes nothing — both publish no key at all.
-			Upstreams:     upstreamStates(),
-			ReplicaCopies: replicaCopies(),
+			Upstreams: upstreamStates(),
 			// One stat (two with a WAL) per database route per tick, which
 			// is what `carlos instances list` and `carlos routes` show as DB.
 			DBBytes: dbFileBytes,
@@ -5009,6 +5011,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			// pass still says something rather than nothing.
 			Layout: layoutStatusReport(routes),
 		}
+		// The hub's copy table, its read time and whether it was whole
+		// (app alerts addendum §3.1); none of the three with no source.
+		p.ReplicaCopies, p.ReplicaCopiesSampledAt, p.ReplicaCopiesComplete = replicaCopies()
 		// The hosts this box is refusing because it cannot provide their
 		// config (amadan #213): private Metrics only, nothing public.
 		claimReport(&p)

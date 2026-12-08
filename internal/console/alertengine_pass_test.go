@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -167,15 +168,28 @@ func TestEnginePassFiresSlackForDiskETA(t *testing.T) {
 // R2 #4, spec §9: five idle passes make exactly the requests the budget
 // allows, every read conditional: alerts/boxes/ listed every pass and each
 // alert object read, status/boxes/ listed and each heartbeat and fleet.json
-// read once, on the 5th.
+// read once, on the 5th. App alerts addendum §9: with a hub reporting a copy
+// the rule judges, and a managed fleet with no mail-switched app, no request
+// more.
 func TestEnginePassFiveCycleRequests(t *testing.T) {
 	ef := newEngineFixture(t, nil)
+	if _, err := ef.st.CreateApp("shop", "test", alertT0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openTestReg(t, ef.consoleFixture).CreateFleet(registry.Fleet{Name: "own", Account: opsSqid, Bucket: "own-bucket"}); err != nil {
+		t.Fatal(err)
+	}
+	ef.copyRuleSet(t, true, 5)
 	const alerts, heartbeats = 3, 4
 	for i := 1; i <= alerts; i++ {
 		publishAlert(t, ef.rel, diskState(fmt.Sprintf("box-%d", i), false))
 	}
 	for i := 1; i <= heartbeats; i++ {
-		ef.heartbeat(t, fmt.Sprintf("box-%d", i), alertT0, nil)
+		var m *status.BoxMetrics
+		if i == 1 {
+			m = heartbeat("box-1", alertT0, &alertT0, true, passCopy("shop", "down", 10*time.Minute)).Metrics
+		}
+		ef.heartbeat(t, fmt.Sprintf("box-%d", i), alertT0, m)
 	}
 	ef.fleetServices(t, map[string]bool{"keymail": true})
 
@@ -188,6 +202,9 @@ func TestEnginePassFiveCycleRequests(t *testing.T) {
 		want[fmt.Sprintf("GET status/boxes/box-%d.json", i)] = 1
 	}
 	ef.fiveCycleRequests(t, "5 idle passes", time.Minute, nil, want)
+	if _, ok := ef.copyIncident(t); !ok || len(ef.copyListingRows(t)) != 1 {
+		t.Fatalf("the copy was not judged: incident %v, listings %v", ok, ef.copyListingRows(t))
+	}
 
 	// Ruling R-41: a failed conditional read is not read again plainly, and
 	// a failed listing with times is not listed again plainly. An alert
@@ -1062,5 +1079,26 @@ func TestEnginePassSurvivesJunk(t *testing.T) {
 	ef.passesTo(t, 0, 5*time.Minute)
 	if got := ef.mailsTo(opA); len(got) != 1 || !strings.Contains(got[0], "disk on box-1") {
 		t.Fatalf("A got %v, want box-1's fire", got)
+	}
+}
+
+// Fable branch R1 P3-2: a box alert object naming a console rule's kind,
+// with a subject or without, opens nothing, by the pass or the cutover:
+// the console judges those kinds, so a box's signal for one could never
+// leave its incident.
+func TestEnginePassBoxObjectConsoleKindsIgnored(t *testing.T) {
+	ef := newEngineFixture(t, nil)
+	ef.operator(t, opA)
+	firing := metrics.RuleState{Firing: true, Value: 1, FiredAt: alertT0}
+	publishAlert(t, ef.rel, metrics.AlertState{V: 1, Box: "box-1", UpdatedAt: alertT0,
+		Rules: map[string]metrics.RuleState{"seal_key@x": firing, "mailer_unarmed": firing, "disk": firing}})
+	ef.told(t, "box-1", "mailer_unarmed", opA, true)
+	ef.passesTo(t, 0, 10*time.Minute)
+	if n := ef.count(t, `SELECT COUNT(*) FROM alert_incidents WHERE rule IN ('seal_key@x', 'mailer_unarmed')`); n != 0 {
+		t.Fatalf("%d incidents from a box object's console kinds, want none", n)
+	}
+	got := ef.mailsTo(opA)
+	if len(got) != 1 || !strings.Contains(got[0], "disk") {
+		t.Fatalf("mails = %v, want box-1's disk fire alone", got)
 	}
 }

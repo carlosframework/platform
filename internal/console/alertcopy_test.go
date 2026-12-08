@@ -48,13 +48,20 @@ func TestAlertEmitNoteHasNoFormatErrors(t *testing.T) {
 		{kind: alertKindClear, closeAs: alertCloseGone},
 		{kind: alertKindClear, closeAs: alertCloseCleared, flap: true},
 	}
-	for _, rule := range alertCopyRules() {
+	// The copy rule's members are keys (account/app/host), which every
+	// sender shows as labels (alertDisplayNote).
+	copyRule, copyKeys := copyUnhealthyKind+"@r10r/b1", []string{"tst/shop/shop.example.com", "tst/blog/blog.example.com"}
+	for _, rule := range append(alertCopyRules(), copyRule) {
+		subjects := [][]string{nil, {"box-1"}, {"box-1", "box-2"}}
+		if rule == copyRule {
+			subjects = [][]string{nil, copyKeys[:1], copyKeys}
+		}
 		for _, k := range kinds {
-			for _, members := range [][]string{nil, {"box-1"}, {"box-1", "box-2"}} {
+			for _, members := range subjects {
 				name := rule + "/" + k.kind + "/" + k.closeAs + "/" + strings.Join(members, ",")
 				in := alertIncident{Scope: alertScopeFleet, Rule: rule, Level: alertRuleLevel(rule), Members: members,
 					OpenedAt: now.Add(-50 * time.Hour), CloseReason: k.closeAs, Flapping: k.flap}
-				n := alertEmitNote(alertEmit{Incident: in, Kind: k.kind, Joined: members}, sig, now)
+				n := alertDisplayNote(alertEmitNote(alertEmit{Incident: in, Kind: k.kind, Joined: members}, sig, now))
 				for field, text := range map[string]string{"what": n.What, "how_long": n.HowLong, "what_to_do": n.WhatToDo,
 					"headline": alertHeadline(n), "subject": n.Subject} {
 					if text == "" {
@@ -67,6 +74,15 @@ func TestAlertEmitNoteHasNoFormatErrors(t *testing.T) {
 				noFormatDebris(t, name+" email body", body)
 				noFormatDebris(t, name+" slack", string(renderSlack(n)))
 				noFormatDebris(t, name+" webhook", string(renderWebhook(n)))
+				if rule == copyRule {
+					for _, key := range copyKeys {
+						for _, text := range []string{subject, body, string(renderSlack(n)), string(renderWebhook(n))} {
+							if strings.Contains(text, key) {
+								t.Errorf("%s shows the key %s: %s", name, key, text)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -96,6 +112,25 @@ func TestAlertEmitNoteHasNoFormatErrors(t *testing.T) {
 }
 
 // A message with every member snoozed names no subject and no fleet.
+// A copy rule with no box in its name clears by its members' labels,
+// never their raw keys.
+func TestAlertEmitNoteCopyClearNamesLabels(t *testing.T) {
+	keys := []string{"tst/shop/shop.example.com", "tst/blog/blog.example.com"}
+	in := alertIncident{Scope: alertScopeFleet, Rule: copyUnhealthyKind, Level: alertRuleLevel(copyUnhealthyKind), Members: keys, CloseReason: alertCloseCleared}
+	n := alertEmitNote(alertEmit{Incident: in, Kind: alertKindClear}, newAlertSignals(), alertT0)
+	for _, k := range keys {
+		if strings.Contains(n.What, k) {
+			t.Errorf("clear line names the key %q: %q", k, n.What)
+		}
+	}
+	if !strings.Contains(n.What, "tst/shop (shop.example.com), tst/blog (blog.example.com)") {
+		t.Errorf("clear line = %q, want the members' labels", n.What)
+	}
+	if !slices.Equal(n.Members, keys) {
+		t.Errorf("Members = %v, want the keys kept", n.Members)
+	}
+}
+
 func TestAlertEmitNoteWithoutMembersNamesNoSubject(t *testing.T) {
 	now := alertT0
 	for _, rule := range alertCopyRules() {

@@ -141,6 +141,11 @@ type Edge struct {
 	ReplicaProbe  func(context.Context, string, string) (replicas.Copy, error)
 	replicaMu     sync.Mutex
 	replicaProbes *replicaProber
+	// replicaStopping (sticky, set by beginShutdown) and replicaSyncSeen
+	// (syncReplicaProbes has synced its routes) decide whether a sample is
+	// complete (ReplicaSampled). Both are guarded by replicaMu.
+	replicaStopping bool
+	replicaSyncSeen bool
 	// retired: the hosts whose replica copy this box retired within the
 	// grace (#511 R28, retiredcopy.go). Reload writes it; ServeHTTP reads it.
 	retired retiredCopies

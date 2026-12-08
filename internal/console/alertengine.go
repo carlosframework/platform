@@ -34,7 +34,10 @@ import (
 
 // alertSignal is one source's state for one key in one pass. Gone means the
 // source vanished: a member leaves, and an incident it was the last member
-// of closes with alertCloseGone.
+// of closes with alertCloseGone. Admin, on a gone, is an administrative
+// removal (app alerts addendum §5.1: the member's app switched off or no
+// longer there): a pass whose admin gone leaves an incident no member,
+// firing or retained, closes it at once, flap hold or not.
 type alertSignal struct {
 	Key    alertKey
 	Level  string
@@ -42,6 +45,7 @@ type alertSignal struct {
 	Value  float64
 	At     time.Time
 	Gone   bool
+	Admin  bool
 }
 
 // alertEmit is one message owed for an incident. Incident is the incident
@@ -94,8 +98,9 @@ const (
 // R-10): its first message comes at NotifyAt, after it is committed.
 func stepIncidents(open []alertIncident, recentFires map[alertKey][]time.Time, signals []alertSignal, snoozed func(alertKey) bool, now time.Time) (changed []alertIncident, fires []alertFire, emits []alertEmit) {
 	st := incidentStep{latest: map[alertKey]alertSignal{}, recentFires: recentFires, snoozed: snoozed, now: now}
-	// One signal per key: the last one wins, except that gone sticks. Keys
-	// are grouped by (scope, rule) in the order they first appear.
+	// One signal per key: the last one wins, except that gone sticks, and
+	// is administrative if any of its gones is. Keys are grouped by (scope,
+	// rule) in the order they first appear.
 	var order []alertGroup
 	keysOf := map[alertGroup][]alertKey{}
 	for _, sg := range signals {
@@ -107,8 +112,12 @@ func stepIncidents(open []alertIncident, recentFires map[alertKey][]time.Time, s
 			}
 			keysOf[g] = append(keysOf[g], sg.Key)
 		}
-		if !seen || !prev.Gone {
+		switch {
+		case !seen || !prev.Gone:
 			st.latest[sg.Key] = sg
+		case sg.Gone && sg.Admin && !prev.Admin:
+			prev.Admin = true
+			st.latest[sg.Key] = prev
 		}
 	}
 
@@ -188,12 +197,14 @@ func (st incidentStep) advance(in alertIncident, keys []alertKey) (out alertInci
 	firingNow := in.firingMembers()
 	kept := slices.Clone(in.Members) // members not gone, for a quiet hold
 	var joined []string
-	anyGone := false
+	anyGone, anyAdmin := false, false
 	for _, k := range keys {
 		sg := st.latest[k]
 		switch {
 		case sg.Gone:
-			anyGone = anyGone || slices.Contains(in.Members, k.Subject)
+			member := slices.Contains(in.Members, k.Subject)
+			anyGone = anyGone || member
+			anyAdmin = anyAdmin || (member && sg.Admin)
 			firingNow = slices.DeleteFunc(firingNow, func(m string) bool { return m == k.Subject })
 			kept = slices.DeleteFunc(kept, func(m string) bool { return m == k.Subject })
 		case sg.Firing:
@@ -215,9 +226,11 @@ func (st incidentStep) advance(in alertIncident, keys []alertKey) (out alertInci
 	case len(firingNow) > 0:
 		out.Members = firingNow
 		out.LastSeenAt = time.Time{}
-	case out.Flapping:
+	case out.Flapping && !(anyAdmin && len(kept) == 0):
 		// Held, even with every member gone (ruling R-39): gone members
-		// are dropped, and the hour runs from LastSeenAt.
+		// are dropped, and the hour runs from LastSeenAt. An administrative
+		// gone that leaves no member is not held (addendum §5.1): the
+		// incident closes now.
 		out.Members = kept
 		closing = !now.Before(out.LastSeenAt.Add(alertFlapHold))
 	default:

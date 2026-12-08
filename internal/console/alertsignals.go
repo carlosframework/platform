@@ -298,6 +298,13 @@ type alertSignals struct {
 	boxUnknown map[string]bool
 	// firedAt is each firing box rule's FiredAt, for the dashboard.
 	firedAt map[alertKey]time.Time
+	// The copy unhealthy rule's evidence from this pass's root heartbeats
+	// (copyEvidence): copyRead is set only when the root listing was read,
+	// and the three maps are copyReporters'.
+	copyRead     bool
+	copyHubs     map[string]hubReport
+	copyListers  map[copyID]copyListers
+	copyReadings map[copyID]copyReading
 }
 
 func newAlertSignals() *alertSignals {
@@ -337,7 +344,7 @@ func (g *alertSignals) withGone(open []alertIncident, now time.Time) []alertSign
 			continue
 		}
 		unknown, read := g.covered[in.Rule]
-		if !alertConsoleRules[in.Rule] {
+		if !alertConsoleRules[alertRuleKind(in.Rule)] {
 			unknown, read = g.boxUnknown, g.boxRules
 		}
 		if !read || g.keepMissing[in.Rule] {
@@ -398,6 +405,9 @@ func (s *Server) boxAlertSignals(ctx context.Context, sig *alertSignals) (boxAle
 		}
 		got.states[box] = st
 		for rule, rs := range st.Rules {
+			if !alertBoxRule(rule) {
+				continue // a console rule's: the console makes its signals (copy health from the root heartbeats)
+			}
 			k := alertKey{alertScopeFleet, rule, box}
 			at := rs.FiredAt
 			if at.IsZero() {
@@ -414,7 +424,9 @@ func (s *Server) boxAlertSignals(ctx context.Context, sig *alertSignals) (boxAle
 
 // heartbeatSignals reads the heartbeats and fleet.json, on every 5th pass,
 // and adds box_silent, alert_delivery_broken, cert_expiring, mailer_unarmed
-// and service_down. A source whose read fails is logged, fails the run and
+// and service_down. It records the root heartbeats' copy evidence for
+// copySignals, and publishes the copy rule's diagnostics, whenever the root
+// listing is read. A source whose read fails is logged, fails the run and
 // adds nothing. It adds demo_sandbox from the demo fleet's own reports,
 // where a failed read is not nothing but unknown (alertdemosandbox.go).
 // A box report both the mailer pass and demo_sandbox need is read once.
@@ -429,6 +441,12 @@ func (s *Server) heartbeatSignals(ctx context.Context, settings map[string]alert
 	if boxes, err := r.boxes(ctx, s.cfg.Releases, now); err != nil {
 		alertReadFailed(ctx, fmt.Errorf("list %s: %w", alertStatusBoxesPrefix, err))
 	} else {
+		// Copy evidence counts every root heartbeat, before any row filter
+		// (addendum §3.3): a fresh heartbeat activeStatusRows drops still
+		// lists what it lists.
+		sig.copyEvidence(r.listedBoxes, boxes, now)
+		d := copyDiagOf(boxes, sig.copyListers, copyFieldsSince, now)
+		s.copyDiag.Store(&d)
 		rows := s.activeStatusRows(ctx, boxes)
 		heartbeatBoxSignals(rows, r.unreadBoxes, settings, now, sig)
 		s.mailerUnarmedPass(ctx, rows, now, sig, &keep)
@@ -856,6 +874,7 @@ var alertRuleLevels = map[string]string{
 	"seal_key":              alerting.LevelIncident,
 	"mailer_unarmed":        alerting.LevelWarning,
 	demoSandboxRule:         demoSandboxLevel,
+	copyUnhealthyKind:       alerting.LevelWarning,
 }
 
 // alertRuleKind is a rule's kind: the rule itself, or for a per-subject
@@ -868,12 +887,20 @@ func alertRuleKind(rule string) string {
 	return kind
 }
 
-// alertConsoleRules are the rules the console evaluates. Every other fleet
-// rule is a box rule, read from the box's alert object.
+// alertConsoleRules are the rules the console evaluates, by kind: a
+// copy_unhealthy@<box> incident is a console rule's. Every other fleet rule
+// is a box rule, read from the box's alert object.
 var alertConsoleRules = map[string]bool{
 	"box_silent": true, "service_down": true, "cert_expiring": true, "alert_delivery_broken": true, "seal_key": true,
-	"mailer_unarmed": true, demoSandboxRule: true,
+	"mailer_unarmed": true, demoSandboxRule: true, copyUnhealthyKind: true,
 }
+
+// alertBoxRule is whether rule is a box rule, one a box's alert object may
+// report: any rule whose kind is not a console rule. A box object naming a
+// console kind (box_silent, seal_key@x, copy_unhealthy@b1) is ignored, by
+// the pass and the cutover alike (Fable branch R1 P3-2): withGone judges
+// that kind as a console rule, so a box's signal for it could never leave.
+func alertBoxRule(rule string) bool { return !alertConsoleRules[alertRuleKind(rule)] }
 
 // alertRuleLevel is rule's level; a rule this console has not been taught
 // is a warning. A per-subject rule ("restarts@<unit>") has its kind's.
@@ -885,14 +912,39 @@ func alertRuleLevel(rule string) string {
 }
 
 // alertThresholdDefaults are the editable console thresholds: box_silent in
-// minutes, cert_expiring in days (spec §5.2, §7.1).
-var alertThresholdDefaults = map[string]float64{"box_silent": 15, "cert_expiring": 14}
+// minutes, cert_expiring in days (spec §5.2, §7.1), copy_unhealthy in
+// minutes not running (app alerts addendum §5).
+var alertThresholdDefaults = map[string]float64{"box_silent": 15, "cert_expiring": 14, copyUnhealthyKind: 5}
 
-// alertThreshold is rule's threshold in scope fleet: the alert_rules row's
-// when one is set, else the default.
+// alertThreshold is rule's threshold in scope fleet, by its kind: the
+// alert_rules row's when one is set, else the default.
 func alertThreshold(settings map[string]alertRuleSetting, rule string) float64 {
-	if st, ok := settings[rule]; ok && st.Threshold != nil {
+	kind := alertRuleKind(rule)
+	if st, ok := settings[kind]; ok && st.Threshold != nil {
 		return *st.Threshold
 	}
-	return alertThresholdDefaults[rule]
+	return alertThresholdDefaults[kind]
+}
+
+// alertRulesAdmittedAtSignal are the rules whose members are each admitted
+// (copyAdmitted) when their signal is made (app alerts addendum §5.1), not
+// when a message is queued or sent: the scope's switch does not gate their
+// emits (alertEmitRows), and what was queued for them goes out as written
+// (ruling P2-C), whatever the switch says by then (SetAlertRule,
+// AlertIncidentRuleOff).
+var alertRulesAdmittedAtSignal = map[string]bool{copyUnhealthyKind: true}
+
+// alertRulesOffByDefault are the rules that start off in the fleet scope
+// (app alerts addendum §5.1): with no settings row they are off, where
+// every other rule is on.
+var alertRulesOffByDefault = map[string]bool{copyUnhealthyKind: true}
+
+// alertRuleEnabled is whether rule's kind is on in settings: its row's
+// switch, else on unless the kind starts off.
+func alertRuleEnabled(settings map[string]alertRuleSetting, rule string) bool {
+	kind := alertRuleKind(rule)
+	if st, ok := settings[kind]; ok {
+		return st.Enabled
+	}
+	return !alertRulesOffByDefault[kind]
 }

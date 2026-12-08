@@ -248,6 +248,11 @@ var claimWriterReasons = map[string]string{
 		"StartMediaPass returns at once on a host-claim console, and the claim gate refuses every media_jobs write (Refuse); " +
 		"TestMediaJobsClaimSQLRefused proves writes are denied even with an app permit",
 
+	"sql/alert_copy_listings": "app alerts refuse claims mode: StartAlertEngine returns at once on a host-claim console, so no step commit writes a listing, " +
+		"and the claim gate refuses every alert_copy_listings write (Refuse); TestAlertAppTablesClaimSQLRefused proves writes are denied even with an app permit",
+	"sql/alert_app_rules": "app alerts refuse claims mode: the alert engine is off on a host-claim console, the app-removal deletes match no rows there, " +
+		"and the claim gate refuses every alert_app_rules write (Refuse); TestAlertAppTablesClaimSQLRefused proves writes are denied even with an app permit",
+
 	"objstore.Provisioner/EnsureWriter": `write credentials refuse claims mode: both write-credential doors answer 503 claims_console after apiAccountApp and before any walk (TestStoreCredentialsRefusals/host_claim, and the claim fixtures for both routes), ` +
 		`the claims-mode store provisioners refuse it (claimStoreProvisioner, claimEffectProvisioner and claimPurgeStore return ErrWriteCredentialsUnsupported), ` +
 		`and the grant walk converges a writer only for a store whose write-credentials state object exists, which nothing in claims mode can create`,

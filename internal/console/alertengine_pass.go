@@ -155,8 +155,9 @@ func (s *Server) alertEnginePass(ctx context.Context) error {
 }
 
 // alertEngineStep reads the signals and commits one step: the incident
-// changes, the fires and the outbox rows they owe, in one transaction
-// (spec §6.1). open is the incidents open after it.
+// changes, the fires and the outbox rows they owe, and the copy listings
+// the copy rule moved, in one transaction (spec §6.1). open is the
+// incidents open after it.
 func (s *Server) alertEngineStep(ctx context.Context, now time.Time) (open []alertIncident, sig *alertSignals, err error) {
 	e := &s.alertEngine
 	sig = newAlertSignals()
@@ -210,9 +211,11 @@ func (s *Server) alertEngineStep(ctx context.Context, now time.Time) (open []ale
 	if err != nil {
 		return nil, nil, fmt.Errorf("alert step inputs: %w", err)
 	}
-	changed, fires, emits := stepIncidents(inOpen, recent, sig.withGone(inOpen, now), s.alertSnoozed(ctx, now), now)
-	rows := alertEmitRows(ctx, emits, settings, conns, sig, now)
-	if err := s.store.CommitAlertStep(changed, fires, rows); err != nil {
+	cs := s.copyStep(ctx, sig, inOpen, settings, now)
+	stepOpen, signals := cs.stepInputs(inOpen, sig.withGone(inOpen, now))
+	changed, fires, emits := stepIncidents(stepOpen, recent, signals, s.alertSnoozed(ctx, now), now)
+	rows := alertEmitRows(ctx, cs.owed(emits), settings, conns, sig, now)
+	if err := s.store.CommitAlertStepWith(ctx, changed, fires, rows, cs.extras); err != nil {
 		return nil, nil, fmt.Errorf("commit alert step: %w", err)
 	}
 	return openAfterStep(inOpen, changed), sig, nil
@@ -331,7 +334,11 @@ func openAfterStep(open, changed []alertIncident) []alertIncident {
 // the rule reaches. An emit for an incident not yet stored is a bug the
 // step promises never to make (ruling R-10); it is logged and skipped
 // rather than queued against incident 0. A disabled rule queues nothing,
-// though its incidents still track.
+// though its incidents still track, except the copy rule: its members were
+// each admitted when their signal was made (addendum §5.1), so its emits
+// are all queued, and its fleet row only chooses the connectors. A fire for
+// an app switched on under a fleet row that is off goes out, and so does
+// the clear owed when the whole rule is switched off.
 func alertEmitRows(ctx context.Context, emits []alertEmit, settings map[string]alertRuleSetting, conns []alertConnector, sig *alertSignals, now time.Time) []alertOutboxRow {
 	var rows []alertOutboxRow
 	for _, em := range emits {
@@ -345,8 +352,9 @@ func alertEmitRows(ctx context.Context, emits []alertEmit, settings map[string]a
 		if in.Scope != alertScopeFleet {
 			continue // account connectors are a later plan
 		}
-		st, set := settings[alertRuleKind(in.Rule)]
-		if set && !st.Enabled {
+		kind := alertRuleKind(in.Rule)
+		st, set := settings[kind]
+		if set && !st.Enabled && !alertRulesAdmittedAtSignal[kind] {
 			continue
 		}
 		body, err := json.Marshal(alertEmitNote(em, sig, now))
@@ -403,7 +411,19 @@ func alertEmitNote(em alertEmit, sig *alertSignals, now time.Time) alertNote {
 	if named {
 		n.Subject = in.Members[0]
 	}
-	title := alertRuleTitle(in.Rule)
+	// A copy rule's note keeps its member keys in Members and Subject (the
+	// snooze link is minted from them). Every line naming the rule and a
+	// subject names the kind's own title and the box, the rule's subject,
+	// members or not (alertHeadline does the same); the members are named by
+	// label, and listed under Affected.
+	joined := copyMemberLabels(in.Rule, em.Joined)
+	title, subjects, box := alertRuleTitle(in.Rule), strings.Join(copyMemberLabels(in.Rule, in.Members), ", "), ""
+	if alertRuleKind(in.Rule) == copyUnhealthyKind {
+		box = copyRuleBox(in.Rule)
+	}
+	if box != "" {
+		title, subjects, named = alertRuleTitle(alertRuleKind(in.Rule)), box, true
+	}
 	if em.Kind == alertKindClear {
 		gone := ""
 		if in.CloseReason == alertCloseGone || in.Flapping {
@@ -415,10 +435,6 @@ func alertEmitNote(em alertEmit, sig *alertSignals, now time.Time) alertNote {
 			title = alertMidSentence(title)
 		}
 		if named {
-			subjects := n.Subject
-			if len(in.Members) > 1 {
-				subjects = strings.Join(in.Members, ", ")
-			}
 			n.What = fmt.Sprintf(alertCopy["clear.what"+gone], title, subjects)
 		} else {
 			n.What = fmt.Sprintf(alertCopy["clear.what"+gone+".none"], title)
@@ -426,9 +442,12 @@ func alertEmitNote(em alertEmit, sig *alertSignals, now time.Time) alertNote {
 		n.HowLong, n.WhatToDo = alertCopy["clear.how_long"+gone], alertCopy["clear.what_to_do"+gone]
 		return n
 	}
-	if named {
+	switch {
+	case box != "":
+		n.What = fmt.Sprintf(alertRuleCopy(in.Rule, "what"), box)
+	case named && alertRuleKind(in.Rule) != copyUnhealthyKind:
 		n.What = fmt.Sprintf(alertRuleCopy(in.Rule, "what"), n.Subject)
-	} else {
+	default:
 		n.What = alertRuleCopy(in.Rule, "what.none")
 	}
 	if v, ok := sig.value(alertKey{in.Scope, in.Rule, n.Subject}); ok && alertValued[alertRuleKind(in.Rule)] && named {
@@ -444,7 +463,8 @@ func alertEmitNote(em alertEmit, sig *alertSignals, now time.Time) alertNote {
 	}
 	switch {
 	case em.Kind == alertKindUpdate && len(em.Joined) > 0:
-		n.What = fmt.Sprintf(alertCopy["update.what"], strings.Join(em.Joined, ", ")) + " " + n.What
+		n.What = fmt.Sprintf(alertCopy["update.what"], strings.Join(joined, ", ")) + " " + n.What
+		n.Joined = slices.Clone(em.Joined) // keys, as Members: alertDisplayNote labels both
 	case em.Kind == alertKindReminder && !in.OpenedAt.IsZero():
 		n.What = fmt.Sprintf(alertCopy["reminder.what"], alertAge(now.Sub(in.OpenedAt))) + " " + n.What
 	}
@@ -531,13 +551,13 @@ func (s *Server) alertCutover(boxes boxAlerts, sig *alertSignals, now time.Time)
 			}
 			for _, r := range ci.fires {
 				r.IncidentID = id
-				if err := insertAlertOutbox(tx, r); err != nil {
+				if err := insertAlertOutbox(context.Background(), tx, r); err != nil {
 					return err
 				}
 			}
 		}
 		for _, r := range clears {
-			if err := insertAlertOutbox(tx, r); err != nil {
+			if err := insertAlertOutbox(context.Background(), tx, r); err != nil {
 				return err
 			}
 		}
@@ -570,6 +590,9 @@ func planAlertCutover(boxes boxAlerts, seen map[[2]string][]string, ops []string
 	slices.SortFunc(keys, func(a, b [2]string) int { return strings.Compare(a[0]+"\x00"+a[1], b[0]+"\x00"+b[1]) })
 	for _, k := range keys {
 		box, rule := k[0], k[1]
+		if !alertBoxRule(rule) {
+			continue // a console rule's: the console makes its signals (copy health from the root heartbeats)
+		}
 		var told []string
 		for _, addr := range seen[k] {
 			if _, op := conns[addr]; op {
@@ -629,7 +652,7 @@ func (s *Server) feedAlertsNow(open []alertIncident, sig *alertSignals, now time
 	since := map[alertKey]time.Time{}
 	var firing []FiringAlert
 	for _, in := range open {
-		if in.Scope != alertScopeFleet || alertConsoleRules[in.Rule] {
+		if in.Scope != alertScopeFleet || alertConsoleRules[alertRuleKind(in.Rule)] {
 			continue
 		}
 		for _, box := range in.firingMembers() {

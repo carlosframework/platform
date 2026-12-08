@@ -20,6 +20,8 @@ type fakeConsoleMail struct {
 	mu   sync.Mutex
 	err  error
 	sent []string // to|body
+	// subjects is each sent message's subject, in the order of sent.
+	subjects []string
 	// ready is what Ready reports. Construct with ready: true wherever the
 	// test expects the console to be able to send.
 	ready bool
@@ -27,14 +29,22 @@ type fakeConsoleMail struct {
 
 func (f *fakeConsoleMail) Ready(context.Context) bool { return f.ready }
 
-func (f *fakeConsoleMail) Send(_ context.Context, to, _, body string) error {
+func (f *fakeConsoleMail) Send(_ context.Context, to, subject, body string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
 		return f.err
 	}
 	f.sent = append(f.sent, to+"|"+body)
+	f.subjects = append(f.subjects, subject)
 	return nil
+}
+
+// subjectsCopy reads subjects under the lock.
+func (f *fakeConsoleMail) subjectsCopy() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.subjects...)
 }
 
 // sentCopy reads sent under the lock: Send runs on the server's goroutine.

@@ -79,6 +79,11 @@ type alertNote struct {
 	Members        []string  `json:"members"`
 	At             time.Time `json:"at"`
 	DeliveryID     string    `json:"delivery_id,omitempty"`
+	// Joined is an update's newly affected members, which What also names
+	// (update.what), so Slack can cut that list alone and keep the rest of
+	// the line (renderSlack). Empty on every other note, and on an update
+	// queued before it was stored.
+	Joined []string `json:"joined,omitempty"`
 }
 
 // alertCopy is every word the senders put around a note's own text. These
@@ -272,6 +277,13 @@ var alertCopy = map[string]string{
 	"rule.demo_sandbox.how_long":   "Until it is fixed, that box may run demos outside the intended sandbox, or run none.",
 	"rule.demo_sandbox.what_to_do": "Read the box's exec-sandbox line in carlos status --layout. Set CARLOS_EXEC_SANDBOX in its host.env to match, or change the intent with carlos system demos sandbox-intent.",
 
+	// Approved copy (Paul, copy review 2026-12-08): docs/superpowers/notes/copy-app-alerts-1.md. Change it there first.
+	"rule.copy_unhealthy.title":      "Copies not running",
+	"rule.copy_unhealthy.what":       "App copies on %s have stopped running.",
+	"rule.copy_unhealthy.what.none":  "App copies have stopped running.",
+	"rule.copy_unhealthy.how_long":   "Each app still serves from its other copies, with less room to spare. If those stop too, the app is down.",
+	"rule.copy_unhealthy.what_to_do": "Open the app's page to see which copy stopped, then check the box it runs on.",
+
 	"rule.seal_key.title":      "Connector key",
 	"rule.seal_key.what":       "Slack and webhook connectors cannot send because the %s cannot open the key that protects their addresses.",
 	"rule.seal_key.what.none":  "Slack and webhook connectors cannot send because the key that protects their addresses cannot be opened.",
@@ -336,10 +348,35 @@ func alertHeadline(n alertNote) string {
 	if _, ok := alertCopy[key]; !ok {
 		key = "head.fire"
 	}
+	// A copy incident is a box's: its headline is the rule's own name on
+	// the box, whichever copies it lists (they are under Affected).
+	if kind := alertRuleKind(n.Rule); kind == copyUnhealthyKind && copyRuleBox(n.Rule) != "" {
+		return fmt.Sprintf(alertCopy[key], alertRuleTitle(kind), copyRuleBox(n.Rule))
+	}
 	if none, ok := alertCopy[key+".none"]; ok && len(n.Members) == 0 {
 		return fmt.Sprintf(none, alertRuleTitle(n.Rule))
 	}
 	return fmt.Sprintf(alertCopy[key], alertRuleTitle(n.Rule), n.Subject)
+}
+
+// alertListsMembers is whether a message lists n's members under
+// Affected: when it has more than one, or any at all on a copy incident,
+// whose headline names the box and not a copy.
+func alertListsMembers(n alertNote) bool {
+	return len(n.Members) > 1 || (len(n.Members) > 0 && alertRuleKind(n.Rule) == copyUnhealthyKind)
+}
+
+// alertDisplayNote is n as people read it: a copy rule's note names its
+// subject and members by label (copyMemberLabel) where it stores their keys.
+// Every other note is returned as it is.
+func alertDisplayNote(n alertNote) alertNote {
+	if alertRuleKind(n.Rule) != copyUnhealthyKind {
+		return n
+	}
+	n.Subject = copyMemberLabel(n.Subject)
+	n.Members = copyMemberLabels(n.Rule, n.Members)
+	n.Joined = copyMemberLabels(n.Rule, n.Joined)
+	return n
 }
 
 // alertSlackEscaper escapes what Slack reads as markup: without it a
@@ -351,17 +388,26 @@ var alertSlackEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt
 func renderSlack(n alertNote) []byte {
 	esc := alertSlackEscaper.Replace
 	head := esc(alertHeadline(n))
-	var lines []string
-	line := func(label, v string) {
+	var lines []slackLine
+	line := func(label, v string, list bool) {
 		if v != "" {
-			lines = append(lines, "*"+esc(alertCopy[label])+":* "+esc(v))
+			lines = append(lines, slackLine{text: "*" + esc(alertCopy[label]) + ":* " + esc(v), list: list})
 		}
 	}
-	line("label.what", n.What)
-	line("label.how_long", n.HowLong)
-	line("label.what_to_do", n.WhatToDo)
-	if len(n.Members) > 1 {
-		line("label.members", strings.Join(n.Members, ", "))
+	// An update's what line opens with its joined list: that sentence is a
+	// list, and the rest of the line is not.
+	if sentence, rest, ok := alertJoinedSentence(n); ok {
+		line("label.what", sentence, true)
+		if rest != "" {
+			lines = append(lines, slackLine{text: esc(rest), cont: true})
+		}
+	} else {
+		line("label.what", n.What, false)
+	}
+	line("label.how_long", n.HowLong, false)
+	line("label.what_to_do", n.WhatToDo, false)
+	if alertListsMembers(n) {
+		line("label.members", strings.Join(n.Members, ", "), true)
 	}
 	var links []string
 	for _, l := range alertNoteLinks(n) {
@@ -381,8 +427,12 @@ func renderSlack(n alertNote) []byte {
 		Elements []text `json:"elements,omitempty"`
 	}
 	blocks := []block{{Type: "section", Text: &text{"mrkdwn", "*" + head + "*"}}}
-	if len(lines) > 0 {
-		blocks = append(blocks, block{Type: "section", Text: &text{"mrkdwn", strings.Join(lines, "\n")}})
+	room := slackMaxBlocks - 1
+	if len(links) > 0 {
+		room--
+	}
+	for _, sec := range slackLayout(lines, slackSectionMax, room) {
+		blocks = append(blocks, block{Type: "section", Text: &text{"mrkdwn", sec}})
 	}
 	if len(links) > 0 {
 		blocks = append(blocks, block{Type: "context", Elements: []text{{"mrkdwn", strings.Join(links, "  ·  ")}}})
@@ -392,6 +442,151 @@ func renderSlack(n alertNote) []byte {
 		Blocks []block `json:"blocks"`
 	}{head, blocks})
 	return b
+}
+
+// Slack's limits on one message: a section's text is at most 3,000
+// characters and a message at most 50 blocks. A section is kept under
+// 2,900 bytes, which is never more characters than that.
+const (
+	slackSectionMax = 2900
+	slackMaxBlocks  = 50
+)
+
+// slackLine is one escaped line of a Slack message. A list line (an
+// Affected list, an update's joined list) may be cut short when the message
+// is full; any other may not. A cont line carries on the line before it,
+// after a space, when nothing is cut.
+type slackLine struct {
+	text       string
+	list, cont bool
+}
+
+// alertJoinedSentence splits an update's what line into the sentence that
+// names its joined members and the rest. ok is false for any other note,
+// and for one whose what line does not open with that sentence.
+func alertJoinedSentence(n alertNote) (sentence, rest string, ok bool) {
+	if n.Kind != alertKindUpdate || len(n.Joined) == 0 {
+		return "", "", false
+	}
+	sentence = fmt.Sprintf(alertCopy["update.what"], strings.Join(n.Joined, ", "))
+	after, found := strings.CutPrefix(n.What, sentence)
+	if !found {
+		return "", "", false
+	}
+	return sentence, strings.TrimPrefix(after, " "), true
+}
+
+// slackLayout is lines as at most room section texts of at most limit
+// bytes. As a whole message they are packed by slackSections. When that
+// takes more than room sections, the lines that are not lists keep every
+// section they need, and the lists share what is left, in order, each cut
+// after its last piece that fits: what is wrong, how long and what to do
+// always survive, and the message's incident link leads to the whole list
+// (Astra branch R2 P2-2).
+func slackLayout(lines []slackLine, limit, room int) []string {
+	var whole []string
+	for _, l := range lines {
+		if l.cont && len(whole) > 0 {
+			whole[len(whole)-1] += " " + l.text
+			continue
+		}
+		whole = append(whole, l.text)
+	}
+	if out := slackSections(whole, limit); len(out) <= room {
+		return out
+	}
+	pieces := make([][]string, len(lines))
+	allow := room
+	for i, l := range lines {
+		pieces[i] = slackPieces(l.text, limit)
+		if !l.list {
+			allow -= len(pieces[i])
+		}
+	}
+	// keep is the message with at most allow list pieces, and whether it
+	// cut any.
+	keep := func(allow int) (out []string, cut bool) {
+		var kept []string
+		for i, l := range lines {
+			p := pieces[i]
+			if l.list {
+				n := min(len(p), max(allow, 0))
+				cut = cut || n < len(p)
+				p, allow = p[:n], allow-n
+			}
+			kept = append(kept, p...)
+		}
+		return slackSections(kept, limit), cut
+	}
+	// Short lines share sections, so the lists may have more room than
+	// the count above leaves them: take it a piece at a time.
+	out, cut := keep(allow)
+	for cut {
+		more, moreCut := keep(allow + 1)
+		if len(more) > room {
+			break
+		}
+		out, cut, allow = more, moreCut, allow+1
+	}
+	return out[:min(len(out), room)]
+}
+
+// slackSections is lines, already escaped, packed into section texts of at
+// most limit bytes each. Lines share a section while they fit; a line
+// longer than limit carries on over the next sections, broken after a comma
+// where it can be (slackPieces).
+func slackSections(lines []string, limit int) []string {
+	var out []string
+	cur := ""
+	for _, l := range lines {
+		if cur != "" && len(cur)+1+len(l) <= limit {
+			cur += "\n" + l
+			continue
+		}
+		if cur != "" {
+			out = append(out, cur)
+		}
+		p := slackPieces(l, limit)
+		out = append(out, p[:len(p)-1]...)
+		cur = p[len(p)-1]
+	}
+	if cur != "" {
+		out = append(out, cur)
+	}
+	return out
+}
+
+// slackPieces is l cut by slackCut into pieces of at most limit bytes.
+func slackPieces(l string, limit int) []string {
+	var out []string
+	for len(l) > limit {
+		var piece string
+		piece, l = slackCut(l, limit)
+		out = append(out, piece)
+	}
+	return append(out, l)
+}
+
+// slackCut splits an escaped line longer than limit into a first piece of
+// at most limit bytes and the rest: after the last ", " that fits, else at
+// the last space, else at the last character boundary outside an escape
+// ("&amp;") that fits.
+func slackCut(l string, limit int) (piece, rest string) {
+	head := l[:limit+1]
+	if i := strings.LastIndex(head, ", "); i > 0 {
+		return l[:i+1], l[i+2:]
+	}
+	if i := strings.LastIndex(head[:limit], " "); i > 0 {
+		return l[:i], l[i+1:]
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(l[cut]) {
+		cut--
+	}
+	if amp := strings.LastIndex(l[:cut], "&"); amp > 0 && !strings.Contains(l[amp:cut], ";") && cut-amp < 6 {
+		cut = amp
+	}
+	return l[:cut], l[cut:]
 }
 
 type alertLink struct{ label, url string }
@@ -454,7 +649,7 @@ func renderEmail(n alertNote) (subject, body string) {
 	line("label.what", n.What)
 	line("label.how_long", n.HowLong)
 	line("label.what_to_do", n.WhatToDo)
-	if len(n.Members) > 1 {
+	if alertListsMembers(n) {
 		b.WriteString("\n")
 		line("label.members", strings.Join(n.Members, ", "))
 	}
@@ -776,15 +971,20 @@ func (s *Server) addAlertLinks(c alertConnector, incidentID int64, n *alertNote,
 		n.UnsubscribeURL = origin + "/alerts/unsubscribe/" + url.PathEscape(raw)
 	}
 	if incidentID != 0 {
-		n.IncidentURL = fmt.Sprintf("%s/fleet/alerts/history#incident-%d", origin, incidentID)
+		// The query names the incident, so History shows it however many
+		// incidents opened since; the fragment scrolls to it.
+		n.IncidentURL = fmt.Sprintf("%s/fleet/alerts/history?incident=%d#incident-%d", origin, incidentID, incidentID)
 	}
 	return nil
 }
 
 // sendAlertNote renders n for c's kind and sends it to target. The sendErr
 // is the outcome ("" sent); err is a failure of the console's own, such as
-// reading the signing key, which says nothing about the connector.
+// reading the signing key, which says nothing about the connector. Every
+// kind renders the note's display copy (alertDisplayNote), made here, after
+// addAlertLinks minted the snooze link from the note's own subject.
 func (s *Server) sendAlertNote(ctx context.Context, c alertConnector, target string, n alertNote, now time.Time) (sendErr, error) {
+	n = alertDisplayNote(n)
 	switch c.Kind {
 	case alertConnectorEmail:
 		subject, body := renderEmail(n)

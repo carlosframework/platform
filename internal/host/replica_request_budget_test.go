@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -418,7 +419,7 @@ func replicaRoutingRequestBudget(t *testing.T) {
 	prev := upstreamSource.Load()
 	prevReplica := replicaSource.Load()
 	setUpstreamSource(w.e.UpstreamStates)
-	setReplicaSource(w.e.ReplicaSnapshots)
+	setReplicaSource(w.e.ReplicaSampled)
 	t.Cleanup(func() {
 		if prevReplica != nil {
 			replicaSource.Store(prevReplica)
@@ -448,7 +449,7 @@ func replicaRoutingRequestBudget(t *testing.T) {
 			p := status.Probes{MachineID: "replica-budget"}
 			if with {
 				p.Upstreams = upstreamStates()
-				p.ReplicaCopies = replicaCopies()
+				p.ReplicaCopies, p.ReplicaCopiesSampledAt, p.ReplicaCopiesComplete = replicaCopies()
 			}
 			if err := statusTick(ctx, w.store, w.reg, p, false, ""); err != nil {
 				t.Fatal(err)
@@ -483,14 +484,14 @@ func replicaRoutingRequestBudget(t *testing.T) {
 		t.Fatalf("copy data reached tenant upstreams: %s", raw)
 	}
 	copies := box.Metrics.ReplicaCopies[w.rt.Host]
-	if !strings.Contains(string(raw), "replica_copies") || len(copies) != 2 || copies[0].Box != "box-a" || copies[1].Box != "box-b" || copies[1].WorkersRunning != 2 {
+	if !strings.Contains(string(raw), `"replica_copies":`) || len(copies) != 2 || copies[0].Box != "box-a" || copies[1].Box != "box-b" || copies[1].WorkersRunning != 2 {
 		t.Fatalf("historical copies missing: %s", raw)
 	}
 	// Caller-owned maps must not mutate live health.
-	states := replicaCopies()
+	states, _, _ := replicaCopies()
 	states[w.rt.Host][0].Box = "changed"
 	delete(states, w.rt.Host)
-	if replicaCopies()[w.rt.Host][0].Box != "box-a" {
+	if again, _, _ := replicaCopies(); again[w.rt.Host][0].Box != "box-a" {
 		t.Fatal("heartbeat shares live storage")
 	}
 	snap := w.e.ReplicaSnapshots()
@@ -509,7 +510,59 @@ func replicaRoutingRequestBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "replica_copies") {
+	if strings.Contains(string(raw), `"replica_copies":`) {
 		t.Fatalf("retired copies remain: %s", raw)
+	}
+}
+
+// TestReplicaCopiesCompleteMarker: the heartbeat says whether the hub's copy
+// table was sampled and whether it was whole, and says nothing with no
+// source at all.
+func TestReplicaCopiesCompleteMarker(t *testing.T) {
+	prev := replicaSource.Load()
+	t.Cleanup(func() {
+		if prev != nil {
+			replicaSource.Store(prev)
+		} else {
+			setReplicaSource(nil)
+		}
+	})
+	at := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	heartbeat := func() string {
+		t.Helper()
+		p := status.Probes{MachineID: "replica-marker"}
+		p.ReplicaCopies, p.ReplicaCopiesSampledAt, p.ReplicaCopiesComplete = replicaCopies()
+		out, err := json.Marshal(status.CollectBox(nil, p, at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	const copiesKey, sampledKey, completeKey = `"replica_copies":`, `"replica_copies_sampled_at":`, `"replica_copies_complete":`
+
+	setReplicaSource(nil)
+	if copies, sampledAt, complete := replicaCopies(); copies != nil || sampledAt != nil || complete {
+		t.Fatalf("no source answered %v %v %v", copies, sampledAt, complete)
+	}
+	if out := heartbeat(); strings.Contains(out, copiesKey) || strings.Contains(out, sampledKey) || strings.Contains(out, completeKey) {
+		t.Fatalf("no source must write none of the fields: %s", out)
+	}
+
+	setReplicaSource(func() edge.ReplicaSample {
+		return edge.ReplicaSample{Snapshots: map[string]replicas.Snapshot{}, SampledAt: at, Complete: true}
+	})
+	out := heartbeat()
+	if !strings.Contains(out, `"replica_copies_complete":true`) || !strings.Contains(out, `"replica_copies_sampled_at":"2026-12-07T09:00:00Z"`) || strings.Contains(out, copiesKey) {
+		t.Fatalf("a complete, empty source: %s", out)
+	}
+
+	setReplicaSource(func() edge.ReplicaSample {
+		return edge.ReplicaSample{Snapshots: map[string]replicas.Snapshot{
+			"shop.example.com": {Host: "shop.example.com", Copies: []replicas.Copy{{Host: "shop.example.com", Box: "box-a", State: "down"}}},
+		}, SampledAt: at}
+	})
+	out = heartbeat()
+	if !strings.Contains(out, `"replica_copies_sampled_at":"2026-12-07T09:00:00Z"`) || strings.Contains(out, completeKey) || !strings.Contains(out, copiesKey) {
+		t.Fatalf("an incomplete source: %s", out)
 	}
 }

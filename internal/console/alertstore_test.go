@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -66,8 +67,61 @@ func TestAlertTablesMigrateTwice(t *testing.T) {
 		t.Fatalf("connectors after reopen = %+v, %v", cs, err)
 	}
 	for _, table := range []string{"alert_connectors", "alert_rules", "alert_subscriptions", "alert_incidents",
-		"alert_fires", "alert_outbox", "alert_tokens", "alert_snoozes", "alert_meta"} {
+		"alert_fires", "alert_outbox", "alert_tokens", "alert_snoozes", "alert_meta",
+		"alert_copy_listings", "alert_app_rules"} {
 		alertCount(t, s, table)
+	}
+}
+
+// The told column (app alerts R2) is added to a database made before it:
+// an open incident it had reads not told, a migrate run again is a no-op,
+// and a fire, update or reminder row queued for an incident sets it in the
+// commit that queues the row, while a clear or a row for no incident does
+// not.
+func TestAlertIncidentsToldMigratesAndIsSet(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.db.Exec(`ALTER TABLE alert_incidents DROP COLUMN told`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitAlertStep([]alertIncident{alertTestIncident("disk", "box-a"), alertTestIncident("mem", "box-a")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.migrateAlerts(); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+	}
+	open, _, err := s.AlertStepInputs(alertT0)
+	if err != nil || len(open) != 2 || open[0].Told || open[1].Told {
+		t.Fatalf("open after migrate = %+v, %v; want two, neither told", open, err)
+	}
+	conn := alertTestConnector(t, s, alertConnectorSlack)
+	rows := []alertOutboxRow{{IncidentID: open[1].ID, ConnectorID: conn, Kind: alertKindClear, NextAt: alertT0},
+		{ConnectorID: conn, Kind: alertKindFire, NextAt: alertT0}}
+	if err := s.CommitAlertStep(nil, nil, rows); err != nil {
+		t.Fatal(err)
+	}
+	if open, _, _ = s.AlertStepInputs(alertT0); open[0].Told || open[1].Told {
+		t.Fatalf("told set by a clear or an unbound row: %+v", open)
+	}
+	for _, kind := range []string{alertKindFire, alertKindUpdate, alertKindReminder} {
+		if _, err := s.db.Exec(`UPDATE alert_incidents SET told = 0`); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CommitAlertStep(nil, nil, []alertOutboxRow{{IncidentID: open[0].ID, ConnectorID: conn, Kind: kind, NextAt: alertT0}}); err != nil {
+			t.Fatal(err)
+		}
+		got, _, _ := s.AlertStepInputs(alertT0)
+		if !got[0].Told || got[1].Told {
+			t.Fatalf("after a %s row: %+v, want the first incident told alone", kind, got)
+		}
+		// A later write of the incident keeps the flag.
+		if err := s.CommitAlertStep([]alertIncident{got[0]}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if again, _, _ := s.AlertStepInputs(alertT0); !again[0].Told {
+			t.Fatalf("after rewriting the incident with a %s queued, told was lost", kind)
+		}
 	}
 }
 
@@ -142,6 +196,7 @@ func TestCommitAlertStepSurvivesReopen(t *testing.T) {
 	if err := s.CommitAlertStep([]alertIncident{inc}, nil, []alertOutboxRow{row}); err != nil {
 		t.Fatal(err)
 	}
+	inc.Told = true // the fire row's commit sets it
 	s.Close()
 
 	s, err = Open(path)
@@ -543,7 +598,7 @@ func TestAlertCutoverOnce(t *testing.T) {
 	s := openTestStore(t)
 	conn := alertTestConnector(t, s, alertConnectorEmail)
 	queue := func(tx *sql.Tx) error {
-		return insertAlertOutbox(tx, alertOutboxRow{ConnectorID: conn, Kind: "clear", Body: []byte(`{}`)})
+		return insertAlertOutbox(context.Background(), tx, alertOutboxRow{ConnectorID: conn, Kind: "clear", Body: []byte(`{}`)})
 	}
 	// A failing cutover leaves no marker and no rows.
 	if ran, err := s.AlertCutover(func(tx *sql.Tx) error {
@@ -580,6 +635,12 @@ func TestClaimSQLTablesClassified(t *testing.T) {
 		"alert_fires", "alert_outbox", "alert_tokens", "alert_snoozes", "alert_meta"} {
 		if sp, ok := present[name]; !ok || sp.NonApp == "" {
 			t.Errorf("%s classified as %+v (present %v), want NonApp", name, sp, ok)
+		}
+	}
+	// The per-app tables name apps by account sqid and are refused there.
+	for _, name := range []string{"alert_copy_listings", "alert_app_rules"} {
+		if sp, ok := present[name]; !ok || sp.NonApp != "" || sp.Sqid != "account" || sp.App != "app" || sp.Refuse == "" {
+			t.Errorf("%s classified as %+v (present %v), want {Sqid: account, App: app, Refuse}", name, sp, ok)
 		}
 	}
 }

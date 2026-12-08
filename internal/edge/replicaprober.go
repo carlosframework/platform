@@ -37,6 +37,7 @@ const (
 // without sleeping through 64 independent timeout windows.
 type replicaProbeClock interface {
 	Now() time.Time
+	Since(time.Time) time.Duration
 	Ticker(time.Duration) replicaProbeTicker
 	Timeout(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
@@ -46,7 +47,8 @@ type replicaProbeTicker interface {
 }
 type replicaRealClock struct{}
 
-func (replicaRealClock) Now() time.Time { return time.Now() }
+func (replicaRealClock) Now() time.Time                  { return time.Now() }
+func (replicaRealClock) Since(t time.Time) time.Duration { return time.Since(t) }
 func (replicaRealClock) Ticker(d time.Duration) replicaProbeTicker {
 	return replicaRealTicker{time.NewTicker(d)}
 }
@@ -83,6 +85,11 @@ type replicaJob struct {
 	// A copy that has not risen by started+replicaStartingCap reads
 	// failed, not starting. Like risen, it survives reconnection.
 	started time.Time
+	// notRunningSince starts the copy's current run of not running: the
+	// job's start, or when it last left running. Zero while it runs.
+	// Changes between states that are not running leave it alone
+	// (noteRunning). It lives here because record replaces the sample.
+	notRunningSince time.Time
 }
 type replicaProber struct {
 	mu      sync.Mutex
@@ -92,7 +99,12 @@ type replicaProber struct {
 	jobs    map[replicaSlot]*replicaJob
 	routes  map[string]registry.Route
 	stopped bool
-	wg      sync.WaitGroup
+	// synced: Sync has completed once. stopping: the edge's shutdown has
+	// begun (markStopping). A sample is complete only when synced and
+	// neither stopping nor stopped (ReplicaSampled).
+	synced   bool
+	stopping bool
+	wg       sync.WaitGroup
 	// warm, when set, is the edge's fleet warm-up (fleetwarm.go): a copy
 	// whose channel registered inside its window rises on one passing
 	// probe, and every rise wakes the requests it holds. Set before Sync.
@@ -158,12 +170,14 @@ func (p *replicaProber) Sync(routes []registry.Route) {
 		}
 		fleet, _ := registry.FleetPlacement(rt.Region)
 		ctx, cancel := context.WithCancel(context.Background())
-		j := &replicaJob{key: replicaJobKey{rt.Host, rt.ReplicaIncarnation, slot.box}, route: rt, channel: fleet + "/" + slot.box, ctx: ctx, cancel: cancel, done: make(chan struct{}), started: p.clock.Now()}
+		now := p.clock.Now()
+		j := &replicaJob{key: replicaJobKey{rt.Host, rt.ReplicaIncarnation, slot.box}, route: rt, channel: fleet + "/" + slot.box, ctx: ctx, cancel: cancel, done: make(chan struct{}), started: now, notRunningSince: now}
 		p.reset(j, nil, replicaWaiting)
 		p.jobs[slot] = j
 		p.wg.Add(1)
 		go p.run(j)
 	}
+	p.synced = true
 }
 func sameReplicaJob(j *replicaJob, rt registry.Route) bool {
 	r := j.route
@@ -178,6 +192,19 @@ func (p *replicaProber) reset(j *replicaJob, conn *tunnelConn, reason string) {
 	if reason == replicaDisconnected {
 		j.sample.State = "down"
 	}
+	p.noteRunning(j)
+}
+
+// noteRunning keeps j's run of not running in step with its sample, once
+// the sample holds its final state: running and healthy clears the run;
+// otherwise a run already under way keeps its start, and a new one starts
+// now. p.mu is held.
+func (p *replicaProber) noteRunning(j *replicaJob) {
+	if j.sample.State == "running" && j.sample.Healthy {
+		j.notRunningSince = time.Time{}
+	} else if j.notRunningSince.IsZero() {
+		j.notRunningSince = p.clock.Now()
+	}
 }
 func (p *replicaProber) connection(j *replicaJob) *tunnelConn {
 	c := p.hub.probeConnection(j.channel)
@@ -190,6 +217,7 @@ func (p *replicaProber) connection(j *replicaJob) *tunnelConn {
 	} else if c == nil {
 		j.sample.State, j.sample.Reason = "down", replicaDisconnected
 	}
+	p.noteRunning(j)
 	return c
 }
 func (p *replicaProber) run(j *replicaJob) {
@@ -244,6 +272,9 @@ func (p *replicaProber) record(j *replicaJob, conn *tunnelConn, c replicas.Copy,
 	rose := false
 	p.mu.Lock()
 	defer func() {
+		// Every return leaves the sample in its final state; the run is
+		// judged on that, never on the probe's own answer mid-record.
+		p.noteRunning(j)
 		p.mu.Unlock()
 		// Requests held for a copy ask again, after the lock: their check
 		// takes it (fleetwarm.go).
@@ -256,7 +287,7 @@ func (p *replicaProber) record(j *replicaJob, conn *tunnelConn, c replicas.Copy,
 		return
 	}
 	if p.hub.probeConnection(j.channel) != conn || conn.generation != j.conn.generation {
-		p.connection(j)
+		p.connection(j) // notes the run; the deferred noteRunning is idempotent
 		return
 	}
 	if errors.Is(cause, context.Canceled) || (cause == nil && errors.Is(err, context.Canceled)) {
@@ -349,7 +380,14 @@ func (p *replicaProber) snapshotLocked(rt registry.Route) replicas.Snapshot {
 	for _, box := range boxes {
 		if j := p.jobs[replicaSlot{rt.Host, box}]; j != nil {
 			p.connection(j)
-			s.Copies = append(s.Copies, j.sample)
+			c := j.sample
+			// Always written here: a sample can carry a box's own JSON.
+			c.NotRunningFor, c.NotRunningSince = 0, nil
+			if since := j.notRunningSince; !since.IsZero() {
+				c.NotRunningFor = int64(p.clock.Since(since) / time.Second)
+				c.NotRunningSince = &since
+			}
+			s.Copies = append(s.Copies, c)
 		}
 	}
 	return s
@@ -357,6 +395,9 @@ func (p *replicaProber) snapshotLocked(rt registry.Route) replicas.Snapshot {
 func (p *replicaProber) snapshots() map[string]replicas.Snapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.snapshotsLocked()
+}
+func (p *replicaProber) snapshotsLocked() map[string]replicas.Snapshot {
 	out := make(map[string]replicas.Snapshot, len(p.routes))
 	for host, rt := range p.routes {
 		out[host] = p.snapshotLocked(rt)
@@ -431,6 +472,7 @@ func (p *replicaProber) Eject(host, box string) {
 		j.count = upstreamState{}
 		j.sample.Healthy = false
 		j.sample.State, j.sample.Reason = "down", replicaDisconnected
+		p.noteRunning(j)
 	}
 }
 
@@ -444,7 +486,16 @@ func (p *replicaProber) EjectConn(host, box string, generation uint64) {
 		j.count = upstreamState{}
 		j.sample.Healthy = false
 		j.sample.State, j.sample.Reason = "down", replicaDisconnected
+		p.noteRunning(j)
 	}
+}
+
+// markStopping records that the edge's shutdown has begun: the prober
+// keeps probing and serving, but its samples are no longer complete.
+func (p *replicaProber) markStopping() {
+	p.mu.Lock()
+	p.stopping = true
+	p.mu.Unlock()
 }
 
 func (p *replicaProber) Stop() {
@@ -495,6 +546,9 @@ func (e *Edge) replicaProberForRouting() *replicaProber {
 	if e.replicaProbes == nil {
 		e.replicaProbes = newReplicaProber(e.tunnels, e.ReplicaProbe, nil)
 		e.replicaProbes.warm = e.warm
+		// Stopping is sticky: a prober first made after the shutdown began
+		// never answers complete.
+		e.replicaProbes.stopping = e.replicaStopping
 	}
 	return e.replicaProbes
 }
@@ -508,15 +562,54 @@ func (e *Edge) syncReplicaProbes(routes []registry.Route) {
 	if p != nil {
 		p.Sync(routes)
 	}
-}
-func (e *Edge) ReplicaSnapshots() map[string]replicas.Snapshot {
+	// Read only while no prober exists: the edge has synced, and its
+	// replica set was empty. Replica routes with no prober were not
+	// synced. Today that cannot happen (DispatchArm answers ArmReplica
+	// only with tunnels), and the agent sees the edge only after ready(e),
+	// which runs after the tunnel Reload; this keeps the flag honest if
+	// either changes.
 	e.replicaMu.Lock()
-	p := e.replicaProbes
+	e.replicaSyncSeen = p != nil || len(routes) == 0
 	e.replicaMu.Unlock()
-	if p == nil {
-		return map[string]replicas.Snapshot{}
+}
+
+// ReplicaSnapshots is the copy table as the private health socket serves
+// it: the projection it served before the heartbeat's copy fields, with no
+// NotRunningFor or NotRunningSince, so a table the console's bounded reader
+// took before still fits (Astra branch R1 P2-4). The heartbeat reads them
+// through ReplicaSampled.
+func (e *Edge) ReplicaSnapshots() map[string]replicas.Snapshot {
+	out := e.ReplicaSampled().Snapshots
+	for _, s := range out {
+		// snapshotLocked builds each Copies slice afresh: nothing shared.
+		for i := range s.Copies {
+			s.Copies[i].NotRunningFor, s.Copies[i].NotRunningSince = 0, nil
+		}
 	}
-	return p.snapshots()
+	return out
+}
+
+// ReplicaSample is one read of the hub's copy table. Complete says the
+// table can be trusted to be whole: the prober has synced in this process
+// and the edge is not shutting down, so a copy missing from it is gone.
+type ReplicaSample struct {
+	Snapshots map[string]replicas.Snapshot
+	SampledAt time.Time
+	Complete  bool
+}
+
+// ReplicaSampled reads the table, its time and whether it is complete
+// together. Lock order: e.replicaMu, then p.mu.
+func (e *Edge) ReplicaSampled() ReplicaSample {
+	e.replicaMu.Lock()
+	defer e.replicaMu.Unlock()
+	p := e.replicaProbes
+	if p == nil {
+		return ReplicaSample{Snapshots: map[string]replicas.Snapshot{}, SampledAt: time.Now(), Complete: e.replicaSyncSeen && !e.replicaStopping}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return ReplicaSample{Snapshots: p.snapshotsLocked(), SampledAt: p.clock.Now(), Complete: !e.replicaStopping && p.synced && !p.stopping && !p.stopped}
 }
 func (e *Edge) stopReplicaProbes() {
 	e.replicaMu.Lock()

@@ -439,9 +439,9 @@ type consoleFleetEdge interface {
 }
 
 // publishReplicaSources hands the heartbeat the running edge's replica
-// snapshots and its console fleet state.
+// sample and its console fleet state.
 func publishReplicaSources(e *edge.Edge) {
-	setReplicaSource(e.ReplicaSnapshots)
+	setReplicaSource(e.ReplicaSampled)
 	consoleFleetEdgeSource.Store(e)
 }
 

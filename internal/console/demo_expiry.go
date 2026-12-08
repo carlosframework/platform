@@ -375,22 +375,41 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 		return err
 	}
 	defer tx.Rollback()
+	// appGone: this run deleted the demo's apps row. Only then are the
+	// app's per-app alert settings its own to forget; with no row deleted,
+	// settings under the name belong to whatever app holds it now.
+	appGone := false
 	for _, q := range []struct {
 		sql  string
 		args []any
+		app  bool
 	}{
-		{`INSERT INTO demo_host_tombstones(host,demo_id,purged_at) VALUES(?,?,?) ON CONFLICT(host) DO NOTHING`, []any{d.Host, d.ID, now.Unix()}},
-		{`DELETE FROM apps WHERE account_id=? AND app=? AND demo_id=? AND deleted_at!=0 AND linked_link_id=''`, []any{d.AccountID, d.App, d.ID}},
-		{`UPDATE demo_apps SET state='retired',purged_at=? WHERE demo_id=?`, []any{now.Unix(), d.ID}},
-		{`DELETE FROM demo_retirements WHERE demo_id=?`, []any{d.ID}},
+		{`INSERT INTO demo_host_tombstones(host,demo_id,purged_at) VALUES(?,?,?) ON CONFLICT(host) DO NOTHING`, []any{d.Host, d.ID, now.Unix()}, false},
+		{`DELETE FROM apps WHERE account_id=? AND app=? AND demo_id=? AND deleted_at!=0 AND linked_link_id=''`, []any{d.AccountID, d.App, d.ID}, true},
+		{`UPDATE demo_apps SET state='retired',purged_at=? WHERE demo_id=?`, []any{now.Unix(), d.ID}, false},
+		{`DELETE FROM demo_retirements WHERE demo_id=?`, []any{d.ID}, false},
 	} {
-		if _, err = tx.ExecContext(ctx, q.sql, q.args...); err != nil {
+		res, err := tx.ExecContext(ctx, q.sql, q.args...)
+		if err != nil {
 			return err
 		}
+		if q.app {
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			appGone = n > 0
+		}
 	}
-	// The demo app's lifetime ended with its row (interactivepolicy.go).
+	// The demo app's lifetime ended with its row (interactivepolicy.go),
+	// and its per-app alert settings go with it (alertappstore.go).
 	if err = forgetDeadLifetimesTx(ctx, tx, now); err != nil {
 		return err
+	}
+	if appGone {
+		if err = forgetAppAlertRulesTx(ctx, tx, d.AccountSqid, d.App); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

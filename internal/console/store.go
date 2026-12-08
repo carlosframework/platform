@@ -2445,15 +2445,20 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 }
 
 // forgetAppTx removes, inside tx, everything keyed by app's name in
-// accountID that must not outlive its row: the mail state, the app's
-// credentials, its door keys and its lapse items. PurgeAppRow and
-// deleteLinkedAppRow call it once their DELETE of the row took effect.
+// accountID that must not outlive its row: the mail state, the per-app
+// alert settings, the app's credentials, its door keys and its lapse
+// items. PurgeAppRow and deleteLinkedAppRow call it once their DELETE of
+// the row took effect.
 func forgetAppTx(ctx context.Context, tx *sql.Tx, accountID int64, app string) error {
 	// The name is free from here, so nothing keyed by it may outlive the
 	// row (mailevents.go): a later app of the same name starts clean.
 	var sqid string
 	if err := tx.QueryRowContext(ctx, `SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); err == nil {
 		if err := forgetMailApp(ctx, tx, sqid, app); err != nil {
+			return err
+		}
+		// Its per-app alert settings too (alertappstore.go).
+		if err := forgetAppAlertRulesTx(ctx, tx, sqid, app); err != nil {
 			return err
 		}
 	} else if err != sql.ErrNoRows {
@@ -2829,6 +2834,13 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 	if err := carryMailApp(context.Background(), tx, fromSqid, app, toSqid, app, createdAt); err != nil {
 		return err
 	}
+	// The app's alert settings are keyed by the source account's sqid and
+	// the name the move frees there: left, a later app of the name would
+	// inherit them (an old "off" silencing it). They do not follow the app
+	// either (that choice is slice 1b's).
+	if err := forgetAppAlertRulesTx(context.Background(), tx, fromSqid, app); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -2947,6 +2959,14 @@ func (s *Store) renameAppIn(accountID int64, from, to string, undo bool) error {
 	}
 	if err := carryMailApp(context.Background(), tx, sqid, from, sqid, to, createdAt); err != nil {
 		return err
+	}
+	// Per-app alert settings do not follow a rename: the old name's go,
+	// and a stale row under the new name (left by an app moved away,
+	// addendum §4.4) is not inherited.
+	for _, name := range []string{from, to} {
+		if err := forgetAppAlertRulesTx(context.Background(), tx, sqid, name); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
