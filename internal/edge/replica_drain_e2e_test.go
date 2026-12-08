@@ -713,17 +713,16 @@ func TestReplicaGapRequestsServedBySurvivor(t *testing.T) {
 	act.stopApp()
 	// A gap request whose wake fails at once.
 	fast := parkOn(t, r.url, "POST", "/", "fast", func() bool { return act.refused.Load() >= 1 })
-	var gap []<-chan drainResult
-	gap = append(gap, fast)
-	// The refusal took box-00 out of the live set; it is still up, so it
-	// comes back, and the next gap requests wait on its wake. Wait for the
-	// hub to see the refusal first, or relive finds both copies live and
-	// returns before box-00 is ejected (#1833).
-	replicaAwait(t, "box-00 ejected after the refusal", func() bool {
-		live := r.edge.replicaProbes.Live("shop.example.com")
-		return len(live) == 1
-	})
+	// The refusal took box-00 out of the live set and the hub retried the
+	// POST on box-01. Its answer shows the hub has processed the refusal,
+	// so relive below brings box-00 back rather than finding both copies
+	// still live (#1833). box-00 is still up, so it comes back, and the
+	// next gap requests wait on its wake.
+	if res := <-fast; res.code != 200 || res.got != "box-01 "+res.method+" "+res.body {
+		t.Errorf("the fast gap request: %s %d %q, want box-01's answer", res.method, res.code, res.got)
+	}
 	r.relive(t)
+	var gap []<-chan drainResult
 	gap = append(gap, parkOn(t, r.url, "POST", "/", "waits", func() bool { return act.parked.Load() >= 1 }))
 	gap = append(gap, parkOn(t, r.url, "GET", "/", "", func() bool { return act.parked.Load() >= 2 }))
 
