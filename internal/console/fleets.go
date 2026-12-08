@@ -1052,18 +1052,48 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	}); ref != nil {
 		return ref.Status, ref.Msg
 	}
+	// The app's name (policy) lock, from the destination check through the
+	// record walk, or on a host-claim console through the claim
+	// operation's Start (#892 S2 P7, review round 1; final review finding
+	// 1): the policy door holds it from its size check through publication,
+	// so either the policy lands first and this check reads it, or the move
+	// is reserved (Start) or its records moved first and the policy's
+	// app-wide check sees them. It is taken whatever the policy says now,
+	// since a fleet size may be in flight. Neither Start nor Resume takes
+	// the name lock or replicaFloorMu.
+	//
+	// LOCK ORDER: account, app (lockApp, held above), then the app's name
+	// lock (Store.AppPolicyLock / lockAppNames), then fleetFloorMu,
+	// replicaFloorMu and regionalMu (replicafloor.go), as the copies door
+	// takes them (beginCopiesMutation, then replicaFloorMu).
+	unlockName := s.store.lockAppNames(appNameKey{acct.ID, app})
+	defer unlockName()
+	if s.replicaFloorHooks.placeNameLocked != nil {
+		s.replicaFloorHooks.placeNameLocked(acct.Sqid, app)
+	}
 	// An app with a fleet size moves only to a fleet of the account's own
-	// whose every box has room for it (#892 S2 P7, PS-2-C14), before
-	// anything is written. A host-claim console hands the walk to the
-	// claim operation, so it is judged here; otherwise it is judged below,
-	// under the name's lock, with the writes.
-	if s.cfg.HostClaim {
-		if ref := s.appTargetRefusal(ctx, acct, app, target); ref != nil {
-			return ref.Status, ref.Msg
-		}
-		if ref := s.appTargetFloorBarrier(ctx, acct, app, target); ref != nil {
-			return ref.Status, ref.Msg
-		}
+	// whose every box has room for it (#892 S2 P7, PS-2-C14), and passes
+	// the FleetSizesFloor barrier over that fleet's boxes (#892 S2 P3,
+	// coordinator ruling on Task 3), under replicaFloorMu from the barrier
+	// through the record walk or Start, so a system publication below the
+	// floor to a channel they follow and this move never both pass. The
+	// size is read once (the memo) and cannot change while the name lock is
+	// held. All of it before anything is written.
+	ctx = withAppPolicyMemo(ctx)
+	if _, sized, ref := s.appFleetSizeOf(ctx, acct, app); ref != nil {
+		return ref.Status, ref.Msg
+	} else if _, toFleet := registry.FleetPlacement(target); sized && toFleet {
+		defer s.lockFleetSizes()()
+	}
+	ref, pending := s.placementTargetCheck(ctx, acct, app, target, recs)
+	if ref != nil {
+		return ref.Status, ref.Msg
+	}
+	if ref := s.appTargetFloorBarrier(ctx, acct, app, target); ref != nil {
+		return ref.Status, ref.Msg
+	}
+	if s.replicaFloorHooks.placeAfterCheck != nil {
+		s.replicaFloorHooks.placeAfterCheck(acct.Sqid, app)
 	}
 
 	// The store-of-record write (2026-08-06 ruling): appPlacement consults
@@ -1074,7 +1104,13 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 		if s.cfg.ClaimPlacement == nil {
 			return http.StatusServiceUnavailable, claimResponseUnavailable
 		}
-		id, err := s.cfg.ClaimPlacement.Start(ctx, acct.Sqid, app, target, "console")
+		// A move admitted only as the retry of a pending OpPlacing
+		// operation (pending) resumes that operation and nothing else.
+		id, err := s.cfg.ClaimPlacement.Start(ctx, acct.Sqid, app, target, "console", pending)
+		if errors.Is(err, errPlacementUnbound) {
+			log.Printf("console: place %s/%s: pending placement %s is no longer pending", acct.Sqid, app, pending)
+			return http.StatusServiceUnavailable, sizeUnreadMsg
+		}
 		if err != nil && !errors.Is(err, hostops.ErrPending) {
 			ref := claimResponseRefusal(err)
 			return ref.Status, ref.Msg
@@ -1097,43 +1133,6 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 			return http.StatusConflict, claimRetireBusyMsg
 		}
 		return http.StatusAccepted, id
-	}
-	// The app's name (policy) lock, from the destination check through the
-	// record walk (#892 S2 P7, review round 1): the policy door holds it
-	// from its size check through publication, so either the policy lands
-	// first and this check reads it, or the records move first and the
-	// policy's app-wide check sees them. It is taken whatever the policy
-	// says now, since a fleet size may be in flight.
-	//
-	// LOCK ORDER: account, app (lockApp, held above), then the app's name
-	// lock (Store.AppPolicyLock / lockAppNames), then fleetFloorMu,
-	// replicaFloorMu and regionalMu (replicafloor.go), as the copies door
-	// takes them (beginCopiesMutation, then replicaFloorMu).
-	unlockName := s.store.lockAppNames(appNameKey{acct.ID, app})
-	defer unlockName()
-	if s.replicaFloorHooks.placeNameLocked != nil {
-		s.replicaFloorHooks.placeNameLocked(acct.Sqid, app)
-	}
-	// An app with a fleet size moving to a fleet also passes the
-	// FleetSizesFloor barrier over that fleet's boxes (#892 S2 P3,
-	// coordinator ruling on Task 3), under replicaFloorMu from the barrier
-	// through the record walk, so a system publication below the floor to
-	// a channel they follow and this move never both pass. The size is
-	// read once (the memo) and cannot change while the name lock is held.
-	ctx = withAppPolicyMemo(ctx)
-	if _, sized, ref := s.appFleetSizeOf(ctx, acct, app); ref != nil {
-		return ref.Status, ref.Msg
-	} else if _, toFleet := registry.FleetPlacement(target); sized && toFleet {
-		defer s.lockFleetSizes()()
-	}
-	if ref := s.appTargetRefusal(ctx, acct, app, target); ref != nil {
-		return ref.Status, ref.Msg
-	}
-	if ref := s.appTargetFloorBarrier(ctx, acct, app, target); ref != nil {
-		return ref.Status, ref.Msg
-	}
-	if s.replicaFloorHooks.placeAfterCheck != nil {
-		s.replicaFloorHooks.placeAfterCheck(acct.Sqid, app)
 	}
 	// The placement chooses the key the relay reconcile seals the app's
 	// CARLOS_RELAY to (relaySealKey), and neither the column nor the legacy

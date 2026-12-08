@@ -55,6 +55,8 @@ type sizeBox struct {
 	// atFleetFloor: the box's heartbeat says it can read a fleet size
 	// (fleetSizesBoxAtFloor; #892 S2 P3).
 	atFleetFloor bool
+	// draining: a fleet box's roster row is draining (DrainingSince set).
+	draining bool
 }
 
 // sizeCommittedBox is one box's committed figure for the door's reply:
@@ -168,7 +170,7 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 			if fb.Status != "active" {
 				continue
 			}
-			sb := sizeBox{Box: fb.Label, fleet: f.Name, report: fleetReports[fb.Label]}
+			sb := sizeBox{Box: fb.Label, fleet: f.Name, report: fleetReports[fb.Label], draining: fb.DrainingSince != 0}
 			if sb.report != nil {
 				sb.Region = sb.report.Region
 				sb.atFleetFloor = fleetSizesBoxAtFloor(sb.report.Metrics)
@@ -325,14 +327,18 @@ func (e sizeEdges) servesAny(hosts map[string]bool) bool {
 // never refused for an unknown total or an incomplete read.
 //
 // A fleet size is judged by fleetSizeRefusal instead (#892 S2): the quarter
-// rule never applies to it.
-func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size, defaultPool *string, appFleet string) ([]sizeBox, *doorRefusal) {
+// rule never applies to it. For the policy door (ov, nil elsewhere) the
+// overlap rule (policyOverlapCheck, #892) runs first, over the same read.
+func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size, defaultPool *string, appFleet string, ov *policyOverlap) ([]sizeBox, *doorRefusal) {
 	boxes, complete, fleetOnly, err := s.sizeBoxes(ctx, acct, recs, defaultPool, appFleet)
 	if err != nil {
 		s.policyLogf("console: size check: %v", err)
 		complete = false
 	}
 	if cgroup.FleetSize(size.Name) {
+		if ref := s.policyOverlapCheck(ctx, acct, ov, recs, boxes, complete, fleetOnly, err); ref != nil {
+			return boxes, ref
+		}
 		if ref := fleetSizeRefusal(boxes, complete, fleetOnly, size); ref != nil {
 			return boxes, ref
 		}
@@ -397,14 +403,17 @@ func sizeCommitted(boxes []sizeBox) []sizeCommittedBox {
 // for a PUT that changes a size: a default_size set to a size other than
 // the stored one, checked against every record of the app; a size override
 // set or replaced on a host, checked against that host's record. Clearing a
-// size, re-sending the one in force and an egress-only change read nothing.
-// On success it answers each checked box's committed figure.
+// size (except one that exposes a larger fleet-size default), re-sending
+// the one in force and an egress-only change read nothing. On success it
+// answers each checked box's committed figure.
 //
 // A change to a fleet size (#892 S2) is checked app-wide instead, whichever
 // instance's size changes: the largest fleet size of next (appFleetSize)
 // against every possible destination of every record of the app
 // (fleetSizeRefusal), and it answers PS-2-C03 warnings (fleetSizeWarnings,
-// P8), never a refusal.
+// P8), never a refusal. Before that room check, over the same read, every
+// instance whose size goes up to a fleet size is judged by the overlap rule
+// at the app's copies (policyOverlapRefusal, PS-2-C16).
 //
 // The fleet-size branch also passes the FleetSizesFloor barrier
 // (replicaPolicyBarrier). Its caller holds replicaFloorMu (lockFleetSizes)
@@ -464,7 +473,7 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 				return nil, nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 			}
 		}
-		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size, defaultPool, appFleet)
+		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size, defaultPool, appFleet, &policyOverlap{app: app, old: old, next: next})
 		if ref != nil {
 			return nil, nil, ref
 		}
@@ -497,8 +506,9 @@ type policySizeCheckItem struct {
 
 // policySizeChecks is the sizes a PUT changes: a default_size set to a
 // size other than the stored one, and a size override set or replaced on
-// a host. Clearing a size, re-sending the one in force and an egress-only
-// change give none.
+// a host. Clearing an override that exposes a larger fleet-size default
+// gives that default (policyClearedOverrideChecks, #892). Any other clear,
+// re-sending the size in force and an egress-only change give none.
 func policySizeChecks(old, next apppolicy.Policy, req policyPutReq) []policySizeCheckItem {
 	var checks []policySizeCheckItem
 	if req.DefaultSize != nil && next.DefaultSize != "" && next.DefaultSize != old.DefaultSize {
@@ -506,6 +516,7 @@ func policySizeChecks(old, next apppolicy.Policy, req policyPutReq) []policySize
 			checks = append(checks, policySizeCheckItem{size: sz})
 		}
 	}
+	checks = append(checks, policyClearedOverrideChecks(old, next, req)...)
 	if req.Size != nil && req.Size.Value != policySizeValueDefault {
 		host := strings.ToLower(req.Size.Host)
 		o, had := old.Sizes[host]

@@ -10,7 +10,7 @@ import (
 // The #892 copy deck (stateless replicas at production scale).
 const statelessScaleCopyDeck = "docs/superpowers/plans/2026-11-11-stateless-replicas-scale-copy.md"
 
-var statelessScaleBuiltCopy = []string{"PS-1-C01", "PS-2-C01", "PS-2-C02", "PS-2-C03", "PS-2-C04", "PS-2-C05", "PS-2-C06", "PS-2-C07", "PS-2-C08", "PS-2-C09", "PS-2-C10", "PS-2-C11", "PS-2-C12", "PS-2-C13", "PS-2-C14", "PS-2-C15"}
+var statelessScaleBuiltCopy = []string{"PS-1-C01", "PS-2-C01", "PS-2-C02", "PS-2-C03", "PS-2-C04", "PS-2-C05", "PS-2-C06", "PS-2-C07", "PS-2-C08", "PS-2-C09", "PS-2-C10", "PS-2-C11", "PS-2-C12", "PS-2-C13", "PS-2-C14", "PS-2-C15", "PS-2-C16", "PS-2-C17", "PS-2-C18", "PS-2-C19", "PS-2-C20"}
 
 func statelessScaleCopyRows(t *testing.T) []copyRow {
 	t.Helper()

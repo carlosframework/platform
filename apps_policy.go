@@ -96,8 +96,9 @@ type apiAppPolicy struct {
 	// Committed is each checked box's memory figures after a size change
 	// (#329); absent when nothing changed a size, or from an older console.
 	Committed []sizeCommittedBox `json:"committed,omitempty"`
-	// Warnings is the console's own text for a size change that may not fit
-	// (PS-2-C03); printed as it comes, PUT only.
+	// Warnings is the console's own text for a size that may not fit
+	// (PS-2-C03 on a size change, PS-2-C18 on the GET and every PUT);
+	// printed as it comes.
 	Warnings []string `json:"warnings,omitempty"`
 }
 
@@ -300,6 +301,8 @@ func appsSetPolicyRun(ctx context.Context, sess *apiSession, acct apiAcct, app s
 		printSizeCommitted(stdout, got.Committed)
 		printPolicyWarnings(stdout, got.Warnings)
 		fmt.Fprintln(stdout, sizeTakesEffectLine)
+	} else {
+		printPolicyWarnings(stdout, got.Warnings)
 	}
 	return nil
 }
@@ -361,7 +364,7 @@ func runAppsShow(args []string) {
 
 // appsShowRun prints the policy: the egress allow, the app's default size,
 // and each instance's own size, sorted by host, marking an override whose
-// instance is gone or was recreated.
+// instance is gone or was recreated, then the console's warnings.
 func appsShowRun(ctx context.Context, sess *apiSession, acct apiAcct, app string) error {
 	got, err := sess.getAppPolicy(ctx, acct, app)
 	if err != nil {
@@ -401,5 +404,6 @@ func appsShowRun(ctx context.Context, sess *apiSession, acct apiAcct, app string
 		}
 		fmt.Fprintln(stdout, line)
 	}
+	printPolicyWarnings(stdout, got.Warnings)
 	return nil
 }

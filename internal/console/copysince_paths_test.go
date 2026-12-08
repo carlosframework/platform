@@ -439,6 +439,10 @@ var copyInventory = map[string]map[string]int{
 		// none: a placeholder record (runtime only) to size a copies
 		// request when the app has no live instance; never written.
 		"(*internal/console.Server).copiesSizeRefusal": 1,
+		// none: the default record (no host) the overlap rule (#892,
+		// fleetsizeoverlap.go) sizes an app with no live instance at, for a
+		// read-only check; never written.
+		"internal/console.overlapLive": 1,
 		// none: judgediff's fixture record (test-only harness, see field),
 		// written only into a fresh test store.
 		"(internal/provision/judgediff.RecordSpec).Record": 1,

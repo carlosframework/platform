@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
-	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -434,11 +433,13 @@ func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n
 // the app's largest fleet size) is not eligible either. fleet is the
 // fleet, one acct owns, that v views.
 func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app, fleet string, v fleetView, n int, recs []provision.Record, rootfs, raising bool) *doorRefusal {
-	policy, _, err := apppolicy.Get(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
-	}
+	// One policy read for the whole door (#892): the published policy
+	// below and every fleet-size gate share appFleetSizeOf's memo.
 	gate := withAppPolicyMemo(ctx)
+	policy, ref := s.copiesPublishedPolicy(gate, acct, app)
+	if ref != nil {
+		return ref
+	}
 	_, fleetSized, ref := s.appFleetSizeOf(gate, acct, app)
 	if ref != nil {
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
@@ -467,6 +468,11 @@ func (s *Server) copiesSizeRefusal(ctx context.Context, acct *Account, app, flee
 			runtime = provision.RuntimeRootfsV1
 		}
 		live = append(live, provision.Record{Account: acct.Sqid, App: app, Runtime: runtime})
+	}
+	// A raise above 1 at a fleet size needs room for two copies on each
+	// eligible box (#892), judged before the count.
+	if ref := s.copiesOverlapRefusal(gate, acct, app, fleet, v, n, live, policy, raising); ref != nil {
+		return ref
 	}
 	for _, rec := range live {
 		size := replicaSizeName(policy.SizeFor(rec.Host, rec.CreatedAt))

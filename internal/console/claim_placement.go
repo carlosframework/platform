@@ -35,7 +35,17 @@ func (p *ClaimPlacementCoordinator) ready() error {
 	return nil
 }
 
-func (p *ClaimPlacementCoordinator) Start(ctx context.Context, account, app, target, by string) (string, error) {
+// errPlacementUnbound is Start's refusal when the operation it was
+// bound to is no longer the app's pending one: nothing is begun, and the
+// place door answers the retryable 503 so the move is judged again.
+var errPlacementUnbound = errors.New("console: the pending placement the door admitted is no longer pending")
+
+// Start begins or resumes app's placement to target. bound, when not "",
+// is the pending OpPlacing operation the place door admitted the move only
+// for (#892 S2, final review finding 1): Start resumes bound and nothing
+// else, and when the app's pending operation is another, or none (a fresh
+// admission would begin), it is errPlacementUnbound and begins nothing.
+func (p *ClaimPlacementCoordinator) Start(ctx context.Context, account, app, target, by, bound string) (string, error) {
 	if err := p.ready(); err != nil {
 		return "", err
 	}
@@ -53,6 +63,9 @@ func (p *ClaimPlacementCoordinator) Start(ctx context.Context, account, app, tar
 	a, err := hostops.ReadAdmission(ctx, p.Controller.Store, account, app, appID)
 	if err != nil {
 		return "", err
+	}
+	if bound != "" && (a.Value.Op == nil || a.Value.Op.ID != bound) {
+		return "", errPlacementUnbound
 	}
 	if a.Value.Op != nil {
 		if a.Value.Op.Kind != hostops.OpPlacing || a.Value.Op.Intent["target"] != target {

@@ -433,6 +433,14 @@ type appFleetSizeAnswer struct {
 	size cgroup.Size
 	ok   bool
 	ref  *doorRefusal
+	// read: base, bucket and wire are the readPolicyBase read the answer
+	// came from (the copies door sizes each instance on them, #892); false
+	// for an answer seeded without them. wire is the object's bytes as
+	// stored (nil when it is absent).
+	read   bool
+	base   apppolicy.Policy
+	bucket *apppolicy.Policy
+	wire   []byte
 }
 
 // withAppPolicyMemo is ctx with a policy memo, or ctx itself when it
@@ -455,6 +463,15 @@ func withAppPolicyMemo(ctx context.Context) context.Context {
 // from fleetView.ReplicaSizes, which skips unassigned records. A policy
 // that cannot be read refuses (fail closed): 503 policyReadFailedMsg.
 func (s *Server) appFleetSizeOf(ctx context.Context, acct *Account, app string) (cgroup.Size, bool, *doorRefusal) {
+	a := s.appFleetSizeAnswerOf(ctx, acct, app)
+	return a.size, a.ok, a.ref
+}
+
+// appFleetSizeAnswerOf is appFleetSizeOf's whole answer, with the recorded
+// and published policies it was judged from (read is false for an answer
+// seeded without them, withAppPolicyPublished): ctx's memo's, else one
+// readPolicyBase read, memoized when ctx carries a memo.
+func (s *Server) appFleetSizeAnswerOf(ctx context.Context, acct *Account, app string) appFleetSizeAnswer {
 	key := acct.Sqid + "/" + app
 	memo, _ := ctx.Value(appPolicyMemoKey{}).(*appPolicyMemo)
 	if memo != nil {
@@ -462,7 +479,7 @@ func (s *Server) appFleetSizeOf(ctx context.Context, acct *Account, app string) 
 		a, hit := memo.answers[key]
 		memo.mu.Unlock()
 		if hit {
-			return a.size, a.ok, a.ref
+			return a
 		}
 	}
 	var a appFleetSizeAnswer
@@ -471,6 +488,7 @@ func (s *Server) appFleetSizeOf(ctx context.Context, acct *Account, app string) 
 		s.policyLogf("console: fleet size %s/%s: policy: %v", acct.Sqid, app, err)
 		a.ref = &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyReadFailedMsg}
 	} else {
+		a.read, a.base, a.bucket, a.wire = true, r.base, r.bucket, r.wire
 		a.size, a.ok = appFleetSize(r.base)
 		if r.bucket != nil {
 			if pub, ok := appFleetSize(*r.bucket); ok && (!a.ok || pub.Limit.MemoryMax > a.size.Limit.MemoryMax) {
@@ -483,7 +501,7 @@ func (s *Server) appFleetSizeOf(ctx context.Context, acct *Account, app string) 
 		memo.answers[key] = a
 		memo.mu.Unlock()
 	}
-	return a.size, a.ok, a.ref
+	return a
 }
 
 // seedAppFleetSize puts a into ctx's memo (which ctx must carry, see
@@ -591,6 +609,13 @@ func (s *Server) appDestinationRefusal(ctx context.Context, acct *Account, app s
 // fleet acct does not own is refused. App placement and create ask it. An app with no fleet size reads
 // nothing more than its policy.
 func (s *Server) appTargetRefusal(ctx context.Context, acct *Account, app, region string) *doorRefusal {
+	return s.appTargetRefusalOver(ctx, acct, app, region, nil)
+}
+
+// appTargetRefusalOver is appTargetRefusal over snap, the fleet's sizeBoxes
+// read the caller already made (the placement door's overlap check, #892),
+// so both judge one snapshot; nil reads it here.
+func (s *Server) appTargetRefusalOver(ctx context.Context, acct *Account, app, region string, snap *sizeBoxRead) *doorRefusal {
 	ctx = withAppPolicyMemo(ctx)
 	size, ok, ref := s.appFleetSizeOf(ctx, acct, app)
 	if ref != nil {
@@ -603,7 +628,10 @@ func (s *Server) appTargetRefusal(ctx context.Context, acct *Account, app, regio
 	if !placed {
 		return s.appDestinationRefusal(ctx, acct, app, sizeBox{Box: region})
 	}
-	boxes, complete, fleetOnly, err := s.sizeBoxes(ctx, acct, nil, nil, fleet)
+	if snap == nil {
+		snap = s.fleetSizeBoxRead(ctx, acct, fleet)
+	}
+	boxes, complete, fleetOnly, err := snap.boxes, snap.complete, snap.fleetOnly, snap.err
 	if err != nil || !complete || !fleetOnly || len(boxes) == 0 {
 		if err != nil {
 			s.policyLogf("console: fleet size %s/%s: boxes of %s: %v", acct.Sqid, app, fleet, err)
