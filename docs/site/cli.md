@@ -4242,7 +4242,7 @@ The migration census reads the backfill plan `backfill-collect` wrote. It report
 carlos system pdf status
 ```
 
-System operators (`CARLOS_SYSTEM_OPERATORS`) and store operators (`CARLOS_STORE_OPERATORS`) can run this read-only command.
+System operators (`CARLOS_SYSTEM_OPERATORS`) and store operators (`CARLOS_STORE_OPERATORS`) can run this read-only command. It shows whether the PDF engine answers, the limits the console is using, how many requests are running now, and the last 24 hours' results.
 
 #### carlos system media status
 

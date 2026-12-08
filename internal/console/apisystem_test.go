@@ -206,7 +206,9 @@ func TestSystemPDFStatus(t *testing.T) {
 		defer engine.Close()
 		fx, token := systemArmed(t, "code-pdf-status")
 		fx.srv.cfg.PDFEngine = engine.URL
+		fx.srv.pdfLimiter = newPDFLimiter(pdfLimits{3, 90, 30, 12, 0})
 		now := time.Now()
+		defer pdfAcquire(t, fx.srv.pdfLimiter, "acct", now)()
 		for _, row := range []pdfRenderRow{
 			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfRendered, At: now},
 			{Account: "other", App: "shop", Outcome: pdfRendered, At: now},
@@ -223,7 +225,9 @@ func TestSystemPDFStatus(t *testing.T) {
 			}
 		}
 		status, out := getJSON(t, fx.ts.URL+path, token)
-		want := map[string]any{"configured": true, "addr": engine.URL, "healthy": true, "version": "8.21.1", "error": "", "rendered_24h": float64(2), "refused_24h": float64(1), "failed_24h": float64(3)}
+		want := map[string]any{"configured": true, "addr": engine.URL, "healthy": true, "version": "8.21.1", "error": "", "rendered_24h": float64(2), "refused_24h": float64(1), "failed_24h": float64(3),
+			"limits":  map[string]any{"app_inflight": float64(3), "account_inflight": float64(0), "per_minute": float64(90), "burst": float64(30), "total_inflight": float64(12)},
+			"running": float64(1)}
 		if status != http.StatusOK || !reflect.DeepEqual(out, want) {
 			t.Fatalf("status = %d, body = %#v; want 200, %#v", status, out, want)
 		}
@@ -244,7 +248,9 @@ func TestSystemPDFStatus(t *testing.T) {
 	t.Run("unconfigured", func(t *testing.T) {
 		fx, token := systemArmed(t, "code-pdf-unconfigured")
 		status, out := getJSON(t, fx.ts.URL+path, token)
-		want := map[string]any{"configured": false, "addr": "", "healthy": false, "version": "", "error": "", "rendered_24h": float64(0), "refused_24h": float64(0), "failed_24h": float64(0)}
+		want := map[string]any{"configured": false, "addr": "", "healthy": false, "version": "", "error": "", "rendered_24h": float64(0), "refused_24h": float64(0), "failed_24h": float64(0),
+			"limits":  map[string]any{"app_inflight": float64(4), "account_inflight": float64(8), "per_minute": float64(60), "burst": float64(20), "total_inflight": float64(16)},
+			"running": float64(0)}
 		if status != http.StatusOK || !reflect.DeepEqual(out, want) {
 			t.Fatalf("status = %d, body = %#v; want 200, %#v", status, out, want)
 		}

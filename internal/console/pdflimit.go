@@ -1,7 +1,7 @@
 package console
 
 import (
-	"fmt"
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
@@ -10,8 +10,11 @@ import (
 	"time"
 )
 
+// pdfLimits are the PDF door's admission limits (#1816). In-flight
+// requests are counted per app, and AccountInflight caps the sum over an
+// account's apps (0: no account cap). The rate is per account.
 type pdfLimits struct {
-	PerAccountInflight, PerMinute, Burst, TotalInflight int
+	AppInflight, PerMinute, Burst, TotalInflight, AccountInflight int
 }
 
 // PDFLimits configures the console's PDF admission limits.
@@ -20,23 +23,38 @@ type PDFLimits = pdfLimits
 // ParsePDFLimits parses CARLOS_PDF_LIMITS for the console entry point.
 func ParsePDFLimits(v string) (PDFLimits, error) { return parsePDFLimits(v) }
 
+func pdfLimitsDefault() pdfLimits { return pdfLimits{4, 60, 20, 16, 8} }
+
+func errPDFLimits() error { return errors.New(pdfText("pdf.limits_invalid")) }
+
+// parsePDFLimits reads app_inflight,per_minute,burst,total_inflight with
+// an optional fifth account_inflight. Four numbers keep the meaning they
+// had before #1816: the first then capped the account, so it caps both
+// each app and the account.
 func parsePDFLimits(v string) (pdfLimits, error) {
 	if v == "" {
-		return pdfLimits{4, 60, 20, 16}, nil
+		return pdfLimitsDefault(), nil
 	}
 	parts := strings.Split(v, ",")
-	var l pdfLimits
-	if len(parts) != 4 {
-		return l, fmt.Errorf("CARLOS_PDF_LIMITS must contain four positive integers")
+	if len(parts) != 4 && len(parts) != 5 {
+		return pdfLimits{}, errPDFLimits()
 	}
-	for i, field := range []*int{&l.PerAccountInflight, &l.PerMinute, &l.Burst, &l.TotalInflight} {
+	var l pdfLimits
+	for i, field := range []*int{&l.AppInflight, &l.PerMinute, &l.Burst, &l.TotalInflight, &l.AccountInflight}[:len(parts)] {
 		n, err := strconv.Atoi(parts[i])
-		if err != nil || n <= 0 {
-			return pdfLimits{}, fmt.Errorf("CARLOS_PDF_LIMITS must contain four positive integers")
+		if err != nil || n < 0 || (n == 0 && i < 4) {
+			return pdfLimits{}, errPDFLimits()
 		}
 		*field = n
 	}
+	if len(parts) == 4 {
+		l.AccountInflight = l.AppInflight
+	}
 	return l, nil
+}
+
+func (l pdfLimits) valid() bool {
+	return l.AppInflight > 0 && l.PerMinute > 0 && l.Burst > 0 && l.TotalInflight > 0 && l.AccountInflight >= 0
 }
 
 type pdfRefusal struct {
@@ -47,6 +65,7 @@ type pdfRefusal struct {
 
 type pdfAccountLimit struct {
 	inflight int
+	apps     map[string]int // in flight per app; an entry goes at zero
 	tokens   float64
 	at       time.Time
 }
@@ -68,7 +87,17 @@ func (l *pdfLimiter) tokens(a *pdfAccountLimit, now time.Time) float64 {
 	return min(float64(l.limits.Burst), a.tokens+elapsed*float64(l.limits.PerMinute)/60)
 }
 
-func (l *pdfLimiter) acquire(account string, now time.Time) (release func(), refusal *pdfRefusal) {
+// inflight is the number of requests open to the engine right now.
+func (l *pdfLimiter) inflight() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.total
+}
+
+// acquire admits one request from app in account, or says why not, in
+// this order: the deployment total, the app, the account, the rate. A
+// refusal spends neither a slot nor a rate token.
+func (l *pdfLimiter) acquire(account, app string, now time.Time) (release func(), refusal *pdfRefusal) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Reclaim idle, replenished buckets on traffic, without a background worker.
@@ -85,10 +114,13 @@ func (l *pdfLimiter) acquire(account string, now time.Time) (release func(), ref
 	}
 	a := l.accounts[account]
 	if a == nil {
-		a = &pdfAccountLimit{tokens: float64(l.limits.Burst), at: now}
+		a = &pdfAccountLimit{apps: make(map[string]int), tokens: float64(l.limits.Burst), at: now}
 	}
-	if a.inflight >= l.limits.PerAccountInflight {
-		return nil, &pdfRefusal{http.StatusTooManyRequests, 2, pdfText("pdf.busy_account", l.limits.PerAccountInflight)}
+	if a.apps[app] >= l.limits.AppInflight {
+		return nil, &pdfRefusal{http.StatusTooManyRequests, 2, pdfText("pdf.busy_app", l.limits.AppInflight)}
+	}
+	if l.limits.AccountInflight > 0 && a.inflight >= l.limits.AccountInflight {
+		return nil, &pdfRefusal{http.StatusTooManyRequests, 2, pdfText("pdf.busy_account", l.limits.AccountInflight)}
 	}
 	tokens := l.tokens(a, now)
 	if tokens < 1 {
@@ -100,6 +132,7 @@ func (l *pdfLimiter) acquire(account string, now time.Time) (release func(), ref
 		a.at = now
 	}
 	a.inflight++
+	a.apps[app]++
 	l.accounts[account] = a
 	l.total++
 	var once sync.Once
@@ -108,6 +141,9 @@ func (l *pdfLimiter) acquire(account string, now time.Time) (release func(), ref
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			a.inflight--
+			if a.apps[app]--; a.apps[app] <= 0 {
+				delete(a.apps, app)
+			}
 			l.total--
 		})
 	}, nil

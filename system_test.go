@@ -378,6 +378,8 @@ func TestPrintSystemPDF(t *testing.T) {
 		{"healthy", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.21.1", Rendered24h: 12, Refused24h: 3, Failed24h: 4}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlast 24 hours: 12 rendered, 3 refused, 4 failed\n"},
 		{"unhealthy", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Error: "connection refused", Rendered24h: 7}, "engine: configured at http://pdf:3000\nhealth: not answering (connection refused)\nlast 24 hours: 7 rendered, 0 refused, 0 failed\n"},
 		{"version controls", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.\x0021.\x1b1\r\n\t\x7f\u0085"}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
+		{"limits", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.39.0", Limits: systemPDFLimits{AppInflight: 4, AccountInflight: 8, PerMinute: 60, Burst: 20, TotalInflight: 16}, Running: 3, Rendered24h: 5}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.39.0)\nlimits: 4 running per app, 8 per account, 16 across the deployment; 60 a minute per account, burst 20\nrunning now: 3\nlast 24 hours: 5 rendered, 0 refused, 0 failed\n"},
+		{"limits no account cap", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.39.0", Limits: systemPDFLimits{AppInflight: 6, PerMinute: 120, Burst: 40, TotalInflight: 24}}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.39.0)\nlimits: 6 running per app, no account cap, 24 across the deployment; 120 a minute per account, burst 40\nrunning now: 0\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
 		{"error controls", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Error: "conn\x1bection\r\n refused\t\x7f\u009b — réessayer"}, "engine: configured at http://pdf:3000\nhealth: not answering (connection refused — réessayer)\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,7 +399,7 @@ func TestSystemPDFClient(t *testing.T) {
 		body    string
 		wantErr bool
 	}{
-		{"ok", http.StatusOK, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4}`, false},
+		{"ok", http.StatusOK, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4,"limits":{"app_inflight":4,"account_inflight":8,"per_minute":60,"burst":20,"total_inflight":16},"running":2}`, false},
 		{"forbidden", http.StatusForbidden, `{"error":"operator required"}`, true},
 		{"malformed", http.StatusOK, `{`, true},
 	} {
@@ -414,7 +416,7 @@ func TestSystemPDFClient(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("status = %+v, error = %v", st, err)
 			}
-			if !tc.wantErr && st != (systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.21.1", Rendered24h: 12, Refused24h: 3, Failed24h: 4}) {
+			if !tc.wantErr && st != (systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.21.1", Rendered24h: 12, Refused24h: 3, Failed24h: 4, Limits: systemPDFLimits{AppInflight: 4, AccountInflight: 8, PerMinute: 60, Burst: 20, TotalInflight: 16}, Running: 2}) {
 				t.Fatalf("decoded status = %+v", st)
 			}
 		})
@@ -429,7 +431,7 @@ func TestSystemPDFThroughTheBinary(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		io.WriteString(w, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4}`)
+		io.WriteString(w, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4,"limits":{"app_inflight":4,"account_inflight":8,"per_minute":60,"burst":20,"total_inflight":16},"running":2}`)
 	}))
 	defer ts.Close()
 	credPath := filepath.Join(t.TempDir(), "credentials")
@@ -440,7 +442,7 @@ func TestSystemPDFThroughTheBinary(t *testing.T) {
 	cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+credPath)
 	cmd.Dir = t.TempDir()
 	out, err := cmd.Output()
-	want := "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlast 24 hours: 12 rendered, 3 refused, 4 failed\n"
+	want := "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlimits: 4 running per app, 8 per account, 16 across the deployment; 60 a minute per account, burst 20\nrunning now: 2\nlast 24 hours: 12 rendered, 3 refused, 4 failed\n"
 	if err != nil || string(out) != want {
 		t.Fatalf("command = %v, output = %q; want %q", err, out, want)
 	}

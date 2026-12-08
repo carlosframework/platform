@@ -241,8 +241,12 @@ owner's apps share one allowance.
 
 ### 6.1 Fair use (every deployment)
 
-- **Concurrency:** at most 4 renders in flight per account. A fifth gets a
-  429 with `Retry-After: 2`.
+Amended by #1816 (2026-12-08): in-flight limits are per app, with an
+optional account cap. The original per-account wording is in git history.
+
+- **Concurrency:** at most 4 renders in flight per app, and at most 8
+  across an account's apps. Over either, a 429 with `Retry-After: 2`
+  naming the app or the account.
 - **Rate:** 60 renders per minute per account, as a token bucket with a
   burst of 20. Over it, a 429 with `Retry-After` set to when the next token
   is due.
@@ -251,9 +255,20 @@ owner's apps share one allowance.
   a 503 with `Retry-After: 2`.
 
 These are console constants, set through `CARLOS_PDF_LIMITS`
-(`per_account_inflight,per_minute,burst,total_inflight`) so an operator can
-tune them without a release. The numbers are **my call**, sized for invoice
-traffic: Sporran rendering an invoice per order is far below them.
+(`app_inflight,per_minute,burst,total_inflight[,account_inflight]`, with
+`account_inflight` 0 for no account cap) so an operator can tune them
+without a release. A four-number value set before #1816 keeps its
+meaning: its first number caps each app and the account. Refusal order:
+deployment, app, account, rate. `carlos system pdf status` shows the
+limits in use and the requests running. The engine (Gotenberg 8.39.0
+defaults) runs 6 Chromium conversions at once and 1 LibreOffice
+conversion, queueing the rest inside its 55 s timeout; the operator
+sizing guide is on the PDFs docs page.
+
+Engine answers (#1816): a 400 (bad input), 409 (the rendered page or its
+resources failed) or 503 (the engine could not finish) is replaced by the
+door's JSON error carrying the engine's reason, and the 503 gains
+`Retry-After: 2`. Other engine statuses pass through.
 
 The console's existing `allowWrite` limit does not apply to this door. It
 would cap PDFs at the console-wide write rate, which is a different

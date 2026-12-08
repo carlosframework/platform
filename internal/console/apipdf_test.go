@@ -66,7 +66,7 @@ func TestPDFDoorRecordsEveryRequest(t *testing.T) {
 	pdfWantError(t, fx.request(t, "health", nil, nil), 404, "pdf.unknown_route")
 	fx.row(t, pdfRefused, 404)
 	for i := 0; i < 4; i++ {
-		release, refusal := fx.srv.pdfLimiter.acquire(fx.sqid, time.Now())
+		release, refusal := fx.srv.pdfLimiter.acquire(fx.sqid, "shop", time.Now())
 		if refusal != nil {
 			t.Fatalf("reserve slot: %+v", refusal)
 		}
@@ -379,17 +379,75 @@ func TestPDFDoorResponseLimit(t *testing.T) {
 	}
 }
 
-func TestPDFDoorEngineErrorPassesThrough(t *testing.T) {
+func TestPDFDoorEngineErrorsSayWhose(t *testing.T) {
+	long := strings.Repeat("x", 900)
+	for _, tc := range []struct {
+		name, engine, retry string
+		status              int
+		want                string
+	}{
+		{"bad request", "Invalid form data: form field 'url' must be an http:// or https:// URL", "", 400,
+			pdfText("pdf.engine_bad_request", "Invalid form data: form field 'url' must be an http:// or https:// URL")},
+		{"page failed", "Invalid HTTP status code from resources:\n- https://shop.example/logo.png: 404\n", "", 409,
+			pdfText("pdf.engine_page_failed", "Invalid HTTP status code from resources: - https://shop.example/logo.png: 404")},
+		{"engine trouble", "Chromium crashed while processing the request. Retry, or reduce the workload if the problem persists.", "2", 503,
+			pdfText("pdf.engine_unavailable", "Chromium crashed while processing the request. Retry, or reduce the workload if the problem persists")},
+		{"controls and length", "bad\x1b[31m\tinput" + long, "", 400,
+			pdfText("pdf.engine_bad_request", "bad[31m input"+long[:497-len("bad[31m input")]+"...")},
+		{"empty reason", "", "", 409, pdfText("pdf.engine_page_failed", "Conflict")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newPDFDoorFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
+				w.Header().Set("Content-Disposition", "attachment")
+				w.Header().Set("Gotenberg-Trace", "trace-1")
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.engine)
+			})
+			resp := fx.request(t, pdfHTMLRoute, nil, nil)
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]string
+			if err := json.Unmarshal(data, &body); err != nil {
+				t.Fatalf("body %q: %v", data, err)
+			}
+			if resp.StatusCode != tc.status || body["error"] != tc.want {
+				t.Fatalf("got %d %q, want %d %q", resp.StatusCode, body["error"], tc.status, tc.want)
+			}
+			if got := resp.Header.Get("Retry-After"); got != tc.retry {
+				t.Fatalf("Retry-After = %q, want %q", got, tc.retry)
+			}
+			if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") || resp.Header.Get("Content-Disposition") != "" || resp.Header.Get("Gotenberg-Trace") != "trace-1" {
+				t.Fatalf("headers = %v", resp.Header)
+			}
+			fx.row(t, pdfEngineError, tc.status)
+			fx.wantSlotsFree(t)
+		})
+	}
+}
+
+func TestPDFEngineReasonBound(t *testing.T) {
+	for _, n := range []int{499, 500, 501, 4096} {
+		got := pdfEngineReason([]byte(strings.Repeat("é", n)), 400)
+		if len([]rune(got)) > 500 || (n > 500) != strings.HasSuffix(got, "...") {
+			t.Fatalf("reason for %d runes = %d runes, %q...", n, len([]rune(got)), got[:10])
+		}
+	}
+}
+
+func TestPDFDoorOtherEngineErrorsPassThrough(t *testing.T) {
 	fx := newPDFDoorFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(400)
-		io.WriteString(w, "engine rejected fixture")
+		w.WriteHeader(500)
+		io.WriteString(w, "Internal Server Error")
 	})
 	resp := fx.request(t, pdfHTMLRoute, nil, nil)
 	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 400 || string(data) != "engine rejected fixture" {
+	if resp.StatusCode != 500 || string(data) != "Internal Server Error" {
 		t.Fatalf("engine error = %d %q", resp.StatusCode, data)
 	}
-	fx.row(t, pdfOutcome("engine_error"), 400)
+	fx.row(t, pdfEngineError, 500)
 }
 
 func TestPDFDoorAllowedRoutes(t *testing.T) {
@@ -465,7 +523,7 @@ func TestPDFDoorReleasesOnClientGone(t *testing.T) {
 	}
 	fx.row(t, pdfOutcome("aborted"), 0)
 	for i := 0; i < 4; i++ {
-		defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid, time.Now())()
+		defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid+"/shop", time.Now())()
 	}
 }
 
@@ -577,8 +635,8 @@ func TestPDFDoorCheapRefusalsBeforeLimiter(t *testing.T) {
 			if tc.unconfigured {
 				fx.srv.cfg.PDFEngine = ""
 			}
-			fx.srv.pdfLimiter = newPDFLimiter(pdfLimits{1, 60, 1, 1})
-			defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid, time.Now())()
+			fx.srv.pdfLimiter = newPDFLimiter(pdfLimits{1, 60, 1, 1, 1})
+			defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid+"/shop", time.Now())()
 			req := httptest.NewRequest(http.MethodPost, "/api/cli/apps/"+fx.sqid+"/shop/pdf/"+tc.route, nil)
 			req.Header.Set("Authorization", "Bearer "+fx.token)
 			if tc.webhook {
@@ -600,16 +658,16 @@ func TestPDFDoorCheapRefusalsBeforeLimiter(t *testing.T) {
 
 func TestPDFDoorLimiterRefusal(t *testing.T) {
 	fx := newPDFDoorFixture(t, func(w http.ResponseWriter, r *http.Request) { t.Error("refusal reached engine") })
-	fx.srv.pdfLimiter = newPDFLimiter(pdfLimits{2, 60, 20, 3})
+	fx.srv.pdfLimiter = newPDFLimiter(pdfLimits{2, 60, 20, 3, 2})
 	for i := 0; i < 2; i++ {
-		defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid, time.Now())()
+		defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid+"/shop", time.Now())()
 	}
 	resp := fx.request(t, pdfHTMLRoute, nil, nil)
 	var body map[string]string
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "2" || body["error"] != pdfText("pdf.busy_account", 2) {
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "2" || body["error"] != pdfText("pdf.busy_app", 2) {
 		t.Fatalf("response: %d %v %v", resp.StatusCode, resp.Header, body)
 	}
 	fx.row(t, pdfRefused, 429)
@@ -659,7 +717,7 @@ func TestPDFDoorSlowUpload(t *testing.T) {
 func (fx *pdfDoorFixture) wantSlotsFree(t *testing.T) {
 	t.Helper()
 	for i := 0; i < 4; i++ {
-		defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid, time.Now())()
+		defer pdfAcquire(t, fx.srv.pdfLimiter, fx.sqid+"/shop", time.Now())()
 	}
 }
 
