@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -436,4 +437,39 @@ func (p *geoipPublisher) ExpireIfDue(ctx context.Context, now time.Time) (bool, 
 	}
 	log.Printf("console: geoip database %s expired (GeoLite2, 30 days after build) and was removed", cur.SHA256[:8])
 	return true, p.sweepLocked(ctx, "")
+}
+
+// StartGeoipJobs runs the orphan sweep and D1 expiry at startup and then
+// daily (geoip spec §3, D1), until ctx ends. It is the recorded worker
+// "StartGeoipJobs" (claim_workers.go) and, like every worker, blocks: cmd/console
+// starts it through RunClaimWorker, never NewServer, so constructing a Server in
+// a test never starts a goroutine. Every goroutine it starts is joined before it
+// returns, so a test that bounds it with a context leaves nothing behind. No
+// publisher (no bucket) means GeoIP is off here and it returns at once.
+func (s *Server) StartGeoipJobs(ctx context.Context) {
+	if s.geoip == nil {
+		return
+	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	if f, ok := newGeoipFeeder(s.cfg, s.geoip); ok {
+		log.Printf("console: geoip feed %s armed (first check in 5 minutes, then daily)", f.spec.Name)
+		wg.Add(1)
+		go func() { defer wg.Done(); f.run(ctx) }()
+	} else {
+		// Off the startup path, and bounded: a stalled bucket must not
+		// hold the console's start (code review R4-1).
+		wg.Add(1)
+		go func() { defer wg.Done(); retryClearFeedStatus(ctx, s.cfg.Releases, 30*time.Second, 10*time.Minute) }()
+	}
+	for {
+		_ = s.jobs.Run(ctx, "StartGeoipJobs", func(ctx context.Context) error { s.geoipPass(ctx); return nil })
+		t := time.NewTimer(24*time.Hour + mrand.N(time.Hour))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
 }

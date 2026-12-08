@@ -229,6 +229,52 @@ func TestFleetsSecretsKeyCLIPrintsStaleValues(t *testing.T) {
 	}
 }
 
+// TestFleetsSecretsKeyCLINamesTheInferenceStep: the console files
+// CARLOS_INFERENCE with its minted credentials, and the verb follows the fix
+// line with the approved c.fleet_stale_key line, read from the copy note so
+// the text is pinned verbatim. An app without it gets no such line.
+func TestFleetsSecretsKeyCLINamesTheInferenceStep(t *testing.T) {
+	raw, err := os.ReadFile("docs/superpowers/notes/inference-console-copy.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "| `c.fleet_stale_key` |") {
+			cells := strings.Split(strings.TrimSuffix(strings.TrimSpace(line), " |"), " | ")
+			approved = cells[len(cells)-1]
+		}
+	}
+	if approved == "" || approved != fleetKeyStaleInference {
+		t.Fatalf("fleetKeyStaleInference = %q, want the approved c.fleet_stale_key %q", fleetKeyStaleInference, approved)
+	}
+
+	run := func(t *testing.T, names ...string) string {
+		fx := fskCLIFixture(t)
+		fx.setSecrets(t, fx.depPub, names...)
+		_, pub, err := appconfig.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := captureStdout(t)
+		RunFleets([]string{"secrets-key", "-account", "ops", "home", pub})
+		return buf.String()
+	}
+	out := run(t, "API_KEY", "CARLOS_INFERENCE")
+	for _, want := range []string{
+		"shop: API_KEY\n",
+		"shop: CARLOS_INFERENCE (minted by the console)\n",
+		"for a credential the console minted, run carlos store rotate --app <app> or carlos email rotate --app <app>\n" + approved + "\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	if out := run(t, "API_KEY"); strings.Contains(out, "CARLOS_INFERENCE") {
+		t.Fatalf("an app without the inference key got the inference line:\n%s", out)
+	}
+}
+
 func TestFleetsLsShowsSecretsKey(t *testing.T) {
 	fx := fskCLIFixture(t)
 	fx.setSecrets(t, fx.depPub, "API_KEY", "DB_PASSWORD")

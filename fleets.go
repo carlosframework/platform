@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -659,4 +660,20 @@ func printFleetKeyStale(fleet string, stale []fleetKeyStale) {
 		}
 	}
 	fmt.Fprintln(stdout, "set each secret again with carlos secrets set --app <app> <var>=<value>. for a credential the console minted, run carlos store rotate --app <app> or carlos email rotate --app <app>")
+	for _, a := range stale {
+		if slices.Contains(a.Minted, fleetKeyInferenceVar) || slices.Contains(a.Vars, fleetKeyInferenceVar) {
+			fmt.Fprintln(stdout, fleetKeyStaleInference)
+			break
+		}
+	}
 }
+
+// fleetKeyInferenceVar is the var carrying an app's inference key, which the
+// console files with its minted credentials. It cannot be sealed again, so
+// the fix is a disable and an enable: fleetKeyStaleInference, the approved
+// c.fleet_stale_key line (docs/superpowers/notes/inference-console-copy.md),
+// printed once after the fix line when any app lists it.
+const (
+	fleetKeyInferenceVar   = "CARLOS_INFERENCE"
+	fleetKeyStaleInference = "for CARLOS_INFERENCE, run carlos inference disable --app <app>, then carlos inference enable --app <app>; the app gets a new key"
+)

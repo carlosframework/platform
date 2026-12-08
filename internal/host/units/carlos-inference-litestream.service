@@ -1,0 +1,104 @@
+# The inference gateway's own replicator (platform inference design §5.1):
+# it ships /var/lib/carlos-inference/inference.db to the deployment
+# bucket's inference/ prefix. The box-wide carlos-litestream.service runs
+# as carlos and never sees this database.
+#
+# `carlos inference replicate` writes a one-database config into its
+# runtime directory and execs the box's litestream, but only once the
+# database is the one an operator confirmed on this box; until then it
+# waits and replicates nothing.
+#
+# It runs as carlos-inference with the gateway's isolation (see
+# carlos-inference.service): the same user and groups, the same emptied
+# /etc/carlos with only the credentials file bound back, the same unset
+# credentials, and IMDS reachable for the store's credentials. It also
+# hides the vendor key's directory and the gateway's control socket: it
+# needs neither.
+#
+# Stop order. Before=carlos-inference.service: systemd stops units in the
+# reverse of their start order, so one
+#   systemctl stop carlos-inference carlos-inference-litestream
+# stops the gateway first (drain, final settlements committed) and this
+# unit only after the gateway has exited. At start nothing waits on the
+# gateway; replicate waits for the confirmed database by itself.
+#
+# PartOf=carlos-inference.service: once replicate has exec'd litestream
+# nothing re-checks the gate, so a stop or restart of the gateway alone
+# stops or restarts this unit too (after the gateway, by the Before=
+# order), and replicate checks the gate again when it starts. The
+# gateway's Wants= starts this unit whenever the gateway starts.
+#
+# ExecStop runs `replicate -flush` before SIGTERM reaches litestream: it
+# restores the replica until the copy carries the database's marker and
+# its final write_seq, within 30 s, and a non-zero exit sets the unit's
+# Result. A restore procedure deletes nothing unless
+#   systemctl show -p Result --value carlos-inference-litestream
+# prints success. TimeoutStopSec=35 bounds the flush and, again,
+# litestream's own 30 s shutdown sync.
+#
+# ConditionPathExists matches the gateway's: a box without a vendor key
+# has no database to replicate.
+[Unit]
+Description=carlos inference replicator (inference.db to the deployment bucket)
+After=network-online.target
+Wants=network-online.target
+Before=carlos-inference.service
+PartOf=carlos-inference.service
+ConditionPathExists=/etc/carlos-inference/vendor-key
+
+[Service]
+EnvironmentFile=-/etc/carlos/host.env
+UnsetEnvironment=CARLOS_SECRETS_KEY CARLOS_RELEASE_KEY CARLOS_TUNNEL_TOKEN CARLOS_SERVICE_TOKEN CARLOS_SIDECAR_TOKEN CARLOS_DNSIMPLE_TOKEN CARLOS_ALERT_WEBHOOK CARLOS_ADMIN_TOKEN CARLOS_INSTANCE_KEY
+ExecStart=/opt/carlos/carlos inference replicate
+ExecStop=/opt/carlos/carlos inference replicate -flush
+# Warnings and errors only, as carlos-litestream.service (discussion #802).
+Environment=LOG_LEVEL=warn
+# Restart always, but back off: 2s, rising over five restarts to a minute,
+# the box-wide replicator's numbers (discussion #284).
+Restart=always
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
+TimeoutStopSec=35
+
+User=carlos-inference
+Group=carlos-inference
+SupplementaryGroups=carlos
+# The generated litestream config lives here, removed on every stop.
+RuntimeDirectory=carlos-inference-litestream
+RuntimeDirectoryMode=0700
+# litestream checkpoints the database it replicates, so it needs the
+# directory read-write.
+ReadWritePaths=/var/lib/carlos-inference
+TemporaryFileSystem=/etc/carlos:ro
+BindReadOnlyPaths=-/etc/carlos/credentials
+InaccessiblePaths=-/data -/run/carlos -/run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer -/run/carlos-pusher -/etc/carlos-pusher -/etc/carlos-inference -/run/carlos-inference
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# One database: half the box-wide replicator's default cap. GOMEMLIMIT
+# is three quarters of the cap; Go does not read the cgroup's limit.
+Environment=GOMEMLIMIT=192MiB
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

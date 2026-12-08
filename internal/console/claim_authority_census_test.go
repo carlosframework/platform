@@ -38,6 +38,20 @@ import (
 // the S3 client behind Config.StoreBuckets, which reads and sets store bucket
 // settings. Its only callers are the media and store uploads doors and the
 // media pass, and all of them refuse on a host-claim console.
+// authority.Open (internal/inference/authority) is not a store or database
+// open: it verifies the release-key signature over authority-object bytes
+// the caller already holds (inference spec §7.1) and returns the decoded
+// object. inferencePublishAttempt and inferenceRecoverRead hand it the one
+// object they read at control/inference/authority.json; it opens nothing
+// and adds no root or bucket-constructor authority. Both callers are off on
+// a host-claim console. TestInferencePublish* and TestInferenceRecover*
+// cover them.
+
+// claimVersionedReader (cmd/console/main.go) is serve's host-claim
+// versioned reader split out unchanged (plan 4 Task 4): nil off a
+// host-claim console, else lease.NewVersionedS3 over the data bucket and
+// the control bucket.
+
 // legalFoldLogo (oplegal.go) opens only the operator's uploaded letterhead
 // logo from the request's own multipart form and reads at most 200 KB + 1;
 // it is a multipart file, not a store, database or claim.

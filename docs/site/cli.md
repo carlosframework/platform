@@ -2805,6 +2805,179 @@ reads its configuration from `/etc/carlos/host.env`:
 ones it always refuses), `CARLOS_AWS_REGION`, `CARLOS_RELAY_MASTERS_PATH`,
 and the `CARLOS_RELAY_LIMIT_*` family.
 
+### carlos inference
+
+The inference gateway lets your apps call language models without a model
+provider key of their own. One platform box per deployment runs it as
+`carlos-inference.service`, with the replicator
+`carlos-inference-litestream.service` beside it. The inference guide
+explains how apps call it.
+
+```sh
+carlos inference enable -app shop
+carlos inference status -app shop
+carlos inference models
+carlos inference disable -app shop
+```
+
+`enable` gives an app a key for the gateway. The key is added to the app's
+config as `CARLOS_INFERENCE`. Each route picks it up when the platform
+restarts it with the new config. A hibernating route gets it when it wakes.
+`status -app` shows which routes are running with the current key. `status`
+shows the account's inference currency, balance, open grants, and credits
+the gateway has not applied. `models` lists the models the account can
+call, their prices per million tokens in that currency, and each model's
+default and maximum `max_completion_tokens`. `disable` retires the key. The
+gateway stops accepting it within about a minute when it can read the
+bucket; if it cannot, `disable` shows how long it may take. The
+[inference guide](inference.md) explains how an app calls the gateway.
+
+`enable`, `disable`, `models`, and `status` without `-app` require you to
+sign in with `carlos auth login`. App and service credentials cannot run
+them. `status -app` also accepts an admin credential.
+
+While inference is enabled for an app, you cannot rename it or move it to
+another account. Disable it and wait for `status` to show it disabled.
+Enabling it again gives the app a new key.
+
+If `status` prints `bundle drifted: run disable then enable`, the app's
+`CARLOS_INFERENCE` was changed outside the console, for example with
+`carlos secrets set`. The console keeps only a hash of the key, so it
+cannot restore the old key. Disable and enable the app to issue a new one.
+
+**Operator commands.** These require an address on
+`CARLOS_SYSTEM_OPERATORS`.
+
+```sh
+carlos inference alias set fast -vendor fast-vendor -model small-1 -input-cap 100000 -max-tokens 4096 -max-tokens-cap 16384
+carlos inference price set -alias fast -currency eur -input 0.15 -output 0.60
+carlos inference price set -alias fast -vendor -input 0.10 -output 0.40
+carlos inference credit -account k3x9a -amount 25 -note "first top-up"
+```
+
+`alias set` defines the model name apps can request and the vendor's model
+behind it. A reasoning model also needs `-reasoning`, `-efforts`, and
+`-reasoning-in-cap`. The last flag confirms that the vendor counts
+reasoning tokens inside `max_completion_tokens`. `price set` sets what an
+alias costs per million tokens in one currency. With `-vendor`, it records
+what the vendor charges you, in usd. An alias without a price in an
+account's currency is hidden from that account.
+
+`credit` adds an entry to an account's balance. A negative amount corrects
+an earlier entry. The first credit fixes the account's inference currency,
+which cannot change afterwards. By default, it uses the account's billing
+currency; `-currency` sets a different one. `credit` waits up to two
+minutes for the gateway to apply the entry and prints the new balance. If
+it prints `pending`, the credit is saved and the gateway will apply it
+later. To check again, run `carlos inference credit wait <id>` with the id
+printed on the first line of the original `credit` command.
+
+**After a console restore or move.** Run
+`carlos inference authority recover` after every restore of `console.db`
+and every console move. This step is required. If the console finds a newer
+list in the bucket than its database knows about, it publishes nothing,
+refuses `enable` and new credits, and `status` prints
+`console behind the bucket: run carlos inference authority recover`. The
+gateway keeps serving the last published list for at most an hour, then
+stops. Run `recover` even if the console does not look behind: an older
+replayed list can hide a restore.
+
+Without `-confirm`, `recover` shows its plan and changes nothing. The plan
+lists the app keys it will retire, the credits and account currencies it
+will import from the signed list in the bucket, and the aliases and prices
+it will sign as they stand. With `-confirm`, it retires every app key,
+imports those entries, and publishes. No key from before the restore will
+work again. Tell each listed app's owner to run
+`carlos inference enable -app <app>`. `recover` refuses without changing
+anything if an account's currency or a credit differs between the console
+and the signed list.
+
+```sh
+carlos inference restore confirm
+carlos inference restore confirm -accept 3f9a0c1d2e4b5a69
+```
+
+The two units run `serve` and `replicate`; you do not type those commands.
+The command you run is `restore confirm`, as root on the gateway box. The
+gateway starts with its database pending and serves nothing until you
+confirm it. This applies after the first start, any restore and any move.
+
+With no flag, the command prints the database facts beside the newest
+heartbeats and the credits in the signed authority object. It then prints
+the exact command to confirm the database. Use the printed fingerprint with
+`-accept` to confirm the facts you checked.
+
+On first start, the replica is empty, so the gateway creates an empty
+database. It is pending like any other database; confirm it once.
+
+**Restoring the database.** Use these steps for every restore, including a
+rollback on the same box or recovery after a loss:
+
+1. Stop both units with one command:
+   `systemctl stop carlos-inference carlos-inference-litestream`. The
+   gateway stops first and commits its final settlements. The replicator
+   then waits for the replica to hold the final write.
+2. Run `systemctl show -p Result --value carlos-inference-litestream`. It
+   must print `success`. If it prints anything else, delete nothing. Start
+   both units, fix the box's access to the deployment bucket, then return to
+   step 1.
+3. In `/var/lib/carlos-inference`, remove `inference.db`,
+   `inference.db-wal`, `inference.db-shm` and `inference.db.home`, then
+   start both units. The gateway restores the database from the replica.
+4. Run `carlos inference restore confirm`, check the facts, then run it
+   again with `-accept`.
+
+Removing `inference.db.home` marks the restored file as unconfirmed. If you
+put a copy in place by hand and keep that file, the gateway still detects
+the change, unless the copy was taken within 10 seconds before an unclean
+stop.
+
+**Moving the gateway to another box.**
+
+1. On the old box, take steps 1 and 2 above.
+2. On the old box, remove the database files as in step 3 and remove
+   `/etc/carlos-inference/vendor-key`. Remove both: the key alone does not
+   stop a second gateway from replicating.
+3. On the new box, stage the vendor key at
+   `/etc/carlos-inference/vendor-key` with mode 0640 and owner
+   `root:carlos-inference`. Then start both units. The gateway finds no
+   database and restores it from the replica.
+4. On the new box, run `carlos inference restore confirm`, check the facts,
+   then run it again with `-accept`.
+5. On the new box, add the registry route row that lets the edge reach the
+   gateway at `inference.<domain>`: address `127.0.0.1:8470`, kind
+   `service`, unit `carlos-inference.service`, hibernation off. Check that
+   the row is there before you move the `A` record.
+6. Set the console's `CONSOLE_INFERENCE_BOX` to the new box's label shown in
+   the printout, then move the `A` record for `inference.<domain>` to the
+   new box.
+
+Open grants move with the database. Task tokens keep working once the `A`
+record has moved.
+
+**A box with `CARLOS_DEPLOYMENT_DIR`.** The gateway needs a deployment
+bucket, so it does not run on a directory store.
+
+**Dev only: a fake model provider.** To run the gateway on a dev box
+without a real provider key, start the fake provider on a loopback address:
+
+```sh
+carlos inference fake-vendor -listen 127.0.0.1:9911
+```
+
+It answers every chat completion with the same short reply and its token
+usage, and never calls a real provider. Name it in the vendor key file
+with a plain `http://` URL, which the gateway accepts only for a loopback
+address:
+
+```json
+{"v": 1, "vendors": {"fake": {"base_url": "http://127.0.0.1:9911/v1", "key": "dev", "caps": {}}}}
+```
+
+Then point an alias at it with `-vendor fake`. The command refuses any
+address that is not a loopback IP, such as `0.0.0.0` or a hostname. Do not
+run it on a production box.
+
 ### carlos email
 
 Tenant email sending. `carlos email enable` is the whole path in one

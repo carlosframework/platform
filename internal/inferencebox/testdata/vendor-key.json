@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "vendors": {
+    "openai": {
+      "base_url": "https://api.openai.com/v1",
+      "key": "sk-fixture-not-a-real-key",
+      "caps": {
+        "developer_role": true,
+        "prompt_cache_key": true,
+        "prompt_cache_retention": true,
+        "store_false": true,
+        "reasoning_echo": ["reasoning_content", "reasoning_text"],
+        "max_tokens_field": "max_tokens"
+      }
+    }
+  }
+}

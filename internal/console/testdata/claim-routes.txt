@@ -488,6 +488,7 @@ worker StartExpiryPass
 worker StartGeoipJobs
 worker StartHostReports
 worker StartIncarnationMigrationPass
+worker StartInferencePublisher
 worker StartInfraPass
 worker StartLifetimeRecoveryPass
 worker StartLifetimesCutoverWatch

@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -63,6 +64,12 @@ const mailerUser = "carlos-mailer"
 // submission design, decision 2): its own uid, neither carlos nor
 // carlos-mailer, so the APNs key and grant file are readable by it alone.
 const pusherUser = "carlos-pusher"
+
+// inferenceUser is the inference gateway's static user (platform inference
+// design §5.1): its own uid, so the vendor key and the balances database
+// are readable and writable by it and by nothing that runs as carlos. Both
+// its units run as it.
+const inferenceUser = "carlos-inference"
 
 // tmpfilesConf keeps /run/carlos across reboots (/run is tmpfs). Owned by the
 // service user so the non-root units can bind their sockets there; group is
@@ -131,6 +138,17 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// the operator writes into it are the pusher's alone.
 	"d /run/carlos-pusher 0750 root " + serviceUser + " -\n" +
 	"d /etc/carlos-pusher 0750 root " + pusherUser + " -\n" +
+	// The inference gateway's key directory and database directory
+	// (platform inference design §5.1). The key directory is root's and
+	// group carlos-inference, which uid carlos cannot traverse, so the
+	// vendor key the operator writes into it (0640
+	// root:carlos-inference) is the gateway's alone. The database
+	// directory is the gateway's own, 0700, and not under /data, which
+	// bootstrap hands to carlos: a process that can write balances can
+	// spend the vendor key without reading it. `d` re-asserts both modes
+	// and owners on every boot and every apply.
+	"d /etc/carlos-inference 0750 root " + inferenceUser + " -\n" +
+	"d /var/lib/carlos-inference 0700 " + inferenceUser + " " + inferenceUser + " -\n" +
 	// The readiness probe's fixture (design §8.5, codex R11-1): a file
 	// root:carlos 0640 that an isolated instance must NOT be able to read.
 	// Written here, not by the control service, whose ProtectSystem=strict
@@ -146,9 +164,12 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 // /etc/carlos-pusher lines name their groups, and a tmpfiles line whose
 // group does not resolve is dropped, so a box whose confs arrive by a
 // staged-tree refresh (no live useradd) gets the users from here, before
-// systemd-tmpfiles-setup runs.
+// systemd-tmpfiles-setup runs. The inference gateway's user follows for
+// the same reason: tmpfiles' /etc/carlos-inference and
+// /var/lib/carlos-inference lines name it.
 const sysusersConf = "u " + mailerUser + " - \"CARLOS mailer\" - /usr/sbin/nologin\n" +
 	"u " + pusherUser + " - \"CARLOS pusher\" - /usr/sbin/nologin\n" +
+	"u " + inferenceUser + " - \"CARLOS inference gateway\" - /usr/sbin/nologin\n" +
 	"g " + socketsGroup + " -\n"
 
 // journaldConfName is the journald drop-in every box gets (discussion #111).
@@ -201,11 +222,25 @@ const journaldConf = "# Written by carlos bootstrap (discussion #111). Do not ed
 // one. carlos-relay.service (relay spec §3) is
 // enabled AND started fleet-wide, unlike the edge: its
 // ConditionPathExists=/etc/carlos/relay-masters makes the start a no-op on
-// every box the operator has not armed with a region master.
+// every box the operator has not armed with a region master. The inference
+// gateway and its replicator (platform inference design §5.1) are the same
+// shape: enabled and started everywhere, a no-op on every box without
+// /etc/carlos-inference/vendor-key.
 //
-// relayUnitName is spelled once because two places must agree on it: this
-// list and the systemctl plan's start set.
-const relayUnitName = "carlos-relay.service"
+// relayUnitName and the inference unit names are spelled once because two
+// places must agree on them: this list and the systemctl plan's start set.
+const (
+	relayUnitName               = "carlos-relay.service"
+	inferenceUnitName           = "carlos-inference.service"
+	inferenceReplicatorUnitName = "carlos-inference-litestream.service"
+)
+
+// conditionArmed are the services armedUnits starts by name. Each carries a
+// ConditionPathExists, so on a box the operator has not armed the start is
+// a skipped condition, not a failure and not a running process
+// (TestArmedServicesCarryACondition). Every other service stays
+// start-by-hand.
+var conditionArmed = []string{relayUnitName, inferenceUnitName, inferenceReplicatorUnitName}
 
 var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
 	"carlos-system-update.path", "carlos-system-recover.service",
@@ -228,7 +263,10 @@ var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.
 	ingressDrainUnit,
 	// The nightly restore drill (member backups slice 2a, D4). The timer,
 	// not the oneshot: armedUnits starts it, and it starts the service.
-	"carlos-hibernate-verify.timer"}
+	"carlos-hibernate-verify.timer",
+	// The inference gateway and its replicator (platform inference design
+	// §5.1), started by name (conditionArmed).
+	inferenceUnitName, inferenceReplicatorUnitName}
 
 // ingressDrainUnit runs the ingress drain in its stop, before every tenant
 // unit's stop and the edge's (W6 spec §5.2).
@@ -274,14 +312,15 @@ func currentBootstrapPlan() bootstrapPlan {
 }
 
 // armedUnits is the "and start these too" rule in one place: the unit types
-// whose enable-without-start is a silent no-op until the next boot, plus
-// carlos-relay.service, whose ConditionPathExists makes starting it safe on a
-// box with no region master. See systemctlPlan for the long version.
+// whose enable-without-start is a silent no-op until the next boot, plus the
+// named conditionArmed services, whose ConditionPathExists makes starting
+// them safe on a box the operator has not armed. A service is armed by name,
+// never by suffix. See systemctlPlan for the long version.
 func armedUnits(units []string) []string {
 	var armed []string
 	for _, u := range units {
 		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") ||
-			strings.HasSuffix(u, ".socket") || strings.HasSuffix(u, ".mount") || u == relayUnitName {
+			strings.HasSuffix(u, ".socket") || strings.HasSuffix(u, ".mount") || slices.Contains(conditionArmed, u) {
 			armed = append(armed, u)
 		}
 	}
@@ -316,7 +355,8 @@ func armedUnits(units []string) []string {
 // has not armed with a region master the start is a no-op systemd records as
 // a failed condition, not a failure — which is what makes starting it safe
 // fleet-wide. On a box that IS armed, starting it here is what saves a
-// reboot.
+// reboot. The inference gateway and its replicator are exceptions for the
+// same reason, on /etc/carlos-inference/vendor-key (conditionArmed).
 //
 // Socket and mount units are armed the same way (isolated-exec design
 // §8.6, codex R1-14): an enabled-but-unstarted socket is a control channel
@@ -561,6 +601,10 @@ func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) e
 		// Per-app env files for carlos-app@ tenants (systemd reads them as
 		// root before dropping to the unit's DynamicUser, so 0600 root works).
 		{filepath.Join(root, "etc", "carlos", "apps"), 0o755},
+		// The inference gateway's key and database directories (see
+		// tmpfilesConf for the owners), so a staging root has them too.
+		{filepath.Join(root, "etc", "carlos-inference"), 0o750},
+		{filepath.Join(root, "var", "lib", "carlos-inference"), 0o700},
 		{unitDir, 0o755},
 		// The journal cap's drop-in dir. systemd creates it on demand for a
 		// hand-placed file, but nothing creates it on a fresh box, and the
@@ -813,6 +857,7 @@ func privilegedPlan(consumers []string) [][]string {
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", serviceUser},
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", mailerUser},
 		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", pusherUser},
+		{"useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", inferenceUser},
 		{"groupadd", "--system", socketsGroup},
 		{"chown", "-R", serviceUser + ":" + serviceUser, "/data"},
 		{"chown", "-R", serviceUser + ":" + socketsGroup, "/run/carlos"},

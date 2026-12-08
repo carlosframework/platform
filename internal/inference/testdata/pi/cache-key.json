@@ -1,0 +1,23 @@
+{
+  "model": "fast",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a coding assistant. Answer briefly."
+    },
+    {
+      "role": "user",
+      "content": "What does a.txt say?"
+    }
+  ],
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 4096,
+  "prompt_cache_key": "session-1",
+  "prompt_cache_retention": "24h",
+  "metadata": {},
+  "user": "u1"
+}

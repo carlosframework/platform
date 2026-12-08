@@ -163,6 +163,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -188,6 +189,7 @@ import (
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/identity"
+	"github.com/carlosframework/platform/internal/inference/authority"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
@@ -568,22 +570,9 @@ func serve() {
 	rel := openStore(rec)
 	consoleMail, ensureConsoleMail := consoleMailer(mailDep, rel, mailProvisioner, dnsWriter, mail.NewSESEmailSender, hostClaim)
 	dbBucket, dbRegion, dbPrefix, placement := dbDoorWiring()
-	var dbVersions lease.VersionedStore
-	if hostClaim {
-		buckets := map[string]string{}
-		if dbBucket != "" {
-			buckets[dbBucket] = dbRegion
-		}
-		if controlBucket := strings.TrimSpace(os.Getenv("CARLOS_DEPLOYMENT_BUCKET")); controlBucket != "" {
-			// Match release.NewS3Store's AWS region/default-config resolution.
-			if _, known := buckets[controlBucket]; !known {
-				buckets[controlBucket] = strings.TrimSpace(os.Getenv("AWS_REGION"))
-			}
-		}
-		dbVersions, err = lease.NewVersionedS3(context.Background(), buckets)
-		if err != nil {
-			log.Fatalf("console: versioned database reader: %v", err)
-		}
+	dbVersions, err := claimVersionedReader(hostClaim, dbBucket, dbRegion, os.Getenv)
+	if err != nil {
+		log.Fatalf("console: versioned database reader: %v", err)
 	}
 	// The seed doors write seeds/ at the root of the same data bucket the db
 	// door reads and the box's activator writes (seeded-instances spec §3.1).
@@ -780,6 +769,9 @@ func serve() {
 	// The instance usage switch (CONSOLE_INSTANCE_USAGE, off by default):
 	// the usage read and the usage role's mint (applyInstanceUsageSwitch).
 	applyInstanceUsageSwitch(&cfg, os.Getenv)
+	// The inference gateway's origin and box (applyInferenceConfig); an
+	// invalid value is logged and left unset, so inference stays off.
+	applyInferenceConfig(&cfg, os.Getenv)
 	// The single-tenant declaration (CARLOS_DEPLOYMENT_SINGLE_TENANT, rootfs
 	// spec §5.7). A value the boxes would read differently stops the console
 	// here rather than let it allow creates every box refuses.
@@ -1012,6 +1004,11 @@ func serve() {
 	// expiry, once at startup and then every 12 hours. Inert without a
 	// signing key or a deployment bucket.
 	startClaimWorker("StartDoorKeyResign")
+	// The inference publisher (internal/console/inference_publish.go): signs
+	// the authority object from the console tables on change and every 15
+	// minutes, under the policy writer lease. Off on a host-claim console
+	// and without CONSOLE_INFERENCE_URL, CONSOLE_INFERENCE_BOX or a key.
+	startClaimWorker("StartInferencePublisher")
 	// The fleet-address report (internal/console/egressfleet.go, #328):
 	// re-checks every live egress allow against the boxes' published
 	// addresses on an edges change and the 30-minute backstop, and alerts.
@@ -2356,6 +2353,67 @@ func startHostsCheck(work *workers, srv *console.Server) {
 // anything else, unset included, is off.
 func applyInstanceUsageSwitch(cfg *console.Config, getenv func(string) string) {
 	cfg.InstanceUsage = getenv("CONSOLE_INSTANCE_USAGE") == "true"
+}
+
+// claimVersionedReader is a host-claim console's versioned reader over the
+// data bucket and the deployment's control bucket; nil on any other
+// console. The control bucket's region matches release.NewS3Store's
+// AWS region/default-config resolution.
+func claimVersionedReader(hostClaim bool, dbBucket, dbRegion string, getenv func(string) string) (lease.VersionedStore, error) {
+	if !hostClaim {
+		return nil, nil
+	}
+	buckets := map[string]string{}
+	if dbBucket != "" {
+		buckets[dbBucket] = dbRegion
+	}
+	if controlBucket := strings.TrimSpace(getenv("CARLOS_DEPLOYMENT_BUCKET")); controlBucket != "" {
+		if _, known := buckets[controlBucket]; !known {
+			buckets[controlBucket] = strings.TrimSpace(getenv("AWS_REGION"))
+		}
+	}
+	return lease.NewVersionedS3(context.Background(), buckets)
+}
+
+// applyInferenceConfig reads the inference gateway's settings (plan 4,
+// spec §5.2). CONSOLE_INFERENCE_URL must be an https origin, https://host
+// with an optional :443, an empty or "/" path and no query, fragment or
+// userinfo; it is stored with no trailing slash (preflight F17), since the
+// console delivers it plus "/v1". CONSOLE_INFERENCE_BOX must be a box label
+// authority.Sign accepts (preflight F6). Anything else is logged and left
+// unset, so inference stays off rather than publishing what no gateway
+// reads.
+func applyInferenceConfig(cfg *console.Config, getenv func(string) string) {
+	if v := getenv("CONSOLE_INFERENCE_URL"); v != "" {
+		if origin, ok := inferenceOrigin(v); ok {
+			cfg.InferenceURL = origin
+		} else {
+			log.Printf(console.InferenceBadURLLog, v)
+		}
+	}
+	if v := getenv("CONSOLE_INFERENCE_BOX"); v != "" {
+		if authority.ValidBoxLabel(v) {
+			cfg.InferenceBox = v
+		} else {
+			log.Printf(console.InferenceBadBoxLog, v)
+		}
+	}
+}
+
+// inferenceOrigin is raw as "https://host[:443]", or false.
+func inferenceOrigin(raw string) (string, bool) {
+	if strings.ContainsAny(raw, "?# \t\n") {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Hostname() == "" ||
+		(u.Path != "" && u.Path != "/") || u.RawPath != "" {
+		return "", false
+	}
+	if p := u.Port(); (p != "" && p != "443") || strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	return "https://" + u.Host, true
 }
 
 // singleTenantEnv is the operator's one-customer declaration (rootfs apps

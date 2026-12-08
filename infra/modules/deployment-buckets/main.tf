@@ -30,7 +30,9 @@ resource "aws_s3_bucket_versioning" "deployment" {
 # version, because MaxMind's GeoLite EULA requires destroying superseded
 # editions. Forwarded db reads (db region forward spec §5.7, J4): every
 # object under db-reads/ expires. Media conversion results (video conversion
-# spec §11 A8): every object under media-results/ expires. Each rule is
+# spec §11 A8): every object under media-results/ expires. The inference
+# replica (inference spec §5.1): noncurrent versions under inference/
+# expire; its current objects never do. Each rule is
 # scoped to its own prefix; nothing else in this bucket expires. This is the
 # bucket's only lifecycle configuration: S3 replaces the whole configuration
 # on every write, so a rule for this bucket joins this resource and never
@@ -120,6 +122,38 @@ resource "aws_s3_bucket_lifecycle_configuration" "deployment" {
     status = "Enabled"
     filter {
       prefix = "media-results/"
+    }
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
+
+  # The inference gateway's litestream replica (inference spec §5.1, plan 3
+  # Task 8): litestream rewrites and compacts its files under inference/
+  # constantly, so in this versioned bucket every replaced file would live
+  # on as a noncurrent version forever, as the data buckets' did (#336). A
+  # noncurrent version expires 7 days after it is replaced, the data
+  # buckets' restore window; abandoned multipart uploads and expired delete
+  # markers go too. Current objects never expire: they are the replica.
+  rule {
+    id     = "inference-replica-noncurrent"
+    status = "Enabled"
+    filter {
+      prefix = "inference/"
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 7
+    }
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+
+  rule {
+    id     = "inference-replica-delete-markers"
+    status = "Enabled"
+    filter {
+      prefix = "inference/"
     }
     expiration {
       expired_object_delete_marker = true

@@ -42,27 +42,27 @@ SystemCallFilter=~@module @reboot @swap @raw-io @clock @cpu-emulation @obsolete 
 SystemCallErrorNumber=ENOSYS
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_SYS_ADMIN CAP_SETFCAP
 IPAddressDeny=any
-InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/shadow -/etc/gshadow -/etc/ssh
+InaccessiblePaths=/etc/carlos -/etc/carlos-mailer -/etc/carlos-inference -/etc/shadow -/etc/gshadow -/etc/ssh
 TemporaryFileSystem=/data:ro /opt:ro /run:ro /var:ro
 
-# /run/systemd/system/carlos-demo-build-gvisor@2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1.service.d/50-job.conf
+# /run/systemd/system/carlos-demo-build-gvisor@d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1.service.d/50-job.conf
 [Unit]
-BindsTo=var-lib-carlos\x2ddemo\x2dbuilds-K\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work.mount var-lib-carlos\x2ddemo\x2dbuilds-K\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work-cache.mount carlos-instance-control.service
-After=var-lib-carlos\x2ddemo\x2dbuilds-K\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work.mount var-lib-carlos\x2ddemo\x2dbuilds-K\x2dr59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8-1-work-cache.mount carlos-instance-control.service
+BindsTo=var-lib-carlos\x2ddemo\x2dbuilds-16LlxSveoAAq0ekOmstkBMzmAn\x2dUiNwpP8h1d8qgeUY-1-work.mount var-lib-carlos\x2ddemo\x2dbuilds-16LlxSveoAAq0ekOmstkBMzmAn\x2dUiNwpP8h1d8qgeUY-1-work-cache.mount carlos-instance-control.service
+After=var-lib-carlos\x2ddemo\x2dbuilds-16LlxSveoAAq0ekOmstkBMzmAn\x2dUiNwpP8h1d8qgeUY-1-work.mount var-lib-carlos\x2ddemo\x2dbuilds-16LlxSveoAAq0ekOmstkBMzmAn\x2dUiNwpP8h1d8qgeUY-1-work-cache.mount carlos-instance-control.service
 [Service]
 StandardOutput=journal
 StandardError=journal
-OpenFile=/var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/diagnostics::append
-BindPaths=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/out /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/tmp /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/home /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/cache
-BindReadOnlyPaths=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00 /run/carlos-control/oci/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 /var/lib/carlos/oci-rootfs/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 /opt/carlos/demo-toolchain /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/src
-ReadWritePaths=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/out /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/tmp /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/home /var/lib/carlos-demo-builds/K-r59jxEwCu5E1C_OZzypLbgbnuhakljV41yGig3l_8/1/work/cache
+OpenFile=/var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/diagnostics::append
+BindPaths=/run/carlos-runsc/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/out /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/tmp /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/home /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/cache
+BindReadOnlyPaths=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00 /run/carlos-control/oci/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 /var/lib/carlos/oci-rootfs/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 /opt/carlos/demo-toolchain /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/src
+ReadWritePaths=/run/carlos-runsc/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/out /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/tmp /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/home /var/lib/carlos-demo-builds/16LlxSveoAAq0ekOmstkBMzmAn-UiNwpP8h1d8qgeUY/1/work/cache
 ExecCondition=
 ExecStartPre=
-ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 delete -force build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1
+ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 delete -force build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1
 ExecStart=
-ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1
+ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 --ignore-cgroups --network=none --host-uds=create --overlay2=none --platform=systrap --directfs=true run --pass-fd=3:1,3:2 --bundle /run/carlos-control/oci/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1
 ExecStartPost=
 ExecReload=
 ExecStop=
 ExecStopPost=
-ExecStopPost=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1 delete -force build-2beaf9f63c44c02bb91350bf399cf2a4b6e06e7ba16a4963578d721a283797ff_1
+ExecStopPost=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc/build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1 delete -force build-d7a2e5c52bdea0002ad1e90e9acb6404cce6027f9488dc293fc87577caa07946_1

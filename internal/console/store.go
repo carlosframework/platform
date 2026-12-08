@@ -761,6 +761,10 @@ func (s *Store) migrateFeatures() error {
 		s.migratePlanSeats,
 		// Plans 6a's billing state (billingstore.go), for the same reason.
 		s.migrateBilling,
+		// Platform inference's six tables (inference_store.go), for the same
+		// reason. After billing: the first credit's default currency is the
+		// billing one, read, never written (spec §8.1).
+		s.migrateInference,
 		// The operator pages' column and indexes (opstore.go), for the same reason.
 		s.migrateOperatorPages,
 		// Managed fleet reservations are separate from app and billing state.
@@ -2023,6 +2027,11 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 		// A linked app's row goes only by unlink (deleteLinkedAppRow): the
 		// caller unlinks first, and linkSyncPass finishes any it could not.
 		`DELETE FROM apps WHERE account_id = ? AND linked_link_id = ''`,
+		// The account's inference identities end with it (plan 4 Task 2),
+		// a linked app's included: its account is gone, so nothing of it
+		// may be signed again. Its inference credits and currency stay as
+		// money history (spec §7).
+		`DELETE FROM inference_apps WHERE account_id = ?`,
 	} {
 		if _, err := tx.Exec(stmt, accountID); err != nil {
 			return err
@@ -2446,9 +2455,9 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 
 // forgetAppTx removes, inside tx, everything keyed by app's name in
 // accountID that must not outlive its row: the mail state, the per-app
-// alert settings, the app's credentials, its door keys and its lapse
-// items. PurgeAppRow and deleteLinkedAppRow call it once their DELETE of
-// the row took effect.
+// alert settings, the app's credentials, its door keys, its lapse items
+// and its inference identity. PurgeAppRow and deleteLinkedAppRow call it
+// once their DELETE of the row took effect.
 func forgetAppTx(ctx context.Context, tx *sql.Tx, accountID int64, app string) error {
 	// The name is free from here, so nothing keyed by it may outlive the
 	// row (mailevents.go): a later app of the same name starts clean.
@@ -2483,6 +2492,11 @@ func forgetAppTx(ctx context.Context, tx *sql.Tx, accountID int64, app string) e
 	// Plans 4d: the app's lapse bookkeeping goes with its identity
 	// (Astra finding 6); nothing could admit a delete of it later.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
+		return err
+	}
+	// Plan 4 Task 2: the app's inference identity ends with its row, so a
+	// later app of this name starts with none (inference_identity.go).
+	if _, err := tx.ExecContext(ctx, `DELETE FROM inference_apps WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
 		return err
 	}
 	// The row's lifetime ended with it: its interactive policy and live
@@ -2790,6 +2804,13 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 	if err := tx.QueryRow(`SELECT created_at FROM apps WHERE app = ? AND account_id = ?`, app, from).Scan(&createdAt); err != nil {
 		return err
 	}
+	// An app's inference key is bound to its account: no move while the
+	// identity is held (plan 4 Task 2), a trashed row's included.
+	if held, err := inferenceIdentityHeldTx(context.Background(), tx, from, app); err != nil {
+		return err
+	} else if held {
+		return errInferenceEnabled
+	}
 	// The app's live passkey approvals were asked in the source account:
 	// the move cancels them (spec §6.1). The row keeps its lifetime, so its
 	// interactive policy follows with no copy. MoveApp takes no context to
@@ -2860,6 +2881,8 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 //     OR kind='service'. A purged app's tokens outlive its row, and a
 //     credential that suddenly binds to a NEW app is authority nobody
 //     minted.
+//   - The app's inference identity must not be held
+//     (inferenceIdentityHeldTx): its key is bound to the name.
 //
 // What follows the app: its audit rows — but only those written since THIS
 // app's row was created, because a purged predecessor of the same name left
@@ -2930,6 +2953,13 @@ func (s *Store) renameAppIn(accountID int64, from, to string, undo bool) error {
 	}
 	if staleTokens > 0 {
 		return fmt.Errorf("console: %q still has app credentials from a previous app of that name — revoke them first", to)
+	}
+	// An app's inference key is bound to its name: no rename, and no undo
+	// of one, while the identity is held (plan 4 Task 2).
+	if held, err := inferenceIdentityHeldTx(context.Background(), tx, accountID, from); err != nil {
+		return err
+	} else if held {
+		return errInferenceEnabled
 	}
 	// The app's live passkey approvals name it by its old name: the rename
 	// cancels them (spec §6.1). The row keeps its lifetime, so its

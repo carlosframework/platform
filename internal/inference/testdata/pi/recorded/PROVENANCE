@@ -1,0 +1,93 @@
+Recorded 2026-12-01 from a pinned Pi, configured as spec §2.2 publishes.
+These are §17's conformance evidence (G4). Keep them byte for byte: a body
+that stops parsing is a finding against §2.2, never something to edit. A Pi
+version bump re-records them.
+
+Package
+  @earendil-works/pi-coding-agent@1.7.0 (the CLI of github.com/earendil-works/pi,
+  release tag v1.7.0, 2026-11-27; package.json read at that tag)
+  resolved   https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.7.0.tgz
+  integrity  sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==
+  with @earendil-works/pi-ai@1.7.0 (the openai-completions provider)
+  integrity  sha512-iKryMlUYniwWbU7YU0uS7W0+cGd9c6oJ6PzRLOn8j4+1njG4c+BQq1cNawctx/npDqGeOx8ME7Gkgl6K6arPuw==
+  run on Node v24.19.0, linux/amd64
+
+Install (a scratch directory, deleted afterwards; never global)
+  npm install --prefix "$(mktemp -d "$TMPDIR/pi-rec.XXXXXX")" @earendil-works/pi-coding-agent@1.7.0
+
+Record
+  CARLOS_PI_RECORD_DIR=<empty dir> \
+  CARLOS_PI_CLI=<scratch>/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js \
+  go test ./internal/inference -run '^TestRecordPi$' -count=1 -v
+
+  TestRecordPi (pirecord_test.go) serves on 127.0.0.1:0, saves each body
+  verbatim as <n>.json, reads no header (the bearer is never seen or
+  logged), and answers with a scripted stream ending in a usage chunk:
+  text; a `read` tool call of a.txt, then text after the tool result;
+  reasoning_content, then text. It runs Pi with node, in a scratch working
+  directory holding a.txt, with only PATH, HOME=<scratch>/home,
+  PI_CODING_AGENT_DIR=<scratch>/agent, PI_OFFLINE=1 and TERM=dumb in the
+  environment, and these arguments after the common ones
+
+    --print --offline --no-context-files --no-skills --no-extensions
+    --no-mcp --no-prompt-templates --no-themes
+
+  1. plain           --no-session --model carlos/fast --no-tools "Say hello."
+  2. tools-request   --no-session --model carlos/fast --tools read "What does a.txt say?"
+  3. tools-result    (the same run, after Pi ran the read)
+  4. reasoning       --model carlos/think --thinking medium --no-tools "What is 2+2?"
+  5. reasoning-echo  --continue --model carlos/think --thinking medium --no-tools "And doubled?"
+
+  <n>.json was copied to the name above, then neutralised (below).
+
+Neutralised paths
+  Pi's default system prompt puts two local paths into every body: the npm
+  install's docs and examples, and the working directory. Both were
+  scratch directories under the recording user's home, so their prefixes
+  were replaced with one fixed neutral path, /home/user/pi-rec, the same in
+  every body:
+
+    sed -i \
+      -e 's#/home/<user>/\.cache/tmp/pi-rec\.bXjFQJ#/home/user/pi-rec#g' \
+      -e 's#/home/<user>/\.cache/tmp/claude-1001/TestRecordPi140580176/001#/home/user/pi-rec#g' \
+      plain.json tools-request.json tools-result.json reasoning.json reasoning-echo.json
+
+  (<user> stands for the recording account's name, kept out of the tree.)
+  So the install appears as /home/user/pi-rec/node_modules/... and the
+  working directory as /home/user/pi-rec/work. Only those two prefixes
+  changed: applying the same sed to the bodies as recorded reproduces these
+  files exactly. Otherwise the bodies are byte for byte what Pi sent (no
+  trailing newline, field order and spacing as sent). sha256 now:
+  56e5c21d6b0a68c9667b83e5ef059e5e27d2c85e40399987cb7d5b611dbafaad  plain.json
+  d214d57682f31e991fbab4b8f5e78ee77cbc88f2b4a089825823193690618848  tools-request.json
+  f36bb3f29f5b5263dc9ffb49fb820ae92f57b518119578ddb3d51f861b058f1f  tools-result.json
+  e9b785b799aa3524f649c0e8ce85a2fea5a444de0c7a161742af1afd5f8a1acb  reasoning.json
+  186e58417e9196d217af8528f3b7ea5308bd921f62ed343e1a663e977d987252  reasoning-echo.json
+
+  A re-recording applies the same replacement to its own scratch prefixes.
+
+models.json (<agent-dir>/models.json; the port was the recorder's)
+{
+  "providers": {
+    "carlos": {
+      "baseUrl": "http://127.0.0.1:32965/v1",
+      "api": "openai-completions",
+      "apiKey": "recorder",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_completion_tokens",
+        "thinkingFormat": "openai"
+      },
+      "models": [
+        {"id": "fast", "input": ["text"], "compat": {"supportsReasoningEffort": false}},
+        {"id": "think", "reasoning": true, "input": ["text"], "compat": {"supportsReasoningEffort": true}}
+      ]
+    }
+  }
+}
+
+What Pi 1.7.0 sent that §2.2 did not say
+  max_completion_tokens is 16384 in every body: Pi's default maxTokens,
+  because §2.2's block sets none. An alias whose cap is below 16384 refuses
+  every Pi request with a 400 on max_completion_tokens. TestPiConformance's
+  aliases cap at 16384 to take it.

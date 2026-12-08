@@ -1274,6 +1274,33 @@ var routeDecls = []routeDecl{
 	// rather than over any one tenant's app. apiRelayOperator is its whole
 	// gate.
 	{Pattern: "POST /api/cli/relay/rotate", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIRelayRotate},
+	// The inference operator doors (apiinference_ops.go, inference plan 4
+	// Task 6): credits, the credit wait, aliases and prices. Deployment-wide
+	// money and model settings, so the zero Set: no credential reaches them,
+	// and apiInferenceOperator admits only a person on
+	// CARLOS_SYSTEM_OPERATORS. Off on a host-claim console (R16): the claim
+	// boundary does not classify the signed authority object they publish.
+	{Pattern: "POST /api/cli/system/inference/credits", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceCredit},
+	{Pattern: "GET /api/cli/system/inference/credits/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceCreditGet},
+	{Pattern: "PUT /api/cli/system/inference/aliases/{name}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceAliasSet},
+	{Pattern: "PUT /api/cli/system/inference/prices/{alias}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferencePriceSet},
+	// carlos inference authority recover (inference plan 4 Task 7, spec
+	// §6.3): retires every app key and re-signs the authority object past
+	// the bucket's revision after a console.db restore or move. The same
+	// operator wall and host-claim gate as the doors above.
+	{Pattern: "POST /api/cli/system/inference/authority/recover", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceRecover},
+	// The inference customer doors (apiinference.go, inference plan 4 Task
+	// 8). enable and disable mint and retire a key that spends the
+	// account's money, so they are person-only (R5), unlike the relay's
+	// Allow(Admin): the zero Set, and apiInferencePerson inside. Account
+	// status and models read the caller's own account's money, person-only
+	// too. App status keeps the relay's Allow(Admin) (decision 1). Off on a
+	// host-claim console (R16), as the operator doors above.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/inference/enable", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceEnable},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/inference/disable", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceDisable},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/inference", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIInferenceAppStatus},
+	{Pattern: "GET /api/cli/accounts/{account}/inference", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceAccountStatus},
+	{Pattern: "GET /api/cli/accounts/{account}/inference/models", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceModels},
 	// `carlos system` (apisystemupdate.go and apisystem.go, spec §5) — the
 	// deployment-wide doors. No {account} segment, so no service credential
 	// can be scoped to them at all. Two families sit here: the operator's

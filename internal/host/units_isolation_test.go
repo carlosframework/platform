@@ -395,7 +395,8 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 		u := readUnit(t, name)
 		// The audit is of uid carlos's units: User=carlos as a whole line.
 		// carlos-mailer.service runs as its own uid, which a tenant does
-		// not share, and its state directory is that uid's alone (0700).
+		// not share, and its state directory is that uid's alone (0700);
+		// so do the inference units (TestNoCarlosUnitReachesInferencePaths).
 		if !slices.Contains(strings.Split(u, "\n"), "User=carlos") {
 			continue
 		}
@@ -423,8 +424,12 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 			t.Errorf("%s delegates a cgroup subtree and the template leaves cgroupfs writable", name)
 		}
 	}
-	// Credential inputs a carlos-group process reads (the second table).
-	for _, cred := range []string{"/etc/carlos/relay-masters", "/etc/carlos-mailer/keys", "/etc/carlos-pusher/apns.conf", "/etc/carlos-pusher/AuthKey_NS36T57NS4.p8"} {
+	// Credential inputs a carlos-group process reads (the second table),
+	// and the inference gateway's key and database: whoever writes the
+	// balances spends the vendor money without reading the key (platform
+	// inference design §5.1).
+	for _, cred := range []string{"/etc/carlos/relay-masters", "/etc/carlos-mailer/keys", "/etc/carlos-pusher/apns.conf", "/etc/carlos-pusher/AuthKey_NS36T57NS4.p8",
+		"/etc/carlos-inference/vendor-key", "/var/lib/carlos-inference/inference.db"} {
 		if !hidden(cred) {
 			t.Errorf("credential input %s is not hidden from tenants", cred)
 		}
@@ -657,19 +662,26 @@ func TestLitestreamUnitLogsWarningsOnly(t *testing.T) {
 	}
 }
 
-// The box-local mailer's socket and key directories (platform mail
-// submission design §5, decision 3) are hidden from every unit that hides
-// the root control channel: the set of units hiding /run/carlos-control on
-// an active line is derived, never listed, so a new
-// tenant template that hides one and forgets the other fails here. A
-// mailer entry named on InaccessiblePaths= is "-"-prefixed: a box that has not yet run tmpfiles has neither
-// directory, and a missing non-optional target fails the unit's start,
-// which would fail every instance start on the fleet.
+// The paths of the services that run as their own uid are hidden from
+// every unit that hides the root control channel: the box-local mailer's
+// socket and key directories (platform mail submission design §5,
+// decision 3), and the inference gateway's key directory, database
+// directory and control-socket directory (platform inference design
+// §5.1). The set of units hiding /run/carlos-control on an active line is
+// derived, never listed, so a new tenant template that hides one and
+// forgets another fails here. An own-uid entry named on
+// InaccessiblePaths= is "-"-prefixed: a box that has not yet run tmpfiles
+// has none of these directories, and a missing non-optional target fails
+// the unit's start, which would fail every instance start on the fleet.
 //
 // Two renderings that are not unit files carry the control channel too:
 // the claim-bound template (dormant with claims) and the demo boxes'
 // drop-in, which resets InaccessiblePaths= on carlos-instance@ and
-// carlos-instance-gen@ and so would otherwise drop the mailer entries.
+// carlos-instance-gen@ and so would otherwise drop the own-uid entries.
+//
+// The inference units hide the control channel too, so they are carriers;
+// ownUIDOwners classes them, so each must see its own paths and hide the
+// rest.
 //
 // A unit may hide a path by naming it on InaccessiblePaths= or by emptying
 // an ancestor (the gVisor units' TemporaryFileSystem=/run:ro, F4 round 2,
@@ -677,8 +689,8 @@ func TestLitestreamUnitLogsWarningsOnly(t *testing.T) {
 // while nothing binds the path back, so no Bind*Paths= of a unit that
 // hides the control channel, and no bind the gVisor units' shared view
 // contract (execsandbox.GVisorView) renders, may reach the control
-// channel or the mailer's paths (TestGVisorViewBindsNoHiddenPath).
-func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
+// channel or an own-uid path (TestGVisorViewBindsNoHiddenPath).
+func TestOwnUIDPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 	names, err := unitNames()
 	if err != nil {
 		t.Fatal(err)
@@ -690,7 +702,7 @@ func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 	names = append(names, "claimBoundTemplate", "demo_units/demo.conf")
 	var carrying []string
 	for _, name := range names {
-		carries, problems := mailerHideProblems(bodies[name])
+		carries, problems := ownUIDHideProblems(bodies[name], ownUIDOwners[name])
 		if carries {
 			carrying = append(carrying, name)
 		}
@@ -698,34 +710,70 @@ func TestMailerPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 			t.Errorf("%s: %s", name, p)
 		}
 	}
-	// The nine templates the plan names, at least: a derivation that found
-	// none would pass vacuously.
-	for _, want := range []string{"carlos-instance@.service", "carlos-instance-cmd@.service", "carlos-instance-gen@.service",
-		"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-tty@.service",
-		"carlos-instance-probe.service", "carlos-dbread@.service", "carlos-demo-build@.service",
-		"claimBoundTemplate", "demo_units/demo.conf",
-		"carlos-instance-gvisor@.service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service"} {
+	// The fourteen tenant carriers, at least: a derivation that found none
+	// would pass vacuously.
+	for _, want := range tenantCarriers {
 		if !slices.Contains(carrying, want) {
 			t.Errorf("%s does not hide /run/carlos-control on an active line", want)
 		}
 	}
-	// And no unit names the mailer's paths without the control channel's.
+	// And no unit names an own-uid path without the control channel's.
 	for _, name := range names {
 		for _, line := range strings.Split(bodies[name], "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "InaccessiblePaths=") && strings.Contains(line, "carlos-mailer") && !slices.Contains(carrying, name) {
-				t.Errorf("%s hides the mailer's paths but not the control channel", name)
+			value, ok := strings.CutPrefix(strings.TrimSpace(line), "InaccessiblePaths=")
+			if !ok || slices.Contains(carrying, name) {
+				continue
+			}
+			for _, f := range strings.Fields(value) {
+				if h := ownUIDPathOf(strings.TrimPrefix(f, "-")); h != "" {
+					t.Errorf("%s hides %s but not the control channel", name, h)
+				}
 			}
 		}
 	}
 }
 
-// The paths a tenant unit must not see: root's control channel and the
-// mailer's socket and key directories.
+// The paths a tenant unit must not see: root's control channel, and the
+// paths of the services that run as their own uid (ownUIDPaths): the
+// mailer's socket and key directories, and the inference gateway's key
+// directory, database directory and control-socket directory.
 var (
 	controlChannel = "/run/carlos-control"
-	mailerPaths    = []string{"/run/carlos-mailer", "/etc/carlos-mailer"}
+	ownUIDPaths    = []string{"/run/carlos-mailer", "/etc/carlos-mailer",
+		"/etc/carlos-inference", "/var/lib/carlos-inference", "/run/carlos-inference"}
 )
+
+// ownUIDOwners classes the units that own some of ownUIDPaths (plan 3
+// round 1, P1-2). Both inference units hide the control channel, so they
+// are carriers, and an unclassed carrier must hide every own-uid path,
+// its own key, database and socket included. Each owner must see its own
+// paths and still hide, and never bind, every other one. A unit absent
+// here owns nothing.
+var ownUIDOwners = map[string][]string{
+	"carlos-inference.service":            {"/etc/carlos-inference", "/var/lib/carlos-inference", "/run/carlos-inference"},
+	"carlos-inference-litestream.service": {"/var/lib/carlos-inference"},
+}
+
+// tenantCarriers are the units and renderings that run tenant code (or a
+// tenant's build or database read) and hide the control channel: the
+// nine native templates, the claim-bound template, the demo drop-in and
+// the three gVisor templates.
+var tenantCarriers = []string{"carlos-instance@.service", "carlos-instance-cmd@.service", "carlos-instance-gen@.service",
+	"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-tty@.service",
+	"carlos-instance-probe.service", "carlos-dbread@.service", "carlos-demo-build@.service",
+	"claimBoundTemplate", "demo_units/demo.conf",
+	"carlos-instance-gvisor@.service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service"}
+
+// ownUIDPathOf says which own-uid path p is or lies beneath; "" if none.
+func ownUIDPathOf(p string) string {
+	p = filepath.Clean(p)
+	for _, h := range ownUIDPaths {
+		if pathWithin(p, h) {
+			return h
+		}
+	}
+	return ""
+}
 
 // Beneath the control channel, a tenant unit is handed only its own
 // executables (exe/<host>/..., the native templates' and the drop-ins'
@@ -739,10 +787,13 @@ func pathWithin(p, root string) bool {
 
 // bindReaches says which hidden path a bind source or destination reaches:
 // the path itself, anything beneath it, or an ancestor (which carries it
-// along). "" if none.
-func bindReaches(p string) string {
+// along). The unit's own paths (owned) are not hidden from it. "" if none.
+func bindReaches(p string, owned []string) string {
 	p = filepath.Clean(p)
-	for _, h := range mailerPaths {
+	for _, h := range ownUIDPaths {
+		if slices.Contains(owned, h) {
+			continue
+		}
 		if pathWithin(p, h) || pathWithin(h, p) {
 			return h
 		}
@@ -762,13 +813,14 @@ func bindReaches(p string) string {
 }
 
 // bindProblems reads one Bind*Paths= value ("[-]source[:destination[:options]]"
-// fields) and names every bind that reaches a hidden path.
-func bindProblems(key, value string) []string {
+// fields) and names every bind that reaches a path hidden from a unit
+// owning owned.
+func bindProblems(key, value string, owned []string) []string {
 	var problems []string
 	for _, f := range strings.Fields(value) {
 		parts := strings.Split(strings.TrimPrefix(f, "-"), ":")
 		for _, p := range parts[:min(2, len(parts))] {
-			if h := bindReaches(p); h != "" {
+			if h := bindReaches(p, owned); h != "" {
 				problems = append(problems, key+"="+f+" binds "+h+" back")
 				break
 			}
@@ -777,15 +829,17 @@ func bindProblems(key, value string) []string {
 	return problems
 }
 
-// mailerHideProblems reads one unit body as systemd would (active lines
+// ownUIDHideProblems reads one unit body as systemd would (active lines
 // only; list directives accumulate and an empty assignment resets them)
 // and says whether it hides the control channel and what is wrong with how
-// it hides the mailer's paths alongside. A path is hidden when an
+// it hides the own-uid paths alongside. A path is hidden when an
 // InaccessiblePaths= entry or a TemporaryFileSystem= mount is the path or
-// an ancestor of it. A unit that hides the control channel must hide both
-// mailer paths and bind back none of the three. Every InaccessiblePaths=
-// entry naming the mailer is "-"-prefixed.
-func mailerHideProblems(unit string) (carries bool, problems []string) {
+// an ancestor of it. owned is the unit's own paths (ownUIDOwners; nil for
+// every other unit), which it must not hide. A unit that hides the control
+// channel must hide every own-uid path it does not own and bind back none
+// of those or the control channel. Every InaccessiblePaths= entry naming
+// an own-uid path is "-"-prefixed.
+func ownUIDHideProblems(unit string, owned []string) (carries bool, problems []string) {
 	var inaccessible, tmpfs []string
 	binds := map[string][]string{}
 	for _, line := range strings.Split(unit, "\n") {
@@ -801,7 +855,7 @@ func mailerHideProblems(unit string) (carries bool, problems []string) {
 				inaccessible = nil
 			}
 			for _, f := range fields {
-				if strings.Contains(f, "carlos-mailer") && !strings.HasPrefix(f, "-") {
+				if ownUIDPathOf(strings.TrimPrefix(f, "-")) != "" && !strings.HasPrefix(f, "-") {
 					problems = append(problems, f+" is not optional; a box before tmpfiles ran would fail every start")
 				}
 				inaccessible = append(inaccessible, strings.TrimPrefix(f, "-"))
@@ -830,27 +884,182 @@ func mailerHideProblems(unit string) (carries bool, problems []string) {
 		}
 		return false
 	}
+	for _, o := range owned {
+		if hidden(o) {
+			problems = append(problems, "hides its own "+o)
+		}
+	}
 	if !hidden(controlChannel) {
 		return false, problems
 	}
-	for _, m := range mailerPaths {
-		if !hidden(m) {
+	for _, m := range ownUIDPaths {
+		if !slices.Contains(owned, m) && !hidden(m) {
 			problems = append(problems, "hides "+controlChannel+" but not "+m)
 		}
 	}
 	for _, key := range []string{"BindPaths", "BindReadOnlyPaths"} {
 		for _, v := range binds[key] {
-			problems = append(problems, bindProblems(key, v)...)
+			problems = append(problems, bindProblems(key, v, owned)...)
 		}
 	}
 	return true, problems
+}
+
+// The owner classes name the inference units and nothing else: each key is
+// an embedded unit that runs as carlos-inference, never a tenant carrier,
+// and owns only own-uid paths. A tenant template added here would be
+// excused from hiding the key and the database.
+func TestOwnUIDOwnersAreInferenceUnits(t *testing.T) {
+	names, err := unitNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ownUIDOwners) != 2 {
+		t.Errorf("ownUIDOwners has %d classes, want the two inference units", len(ownUIDOwners))
+	}
+	for unit, owned := range ownUIDOwners {
+		if !slices.Contains(names, unit) {
+			t.Errorf("owner %s is not an embedded unit", unit)
+			continue
+		}
+		if users := values(unitDirectives(t, unit), "User"); !slices.Equal(users, []string{inferenceUser}) {
+			t.Errorf("owner %s runs as %q, want only %s", unit, users, inferenceUser)
+		}
+		if slices.Contains(tenantCarriers, unit) {
+			t.Errorf("owner %s is a tenant carrier", unit)
+		}
+		if len(owned) == 0 {
+			t.Errorf("owner %s owns nothing", unit)
+		}
+		for _, o := range owned {
+			if !slices.Contains(ownUIDPaths, o) {
+				t.Errorf("owner %s owns %s, which is not an own-uid path", unit, o)
+			}
+		}
+	}
+}
+
+// listValues is a list directive's effective entries, as systemd reads
+// them: each assignment's fields accumulate and an empty one resets.
+func listValues(directives []string, key string) []string {
+	var out []string
+	for _, v := range values(directives, key) {
+		if strings.TrimSpace(v) == "" {
+			out = nil
+			continue
+		}
+		out = append(out, strings.Fields(v)...)
+	}
+	return out
+}
+
+// Each inference unit is in group carlos for one file: the store
+// credentials an off-cloud host stages. The rest of /etc/carlos is emptied
+// and that file is its only bind, and every carlos-owned tree it does not
+// need is hidden. The replicator also hides the gateway's key and socket.
+func TestInferenceUnitsSeeOnlyTheCredentials(t *testing.T) {
+	common := []string{"-/data", "-/run/carlos", "-/run/carlos-control", "-/run/carlos-mailer", "-/etc/carlos-mailer"}
+	for unit, extra := range map[string][]string{
+		inferenceUnitName:           nil,
+		inferenceReplicatorUnitName: {"-/etc/carlos-inference", "-/run/carlos-inference"},
+	} {
+		d := unitDirectives(t, unit)
+		if !slices.Contains(listValues(d, "TemporaryFileSystem"), "/etc/carlos:ro") {
+			t.Errorf("%s does not empty /etc/carlos", unit)
+		}
+		var binds []string
+		for _, l := range d {
+			if strings.HasPrefix(l, "BindPaths=") || strings.HasPrefix(l, "BindReadOnlyPaths=") {
+				binds = append(binds, l)
+			}
+		}
+		if !slices.Equal(binds, []string{"BindReadOnlyPaths=-/etc/carlos/credentials"}) {
+			t.Errorf("%s binds %q, want only the credentials file", unit, binds)
+		}
+		hides := listValues(d, "InaccessiblePaths")
+		for _, want := range append(slices.Clone(common), extra...) {
+			if !slices.Contains(hides, want) {
+				t.Errorf("%s does not hide %s", unit, want)
+			}
+		}
+	}
+}
+
+// No unit that runs as carlos (and so no tenant, which shares that uid)
+// is handed an inference path: none writes one (ReadWritePaths=), has
+// systemd create one for it (StateDirectory=, RuntimeDirectory=,
+// ConfigurationDirectory=), or binds one, beneath it or an ancestor.
+// The demo drop-in applies to two carlos templates, so it is read too.
+func TestNoCarlosUnitReachesInferencePaths(t *testing.T) {
+	inference := ownUIDOwners[inferenceUnitName]
+	reaches := func(p string) string {
+		p = filepath.Clean(p)
+		for _, h := range inference {
+			if pathWithin(p, h) || pathWithin(h, p) {
+				return h
+			}
+		}
+		return ""
+	}
+	names, err := unitNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies := map[string][]string{"claimBoundTemplate": nil, "demo_units/demo.conf": nil}
+	for _, l := range strings.Split(claimBoundTemplate, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			bodies["claimBoundTemplate"] = append(bodies["claimBoundTemplate"], l)
+		}
+	}
+	for _, l := range strings.Split(demoNetworkDropIn, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			bodies["demo_units/demo.conf"] = append(bodies["demo_units/demo.conf"], l)
+		}
+	}
+	for _, name := range names {
+		if d := unitDirectives(t, name); slices.Contains(d, "User=carlos") {
+			bodies[name] = d
+		}
+	}
+	if !slices.Contains(bodies["claimBoundTemplate"], "User=carlos") {
+		t.Error("the claim-bound template no longer runs as carlos; this test reads it as one")
+	}
+	if len(bodies) < 12 {
+		t.Fatalf("only %d carlos units found; the check would pass vacuously", len(bodies))
+	}
+	prefix := map[string]string{"ReadWritePaths": "", "StateDirectory": "/var/lib/", "RuntimeDirectory": "/run/", "ConfigurationDirectory": "/etc/"}
+	for name, d := range bodies {
+		for _, line := range d {
+			key, value, _ := strings.Cut(line, "=")
+			switch key {
+			case "BindPaths", "BindReadOnlyPaths":
+				for _, f := range strings.Fields(value) {
+					parts := strings.Split(strings.TrimPrefix(f, "-"), ":")
+					for _, p := range parts[:min(2, len(parts))] {
+						if h := reaches(p); h != "" {
+							t.Errorf("%s: %s binds %s", name, line, h)
+						}
+					}
+				}
+			case "ReadWritePaths", "StateDirectory", "RuntimeDirectory", "ConfigurationDirectory":
+				for _, f := range strings.Fields(value) {
+					// A directory directive may name a symlink as "dir:link".
+					for _, p := range strings.Split(strings.TrimLeft(f, "-+"), ":") {
+						if h := reaches(prefix[key] + p); h != "" {
+							t.Errorf("%s: %s reaches %s", name, line, h)
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // The gVisor templates empty /run and bind back what each unit's drop-in
 // lists (execsandbox.GVisorView). The view's own entries (runsc set, state,
 // bundle, rootfs skeleton) and every source a run's or a build's bundle
 // mounts are rendered by the real constructor for every pinned platform;
-// none may reach the control channel or the mailer's paths.
+// none may reach the control channel or an own-uid path.
 func TestGVisorViewBindsNoHiddenPath(t *testing.T) {
 	lock, err := execsandbox.LoadRunscLock()
 	if err != nil || len(lock.Platforms) == 0 {
@@ -889,47 +1098,83 @@ func viewDropInProblems(t *testing.T, id string, pin execsandbox.RunscPin, binds
 	for _, line := range strings.Split(v.DropIn(), "\n") {
 		key, value, _ := strings.Cut(line, "=")
 		if key == "BindPaths" || key == "BindReadOnlyPaths" {
-			problems = append(problems, bindProblems(key, value)...)
+			problems = append(problems, bindProblems(key, value, nil)...)
 		}
 	}
 	return problems
 }
 
-// The guard itself, on the gVisor template it was taught for: emptying /run
-// hides the control channel only while nothing binds it, or the mailer's
-// paths, back; and a view that hands a unit the control socket fails.
-func TestMailerHideGuard(t *testing.T) {
+// The guard itself, on the gVisor template it was taught for and on the
+// owners: emptying /run hides the control channel only while nothing binds
+// it, or an own-uid path, back; an owner sees its own paths and hides the
+// rest; and a view that hands a unit the control socket fails. Each case
+// names, in order, a substring of each problem the guard must report.
+func TestOwnUIDHideGuard(t *testing.T) {
 	gvisor := readUnit(t, "carlos-instance-gvisor@.service")
-	if carries, problems := mailerHideProblems(gvisor); !carries || len(problems) != 0 {
+	gateway := readUnit(t, inferenceUnitName)
+	replicator := readUnit(t, inferenceReplicatorUnitName)
+	instance := readUnit(t, "carlos-instance@.service")
+	if carries, problems := ownUIDHideProblems(gvisor, nil); !carries || len(problems) != 0 {
 		t.Fatalf("gVisor template: carries %v, problems %q", carries, problems)
 	}
+	// hides edits the unit's one active InaccessiblePaths= line naming the
+	// control channel, so a comment cannot absorb the edit.
+	hides := func(unit, old, new string) string {
+		t.Helper()
+		lines := strings.Split(unit, "\n")
+		for i, l := range lines {
+			if strings.HasPrefix(l, "InaccessiblePaths=") && strings.Contains(l, old) {
+				lines[i] = strings.Replace(l, old, new, 1)
+				return strings.Join(lines, "\n")
+			}
+		}
+		t.Fatalf("no InaccessiblePaths= line holds %q", old)
+		return ""
+	}
+	gatewayOwns, replicatorOwns := ownUIDOwners[inferenceUnitName], ownUIDOwners[inferenceReplicatorUnitName]
 	for _, tc := range []struct {
 		name, unit string
+		owned      []string
 		carries    bool
+		want       []string
 	}{
-		{"own executable bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/exe/a.example/live:/opt/carlos/live\n", true},
-		{"own bundle bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/oci/run-a.example\n", true},
-		{"control socket bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/control.sock\n", true},
-		{"control socket bound elsewhere", gvisor + "BindReadOnlyPaths=-/run/carlos-control/control.sock:/tmp/c.sock\n", true},
-		{"control directory bound back", gvisor + "BindPaths=/run/carlos-control\n", true},
-		{"exe tree itself bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/exe\n", true},
-		{"run bound back", gvisor + "BindReadOnlyPaths=/run\n", true},
-		{"mailer socket bound back", gvisor + "BindPaths=-/run/carlos-mailer/mailer.sock\n", true},
-		{"mailer keys bound back", gvisor + "BindReadOnlyPaths=/etc/carlos-mailer:/opt/k\n", true},
-		{"mailer keys left visible", strings.Replace(gvisor, " -/etc/carlos-mailer", "", 1), true},
-		{"mailer keys made required", strings.Replace(gvisor, "-/etc/carlos-mailer", "/etc/carlos-mailer", 1), true},
-		{"hides reset", gvisor + "InaccessiblePaths=\n", true},
-		{"tmpfs reset", gvisor + "TemporaryFileSystem=\n", false},
-		{"tmpfs commented out", strings.Replace(gvisor, "TemporaryFileSystem=", "#TemporaryFileSystem=", 1), false},
+		{"own executable bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/exe/a.example/live:/opt/carlos/live\n", nil, true, nil},
+		{"own bundle bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/oci/run-a.example\n", nil, true, nil},
+		{"control socket bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/control.sock\n", nil, true, []string{"binds /run/carlos-control back"}},
+		{"control socket bound elsewhere", gvisor + "BindReadOnlyPaths=-/run/carlos-control/control.sock:/tmp/c.sock\n", nil, true, []string{"binds /run/carlos-control back"}},
+		{"control directory bound back", gvisor + "BindPaths=/run/carlos-control\n", nil, true, []string{"binds /run/carlos-control back"}},
+		{"exe tree itself bound back", gvisor + "BindReadOnlyPaths=/run/carlos-control/exe\n", nil, true, []string{"binds /run/carlos-control back"}},
+		{"run bound back", gvisor + "BindReadOnlyPaths=/run\n", nil, true, []string{"back"}},
+		{"mailer socket bound back", gvisor + "BindPaths=-/run/carlos-mailer/mailer.sock\n", nil, true, []string{"binds /run/carlos-mailer back"}},
+		{"mailer keys bound back", gvisor + "BindReadOnlyPaths=/etc/carlos-mailer:/opt/k\n", nil, true, []string{"binds /etc/carlos-mailer back"}},
+		{"inference database bound back", gvisor + "BindReadOnlyPaths=-/var/lib/carlos-inference/inference.db:/opt/db\n", nil, true, []string{"binds /var/lib/carlos-inference back"}},
+		{"mailer keys left visible", hides(gvisor, " -/etc/carlos-mailer", ""), nil, true, []string{"but not /etc/carlos-mailer"}},
+		{"mailer keys made required", hides(gvisor, "-/etc/carlos-mailer", "/etc/carlos-mailer"), nil, true, []string{"is not optional"}},
+		{"hides reset", gvisor + "InaccessiblePaths=\n", nil, true, []string{"but not /etc/carlos-mailer", "but not /etc/carlos-inference"}},
+		{"tmpfs reset", gvisor + "TemporaryFileSystem=\n", nil, false, nil},
+		{"tmpfs commented out", strings.Replace(gvisor, "TemporaryFileSystem=", "#TemporaryFileSystem=", 1), nil, false, nil},
+		{"gateway as owner", gateway, gatewayOwns, true, nil},
+		{"gateway unclassed", gateway, nil, true, []string{"but not /etc/carlos-inference", "but not /var/lib/carlos-inference", "but not /run/carlos-inference"}},
+		{"gateway hides its database", gateway + "InaccessiblePaths=-/var/lib/carlos-inference\n", gatewayOwns, true, []string{"hides its own /var/lib/carlos-inference"}},
+		{"gateway sees the mailer socket", hides(gateway, " -/run/carlos-mailer", ""), gatewayOwns, true, []string{"but not /run/carlos-mailer"}},
+		{"gateway binds the control socket", gateway + "BindReadOnlyPaths=/run/carlos-control/control.sock\n", gatewayOwns, true, []string{"binds /run/carlos-control back"}},
+		{"replicator as owner", replicator, replicatorOwns, true, nil},
+		{"replicator sees the key", hides(replicator, " -/etc/carlos-inference", ""), replicatorOwns, true, []string{"but not /etc/carlos-inference"}},
+		{"gVisor template sees the key", hides(gvisor, " -/etc/carlos-inference", ""), nil, true, []string{"but not /etc/carlos-inference"}},
+		{"instance key made required", hides(instance, "-/etc/carlos-inference", "/etc/carlos-inference"), nil, true, []string{"/etc/carlos-inference is not optional"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			carries, problems := mailerHideProblems(tc.unit)
+			carries, problems := ownUIDHideProblems(tc.unit, tc.owned)
 			if carries != tc.carries {
 				t.Fatalf("carries %v, want %v", carries, tc.carries)
 			}
-			ok := strings.HasPrefix(tc.name, "own ")
-			if tc.carries && ok != (len(problems) == 0) {
-				t.Fatalf("problems %q, want ok=%v", problems, ok)
+			if len(problems) != len(tc.want) {
+				t.Fatalf("problems %q, want %d naming %q", problems, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(problems[i], w) {
+					t.Errorf("problem %d is %q, want it to name %q", i, problems[i], w)
+				}
 			}
 		})
 	}
@@ -941,6 +1186,9 @@ func TestMailerHideGuard(t *testing.T) {
 		{Destination: "/opt/carlos/c.sock", Source: "/run/carlos-control/control.sock", File: true, ReadOnly: true},
 		{Destination: "/opt/carlos/m", Source: "/run/carlos-mailer"},
 		{Destination: "/opt/carlos/k", Source: "/etc/carlos-mailer", ReadOnly: true},
+		{Destination: "/opt/carlos/v", Source: "/etc/carlos-inference", ReadOnly: true},
+		{Destination: "/opt/carlos/d", Source: "/var/lib/carlos-inference"},
+		{Destination: "/opt/carlos/i", Source: "/run/carlos-inference"},
 	} {
 		if len(viewDropInProblems(t, "run-a.example", pin, []execsandbox.BindMount{b}, nil)) == 0 {
 			t.Errorf("a view binding %s passes", b.Source)

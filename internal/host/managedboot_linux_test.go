@@ -1000,8 +1000,17 @@ func TestManagedUnitClassification(t *testing.T) {
 	if g, _ := managedboot.GatedUnits([]string{"carlos-future-thing@.service", "carlos-edge.service"}, nil); !slices.Equal(g, []string{"carlos-future-thing@.service"}) {
 		t.Errorf("a template a later binary adds is not gated by default: %v", g)
 	}
+	// Every workload unit is a template except the two inference units:
+	// singletons that run no tenant code, gated until admission because a
+	// joining box is no gateway (inference design §5.1).
+	singletons := map[string]bool{"carlos-inference.service": true, "carlos-inference-litestream.service": true}
+	for u := range singletons {
+		if !slices.Contains(managedboot.WorkloadUnits, u) {
+			t.Errorf("%s is not in WorkloadUnits, so a managed box would run it before admission", u)
+		}
+	}
 	for _, u := range managedboot.WorkloadUnits {
-		if !strings.HasSuffix(u, "@.service") && !strings.HasSuffix(u, "@.socket") {
+		if !singletons[u] && !strings.HasSuffix(u, "@.service") && !strings.HasSuffix(u, "@.socket") {
 			t.Errorf("workload unit %s is not a template", u)
 		}
 		if !embedded[u] {

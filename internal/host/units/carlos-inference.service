@@ -1,0 +1,102 @@
+# The platform inference gateway (platform inference design §5.1): apps
+# with inference enabled reach a vendor's model API through it, and it
+# holds the balances it charges them against. It listens on loopback only
+# (127.0.0.1:8470); the edge on this box fronts it through a registry
+# route row.
+#
+# It runs as its own static user, carlos-inference, never as carlos. The
+# vendor key in /etc/carlos-inference/vendor-key (0640
+# root:carlos-inference, under a 0750 directory uid carlos cannot
+# traverse) is readable by this process and nothing that runs as carlos.
+# Its database lives in /var/lib/carlos-inference (0700, its own), not in
+# /data, so no carlos-group process can write balances. bootstrap's
+# tmpfiles lines create both directories and re-assert their owners.
+#
+# SupplementaryGroups=carlos lets it read /etc/carlos/credentials
+# (root:carlos 0640), the store credentials an off-cloud host stages. The
+# rest of /etc/carlos is emptied (TemporaryFileSystem=) and only that one
+# file is bound back, so the group buys the credentials file and nothing
+# else: not relay-masters, not the probe secret. /data, /run/carlos, the
+# root control channel and the mailer's directories are hidden.
+#
+# IMDS is NOT denied, unlike the mailer: the gateway has no key of its own
+# for the deployment bucket and reaches it through the box's ordinary
+# store credentials (the instance role on EC2). For the same reason the
+# store's AWS_* environment is kept. host.env is read by PID 1
+# (EnvironmentFile), so this user needs no read access to it, and every
+# other credential it may carry is unset before exec: the mailer's
+# CARLOS_* list. CARLOS_RELEASE_PUBKEY stays; it verifies the signed
+# authority object.
+#
+# Wants= starts the replicator with the gateway; the replicator is
+# PartOf= this unit, so a stop or restart of the gateway takes it along
+# (see carlos-inference-litestream.service).
+#
+# ConditionPathExists makes the unit a no-op on every box without a
+# vendor key, as carlos-relay.service's does for the relay, so bootstrap
+# and every platform update start it fleet-wide.
+#
+# On SIGTERM the gateway stops admitting and reads its open upstreams for
+# up to 30 s; its flush and joins add at most 4 s (inference.DrainBudget,
+# 34 s). TimeoutStopSec=35 is the backstop. Anything still unsettled is
+# settled at the next start.
+#
+# The gateway holds the money: an OOM kill is a restart that settles every
+# open hold at once. So it does not lose first, as the relay does
+# (OOMScoreAdjust=1000); it keeps the default, 0.
+[Unit]
+Description=carlos inference gateway
+After=network-online.target
+Wants=network-online.target
+Wants=carlos-inference-litestream.service
+ConditionPathExists=/etc/carlos-inference/vendor-key
+
+[Service]
+EnvironmentFile=-/etc/carlos/host.env
+UnsetEnvironment=CARLOS_SECRETS_KEY CARLOS_RELEASE_KEY CARLOS_TUNNEL_TOKEN CARLOS_SERVICE_TOKEN CARLOS_SIDECAR_TOKEN CARLOS_DNSIMPLE_TOKEN CARLOS_ALERT_WEBHOOK CARLOS_ADMIN_TOKEN CARLOS_INSTANCE_KEY
+ExecStart=/opt/carlos/carlos inference serve
+Restart=always
+RestartSec=5
+TimeoutStopSec=35
+
+User=carlos-inference
+Group=carlos-inference
+SupplementaryGroups=carlos
+# The root-only control socket (restore confirm) lives here, removed on
+# every stop.
+RuntimeDirectory=carlos-inference
+RuntimeDirectoryMode=0700
+ReadWritePaths=/var/lib/carlos-inference
+TemporaryFileSystem=/etc/carlos:ro
+BindReadOnlyPaths=-/etc/carlos/credentials
+InaccessiblePaths=-/data -/run/carlos -/run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer -/run/carlos-pusher -/etc/carlos-pusher
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# GOMEMLIMIT makes the collector work hard well before MemoryHigh.
+Environment=GOMEMLIMIT=352MiB
+MemoryHigh=384M
+MemoryMax=512M
+OOMScoreAdjust=0
+
+[Install]
+WantedBy=multi-user.target

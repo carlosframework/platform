@@ -87,6 +87,7 @@ var claimWorkerProbes = map[string]claimProbe{
 	"worker ManagedOrphanSweep":            claimLogWorkerProbe("ManagedOrphanSweep", nil, "managed orphan sweep", "host-claim console"),
 	"worker StartSeedsPass":                claimLogWorkerProbe("StartSeedsPass", nil, "seeds pass", "host-claim console"),
 	"worker StartDomainPurchasePass":       claimLogWorkerProbe("StartDomainPurchasePass", nil, "domain purchase pass", "host-claim console"),
+	"worker StartInferencePublisher":       claimLogWorkerProbe("StartInferencePublisher", nil, "inference publisher", "host-claim console"),
 	"worker StartLifetimesCutoverWatch":    claimLogWorkerProbe("StartLifetimesCutoverWatch", nil, "lifetimes cutover watch", "host-claim console"),
 	"worker StartLifetimeRecoveryPass":     claimLogWorkerProbe("StartLifetimeRecoveryPass", nil, "lifetime recovery pass", "host-claim console"),
 	"worker StartIncarnationMigrationPass": claimLogWorkerProbe("StartIncarnationMigrationPass", nil, "incarnation migration pass", "host-claim console"),

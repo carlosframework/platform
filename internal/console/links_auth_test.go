@@ -484,6 +484,7 @@ var linkWalkFill = map[string]string{
 	"span":        "1-1",
 	"version":     "v1",
 	"address":     "paul@keymail.dev",
+	"alias":       "fast",
 	"box":         "box1",
 	"code":        "WXYZ-4823",
 	"customer":    "bcd",

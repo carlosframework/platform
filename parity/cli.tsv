@@ -140,6 +140,19 @@ gate list	customer	-	-	-	-	-
 gate set	customer	-	-	-	-	-
 geo	customer	-	-	-	-	-
 help	customer	-	-	-	-	-
+inference alias set	operator	-	-	-	-	-
+inference authority recover	operator	-	-	-	-	-
+inference credit	operator	-	-	-	-	-
+inference credit wait	operator	-	-	-	-	-
+inference disable	customer	-	-	-	-	-
+inference enable	customer	-	-	-	-	-
+inference fake-vendor	box-local	-	-	-	-	-
+inference models	customer	-	-	-	-	-
+inference price set	operator	-	-	-	-	-
+inference replicate	box-local	-	-	-	-	-
+inference restore confirm	box-local	-	-	-	-	-
+inference serve	box-local	-	-	-	-	-
+inference status	customer	-	-	-	-	-
 instance-control	box-local	-	-	-	-	-
 instance-exec	box-local	-	-	-	-	-
 instance-exit	box-local	-	-	-	-	-

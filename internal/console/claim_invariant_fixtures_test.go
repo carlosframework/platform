@@ -2902,6 +2902,9 @@ var claimFixtures = map[string]claimFixture{
 	// The domain buy doors are not registered on a host-claim console
 	// (gateNoHostClaim): buying is off there.
 	"worker StartDomainPurchasePass": claimRead("off on a host-claim console, where buying domains is off: it logs that and reads and writes nothing"),
+	// Inference is off on a host-claim console (R16): the publisher's doors
+	// are not registered there, and it returns at start.
+	"worker StartInferencePublisher": claimRead("off on a host-claim console: it logs that and returns, reading and writing nothing"),
 	"worker StartExpiryPass": {door: &claimDoor{
 		apps: claimRefs("bab/tmp-claim-expiry"),
 		setup: func(t *testing.T, cx *claimCase) {

@@ -1,17 +1,20 @@
 #!/bin/sh
 # The race detector over the packages with real concurrency: the edge
 # (servers, pollers, the tunnel), the activator (wakes, stops, swaps), the
-# host agent's loops and lease handling, and the two packages those loops
-# call into for AWS and systemd, internal/rootaws and internal/systemd.
+# host agent's loops and lease handling, the two packages those loops
+# call into for AWS and systemd, internal/rootaws and internal/systemd, and
+# the inference gateway's core, internal/inference (gates, pumps and the
+# queue are real concurrency).
 # `make race` is the one definition; this step only runs it, so a developer
 # gets the same answer with the same command.
 #
 # The tests in those packages, with -race, dealt onto shards and fenced by
 # .amadan/test-gate.sh exactly as `make test` deals its own (GATE_RACE=1;
 # RACE_SPLIT in that file names the packages and how many shards each).
-# Every test of edge, activator, rootaws and systemd, less one (RACE_SKIP); of
-# internal/host only the tests named for a loop or a lease (RACE_ONLY),
-# because its whole suite under -race is far past this step's budget.
+# Every test of edge, activator, rootaws, systemd and inference, less one
+# (RACE_SKIP); of internal/host only the tests named for a loop or a lease
+# (RACE_ONLY), because its whole suite under -race is far past this step's
+# budget.
 # Its own step, not part of 10-gate: -race compiles the packages again and
 # runs their tests several times slower, and a red here is a race, which
 # should read as that.

@@ -69,7 +69,7 @@ race=""
 if [ "${GATE_RACE:-}" = 1 ]; then
 	# The packages with real concurrency (.amadan/ci.d/70-race says why
 	# these and not the rest), heaviest first like TEST_SPLIT.
-	: "${RACE_SPLIT=./internal/edge=16 ./internal/activator=8 ./internal/host=2 ./internal/rootaws=1 ./internal/systemd=1}"
+	: "${RACE_SPLIT=./internal/edge=16 ./internal/activator=8 ./internal/host=2 ./internal/rootaws=1 ./internal/systemd=1 ./internal/inference=1}"
 	# internal/host's whole suite under -race is far past the step's
 	# budget (every shard ran past fifteen minutes on a 16-core box), so
 	# only its loops and its lease handling: the tests named for them.

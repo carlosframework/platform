@@ -1,0 +1,30 @@
+{
+  "model": "fast",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a coding assistant. Answer briefly."
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/png;base64,iVBORw0KGgo="
+          }
+        },
+        {
+          "type": "text",
+          "text": "What is in this?"
+        }
+      ]
+    }
+  ],
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 4096
+}

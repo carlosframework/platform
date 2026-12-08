@@ -29,9 +29,13 @@ const ControlDropIn = "[Service]\nReadWritePaths=" + RootAdmissionDir + "\n"
 const ControlUnit = "carlos-instance-control.service"
 
 // WorkloadUnits are today's embedded units that run tenant code or tenant
-// data work. Gating does not read this list: GatedUnits gates every unit
-// that is not a MaintenanceUnits entry. It documents the set, and
-// TestManagedUnitClassification pins it to GatedUnits' answer.
+// data work, plus the inference gateway and its replicator: they run no
+// tenant code, but a joining box is not a gateway, so they wait for
+// admission like any workload (and for their vendor key after it). They
+// are the only entries that are not templates. Gating does not read this
+// list: GatedUnits gates every unit that is not a MaintenanceUnits entry.
+// It documents the set, and TestManagedUnitClassification pins it to
+// GatedUnits' answer.
 var WorkloadUnits = []string{
 	"carlos-app@.service",
 	"carlos-app@.socket",
@@ -51,6 +55,8 @@ var WorkloadUnits = []string{
 	"carlos-dbread@.service",
 	"carlos-instance-gvisor@.service",
 	"carlos-demo-build-gvisor@.service",
+	"carlos-inference.service",
+	"carlos-inference-litestream.service",
 }
 
 // MaintenanceUnits are the platform's own units, the allowlist of units

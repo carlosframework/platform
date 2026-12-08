@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -798,9 +799,15 @@ func effectivePlacement(stored, haPool string, fold func() (string, error)) (str
 // sentence serves carlos apps place (placeAppTarget) and carlos apps create
 // --place onto an existing app's name (claimAppWith). Nothing in it asks for
 // a relay step: the relay reconcile re-seals a fleet app's relay credential
-// by itself.
+// by itself. When CARLOS_INFERENCE is one of the values, the approved c.place_stale
+// sentence follows (inference_identity.go): that key cannot be sealed again,
+// only disabled and enabled.
 func staleSealedRefusal(app string, vars []string) string {
-	return fmt.Sprintf("%[1]s has sealed values that its new boxes cannot open: %[2]s. unset each with carlos secrets unset --app %[1]s <var>, run this command again, then set each again. afterwards run carlos store rotate --app %[1]s or carlos email rotate --app %[1]s for any credential the console minted", app, strings.Join(vars, ", "))
+	msg := fmt.Sprintf("%[1]s has sealed values that its new boxes cannot open: %[2]s. unset each with carlos secrets unset --app %[1]s <var>, run this command again, then set each again. afterwards run carlos store rotate --app %[1]s or carlos email rotate --app %[1]s for any credential the console minted", app, strings.Join(vars, ", "))
+	if slices.Contains(vars, inferenceVar) {
+		msg += ". " + fmt.Sprintf(inferencePlaceStale, app)
+	}
+	return msg
 }
 
 // placeInstancesFailed is placeAppTarget's answer when it cannot read the
