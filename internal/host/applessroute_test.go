@@ -165,13 +165,14 @@ func TestErrshipAppLessRouteWritesNothing(t *testing.T) {
 // TestLogshipAndAnalyticsDropAppLessRecords: the logs and analytics
 // shippers take the same refusal: drop, never re-queue, write nothing.
 func TestLogshipAndAnalyticsDropAppLessRecords(t *testing.T) {
+	frozen := logshipFrozen{}
 	logs := captureShipLog(t)
 	ctx := context.Background()
 	s := &keyLog{Store: release.NewDirStore(t.TempDir())}
 	bad := applog.AppKey{Acct: "bab", App: ""}
 
 	pending := map[applog.AppKey][]applog.Record{bad: {{TS: time.Now(), Box: "box1", Seq: 1, Msg: "x"}}}
-	logshipFlush(ctx, s, pending, nil)
+	logshipFlush(ctx, s, pending, nil, frozen)
 	if len(pending) != 0 {
 		t.Fatalf("logship pending = %v", pending)
 	}

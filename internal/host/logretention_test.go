@@ -162,6 +162,7 @@ func TestPruneCostFlatInRetention(t *testing.T) {
 // from the flush, so the byte cap holds without re-LISTing hours it already
 // knows.
 func TestPruneByteCapCountsOwnWrites(t *testing.T) {
+	frozen := logshipFrozen{}
 	t.Parallel()
 	f := newPruneFixture(t)
 	ctx := context.Background()
@@ -177,7 +178,7 @@ func TestPruneByteCapCountsOwnWrites(t *testing.T) {
 
 	// The flush writes a chunk into the current hour, through the ledger.
 	pending := map[applog.AppKey][]applog.Record{f.k: {{TS: now, Box: "box1", Seq: 99, Msg: "hello"}}}
-	logshipFlush(ctx, f.s, pending, l)
+	logshipFlush(ctx, f.s, pending, l, frozen)
 	if len(pending) != 0 {
 		t.Fatalf("flush held records: %v", pending)
 	}
@@ -295,6 +296,7 @@ func TestPruneLedgersArePerFamily(t *testing.T) {
 // outage). The ledger must then match a fresh walk byte for byte, for both
 // shipping families.
 func TestPruneLedgerCountsEveryWriteOnce(t *testing.T) {
+	frozen := logshipFrozen{}
 	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 11, 14, 12, 30, 0, 0, time.UTC)
@@ -316,7 +318,7 @@ func TestPruneLedgerCountsEveryWriteOnce(t *testing.T) {
 		for i, ts := range stamps {
 			seq := uint64(100 + i)
 			if fam == applog.FamilyLogs {
-				logshipFlush(ctx, f.s, map[applog.AppKey][]applog.Record{f.k: {{TS: ts, Box: "box1", Seq: seq, Msg: "line"}}}, l)
+				logshipFlush(ctx, f.s, map[applog.AppKey][]applog.Record{f.k: {{TS: ts, Box: "box1", Seq: seq, Msg: "line"}}}, l, frozen)
 			} else {
 				errshipFlush(ctx, f.s, map[applog.AppKey][]apperr.Record{f.k: {{TS: ts, Box: "box1", Seq: seq, Source: "log", Name: "boom", FP: "fp"}}}, l)
 			}
@@ -371,6 +373,7 @@ func TestPruneSkipsInsideBothLimits(t *testing.T) {
 // TestPruneListsOverCap: a write that takes the known total over the cap makes
 // the next pass list and drop the oldest hour.
 func TestPruneListsOverCap(t *testing.T) {
+	frozen := logshipFrozen{}
 	t.Parallel()
 	f := newPruneFixture(t)
 	ctx := context.Background()
@@ -381,7 +384,7 @@ func TestPruneListsOverCap(t *testing.T) {
 	l.prune(ctx, f.s, f.k, now) // walk: 900 of 910
 
 	pending := map[applog.AppKey][]applog.Record{f.k: {{TS: now, Box: "box1", Seq: 99, Msg: "hello"}}}
-	logshipFlush(ctx, f.s, pending, l)
+	logshipFlush(ctx, f.s, pending, l, frozen)
 	if len(pending) != 0 {
 		t.Fatalf("flush held records: %v", pending)
 	}
@@ -428,6 +431,7 @@ func TestPruneListsWhenOldestAges(t *testing.T) {
 // land in an hour already past the age limit; the next pass lists and drops
 // it, as the listing prune always did.
 func TestPruneListsAfterLateWriteIntoAgedHour(t *testing.T) {
+	frozen := logshipFrozen{}
 	t.Parallel()
 	for _, shape := range pruneSkipShapes {
 		f := newPruneFixture(t)
@@ -439,7 +443,7 @@ func TestPruneListsAfterLateWriteIntoAgedHour(t *testing.T) {
 
 		late := now.Add(-3 * 24 * time.Hour)
 		pending := map[applog.AppKey][]applog.Record{f.k: {{TS: late, Box: "box1", Seq: 7, Msg: "held"}}}
-		logshipFlush(ctx, f.s, pending, l)
+		logshipFlush(ctx, f.s, pending, l, frozen)
 		f.s.reset()
 		l.prune(ctx, f.s, f.k, now)
 		left, err := f.s.Store.List(ctx, mustKey(t)(applog.FamilyHourPrefix(applog.FamilyLogs, f.k.Acct, f.k.App, "box1", applog.HourOf(late))))
