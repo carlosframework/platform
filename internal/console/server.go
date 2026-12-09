@@ -2504,6 +2504,9 @@ type page struct {
 	// VersionsMore reports an older page after it.
 	VersionsPageNum int
 	VersionsMore    bool
+	// VersionsShowKind is whether the Versions table has a Kind column:
+	// only when its rows hold more than one kind (#1776).
+	VersionsShowKind bool
 	// CanaryVersions is the create-canary form's choices: page 1's
 	// versions, whichever page of Versions is shown.
 	CanaryVersions []string
@@ -4511,7 +4514,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	} else if len(pcs) > 0 {
 		// The frame's pipeline for the whole card: the rows show the quorum
 		// EXECUTION will require, not the one they were proposed under.
-		p.Pending = s.pendingChangeViews(r.Context(), pcs, p.Detail.Pipeline)
+		p.Pending = s.pendingChangeViews(r.Context(), pcs, p.Detail.Pipeline, p.Detail.Channels)
 	}
 	end = perf.Span(r, "s3")
 	wait := time.NewTimer(trafficWait(start, time.Now()))
@@ -4565,7 +4568,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
 	} else if len(pcs) > 0 {
-		p.Pending = s.pendingChangeViews(r.Context(), pcs, p.Detail.Pipeline)
+		p.Pending = s.pendingChangeViews(r.Context(), pcs, p.Detail.Pipeline, p.Detail.Channels)
 	}
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
@@ -4609,6 +4612,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 			}
 			p.Tags = tags
 		}
+		p.VersionsShowKind = decorateVersions(versions, p.Detail.Channels, p.Detail.OneChannelName(), p.Pending)
 		p.Versions = versions
 		// Read-only in v1: the policy is set via `carlos releases retention`;
 		// this line just keeps the page honest about why old versions vanish.

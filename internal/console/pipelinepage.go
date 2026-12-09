@@ -18,11 +18,13 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -40,6 +42,22 @@ type PendingChangeView struct {
 	Summary   string
 	Confirmed int
 	Needed    int
+
+	// A promote (or rollback) proposal also carries what the Releases tab
+	// draws as a handover (#1776): the pinned Version and Channel, Hotfix
+	// (out of ladder order, so the card keeps Summary's warning), the
+	// version that channel serves now (LiveVersion, "" when it serves
+	// nothing or could not be read), who proposed it and when, and when it
+	// lapses. Promote is false for every other kind, which keeps the
+	// one-line Summary form.
+	Promote     bool
+	Hotfix      bool
+	Version     string
+	Channel     string
+	LiveVersion string
+	Proposer    string
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
 }
 
 // pendingChangeViews folds a store listing into the card's rows, oldest
@@ -56,13 +74,26 @@ type PendingChangeView struct {
 // pipe is the app's pipeline, read ONCE by the caller for the whole listing
 // (nil is fine — a legacy app, or a read that failed: the tally then degrades
 // to the stored quorum, which is exactly what it was before this existed).
-func (s *Server) pendingChangeViews(ctx context.Context, pcs []PendingChange, pipe *release.Pipeline) []PendingChangeView {
+//
+// channels is the app's channel rows, for each promote's LiveVersion.
+func (s *Server) pendingChangeViews(ctx context.Context, pcs []PendingChange, pipe *release.Pipeline, channels []ChannelView) []PendingChangeView {
 	out := make([]PendingChangeView, len(pcs))
 	for i, pc := range pcs {
 		confirmed, needed := s.pendingTally(ctx, pc, pipe)
 		out[i] = PendingChangeView{
 			ID: pc.ID, Kind: pc.Kind, Summary: pendingSummary(pc),
 			Confirmed: confirmed, Needed: needed,
+			Proposer: pc.Proposer, CreatedAt: pc.CreatedAt, ExpiresAt: pc.ExpiresAt,
+		}
+		var pp promotePayload
+		if pc.Kind == kindPromote && json.Unmarshal(pc.Payload, &pp) == nil && pp.Version != "" {
+			v := &out[i]
+			v.Promote, v.Hotfix, v.Version, v.Channel = true, pp.Hotfix, pp.Version, pp.Channel
+			for _, ch := range channels {
+				if ch.Name == pp.Channel && ch.Err == "" {
+					v.LiveVersion = ch.Version
+				}
+			}
 		}
 	}
 	return out

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type deploymentTarget struct {
@@ -12,6 +13,13 @@ type deploymentTarget struct {
 	Target     string
 	TargetErr  string
 	HasHistory bool
+	// Previous, PromotedAt and Actor come from the channel's pointer
+	// (ChannelView): the build before this one, which Roll back lands on,
+	// and when and by whom Target went live. Actor is ChannelView.PromotedBy,
+	// "" when the pointer does not record who made that write (a rollback).
+	Previous   string
+	PromotedAt time.Time
+	Actor      string
 	Total      int
 	Unknown    int
 	Versions   []deploymentObservedVersion
@@ -27,7 +35,7 @@ type deploymentsCopyStrings struct{ Title, NoTarget, Target, Observed, NoChannel
 var deploymentsCopy = deploymentsCopyStrings{
 	Title:      "Releases",
 	NoTarget:   "Nothing published yet",
-	Target:     "Should run",
+	Target:     "Live",
 	Observed:   "Running",
 	NoChannels: "Nothing is live yet. Ship your first version with the commands under Versions.",
 }
@@ -37,7 +45,8 @@ func (p page) DeploymentsCopy() deploymentsCopyStrings { return deploymentsCopy 
 func assembleDeploymentTargets(view *AppView, account string) []deploymentTarget {
 	groups := map[string]*deploymentTarget{}
 	for _, ch := range view.Channels {
-		groups[ch.Name] = &deploymentTarget{Channel: ch.Name, Target: ch.Version, TargetErr: ch.Err, HasHistory: ch.HasHistory}
+		groups[ch.Name] = &deploymentTarget{Channel: ch.Name, Target: ch.Version, TargetErr: ch.Err, HasHistory: ch.HasHistory,
+			Previous: ch.Previous, PromotedAt: ch.PromotedAt, Actor: ch.PromotedBy}
 	}
 	versions := map[string]map[string]int{}
 	regions := map[string]map[string]int{}

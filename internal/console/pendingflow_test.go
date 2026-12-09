@@ -1038,12 +1038,12 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 		url.Values{"csrf": {csrf}, "channel": {"production"}, "version": {"abc1234"}, "confirmed": {"1"}}); status != http.StatusSeeOther {
 		t.Fatalf("owner proposal = %d -> %q:\n%s", status, loc, body)
 	}
-	// Before the tightening the card reads 1/2 — pending.html's own format,
+	// Before the tightening the card reads 1 of 2 — pending.html's own format,
 	// asserted here so the checks after the tightening are known to be
 	// looking at the card and not at some flash that happens to say "of".
 	_, _, body := get(t, c, fx.u("/apps/widget"))
-	if !strings.Contains(body, "1/2 confirmed") {
-		t.Fatalf("card does not show 1/2 confirmed before the tightening:\n%s", body)
+	if !strings.Contains(body, "1 of 2 confirmed") {
+		t.Fatalf("card does not show 1 of 2 confirmed before the tightening:\n%s", body)
 	}
 
 	setPipeline(t, fx, "widget",
@@ -1052,11 +1052,11 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 
 	// The card.
 	_, _, body = get(t, c, fx.u("/apps/widget"))
-	if !strings.Contains(body, "1/3 confirmed") {
+	if !strings.Contains(body, "1 of 3 confirmed") {
 		t.Errorf("card shows the stored quorum, not the one execution now requires:\n%s", body)
 	}
-	if strings.Contains(body, "1/2 confirmed") {
-		t.Errorf("card still shows the superseded 1/2:\n%s", body)
+	if strings.Contains(body, "1 of 2 confirmed") {
+		t.Errorf("card still shows the superseded 1 of 2:\n%s", body)
 	}
 	// The CLI list.
 	token := cliToken(t, fx, "paul@keymail.dev", "code-tally-list")
@@ -1088,8 +1088,8 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 		t.Fatalf("second confirmation = %d -> %q:\n%s", status, loc, body)
 	}
 	_, _, kimBody := get(t, kim, fx.u("/apps/widget"))
-	if !strings.Contains(kimBody, "2/3 confirmed") {
-		t.Errorf("after the second confirmation the card does not read 2/3:\n%s", kimBody)
+	if !strings.Contains(kimBody, "2 of 3 confirmed") {
+		t.Errorf("after the second confirmation the card does not read 2 of 3:\n%s", kimBody)
 	}
 	events, err := fx.st.Events(OpsAccountID, "widget", 10)
 	if err != nil {
@@ -1110,7 +1110,7 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, body = get(t, c, fx.u("/apps/widget"))
-	if !strings.Contains(body, "1/3 confirmed") {
+	if !strings.Contains(body, "1 of 3 confirmed") {
 		t.Errorf("card counts a departed member's confirmation:\n%s", body)
 	}
 }

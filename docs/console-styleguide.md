@@ -455,6 +455,71 @@ real risk the reader must weigh. Use the card for changes like these, not
 as a general-purpose card for page content (that is a `.tile` or plain
 sections), and not for deletion (see settings above).
 
+## Waiting for approval card
+
+A promote or rollback that needs more confirmations, at the top of the
+app's Releases and Overview tabs (`templates/pending.html`): what is live
+now, what would replace it, who proposed it, how many have confirmed and
+when it lapses, with Confirm and Reject. Other kinds of pending change
+keep the one-line Pending changes list.
+
+```html
+<section class="banner pending-promote" id="pending-1">
+  <h2>Waiting for approval</h2>
+  <div class="handover">
+    <div><p class="small">Live now</p><p><code>82baf000-jit</code></p></div>
+    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+    <div><p class="small">Proposed</p><p><code>3e1a9c02-jit</code></p></div>
+  </div>
+  <p class="small">Proposed by you@example.com <time datetime="2026-12-07T14:02:41Z" title="2026-12-07 14:02 UTC">20 minutes ago</time>. 1 of 2 confirmed. Expires in 7 days.</p>
+  <div class="actions">
+    <form method="post" action="/a/shop/apps/shop/pending/1/confirm" class="inline">
+      <input type="hidden" name="csrf" value="mockup">
+      <button type="submit" class="btn-sm" aria-label="Confirm making 3e1a9c02-jit live">Confirm</button>
+    </form>
+    <form method="post" action="/a/shop/apps/shop/pending/1/reject" class="inline">
+      <input type="hidden" name="csrf" value="mockup">
+      <button type="submit" class="btn-sm btn-secondary" aria-label="Reject making 3e1a9c02-jit live">Reject</button>
+    </form>
+  </div>
+</section>
+```
+
+The buttons post to the pending doors, which decide who may confirm or
+reject; the card only draws them.
+
+## Version rows
+
+The Releases tab's Versions table says what each build is to the app.
+The live row is tinted (`.is-live`) and has no Make live; the build before
+and a proposed build carry a chip. Times are words with the exact UTC time
+in the title, and nothing in a version or time cell wraps.
+
+```html
+<div class="tablewrap">
+<table class="versions">
+  <thead><tr><th scope="col">Version</th><th scope="col">Built</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+  <tbody>
+  <tr id="version-82baf000-jit" class="is-live">
+    <td><div class="verline"><code>82baf000-jit</code><span class="chip chip-canary">Live</span></div></td>
+    <td><time datetime="2026-12-07T11:26:16Z" title="2026-12-07 11:26 UTC">3 hours ago</time></td>
+    <td></td>
+  </tr>
+  <tr id="version-dc6cbf47-jit">
+    <td><div class="verline"><code>dc6cbf47-jit</code><span class="chip chip-env">Before</span></div></td>
+    <td><time datetime="2026-12-07T09:58:03Z" title="2026-12-07 09:58 UTC">4 hours ago</time></td>
+    <td><button type="submit" class="btn-sm btn-secondary" aria-label="Make dc6cbf47-jit live">Make live</button></td>
+  </tr>
+  </tbody>
+</table>
+</div>
+```
+
+Use `.chip-canary` for Live (one "Live on <channel>" chip per channel on
+an app with several), `.chip-env` for Before and `.chip-stale` for
+Proposed. Hide a label that only repeats the version, and show a Kind
+column only when the page holds more than one kind.
+
 ## Done page
 
 A whole page saying something finished, with where to go next. It

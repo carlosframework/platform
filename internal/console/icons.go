@@ -75,6 +75,9 @@ const (
 	// (Lucide: arrow-down).
 	iconArrowDown template.HTML = iconOpen + `<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>`
 
+	// A pending promote's live-now -> proposed handover (Lucide: arrow-right).
+	iconArrowRight template.HTML = iconOpen + `<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>`
+
 	// A route following a canary channel (Lucide: flask-conical).
 	iconFlask template.HTML = iconOpen +
 		`<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/>` +
@@ -199,6 +202,7 @@ var icons = map[string]template.HTML{
 	"plus":           iconPlus,
 	"star":           iconStar,
 	"arrow-down":     iconArrowDown,
+	"arrow-right":    iconArrowRight,
 	"flask-conical":  iconFlask,
 	"triangle-alert": iconTriangleAlert,
 	"zap":            iconZap,

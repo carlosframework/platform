@@ -412,10 +412,11 @@ func TestPendingCardShowsQuorumProgress(t *testing.T) {
 	}
 
 	_, _, body := get(t, c, fx.u("/apps/queue"))
-	if !strings.Contains(body, "promote v1 to prod") {
+	card := section(t, body, `<section class="banner pending-promote"`, "</section>")
+	if !strings.Contains(card, "<code>v1</code>") || !strings.Contains(card, `<span class="chip chip-env">prod</span>`) {
 		t.Fatalf("pending card does not name the proposed change:\n%s", body)
 	}
-	if !strings.Contains(body, "1/2 confirmed") {
+	if !strings.Contains(card, "1 of 2 confirmed") {
 		t.Fatalf("pending card does not show quorum progress:\n%s", body)
 	}
 	if !strings.Contains(body, "/confirm") {
@@ -440,7 +441,7 @@ func TestPendingCardShowsQuorumProgress(t *testing.T) {
 		t.Fatalf("prod = %s after quorum was met, want v1", p.Version)
 	}
 	_, _, doneBody := get(t, c, fx.u("/apps/queue"))
-	if strings.Contains(doneBody, "1/2 confirmed") || strings.Contains(doneBody, "0/2 confirmed") {
+	if strings.Contains(doneBody, `class="banner pending-promote"`) || strings.Contains(doneBody, " of 2 confirmed") {
 		t.Fatalf("pending card still shows the change after it was carried out:\n%s", doneBody)
 	}
 }

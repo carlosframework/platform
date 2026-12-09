@@ -135,7 +135,7 @@ func TestReleasesPageOrder(t *testing.T) {
 	}
 	live := section(t, body, `id="live-now"`, `id="versions"`)
 	for _, want := range []string{
-		"<th scope=\"col\">Should run</th>", "<th scope=\"col\">Running</th>",
+		"<th scope=\"col\">Live</th>", "<th scope=\"col\">Before</th>", "<th scope=\"col\">Running</th>",
 		`href="` + navPath("/apps/kass/instances?channel=stable") + `"`,
 	} {
 		if !strings.Contains(live, want) {

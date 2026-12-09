@@ -230,7 +230,17 @@
   pre code { background: none; padding: 0; }
 
   .changelog { white-space: pre-wrap; }
-  select, input[type=text], input[type=search], input[type=email], input[type=number] {
+
+  .versions tr.is-live td { background: var(--accent-soft); }
+  .verline { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+  .verline + .small { margin: 0.15rem 0 0; }
+  .versions code, .versions .chip, .versions .btn-sm, .versions time,
+  .livenow code, .livenow .btn-sm, .livenow time { white-space: nowrap; }
+  .handover { display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem 1.25rem; margin: 0.75rem 0; }
+  .handover p { margin: 0; }
+  .handover .icon { align-self: center; color: var(--muted); }
+  .pending-promote .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-top: 0.75rem; }
+  select, input[type=text], input[type=search], input[type=email], input[type=number], input[type=password], input[type=tel] {
     font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--field);
     border: 1px solid var(--rst-line-strong); border-radius: var(--rst-radius-sm); padding: 0.3rem 0.5rem;
     box-shadow: var(--shadow-inset);
@@ -374,6 +384,27 @@
   h3 { font-size: 1rem; margin: 1.5rem 0 0.5rem; }
 
   .settings-row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin: 0 0 0.75rem; }
+
+  .agreement {
+    max-height: 28rem; overflow: auto; max-width: 40rem; margin: 0 0 1.25rem; padding: 0.25rem 1rem;
+    border: 1px solid var(--rule); border-radius: var(--rst-radius-sm);
+  }
+  .agreement :is(h2, h3) { margin: 1rem 0 0.5rem; }
+  .dpa-form label { display: block; margin: 1rem 0 0.3rem; font-weight: 600; }
+  .dpa-form :is(input[type=text], textarea, select) { display: block; width: 100%; max-width: 32rem; }
+  .dpa-form textarea {
+    font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--field);
+    border: 1px solid var(--rst-line-strong); border-radius: var(--rst-radius-sm); padding: 0.3rem 0.5rem;
+    box-shadow: var(--shadow-inset); resize: vertical;
+  }
+  .dpa-form textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  @media (pointer: coarse) { .dpa-form textarea { font-size: max(16px, 1rem); } }
+  .dpa-form .error { margin: 0.3rem 0 0; }
+  .dpa-form button { margin: 1.25rem 0 0.5rem; }
+
+  @media print {
+    .no-print, body:has(.dpa-record) > header { display: none !important; }
+  }
   .settings-layout {
     display: grid; grid-template-columns: minmax(10rem, 13rem) minmax(0, 1fr);
     gap: 2.5rem; align-items: start;
@@ -427,6 +458,8 @@
   .fields p { margin: 0; }
   .fields label { display: block; font-size: 0.9rem; font-weight: 600; margin: 0 0 0.25rem; }
   .fields :is(input, select) { width: 100%; box-sizing: border-box; }
+
+  .fields.transfer-code { grid-template-columns: minmax(0, 24rem); }
 
   .addr-rows .envvar > summary, .addr-rows .envvar-row { flex-wrap: wrap; row-gap: 0.3rem; }
   .addr-rows .envvar-value { flex: 1 0 auto; }

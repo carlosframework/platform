@@ -355,7 +355,9 @@ func TestOverviewReadsPipelineOnce(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("overview = %d:\n%s", status, body)
 	}
-	if !strings.Contains(body, "Pending changes") || !strings.Contains(body, "promote v1 to beta") {
+	// A promote renders as the waiting-for-approval card (#1776), not a
+	// line in the Pending changes list.
+	if !strings.Contains(body, `class="banner pending-promote"`) || !strings.Contains(body, "<code>v1</code>") {
 		t.Fatalf("the seeded pending change is not on the Overview:\n%s", body)
 	}
 	if got := reqs.count(); got != 1 {

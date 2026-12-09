@@ -420,6 +420,9 @@ type ChannelView struct {
 	// HasHistory is whether the pointer records previous versions — i.e.
 	// whether a rollback has somewhere to go.
 	HasHistory bool
+	// Previous is the pointer's History[0]: the build this channel served
+	// before, and the one Roll back puts back. "" when HasHistory is false.
+	Previous string
 	// Actor is who promoted the version this channel now holds, and Hotfix
 	// whether they bypassed the ladder to do it — both read from the
 	// pointer's own signed audit trail. Actor is "" for every pointer written
@@ -427,6 +430,15 @@ type ChannelView struct {
 	// missing information, not an error, and the page says so.
 	Actor  string
 	Hotfix bool
+	// PromotedBy is who made the write PromotedAt dates, for a line that
+	// shows the two together ("3 hours ago by you@example.com", Live now,
+	// #1776). It is the newest audit entry's actor only when that entry is
+	// the write itself: it names this version and was stamped within
+	// promotedByWindow of PromotedAt. A rollback re-signs the pointer but
+	// appends nothing, so after one the newest entry is an older write, and
+	// PromotedBy is "" rather than crediting the rollback to whoever
+	// promoted that build before.
+	PromotedBy string
 	// FastTrack is the pointer's bake waiver (release.ChannelPointer) — the
 	// badge is permanent, like the hotfix badge.
 	FastTrack bool
@@ -486,6 +498,20 @@ type VersionView struct {
 	// against tagByRelease's map itself (the CLI API's releases handler in
 	// apiversion.go, and the console releases page in handleAppReleases).
 	Tag string
+
+	// The Releases tab's row state (releasesview.go, #1776), display only
+	// and never on any wire: LiveOn names the channels serving this build,
+	// Live is len(LiveOn) > 0, Previous marks a one-channel app's build
+	// before the live one (the pointer's History[0], where Roll back lands),
+	// Proposed a build a pending promote would make live, LabelRepeats a
+	// Label that only restates the version, and Built is BuiltAt parsed
+	// (zero when it does not parse).
+	LiveOn       []string  `json:"-"`
+	Live         bool      `json:"-"`
+	Previous     bool      `json:"-"`
+	Proposed     bool      `json:"-"`
+	LabelRepeats bool      `json:"-"`
+	Built        time.Time `json:"-"`
 }
 
 // TrashedAppView is one row of the Trash page: the app, who put it there,
@@ -891,6 +917,9 @@ func assembleChannels(f appFrame, now time.Time) []ChannelView {
 			HasHistory: len(p.History) > 0,
 			FastTrack:  p.FastTrack,
 		}
+		if len(p.History) > 0 {
+			cv.Previous = p.History[0]
+		}
 		// The trail is newest first, but a rollback carries it forward
 		// without appending: the entry that explains the CURRENT version is
 		// the newest one naming it, not simply the newest one. No match — an
@@ -902,6 +931,12 @@ func assembleChannels(f appFrame, now time.Time) []ChannelView {
 				break
 			}
 		}
+		if len(p.Audit) > 0 {
+			if a := p.Audit[0]; a.Version == p.Version && !a.At.IsZero() &&
+				p.PromotedAt.Sub(a.At).Abs() <= promotedByWindow {
+				cv.PromotedBy = a.Actor
+			}
+		}
 		if hold := release.HoldFor(release.DefaultHolds, name); hold > 0 {
 			if until := p.PromotedAt.Add(hold); now.Before(until) {
 				cv.BakedUntil = until
@@ -911,6 +946,13 @@ func assembleChannels(f appFrame, now time.Time) []ChannelView {
 	}
 	return out
 }
+
+// promotedByWindow is how close an audit entry's At must be to the
+// pointer's PromotedAt to be the write that stamped it. The release package
+// stamps both in the same call, moments apart (release.go, the audit entry
+// just before signPointer); a rollback that follows a promote of the same
+// build is minutes or more later in practice.
+const promotedByWindow = time.Minute
 
 // assembleProduction derives the console's view of the frame's production
 // flag: on/off, the turning-off ratchet estimate, and the prod-wiring nudge.
