@@ -731,6 +731,53 @@ func TestOnChangeCoalescesIntoOneNudge(t *testing.T) {
 	}
 }
 
+// #1865: the activator's OnWorkerChange is wired to the scheduler's
+// early-report signal, so a rootfs worker that starts after the rollout's
+// own early report asks for another; repeated changes, and the scheduler's
+// own nudge beside them, coalesce into one.
+func TestWorkerChangeNudgesTheStatusReport(t *testing.T) {
+	svc, reg, dd := rolloutFixture(t, true)
+	svc.GenerationsFile = release.GenerationsPath(dd)
+	_, pub, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := release.NewDirStore(t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if m := armRollout(ctx, overlapEnv(pub), svc, reg, dd, nil,
+		func(context.Context) (release.Store, error) { return store, nil }); m == nil {
+		t.Fatal("CARLOS_SWAP=overlap did not arm the scheduler")
+	}
+	if svc.OnWorkerChange == nil {
+		t.Fatal("OnWorkerChange is not wired")
+	}
+	select { // the pass at arming may have nudged already
+	case <-statusNudge:
+	default:
+	}
+	svc.OnWorkerChange("a.example.com")
+	if len(statusNudge) != 1 {
+		t.Fatalf("%d nudges queued after a worker change, want one", len(statusNudge))
+	}
+	done := make(chan struct{})
+	go func() {
+		for range 100 {
+			svc.OnWorkerChange("a.example.com")
+			nudgeStatus()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnWorkerChange blocked")
+	}
+	if len(statusNudge) != 1 {
+		t.Fatalf("%d nudges queued, want one", len(statusNudge))
+	}
+}
+
 // Carried obligation 3 (T11): OnWorkerServing returns at once even while
 // the registry write is slow, and the newest identity a host was handed is
 // the one that lands last.

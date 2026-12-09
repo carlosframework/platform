@@ -77,9 +77,10 @@ func armedRollout() *rollout.Manager { return rolloutMgr.Load() }
 // statusNudge asks the status loop for an early tick: a rollout transition
 // should reach status/boxes/<label>.json in seconds, not at the next
 // five-minute tick. The domains loop sends it too, when an early stamp of a
-// newly derived name moves (#1516), so the console sees the name go live.
-// Capacity one, and every send is non-blocking, so a burst of transitions is
-// one nudge.
+// newly derived name moves (#1516), so the console sees the name go live,
+// and the activator when what a rootfs worker reports changes (#1865), so
+// the WORKERS count follows it. Capacity one, and every send is
+// non-blocking, so a burst of transitions is one nudge.
 var statusNudge = make(chan struct{}, 1)
 
 // nudgeStatus is the scheduler's OnChange: a non-blocking send that
@@ -421,6 +422,9 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 	svc.OnGen = m.OnGen
 	svc.OnDrift = m.Nudge
 	svc.CoalesceRecycle = m.CoalesceRecycle
+	// A rootfs worker that starts or exits after the rollout's own early
+	// report asks for another, on the same coalescing signal (#1865).
+	svc.OnWorkerChange = func(string) { nudgeStatus() }
 	if routes, err := reg.List(); err == nil {
 		m.Bootstrap(routes) // spec §8.5: awake, healthy instances record their serving build
 		m.Pass(routes)

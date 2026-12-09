@@ -480,6 +480,14 @@ func (a *Service) runWorkerStart(ctx context.Context, wb RootfsWorkerBackend, e 
 			a.strayWorkerLocked(e, wk, now, started)
 			wk.strayAt = time.Time{}
 		}
+		// It reads running now, after reading restarting: ask for a
+		// report (#1865), unless it is in its crash loop, where only
+		// entering and leaving the loop asks (noteWorkerExitLocked).
+		// Under a.mu, which the hook's contract allows, and before
+		// startDone closes, so a start that is done has asked.
+		if installed && !wk.crashLoop && a.OnWorkerChange != nil {
+			a.OnWorkerChange(e.host)
+		}
 		wk.starting = false
 		close(wk.startDone)
 		a.mu.Unlock()
@@ -683,8 +691,23 @@ type workerReleaser interface {
 // tell [pf W1.16] gives an operator line, and for a worker that ended
 // RFS-3-C35 in C09's place, paced the same way (Task 11 end-to-end, #366);
 // a failed start never ran, so it gets the operator line alone
-// (platform-39). The caller holds a.mu.
+// (platform-39). It asks for a report (OnWorkerChange, #1865) when what
+// RootfsWorkers says moves: the worker enters or leaves its crash loop, or
+// one that ran outside the loop exits. A failed start outside the loop
+// read restarting and still does, and the exits of a worker that stays in
+// its loop ask nothing, so a crash loop does not raise the report rate.
+// The caller holds a.mu.
 func (a *Service) noteWorkerExitLocked(e *actEntry, wk *rootfsWorker, now time.Time) {
+	if a.OnWorkerChange != nil {
+		wasLoop, ran := wk.crashLoop, !wk.startFailed
+		defer func() {
+			// Under a.mu, which the hook's contract allows: it never
+			// blocks.
+			if wk.crashLoop != wasLoop || (ran && !wasLoop) {
+				a.OnWorkerChange(e.host)
+			}
+		}()
+	}
 	if !wk.started.IsZero() && now.Sub(wk.started) >= sidecarHealthyRun {
 		wk.backoff, wk.crashLoop = 0, false
 	}

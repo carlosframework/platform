@@ -1647,6 +1647,18 @@ type Service struct {
 	// Service. Set before Start, like OnWake. Plan 5's scheduler fills it.
 	CoalesceRecycle func(host string) bool
 
+	// OnWorkerChange, when set, hears that a rootfs worker of host changed
+	// what RootfsWorkers reports for it: it started outside a crash loop,
+	// it exited after running outside one, it entered or left its crash
+	// loop, or its awake entry began to stop. A worker that stays in its
+	// crash loop asks nothing on each exit and restart. The agent
+	// wires it to the status loop's early-report signal (#1865), so the
+	// box report's worker count follows a worker that starts after the
+	// rollout's own early report. It may be called with a.mu held: it must
+	// not block and must never call back into Service. Nil asks nothing.
+	// Set before Start, like OnWake.
+	OnWorkerChange func(host string)
+
 	// BeforeExec records, under the instance's lease, that build is about
 	// to run against host's database (settings spec §4.2), before every
 	// spawn (recordBuild). The context names the lease's location
@@ -3609,6 +3621,12 @@ func (a *Service) beginStopLocked(e *actEntry, why string) {
 	// that has already exited, leaves it to read the exit as the build's.
 	if e.firstWatch != nil && !e.unexpectedExit && (e.proc == nil || !e.proc.Exited()) {
 		e.firstWatch()
+	}
+	if e.state == actAwake && (len(e.rootfsWorkers) > 0 || len(e.strayRootfsWorkers) > 0) && a.OnWorkerChange != nil {
+		// Its workers read stopped from here on (RootfsWorkers): ask for a
+		// report (#1865), once, under a.mu, which the hook's contract
+		// allows.
+		defer a.OnWorkerChange(e.host)
 	}
 	e.state = actStopping
 	e.stopWhy = why
