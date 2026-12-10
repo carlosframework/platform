@@ -56,6 +56,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -205,6 +206,12 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 		log.Printf("console: attach %s: registry: %v", host, err)
 		return attachResult{}, &doorRefusal{Status: http.StatusInternalServerError,
 			Msg: "could not read this deployment's routes — try again in a moment"}
+	}
+	if route == "" && selfChannel == "" {
+		var ref *doorRefusal
+		if route, ref = s.recordedRouteHost(ctx, acct.Sqid, app, host); ref != nil {
+			return attachResult{}, ref
+		}
 	}
 	claim := domains.Claim{
 		Schema: 1, Host: host, Account: acct.Sqid, App: app, Route: route,
@@ -608,6 +615,57 @@ func (s *Server) readyRouteHost(sqid, app, attaching string) (alias, selfChannel
 		}
 	}
 	return alias, selfChannel, nil
+}
+
+// recordedRouteHost is readyRouteHost's second look, taken when this box's
+// registry has nothing to alias. The registry only holds the routes this
+// box serves, and an instance in another region (or on a fleet) is minted
+// on its own box alone (provision's inScope), so an app running anywhere
+// but here looked route-less and its domain was declared a static first
+// route — on a channel holding binary builds, so every edge answered
+// "static site unavailable" (feed.grove.dev, 2026-12-10). The app's
+// instance records are deployment-wide; the first home instance among
+// them, in host order, is the alias target. The box that holds that route
+// materializes the alias (domains.ReconcileAliases); the others skip it.
+//
+// A record for the host being attached is the first-route branch's
+// business, as in readyRouteHost: it returns "" so that branch refuses it
+// or adopts it exactly as it did before this look existed (an unreadable
+// one too). A replica is never the target — the app's hosts resolve to its
+// home instance. Nor is a static record: static is minted on every box,
+// this one included (provision's everywhereClass), so readyRouteHost has
+// already answered for it, and taking a not-yet-ready one here would turn
+// a purchase's www attach into an alias of the apex it just declared.
+//
+// A listing that is cut short or skips a record it could not read, and
+// found no target in what it did read, is refused rather than taken as
+// "no instances": the record it missed may be the instance, and the
+// static route that "no instances" leads to is the bug this exists for.
+func (s *Server) recordedRouteHost(ctx context.Context, sqid, app, attaching string) (string, *doorRefusal) {
+	recs, truncated, skipped, err := s.listRecordsComplete(ctx, sqid, app, instanceListMax)
+	if err != nil {
+		log.Printf("console: attach %s: list %s/%s records: %v", attaching, sqid, app, err)
+		return "", &doorRefusal{Status: http.StatusInternalServerError,
+			Msg: "could not read this app's instances — try again in a moment"}
+	}
+	if slices.Contains(skipped, attaching) {
+		return "", nil
+	}
+	target := ""
+	for _, rec := range recs {
+		if rec.Host == attaching {
+			return "", nil
+		}
+		if target == "" && rec.Role == "" && rec.KindOrDefault() != "static" {
+			target = rec.Host
+		}
+	}
+	if target == "" && (truncated || len(skipped) > 0) {
+		log.Printf("console: attach %s: %s/%s records incomplete (truncated=%v skipped=%v)", attaching, sqid, app, truncated, skipped)
+		return "", &doorRefusal{Status: http.StatusInternalServerError,
+			Msg: "could not read this app's instances — try again in a moment"}
+	}
+	return target, nil
 }
 
 // attachChannel resolves the channel a first-route record follows: the flag

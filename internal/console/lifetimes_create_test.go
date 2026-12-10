@@ -2240,10 +2240,13 @@ func TestDispatchFollowsTheUnit(t *testing.T) {
 	ctx := context.Background()
 	l := newLifetimesFx(t)
 	acct, _ := l.fx.st.AccountBySqid("bab")
-	legacyRecord(t, l.fx.rel, ltOld, "stable")
+	// The domain is attached before the app has an instance, so it is a
+	// first-route (static) record for the detach to delete: attached after,
+	// it would alias the instance and leave no record at its key.
 	if _, ref := l.fx.srv.attachDomain(ctx, acct, ltApp, ltDomain, "", "stable", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("attach = %+v", ref)
 	}
+	legacyRecord(t, l.fx.rel, ltOld, "stable")
 	bucket := &ltStore{Store: l.fx.rel}
 	l.fx.srv.cfg.Releases = bucket
 	createGate, createHook := pauseNth(t, "put", recKey(ltApp, ltOne), 1)

@@ -827,3 +827,90 @@ func TestAttachNeverAliasesOntoASidecar(t *testing.T) {
 		t.Fatalf("attach aliased onto %q, want the app's real route %q", res.Claim.Route, want)
 	}
 }
+
+// TestAttachAliasesARouteThatLivesOnAnotherBox is feed.grove.dev
+// (2026-12-10): the app's one instance runs in another region, so its route
+// is minted only on that region's box and the console's own registry has no
+// row for it. The instance RECORD is deployment-wide, though, and it is what
+// the attach must alias. Declaring a static first route instead put the
+// domain on a channel holding only binary builds, and every edge answered
+// "static site unavailable".
+func TestAttachAliasesARouteThatLivesOnAnotherBox(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "feed", "v1")
+	seedChannel(t, fx, "feed", "edge", "v1")
+	far := "feed." + fx.sqid + ".oncarlos.com"
+	if err := provision.CreateRecord(context.Background(), fx.rel, provision.Record{
+		Schema: 1, Host: far, App: "feed", Account: fx.sqid,
+		Slug: "feed", Channel: "edge", Region: "us",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The console's box holds a route for some OTHER app only.
+	fx.srv.cfg.Registry = attachRegistry(t,
+		registry.Route{Host: "other." + fx.sqid + ".oncarlos.com", Kind: "static", App: "other",
+			Account: fx.sqid, Channel: "edge", Status: "ready"},
+	)
+
+	const host = "feed.grove.dev"
+	res, ref := fx.srv.attachDomain(context.Background(), acct, "feed", host, "", "", "paul@keymail.dev")
+	if ref != nil {
+		t.Fatalf("attach: refused %+v", ref)
+	}
+	if res.FirstRoute || res.Claim.Route != far {
+		t.Fatalf("attach = route %q first=%v, want an alias onto the far instance %q", res.Claim.Route, res.FirstRoute, far)
+	}
+	if _, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "feed", host); err == nil {
+		t.Fatal("attach wrote a record for the domain — an alias needs none, and a static one serves nothing here")
+	}
+}
+
+// TestAttachSkipsReplicaRecords: a replica is a second copy placed near
+// buyers, not the instance the app's hosts resolve to, so it is never the
+// alias target while the home instance exists.
+func TestAttachSkipsReplicaRecords(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "feed", "v1")
+	seedChannel(t, fx, "feed", "edge", "v1")
+	home := "feed." + fx.sqid + ".oncarlos.com"
+	for _, rec := range []provision.Record{
+		{Schema: 1, Host: "a-replica." + fx.sqid + ".oncarlos.com", App: "feed", Account: fx.sqid,
+			Slug: "feed", Channel: "edge", Region: "us", Role: "replica"},
+		{Schema: 1, Host: home, App: "feed", Account: fx.sqid, Slug: "feed", Channel: "edge", Region: "us"},
+	} {
+		if err := provision.CreateRecord(context.Background(), fx.rel, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, ref := fx.srv.attachDomain(context.Background(), acct, "feed", "feed.grove.dev", "", "", "paul@keymail.dev")
+	if ref != nil {
+		t.Fatalf("attach: refused %+v", ref)
+	}
+	if res.Claim.Route != home {
+		t.Fatalf("claim route = %q, want the home instance %q", res.Claim.Route, home)
+	}
+}
+
+// TestAttachRefusesWhenAnInstanceRecordCannotBeRead: the record the
+// listing could not read may be the app's one instance, and "no instances"
+// is what declares a static first route — the feed.grove.dev bug. With no
+// alias target among what did read, the attach refuses, retryably, and
+// writes nothing.
+func TestAttachRefusesWhenAnInstanceRecordCannotBeRead(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "feed", "v1")
+	seedChannel(t, fx, "feed", "edge", "v1")
+	key := provision.RecordKey(fx.sqid, "feed", "feed."+fx.sqid+".oncarlos.com")
+	if _, err := fx.rel.Put(context.Background(), key, []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	const host = "feed.grove.dev"
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "feed", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 500 {
+		t.Fatalf("refusal = %+v, want a retryable 500", ref)
+	}
+	claimAbsent(t, fx, host)
+	if _, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "feed", host); err == nil {
+		t.Fatal("a refused attach wrote a record")
+	}
+}
