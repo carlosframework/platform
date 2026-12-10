@@ -11,7 +11,7 @@ You need:
 - A LiveKit Cloud project. Its settings page gives you the project URL, such as `wss://shop-a1b2c3.livekit.cloud`, and an API key and secret.
 - An object store for the app, made with `carlos store create --app shop`, on a deployment with media conversion turned on. The store must pass the check on the media conversion page. A store made with `carlos store create` and left alone passes.
 - A Service credential for media conversion, as in [the media conversion example](/docs/media-conversion#an-example). Once write credentials are on, use that credential to get a write credential for each recording.
-- Write credentials turned on for your deployment. Your operator does that. While write credentials are off, the `--write` and `--revoke` forms and their API routes return `503` with one of two codes. `write_credentials_not_configured` means your deployment hasn't turned them on. `write_credentials_not_released` means the deployment has them turned on, but this console release cannot issue them yet. Until they're on, record with the store's own credential instead, as in [Until write credentials are on](#until-write-credentials-are-on).
+- Write credentials, once they're available. They're coming, and no console release issues them yet. Until then, the `--write` and `--revoke` forms and their API routes return `503` with one of two codes. `write_credentials_not_configured` means your deployment hasn't turned them on. `write_credentials_not_released` means the deployment has them turned on, but this console release cannot issue them yet. Meanwhile, record with the store's own credential instead, as in [Until write credentials are on](#until-write-credentials-are-on).
 - CLI v0.43.8 or later for `carlos store credential`. An older CLI doesn't know the command and prints the `carlos store` usage instead.
 
 What the platform needs from your app:
@@ -318,7 +318,7 @@ Conversion counts against your account's [media allowance](/docs/media-conversio
 If LiveKit can't upload the recording to your store, the recording isn't in your store and there is nothing to convert. Two common causes:
 
 - **The store is full.** A store past its plan's storage allowance refuses new objects, recordings included.
-- **The write credential stopped working before the upload.** LiveKit uses the credential it was given when the recording started, and uploads at the end. The upload fails if the recording runs longer than the credential lasts, or if you run `carlos store credential --revoke --app shop` during a stream. Rotating the store's own credential with `carlos store rotate` doesn't affect write credentials.
+- **The write credential stopped working before the upload.** This applies once write credentials are on. LiveKit uses the credential it was given when the recording started, and uploads at the end. The upload fails if the recording runs longer than the credential lasts, or if you run `carlos store credential --revoke --app shop` during a stream. Rotating the store's own credential with `carlos store rotate` doesn't affect write credentials.
 
 Without a backup copy, the webhook reports `EGRESS_FAILED`, and its error says the upload failed. With backup storage, it reports `EGRESS_COMPLETE` with `backup_storage_used` set instead.
 

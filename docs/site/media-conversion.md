@@ -2,6 +2,15 @@
 
 A phone hands your app a video that won't play everywhere: HEVC in a `.mov`, 4K at 60 frames a second, turned on its side. Media conversion produces files for browser playback. Your app uploads the original to its own store, asks the console to convert it, and checks back until the job is done. The converted files land in the same store, and your app serves them like any other object.
 
+## Before you start
+
+You need:
+
+- An object store for the app, made with `carlos store create --app shop`. It must pass the store check under [Starting a conversion](/docs/media-conversion#starting-a-conversion). A store made with `carlos store create` and left alone passes.
+- A deployment with conversion turned on. Carloku has it on. On your own deployment, the operator sets up the conversion engine and turns on `store_conversion`. Until then, a request to start a conversion is refused with `not_configured`.
+- For uploads from a browser, `carlos store uploads enable` on the store. See [Uploads from a browser](/docs/media-conversion#uploads-from-a-browser).
+- For your app's server, a Service credential, as in the example below. From a terminal, `carlos media` uses your own sign-in.
+
 ## What you get
 
 `video-720p` is the default. It makes an H.264 video, with AAC sound when the source has audio, at most 1280 by 720 in either orientation and 30 frames a second. It never scales a video up, it applies the rotation, and it converts HDR to standard range. You get three files:
@@ -74,6 +83,19 @@ Step 3 is a `GET` of `/api/cli/apps/{account}/shop/media/conversions/<id>` with 
 ```
 
 Save the output keys with the upload. Your app learns them only from this answer.
+
+## From a terminal
+
+`carlos media` sends the same request with your own sign-in, which is handy for trying a file before your app does it:
+
+```sh
+carlos media convert uploads/a1b2.mov --app shop --wait
+carlos media convert uploads/talk.mp3 --app shop --preset audio-aac
+carlos media convert uploads/long.mov --app shop --class long
+carlos media status 5e0b7a9c1d3f5b7d9e1a3c5e7f9b1d03 --app shop
+```
+
+`--wait` follows the job until it is done or failed. `carlos media status` shows a job's state, its output keys once it is done, and why it failed if it did. See [carlos media](/docs/cli#carlos-media).
 
 ## Starting a conversion
 
@@ -216,6 +238,8 @@ Fair use applies on every deployment. By default an account can have 20 conversi
 ### The allowance
 
 Your deployment can give your account a monthly allowance of media minutes, shared by its apps. Where billing is on, the account's Billing page shows the allowance and how much you've used. A minute of video up to 1080p counts as 1 media minute, a minute of video above 1080p counts as 2, and a minute of audio counts as 0.1, so 10 minutes of audio is 1 media minute.
+
+On Carloku, the allowance is 10 media minutes a month on Free, 150 on Personal, 300 on Teams and 3,000 on Business. A media pack adds 1,000 media minutes a month, on any paid plan. See [Carloku pricing](https://carloku.com/pricing/).
 
 A done job is charged for the length of its source: 1 media minute per minute for video up to 1080p, 2 for video above 1080p, and 0.1 for audio. A failed job is charged for the engine time it used: 1 media minute per minute for video, or 0.1 for audio. A failed long video job whose result says the video is above 1080p is charged at 2 media minutes per minute. If the engine loses the task record, the job is charged the full time it was allowed to run, at 1 media minute per minute for video or 0.1 for audio. A job that never starts is uncharged. While a job runs, the most it could cost is held against the allowance. A long video job is held at 2 media minutes per minute because nothing is known of the picture until the engine reads the file.
 

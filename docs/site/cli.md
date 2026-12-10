@@ -2529,7 +2529,7 @@ carlos store credential --write --prefix recordings/ --ttl 4h --app shop --json
 carlos store credential --revoke --app shop
 ```
 
-Prints a temporary credential that can only upload files under one folder of the app's store. Give it to a service that uploads for you, such as a [LiveKit recorder](/docs/live-streams-bring-your-own-livekit), instead of the store's own credential.
+Write credentials are coming: no console release issues them yet (see below). Once they're available, this prints a temporary credential that can only upload files under one folder of the app's store. Give it to a service that uploads for you, such as a [LiveKit recorder](/docs/live-streams-bring-your-own-livekit), instead of the store's own credential.
 
 A write credential can upload a file under `--prefix`, including in parts, and nothing else. It can't read, list, delete or tag a file, change a bucket setting, or reach any other folder or store. It can replace a file already under its folder, so give each service a folder of its own. `--prefix` ends in `/`, and it can't be `derived/` or a folder under it, where media conversion writes.
 
@@ -2545,7 +2545,7 @@ Authorization: Bearer <service token>
 
 `--revoke` stops every write credential the store has issued so far. It can take a few minutes to reach every upload, and you can mint a new one a minute or two later. Rotating the store's own credential with `carlos store rotate` doesn't affect write credentials.
 
-Write credentials need AWS S3. Your operator turns them on. While write credentials are off, the `--write` and `--revoke` forms and their API routes return `503` with one of two codes. `write_credentials_not_configured` means your deployment hasn't turned them on. `write_credentials_not_released` means the deployment has them turned on, but this console release cannot issue them yet. Until then, a service can use the store's own credential from the app's environment, as the [LiveKit guide](/docs/live-streams-bring-your-own-livekit#until-write-credentials-are-on) shows. That credential can read, list and delete every file in the store.
+Write credentials need AWS S3. They're coming, and no console release issues them yet. Until then, the `--write` and `--revoke` forms and their API routes return `503` with one of two codes. `write_credentials_not_configured` means your deployment hasn't turned them on. `write_credentials_not_released` means the deployment has them turned on, but this console release cannot issue them yet. Meanwhile, a service can use the store's own credential from the app's environment, as the [LiveKit guide](/docs/live-streams-bring-your-own-livekit#until-write-credentials-are-on) shows. That credential can read, list and delete every file in the store.
 
 `carlos store credential` needs CLI v0.43.8 or later. An older CLI doesn't know the command and prints the `carlos store` usage instead.
 
@@ -2744,7 +2744,7 @@ Convert an object from a terminal and follow the job. Apps call the same API wit
 carlos media convert uploads/a1b2.mov --app shop --wait
 ```
 
-Starts converting one object, or shows the existing job when that object was already sent with the same preset and class. With --wait it follows the job until it is done or failed.
+Starts converting one object, or shows the existing job when that object was already sent with the same preset and class. `--preset` is `video-720p` (the default) or `audio-aac`, and `--class` is `short` or `long`. With no class, the source's size picks it. With --wait it follows the job until it is done or failed.
 
 #### carlos media status
 
