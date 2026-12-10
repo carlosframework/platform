@@ -24,7 +24,8 @@ import (
 
 const (
 	stripeSetupScript = "../../scripts/stripe-setup.sh"
-	approvedBook      = "../../deploy/billing/pricebook-2026-11-26-v1.json"
+	approvedBook      = "../../deploy/billing/pricebook-2026-12-10-v1.json"
+	mediaBook         = "../../deploy/billing/pricebook-2026-11-26-v1.json"
 	freeStorageBook   = "../../deploy/billing/pricebook-2026-11-15-v2.json"
 	flatApprovedBook  = "../../deploy/billing/pricebook-2026-11-14-v2.json"
 	prevApprovedBook  = "../../deploy/billing/pricebook-2026-11-01-v1.json"
@@ -364,7 +365,7 @@ func TestStripeSetupLiveApply(t *testing.T) {
 		}
 	}
 	for _, p := range fw.Objects["prices"] {
-		if k, _ := p["lookup_key"].(string); !strings.HasPrefix(k, "2026-11-26-v1/") {
+		if k, _ := p["lookup_key"].(string); !strings.HasPrefix(k, "2026-12-10-v1/") {
 			t.Errorf("price %v has lookup key %q, not one of the approved book's", p["id"], k)
 		}
 	}
@@ -377,7 +378,7 @@ func TestStripeSetupLiveApply(t *testing.T) {
 	if got := fw.Objects["webhook_endpoints"][0]["enabled_events"]; !reflect.DeepEqual(got, webhookEvents) {
 		t.Errorf("webhook endpoint events %v, want %v", got, webhookEvents)
 	}
-	for _, want := range []string{"CARLOS_BILLING=live", `"2026-11-26-v1/pack/apps/gbp":"price_`, "rk_live_"} {
+	for _, want := range []string{"CARLOS_BILLING=live", `"2026-12-10-v1/pack/apps/gbp":"price_`, "rk_live_"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, stdout)
 		}
@@ -455,7 +456,7 @@ func TestStripeSetupLiveDryRunSendsNothing(t *testing.T) {
 			}
 		}
 	}
-	if printed == 0 || !strings.Contains(stdout, "2026-11-26-v1/personal/usd") || !strings.Contains(stdout, "CARLOS_BILLING=live") {
+	if printed == 0 || !strings.Contains(stdout, "2026-12-10-v1/personal/usd") || !strings.Contains(stdout, "CARLOS_BILLING=live") {
 		t.Fatalf("the dry run printed no live plan:\n%s", stdout)
 	}
 }
@@ -581,7 +582,7 @@ func TestStripeSetupReplayedArchivedPriceStops(t *testing.T) {
 	fw := w.load()
 	archived := ""
 	for _, p := range fw.Objects["prices"] {
-		if p["lookup_key"] == "2026-11-26-v1/personal/usd" {
+		if p["lookup_key"] == "2026-12-10-v1/personal/usd" {
 			p["active"], p["lookup_key"] = false, nil
 			archived = p["id"].(string)
 		}
@@ -611,10 +612,12 @@ func TestStripeSetupReplayedArchivedPriceStops(t *testing.T) {
 // installs). Books for catalog 2026-10-20-v1 priced its per-member team
 // plans, which this console no longer loads (#1033); they stay as the
 // record of what was sold, and a subscription bought under one keeps its
-// price keys. approvedBook is the newest approved book, 2026-11-26-v1: the
-// media pack and media allowances (Paul approved its amounts directly on
-// 2026-11-26, so it has no draft). freeStorageBook, 2026-11-15-v2 (Paul,
-// 2026-11-15, #1086), is the one before it, written from the draft
+// price keys. approvedBook is the newest approved book, 2026-12-10-v1:
+// mediaBook (2026-11-26-v1) with the media pack priced for a year and
+// smaller media allowances (Paul approved both directly on 2026-12-10, so
+// it has no draft). mediaBook added the media pack and media allowances
+// (Paul, 2026-11-26). freeStorageBook, 2026-11-15-v2 (Paul,
+// 2026-11-15, #1086), is the one before that, written from the draft
 // 2026-11-15-v1, which stays a draft; flatApprovedBook, 2026-11-14-v2, is
 // the one before that.
 func TestRepoPriceBooksLoad(t *testing.T) {
@@ -672,7 +675,7 @@ func TestRepoPriceBooksLoad(t *testing.T) {
 	if current == 0 {
 		t.Error("no book prices a catalog in deploy/billing")
 	}
-	for book, catalog := range map[string]string{flatApprovedBook: "2026-11-14-v1", freeStorageBook: "2026-11-15-v1"} {
+	for book, catalog := range map[string]string{flatApprovedBook: "2026-11-14-v1", freeStorageBook: "2026-11-15-v1", mediaBook: "2026-11-26-v1"} {
 		if b, err := plans.LoadPriceBook(book, catalogFor(catalog)); err != nil || !b.Approved() {
 			t.Errorf("%s: %v; want an approved book that loads", book, err)
 		}
@@ -694,7 +697,7 @@ const freeStorageDraftBook = "../../deploy/billing/pricebook-2026-11-15-v1.json"
 
 // The flat book (#1033) on an account that already has the previous
 // approved book's objects: a sandbox --apply of the default (approved flat)
-// book reuses the eight products, makes the media pack's (2026-11-26-v1),
+// book reuses the eight products, makes the media pack's (2026-12-10-v1),
 // and adds its 27 prices beside the earlier ones, Teams and Business at
 // their flat yearly price; the printed price map names only the default
 // book's keys. A live run, dry runs included, refuses the flat draft.
@@ -715,10 +718,10 @@ func TestStripeSetupFlatBook(t *testing.T) {
 		t.Errorf("%d prices, want the earlier book's 24 and the default book's 27", n)
 	}
 	want := map[string]float64{
-		"2026-11-26-v1/community/eur": 5000, "2026-11-26-v1/community/usd": 6000, "2026-11-26-v1/community/gbp": 4500,
-		"2026-11-26-v1/business/eur": 50000, "2026-11-26-v1/business/usd": 60000, "2026-11-26-v1/business/gbp": 45000,
-		"2026-11-26-v1/personal/eur":   2400,
-		"2026-11-26-v1/pack/media/usd": 1200, "2026-11-26-v1/pack/media/eur": 1000, "2026-11-26-v1/pack/media/gbp": 900,
+		"2026-12-10-v1/community/eur": 5000, "2026-12-10-v1/community/usd": 6000, "2026-12-10-v1/community/gbp": 4500,
+		"2026-12-10-v1/business/eur": 50000, "2026-12-10-v1/business/usd": 60000, "2026-12-10-v1/business/gbp": 45000,
+		"2026-12-10-v1/personal/eur":   2400,
+		"2026-12-10-v1/pack/media/usd": 12000, "2026-12-10-v1/pack/media/eur": 10000, "2026-12-10-v1/pack/media/gbp": 9000,
 	}
 	for _, p := range fw.Objects["prices"] {
 		k, _ := p["lookup_key"].(string)
@@ -743,7 +746,7 @@ func TestStripeSetupFlatBook(t *testing.T) {
 		t.Fatalf("printed price map %q: %v, want the default book's 27 keys", line, err)
 	}
 	for k := range printed {
-		if !strings.HasPrefix(k, "2026-11-26-v1/") {
+		if !strings.HasPrefix(k, "2026-12-10-v1/") {
 			t.Errorf("printed key %q is not the default book's", k)
 		}
 	}

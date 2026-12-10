@@ -170,6 +170,73 @@ func TestMediaCatalogAddsMediaOnly(t *testing.T) {
 	}
 }
 
+// Catalog and book 2026-12-10-v1 (Paul, 2026-12-10) are 2026-11-26-v1 with
+// the media numbers fixed: book prices are yearly, so the media pack costs
+// USD 120, EUR 100 and GBP 90 a year, and each plan's monthly media minutes
+// come down to Free 10, Personal 150, Teams 300 and Business 3,000. The
+// pack itself (1,000 minutes, at most 20, on the paid plans) and every
+// other plan, pack, limit and amount are unchanged.
+func TestMediaFixChangesMediaNumbersOnly(t *testing.T) {
+	read := func(name string) map[string]any {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(repoBilling, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	was, now := read("catalog-2026-11-26-v1.json"), read("catalog-2026-12-10-v1.json")
+	if now["version"] != "2026-12-10-v1" {
+		t.Errorf("catalog version %v", now["version"])
+	}
+	now["version"] = was["version"]
+	nowPlans := now["plans"].(map[string]any)
+	wasPlans := was["plans"].(map[string]any)
+	for name, minutes := range map[string]float64{"free": 10, "personal": 150, "community": 300, "business": 3000} {
+		limits := nowPlans[name].(map[string]any)["limits"].(map[string]any)
+		if limits["media_minutes_month"] != minutes {
+			t.Errorf("%s media_minutes_month %v, want %v", name, limits["media_minutes_month"], minutes)
+		}
+		limits["media_minutes_month"] = wasPlans[name].(map[string]any)["limits"].(map[string]any)["media_minutes_month"]
+	}
+	if !reflect.DeepEqual(was, now) {
+		t.Errorf("catalog 2026-12-10-v1 changed more than the media minutes:\n was %v\n now %v", was, now)
+	}
+
+	wasBook, nowBook := read("pricebook-2026-11-26-v1.json"), read("pricebook-2026-12-10-v1.json")
+	if nowBook["version"] != "2026-12-10-v1" || nowBook["catalog_version"] != "2026-12-10-v1" || nowBook["status"] != "approved" {
+		t.Errorf("book version %v, catalog %v, status %v", nowBook["version"], nowBook["catalog_version"], nowBook["status"])
+	}
+	nowBook["version"], nowBook["catalog_version"] = wasBook["version"], wasBook["catalog_version"]
+	packs := nowBook["packs"].(map[string]any)
+	if got, want := packs["media"], any(map[string]any{"usd": 12000.0, "eur": 10000.0, "gbp": 9000.0}); !reflect.DeepEqual(got, want) {
+		t.Errorf("media pack %v, want %v", got, want)
+	}
+	packs["media"] = wasBook["packs"].(map[string]any)["media"]
+	if !reflect.DeepEqual(wasBook, nowBook) {
+		t.Errorf("book 2026-12-10-v1 changed more than the media pack:\n was %v\n now %v", wasBook, nowBook)
+	}
+
+	c, err := LoadCatalog(filepath.Join(repoBilling, "catalog-2026-12-10-v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, err := c.Effective("personal", map[string]int{"media": 2}, nil); err != nil || l.MediaMinutesMonth != 2150 {
+		t.Errorf("personal with two media packs: %d media minutes, %v; want 2150", l.MediaMinutesMonth, err)
+	}
+	if _, err := c.Effective("free", map[string]int{"media": 1}, nil); err == nil {
+		t.Error("free took a media pack")
+	}
+	if _, err := LoadPriceBook(filepath.Join(repoBilling, "pricebook-2026-12-10-v1.json"), c); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestKeptStorageRefuses(t *testing.T) {
 	base, err := os.ReadFile(filepath.Join(repoBilling, "catalog-2026-11-15-v1.json"))
 	if err != nil {
