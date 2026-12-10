@@ -54,9 +54,48 @@ const (
 	pdfFailed      pdfOutcome = "failed"
 )
 
+// pdfReason says why the door refused a request (#1870). It is stored on
+// refused rows only; every other outcome stores "". Rows from consoles
+// before #1870 have "" too.
+type pdfReason string
+
+const (
+	pdfReasonUnknownRoute    pdfReason = "unknown_route"
+	pdfReasonWebhook         pdfReason = "webhook"
+	pdfReasonUnconfigured    pdfReason = "unconfigured"
+	pdfReasonTooLarge        pdfReason = "too_large"
+	pdfReasonPlanCap         pdfReason = "plan_cap"
+	pdfReasonAppInflight     pdfReason = "app_inflight"
+	pdfReasonAccountInflight pdfReason = "account_inflight"
+	pdfReasonRate            pdfReason = "rate"
+	pdfReasonTotalInflight   pdfReason = "total_inflight"
+)
+
+// pdfRequestedRouteMax bounds the route stored for an unknown-route
+// refusal, which the caller chose.
+const pdfRequestedRouteMax = 100
+
+// pdfRequestedRoute is what an unknown-route row stores as its route: the
+// escaped path the caller asked for, printable ASCII only, at most
+// pdfRequestedRouteMax bytes including a closing "..." when cut. It is a
+// label for operators, never matched against pdfRoutes.
+func pdfRequestedRoute(raw string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r < 0x21 || r > 0x7e {
+			return -1
+		}
+		return r
+	}, raw)
+	if len(clean) > pdfRequestedRouteMax {
+		clean = clean[:pdfRequestedRouteMax-3] + "..."
+	}
+	return clean
+}
+
 type pdfRenderRow struct {
 	Account, App, Credential, Route string
 	Outcome                         pdfOutcome
+	Reason                          pdfReason
 	Status                          int
 	BytesIn, BytesOut               int64
 	Duration                        time.Duration
@@ -85,6 +124,9 @@ func (s *Server) handleAPIPDF(w http.ResponseWriter, r *http.Request) {
 				row.Outcome = outcome
 			}
 		}
+		if row.Outcome != pdfRefused {
+			row.Reason = ""
+		}
 		row.Status, row.BytesOut = out.status, out.bytes
 		if input != nil {
 			row.BytesIn = input.bytes.Load()
@@ -106,26 +148,31 @@ func (s *Server) handleAPIPDF(w http.ResponseWriter, r *http.Request) {
 	}
 	route, ok := pdfRoute(raw)
 	if !ok {
+		row.Route, row.Reason = pdfRequestedRoute(raw), pdfReasonUnknownRoute
 		jsonError(out, http.StatusNotFound, pdfText("pdf.unknown_route"))
 		return
 	}
 	row.Route = route
 	for name := range r.Header {
 		if strings.HasPrefix(strings.ToLower(name), "gotenberg-webhook-") {
+			row.Reason = pdfReasonWebhook
 			jsonError(out, http.StatusBadRequest, pdfText("pdf.webhook"))
 			return
 		}
 	}
 	if s.cfg.PDFEngine == "" {
+		row.Reason = pdfReasonUnconfigured
 		jsonError(out, http.StatusServiceUnavailable, pdfText("pdf.unconfigured"))
 		return
 	}
 	if r.ContentLength > 32<<20 {
+		row.Reason = pdfReasonTooLarge
 		jsonError(out, http.StatusRequestEntityTooLarge, pdfText("pdf.too_large"))
 		return
 	}
 	if err := s.pdfPlanCheck(r.Context(), acct, now); err != nil {
 		if isPlanCap(err) {
+			row.Reason = pdfReasonPlanCap
 			jsonError(out, http.StatusPaymentRequired, err.Error())
 		} else {
 			log.Printf("console: pdf plan check %s: %v", acct.Sqid, err)
@@ -136,6 +183,7 @@ func (s *Server) handleAPIPDF(w http.ResponseWriter, r *http.Request) {
 	}
 	release, refusal := s.pdfLimiter.acquire(acct.Sqid, app, now)
 	if refusal != nil {
+		row.Reason = refusal.Reason
 		out.Header().Set("Retry-After", strconv.Itoa(refusal.RetryAfter))
 		jsonError(out, refusal.Status, refusal.Msg)
 		return
@@ -218,7 +266,7 @@ func (s *Server) handleAPIPDF(w http.ResponseWriter, r *http.Request) {
 			var network net.Error
 			switch {
 			case input.tooLarge.Load() || errors.As(err, &tooLarge):
-				row.Outcome = pdfRefused
+				row.Outcome, row.Reason = pdfRefused, pdfReasonTooLarge
 				jsonError(w, http.StatusRequestEntityTooLarge, pdfText("pdf.too_large"))
 			case watchdog.outcome() == pdfFailed:
 				row.Outcome = pdfFailed

@@ -788,6 +788,8 @@ func (s *Store) migrateFeatures() error {
 		// (platform_store.go). Last: it alters accounts and cli_tokens, which
 		// migrate and migrateCLIAuth create.
 		s.migratePlatformAccounts,
+		// pdf_renders.reason (#1870, pdfrenders.go).
+		s.migratePDFRendersReason,
 	} {
 		if err := step(); err != nil {
 			return err

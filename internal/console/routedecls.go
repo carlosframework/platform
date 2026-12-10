@@ -1255,6 +1255,12 @@ var routeDecls = []routeDecl{
 	// an app asking about its own object.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/store/scan/object", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIScanObject},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/pdf/{route...}", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIPDF},
+	// The PDF door's own health check (#1870): the same credential as a
+	// render, but no render, admission slot, rate token, allowance or
+	// pdf_renders row. POST too, because Tito Go's start-up probe POSTs.
+	// More specific than {route...}, so the mux sends .../pdf/health here.
+	{Pattern: "GET /api/cli/apps/{account}/{app}/pdf/health", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIPDFHealth},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/pdf/health", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIPDFHealth},
 	// The media conversion door (media conversion spec §5.2): an app asks
 	// for one of its own store's objects to be converted, and reads the job
 	// back. Service, as PDF and scan/object: work inside the app's own

@@ -408,15 +408,16 @@ var claimReadProbes = map[string]claimProbe{
 		"/api/cli/platform/"+claimSecondSqid+"/customers", `"account":"`+claimCustomerSqid+`"`, `"ref":"census"`),
 	"route GET /api/cli/platform/{account}/customers/{customer}": claimAPIRead(claimPlatformCustomer,
 		"/api/cli/platform/"+claimSecondSqid+"/customers/"+claimCustomerSqid, `"account":"`+claimCustomerSqid+`"`),
-	"route GET /api/cli/billing/problems":         claimAPIRead(claimBillingProblemWorld, "/api/cli/billing/problems", `"reason":"unrecognised"`),
-	"route GET /api/cli/billing/revenue":          claimAPIRead(claimBillingWorld, "/api/cli/billing/revenue", `"accounts":`, `"arr":`),
-	"route GET /api/cli/billing/payments":         claimAPIRead(claimBillingWorld, "/api/cli/billing/payments", `"available":`, `"test_mode":`),
-	"route GET /api/cli/fleets/{account}/{fleet}": claimAPIRead(claimWorldFleet, "/api/cli/fleets/bab/pi", `"name":"pi"`),
-	"route GET /api/cli/system/managed-fleets":    claimAPIRead(nil, "/api/cli/system/managed-fleets", `"enabled":false`),
-	"route GET /api/cli/system/antivirus":         claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
-	"route GET /api/cli/system/pdf":               claimAPIRead(nil, "/api/cli/system/pdf", `"configured":false`, `"rendered_24h":0`, `"refused_24h":0`, `"failed_24h":0`),
-	"route GET /api/cli/system/media":             claimAPIRead(nil, "/api/cli/system/media", `"configured":false`, `"checks":{}`, `"done_24h":0`, `"failed_24h":0`),
-	"route GET /api/cli/system/backups":           claimAPIRead(nil, "/api/cli/system/backups", `"loaded":false`, `"regions":[`),
+	"route GET /api/cli/billing/problems":                claimAPIRead(claimBillingProblemWorld, "/api/cli/billing/problems", `"reason":"unrecognised"`),
+	"route GET /api/cli/billing/revenue":                 claimAPIRead(claimBillingWorld, "/api/cli/billing/revenue", `"accounts":`, `"arr":`),
+	"route GET /api/cli/billing/payments":                claimAPIRead(claimBillingWorld, "/api/cli/billing/payments", `"available":`, `"test_mode":`),
+	"route GET /api/cli/fleets/{account}/{fleet}":        claimAPIRead(claimWorldFleet, "/api/cli/fleets/bab/pi", `"name":"pi"`),
+	"route GET /api/cli/system/managed-fleets":           claimAPIRead(nil, "/api/cli/system/managed-fleets", `"enabled":false`),
+	"route GET /api/cli/system/antivirus":                claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
+	"route GET /api/cli/apps/{account}/{app}/pdf/health": claimAPIRead(nil, "/api/cli/apps/bab/titogo/pdf/health", `"door":"ok"`, `"engine":"not_configured"`),
+	"route GET /api/cli/system/pdf":                      claimAPIRead(nil, "/api/cli/system/pdf", `"configured":false`, `"rendered_24h":0`, `"refused_24h":0`, `"failed_24h":0`),
+	"route GET /api/cli/system/media":                    claimAPIRead(nil, "/api/cli/system/media", `"configured":false`, `"checks":{}`, `"done_24h":0`, `"failed_24h":0`),
+	"route GET /api/cli/system/backups":                  claimAPIRead(nil, "/api/cli/system/backups", `"loaded":false`, `"regions":[`),
 	"route GET /api/cli/system/geoip": func() claimProbe {
 		p := claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City")
 		p.serial = "claimWorldGeoip swaps the package variable geoipProbeAddrs (withFixtureProbes)"
@@ -448,6 +449,10 @@ var claimReadProbes = map[string]claimProbe{
 	"route POST /a/{sqid}/apps/new/region": {
 		do:   claimFormReply("/a/bab/apps/new/region", "tz", "Europe/Dublin"),
 		body: []string{`"code"`, `"source"`},
+	},
+	"route POST /api/cli/apps/{account}/{app}/pdf/health": {
+		do:   claimAPIReply(http.MethodPost, "/api/cli/apps/bab/titogo/pdf/health", ""),
+		body: []string{`"door":"ok"`, `"engine":"not_configured"`},
 	},
 	"route POST /api/cli/apps/{account}/{app}/regions/guess": {
 		do:   claimAPIReply(http.MethodPost, "/api/cli/apps/bab/titogo/regions/guess", `{"tz":"Europe/Dublin"}`),

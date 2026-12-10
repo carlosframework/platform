@@ -294,6 +294,8 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /api/cli/apps/{account}/{app}/store/versions":                        linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/store/restore":                        linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/pdf/{route...}":                       linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/pdf/health":                            linkedRefuse,
+	"POST /api/cli/apps/{account}/{app}/pdf/health":                           linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/media/conversions":                    linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/media/conversions/{id}":                linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/relay":                                linkedRefuse,

@@ -1038,6 +1038,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/system/jobs/{id}":                    claimRead("reads a system update job"),
 	"route GET /api/cli/system/layout":                       claimRead("reads the deployment layout intent"),
 	"route GET /api/cli/system/pdf":                          claimRead("reads PDF engine health, version and render counts; writes nothing"),
+	"route GET /api/cli/apps/{account}/{app}/pdf/health":     claimRead("the PDF door's health check (#1870): checks the credential and asks the stateless PDF engine; writes no pdf_renders row, app record or bucket object"),
+	"route POST /api/cli/apps/{account}/{app}/pdf/health":    claimRead("the PDF door's health check (#1870), POST for Tito Go's probe: checks the credential and asks the stateless PDF engine; writes no pdf_renders row, app record or bucket object"),
 	"route GET /api/cli/system/media":                        claimRead("reads the media engine's revision checks and the media_jobs counts; writes nothing"),
 	"route GET /api/cli/system/pointer-digests":              claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
 	"route GET /api/cli/system/status":                       claimRead("reads platform release status"),

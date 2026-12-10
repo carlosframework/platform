@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"text/tabwriter"
 	"time"
 	"unicode"
 
@@ -918,6 +919,7 @@ func systemPDFCommand() *clireg.Node {
 func runSystemPDFStatus(args []string) {
 	fs := flag.NewFlagSet("system pdf status", flag.ExitOnError)
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
+	asJSON := fs.Bool("json", false, systemPDFCopy["flag_json"])
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
@@ -925,9 +927,14 @@ func runSystemPDFStatus(args []string) {
 		os.Exit(2)
 	}
 	sess := requireStoreAPISession(*consoleFlag)
-	st, err := sess.systemPDFStatus(context.Background())
+	st, body, err := sess.systemPDFStatusBody(context.Background())
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *asJSON {
+		stdout.Write(body)
+		fmt.Fprintln(stdout)
+		return
 	}
 	printSystemPDF(stdout, st)
 }
@@ -960,6 +967,25 @@ func printSystemPDF(w io.Writer, st systemPDFStatus) {
 		fmt.Fprintf(w, "running now: %d\n", st.Running)
 	}
 	fmt.Fprintf(w, "last 24 hours: %d rendered, %d refused, %d failed\n", st.Rendered24h, st.Refused24h, st.Failed24h)
+	// #1870: why those were refused, and by whom. Consoles before it send
+	// neither list, and print nothing here.
+	if len(st.RefusedByReason) > 0 {
+		fmt.Fprintln(w, systemPDFCopy["by_reason"])
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		for _, c := range st.RefusedByReason {
+			fmt.Fprintf(tw, "  %s\t%d\n", clean(systemPDFReasonLabel(c.Reason)), c.Count)
+		}
+		tw.Flush()
+	}
+	if len(st.RefusedByApp) > 0 {
+		fmt.Fprintln(w, systemPDFCopy["by_app"])
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		for _, c := range st.RefusedByApp {
+			fmt.Fprintf(tw, "  %s/%s\t%s\t%s\t%s\t%d\n", clean(c.Account), clean(c.App), clean(c.Credential),
+				clean(systemPDFReasonLabel(c.Reason)), clean(c.Route), c.Count)
+		}
+		tw.Flush()
+	}
 }
 
 // ---- carlos system antivirus -------------------------------------------

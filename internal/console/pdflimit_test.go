@@ -72,12 +72,12 @@ func TestPDFLimiterAppInflight(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		releases = append(releases, pdfAcquire(t, l, "acct1/shop", now))
 	}
-	pdfWantRefusal(t, l, "acct1/shop", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 4)})
+	pdfWantRefusal(t, l, "acct1/shop", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 4), pdfReasonAppInflight})
 	// A sibling app in the same account has its own four.
 	for i := 0; i < 4; i++ {
 		releases = append(releases, pdfAcquire(t, l, "acct1/invoices", now))
 	}
-	pdfWantRefusal(t, l, "acct1/invoices", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 4)})
+	pdfWantRefusal(t, l, "acct1/invoices", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 4), pdfReasonAppInflight})
 	pdfAcquire(t, l, "acct2", now)()
 	releases[0]()
 	pdfAcquire(t, l, "acct1/shop", now)()
@@ -89,7 +89,7 @@ func TestPDFLimiterAppInflight(t *testing.T) {
 	for i := 0; i < 11; i++ {
 		pdfAcquire(t, l, "acct1/shop", now)()
 	}
-	pdfWantRefusal(t, l, "acct1/invoices", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+	pdfWantRefusal(t, l, "acct1/invoices", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60), pdfReasonRate})
 }
 
 func TestPDFLimiterAccountCap(t *testing.T) {
@@ -103,10 +103,10 @@ func TestPDFLimiterAccountCap(t *testing.T) {
 		releases = append(releases, pdfAcquire(t, l, "acct1/invoices", now))
 	}
 	// invoices is under its own four, but the account holds its six.
-	pdfWantRefusal(t, l, "acct1/invoices", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 6)})
-	pdfWantRefusal(t, l, "acct1/third", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 6)})
+	pdfWantRefusal(t, l, "acct1/invoices", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 6), pdfReasonAccountInflight})
+	pdfWantRefusal(t, l, "acct1/third", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 6), pdfReasonAccountInflight})
 	// The app limit is checked first and names the app.
-	pdfWantRefusal(t, l, "acct1/shop", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 4)})
+	pdfWantRefusal(t, l, "acct1/shop", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 4), pdfReasonAppInflight})
 	pdfAcquire(t, l, "acct2", now)()
 	releases[0]()
 	pdfAcquire(t, l, "acct1/invoices", now)()
@@ -128,7 +128,7 @@ func TestPDFLimiterFourNumberCompat(t *testing.T) {
 	now := time.Now()
 	a := pdfAcquire(t, l, "acct/a", now)
 	b := pdfAcquire(t, l, "acct/b", now)
-	pdfWantRefusal(t, l, "acct/c", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 2)})
+	pdfWantRefusal(t, l, "acct/c", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 2), pdfReasonAccountInflight})
 	a()
 	b()
 }
@@ -152,18 +152,18 @@ func TestPDFLimiterRate(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		pdfAcquire(t, l, "acct1", now)()
 	}
-	pdfWantRefusal(t, l, "acct1", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+	pdfWantRefusal(t, l, "acct1", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60), pdfReasonRate})
 	pdfAcquire(t, l, "acct2", now)()
 	pdfAcquire(t, l, "acct1", now.Add(time.Second))()
-	pdfWantRefusal(t, l, "acct1", now.Add(time.Second), pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+	pdfWantRefusal(t, l, "acct1", now.Add(time.Second), pdfRefusal{429, 1, pdfText("pdf.rate", 60), pdfReasonRate})
 }
 
 func TestPDFLimiterRateRoundsUp(t *testing.T) {
 	l := newPDFLimiter(pdfLimits{1, 10, 1, 2, 1})
 	now := time.Now()
 	pdfAcquire(t, l, "acct", now)()
-	pdfWantRefusal(t, l, "acct", now.Add(100*time.Millisecond), pdfRefusal{429, 6, pdfText("pdf.rate", 10)})
-	pdfWantRefusal(t, l, "acct", now.Add(5500*time.Millisecond), pdfRefusal{429, 1, pdfText("pdf.rate", 10)})
+	pdfWantRefusal(t, l, "acct", now.Add(100*time.Millisecond), pdfRefusal{429, 6, pdfText("pdf.rate", 10), pdfReasonRate})
+	pdfWantRefusal(t, l, "acct", now.Add(5500*time.Millisecond), pdfRefusal{429, 1, pdfText("pdf.rate", 10), pdfReasonRate})
 	pdfAcquire(t, l, "acct", now.Add(6*time.Second))()
 }
 
@@ -174,7 +174,7 @@ func TestPDFLimiterTotal(t *testing.T) {
 	for _, account := range []string{"a", "b", "c"} {
 		releases = append(releases, pdfAcquire(t, l, account, now))
 	}
-	pdfWantRefusal(t, l, "d", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine")})
+	pdfWantRefusal(t, l, "d", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine"), pdfReasonTotalInflight})
 	releases[0]()
 	for i := 0; i < 20; i++ {
 		pdfAcquire(t, l, "d", now)()
@@ -188,14 +188,14 @@ func TestPDFLimiterRefusalOrder(t *testing.T) {
 	l := newPDFLimiter(pdfLimits{1, 60, 1, 1, 1})
 	now := time.Now()
 	release := pdfAcquire(t, l, "a", now)
-	pdfWantRefusal(t, l, "a", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine")})
+	pdfWantRefusal(t, l, "a", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine"), pdfReasonTotalInflight})
 	release()
 	l = newPDFLimiter(pdfLimits{1, 60, 1, 2, 1})
 	release = pdfAcquire(t, l, "a", now)
-	pdfWantRefusal(t, l, "a", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 1)})
-	pdfWantRefusal(t, l, "a/other", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 1)})
+	pdfWantRefusal(t, l, "a", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 1), pdfReasonAppInflight})
+	pdfWantRefusal(t, l, "a/other", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 1), pdfReasonAccountInflight})
 	release()
-	pdfWantRefusal(t, l, "a", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+	pdfWantRefusal(t, l, "a", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60), pdfReasonRate})
 }
 
 func TestPDFLimiterReleaseIdempotent(t *testing.T) {
@@ -206,7 +206,7 @@ func TestPDFLimiterReleaseIdempotent(t *testing.T) {
 	first()
 	first()
 	third := pdfAcquire(t, l, "a", now)
-	pdfWantRefusal(t, l, "b", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine")})
+	pdfWantRefusal(t, l, "b", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine"), pdfReasonTotalInflight})
 	second()
 	third()
 }
@@ -263,7 +263,7 @@ func TestPDFLimiterReclaimsIdleAccounts(t *testing.T) {
 	}
 	pdfAcquire(t, l, "new", now.Add(time.Minute))()
 	pdfAcquire(t, l, "slow", now.Add(time.Minute))()
-	pdfWantRefusal(t, l, "slow", now.Add(time.Minute), pdfRefusal{429, 60, pdfText("pdf.rate", 1)})
+	pdfWantRefusal(t, l, "slow", now.Add(time.Minute), pdfRefusal{429, 60, pdfText("pdf.rate", 1), pdfReasonRate})
 }
 
 func TestPDFLimitsServerConfig(t *testing.T) {
@@ -273,7 +273,7 @@ func TestPDFLimitsServerConfig(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		defer pdfAcquire(t, fx.srv.pdfLimiter, "acct", now)()
 	}
-	pdfWantRefusal(t, fx.srv.pdfLimiter, "acct", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 2)})
+	pdfWantRefusal(t, fx.srv.pdfLimiter, "acct", now, pdfRefusal{429, 2, pdfText("pdf.busy_app", 2), pdfReasonAppInflight})
 }
 
 func TestPDFRateCopy(t *testing.T) {

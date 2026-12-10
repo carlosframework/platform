@@ -61,6 +61,7 @@ type pdfRefusal struct {
 	Status     int
 	RetryAfter int
 	Msg        string
+	Reason     pdfReason
 }
 
 type pdfAccountLimit struct {
@@ -76,6 +77,10 @@ type pdfLimiter struct {
 	accounts  map[string]*pdfAccountLimit
 	total     int
 	nextSweep time.Time
+	// health is the door health check's shared engine probe (#1870,
+	// apipdfhealth.go). It admits nothing and has its own lock; it lives
+	// here, with the door's other runtime state, rather than on Server.
+	health pdfEngineCheck
 }
 
 func newPDFLimiter(l pdfLimits) *pdfLimiter {
@@ -110,22 +115,22 @@ func (l *pdfLimiter) acquire(account, app string, now time.Time) (release func()
 		l.nextSweep = now.Add(time.Minute)
 	}
 	if l.total >= l.limits.TotalInflight {
-		return nil, &pdfRefusal{http.StatusServiceUnavailable, 2, pdfText("pdf.busy_engine")}
+		return nil, &pdfRefusal{http.StatusServiceUnavailable, 2, pdfText("pdf.busy_engine"), pdfReasonTotalInflight}
 	}
 	a := l.accounts[account]
 	if a == nil {
 		a = &pdfAccountLimit{apps: make(map[string]int), tokens: float64(l.limits.Burst), at: now}
 	}
 	if a.apps[app] >= l.limits.AppInflight {
-		return nil, &pdfRefusal{http.StatusTooManyRequests, 2, pdfText("pdf.busy_app", l.limits.AppInflight)}
+		return nil, &pdfRefusal{http.StatusTooManyRequests, 2, pdfText("pdf.busy_app", l.limits.AppInflight), pdfReasonAppInflight}
 	}
 	if l.limits.AccountInflight > 0 && a.inflight >= l.limits.AccountInflight {
-		return nil, &pdfRefusal{http.StatusTooManyRequests, 2, pdfText("pdf.busy_account", l.limits.AccountInflight)}
+		return nil, &pdfRefusal{http.StatusTooManyRequests, 2, pdfText("pdf.busy_account", l.limits.AccountInflight), pdfReasonAccountInflight}
 	}
 	tokens := l.tokens(a, now)
 	if tokens < 1 {
 		retry := max(1, int(math.Ceil((1-tokens)*60/float64(l.limits.PerMinute))))
-		return nil, &pdfRefusal{http.StatusTooManyRequests, retry, pdfText("pdf.rate", l.limits.PerMinute)}
+		return nil, &pdfRefusal{http.StatusTooManyRequests, retry, pdfText("pdf.rate", l.limits.PerMinute), pdfReasonRate}
 	}
 	a.tokens = tokens - 1
 	if now.After(a.at) {

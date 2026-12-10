@@ -76,6 +76,25 @@ Your app can use the console origin you configured.
 through. Webhook headers are refused. Other `Gotenberg-*` request headers
 are stripped. Rendering is synchronous: your app waits for the response.
 
+## Checking the door
+
+Your app can check that its credential works and that the engine is answering, without rendering anything:
+
+```http
+GET /api/cli/apps/{account}/{app}/pdf/health
+Authorization: Bearer <service token>
+```
+
+`POST` works too. The check takes the same credential as a render, and without one it gets the same `401` or `403`. It costs nothing: it does not count toward your monthly allowance or the rate limit, and it never waits for a free slot.
+
+A working credential gets `200` and a JSON body. `engine` is `ok` when the engine answered, `not_answering` when it did not, and `not_configured` when the deployment has no engine. The last two also carry an `error` message.
+
+```json
+{"door": "ok", "engine": "ok"}
+```
+
+The answer is `200` even when the engine is down, so a probe that only checks the door is reachable keeps passing. Read `engine` if your app should wait for the engine. The console asks the engine at most once every 10 seconds, so `engine` can be up to 10 seconds old.
+
 ## Routes
 
 Each route below accepts `POST` under `/api/cli/apps/{account}/{app}/pdf/`:
@@ -101,8 +120,7 @@ forms/pdfengines/embed
 URL rendering works for public pages. `downloadFrom` form fields are also
 allowed. The same private-address restrictions apply to both.
 
-Other routes return `404`. Your app cannot use this endpoint to reach the
-engine's `/health`, `/version`, `/prometheus/metrics` or `/debug` routes.
+Other routes return `404`. `/health` is the door's own check, described above. Your app cannot use this endpoint to reach the engine's own `/health`, `/version`, `/prometheus/metrics` or `/debug` routes.
 
 ## Limits
 
@@ -169,7 +187,7 @@ app_inflight,per_minute,burst,total_inflight,account_inflight
 - `total_inflight`: requests the console sends the engine at once, across the deployment.
 - `account_inflight`: requests one account can have running at once across its apps. `0` means no account cap.
 
-Unset, the value is `4,60,20,16,8`. A four-number value from an earlier release keeps its old meaning: the first number caps each app and the account alike. A value the console can't read stops it at startup, so check it before restarting. `carlos system pdf status` shows the limits in use and how many requests are running now.
+Unset, the value is `4,60,20,16,8`. A four-number value from an earlier release keeps its old meaning: the first number caps each app and the account alike. A value the console can't read stops it at startup, so check it before restarting. `carlos system pdf status` shows the limits in use and how many requests are running now. It also breaks the last 24 hours' refusals down by reason and by app, which shows whether a limit is too tight or an app is asking for a route that does not exist.
 
 Size `total_inflight` against the engine first. The `pdf-host` module runs Gotenberg with its defaults: it renders up to 6 pages at once on the HTML, URL and Markdown routes, converts one office document at a time, and queues the rest. A queued request waits inside the engine's 55-second timeout. If a render takes T seconds, the last of N requests in flight finishes after about N ÷ 6 × T seconds. For invoices and receipts that take a second or two, 16 to 24 is comfortable on the default `t4g.medium`. Go lower if your apps convert office documents or render large pages, because a request still queued at the timeout fails.
 

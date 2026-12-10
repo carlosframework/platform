@@ -63,7 +63,7 @@ func TestPDFDoorRecordsEveryRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.row(t, pdfRendered, 200)
-	pdfWantError(t, fx.request(t, "health", nil, nil), 404, "pdf.unknown_route")
+	pdfWantError(t, fx.request(t, "healthz", nil, nil), 404, "pdf.unknown_route")
 	fx.row(t, pdfRefused, 404)
 	for i := 0; i < 4; i++ {
 		release, refusal := fx.srv.pdfLimiter.acquire(fx.sqid, "shop", time.Now())
@@ -78,7 +78,7 @@ func TestPDFDoorRecordsEveryRequest(t *testing.T) {
 	}
 	fx.row(t, pdfRefused, 429)
 
-	rows, err := fx.st.db.Query(`SELECT account, app, credential, route, outcome, status FROM pdf_renders ORDER BY id`)
+	rows, err := fx.st.db.Query(`SELECT account, app, credential, route, outcome, reason, status FROM pdf_renders ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,16 +86,17 @@ func TestPDFDoorRecordsEveryRequest(t *testing.T) {
 	for _, want := range []struct {
 		route   string
 		outcome pdfOutcome
+		reason  pdfReason
 		status  int
-	}{{pdfHTMLRoute, pdfRendered, 200}, {"", pdfRefused, 404}, {pdfHTMLRoute, pdfRefused, 429}} {
+	}{{pdfHTMLRoute, pdfRendered, "", 200}, {"healthz", pdfRefused, pdfReasonUnknownRoute, 404}, {pdfHTMLRoute, pdfRefused, pdfReasonAppInflight, 429}} {
 		if !rows.Next() {
 			t.Fatalf("missing row for %d: %v", want.status, rows.Err())
 		}
 		var got pdfRenderRow
-		if err := rows.Scan(&got.Account, &got.App, &got.Credential, &got.Route, &got.Outcome, &got.Status); err != nil {
+		if err := rows.Scan(&got.Account, &got.App, &got.Credential, &got.Route, &got.Outcome, &got.Reason, &got.Status); err != nil {
 			t.Fatal(err)
 		}
-		if got.Account != fx.sqid || got.App != "shop" || got.Credential != "pdf" || got.Route != want.route || got.Outcome != want.outcome || got.Status != want.status {
+		if got.Account != fx.sqid || got.App != "shop" || got.Credential != "pdf" || got.Route != want.route || got.Outcome != want.outcome || got.Reason != want.reason || got.Status != want.status {
 			t.Fatalf("stored request = %+v; want %+v", got, want)
 		}
 	}
@@ -235,7 +236,7 @@ func TestPDFDoorForwardsAllowedRoute(t *testing.T) {
 func TestPDFDoorRefusesUnlistedRoutes(t *testing.T) {
 	var calls atomic.Int64
 	fx := newPDFDoorFixture(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1) })
-	for _, route := range []string{"health", "version", "prometheus/metrics", "debug", "forms/chromium/convert/html/../../../health", "forms%2Fchromium%2Fconvert%2Fhtml", pdfHTMLRoute + "/", "forms//chromium/convert/html", "forms/chromium/convert/%68tml"} {
+	for _, route := range []string{"healthz", "health/", "version", "prometheus/metrics", "debug", "forms/chromium/convert/html/../../../health", "forms%2Fchromium%2Fconvert%2Fhtml", pdfHTMLRoute + "/", "forms//chromium/convert/html", "forms/chromium/convert/%68tml"} {
 		t.Run(route, func(t *testing.T) {
 			resp := fx.request(t, route, nil, nil)
 			if strings.Contains(route, "..") || strings.Contains(route, "//") {
@@ -293,7 +294,9 @@ func TestPDFDoorBodyLimit(t *testing.T) {
 	fx := newPDFDoorFixture(t, func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) })
 	resp := fx.request(t, pdfHTMLRoute, io.LimitReader(pdfGeneratedBytes{}, 33<<20), nil)
 	pdfWantError(t, resp, 413, "pdf.too_large")
-	fx.row(t, pdfOutcome("refused"), 413)
+	if row := fx.row(t, pdfOutcome("refused"), 413); row.Reason != pdfReasonTooLarge {
+		t.Fatalf("reason = %q, want %q", row.Reason, pdfReasonTooLarge)
+	}
 }
 
 func TestPDFDoorUnconfigured(t *testing.T) {
@@ -622,12 +625,13 @@ func TestPDFDoorCheapRefusalsBeforeLimiter(t *testing.T) {
 	for _, tc := range []struct {
 		name, route, key                 string
 		status                           int
+		reason                           pdfReason
 		unconfigured, webhook, oversized bool
 	}{
-		{name: "unconfigured", route: pdfHTMLRoute, key: "pdf.unconfigured", status: 503, unconfigured: true},
-		{name: "route", route: "unlisted", key: "pdf.unknown_route", status: 404},
-		{name: "webhook", route: pdfHTMLRoute, key: "pdf.webhook", status: 400, webhook: true},
-		{name: "length", route: pdfHTMLRoute, key: "pdf.too_large", status: 413, oversized: true},
+		{name: "unconfigured", route: pdfHTMLRoute, key: "pdf.unconfigured", status: 503, reason: pdfReasonUnconfigured, unconfigured: true},
+		{name: "route", route: "unlisted", key: "pdf.unknown_route", status: 404, reason: pdfReasonUnknownRoute},
+		{name: "webhook", route: pdfHTMLRoute, key: "pdf.webhook", status: 400, reason: pdfReasonWebhook, webhook: true},
+		{name: "length", route: pdfHTMLRoute, key: "pdf.too_large", status: 413, reason: pdfReasonTooLarge, oversized: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int64
@@ -648,7 +652,14 @@ func TestPDFDoorCheapRefusalsBeforeLimiter(t *testing.T) {
 			out := httptest.NewRecorder()
 			fx.srv.ServeHTTP(out, req)
 			pdfWantError(t, out.Result(), tc.status, tc.key)
-			fx.row(t, pdfRefused, tc.status)
+			row := fx.row(t, pdfRefused, tc.status)
+			wantRoute := pdfHTMLRoute
+			if tc.route == "unlisted" {
+				wantRoute = "unlisted"
+			}
+			if row.Reason != tc.reason || row.Route != wantRoute {
+				t.Fatalf("row reason %q route %q, want %q %q", row.Reason, row.Route, tc.reason, wantRoute)
+			}
 			if calls.Load() != 0 {
 				t.Fatal("cheap refusal reached engine")
 			}
@@ -670,7 +681,9 @@ func TestPDFDoorLimiterRefusal(t *testing.T) {
 	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "2" || body["error"] != pdfText("pdf.busy_app", 2) {
 		t.Fatalf("response: %d %v %v", resp.StatusCode, resp.Header, body)
 	}
-	fx.row(t, pdfRefused, 429)
+	if row := fx.row(t, pdfRefused, 429); row.Reason != pdfReasonAppInflight {
+		t.Fatalf("reason = %q", row.Reason)
+	}
 }
 
 func TestPDFDoorSlowDownload(t *testing.T) {
@@ -1011,7 +1024,9 @@ func TestPDFDoorRefusesAtCeiling(t *testing.T) {
 		if err != nil || resp.StatusCode != 402 || body["error"] != pdfCapAt200 {
 			t.Fatalf("refusal = %d %v, %v", resp.StatusCode, body, err)
 		}
-		fx.row(t, pdfRefused, 402)
+		if row := fx.row(t, pdfRefused, 402); row.Reason != pdfReasonPlanCap {
+			t.Fatalf("reason = %q", row.Reason)
+		}
 	}
 	if calls.Load() != 0 {
 		t.Fatal("plan refusal reached engine")
@@ -1026,7 +1041,7 @@ func TestPDFDoorRefusesAtCeiling(t *testing.T) {
 		t.Fatalf("refusals touched limiter: total %d, accounts %d", total, accounts)
 	}
 	// Cheap route refusal still wins over the exhausted plan.
-	pdfWantError(t, fx.request(t, "health", nil, nil), 404, "pdf.unknown_route")
+	pdfWantError(t, fx.request(t, "healthz", nil, nil), 404, "pdf.unknown_route")
 	fx.row(t, pdfRefused, 404)
 	// A plan increase is effective immediately, with the full burst intact.
 	fx.srv.cfg.PlanCatalog = pdfPlanCatalog(t, 200)

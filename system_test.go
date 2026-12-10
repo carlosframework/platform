@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -381,6 +382,28 @@ func TestPrintSystemPDF(t *testing.T) {
 		{"limits", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.39.0", Limits: systemPDFLimits{AppInflight: 4, AccountInflight: 8, PerMinute: 60, Burst: 20, TotalInflight: 16}, Running: 3, Rendered24h: 5}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.39.0)\nlimits: 4 running per app, 8 per account, 16 across the deployment; 60 a minute per account, burst 20\nrunning now: 3\nlast 24 hours: 5 rendered, 0 refused, 0 failed\n"},
 		{"limits no account cap", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.39.0", Limits: systemPDFLimits{AppInflight: 6, PerMinute: 120, Burst: 40, TotalInflight: 24}}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.39.0)\nlimits: 6 running per app, no account cap, 24 across the deployment; 120 a minute per account, burst 40\nrunning now: 0\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
 		{"error controls", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Error: "conn\x1bection\r\n refused\t\x7f\u009b — réessayer"}, "engine: configured at http://pdf:3000\nhealth: not answering (connection refused — réessayer)\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
+		// #1870: the refused breakdown. A reason this CLI does not know
+		// prints as sent; "" is a row from before #1870; caller-chosen
+		// text loses its control characters.
+		{"refused breakdown", systemPDFStatus{Refused24h: 3201,
+			RefusedByReason: []systemPDFReasonCount{{"unknown_route", 3189}, {"rate", 9}, {"novel", 2}, {"", 1}},
+			RefusedByApp: []systemPDFRefusedSource{
+				{"bae", "titogo", "pdf-titogo", "unknown_route", "health", 3189},
+				{"bae", "titogo", "pdf-titogo", "rate", "forms/chromium/convert/html", 9},
+				{"bap", "pull\x1bup", "pdf", "novel", "he\tal\nth", 2},
+				{"bae", "titogo", "", "", "", 1},
+			}},
+			"engine: not configured\nlast 24 hours: 0 rendered, 3201 refused, 0 failed\n" +
+				"refused by reason:\n" +
+				"  not a PDF route      3189\n" +
+				"  over the rate limit  9\n" +
+				"  novel                2\n" +
+				"  reason not recorded  1\n" +
+				"refused by app and credential, most first:\n" +
+				"  bae/titogo  pdf-titogo  not a PDF route      health                       3189\n" +
+				"  bae/titogo  pdf-titogo  over the rate limit  forms/chromium/convert/html  9\n" +
+				"  bap/pullup  pdf         novel                health                       2\n" +
+				"  bae/titogo              reason not recorded                               1\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
@@ -399,7 +422,7 @@ func TestSystemPDFClient(t *testing.T) {
 		body    string
 		wantErr bool
 	}{
-		{"ok", http.StatusOK, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4,"limits":{"app_inflight":4,"account_inflight":8,"per_minute":60,"burst":20,"total_inflight":16},"running":2}`, false},
+		{"ok", http.StatusOK, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4,"limits":{"app_inflight":4,"account_inflight":8,"per_minute":60,"burst":20,"total_inflight":16},"running":2,"refused_by_reason_24h":[{"reason":"rate","count":3}],"refused_by_app_24h":[{"account":"bae","app":"titogo","credential":"pdf","reason":"rate","route":"forms/chromium/convert/html","count":3}]}`, false},
 		{"forbidden", http.StatusForbidden, `{"error":"operator required"}`, true},
 		{"malformed", http.StatusOK, `{`, true},
 	} {
@@ -416,7 +439,9 @@ func TestSystemPDFClient(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("status = %+v, error = %v", st, err)
 			}
-			if !tc.wantErr && st != (systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.21.1", Rendered24h: 12, Refused24h: 3, Failed24h: 4, Limits: systemPDFLimits{AppInflight: 4, AccountInflight: 8, PerMinute: 60, Burst: 20, TotalInflight: 16}, Running: 2}) {
+			if want := (systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.21.1", Rendered24h: 12, Refused24h: 3, Failed24h: 4, Limits: systemPDFLimits{AppInflight: 4, AccountInflight: 8, PerMinute: 60, Burst: 20, TotalInflight: 16}, Running: 2,
+				RefusedByReason: []systemPDFReasonCount{{"rate", 3}},
+				RefusedByApp:    []systemPDFRefusedSource{{"bae", "titogo", "pdf", "rate", "forms/chromium/convert/html", 3}}}); !tc.wantErr && !reflect.DeepEqual(st, want) {
 				t.Fatalf("decoded status = %+v", st)
 			}
 		})
@@ -431,7 +456,7 @@ func TestSystemPDFThroughTheBinary(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		io.WriteString(w, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4,"limits":{"app_inflight":4,"account_inflight":8,"per_minute":60,"burst":20,"total_inflight":16},"running":2}`)
+		io.WriteString(w, systemPDFBinaryBody)
 	}))
 	defer ts.Close()
 	credPath := filepath.Join(t.TempDir(), "credentials")
@@ -442,11 +467,22 @@ func TestSystemPDFThroughTheBinary(t *testing.T) {
 	cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+credPath)
 	cmd.Dir = t.TempDir()
 	out, err := cmd.Output()
-	want := "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlimits: 4 running per app, 8 per account, 16 across the deployment; 60 a minute per account, burst 20\nrunning now: 2\nlast 24 hours: 12 rendered, 3 refused, 4 failed\n"
+	want := "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlimits: 4 running per app, 8 per account, 16 across the deployment; 60 a minute per account, burst 20\nrunning now: 2\nlast 24 hours: 12 rendered, 3 refused, 4 failed\n" +
+		"refused by reason:\n  not a PDF route  3\nrefused by app and credential, most first:\n  bae/titogo  pdf-titogo  not a PDF route  health  3\n"
 	if err != nil || string(out) != want {
 		t.Fatalf("command = %v, output = %q; want %q", err, out, want)
 	}
+	// --json prints the console's answer as it came (#1870).
+	cmd = exec.Command(bin, "system", "pdf", "status", "--console", ts.URL, "--json")
+	cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+credPath)
+	cmd.Dir = t.TempDir()
+	out, err = cmd.Output()
+	if err != nil || string(out) != systemPDFBinaryBody+"\n" {
+		t.Fatalf("--json = %v, output = %q", err, out)
+	}
 }
+
+const systemPDFBinaryBody = `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4,"limits":{"app_inflight":4,"account_inflight":8,"per_minute":60,"burst":20,"total_inflight":16},"running":2,"refused_by_reason_24h":[{"reason":"unknown_route","count":3}],"refused_by_app_24h":[{"account":"bae","app":"titogo","credential":"pdf-titogo","reason":"unknown_route","route":"health","count":3}]}`
 
 func TestSystemGroupMaintenanceVerb(t *testing.T) {
 	for _, leaf := range []string{"status", "permit", "revoke"} {

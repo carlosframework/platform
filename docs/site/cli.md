@@ -4263,9 +4263,10 @@ The migration census reads the backfill plan `backfill-collect` wrote. It report
 
 ```sh
 carlos system pdf status
+carlos system pdf status --json
 ```
 
-System operators (`CARLOS_SYSTEM_OPERATORS`) and store operators (`CARLOS_STORE_OPERATORS`) can run this read-only command. It shows whether the PDF engine answers, the limits the console is using, how many requests are running now, and the last 24 hours' results.
+System operators (`CARLOS_SYSTEM_OPERATORS`) and store operators (`CARLOS_STORE_OPERATORS`) can run this read-only command. It shows whether the PDF engine answers, the limits the console is using, how many requests are running now, and the last 24 hours' results. Refused requests are broken down by reason, and by app and credential with the route each asked for. `--json` prints the console's answer for a script.
 
 #### carlos system media status
 

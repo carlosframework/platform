@@ -59,3 +59,16 @@ engine-errors and "Setting the limits" text and the CLI reference line.
 cap; the engine strings' %s is the engine's reason, folded to one line.
 The PDFs page sentence on what the app receives (engine 400, 409 and 503
 bodies are JSON) was approved unchanged in review 2nhyha2iyojeuupjexbuj5t4iy.
+
+Added 2026-12-10 for #1870 (door health check, refused breakdown). Approved
+unchanged by Paul's copy review (review jnnd2v22rdqy67jnak72eyze3a), with the
+PDFs docs page's "Checking the door" section, its changed Routes sentence and
+its added "Setting the limits" sentence, the CLI reference paragraph and the
+release-note draft (`release-notes-pdf-health-1870.md`). The health check's
+`error` reuses `pdf.unconfigured` and `pdf.engine_down`; the `--json` help
+reuses the existing "print the console's answer as JSON".
+
+| Key | Text |
+|---|---|
+| CLI status lines (#1870) | `refused by reason:` / `refused by app and credential, most first:` |
+| Reason labels (#1870) | `not a PDF route` (unknown_route) / `webhook header` (webhook) / `no engine configured` (unconfigured) / `over 32 MiB` (too_large) / `over the monthly allowance` (plan_cap) / `app at its running limit` (app_inflight) / `account at its running limit` (account_inflight) / `over the rate limit` (rate) / `engine busy` (total_inflight) / `reason not recorded` ("", rows from before #1870) |

@@ -260,7 +260,7 @@ func (s *Server) handleAPISystemPDFGet(w http.ResponseWriter, r *http.Request) {
 		"pdf status needs a deployment operator (CARLOS_SYSTEM_OPERATORS or CARLOS_STORE_OPERATORS)") {
 		return
 	}
-	rendered, refused, failed, err := s.store.PDFRenderSummary(r.Context(), time.Now().Add(-24*time.Hour))
+	stats, err := s.store.PDFRenderStats(r.Context(), time.Now().Add(-24*time.Hour))
 	if err != nil {
 		log.Printf("console: system pdf summary: %v", err)
 		jsonError(w, http.StatusInternalServerError, "internal error")
@@ -272,9 +272,13 @@ func (s *Server) handleAPISystemPDFGet(w http.ResponseWriter, r *http.Request) {
 		"healthy":      false,
 		"version":      "",
 		"error":        "",
-		"rendered_24h": rendered,
-		"refused_24h":  refused,
-		"failed_24h":   failed,
+		"rendered_24h": stats.Rendered,
+		"refused_24h":  stats.Refused,
+		"failed_24h":   stats.Failed,
+		// #1870: the refused_24h rows by reason, and the largest groups by
+		// app, credential, reason and route.
+		"refused_by_reason_24h": stats.ByReason,
+		"refused_by_app_24h":    stats.BySource,
 		"limits": map[string]int{
 			"app_inflight":     s.pdfLimiter.limits.AppInflight,
 			"account_inflight": s.pdfLimiter.limits.AccountInflight,

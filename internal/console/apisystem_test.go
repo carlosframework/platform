@@ -219,15 +219,34 @@ func TestSystemPDFStatus(t *testing.T) {
 			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfRendered, At: now.Add(-25 * time.Hour)},
 			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfRefused, At: now.Add(-25 * time.Hour)},
 			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfFailed, At: now.Add(-25 * time.Hour)},
+			// #1870: refusals with a reason, beside the one above from a
+			// console before it (reason ""), and one outside the window.
+			{Account: fixtureAcct, App: fixtureApp, Credential: "pdf", Route: "health", Outcome: pdfRefused, Reason: pdfReasonUnknownRoute, Status: 404, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Credential: "pdf", Route: "health", Outcome: pdfRefused, Reason: pdfReasonUnknownRoute, Status: 404, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Credential: "pdf", Route: pdfHTMLRoute, Outcome: pdfRefused, Reason: pdfReasonRate, Status: 429, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Credential: "pdf", Route: pdfHTMLRoute, Outcome: pdfRefused, Reason: pdfReasonPlanCap, Status: 402, At: now.Add(-25 * time.Hour)},
 		} {
 			if err := fx.st.RecordPDFRender(t.Context(), row); err != nil {
 				t.Fatal(err)
 			}
 		}
 		status, out := getJSON(t, fx.ts.URL+path, token)
-		want := map[string]any{"configured": true, "addr": engine.URL, "healthy": true, "version": "8.21.1", "error": "", "rendered_24h": float64(2), "refused_24h": float64(1), "failed_24h": float64(3),
+		source := func(credential, reason, route string, n float64) map[string]any {
+			return map[string]any{"account": fixtureAcct, "app": fixtureApp, "credential": credential, "reason": reason, "route": route, "count": n}
+		}
+		want := map[string]any{"configured": true, "addr": engine.URL, "healthy": true, "version": "8.21.1", "error": "", "rendered_24h": float64(2), "refused_24h": float64(4), "failed_24h": float64(3),
 			"limits":  map[string]any{"app_inflight": float64(3), "account_inflight": float64(0), "per_minute": float64(90), "burst": float64(30), "total_inflight": float64(12)},
-			"running": float64(1)}
+			"running": float64(1),
+			"refused_by_reason_24h": []any{
+				map[string]any{"reason": "unknown_route", "count": float64(2)},
+				map[string]any{"reason": "", "count": float64(1)},
+				map[string]any{"reason": "rate", "count": float64(1)},
+			},
+			"refused_by_app_24h": []any{
+				source("pdf", "unknown_route", "health", 2),
+				source("", "", "", 1),
+				source("pdf", "rate", pdfHTMLRoute, 1),
+			}}
 		if status != http.StatusOK || !reflect.DeepEqual(out, want) {
 			t.Fatalf("status = %d, body = %#v; want 200, %#v", status, out, want)
 		}
@@ -250,7 +269,7 @@ func TestSystemPDFStatus(t *testing.T) {
 		status, out := getJSON(t, fx.ts.URL+path, token)
 		want := map[string]any{"configured": false, "addr": "", "healthy": false, "version": "", "error": "", "rendered_24h": float64(0), "refused_24h": float64(0), "failed_24h": float64(0),
 			"limits":  map[string]any{"app_inflight": float64(4), "account_inflight": float64(8), "per_minute": float64(60), "burst": float64(20), "total_inflight": float64(16)},
-			"running": float64(0)}
+			"running": float64(0), "refused_by_reason_24h": []any{}, "refused_by_app_24h": []any{}}
 		if status != http.StatusOK || !reflect.DeepEqual(out, want) {
 			t.Fatalf("status = %d, body = %#v; want 200, %#v", status, out, want)
 		}
