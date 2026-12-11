@@ -35,9 +35,9 @@
 # next) can surface here. That is a bug in the test, not in the split.
 #
 # THE TIMEOUT. Every go test here runs with -timeout 15m, half CI's
-# 30-minute step limit. A hung test then fails its own job with Go's
+# 30-minute job limit. A hung test then fails its own job with Go's
 # goroutine dump (go test kills the binary a minute after that if it
-# still will not stop) and the gate prints it. At -timeout 30m the step
+# still will not stop) and the gate prints it. At -timeout 30m the job
 # limit fired first and the log was empty (main 6c2c167a, 2026-11-10).
 #
 # WEIGHTS. GATE_WEIGHTS=1 runs the split packages' shards with -json
@@ -52,7 +52,7 @@
 # The last thing the gate prints is how much CPU its jobs used against
 # how long it took, so a slow run says whether it was short of cores.
 #
-# RACE. GATE_RACE=1 is `make race` (.amadan/ci.d/70-race), not `make
+# RACE. GATE_RACE=1 is `make race` (.amadan/checks/race), not `make
 # test`: the race detector over RACE_SPLIT's packages and nothing else (no
 # vet, gofmt, launchctx, unsplit packages or cutover witnesses; `make
 # test` has those). Every test in those packages is dealt onto shards and
@@ -67,7 +67,7 @@ set -eu
 
 race=""
 if [ "${GATE_RACE:-}" = 1 ]; then
-	# The packages with real concurrency (.amadan/ci.d/70-race says why
+	# The packages with real concurrency (.amadan/checks/race says why
 	# these and not the rest), heaviest first like TEST_SPLIT.
 	: "${RACE_SPLIT=./internal/edge=16 ./internal/activator=8 ./internal/host=2 ./internal/rootaws=1 ./internal/systemd=1 ./internal/inference=1}"
 	# internal/host's whole suite under -race is far past the step's

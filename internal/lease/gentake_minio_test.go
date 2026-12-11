@@ -60,7 +60,7 @@ import (
 //
 // It skips without CARLOS_MINIO_TEST=1. With it, every MINIO_GEN_* variable
 // must be set: MINIO_ENDPOINT, MINIO_GEN_BUCKET (a versioned bucket),
-// MINIO_GEN_KEY and MINIO_GEN_SECRET. .amadan/ci.d/30-minio-contract runs
+// MINIO_GEN_KEY and MINIO_GEN_SECRET. .amadan/checks/minio-contract runs
 // it and requires each subtest's PASS line.
 func TestGenerationTakeMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {

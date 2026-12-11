@@ -16,26 +16,27 @@
 # internal/host/{statfs,flock}_*.go). These two shards are what stops
 # the next syscall.Foo from silently un-shipping the Windows build.
 #
-# The @5 is amadan's whole sharding interface: it runs this script five
-# times concurrently and tells each copy which one it is. One target per
-# shard rather than five builds in a row, because they are independent
-# and this box has the cores — and because a failing target then names
-# itself in the shard that failed, instead of being the first line of a
-# combined log.
+# It runs as five shards of .amadan/ci.d/20-checks@10, which hands each
+# copy its target's index and the number of cross shards in
+# AMADAN_SHARD and AMADAN_SHARD_COUNT (until 2026-12-10 this was its own
+# step, 20-cross@5, and amadan set them). One target per shard rather
+# than five builds in a row, because they are independent and this box
+# has the cores — and because a failing target then names itself in the
+# shard that failed, instead of being the first line of a combined log.
 set -eu
 . .amadan/go-toolchain.sh
 
-shard=${AMADAN_SHARD:?this step must be run by amadan CI, which sets AMADAN_SHARD}
-shards=${AMADAN_SHARD_COUNT:?this step must be run by amadan CI, which sets AMADAN_SHARD_COUNT}
+shard=${AMADAN_SHARD:?this check must be run by .amadan/ci.d/20-checks@10, which sets AMADAN_SHARD}
+shards=${AMADAN_SHARD_COUNT:?this check must be run by .amadan/ci.d/20-checks@10, which sets AMADAN_SHARD_COUNT}
 
-# The fence. The targets below are a fixed list, and the shard count in
-# this file's name is what deals them out — so the two MUST agree. Rename
-# this to @4 and, without this check, one platform silently stops being
+# The fence. The targets below are a fixed list, and the cross shards in
+# 20-checks@10's list are what deal them out — so the two MUST agree. Drop
+# one there and, without this check, one platform silently stops being
 # compiled while CI stays green. That is the exact shape of the bug the
 # job exists to catch, arriving through the job that catches it.
 if [ "$shards" -ne 5 ]; then
-	echo "this step deals 5 fixed targets but was run with $shards shards —"
-	echo "rename the file back to 20-cross@5, or add a target below"
+	echo "this check deals 5 fixed targets but was run with $shards shards —"
+	echo "give it 5 cross:N entries in .amadan/ci.d/20-checks@10, or add a target below"
 	exit 1
 fi
 
@@ -121,7 +122,7 @@ if [ "$GOOS/$GOARCH" = "linux/arm64" ]; then
 		echo "look for an SDK client stored in an interface under html/template's"
 		echo "method retention (every exported method of the client is kept):"
 		echo "store method values instead. See discussion #275 and the comment in"
-		echo ".amadan/ci.d/20-cross@5."
+		echo ".amadan/checks/cross."
 		exit 1
 	fi
 fi

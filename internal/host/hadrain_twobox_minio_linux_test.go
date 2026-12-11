@@ -80,7 +80,7 @@ import (
 // and signals the test; every call goes through.
 //
 // It runs only against a real MinIO (CARLOS_MINIO_TEST=1 and the MINIO_*
-// variables), which .amadan/ci.d/30-minio-contract stands up in CI.
+// variables), which .amadan/checks/minio-contract stands up in CI.
 
 //go:linkname drainWitnessDutyHRW github.com/carlosframework/platform/internal/activator.dutyHRW
 func drainWitnessDutyHRW(host string, refs []string) (string, bool)
@@ -402,7 +402,7 @@ func dwNeed(t *testing.T, name string) string {
 func newDWScene(t *testing.T) *dwScene {
 	t.Helper()
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the two-box handover witness; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the two-box handover witness; see .amadan/checks/minio-contract")
 	}
 	endpoint, key, secret := dwNeed(t, "MINIO_ENDPOINT"), dwNeed(t, "MINIO_SCOPED_KEY"), dwNeed(t, "MINIO_SCOPED_SECRET")
 	s := &dwScene{t: t, s3: &dwS3{}, bucket: dwNeed(t, "MINIO_BUCKET")}

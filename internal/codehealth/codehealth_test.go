@@ -93,12 +93,12 @@ func TestRecordFile(t *testing.T) {
 // that each remove a different offence both pass, and so does main after
 // both.
 //
-// It runs only under make code-health (CI's 60-code-health step), not in
+// It runs only under make code-health (CI's code-health check), not in
 // make test: on a cold build cache the scan's other architecture and tag
 // set cost compiles of every package, more than the gate should carry.
 func TestCodeHealth(t *testing.T) {
 	if os.Getenv("CODEHEALTH_GATE") != "1" {
-		t.Skip("run by make code-health (CI's 60-code-health)")
+		t.Skip("run by make code-health (CI's code-health check)")
 	}
 	rec := readRecord(t, recordPath)
 	res := scanRepo(t)
@@ -128,7 +128,7 @@ func TestCodeHealth(t *testing.T) {
 	t.Errorf("the code is above .amadan/code-health.tsv at %d sites:%s\n"+
 		"Each is a new offence, or more at an old site. Fix it (AGENTS.md, \"Writing Go here\"). If it moved\n"+
 		"(a rename, another package): make code-health-record MOVE='<old>:<new>'. A deliberate raise is a\n"+
-		"hand edit ending in \"# raised: <reason>\", which CI's 61-code-health-record step checks.", len(over), b.String())
+		"hand edit ending in \"# raised: <reason>\", which CI's code-health-record check checks.", len(over), b.String())
 }
 
 // TestCodeHealthRecord is make code-health-record: it lowers the record
@@ -170,7 +170,7 @@ func TestCodeHealthRecord(t *testing.T) {
 	fmt.Println("--- end code-health-record ---")
 }
 
-// TestRecordAgainstBase is CI's 61-code-health-record step: it compares
+// TestRecordAgainstBase is CI's code-health-record check: it compares
 // the record with the merge base's copy (CODEHEALTH_BASE names it) and
 // fails on an added or raised line that carries neither a new
 // "# raised: <reason>" nor a valid "# moved-from:" transfer. It reads the
@@ -178,7 +178,7 @@ func TestCodeHealthRecord(t *testing.T) {
 func TestRecordAgainstBase(t *testing.T) {
 	path := os.Getenv("CODEHEALTH_BASE")
 	if path == "" {
-		t.Skip("run by .amadan/ci.d/61-code-health-record")
+		t.Skip("run by .amadan/checks/code-health-record")
 	}
 	base, head := readRecord(t, path), readRecord(t, recordPath)
 	problems, notes := checkAgainstBase(base, head)

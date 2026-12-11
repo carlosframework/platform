@@ -1,0 +1,145 @@
+#!/bin/sh
+# Every check after the gate, side by side: a check per shard (one shard
+# runs three, in turn; see MEMORY).
+#
+# amadan runs steps one after another and the shards of one step at the
+# same time. These checks used to be eight steps of their own (20-cross@5
+# to 80-gitleaks), so a run took the gate plus all eight in a row: about
+# 1,100 s of checks on top of a 640 s gate (main 08faef252, 2026-12-10),
+# while none of them needs another. As shards of one step they take about
+# as long as the slowest of them, race.
+#
+# 10-gate still runs first, alone, so a red gate stops the run before any
+# of this starts. Each check is a script in .amadan/checks/, unchanged
+# from when it was a step; its header says what it checks and what turns
+# it red. This file only picks a shard's check and runs it. A failing check
+# fails its own shard, with its own log, and the step with it.
+#
+# The cross-compile targets keep one shard each, as they had in their own
+# step: .amadan/checks/cross is handed its target's index and the number
+# of cross shards here, so its fence ("this check deals 5 fixed targets")
+# still holds.
+#
+# The order is longest first, in case shards ever start in turns.
+#
+# MEMORY. The runner gives a shard no memory limit of its own: every shard
+# of the step runs on one machine, under the job's one 30-minute limit.
+# What this file keeps apart is the three whole-module analyzers, from each
+# other: staticcheck, code-health and govulncheck each load the whole
+# module with type information, and on the first run with all three at once
+# beside race, govulncheck was killed part-way (signal: killed, on
+# 970f7f43f), which is what running out of memory looks like. So they share
+# one shard and run in turn ("staticcheck+code-health+govulncheck", about
+# 418 s together, under race's 530-640 s): at any time at most one of them
+# is loaded, beside race. Nothing else is kept apart. The cross builds run
+# side by side with them, off the critical path, each with GOMAXPROCS=6.
+# A chain runs every check whatever an earlier one says, and its shard
+# fails if any of them fails.
+set -eu
+
+shard=${AMADAN_SHARD:?this step must be run by amadan CI, which sets AMADAN_SHARD}
+shards=${AMADAN_SHARD_COUNT:?this step must be run by amadan CI, which sets AMADAN_SHARD_COUNT}
+
+checks="race staticcheck+code-health+govulncheck cross:0 cross:1 cross:2 cross:3 cross:4 minio-contract gitleaks code-health-record"
+
+# The fences. The shard count in this file's name must be the number of
+# checks above: with fewer shards a check silently stops running and CI
+# stays green; with more, a shard has nothing to run. Either fails here.
+# shellcheck disable=SC2086 # one word per check, on purpose
+set -- $checks
+if [ "$shards" -ne "$#" ]; then
+	echo "this step runs $# checks but was run with $shards shards:"
+	echo "rename it to 20-checks@$#, or change the list in it"
+	exit 1
+fi
+case $shard in
+'' | *[!0-9]*)
+	echo "AMADAN_SHARD '$shard' is not a shard number"
+	exit 1
+	;;
+esac
+if [ "$shard" -ge "$#" ]; then
+	echo "no check for shard $shard of $#"
+	exit 1
+fi
+
+# The list and .amadan/checks/ must name the same checks: flatten the list
+# (chains split on +, cross:N is "cross", each once) and compare it with
+# the script names there. A script the list lacks never runs, and an entry
+# with no script would fail only on its own shard; either fails every shard.
+listed=$(echo "$checks" | tr ' +' '\n\n' | sed 's/^cross:.*/cross/' | LC_ALL=C sort -u)
+present=$(ls -1 .amadan/checks | LC_ALL=C sort -u)
+if [ "$listed" != "$present" ]; then
+	echo "the list of checks in this file and the scripts in .amadan/checks/ differ"
+	echo "(< only in the list, > only in .amadan/checks/):"
+	echo "$listed" >"${TMPDIR:-/tmp}/listed.$$"
+	echo "$present" | diff "${TMPDIR:-/tmp}/listed.$$" - || true
+	rm -f "${TMPDIR:-/tmp}/listed.$$"
+	echo "add a new check's name to the list (and rename this step to the new count)"
+	exit 1
+fi
+
+# Each cross target's index is its position among the cross entries, and
+# the :N in the list must say so, so a duplicated or skipped index cannot
+# drop a target while the count of five still holds.
+cross_shards=0
+for c in $checks; do
+	case $c in
+	cross:*)
+		if [ "${c#cross:}" != "$cross_shards" ]; then
+			echo "the cross entries must be cross:0, cross:1, ... in order; found $c as number $cross_shards"
+			exit 1
+		fi
+		cross_shards=$((cross_shards + 1))
+		;;
+	esac
+done
+
+eval "check=\${$((shard + 1))}"
+echo "=== $check (shard $shard of $shards) ==="
+case $check in
+cross:*)
+	AMADAN_SHARD=${check#cross:}
+	AMADAN_SHARD_COUNT=$cross_shards
+	export AMADAN_SHARD AMADAN_SHARD_COUNT
+	GOMAXPROCS=6
+	export GOMAXPROCS
+	exec .amadan/checks/cross
+	;;
+*+*)
+	# Each in turn, every one run; the shard fails if any does.
+	status=0
+	failed=""
+	for one in $(echo "$check" | tr + ' '); do
+		echo "=== $one ==="
+		began=$(date +%s)
+		".amadan/checks/$one" || {
+			status=1
+			failed="$failed $one"
+		}
+		echo "=== $one: $(($(date +%s) - began)) s"
+	done
+	[ "$status" -eq 0 ] || echo "FAILED:$failed"
+	exit "$status"
+	;;
+race)
+	# As the gate prints its cpu line, print the least memory the machine
+	# had free while race ran (sampled every 5 s): the number to look at
+	# before adding anything beside it.
+	mem_log=$(mktemp)
+	(while :; do
+		awk '/^MemAvailable:/ { print $2 }' /proc/meminfo >>"$mem_log" 2>/dev/null
+		sleep 5
+	done) &
+	sampler=$!
+	status=0
+	.amadan/checks/race || status=$?
+	kill "$sampler" 2>/dev/null || true
+	sort -n "$mem_log" | awk 'NR == 1 { printf "=== memory: least MemAvailable while race ran: %d MiB\n", $1 / 1024 }' || true
+	rm -f "$mem_log"
+	exit "$status"
+	;;
+*)
+	exec ".amadan/checks/$check"
+	;;
+esac

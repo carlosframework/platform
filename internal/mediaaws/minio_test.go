@@ -52,10 +52,10 @@ func sendTransfer(t *testing.T, tr media.Transfers, x media.Transfer, body []byt
 // S3-compatible server: temporary credentials from its STS (SplitPresigned
 // requires a session token, as production always has one), the handler's own
 // download and upload, and every URL rebuilt from the compact payload, never
-// the SDK's originals. .amadan/ci.d/30-minio-contract stands the server up.
+// the SDK's originals. .amadan/checks/minio-contract stands the server up.
 func TestMediaTransfersMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the media transfers against MinIO; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the media transfers against MinIO; see .amadan/checks/minio-contract")
 	}
 	env := map[string]string{}
 	for _, name := range []string{"MINIO_ENDPOINT", "MEDIA_MINIO_KEY", "MEDIA_MINIO_SECRET", "MEDIA_MINIO_BUCKET", "MEDIA_MINIO_RESULTS", "MEDIA_MINIO_ABSENT_BUCKET"} {
@@ -200,7 +200,7 @@ func TestMediaTransfersMinio(t *testing.T) {
 	resultKey := media.ResultKey(execution)
 	v, err := console.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(results)})
 	if err != nil || v.Status != s3types.BucketVersioningStatusEnabled {
-		t.Fatalf("the results bucket must be versioned, as the deployment bucket is (30-minio-contract enables it): %v, %v", v, err)
+		t.Fatalf("the results bucket must be versioned, as the deployment bucket is (the minio-contract check enables it): %v, %v", v, err)
 	}
 	sibling := resultKey + ".kept"
 	if _, err := console.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(results), Key: aws.String(sibling), Body: bytes.NewReader([]byte("x"))}); err != nil {

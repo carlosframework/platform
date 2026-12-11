@@ -17,7 +17,7 @@
 # systems are not scanned; make code-health lists them, with every count and
 # the line metrics' physical lengths.
 #
-# - The gate (make code-health, CI's 60-code-health step) fails when the
+# - The gate (make code-health, CI's code-health check) fails when the
 #   code has more at a site than its line allows, or an offence at a site
 #   with no line. Fewer is fine: the gate prints it, and the record can be
 #   lowered.
@@ -29,7 +29,7 @@
 #   "# moved-from: <old>", and its count plus what is left at the old site
 #   can never exceed the old allowance.
 # - Anything else that adds or raises a line is a hand edit ending in
-#   "# raised: <reason>". CI's 61-code-health-record step compares this file
+#   "# raised: <reason>". CI's code-health-record check compares this file
 #   with the merge base's copy and fails on an added or raised line without
 #   a new "# raised:" or a valid "# moved-from:".
 #

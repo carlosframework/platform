@@ -45,11 +45,11 @@ func TestEndToEndNoAWSEnvironment(t *testing.T) {
 
 // TestEndToEndMinio runs the four verbs against a real S3-compatible
 // server: every object the engine reads is MinIO's answer. Skipped unless
-// CARLOS_MINIO_TEST=1; .amadan/ci.d/30-minio-contract stands the server
+// CARLOS_MINIO_TEST=1; .amadan/checks/minio-contract stands the server
 // up and requires this test's PASS line.
 func TestEndToEndMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the group verbs against MinIO; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the group verbs against MinIO; see .amadan/checks/minio-contract")
 	}
 	env := map[string]string{}
 	for _, name := range []string{"MINIO_ENDPOINT", "MINIO_SCOPED_KEY", "MINIO_SCOPED_SECRET", "MINIO_BUCKET"} {

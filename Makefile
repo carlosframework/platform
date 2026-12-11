@@ -57,7 +57,7 @@ media-image-lock:
 fmt:
 	gofmt -w .
 
-# staticcheck's bug checks, as CI runs them (.amadan/ci.d/40-staticcheck).
+# staticcheck's bug checks, as CI runs them (.amadan/checks/staticcheck).
 # Not part of `make test`: it adds a few minutes of CPU that a developer
 # who did not ask for it should not pay. staticcheck.conf at the root says
 # which checks run, and which families are off until a follow-up fixes
@@ -98,7 +98,7 @@ staticcheck:
 	echo "staticcheck: clean"
 
 # Known vulnerabilities the code calls, as CI checks them
-# (.amadan/ci.d/50-govulncheck). Not part of `make test`, like staticcheck,
+# (.amadan/checks/govulncheck). Not part of `make test`, like staticcheck,
 # and pinned and fetched with `go run pkg@version` for the same reason (no
 # tool line in go.mod).
 #
@@ -127,7 +127,7 @@ govulncheck:
 	go run ./scripts/govulncheck-gate -exceptions .amadan/govulncheck-exceptions.tsv "$$dir/platform.json" "$$dir/launchctx.json" "$$dir/vulnscan.json"
 
 # Secrets committed to the tracked files, as CI checks them
-# (.amadan/ci.d/80-gitleaks): gitleaks, pinned, with its default rules less
+# (.amadan/checks/gitleaks): gitleaks, pinned, with its default rules less
 # the exact values .gitleaks.toml allows. Not part of `make test`, like
 # staticcheck, and fetched at a pinned version for the same reason (no tool
 # line in go.mod).
@@ -146,7 +146,7 @@ gitleaks:
 	go run ./scripts/gitleaks-gate -gitleaks "$$dir/gitleaks" -version $(GITLEAKS_VERSION) -config .gitleaks.toml
 
 # The race detector over the packages with real concurrency, as CI runs it
-# (.amadan/ci.d/70-race). Not part of `make test`: -race compiles every
+# (.amadan/checks/race). Not part of `make test`: -race compiles every
 # package again and runs its tests several times slower. The tests in
 # those packages (internal/host's loop and lease tests only), dealt onto
 # shards and fenced by .amadan/test-gate.sh exactly as `make test` deals
@@ -198,7 +198,7 @@ census-propose:
 	@if [ -z '$(NAME)' ] || [ -z '$(CLAIMS)' ]; then echo "usage: make census-propose NAME=<branch> CLAIMS=<file>" >&2; exit 2; fi; \
 	CARLOS_CENSUS_PROPOSE='$(NAME)'; export CARLOS_CENSUS_PROPOSE; $(CENSUS_CLAIMS); $(CENSUS_RUN)
 
-# The code-health ratchet's gate, as CI runs it (.amadan/ci.d/60-code-health):
+# The code-health ratchet's gate, as CI runs it (.amadan/checks/code-health):
 # scans the tree and fails where the code is above .amadan/code-health.tsv,
 # naming the site. It prints every count, the sites below the record, the
 # line metrics' physical lengths and the files it did not scan. Not part

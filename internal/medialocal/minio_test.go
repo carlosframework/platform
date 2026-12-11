@@ -53,10 +53,10 @@ func minioAssume(api *sts.Client) func(ctx context.Context, sessionName, policy 
 // here on a fake ffmpeg (scenario ok-video), and mediaaws's grants on
 // temporary credentials from MinIO's STS. The job goes to done, its three
 // outputs are under its execution's prefix and the cleanup deletes its
-// result object. .amadan/ci.d/30-minio-contract stands the server up.
+// result object. .amadan/checks/minio-contract stands the server up.
 func TestLocalEndToEndMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* and MEDIA_LOCAL_* env vars) to run a local media job against MinIO; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* and MEDIA_LOCAL_* env vars) to run a local media job against MinIO; see .amadan/checks/minio-contract")
 	}
 	env := map[string]string{}
 	for _, name := range []string{"MINIO_ENDPOINT", "MEDIA_LOCAL_KEY", "MEDIA_LOCAL_SECRET", "MEDIA_LOCAL_BUCKET", "MEDIA_LOCAL_RESULTS"} {

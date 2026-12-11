@@ -1,4 +1,4 @@
-# Vulnerabilities `make govulncheck` (.amadan/ci.d/50-govulncheck) lets
+# Vulnerabilities `make govulncheck` (.amadan/checks/govulncheck) lets
 # through although the code calls them. One per line, tab-separated:
 #
 #   OSV id <TAB> expires (YYYY-MM-DD, valid through that day) <TAB> reason

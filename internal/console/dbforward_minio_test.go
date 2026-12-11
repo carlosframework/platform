@@ -115,11 +115,11 @@ func (g *dbfGateStore) landedAfter(t time.Time) (n int, early bool) {
 // console that read it would fail. Two tenants in uk each get their own
 // rows. Neither the console nor the box ever deletes or replaces anything
 // under db-reads/, and a box's writes after the request ended change
-// nothing. It runs only where .amadan/ci.d/30-minio-contract stands MinIO
+// nothing. It runs only where .amadan/checks/minio-contract stands MinIO
 // up; the box is plan 1's real code joined in process (dbreadstest).
 func TestDBForwardMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the DBF_* variables) to run; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the DBF_* variables) to run; see .amadan/checks/minio-contract")
 	}
 	need := func(name string) string {
 		v := os.Getenv(name)

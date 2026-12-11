@@ -17,11 +17,11 @@ import (
 // real S3 server: with the delivered variables of a bound store it lists,
 // puts, gets and deletes .carlos-move-probe/<move id> and leaves nothing;
 // with wrong credentials T4 fails with the store's sentence. It runs only
-// where .amadan/ci.d/30-minio-contract stands a MinIO up (CARLOS_MINIO_TEST
+// where .amadan/checks/minio-contract stands a MinIO up (CARLOS_MINIO_TEST
 // and the MINIO_* variables, as TestDeliveredContractMinio reads them).
 func TestT4StorageProbeMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the T4 probe test; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the T4 probe test; see .amadan/checks/minio-contract")
 	}
 	need := func(name string) string {
 		v := os.Getenv(name)

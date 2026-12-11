@@ -1,5 +1,5 @@
 // Command govulncheck-gate reads govulncheck's -format json output and
-// decides whether CI's 50-govulncheck step passes. govulncheck itself has
+// decides whether CI's govulncheck check passes. govulncheck itself has
 // no way to accept a finding, so the exceptions live in a file here
 // (.amadan/govulncheck-exceptions.tsv) and this program applies them.
 //

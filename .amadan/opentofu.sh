@@ -62,7 +62,7 @@
 # own constraints stay open-ended; this pin is what CI tests them with.
 #
 # THE SOURCE. Never a public registry at run time. Every file comes from
-# our own mirror (the bucket 30-minio-contract uses, under opentofu/),
+# our own mirror (the bucket the minio-contract check uses, under opentofu/),
 # is checked against the sha256 below after download and again on every
 # cache hit, and a mismatch refuses to run. The CLI config this writes
 # names one filesystem mirror and no direct installation, so tofu cannot
@@ -80,7 +80,7 @@
 # upstream's sums, uploading them to the mirror, and re-deriving the
 # digests here.
 #
-# THE CACHE. As in 30-minio-contract, an untracked dot-directory in the
+# THE CACHE. As in the minio-contract check, an untracked dot-directory in the
 # checkout: .amadan-cache/opentofu-<arch>/, kept between jobs, never
 # trusted without its digests. Each run unpacks into its own scratch
 # directory: the tofu binary, and the providers unzipped once by tofu

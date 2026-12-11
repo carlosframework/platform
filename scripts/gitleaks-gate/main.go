@@ -1,4 +1,4 @@
-// Command gitleaks-gate is `make gitleaks` (.amadan/ci.d/80-gitleaks): it
+// Command gitleaks-gate is `make gitleaks` (.amadan/checks/gitleaks): it
 // proves the scan still finds planted keys, then scans the tracked files.
 //
 // gitleaks does the finding, with its default rules less the exact values

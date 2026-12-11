@@ -2,7 +2,7 @@
 # The code-health ratchet (the Go code health plan,
 # docs/superpowers/plans/2026-11-16-go-code-health.md, Part 2): the code
 # against .amadan/code-health.tsv. `make code-health` is the one
-# definition; this step only runs it, so a developer gets the same answer
+# definition; this check only runs it, so a developer gets the same answer
 # with the same command.
 #
 # Red means the code has more of some offence at a site than the record
@@ -10,10 +10,10 @@
 # Fewer than the record is green, and the log prints those sites too
 # ("below the record"): `make code-health-record` lowers them. The
 # record's header says what is counted and how a moved site keeps its
-# allowance. 61-code-health-record checks the other half: that the record
+# allowance. code-health-record checks the other half: that the record
 # itself only went down.
 #
-# Its own step rather than part of 10-gate's `make test`: the scan
+# Its own check rather than part of 10-gate's `make test`: the scan
 # type-checks every package with its tests for linux/amd64 and
 # linux/arm64, each under no tags and under the gate's tags. Only the
 # untagged load for the runner's own architecture reuses the gate's

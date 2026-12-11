@@ -1,10 +1,10 @@
 #!/bin/sh
 # Known vulnerabilities (vuln.go.dev) that the code actually calls:
 # govulncheck v1.8.0, pinned, over this module and launchctx's.
-# `make govulncheck` is the one definition; this step only runs it, so a
+# `make govulncheck` is the one definition; this check only runs it, so a
 # developer gets the same answer with the same command.
 #
-# Its own step, not part of `make test`, for staticcheck's reasons: a red
+# Its own check, not part of `make test`, for staticcheck's reasons: a red
 # here is a finding, not a failed test, and `make test` stays no slower.
 #
 # Red means one of: a called vulnerability that

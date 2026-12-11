@@ -20,11 +20,11 @@ import (
 // agreeing with Get, and the change index bump through every S3Store
 // mutation path. A fake client cannot show any of these: the 304 and the
 // ETag forms are the server's. Skipped unless CARLOS_MINIO_TEST=1;
-// .amadan/ci.d/30-minio-contract stands the server up and requires this
+// .amadan/checks/minio-contract stands the server up and requires this
 // test's PASS line, so a skip cannot pass for coverage there.
 func TestS3StoreMinioContract(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running Minio and the MINIO_* env vars) to run the S3Store contract test; see .amadan/ci.d/30-minio-contract, which stands one up")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running Minio and the MINIO_* env vars) to run the S3Store contract test; see .amadan/checks/minio-contract, which stands one up")
 	}
 	endpoint := minioEnv(t, "MINIO_ENDPOINT")
 	key := minioEnv(t, "MINIO_SCOPED_KEY")
@@ -60,7 +60,7 @@ func minioEnv(t *testing.T, name string) string {
 // bucket and a user allowed s3:ListBucketVersions, s3:PutObject, s3:DeleteObject
 // and s3:DeleteObjectVersion on it (MINIO_VERSIONED_BUCKET, _KEY, _SECRET),
 // so it skips unless those are set as well as CARLOS_MINIO_TEST=1.
-// .amadan/ci.d/30-minio-contract provisions that bucket and user, and requires
+// .amadan/checks/minio-contract provisions that bucket and user, and requires
 // this test to PASS rather than silently accepting a skip.
 func TestS3StoreMinioVersions(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {

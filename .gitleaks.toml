@@ -1,5 +1,5 @@
 # gitleaks' default rules, less the values this repository commits on
-# purpose. `make gitleaks` (.amadan/ci.d/80-gitleaks) scans the tracked files
+# purpose. `make gitleaks` (.amadan/checks/gitleaks) scans the tracked files
 # with it, through scripts/gitleaks-gate.
 #
 # Every allowance here names exact values, anchored, so a value that merely
@@ -131,7 +131,7 @@ condition = "AND"
 paths = ['''^internal/registrar/openprovider/testdata/lookup\.json$''']
 regexes = ['''^1a2b3c4d5e6f$''']
 
-# The password 30-minio-contract gives a user of the MinIO it starts on
+# The password the minio-contract check gives a user of the MinIO it starts on
 # loopback for one job and then deletes; the plan that wrote the step
 # quotes it.
 [[allowlists]]
@@ -139,7 +139,7 @@ description = "throwaway MinIO user in the contract step"
 targetRules = ["generic-api-key"]
 condition = "AND"
 paths = [
-  '''^\.amadan/ci\.d/30-minio-contract$''',
+  '''^\.amadan/checks/minio-contract$''',
   '''^docs/superpowers/plans/2026-10-22-db-region-forward-plan-2-query\.md$''',
 ]
 regexes = ['''^dbfukboxsecret1$''']

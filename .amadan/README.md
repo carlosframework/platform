@@ -29,8 +29,8 @@ no longer exists.
 | descended from | here | |
 |---|---|---|
 | `gate` | `10-gate` | build · vet · `go test ./... -count=1` |
-| `cross` | `20-cross@5` | one target per shard, all five |
-| `minio-contract` | `30-minio-contract` | MinIO on loopback, no container |
+| `cross` | `checks/cross` | one target per shard, all five |
+| `minio-contract` | `checks/minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
 Eight checks have no ancestor; the deleted workflow never ran them. The
@@ -42,13 +42,69 @@ on 2026-11-17, gitleaks on 2026-11-18, and the OpenTofu module tests on
 | added | here | |
 |---|---|---|
 | tagged vet | `10-gate` | `go vet -tags rootrunner,carlos_cutover_witness ./...`, via `make test`: the root-runner tests are type-checked, not run |
-| `staticcheck` | `40-staticcheck` | `make staticcheck`: v0.8.2, bug checks only; `staticcheck.conf` names the families still off |
-| `govulncheck` | `50-govulncheck` | `make govulncheck`: v1.8.0 over this module and `launchctx`; fails only on vulnerabilities the code calls, less the exceptions file; see below |
-| code-health gate | `60-code-health` | `make code-health`: the code against `.amadan/code-health.tsv`, scanned with type information; see below |
-| code-health record | `61-code-health-record` | the record against the merge base's copy; see below |
-| race detector | `70-race` | `make race`: `go test -race` over the edge, activator, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
-| `gitleaks` | `80-gitleaks` | `make gitleaks`: v8.30.1 over the tracked files, after proving that planted keys are still reported; see below |
+| `staticcheck` | `checks/staticcheck` | `make staticcheck`: v0.8.2, bug checks only; `staticcheck.conf` names the families still off |
+| `govulncheck` | `checks/govulncheck` | `make govulncheck`: v1.8.0 over this module and `launchctx`; fails only on vulnerabilities the code calls, less the exceptions file; see below |
+| code-health gate | `checks/code-health` | `make code-health`: the code against `.amadan/code-health.tsv`, scanned with type information; see below |
+| code-health record | `checks/code-health-record` | the record against the merge base's copy; see below |
+| race detector | `checks/race` | `make race`: `go test -race` over the edge, activator, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
+| `gitleaks` | `checks/gitleaks` | `make gitleaks`: v8.30.1 over the tracked files, after proving that planted keys are still reported; see below |
 | OpenTofu module tests | `10-gate` | `.amadan/opentofu.sh`: every `*.tftest.hcl` under `infra/` with pinned tofu 1.13.9 and providers from the CI mirror, beside `make test`; see below |
+
+## How the steps run
+
+amadan runs the steps in `ci.d/` one after another, and the shards of one
+step at the same time. There are two steps:
+
+- **`10-gate`**, alone and first: `go build ./...`, `make test` and the
+  OpenTofu tests. A red gate stops the run there.
+- **`20-checks@10`**: every other check, ten shards, all at once. Each
+  check is a script in `checks/` (the "here" column above), and the step
+  only picks one per shard and runs it, so a check's script, its header
+  and its output are what they were when it was a step of its own. A red
+  check fails its shard, under its own log, and the step with it; the
+  others still finish. The cross-compile targets keep a shard each.
+
+| shard | check |
+|---|---|
+| 0 | `race` |
+| 1 | `staticcheck`, `code-health`, `govulncheck`, in turn |
+| 2-6 | `cross`, one target each (`cross:0` to `cross:4`) |
+| 7 | `minio-contract` |
+| 8 | `gitleaks` |
+| 9 | `code-health-record` |
+
+What is kept apart is the three whole-module analyzers, from each other.
+Each loads the whole module with type information, and with all three at
+once beside `race`, govulncheck was killed part-way, which is what running
+out of memory looks like. So they share shard 1 and run one after another,
+and at most one is loaded at a time. Nothing else is kept apart: the
+runner gives a shard no memory limit of its own, every shard runs on one
+machine, and the job has one 30-minute limit. Every check of a chain runs
+whatever an earlier one says, and the shard fails if any of them failed.
+The cross builds run with `GOMAXPROCS=6`; they are off the critical path.
+The race shard prints the least `MemAvailable` it saw while `race` ran.
+
+Two fences hold the list. The shard count in the step's name must equal the
+number of entries, and the list, flattened (chains split, `cross:N` read
+as `cross`), must equal the file names in `checks/`: a script the list
+lacks, or an entry with no script, turns every shard red. The `cross:N`
+entries must be numbered in order, so a repeated index cannot drop a
+target.
+
+Until 2026-12-10 the eight checks were eight steps (`20-cross@5` to
+`80-gitleaks`), so a run took the gate plus all of them in a row. On
+main's run of `08faef252` that was 643 s of gate and 1,123 s of checks,
+the longest of them `race` at 535 s. Side by side, the checks take about
+as long as `race` does. On the run of `039a498a5`, the first with the
+three analyzers chained, the gate took 562 s and the checks step 621 s
+(19 m 52 s in all). By shard: `race` 621 s, the analyzer chain 541 s
+(`code-health`'s own test 170 s), `cross` between 6 s and 95 s, `minio-contract`
+89 s, `gitleaks` 52 s and `code-health-record` 23 s. The least `MemAvailable`
+seen while `race` ran was 8,403 MiB. Each run's log has the same numbers.
+
+To add a check, put its script in `checks/` and its name in
+`20-checks@10`'s list, and rename the step to the new count: its fence
+fails a count that does not match the list.
 
 ## `govulncheck`: what turns it red
 
@@ -90,18 +146,18 @@ context, long functions and files, and more; its header lists them and
 says how they are counted). Two checks hold it, and a count can only
 go down:
 
-- **`60-code-health`** (`make code-health`) scans the tree with type
+- **`code-health`** (`make code-health`) scans the tree with type
   information and fails when the code has more at a site than the
   record allows, or an offence at a site with no line. Fewer passes,
   and the log prints those sites. `make code-health-record` then
   lowers the record; it never adds or raises a line. A moved site keeps
   its allowance with `MOVE='<old>:<new>'`.
-- **`61-code-health-record`** compares the record with the merge base's
+- **`code-health-record`** compares the record with the merge base's
   copy and fails on a line that is new or higher there unless it ends in
   a new `# raised: <reason>`, or is a `# moved-from:` transfer within the
   old site's allowance. So a raise is always a visible, reviewed edit.
 
-The scan is its own step, not part of `make test`, because of its cost.
+The scan is its own check, not part of `make test`, because of its cost.
 It type-checks every package and its tests four times: for linux/amd64
 and linux/arm64, each with no tags and with the gate's tags. Only the
 untagged load for the runner's own architecture reuses the compiles
@@ -117,7 +173,7 @@ how it finds the base, and why it uses HEAD's parent on main.
 
 ## `-race`: what it covers, and what it leaves out
 
-`70-race` runs `make race`, which is `.amadan/test-gate.sh` with
+The `race` check runs `make race`, which is `.amadan/test-gate.sh` with
 `GATE_RACE=1`: the tests in `RACE_SPLIT`'s packages, with `-race`,
 dealt onto shards by `test-weights.tsv` and held by the same fence as
 `make test`, so a new test is covered without touching anything. The
@@ -130,7 +186,7 @@ the step's budget: measured once on docs-t1 (16 cores, `GOMAXPROCS=4`,
 the machine otherwise busy), every host shard ran past fifteen minutes.
 The link simulations run fewer seeds here (`LINKSIM_SEEDS`); `make test`
 runs them at full breadth. It is its own
-step because `-race` compiles those packages again and runs their tests
+check because `-race` compiles those packages again and runs their tests
 several times slower.
 
 Two packages are left out. The root package's e2e tests build the CLI
@@ -145,7 +201,7 @@ needs a C compiler.
 
 ## `gitleaks`: what turns it red
 
-`80-gitleaks` runs `make gitleaks`, which installs gitleaks v8.30.1 and
+The `gitleaks` check runs `make gitleaks`, which installs gitleaks v8.30.1 and
 hands it to `scripts/gitleaks-gate`. The gate scans the tracked files as
 they are in the working tree, not the history. Untracked files are left
 out. The step fails when:
@@ -208,7 +264,7 @@ steps one after another: a separate step would add its whole duration to
 every run, while beside `make test` (which waits more than it computes)
 it adds only the install, a few seconds on a warm cache.
 
-tofu and the providers come from the bucket `30-minio-contract` uses,
+tofu and the providers come from the bucket the `minio-contract` check uses,
 under `opentofu/`, pinned by sha256 and cached in
 `.amadan-cache/opentofu-<arch>/`. The CLI config it writes names one
 filesystem mirror and no direct installation, so a run cannot reach a
@@ -249,7 +305,7 @@ It was listed here as impossible: it started MinIO in Docker, and amadan
 jobs get no container runtime. That conflated the job with its
 packaging. MinIO and `mc` are single static Go binaries, and
 `TestDeliveredContractMinio` only wants an endpoint and credentials over
-HTTP — it has no opinion about what is serving. So `30-minio-contract`
+HTTP — it has no opinion about what is serving. So the `minio-contract` check
 downloads both binaries at pinned versions, verifies them against pinned
 sha256 digests, and runs the server on loopback inside the job's
 existing bubblewrap sandbox. Nothing persists on the box.

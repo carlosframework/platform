@@ -15,7 +15,8 @@
 # delete, and they arrived together:
 #
 #   1. This directory caught up, and then went past it. `10-gate`,
-#      `20-cross@5` and `30-minio-contract` cover every job the workflow
+#      `20-cross@5` and `30-minio-contract` (now .amadan/checks/cross and
+#      minio-contract, shards of 20-checks@10) cover every job the workflow
 #      ran — build/vet/test, all five cross-compile targets, the live
 #      MinIO contract — and the gofmt check here is STRICTER: `make
 #      test` runs `gofmt -l .` over the whole tree, where the workflow

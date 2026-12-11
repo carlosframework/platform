@@ -19,7 +19,7 @@ const (
 
 // crossStep is the CI step that cross-compiles the module, one target per
 // shard; its targets are this guard's, so the two lists cannot drift.
-const crossStep = "../../.amadan/ci.d/20-cross@5"
+const crossStep = "../../.amadan/checks/cross"
 
 // nativeTarget is what the gate (.amadan/ci.d/10-gate) builds and tests
 // on, which the cross step leaves out.

@@ -38,14 +38,14 @@ import (
 // been exercised anywhere in this tree is the actual wire contract a member
 // app's client.Options() produces from delivered env, against a real
 // S3-compatible implementation. Skipped by default because it needs a
-// running Minio; CI's 30-minio-contract step (.amadan/ci.d/30-minio-contract)
+// running Minio; CI's minio-contract check (.amadan/checks/minio-contract)
 // sets CARLOS_MINIO_TEST=1 and stands one up, as a plain process on
 // loopback rather than a container. That step is now the only place this
 // test runs live anywhere, so treat a change to it as a change to what
 // this test is worth.
 func TestDeliveredContractMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running Minio and the MINIO_* env vars) to run the delivered-contract test; see .amadan/ci.d/30-minio-contract, which stands one up")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running Minio and the MINIO_* env vars) to run the delivered-contract test; see .amadan/checks/minio-contract, which stands one up")
 	}
 
 	endpoint := requireEnv(t, "MINIO_ENDPOINT")

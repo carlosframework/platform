@@ -255,7 +255,13 @@ anything.
   what each step descends from, and `.amadan/ci.d/10-gate`'s header
   records why the switch was safe. `10-gate` is `go build ./...` beside
   `make test`, so CI and what you run locally are one definition rather
-  than two that can drift.
+  than two that can drift. Every other check is a script in
+  `.amadan/checks/`, and `.amadan/ci.d/20-checks@10` runs them after the
+  gate as shards of one step, side by side (amadan runs steps in order and
+  a step's shards at once). A red gate still stops the run before they
+  start; a red check fails its own shard. A new check goes in that
+  directory and in the step's list, whose fence holds the shard count to
+  the list.
 - **`make test` splits the slowest packages' tests across processes**
   (`.amadan/test-gate.sh`, `TEST_SPLIT`). Each shard is its own process,
   so a test must not depend on another top-level test having run first
@@ -291,7 +297,7 @@ anything.
   there fails to load, not to pass. With tofu on PATH in CI, Go tests
   that shell out to it fail rather than skip when it is missing
   (`groupGuardBinary`).
-- `40-staticcheck` runs `make staticcheck` (v0.8.2, pinned): the `SA`
+- The `staticcheck` check runs `make staticcheck` (v0.8.2, pinned): the `SA`
   bug checks, with the families still off listed in `staticcheck.conf`.
   It is green only with no output at all, and it is not part of
   `make test`. A deliberate case takes `//lint:ignore <check> <reason>`
@@ -299,14 +305,14 @@ anything.
   `make test` also vets with `-tags rootrunner,carlos_cutover_witness`,
   so the root-runner tests must compile even though only the root runner
   runs them.
-- `50-govulncheck` runs `make govulncheck` (v1.8.0, pinned) over this
+- The `govulncheck` check runs `make govulncheck` (v1.8.0, pinned) over this
   module and `launchctx`. It fails on a vulnerability the code calls
   unless `.amadan/govulncheck-exceptions.tsv` lists it (id, expiry,
   reason), and on an exception that has expired or no longer matches
   anything. Imported-only and required-only findings are printed, not
   fatal. It needs `vuln.go.dev` and the module proxy; `.amadan/README.md`
   has the details.
-- `70-race` runs `make race`: `internal/edge`, `internal/activator`,
+- The `race` check runs `make race`: `internal/edge`, `internal/activator`,
   `internal/rootaws`, `internal/systemd`, `internal/inference` (gates,
   pumps and the queue are real concurrency) and `internal/host`'s tests
   named for a loop or a lease, under `-race`, sharded by `.amadan/test-gate.sh` (`GATE_RACE=1`,
@@ -325,7 +331,7 @@ anything.
   restore waits for them too;
   `TestKnobTestsStartNoUntrackedGoroutine` enforces it.
   `internal/lease` is out for now (`.amadan/README.md` says why).
-- `80-gitleaks` runs `make gitleaks` (v8.30.1, pinned) over the tracked
+- The `gitleaks` check runs `make gitleaks` (v8.30.1, pinned) over the tracked
   files through `scripts/gitleaks-gate`, which first proves that planted
   keys are still reported. A real finding is removed, and rotated if it
   was ever live. A fake a test needs is allowed by exact value in
@@ -336,7 +342,7 @@ anything.
   and a key committed in one would not be found. A new census file that
   turns the step red with digest findings is added there by its exact
   path. `.amadan/README.md` has the details.
-- `20-cross@5` adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
+- The `cross` check adds `GOOS=darwin`/`windows`/`linux-arm64` compiles, one
   per shard. **The gate is not Linux-only**: `internal/host` is linked
   into the CLI, which people run on Macs, so a Linux-only type assumption
   breaks `go build .` for them. Cross-compiling is enough to catch it —
@@ -352,7 +358,7 @@ anything.
 These come from the 2026-11-16 code audit (#1123) and the code-health
 plan (`docs/superpowers/plans/2026-11-16-go-code-health.md`). Each
 names what holds it. "The ratchet" is `make code-health` (CI's
-`60-code-health` step, `TestCodeHealth` in `internal/codehealth`): the
+`code-health` check, `TestCodeHealth` in `internal/codehealth`): the
 counts in `.amadan/code-health.tsv` can only go down (its header and
 `.amadan/README.md` say how). It is not part of `make test`; run it
 before pushing a branch that touches Go.
@@ -383,7 +389,7 @@ before pushing a branch that touches Go.
 When the ratchet fails, fix the code. A rename or a move to another
 package keeps its allowance with `make code-health-record
 MOVE='<old>:<new>'`. A deliberate raise is a hand edit ending in
-`# raised: <reason>`, which CI's `61-code-health-record` step checks
+`# raised: <reason>`, which CI's `code-health-record` check tests
 against the merge base. After removing offences, `make
 code-health-record` lowers the record; it never adds or raises a line.
 

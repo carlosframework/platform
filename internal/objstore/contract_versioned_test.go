@@ -24,12 +24,12 @@ import (
 // versioning, lifecycle or policy is refused AccessDenied, and a root
 // client confirms every version is still there.
 //
-// Skipped without CARLOS_MINIO_TEST; CI's 30-minio-contract step stands the
+// Skipped without CARLOS_MINIO_TEST; CI's minio-contract check stands the
 // fixture up (the store-versioned bucket and user) and requires this test's
 // PASS line, because a skipped test is a green test.
 func TestVersionedContractMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running Minio and the MINIO_* env vars) to run the versioned-store contract test; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running Minio and the MINIO_* env vars) to run the versioned-store contract test; see .amadan/checks/minio-contract")
 	}
 	endpoint := requireEnv(t, "MINIO_ENDPOINT")
 	bucket := requireEnv(t, "MINIO_VERSIONED_STORE_BUCKET")
@@ -133,13 +133,13 @@ func TestVersionedContractMinio(t *testing.T) {
 // its history Denys must be exactly historyObjectDenies and
 // historyBucketDenies, on the bucket's objects and the bucket.
 func TestMinioFixtureTracksHistoryDenies(t *testing.T) {
-	raw, err := os.ReadFile("../../.amadan/ci.d/30-minio-contract")
+	raw, err := os.ReadFile("../../.amadan/checks/minio-contract")
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := regexp.MustCompile(`(?s)cat >"\$rundir/store-versioned\.json" <<'EOF'\n(.*?)\nEOF\n`).FindSubmatch(raw)
 	if m == nil {
-		t.Fatal("30-minio-contract has no store-versioned.json policy")
+		t.Fatal("the minio-contract check has no store-versioned.json policy")
 	}
 	var doc struct {
 		Statement []struct {

@@ -245,7 +245,7 @@ func TestInferenceStorageEC2(t *testing.T) {
 // static keys in /etc/carlos/credentials, IMDS denied to both units.
 func TestInferenceStorageOffcloud(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the off-cloud leg of the inference storage check; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the off-cloud leg of the inference storage check; see .amadan/checks/minio-contract")
 	}
 	h := newInfRR(t, infRROpts{
 		offcloud:      true,

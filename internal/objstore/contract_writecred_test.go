@@ -27,11 +27,11 @@ import (
 // (MinIO's STS refuses the AWS rendering's NotAction; the AWS rendering is
 // proved by the evaluator in writecred_policy_test.go). MinIO's AssumeRole for a
 // user grants the intersection of the user's policy and the session policy,
-// as GetFederationToken does on AWS. .amadan/ci.d/30-minio-contract stands
+// as GetFederationToken does on AWS. .amadan/checks/minio-contract stands
 // the server up.
 func TestWriteCredentialContractMinio(t *testing.T) {
 	if os.Getenv("CARLOS_MINIO_TEST") != "1" {
-		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the write credential contract; see .amadan/ci.d/30-minio-contract")
+		t.Skip("set CARLOS_MINIO_TEST=1 (with a running MinIO and the MINIO_* env vars) to run the write credential contract; see .amadan/checks/minio-contract")
 	}
 	endpoint := requireEnv(t, "MINIO_ENDPOINT")
 	bucket := requireEnv(t, "MINIO_WRITER_BUCKET")
@@ -185,13 +185,13 @@ func requireRefused(t *testing.T, err error, what string) {
 // statement for statement. A fixture that drifts from the code proves
 // nothing about it.
 func TestMinioFixtureTracksWriterPolicy(t *testing.T) {
-	raw, err := os.ReadFile("../../.amadan/ci.d/30-minio-contract")
+	raw, err := os.ReadFile("../../.amadan/checks/minio-contract")
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := regexp.MustCompile(`(?s)cat >"\$rundir/writer\.json" <<'EOF'\n(.*?)\nEOF\n`).FindSubmatch(raw)
 	if m == nil {
-		t.Fatal("30-minio-contract has no writer.json policy")
+		t.Fatal("the minio-contract check has no writer.json policy")
 	}
 	norm := func(b []byte) []any {
 		var doc struct{ Statement []map[string]any }
