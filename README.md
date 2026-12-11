@@ -247,7 +247,7 @@ step, and an unhurried one now that nothing resolves through them.
 A release is a `vX.Y.Z` tag on this repo plus signed binaries on [carlosframework/releases](https://github.com/carlosframework/releases). Everything downstream reads that one set of files: `carlos update`, the Homebrew tap, apt, and every deployment's `carlos system update`. Cut it from a green `main` and verify it from the public side, never from your build directory.
 
 1. **Tag.** `git tag -a vX.Y.Z <sha> -m "carlos vX.Y.Z"` on the `main` commit you are releasing, then `git push origin vX.Y.Z` to the forge.
-2. **Build.** Six targets, darwin, linux and windows on amd64 and arm64, each with `make build GOOS=<os> GOARCH=<arch> SHA=vX.Y.Z` from a clean checkout of the tag. Build with `TMPDIR` and `GOCACHE` on a real disk: `/tmp` is a shared tmpfs, and a full one fails the link with "no space left on device". Zip each Windows binary as a lone `carlos.exe`. Build the console the same way, with `make build-console GOOS=linux GOARCH=<arch> SHA=vX.Y.Z` for amd64 and arm64, and name the two `carlos-console-linux-<arch>`. Both targets stamp the tag's full commit into the binary. The console writes that commit into the hostname history's floor, and the console roll script refuses a floor with no commit. `console hosts-used activate` refuses a console that isn't a release build or doesn't name a full commit.
+2. **Build.** Six targets, darwin, linux and windows on amd64 and arm64, each with `make build GOOS=<os> GOARCH=<arch> SHA=vX.Y.Z` from a clean checkout of the tag. Build with `TMPDIR` and `GOCACHE` on a real disk: `/tmp` is a shared tmpfs, and a full one fails the link with "no space left on device". Zip each Windows binary as a lone `carlos.exe`, in `carlos-windows-<arch>.zip`. Where `zip` is not installed, run `python3 -m zipfile -c carlos-windows-<arch>.zip carlos.exe` from the directory that holds the binary. Build the console the same way, with `make build-console GOOS=linux GOARCH=<arch> SHA=vX.Y.Z` for amd64 and arm64, and name the two `carlos-console-linux-<arch>`. Both targets stamp the tag's full commit into the binary. The console writes that commit into the hostname history's floor, and the console roll script refuses a floor with no commit. `console hosts-used activate` refuses a console that isn't a release build or doesn't name a full commit.
 3. **Debs.** One per architecture, built with `dpkg-deb --root-owner-group`, holding `usr/bin/carlos`. Copy the last release's `control` and change the version and the description's last sentence. Wrap the description without breaking on hyphens, or apt shows "step- by-step".
 4. **Runtime assets.** From the release tag's checkout, run `go run ./cmd/runsc-assets -out <existing-cut-artifact-directory>` with the existing release artifact directory. It verifies the pinned archives and extracts five runtime files for each Linux architecture: `runsc`, `gvisor-sentry`, `runsc-fd-parking`, `gvisor-proc-umounter` and `gvisor-sentry-prewarmer`, each suffixed with `-linux-amd64` or `-linux-arm64`. Generate the checksums only after all ten files are present.
 5. **Sums and signature.** Write `SHA256SUMS.txt` over eighteen files: six CLI downloads, two debs and ten runtime assets. Sign it with the ed25519 seed in SSM `/carlos/cli-update-key`, passed on stdin and never in argv, and write the signature base64-encoded to `SHA256SUMS.txt.sig`. Before signing, check that the key's public half equals `cliUpdatePubKey` in `update.go`. A mismatch publishes a release nobody can update to. Write `CONSOLE_SHA256SUMS.txt` over the two console binaries and sign it the same way, to `CONSOLE_SHA256SUMS.txt.sig`. Keep the console out of `SHA256SUMS.txt`: `carlos update` reads that file. The public self-host guide downloads the console and checks this signature, so a release without it leaves the guide on an older console.
@@ -258,7 +258,7 @@ A release is a `vX.Y.Z` tag on this repo plus signed binaries on [carlosframewor
 10. **Ship apt.** Ship the directory and let `carlos ship` build the tarball. A hand-made tar with a leading `./` entry took apt down once. With `AWS_PROFILE=keymail` and `CARLOS_DEPLOYMENT_BUCKET` set to the flagship bucket, run `carlos ship -app apt-carlosframework -account-id bab -kind static -version vX.Y.Z-1 site/`, then `carlos promote -app apt-carlosframework -account-id bab vX.Y.Z-1 canary/apt` with `CARLOS_RELEASE_KEY` from SSM `/carlos/release-key` set for that one command. The channel is the literal `canary/apt`. The apt app has no retention policy, so old apt releases are not pruned. `carlos releases retention` works only through a console, but the console API cannot see apt, which lives only in the bucket. A supported road is requested in discussion #1288.
 11. **Docs and changelog.** This has two parts. The docs sync is required for every release. Until 2026-11-06, it rode on the changelog and kept being put off, and the live site showed 4 of the 10 docs pages.
     - **11a. Docs.** In `carlosframework/website`, run `node hack/sync-docs.mjs <checkout>` with the platform checkout at the release tag, so the site shows only released behaviour, then `npm run check`. Open and merge the PR, and ship the site the way its AGENTS.md describes. Check that carlosframework.com/docs/ lists every page in `docs/site/nav.json`.
-    - **11b. Changelog.** In a full checkout of `main`, with `gh` and `amadan` signed in, run `git fetch origin --tags '+refs/amadan/closed/*:refs/amadan/closed/*'`, then `go run ./cmd/changelog`. Map each of the new release's bullets to the branches behind it in `docs/site/changelog-links.json`, keyed by the bullet's bold lead, and run it again. Land `docs/site/changelog.json` and the links file on a branch. The release tag predates them, so publish them by syncing from a detached checkout of the tag with just those two files taken from `main`: `git checkout --detach <tag> && git checkout origin/main -- docs/site/changelog.json docs/site/changelog-links.json`, then `node hack/sync-docs.mjs <checkout>` and ship as in 11a. Restore the checkout afterwards (`git checkout <tag> -- docs/site`). The page is carlosframework.com/platform/changelog.
+    - **11b. Changelog.** In a full checkout of `main`, with `gh` and `amadan` signed in, run `git fetch origin --tags '+refs/amadan/closed/*:refs/amadan/closed/*'`, then `go run ./cmd/changelog`, and land `docs/site/changelog.json` on a branch. Leave `docs/site/changelog-links.json` alone. It links a release's bullets to their branches only when the notes use the old bullet form, which starts with a `carlos vX.Y.Z (platform …)` line, and no release since v0.36.2 has. A link added for a newer release makes the command fail with "has no bullet whose lead is". The release tag predates the new `changelog.json`, so publish it by syncing from a detached checkout of the tag with that one file taken from `main`: `git checkout --detach <tag> && git checkout origin/main -- docs/site/changelog.json`, then `node hack/sync-docs.mjs <checkout>` and ship as in 11a. Restore the checkout afterwards (`git checkout <tag> -- docs/site`). The page is carlosframework.com/platform/changelog.
 12. **Self-host template.** In `carlos/opentofu` on amadan, on a branch from `main`, run `scripts/bump-carlos vX.Y.Z`. It checks the signature on the release's `SHA256SUMS.txt` and rewrites the hosts' pin and checksum in `modules/region/cloud-init.sh.tftpl`. Then compare the release's "For operators" notes, and any change under `infra/modules/region-host/`, with the template: a new required `host.env` key, a changed `carlos bootstrap`, or an IAM or bucket change that a new host needs goes in the same branch. Run `scripts/check`, then land it with `amadan branch merge carlos/opentofu <branch> -squash -expect <full sha> -message "<subject>"` once CI is green. Note the landed commit.
 13. **Self-host guide.** In `carlosframework/website`, move every pin on `src/platform/self-host/index.html` together: the CLI version in the prerequisites, the console `release_url`, the `ok vX.Y.Z` that `/healthz` returns, and the template commit after `git checkout --detach`. Copy changes go through copy review. Merge the PR and ship the site the way its AGENTS.md describes. This can be the same ship as step 11. Check carlosframework.com/platform/self-host/ shows the new version and commit.
 
@@ -273,21 +273,47 @@ base64 -d SHA256SUMS.txt.sig > sig.bin
 openssl pkeyutl -verify -pubin -inkey pub.der -keyform DER -rawin -in SHA256SUMS.txt -sigfile sig.bin
 sha256sum -c --ignore-missing SHA256SUMS.txt
 curl -sS https://apt.carlosframework.com/latest.txt          # prints $v
-carlos system update --console <console> --version $v         # then: carlos system status
 ```
 
-Last, roll it, and roll dev before flagship. The order is fixed: dev boxes, then the dev console, then check dev end to end, then flagship boxes, then the flagship console. Do not start on flagship until dev has been exercised on the new build.
+Last, roll it: dev first, then flagship. Do not start on flagship until dev has been exercised on the new build. Within each deployment the order is fixed: the console first, then the boxes on `canary`, then the boxes on `stable`.
 
-`carlos system update --console <console> --version vX.Y.Z`, then `carlos system status`. Every box should read `current` within the spread. A box that reads `rolled-back` or `refused` says why on the same line; fix that box, and do not re-cut the release.
+**Rolling a console.** Each deployment's console runs as the app `console` in account `bab`. That app lives only in the deployment bucket, and the console API does not know it (`carlos ship --console …` answers "not found"). So download the release's `carlos-console-linux-arm64`, check it against `CONSOLE_SHA256SUMS.txt`, and ship it straight to the bucket. Set `AWS_PROFILE` and `AWS_REGION` for the deployment and `CARLOS_DEPLOYMENT_BUCKET` to its bucket, then run:
 
-**Checking dev.** The check is `wakecheck`, a standing hibernating app on dev. Each request writes one SQLite row and replies with its build, the box's host and the row count (`hits=`). It has no region, so both dev boxes serve it: `carlos-dev-ie`, which is the console box, and `carlos-dev-ie-b`. Once dev is rolled:
+```sh
+carlos ship -app console -account-id bab -kind binary -version vX.Y.Z --target linux-arm64 --no-prompt carlos-console-linux-arm64
+carlos promote -app console -account-id bab vX.Y.Z canary/console
+```
+
+Set `CARLOS_RELEASE_KEY` from the deployment's SSM `/carlos/release-key` for the promote command alone, as in step 10. The channel is the literal `canary/console`. The console's box picks up the new build and the console restarts itself onto it. The console is rolled when `curl -sS https://<console>/healthz` prints `ok vX.Y.Z`. Each deployment's profile, region, bucket and console address belong in its infrastructure repository: carloku-infrastructure for flagship, platform-infrastructure for dev.
+
+Then roll the boxes, one channel at a time:
+
+```sh
+carlos system update --console <console> --channel canary --version vX.Y.Z
+carlos system status --console <console> --channel canary
+carlos system update --console <console> --channel stable --version vX.Y.Z --spread 30m
+carlos system status --console <console>
+```
+
+Always pass `--channel`. Without it, `system update` rolls `stable` alone and leaves the canary boxes on the old release. Flagship's `stable` takes `--spread 30m`; on dev the default of 5 minutes is enough. Every box except the HA group members (below) should read `current` within the spread. A box that reads `rolled-back` or `refused` says why on the same line; fix that box, and do not re-cut the release.
+
+**What a new box boots.** A new box starts from `bootstrap/carlos` in the deployment bucket, not from a channel. Once `stable` is rolled, `carlos system status` warns "bootstrap/carlos is not stable's build" until that object is replaced. Copy the release's build over it, then check that its SHA-256 matches the `carlos-linux-arm64` line in the release's `SHA256SUMS.txt`:
+
+```sh
+aws s3 cp s3://<bucket>/bootstrap/router/vX.Y.Z/carlos-linux-arm64 s3://<bucket>/bootstrap/carlos
+aws s3 cp s3://<bucket>/bootstrap/carlos - | sha256sum
+```
+
+No `carlos` command does this yet.
+
+**HA group members roll separately.** Boxes named `g-…` are members of a region's HA group, an AWS Auto Scaling group. `carlos system update` does not move them, so `carlos system status` lists them as `behind` after the roll. Roll each member with `carlos system group roll`, one at a time, as `docs/region-ha-runbook.md` describes. Re-pin the group's launch template to the release as well, in the deployment's infrastructure repository, so that a member the group launches later boots it too.
+
+**Checking dev.** The check is `wakecheck`, a standing hibernating app on dev. Each request writes one SQLite row and replies with its build, the host name of the box that served it, and the row count (`hits=`). It runs in the Dublin region, nested on one box: `sophie-knitting`, the console's box, whose EC2 name is `carlos-dev-ie` and whose host name is `ip-172-31-14-16`. Once dev is rolled:
 
 1. Confirm it is asleep. `carlos logs --app wakecheck --console https://platform.dev.carlosframework.com --since 30m` should end in "instance exited". Do not use `instances list --health` for this, because it always reads Asleep (#287). Idle is 15 minutes and bots can keep it awake, so wait it out.
-2. Wake it on `carlos-dev-ie` through DNS: `curl -sS https://wakecheck.dev.carlosframework.com/`. A pass is a 200 whose `host=` is that box, in about 0.6 s to first byte.
-3. Wake it on `carlos-dev-ie-b` by pinning its address: `curl -sS --resolve wakecheck.dev.carlosframework.com:443:18.200.150.210 https://wakecheck.dev.carlosframework.com/`. A pass is a 200 whose `host=` is that box. It takes about 1.6 s, because it restores from S3.
-4. `carlos status --layout` shows `wakecheck` as `nested` on both boxes.
-
-On dev, `hits=` going backwards from one box to the other is not a failure. With the claim off, a wake that switches box can serve a stale local DB. That is the known hazard in #286, and it stays until the claim ruling lands. Judge the check on the 200s and the `host=` values, not on the count.
+2. Wake it through DNS: `curl -sS https://wakecheck.dev.carlosframework.com/`. A pass is a 200 whose `host=` is `ip-172-31-14-16`, in under a second to first byte.
+3. Ask the other Dublin box for it by pinning that box's address: `curl -sS --resolve wakecheck.dev.carlosframework.com:443:18.200.150.210 https://wakecheck.dev.carlosframework.com/`. That box, `carlos-dev-ie-b`, passes the request on to the box running the instance. A pass is a 200 with the same `host=` and a higher `hits=`.
+4. `carlos status --layout` shows `wakecheck` as `nested` on `sophie-knitting`, and on no other box.
 
 Three things catch people out on the roll:
 
@@ -639,7 +665,7 @@ This release adds the app policy (#328, #329). A system operator can let an app'
 
 - with nothing granted, this release changes nothing. there is no policy until an operator sets one, and every box runs its instances as it does today.
 - egress allows are meant for boxes where every tenant runs nested: on a box still running flat tenants the platform refuses them, and until host claims are on that check is a safeguard rather than a boundary.
-- roll boxes first, then consoles, and dev first, as always.
+- roll dev first, as always. within a deployment the usual order applies, the console and then the boxes: nothing changes until someone grants a policy, and the points below say what must run this release first.
 - every console that writes the deployment bucket must run this release before anyone grants the first policy. an older console leaves the policy in place when it purges an app or creates one, so a new app with an old app's name could inherit its egress allow and size.
 - one console per bucket writes policies. it holds a lease at `control/app-policy-lease/lock.json`, taken the first time it changes a policy and renewed every five minutes after that. an app create takes it too, but only when an earlier app's policy is still stored under the new name and has to be cleared first. a second console on the same bucket refuses those changes and creates, and names the console that holds the lease and when it expires.
 - a console that stops cleanly gives the lease back. if it crashes, or its role may not delete objects in the bucket, the lease stays held for up to 15 minutes. until it lapses, the console that replaced it refuses policy changes, and app creates that would have to clear an earlier policy.

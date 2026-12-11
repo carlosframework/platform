@@ -1,5 +1,5 @@
 {
-  "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Only notes in the old bullet form (through v0.36.2) can be linked, so nothing is added for newer releases; step 11b of the release recipe in the README says why. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
   "v0.28.29": {
     "Sidecars take the home region by its code.": [
       "nearest-region-followups"
