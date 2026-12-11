@@ -3,6 +3,227 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.57.1",
+      "date": "2026-12-11",
+      "sha": "631d1546f5b738c05d2ee02b36381e35b2da8d44",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.57.1",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Security fixes in Go's HTTP code.** The platform is now built with Go 1.26.12 and the latest golang.org/x/net. They fix five problems published on 8 December that let a visitor make a server use too much memory or CPU, including one in the reverse proxy every request passes through. There is nothing to change on your side.\n- **Early refusals of large uploads can take a second longer.** Some clients, curl among them, ask before sending a large upload and wait up to a second for the go-ahead. When your app refuses such an upload before reading it, for example with a 401 or 413, that refusal now reaches the client after this wait rather than at once. HTTP/2 requests are not affected.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes.\n- **Builds move to Go 1.26.12.** CI and release builds now use Go 1.26.12 instead of 1.26.10. Go 1.26.11 hung the edge when an app refused an upload early, which is why builds stayed on 1.26.10; 1.26.12 no longer hangs. The demo build toolchain is unchanged.\n- **Rolling back.** You can roll back to v0.57.0, but it brings the five Go problems back."
+      },
+      "changes": [
+        {
+          "sha": "631d1546f5b738c05d2ee02b36381e35b2da8d44",
+          "date": "2026-12-11",
+          "subject": "console tests: migrate a template database once per process",
+          "branch": "console-test-migrate-once",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-test-migrate-once",
+          "commits": 2,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "5a0249da16f24afb461056e3869a6cc72bf08ff2",
+          "date": "2026-12-11",
+          "subject": "docs: links and mail on a custom domain (cli.md)",
+          "branch": "docs-custom-domain-links",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/docs-custom-domain-links",
+          "commits": 1,
+          "docs": [
+            "/docs/cli#what-an-instance-is-started-with",
+            "/docs/cli#links-and-mail-on-a-custom-domain",
+            "/docs/cli#carlos-email"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e3b8dacd77587d347843a4ccbae66762d37169f3",
+          "date": "2026-12-11",
+          "subject": "README: release recipe as v0.57.0 was rolled",
+          "branch": "docs-release-recipe-v057",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/docs-release-recipe-v057",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "6538af0739be20bb4bdb8a6e42913d3953e430ab",
+          "date": "2026-12-11",
+          "subject": "go: build on go1.26.12 and x/net v0.64.0 (GO-2026-7037..7052)",
+          "branch": "go-1.26.12-xnet",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/go-1.26.12-xnet",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 897,
+              "title": "CI runner: main red on environment failures (cross-device TMPDIR, isolated root fixture, disk full)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "08faef252f1aaece4689cf8a064b08e3d993633f",
+          "date": "2026-12-10",
+          "subject": "changelog: regenerate through v0.57.0 (release step 11b)",
+          "branch": "changelog-v0.57.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.57.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a677cfab88f2bf177c0ecf278c8d62700b92bd94",
+          "date": "2026-12-10",
+          "subject": "docs: media conversion live, media allowance for catalog 2026-12-10-v1",
+          "branch": "docs-media-allowance-1210",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/docs-media-allowance-1210",
+          "commits": 2,
+          "docs": [
+            "/docs/cli#carlos-store-credential",
+            "/docs/cli#carlos-media-convert",
+            "/docs/live-streams-bring-your-own-livekit#before-you-start",
+            "/docs/live-streams-bring-your-own-livekit#when-an-upload-fails",
+            "/docs/media-conversion#before-you-start"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "bf33de2671fd5fcf8c00a27787a6efa96eddb8d0",
+          "date": "2026-12-10",
+          "subject": "pdf: door health check and refusal reasons in pdf status (#1870)",
+          "branch": "pdf-health-1870",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/pdf-health-1870",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1870,
+              "title": "PDF door: a health check that isn't counted as a refused render",
+              "state": "open"
+            },
+            {
+              "id": 1871,
+              "title": "Door health check: GET/POST pdf/health, authed, no slot/token/allowance/row",
+              "state": "closed"
+            },
+            {
+              "id": 1872,
+              "title": "Refused rows carry reason + requested route (additive migration)",
+              "state": "closed"
+            },
+            {
+              "id": 1873,
+              "title": "pdf status: refused by reason and by app/credential, --json",
+              "state": "closed"
+            },
+            {
+              "id": 1874,
+              "title": "Copy review (Paul) applied: CLI labels, docs, release-note draft",
+              "state": "closed"
+            },
+            {
+              "id": 1875,
+              "title": "Full gate, Astra review, fixes",
+              "state": "closed"
+            },
+            {
+              "id": 1876,
+              "title": "Describe branch, request review, progress on #1870",
+              "state": "closed"
+            },
+            {
+              "id": 1878,
+              "title": "Review: PDF door health check and refusal reasons (#1870)",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-system-pdf-status",
+            "/docs/pdfs#checking-the-door",
+            "/docs/pdfs#routes",
+            "/docs/pdfs#setting-the-limits"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "bc3a56814a450383ff92cade8f0453e71a1b56a0",
+          "date": "2026-12-10",
+          "subject": "billing: catalog and book 2026-12-10-v1 fix the media numbers",
+          "branch": "pricing-fix-media-20261210",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/pricing-fix-media-20261210",
+          "commits": 2,
+          "docs": [
+            "/docs/plans#the-catalog"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.57.0",
       "date": "2026-12-10",
       "sha": "51153c90e50f4b4f9a05331fb317db61c90ebf99",
