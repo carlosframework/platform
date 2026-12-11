@@ -1595,7 +1595,7 @@ no bundle can override:
 
 | Variable | Value |
 |---|---|
-| `CARLOS_HOST` | the instance's hostname, exactly as in `carlos instances list`. Read this, never the socket's file name, which says nothing about the host on an isolated box |
+| `CARLOS_HOST` | the instance's hostname, exactly as in `carlos instances list`. Read this, never the socket's file name, which says nothing about the host on an isolated box. A domain attached with `carlos domains attach` does not change it: see [Links and mail on a custom domain](#links-and-mail-on-a-custom-domain) |
 | `CARLOS_REGION` | the box's region code, such as `ie` |
 | `CARLOS_CONTROL_SOCKET` | the socket the platform listens on for your app's purge and scheduling calls |
 | `CARLOS_PURGE` | `header` when the edge honours a `Carlos-Purge` response header, including `all` for every host of the instance |
@@ -2011,6 +2011,20 @@ for the whole apps domain, and every other account's apps would get it. So
 when a cookie's `Domain` names anything wider, or another account, the edge
 removes the `Domain` and the cookie only goes back to the hostname that set
 it. Custom domains are left as they are.
+
+#### Links and mail on a custom domain
+
+An attached domain is another name for the app. A request on it reaches your app with the custom domain in `Host` and in `X-Forwarded-Host`. Your app's environment does not change: `CARLOS_HOST` stays the instance's platform hostname. So anything your app builds from `CARLOS_HOST` keeps showing the platform hostname, such as links in sign-in email, redirects and absolute URLs.
+
+Give your app the address people use, in whatever setting it reads for its own origin. For an app that reads `HELLO_ORIGIN`:
+
+```sh
+carlos env set --app hello HELLO_ORIGIN=https://www.example.com
+```
+
+Each running instance picks it up when the platform restarts it with the new config, and a sleeping one gets it when it wakes.
+
+Attaching a domain does not change the sender either. Mail keeps going out from the app's platform hostname until you name another address with `carlos email enable --app hello --from noreply@www.example.com`. See [carlos email](#carlos-email).
 
 #### One name per instance: `*.<parent>`
 
@@ -3017,6 +3031,8 @@ keeps polling until SES confirms them, giving up after ten minutes unless
 `--timeout` says otherwise; a wait that gives up exits non-zero and names what
 SES never confirmed. `carlos email domains add` is that same half on its own,
 for a second domain on an app already declared.
+
+An app enabled with neither `--from` nor `--domain` sends as `noreply@` its platform hostname (`<app>.<account>.<apps domain>`), even when a custom domain is attached. To send from the custom domain, name it: `carlos email enable --app hello --from noreply@www.example.com`. The platform signs and sends each message but never changes its body, so the links inside are the ones your app wrote. [Links and mail on a custom domain](#links-and-mail-on-a-custom-domain) says how to make them use your domain.
 
 A sending domain can be claimed by exactly one CARLOS account at a time. A
 claim that is never verified lapses after seven days, and then another
