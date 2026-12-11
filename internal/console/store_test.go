@@ -24,7 +24,9 @@ func testAccountID() int64 { return 1000 + testIDs.Add(1) }
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	// A copy of the migrated template, through the real Open
+	// (storetemplate_test.go).
+	s, err := openTestDB(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

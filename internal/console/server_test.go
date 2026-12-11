@@ -111,7 +111,9 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	if o.WrapReleases != nil {
 		served = o.WrapReleases(served)
 	}
-	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	// A copy of the migrated template, through the real Open
+	// (storetemplate_test.go).
+	st, err := openTestDB(filepath.Join(t.TempDir(), "console.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
