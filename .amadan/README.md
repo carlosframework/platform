@@ -71,11 +71,9 @@ expiry date and the reason. The step fails when:
 - either scan fails to run, or its output is not one whole source-mode
   scan (protocol v1.0.0, a config first, an SBOM naming what it scanned).
 
-The one exception today is GO-2026-6859 in `net/http`, fixed in
-go1.26.11. CI stays on go1.26.10 because 1.26.11 deadlocks the edge
-(#897, `go-toolchain.sh`), and #904 found 6859 unreachable in practice.
-When the toolchain moves past the fix, the exception goes stale and the
-step says to remove it.
+There are no exceptions today. GO-2026-6859 was one until CI and releases
+moved to go1.26.12, which fixes it (`go-toolchain.sh` says why the move
+waited for that release).
 
 It scans release code only (no `-test`) for the runner's own platform.
 It needs the network: the Go module proxy to fetch govulncheck (every

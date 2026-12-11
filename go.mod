@@ -28,16 +28,15 @@ require (
 	github.com/pion/stun/v3 v3.1.5
 	github.com/pion/turn/v4 v4.1.4
 	github.com/superfly/ltx v0.5.1
-	golang.org/x/crypto v0.58.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20260209214922-2f26647a795e
-	golang.org/x/net v0.62.0
-	golang.org/x/sys v0.49.0
+	golang.org/x/net v0.64.0
+	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.55.0
 )
 
 require (
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.14 // indirect
-	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.18.16 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.20.18 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.4.40 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.7.40 // indirect
@@ -48,8 +47,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.13.40 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.19.31 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.0.4 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sso v1.30.8 // indirect
-	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.35.12 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
@@ -78,9 +75,7 @@ require (
 	github.com/ulikunitz/xz v0.5.10 // indirect
 	github.com/wasilibs/go-re2 v1.3.0 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
-	golang.org/x/mod v0.41.0 // indirect
-	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
 	google.golang.org/protobuf v1.36.10 // indirect
 	modernc.org/libc v1.74.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
@@ -90,11 +85,17 @@ require (
 require (
 	amadan.net/carlos/platform.git/launchctx v0.0.0
 	github.com/KarpelesLab/squashfs v1.2.0
+	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.18.16
 	github.com/aws/aws-sdk-go-v2/service/sns v1.43.0
+	github.com/aws/aws-sdk-go-v2/service/sso v1.30.8
+	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.35.12
 	github.com/klauspost/compress v1.20.2
 	github.com/oschwald/maxminddb-golang v1.13.1
-	golang.org/x/term v0.47.0
-	golang.org/x/tools v0.51.0
+	golang.org/x/crypto/openpgp v0.1.0-deprecated
+	golang.org/x/mod v0.42.0
+	golang.org/x/term v0.48.0
+	golang.org/x/text v0.44.0
+	golang.org/x/tools v0.52.0
 )
 
 replace amadan.net/carlos/platform.git/launchctx => ./launchctx
@@ -108,3 +109,11 @@ replace amadan.net/carlos/platform.git/launchctx => ./launchctx
 replace github.com/benbjohnson/litestream => ./third_party/litestream
 
 replace github.com/superfly/ltx => ./third_party/ltx
+
+// x/net v0.64.0 asks for x/sys v0.50.0, whose ParseDirent also returns
+// Linux entries with inode 0 (FUSE, old XFS) that v0.49.0 skipped. Root's
+// tree remover (internal/instancefs/dirs_linux.go) reads names through it,
+// so v0.50.0 would let root open entries it skips today: the census rejected
+// it (go-1-26-12-xnet, round 1). Hold v0.49.0 until a change that wants the
+// new behaviour reviews that call site.
+replace golang.org/x/sys => golang.org/x/sys v0.49.0

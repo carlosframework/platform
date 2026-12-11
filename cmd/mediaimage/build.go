@@ -60,7 +60,7 @@ const (
 // releaseGoVersion is the Go every release is built with, the pin in
 // .amadan/go-toolchain.sh. Layer bytes depend on it through compress/flate,
 // and carlos-media's bytes through the compiler.
-const releaseGoVersion = "go1.26.10"
+const releaseGoVersion = "go1.26.12"
 
 // privilegeBits are the mode bits that change who a program runs as. The
 // engine never needs them, so the image holds none. The sticky bit grants

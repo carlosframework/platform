@@ -2,29 +2,24 @@
 # with, pinned to what the release builds use rather than whatever the
 # runner has installed.
 #
-# go1.26.10, because Go 1.26.11's net/http deadlocks a server that writes
-# its response while another goroutine still reads the request body under
-# Expect: 100-continue (chunkWriter.writeHeader now takes the body's lock
-# through bodyRemains(), and body.Read holds it while blocked on the
-# network). The edge's reverse proxy does exactly that when an upstream
-# refuses early, and TestDemoAPIAliasStreaming's "early" cases hang on it.
-# Both CI runners moved to 1.26.11 on 2026-11-11 (carlos/platform #897);
-# releases are built on 1.26.10.
+# go1.26.12. Go 1.26.11 deadlocked a server that writes its response while
+# another goroutine still reads an Expect: 100-continue request body (#897):
+# the edge's reverse proxy does that when an upstream refuses early, and
+# TestDemoAPIAliasStreaming's "early" subtests hung on it, so CI and releases
+# stayed on go1.26.10. Go 1.26.12 no longer hangs there, and it fixes
+# GO-2026-6859 and GO-2026-7037/7039/7049/7051/7052 (net/http, httputil,
+# mime/multipart; 7052 is CPU exhaustion in ReverseProxy, which the edge is).
 #
-# A `toolchain go1.26.10` line in go.mod would not do this: the go command
+# What 1.26.12 still does differently from 1.26.10 on that path: over
+# HTTP/1.1 the early response waits until the client stops waiting for
+# 100 Continue and starts its body (the test's client waits 1 s, as curl
+# does), so an early refusal of an Expect: 100-continue upload reaches the
+# client about a second later than on 1.26.10. HTTP/2 is unaffected. The
+# early subtests stay the witness: they fail if the path hangs again.
+#
+# A `toolchain go1.26.12` line in go.mod would not do this: the go command
 # only switches to a toolchain line NEWER than the local one. GOTOOLCHAIN
 # does downgrade. "+auto" still lets a go.mod that needs a newer Go fetch it.
-#
-# Re-check when Go ships a fix for the deadlock: move this to that version,
-# with the early subtests as the witness.
-#
-# GO-2026-6859 is present in 1.26.10. Triggering it needs a request body
-# that exceeds its MaxBytesReader limit, read on another goroutine than the
-# handler's while the handler writes headers, with net/http's own response
-# writer passed to MaxBytesReader; #904 checked every production
-# MaxBytesReader site and found none. Go 1.26.11 contains both the
-# GO-2026-6859 fix and a separate change that deadlocks the edge proxy, and
-# no release yet has the fix without the deadlock.
-GOTOOLCHAIN=go1.26.10+auto
+GOTOOLCHAIN=go1.26.12+auto
 export GOTOOLCHAIN
 go version
