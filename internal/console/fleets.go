@@ -703,7 +703,11 @@ func (s *Server) handleAPIFleetDrainBox(w http.ResponseWriter, r *http.Request) 
 	}
 	stuck, err := s.drainBox(r.Context(), fleet.Name, label)
 	var paused *fleetPausedError
+	var inMaintenance *maintenanceOtherError
 	switch {
+	case errors.As(err, &inMaintenance):
+		jsonError(w, http.StatusConflict, inMaintenance.Error())
+		return
 	case errors.Is(err, errManagedJoiningDrain):
 		jsonError(w, http.StatusConflict, errManagedJoiningDrain.Error())
 		return

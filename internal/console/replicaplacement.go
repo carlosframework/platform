@@ -118,18 +118,26 @@ func (s *Server) replicaNext(rec provision.Record, v fleetView, n int) (replicas
 	// A box in maintenance (#1900): its copy is retired with no replacement
 	// elsewhere, one copy of an app at a time, and a record it took a copy
 	// from gets one back on that box only (maintenanceCandidates).
-	allowed, hold := maintenanceCandidates(rec, current, v, n)
-	if hold {
-		return current, nil
-	}
-	if allowed != nil {
-		for i := range candidates {
-			if !slices.Contains(allowed, candidates[i].Label) {
-				candidates[i].Eligible = false
-			}
+	mp := maintenancePlacementFor(rec, current, v, n, candidates)
+	for i := range candidates {
+		if mp.pin != "" && candidates[i].Label == mp.pin {
+			candidates[i].Eligible = true
+		}
+		if mp.restrict && !slices.Contains(mp.allowed, candidates[i].Label) {
+			candidates[i].Eligible = false
 		}
 	}
-	next, err := replicas.Place(current, candidates)
+	if mp.release && v.MaintenanceReleased != nil {
+		v.MaintenanceReleased[replicaRecordKey(rec)] = true
+	}
+	place := current
+	if mp.capDesired > 0 && mp.capDesired < place.Desired {
+		place.Desired = mp.capDesired
+	}
+	next, err := replicas.Place(place, candidates)
+	if err == nil {
+		next.Desired = current.Desired
+	}
 	if err != nil {
 		return next, err
 	}
@@ -440,8 +448,23 @@ func (s *Server) reconcileReplicaFleet(ctx context.Context, fleet string, v flee
 	if err != nil {
 		return fmt.Errorf("fleet maintenance: %w", err)
 	}
-	v.Maintenance, v.CopyHealthy = m, nil
+	v.Maintenance, v.CopyHealthy, v.MaintenanceReleased = m, nil, map[string]bool{}
 	s.maintenanceCopyHealth(ctx, &v)
+	defer func() {
+		// Owed records the box cannot take back are not owed any more.
+		if m == nil || len(v.MaintenanceReleased) == 0 {
+			return
+		}
+		var keys []string
+		for key := range v.MaintenanceReleased {
+			keys = append(keys, key)
+		}
+		if _, err := s.store.dropFleetMaintenanceOwed(ctx, fleet, m.Label, keys...); err != nil {
+			log.Printf("console: fleet maintenance %s/%s: release owed copies: %v", fleet, m.Label, err)
+		} else {
+			log.Printf("console: fleet maintenance %s/%s: the box cannot take back %v; placed as usual", fleet, m.Label, keys)
+		}
+	}()
 	value, _ := s.replicaPlacements.LoadOrStore(fleet, &replicaPlacementCache{records: map[string]replicaPlacementObservation{}, apps: map[AppRef]int{}})
 	cache := value.(*replicaPlacementCache)
 	apps := make([]AppRef, 0, len(v.ReplicaApps))

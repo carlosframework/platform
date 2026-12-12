@@ -61,6 +61,10 @@ const (
 	maintenanceEnding  = "ending"
 )
 
+// maintenanceDrainCleared is the row's draining_since once its ending has
+// cleared the start's drain mark.
+const maintenanceDrainCleared = -1
+
 // fleetMaintenance is one fleet's maintenance row.
 type fleetMaintenance struct {
 	Fleet, Label, Account string
@@ -392,7 +396,9 @@ func (s *Server) startFleetMaintenance(ctx context.Context, acct *Account, fleet
 	if err != nil {
 		return false, err
 	}
-	if m != nil && m.Label != label {
+	if m != nil && (m.Label != label || m.Phase == maintenanceEnding) {
+		// An ending is finished by maintenance end (run again), never
+		// turned back into a start under the box's put-backs.
 		return false, &maintenanceOtherError{fleet: fleet, label: m.Label}
 	}
 	if m != nil {
@@ -494,6 +500,9 @@ func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, n
 	if !b.AtLabelFloor {
 		return false, &maintenanceNotReadyError{msg: msgMaintenanceNotReady(fleet, label, b.Release)}
 	}
+	if pb, rel := v.labelsPausedBy(); pb != "" {
+		return false, &fleetPausedError{fleet: fleet, box: pb, rel: rel}
+	}
 	if m.Phase == maintenanceStarted && !(b.RootfsReady && b.AtRootfsFloor) {
 		for _, rec := range v.Records {
 			if slices.Contains(m.Moves, replicaRecordKey(rec)) && rec.Runtime == provision.RuntimeRootfsV1 {
@@ -514,11 +523,31 @@ func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, n
 // whole under the fleet lock): clear the drain, put back what it can, and
 // delete the row once nothing is left. pending reports that the row stays.
 func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegistry, v *fleetView, m *fleetMaintenance, box *registry.FleetBox, now time.Time) (pending bool, err error) {
-	if box.DrainingSince != 0 {
-		if _, err := reg.ClearFleetBoxDraining(m.Fleet, m.Label, box.DrainingSince); err != nil {
-			return true, err
+	// The maintenance clears only its own drain, once: the start recorded
+	// its start time (0 only if the start crashed before it could, when
+	// the mark there is the start's own), and the clear records
+	// maintenanceDrainCleared so no later pass clears a drain set since.
+	if m.DrainingSince != maintenanceDrainCleared {
+		if box.DrainingSince != 0 && (m.DrainingSince == 0 || box.DrainingSince == m.DrainingSince) {
+			cleared, err := reg.ClearFleetBoxDraining(m.Fleet, m.Label, box.DrainingSince)
+			if err != nil {
+				return true, err
+			}
+			if !cleared {
+				return true, nil // the mark moved under us: a later pass reads it again
+			}
+			box.DrainingSince = 0
 		}
-		box.DrainingSince = 0
+		if box.DrainingSince == 0 {
+			if err := s.store.setFleetMaintenanceDrain(ctx, m, maintenanceDrainCleared); err != nil {
+				return true, err
+			}
+		}
+	}
+	if box.DrainingSince != 0 {
+		// Someone else's drain: nothing goes back to a box being drained.
+		log.Printf("console: fleet maintenance %s/%s: the box is draining again (since %d); nothing is put back", m.Fleet, m.Label, box.DrainingSince)
+		return true, nil
 	}
 	for i := range v.Boxes {
 		if v.Boxes[i].Label == m.Label {
@@ -526,6 +555,7 @@ func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegis
 		}
 	}
 	v.Maintenance = m
+	paused, _ := v.labelsPausedBy()
 	// Single-copy instances first: each Moves record still labelled to
 	// another box goes back, when this box can run it.
 	b, _ := v.box(m.Label)
@@ -536,6 +566,10 @@ func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegis
 		byKey[replicaRecordKey(rec)] = rec
 	}
 	for _, key := range m.Moves {
+		if paused != "" {
+			keep[key] = true // rule 8: no label moves while the fleet is paused
+			continue
+		}
 		rec, ok := byKey[key]
 		if !ok || rec.ReplicaAssignment != nil || rec.FleetBox == "" || rec.FleetBox == m.Label || !fleetLabelsRecord(rec) {
 			continue // gone, now copies, already back, or unlabelled
@@ -550,7 +584,13 @@ func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegis
 			continue
 		}
 		refused := s.recordDestinationsRefused(ctx, rec, m.Fleet, v.Boxes)
-		if refused[m.Label] || !b.destinationFor(rec.Runtime == provision.RuntimeRootfsV1) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
+		if refused[m.Label] {
+			// The app may not run on this box any more: it stays where it
+			// is, and the maintenance stops waiting for it.
+			log.Printf("console: fleet maintenance %s/%s: %s may not run on the box any more; left on %s", m.Fleet, m.Label, rec.Host, rec.FleetBox)
+			continue
+		}
+		if !b.destinationFor(rec.Runtime == provision.RuntimeRootfsV1) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
 			log.Printf("console: fleet maintenance %s/%s: %s cannot go back to the box yet; kept for a later pass", m.Fleet, m.Label, rec.Host)
 			keep[key] = true
 			continue
@@ -709,36 +749,84 @@ func maintenanceMayTake(rec provision.Record, current replicas.Assignment, v fle
 	return true
 }
 
-// maintenanceCandidates is the boxes copy placement may use for rec while
-// v's fleet has a box in maintenance, or nil for no limit. take reports
-// that the record's copy on the box may be retired now; hold that the
-// record must stay as it is (its copy there waits for the rest of the app).
-func maintenanceCandidates(rec provision.Record, current replicas.Assignment, v fleetView, n int) (allowed []string, hold bool) {
+// maintenancePlacement is how copy placement treats one record while its
+// fleet has a box in maintenance (maintenancePlacementFor).
+type maintenancePlacement struct {
+	// restrict limits placement to allowed (which may be empty).
+	restrict bool
+	allowed  []string
+	// pin keeps the box in maintenance eligible, so the record's copy
+	// there stays while ordinary repair runs around it.
+	pin string
+	// capDesired, when above 0, places at most that many copies; the
+	// record keeps its count.
+	capDesired int
+	// release stops owing the record: the box cannot take it back.
+	release bool
+}
+
+// maintenancePlacementFor is the one-copy-at-a-time rule applied to rec,
+// from the candidates placement computed (#1900):
+//
+//   - phase started, a copy on the box, n >= 2: when maintenanceMayTake
+//     holds, placement is restricted to the record's current boxes, so the
+//     copy on the (draining, ineligible) box retires with no replacement;
+//     otherwise the box is pinned eligible and ordinary placement runs, so
+//     a lost box elsewhere is still retired and replaced and a count
+//     change still converges, and the copy here waits;
+//   - phase started, an owed record: restricted to its current boxes
+//     while n-1 of them can carry a copy, else placed up to n-1 copies
+//     anywhere, so another box failing never leaves it below n-1;
+//   - phase ending, an owed record: restricted to its current boxes and
+//     the box, when the box can take it; when the box is up and still
+//     cannot (its size, the app's destinations, its floors), the record is
+//     released to ordinary placement; while the box is not up, it waits.
+func maintenancePlacementFor(rec provision.Record, current replicas.Assignment, v fleetView, n int, candidates []replicas.Candidate) maintenancePlacement {
 	m := v.Maintenance
 	if m == nil || rec.ReplicaAssignment == nil {
-		return nil, false
+		return maintenancePlacement{}
+	}
+	eligible := map[string]bool{}
+	for _, c := range candidates {
+		eligible[c.Label] = c.Eligible
 	}
 	key := replicaRecordKey(rec)
 	switch m.Phase {
 	case maintenanceStarted:
 		if current.Contains(m.Label) {
 			if n < 2 {
-				return nil, false // one copy moves like any single instance
+				return maintenancePlacement{} // one copy moves like any single instance
 			}
-			if !maintenanceMayTake(rec, current, v, m.Label, n) {
-				return nil, true
+			if maintenanceMayTake(rec, current, v, m.Label, n) {
+				return maintenancePlacement{restrict: true, allowed: slices.Clone(current.Boxes)}
 			}
-			return slices.Clone(current.Boxes), false
+			return maintenancePlacement{pin: m.Label}
 		}
 		if m.owes(key) {
-			return slices.Clone(current.Boxes), false
+			serving := 0
+			for _, box := range current.Boxes {
+				if eligible[box] {
+					serving++
+				}
+			}
+			if serving >= n-1 {
+				return maintenancePlacement{restrict: true, allowed: slices.Clone(current.Boxes)}
+			}
+			return maintenancePlacement{capDesired: max(n-1, 1)}
 		}
 	case maintenanceEnding:
-		if m.owes(key) {
-			return append(slices.Clone(current.Boxes), m.Label), false
+		if !m.owes(key) {
+			return maintenancePlacement{}
 		}
+		if eligible[m.Label] {
+			return maintenancePlacement{restrict: true, allowed: append(slices.Clone(current.Boxes), m.Label)}
+		}
+		if b, ok := v.box(m.Label); ok && b.Fresh && !b.Draining && !slices.Contains(current.Retiring, m.Label) {
+			return maintenancePlacement{release: true}
+		}
+		return maintenancePlacement{restrict: true, allowed: slices.Clone(current.Boxes)}
 	}
-	return nil, false
+	return maintenancePlacement{}
 }
 
 // maintenanceCopyHealth fills v.CopyHealthy for every record with a copy on
@@ -819,7 +907,18 @@ func maintenanceProgressOf(v fleetView, m *fleetMaintenance, copies func(provisi
 	sort.Strings(p.Waiting)
 	p.State = "emptying"
 	if p.Instances == 0 && p.Copies == 0 {
-		p.State = "empty"
+		// Labels and stop proofs are the console's side. Empty also needs
+		// the box's own word: a heartbeat taken after the start that holds
+		// no instance route, which a box drops only once the instance has
+		// stopped and synced. Until then, the box's count is what is left.
+		b, ok := v.box(m.Label)
+		reported := ok && b.Fresh && b.LastSeen.After(time.Unix(0, m.StartedAt))
+		switch {
+		case reported && b.Hosting == 0:
+			p.State = "empty"
+		case reported:
+			p.Instances = b.Hosting
+		}
 	}
 	return p
 }
@@ -914,7 +1013,11 @@ func (s *Server) handleAPIFleetMaintenanceEnd(w http.ResponseWriter, r *http.Req
 	label := r.PathValue("label")
 	pending, err := s.endFleetMaintenance(r.Context(), fleet.Name, label, time.Now())
 	var notReady *maintenanceNotReadyError
+	var paused *fleetPausedError
 	switch {
+	case errors.As(err, &paused):
+		jsonError(w, http.StatusConflict, paused.Error())
+		return
 	case errors.Is(err, errFleetDrainHostClaim):
 		jsonError(w, http.StatusConflict, msgMaintenanceClaims)
 		return

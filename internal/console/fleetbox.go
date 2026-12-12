@@ -76,6 +76,9 @@ type fleetView struct {
 	// record key, box, whether that copy serves (maintenanceCopyHealth).
 	Maintenance *fleetMaintenance
 	CopyHealthy map[string]map[string]bool
+	// MaintenanceReleased collects, during one placement pass, the owed
+	// records the box in maintenance cannot take back.
+	MaintenanceReleased map[string]bool
 }
 
 // fleetBoxView is one active box of the fleet (registry status "active"),
@@ -118,6 +121,10 @@ type fleetBoxView struct {
 	// sandbox is unknown may not take a process size
 	// (processSizeAdmissible).
 	HostClaims, GVisor, SandboxKnown bool
+	// Hosting is how many instance routes (resident and hibernating, never
+	// static) the box's newest heartbeat says it holds (#1900: the box's
+	// own word that maintenance has emptied it).
+	Hosting int
 }
 
 // fleetBoxViewOf is an active registry box before its heartbeat is read.
@@ -147,6 +154,7 @@ func joinBeats(boxes []fleetBoxView, hbs []status.Box, now time.Time) (unheard b
 		boxes[i].AtRootfsFloor = boxAtRootfsFloor(b)
 		boxes[i].AtLabelFloor = boxAtLabelFloor(b)
 		boxes[i].LastSeen = b.GeneratedAt
+		boxes[i].Hosting = b.Routes.Resident + b.Routes.Hibernating
 		if b.Metrics != nil {
 			boxes[i].Release = b.Metrics.Release
 			if b.Metrics.MemTotalBytes != nil && boxes[i].Fresh {

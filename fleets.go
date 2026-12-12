@@ -34,7 +34,7 @@ import (
 )
 
 // COPY: managed create, boxes add and show help additions.
-const fleetsUsage = `usage: carlos fleets <create|boxes|remove|add-box|rotate-token|tag-box|drain|maintenance|detach-box|secrets-key|show|ls> [flags]
+const fleetsUsage = `usage: carlos fleets <create|boxes|remove|add-box|rotate-token|tag-box|drain|detach-box|secrets-key|show|ls> [flags]
 
   create --bucket <bucket> [--account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes

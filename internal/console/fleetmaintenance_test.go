@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // Fleet box maintenance (#1900). The copies world (replicaPlacementWorld)
@@ -161,6 +162,13 @@ func TestMaintenanceRunsCopiesShortAndPutsThemBack(t *testing.T) {
 	for _, h := range hosts {
 		wantReplicaBoxes(t, fx, h, []string{"pi-1"}, nil)
 	}
+	// Empty needs the box's own word: a report after the start that holds
+	// no instance route.
+	hostingBeat(t, fx, "pi-2", 1)
+	if p := showMaintenance(t, fx, token, "pi-2"); p == nil || p.State != "emptying" || p.Instances != 1 || p.Copies != 0 {
+		t.Fatalf("show while the box still holds a route: %+v", p)
+	}
+	hostingBeat(t, fx, "pi-2", 0)
 	if p := showMaintenance(t, fx, token, "pi-2"); p == nil || p.State != "empty" {
 		t.Fatalf("show once empty: %+v", p)
 	}
@@ -269,6 +277,10 @@ func TestMaintenanceMovesSinglesAndBack(t *testing.T) {
 	if m == nil || !slices.Equal(m.Moves, want) {
 		t.Fatalf("row moves %+v; want %v", m, want)
 	}
+	if p := showMaintenance(t, fx, token, "pi-1"); p == nil || p.State != "emptying" || p.Instances != 0 {
+		t.Fatalf("show before the box reports: %+v", p)
+	}
+	piBeat(t, fx, "pi-1", true, time.Now(), release.FleetBoxLabelFloor)
 	if p := showMaintenance(t, fx, token, "pi-1"); p == nil || p.State != "empty" {
 		t.Fatalf("show after the moves: %+v", p)
 	}
@@ -390,5 +402,136 @@ func TestFleetListShowsMaintenance(t *testing.T) {
 	}
 	if !got["pi-1"] || got["pi-2"] {
 		t.Fatalf("ls maintenance = %v; want pi-1 only", got)
+	}
+}
+
+// hostingBeat is box's heartbeat now in the copies world, holding n
+// instance routes.
+func hostingBeat(t *testing.T, fx *consoleFixture, box string, n int) {
+	t.Helper()
+	b := status.Box{Label: box, GeneratedAt: time.Now(), Routes: status.RouteCounts{Resident: n},
+		Metrics: &status.BoxMetrics{Release: release.StatelessReplicasFloor, PrevRelease: "none", RootfsReady: true}}
+	if err := status.WriteBox(context.Background(), release.NewPrefixStore(fx.rel, "fleets/pi/"), b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// copiesWorldWithSpare is the copies world after its first pass (both
+// records on pi-1 and pi-2), with pi-3 joined as a spare.
+func copiesWorldWithSpare(t *testing.T) (*consoleFixture, string, func(string) *provision.Record) {
+	t.Helper()
+	fx, token, reg := replicaPlacementWorld(t)
+	relabelPass(t, fx)
+	registerFleetBox(t, reg, "pi", "pi-3")
+	copiesBeat(t, fx, "pi-3", release.StatelessReplicasFloor, time.Now())
+	return fx, token, func(h string) *provision.Record { return shopRec(t, fx, h) }
+}
+
+// TestMaintenanceKeepsAnOwedRecordAtNMinusOne (both reviews' P1, round 1):
+// once maintenance took a record's copy, losing another of its boxes
+// places a copy elsewhere up to n-1, never leaving it empty; and no fleet
+// drain runs while a box is in maintenance.
+func TestMaintenanceKeepsAnOwedRecordAtNMinusOne(t *testing.T) {
+	fx, token, _ := copiesWorldWithSpare(t)
+	fx.srv.replicaHealth = hubReading(fx, nil)
+	if code, msg, _ := maintenancePost(t, fx, token, "pi-2", "start"); code != http.StatusOK {
+		t.Fatalf("start = %d %q", code, msg)
+	}
+	wantReplicaBoxes(t, fx, "a.example.com", []string{"pi-1"}, []string{"pi-2"})
+
+	code, _, raw := rawReq(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`)
+	if code != http.StatusConflict || errorOf(t, raw) != msgMaintenanceOther("pi", "pi-2") {
+		t.Fatalf("drain during maintenance = %d %s", code, raw)
+	}
+
+	copiesBeat(t, fx, "pi-1", release.StatelessReplicasFloor, time.Now().Add(-time.Hour))
+	relabelPass(t, fx)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		rec := shopRec(t, fx, h)
+		if a := rec.ReplicaAssignment; a == nil || !slices.Equal(a.Boxes, []string{"pi-3"}) || a.Desired != 2 {
+			t.Fatalf("%s after pi-1 was lost: %+v; want one copy on pi-3 at count 2", h, a)
+		}
+	}
+}
+
+// TestMaintenanceHeldCopyStillRepairsAroundIt (Fable P2-1/P2-2, Astra
+// P2-5): while the copy on the box waits for the rest of its app, a lost
+// box elsewhere is still replaced, and a lowered count is still written.
+func TestMaintenanceHeldCopyStillRepairsAroundIt(t *testing.T) {
+	fx, token, _ := copiesWorldWithSpare(t)
+	fx.srv.replicaHealth = hubReading(fx, map[string]bool{"pi-1": true})
+	if code, msg, _ := maintenancePost(t, fx, token, "pi-2", "start"); code != http.StatusOK {
+		t.Fatalf("start = %d %q", code, msg)
+	}
+	wantReplicaBoxes(t, fx, "a.example.com", []string{"pi-1", "pi-2"}, nil)
+	copiesBeat(t, fx, "pi-1", release.StatelessReplicasFloor, time.Now().Add(-time.Hour))
+	relabelPass(t, fx)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		wantReplicaBoxes(t, fx, h, []string{"pi-2", "pi-3"}, []string{"pi-1"})
+	}
+	if code, out := copiesPut(t, fx, token, `{"copies":1}`); code != 200 {
+		t.Fatalf("lower the count: %d %s", code, out)
+	}
+	relabelPass(t, fx)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if a := shopRec(t, fx, h).ReplicaAssignment; a != nil && len(a.Boxes) > a.Desired {
+			t.Fatalf("%s after the count was lowered: %+v", h, a)
+		}
+	}
+}
+
+// TestMaintenanceEndingOwnsOnlyItsDrain (Astra P1-3, Fable P2-3/P2-4): an
+// ending clears the start's drain once; a drain set afterwards survives
+// every pass and nothing goes back to the box; a start during an ending
+// is refused.
+func TestMaintenanceEndingOwnsOnlyItsDrain(t *testing.T) {
+	fx, token, reg := fleetBoxWorld(t, "code-fm-own", "pi-1", "pi-2")
+	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+	if code, msg, _ := maintenancePost(t, fx, token, "pi-1", "start"); code != http.StatusOK {
+		t.Fatalf("start = %d %q", code, msg)
+	}
+	ctx := context.Background()
+	m := maintenanceRow(t, fx)
+	if err := fx.srv.store.setFleetMaintenancePhase(ctx, m, maintenanceEnding); err != nil {
+		t.Fatal(err)
+	}
+	// The box is silent: the pass leaves the ending alone.
+	piBeat(t, fx, "pi-1", true, time.Now().Add(-time.Hour), release.FleetRecordLabelFloor)
+	relabelPass(t, fx)
+	if code, msg, _ := maintenancePost(t, fx, token, "pi-1", "start"); code != http.StatusConflict || msg != msgMaintenanceOther("pi", "pi-1") {
+		t.Fatalf("start during an ending = %d %q", code, msg)
+	}
+	// Someone drains the box again before the ending runs: the clear is
+	// conditional on the start's own mark, so it does not clear this one.
+	since := boxRow(t, reg, "pi-1").DrainingSince
+	if ok, err := reg.ClearFleetBoxDraining("pi", "pi-1", since); err != nil || !ok {
+		t.Fatalf("clear: %v %v", ok, err)
+	}
+	if _, err := reg.SetFleetBoxDraining("pi", "pi-1", time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	other := boxRow(t, reg, "pi-1").DrainingSince
+	piBeat(t, fx, "pi-1", true, time.Now(), release.FleetRecordLabelFloor)
+	relabelPass(t, fx)
+	relabelPass(t, fx)
+	if got := boxRow(t, reg, "pi-1").DrainingSince; got != other {
+		t.Fatalf("a later drain was cleared: %d, want %d", got, other)
+	}
+	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-2" {
+		t.Fatalf("a went back to a draining box: %+v", r)
+	}
+}
+
+// TestMaintenanceEndRefusedOnAPausedFleet (Fable P2-5).
+func TestMaintenanceEndRefusedOnAPausedFleet(t *testing.T) {
+	fx, token, _ := fleetBoxWorld(t, "code-fm-paused", "pi-1", "pi-2", "pi-3")
+	putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
+	if code, msg, _ := maintenancePost(t, fx, token, "pi-1", "start"); code != http.StatusOK {
+		t.Fatalf("start = %d %q", code, msg)
+	}
+	piBeat(t, fx, "pi-3", true, time.Now(), "v0.0.1")
+	code, msg, _ := maintenancePost(t, fx, token, "pi-1", "end")
+	if code != http.StatusConflict || msg != (&fleetPausedError{fleet: "pi", box: "pi-3", rel: "v0.0.1"}).Error() {
+		t.Fatalf("end on a paused fleet = %d %q", code, msg)
 	}
 }

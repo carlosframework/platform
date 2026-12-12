@@ -517,6 +517,14 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 	}
 	unlock := s.lockFleet(fleet)
 	defer unlock()
+	// While a box of the fleet is in maintenance (#1900) no drain runs:
+	// draining another box could take a record's last copy, and draining
+	// the box itself would fight the maintenance's own drain mark.
+	if m, err := s.store.fleetMaintenance(ctx, fleet); err != nil {
+		return nil, err
+	} else if m != nil {
+		return nil, &maintenanceOtherError{fleet: fleet, label: m.Label}
+	}
 	stuck, _, err = s.drainBoxHeld(ctx, fleet, label, time.Now())
 	return stuck, err
 }
