@@ -348,3 +348,45 @@ func TestEgressNamesSkipsOtherRows(t *testing.T) {
 		t.Fatalf("lookups = %v, want none", h.dns.calls)
 	}
 }
+
+// A box publishing no addresses leaves the fleet unvouched for: with no
+// earlier whole read, nothing is resolved; with one, it stands in.
+func TestEgressNamesMissingAddrsDefers(t *testing.T) {
+	const name = "svc.example.com"
+	h := newNamesHarness(t, instanceRow("a.example.com", name+"="))
+	h.dns.answer(name, "10.0.3.17")
+	whole := true
+	h.n.fleet = func(context.Context) (edgesfile.AddrInventory, error) {
+		if whole {
+			return edgesfile.AddrInventory{Boxes: map[string][]netip.Prefix{"box-b": {netip.MustParsePrefix("10.0.9.9/32")}}}, nil
+		}
+		return edgesfile.AddrInventory{Missing: []string{"box-old"}}, nil
+	}
+	whole = false
+	h.n.tick(context.Background())
+	if h.dns.calls[name] != 0 {
+		t.Fatalf("resolved with a box publishing no addresses and no earlier read")
+	}
+	whole = true
+	h.advance(egressNamesRelist)
+	h.n.tick(context.Background())
+	whole = false
+	h.dns.answer(name, "10.0.4.9")
+	h.advance(egressNamesFleetEvery + time.Second)
+	h.n.tick(context.Background())
+	if got, want := h.reg.col("a.example.com"), name+"=10.0.3.17,10.0.4.9"; got != want {
+		t.Fatalf("%q, want %q (the earlier whole read stands in)", got, want)
+	}
+}
+
+// A restarted agent seeds the cache from the row: a changed first answer
+// adds the new address and keeps the old one for the linger.
+func TestEgressNamesRestartKeepsRowAddressesLingering(t *testing.T) {
+	const name = "svc.example.com"
+	h := newNamesHarness(t, instanceRow("a.example.com", name+"=10.0.3.17"))
+	h.dns.answer(name, "10.0.4.9")
+	h.n.tick(context.Background())
+	if got, want := h.reg.col("a.example.com"), name+"=10.0.3.17,10.0.4.9"; got != want {
+		t.Fatalf("%q, want %q", got, want)
+	}
+}

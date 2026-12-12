@@ -1502,10 +1502,21 @@ func (s *Server) checkEgressGrant(ctx context.Context, acct *Account, app string
 	if err != nil {
 		return nil, http.StatusBadRequest, err.Error()
 	}
-	if slices.ContainsFunc(nextPol.EgressNames, func(n string) bool { return !slices.Contains(oldPol.EgressNames, n) }) {
+	var addedNames []string
+	for _, n := range nextPol.EgressNames {
+		if !slices.Contains(oldPol.EgressNames, n) {
+			addedNames = append(addedNames, n)
+		}
+	}
+	if len(addedNames) > 0 {
 		if ref := s.egressNamesFloorRefusal(ctx); ref != nil {
 			return nil, ref.Status, ref.Msg
 		}
+		// What each added name resolves to here and now is checked
+		// against the fleet's addresses like an added address. A name
+		// that does not resolve from the console is checked by each box
+		// as it resolves it (internal/host's names loop).
+		added = append(added, s.egressNameAddrs(ctx, addedNames)...)
 	}
 	notChecked, ref := s.egressGrantCheck(ctx, added)
 	if ref != nil {

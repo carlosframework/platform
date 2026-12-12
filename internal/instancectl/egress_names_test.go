@@ -230,3 +230,37 @@ func TestEgressDesiredMoreThanMaxHeldClosesEverything(t *testing.T) {
 		t.Errorf("8 entries + 7 names: len(want) = %d tooMany = %q, want 64 accepted", len(want), tooMany)
 	}
 }
+
+// The entry cap does not depend on where a name token sits (Astra R1 P1-1):
+// a token holding 10.0.5.1 ahead of nine address entries 10.0.5.1..9 still
+// closes everything, as the nine entries alone do.
+func TestEgressDesiredEntryCapIgnoresTokenOrder(t *testing.T) {
+	var nine []string
+	for i := 1; i <= 9; i++ {
+		nine = append(nine, fmt.Sprintf("10.0.5.%d", i))
+	}
+	for name, allow := range map[string][]string{
+		"token first": append([]string{"cache.example.com=10.0.5.1"}, nine...),
+		"token last":  append(slices.Clone(nine), "cache.example.com=10.0.5.1"),
+	} {
+		want, _, tooMany := namesAsserter().desired("shop-a.example.com", allow)
+		if len(want) != 0 || tooMany == "" {
+			t.Errorf("%s: want %v, tooMany %q; want everything closed", name, want, tooMany)
+		}
+	}
+}
+
+// A name written in two tokens is one name: its distinct addresses
+// together are capped at MaxPerName (Astra R1 P1-1).
+func TestEgressDesiredMergesARepeatedName(t *testing.T) {
+	var a, b []string
+	for i := 1; i <= 8; i++ {
+		a = append(a, fmt.Sprintf("10.0.6.%d", i))
+		b = append(b, fmt.Sprintf("10.0.7.%d", i))
+	}
+	allow := []string{"cache.example.com=" + strings.Join(a, ","), "cache.example.com=" + strings.Join(b, ",")}
+	want, refused, tooMany := namesAsserter().desired("shop-a.example.com", allow)
+	if tooMany != "" || len(want) != 8 || len(refused) != 1 || !strings.Contains(refused[0], "more than 8") {
+		t.Fatalf("want %d %v, refused %q, tooMany %q; want 8 and one refusal", len(want), want, refused, tooMany)
+	}
+}

@@ -10,13 +10,19 @@ package egressname
 //   - A name is asked again when its answer's TTL runs out, never sooner
 //     than MinTTL and never later than MaxTTL.
 //   - A lookup that fails (a timeout, a server failure, no such name, no
-//     addresses) changes nothing: the name keeps the last addresses it
-//     resolved to, and is asked again after MinTTL, doubling to MaxTTL
-//     while it keeps failing.
-//   - An address that leaves an answer stays open for Linger after the
-//     answer it was last in, so a name whose answers rotate does not
-//     close and reopen the same addresses, and a connection to an address
-//     that just left is not cut at once. Additions take effect at once.
+//     addresses, or an answer whose every address is refused) changes
+//     nothing: the name keeps the last addresses it resolved to, and is
+//     asked again after MinTTL, doubling to MaxTTL while it keeps failing.
+//     An incomplete answer (A or AAAA failed) adds and removes nothing.
+//   - An address that leaves an answer stays open for Linger from the
+//     first good answer that left it out, so a name whose answers rotate
+//     does not close and reopen the same addresses, and a connection to an
+//     address that just left is not cut at once. Additions take effect at
+//     once. An address that Check or the rules now refuse is dropped at
+//     the next good answer, linger or not.
+//   - The addresses a row already holds for a name are seeded (Seed)
+//     before its first lookup, so an agent restart keeps them and lets
+//     them linger like any other.
 //   - Only addresses inside the instance fence are opened: a public one is
 //     already reachable and left out, and one Check refuses (loopback, the
 //     metadata service, a box of this fleet...) is left out with the
@@ -34,6 +40,10 @@ import (
 
 	"github.com/carlosframework/platform/internal/egressaddr"
 )
+
+// errNoUsable is a good answer whose every address was refused: kept as a
+// failure, so the last good addresses stay.
+var errNoUsable = errors.New("no usable address in the answer")
 
 // Defaults for a zero Cache's knobs.
 const (
@@ -67,10 +77,10 @@ type Cache struct {
 
 // entry is one name's state.
 type entry struct {
-	// seen is each address opened, and the time of the last good answer it
-	// was in. Recomputed at each good answer: addresses past Linger are
-	// dropped then, never between answers.
-	seen     map[netip.Addr]time.Time
+	// gone is each address opened, and when a good answer first left it
+	// out (zero while the latest answer holds it). Recomputed at each good
+	// answer: addresses past Linger are dropped then, never between answers.
+	gone     map[netip.Addr]time.Time
 	held     []netip.Addr // what the name opens now, sorted
 	resolved bool         // at least one good answer since the agent started
 	lastOK   time.Time
@@ -145,7 +155,7 @@ func (c *Cache) Refresh(ctx context.Context, names []string) bool {
 		want[n] = true
 		e, ok := c.names[n]
 		if !ok {
-			e = &entry{seen: map[netip.Addr]time.Time{}}
+			e = &entry{gone: map[netip.Addr]time.Time{}}
 			c.names[n] = e
 		}
 		if !e.next.After(now) {
@@ -206,13 +216,7 @@ func (c *Cache) apply(name string, ans Answer, err error) bool {
 		err = ErrNoAddresses
 	}
 	if err != nil {
-		if e.fails == 0 {
-			e.failing = now
-		}
-		e.fails++
-		e.err = failureText(err)
-		back := minTTL << min(e.fails-1, 16)
-		e.next = now.Add(min(back, maxTTL))
+		c.failLocked(e, err, now, minTTL, maxTTL)
 		return false
 	}
 	var current []netip.Addr
@@ -225,15 +229,36 @@ func (c *Cache) apply(name string, ans Answer, err error) bool {
 		}
 		current = append(current, a)
 	}
-	for _, a := range current {
-		e.seen[a] = now
-	}
-	for a, at := range e.seen {
-		if !slices.Contains(current, a) && !now.Before(at.Add(linger)) {
-			delete(e.seen, a)
+	// An address held before that is refused now (a box took it, say) is
+	// dropped whatever the answer, linger or not.
+	for a := range e.gone {
+		if c.refuse(a) != "" {
+			delete(e.gone, a)
 		}
 	}
-	held := heldOf(e.seen, current)
+	if len(current) == 0 {
+		// Nothing usable: a failure, so the last good addresses stay.
+		changed := !slices.Equal(heldOf(e.gone, nil), e.held)
+		e.held = heldOf(e.gone, nil)
+		e.notes = notes
+		c.failLocked(e, errNoUsable, now, minTTL, maxTTL)
+		return changed
+	}
+	for _, a := range current {
+		e.gone[a] = time.Time{}
+	}
+	if !ans.Incomplete {
+		for a, since := range e.gone {
+			switch {
+			case slices.Contains(current, a):
+			case since.IsZero():
+				e.gone[a] = now
+			case !now.Before(since.Add(linger)):
+				delete(e.gone, a)
+			}
+		}
+	}
+	held := heldOf(e.gone, current)
 	if len(held) > egressaddr.MaxPerName {
 		notes = append(notes, fmt.Sprintf("more than %d addresses; opened the %d most recent", egressaddr.MaxPerName, egressaddr.MaxPerName))
 		held = held[:egressaddr.MaxPerName]
@@ -246,23 +271,72 @@ func (c *Cache) apply(name string, ans Answer, err error) bool {
 	return changed
 }
 
-// heldOf is the addresses seen holds, the current answer's first (in its
-// order), then the lingering ones, most recently seen first.
-func heldOf(seen map[netip.Addr]time.Time, current []netip.Addr) []netip.Addr {
+// failLocked records a failed lookup on e: the error, when the failures
+// began, and the next try, MinTTL doubling to MaxTTL. Callers hold c.mu.
+func (c *Cache) failLocked(e *entry, err error, now time.Time, minTTL, maxTTL time.Duration) {
+	if e.fails == 0 {
+		e.failing = now
+	}
+	e.fails++
+	e.err = failureText(err)
+	back := minTTL << min(e.fails-1, 16)
+	e.next = now.Add(min(back, maxTTL))
+}
+
+// Seed gives a name the cache does not know yet the addresses a row
+// already holds for it, so they stay open, and linger, across an agent
+// restart. Addresses the rules or Check refuse are left out. A name the
+// cache knows is left alone.
+func (c *Cache) Seed(name string, addrs []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.names == nil {
+		c.names = map[string]*entry{}
+	}
+	if _, ok := c.names[name]; ok {
+		return
+	}
+	e := &entry{gone: map[netip.Addr]time.Time{}}
+	for _, s := range addrs {
+		a, err := netip.ParseAddr(s)
+		if err != nil || c.refuse(a.Unmap()) != "" {
+			continue
+		}
+		e.gone[a.Unmap()] = time.Time{}
+	}
+	e.held = heldOf(e.gone, nil)
+	if len(e.held) > egressaddr.MaxPerName {
+		e.held = e.held[:egressaddr.MaxPerName]
+	}
+	slices.SortFunc(e.held, netip.Addr.Compare)
+	c.names[name] = e
+}
+
+// heldOf is the addresses gone holds, the current answer's first (in its
+// order), then the rest, most recently in an answer first.
+func heldOf(gone map[netip.Addr]time.Time, current []netip.Addr) []netip.Addr {
 	held := slices.Clone(current)
-	var lingering []netip.Addr
-	for a := range seen {
+	var rest []netip.Addr
+	for a := range gone {
 		if !slices.Contains(current, a) {
-			lingering = append(lingering, a)
+			rest = append(rest, a)
 		}
 	}
-	slices.SortFunc(lingering, func(a, b netip.Addr) int {
-		if c := seen[b].Compare(seen[a]); c != 0 {
+	slices.SortFunc(rest, func(a, b netip.Addr) int {
+		// Still in an answer (zero) first, then most recently left.
+		ga, gb := gone[a], gone[b]
+		switch {
+		case ga.IsZero() && !gb.IsZero():
+			return -1
+		case gb.IsZero() && !ga.IsZero():
+			return 1
+		}
+		if c := gb.Compare(ga); c != 0 {
 			return c
 		}
 		return a.Compare(b)
 	})
-	return append(held, lingering...)
+	return append(held, rest...)
 }
 
 // refuse is why a may not be opened, or "".
@@ -290,6 +364,8 @@ func failureText(err error) string {
 		return "this box has no nameservers"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "the lookup timed out"
+	case errors.Is(err, errNoUsable):
+		return "every address in the answer was left out"
 	}
 	return "the lookup failed: " + err.Error()
 }

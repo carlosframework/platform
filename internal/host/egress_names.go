@@ -62,9 +62,8 @@ type egressNamesRegistry interface {
 type egressNames struct {
 	reg   egressNamesRegistry
 	cache *egressname.Cache
-	// fleet reads the fleet's published box addresses: nil when this box
-	// has no deployment store, which leaves the check to root's own
-	// address check.
+	// fleet reads the fleet's published box addresses (control/edges/);
+	// nil skips the check (tests).
 	fleet func(context.Context) (edgesfile.AddrInventory, error)
 	now   func() time.Time
 	logf  func(string, ...any)
@@ -75,18 +74,16 @@ type egressNames struct {
 	listedAt time.Time
 	retry    bool // a write lost its compare-and-swap: list again next beat
 	errs     int
-	refused  bool // the store refused control/edges/: logged once
+	refused  bool      // the store refused control/edges/ at the last read
+	fleetAt  time.Time // when the fleet's addresses were last read whole, or refused
 }
 
 // armedEgressNames is the running loop, for the status tick; nil until it
 // starts.
 var armedEgressNames atomic.Pointer[egressNames]
 
-// egressNamesLoop runs the names loop for the life of ctx. store may be
-// nil (no deployment store): the fleet check is then skipped, as the
-// console skips boxes that publish no edges file.
-func egressNamesLoop(ctx context.Context, reg *registry.Registry, store release.Store) {
-	n := newEgressNames(reg, &egressname.Resolver{}, store)
+// runEgressNames runs n's beat for the life of ctx.
+func runEgressNames(ctx context.Context, n *egressNames) {
 	armedEgressNames.Store(n)
 	log.Printf("agent: egress names loop armed (%s beat)", egressNamesTick)
 	tick := time.NewTicker(egressNamesTick)
@@ -111,26 +108,28 @@ func egressLoops(ctx context.Context, reg *registry.Registry, c interface {
 	go egressNamesLoopOpening(ctx, reg)
 }
 
-// egressNamesLoopOpening opens the deployment store and runs the loop.
-// With no store the fleet check is skipped, and root's check of the box's
-// own addresses still applies.
+// egressNamesLoopOpening runs the loop with the deployment store opened
+// on first use and retried until it opens: until then the fleet check
+// cannot be made and the loop resolves nothing (readFleet).
 func egressNamesLoopOpening(ctx context.Context, reg *registry.Registry) {
-	store, err := openDeployStore(ctx)
-	if err != nil {
-		log.Printf("agent: egress names: no deployment store (%v); resolved addresses are checked against this box's own addresses only", err)
-		store = nil
+	n := newEgressNames(reg, &egressname.Resolver{})
+	var store release.Store
+	var cache edgesfile.AddrCache
+	n.fleet = func(ctx context.Context) (edgesfile.AddrInventory, error) {
+		if store == nil {
+			s, err := openDeployStore(ctx)
+			if err != nil {
+				return edgesfile.AddrInventory{}, fmt.Errorf("open the deployment store: %w", err)
+			}
+			store = s
+		}
+		return edgesfile.ReadAddrsCached(ctx, store, &cache)
 	}
-	egressNamesLoop(ctx, reg, store)
+	runEgressNames(ctx, n)
 }
 
-func newEgressNames(reg egressNamesRegistry, r *egressname.Resolver, store release.Store) *egressNames {
+func newEgressNames(reg egressNamesRegistry, r *egressname.Resolver) *egressNames {
 	n := &egressNames{reg: reg, now: time.Now, logf: log.Printf}
-	if store != nil {
-		var cache edgesfile.AddrCache
-		n.fleet = func(ctx context.Context) (edgesfile.AddrInventory, error) {
-			return edgesfile.ReadAddrsCached(ctx, store, &cache)
-		}
-	}
 	n.cache = &egressname.Cache{Lookup: r.Lookup, Check: n.fleetCheck}
 	return n
 }
@@ -175,6 +174,7 @@ func (n *egressNames) tick(ctx context.Context) {
 // addresses moved.
 func (n *egressNames) pass(ctx context.Context, rows []registry.Route) {
 	names := rowNames(rows)
+	n.seed(rows)
 	if len(names) > 0 && n.readFleet(ctx) {
 		n.cache.Refresh(ctx, names)
 	} else if len(names) == 0 {
@@ -201,31 +201,63 @@ func (n *egressNames) pass(ctx context.Context, rows []registry.Route) {
 	}
 }
 
-// readFleet reads the fleet's box addresses into n.inv, and reports
-// whether the pass may resolve: false when they could not be read whole.
-// A store that refuses control/edges/ (a fleet box without the grant)
-// cannot be checked, as the console's not_checked boxes: the pass
-// resolves, and root's own address check still applies.
+// seed gives the cache, for a name it does not know yet, the addresses the
+// rows already hold for it (egressname.Cache.Seed), so a restarted agent
+// keeps them and lets them linger.
+func (n *egressNames) seed(rows []registry.Route) {
+	for _, rt := range rows {
+		if !nameRow(rt) {
+			continue
+		}
+		for _, tok := range strings.Fields(rt.EgressAllow) {
+			if name, addrs, ok := egressaddr.SplitNameToken(tok); ok && egressaddr.ValidStoredName(name) {
+				n.cache.Seed(name, addrs)
+			}
+		}
+	}
+}
+
+// egressNamesFleetEvery is how long one read of the fleet's box addresses
+// (or a store's refusal to give them) is used before reading again.
+const egressNamesFleetEvery = 2 * time.Minute
+
+// readFleet makes n.inv the fleet's box addresses for this pass, and
+// reports whether the pass may resolve. A read is used for
+// egressNamesFleetEvery. A read that fails, or names a file it could not
+// read or a box publishing no addresses, cannot vouch for every box: the
+// last whole read stands in when there is one, and with none the pass
+// resolves nothing, so the tokens stay as they are.
+//
+// A store that refuses control/edges/ (a fleet box: the door lists only
+// app policies) cannot check at all, as the console cannot check the
+// boxes it names not_checked: the pass resolves, root still refuses this
+// box's own addresses, and the console checked the name's answer against
+// every published box when it was granted (checkEgressGrant).
 func (n *egressNames) readFleet(ctx context.Context) bool {
 	if n.fleet == nil {
 		return true
 	}
+	now := n.now()
+	if !n.fleetAt.IsZero() && now.Sub(n.fleetAt) < egressNamesFleetEvery {
+		return n.refused || n.inv.Load() != nil
+	}
 	inv, err := n.fleet(ctx)
+	if err == nil && (len(inv.Unreadable) > 0 || len(inv.Missing) > 0) {
+		err = fmt.Errorf("unreadable %v, publishing no addresses %v", inv.Unreadable, inv.Missing)
+	}
 	switch {
 	case errors.Is(err, release.ErrRefused):
 		if !n.refused {
-			n.refused = true
-			n.logf("agent: egress names: the fleet's box addresses are not readable from this box (%v); names are checked against this box's own addresses only", err)
+			n.logf("agent: egress names: the fleet's box addresses are not readable from this box (%v); a name's addresses are checked against this box's own addresses only", err)
 		}
+		n.refused, n.fleetAt = true, now
 		n.inv.Store(nil)
 		return true
 	case err != nil:
 		n.regErr("fleet addresses", err)
-		return false
-	case len(inv.Unreadable) > 0:
-		n.regErr("fleet addresses", fmt.Errorf("unreadable: %s", strings.Join(inv.Unreadable, ", ")))
-		return false
+		return n.inv.Load() != nil
 	}
+	n.refused, n.fleetAt = false, now
 	n.inv.Store(&inv)
 	return true
 }

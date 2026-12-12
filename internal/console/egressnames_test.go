@@ -1,7 +1,10 @@
 package console
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +20,7 @@ import (
 func TestPolicyDoorNamesNeedTheFloorOnEveryBox(t *testing.T) {
 	t.Parallel()
 	fx := newPolicyFx(t, "code-policy-names-floor")
+	fx.srv.egressAddrs.lookup = fakeNameLookup(map[string][]string{"red.abc.euw1.cache.amazonaws.com": {"10.0.3.17"}})
 	now := time.Now()
 	putEdgesAddrs(t, fx.rel, "annie", []string{"10.0.1.5"})
 	setBoxRelease(t, fx.rel, "annie", "v0.58.0", now)
@@ -60,6 +64,7 @@ func TestPolicyDoorNamesNeedTheFloorOnEveryBox(t *testing.T) {
 func TestPolicyDoorRefusesBadNames(t *testing.T) {
 	t.Parallel()
 	fx := newPolicyFx(t, "code-policy-names-bad")
+	fx.srv.egressAddrs.lookup = fakeNameLookup(nil)
 	for body, want := range map[string]string{
 		`{"egress_allow":["red.example.com:6379"]}`: `"red.example.com:6379" has a port. an allow opens a name's addresses, never a port`,
 		`{"egress_allow":["*.example.com"]}`:        `"*.example.com" is a wildcard. name one host`,
@@ -75,3 +80,44 @@ func TestPolicyDoorRefusesBadNames(t *testing.T) {
 
 // allowOf is a policy holding only the address entries given.
 func allowOf(entries ...string) apppolicy.Policy { return apppolicy.Policy{EgressAllow: entries} }
+
+// fakeNameLookup answers the console's grant-time lookup from a table; a
+// name not in it does not resolve.
+func fakeNameLookup(table map[string][]string) func(context.Context, string) ([]netip.Addr, error) {
+	return func(_ context.Context, name string) ([]netip.Addr, error) {
+		ss, ok := table[name]
+		if !ok {
+			return nil, errors.New("no such host")
+		}
+		var out []netip.Addr
+		for _, s := range ss {
+			out = append(out, netip.MustParseAddr(s))
+		}
+		return out, nil
+	}
+}
+
+// A name that resolves, from the console, to an address a box of the fleet
+// publishes is refused like that address (#1732, Astra R1 P1-2); a name
+// that does not resolve here is granted, and its boxes check it. A public
+// answer is not checked.
+func TestPolicyDoorChecksANamesAnswerAgainstTheFleet(t *testing.T) {
+	t.Parallel()
+	fx := newPolicyFx(t, "code-policy-names-fleet")
+	now := time.Now()
+	putEdgesAddrs(t, fx.rel, "annie", []string{"10.0.1.5"})
+	setBoxRelease(t, fx.rel, "annie", "v0.58.0", now)
+	fx.srv.egressAddrs.lookup = fakeNameLookup(map[string][]string{
+		"sneaky.example.com": {"8.8.8.8", "10.0.1.5"},
+		"pub.example.com":    {"8.8.8.8"},
+	})
+	st, _, out := fx.put(t, "shop", `{"egress_allow":["sneaky.example.com"]}`, policyCreate)
+	if want := "10.0.1.5 is an address of box annie. an egress allow cannot open a box of this fleet"; st != http.StatusConflict || errorOf(t, out) != want {
+		t.Fatalf("a name resolving to annie = %d %s, want 409 %q", st, out, want)
+	}
+	fx.noObject(t, "shop")
+	got := fx.mustPut(t, "shop", `{"egress_allow":["pub.example.com","unresolved.example.com"]}`, policyCreate)
+	if want := []string{"pub.example.com", "unresolved.example.com"}; !slices.Equal(got.Policy.EgressNames, want) {
+		t.Fatalf("names = %v, want %v", got.Policy.EgressNames, want)
+	}
+}

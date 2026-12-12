@@ -52,6 +52,10 @@ type Answer struct {
 	// TTL is the smallest TTL of the records the answer used: each CNAME on
 	// the chain from the name, and the address records. Never negative.
 	TTL time.Duration
+	// Incomplete is set when one of the two queries (A or AAAA) failed and
+	// the answer is the other's alone: it says what the name has, never
+	// what it lacks, so a caller adds from it and removes nothing.
+	Incomplete bool
 }
 
 // Resolver asks recursive nameservers for the addresses of a name.
@@ -132,6 +136,7 @@ func (r *Resolver) lookupOn(ctx context.Context, server netip.AddrPort, qname st
 		}
 		aaaa = nil
 	}
+	incomplete := aaaaErr != nil
 	addrs := append(a, aaaa...)
 	if len(addrs) == 0 {
 		return Answer{}, ErrNoAddresses
@@ -145,7 +150,7 @@ func (r *Resolver) lookupOn(ctx context.Context, server netip.AddrPort, qname st
 	}
 	slices.SortFunc(addrs, netip.Addr.Compare)
 	addrs = slices.Compact(addrs)
-	return Answer{Addrs: addrs, TTL: ttl}, nil
+	return Answer{Addrs: addrs, TTL: ttl, Incomplete: incomplete}, nil
 }
 
 // query does one question against one server, retrying over TCP on truncation,

@@ -1014,23 +1014,48 @@ func (e *EgressAsserter) desired(host string, allow []string) (want []netip.Pref
 		}
 		want = append(want, p)
 	}
-	entries := 0 // address and prefix entries accepted, names' addresses aside
+	// Address and prefix entries first, so their count, and the cap on it,
+	// never depends on where name tokens sit in the column or what they
+	// hold: a name's address already seen as an entry is that entry.
+	entries := 0
+	var tokens []string
 	for _, s := range allow {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
 		}
-		name, addrs, isName := egressaddr.SplitNameToken(s)
-		if !isName {
-			before := len(want)
-			one(s, "", false)
-			entries += len(want) - before
+		if _, _, isName := egressaddr.SplitNameToken(s); isName {
+			tokens = append(tokens, s)
 			continue
 		}
+		before := len(want)
+		one(s, "", false)
+		entries += len(want) - before
+	}
+	// Then each name once, its tokens' addresses together (a name written
+	// twice is one name), at most MaxPerName distinct addresses.
+	var names []string
+	byName := map[string][]string{}
+	for _, s := range tokens {
+		name, addrs, _ := egressaddr.SplitNameToken(s)
 		if !egressaddr.ValidStoredName(name) {
 			refused = append(refused, fmt.Sprintf("%q is not a valid host name", name))
 			continue
 		}
+		if _, ok := byName[name]; !ok {
+			names = append(names, name)
+		}
+		for _, a := range addrs {
+			if a = strings.TrimSpace(a); a != "" && !slices.Contains(byName[name], a) {
+				byName[name] = append(byName[name], a)
+			}
+		}
+		if byName[name] == nil {
+			byName[name] = []string{}
+		}
+	}
+	for _, name := range names {
+		addrs := byName[name]
 		if len(addrs) > egressaddr.MaxPerName {
 			refused = append(refused, fmt.Sprintf("%s: resolved to %d addresses, more than %d; the rest are closed", name, len(addrs), egressaddr.MaxPerName))
 			addrs = addrs[:egressaddr.MaxPerName]

@@ -65,6 +65,11 @@ func IsName(s string) bool {
 	host, hex := s, false
 	if i := strings.LastIndexByte(s, ':'); i >= 0 {
 		host, hex = s[:i], true
+		// One colon after a dotted host is a name with a port
+		// (abc.de:6379), whatever letters the host holds.
+		if strings.Count(s, ":") == 1 && strings.Contains(host, ".") {
+			return true
+		}
 	}
 	for _, r := range host {
 		switch {

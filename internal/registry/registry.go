@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/egressaddr"
 	"modernc.org/sqlite"
 )
 
@@ -2659,6 +2660,9 @@ func (r *Registry) SetPolicy(host, egressAllow, size, processSizes, expiresAt st
 		return err
 	}
 
+	if strings.Contains(egressAllow, "=") {
+		return r.setPolicyMergingNames(host, egressAllow, size, processSizes, expiresAt)
+	}
 	res, err := r.sql.Exec(`UPDATE routes SET egress_allow = ?, size = ?, process_sizes = ?, policy_expires_at = ? WHERE host = ? AND kind <> 'forward'`,
 		egressAllow, size, processSizes, expiresAt, host)
 	if err != nil {
@@ -2672,6 +2676,36 @@ func (r *Registry) SetPolicy(host, egressAllow, size, processSizes, expiresAt st
 		return noRoute(r.sql, host)
 	}
 	return nil
+}
+
+// setPolicyMergingNames is SetPolicy for an allow holding name tokens
+// (#1732): it keeps the addresses the row's tokens hold at the moment of
+// the write (egressaddr.MergeNameAddrs), not at the moment the converge
+// read the row, so a resolution the agent's names loop wrote in between is
+// never undone. The read and the write are a compare-and-swap on the
+// column, retried while the names loop moves it.
+func (r *Registry) setPolicyMergingNames(host, egressAllow, size, processSizes, expiresAt string) error {
+	// SetPolicy has no ctx to pass on; the registry is a local file.
+	ctx := context.Background()
+	for range 5 {
+		var cur string
+		err := r.sql.QueryRowContext(ctx, `SELECT egress_allow FROM routes WHERE host = ? AND kind <> 'forward'`, host).Scan(&cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return noRoute(r.sql, host)
+		}
+		if err != nil {
+			return err
+		}
+		res, err := r.sql.ExecContext(ctx, `UPDATE routes SET egress_allow = ?, size = ?, process_sizes = ?, policy_expires_at = ? WHERE host = ? AND kind <> 'forward' AND egress_allow = ?`,
+			egressaddr.MergeNameAddrs(egressAllow, cur), size, processSizes, expiresAt, host, cur)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n > 0 {
+			return err
+		}
+	}
+	return fmt.Errorf("registry: set policy on %s: the egress allow kept changing", host)
 }
 
 // SetEgressAllowIf replaces a route's egress_allow with next only while it

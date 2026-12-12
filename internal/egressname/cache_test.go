@@ -397,15 +397,104 @@ func TestCacheFiltersAddressesAndNotesWhy(t *testing.T) {
 }
 
 // An answer of only refused addresses is a good answer holding nothing.
-func TestCacheAnswerOfOnlyRefusedAddressesHoldsNothing(t *testing.T) {
+func TestCacheAnswerOfOnlyRefusedAddressesIsAFailure(t *testing.T) {
 	dns := newFakeDNS()
-	dns.answer(name, time.Minute, "8.8.8.8")
-	c, _ := newTestCache(dns)
+	dns.answer(name, time.Minute, "10.0.3.1")
+	c, clock := newTestCache(dns)
 	c.Refresh(context.Background(), []string{name})
-	st := mustState(t, c, name)
-	if !st.Resolved || len(st.Addrs) != 0 || st.Error != "" || len(st.Notes) != 1 {
-		t.Fatalf("State = %+v, want resolved, empty, one note", st)
+	// The name moves to a public address only: that is no usable answer,
+	// so the last good address stays and the name reports failing.
+	dns.answer(name, time.Minute, "8.8.8.8")
+	clock.advance(2 * time.Minute)
+	if c.Refresh(context.Background(), []string{name}) {
+		t.Fatal("an answer with no usable address changed the held set")
 	}
+	st := mustState(t, c, name)
+	if !st.Resolved || st.Error == "" || len(st.Notes) != 1 {
+		t.Fatalf("State = %+v, want still resolved, failing, one note", st)
+	}
+	wantAddrs(t, st, "10.0.3.1")
+
+	// A fresh cache whose first answer is unusable resolves nothing.
+	fresh, _ := newTestCache(dns)
+	fresh.Refresh(context.Background(), []string{name})
+	if st := mustState(t, fresh, name); st.Resolved || len(st.Addrs) != 0 || st.Error == "" {
+		t.Fatalf("fresh State = %+v, want unresolved and failing", st)
+	}
+}
+
+// An incomplete answer (one query failed) adds what it has and removes
+// nothing, linger or not.
+func TestCacheIncompleteAnswerRemovesNothing(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.1", "fd00::1")
+	c, clock := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	c.Lookup = func(context.Context, string) (Answer, error) {
+		return Answer{Addrs: []netip.Addr{netip.MustParseAddr("10.0.3.1")}, TTL: time.Minute, Incomplete: true}, nil
+	}
+	for range 10 {
+		clock.advance(10 * time.Minute)
+		c.Refresh(context.Background(), []string{name})
+	}
+	wantAddrs(t, mustState(t, c, name), "10.0.3.1", "fd00::1")
+}
+
+// Seed keeps a row's addresses across a restart: a changed first answer
+// adds the new address and lets the seeded one linger for Linger from
+// that answer, not drop it at once. A seeded address the rules refuse is
+// not taken.
+func TestCacheSeedKeepsRowAddressesThroughAChange(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.4.9")
+	c, clock := newTestCache(dns)
+	c.Seed(name, []string{"10.0.3.17", "169.254.169.254", "junk"})
+	if st := mustState(t, c, name); st.Resolved || !slices.Equal(st.Addrs, []string{"10.0.3.17"}) {
+		t.Fatalf("seeded State = %+v", st)
+	}
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.4.9")
+	clock.advance(DefaultLinger - time.Second)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.4.9")
+	clock.advance(time.Minute) // due again, and past the linger
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.4.9")
+}
+
+// Linger runs from the first answer that left an address out: with a TTL
+// as long as the linger, the old address still survives that answer.
+func TestCacheLingerRunsFromDisappearance(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, 5*time.Minute, "10.0.3.17")
+	c, clock := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	dns.answer(name, 5*time.Minute, "10.0.4.9")
+	clock.advance(5 * time.Minute)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.4.9")
+	clock.advance(5 * time.Minute)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.4.9")
+}
+
+// An address held before that Check refuses now is dropped at the next
+// good answer, linger or not.
+func TestCacheDropsAHeldAddressNowRefused(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.1", "10.0.3.2")
+	c, clock := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	c.Check = func(a netip.Addr) string {
+		if a == netip.MustParseAddr("10.0.3.2") {
+			return "10.0.3.2 is an address of box b1"
+		}
+		return ""
+	}
+	dns.answer(name, time.Minute, "10.0.3.1")
+	clock.advance(2 * time.Minute)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.3.1")
 }
 
 // An IPv4-mapped IPv6 answer is held as the IPv4 address.

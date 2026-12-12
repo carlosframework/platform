@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/egressaddr"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
@@ -191,6 +192,11 @@ func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cf
 	next := importRow(rec, cfg.DataDir, policy)
 	next.EgressAllow, next.Size, next.PolicyExpiresAt = ap.EgressAllow, ap.Size, ap.expiresCol()
 	next.ProcessSizes = ap.ProcessSizes
+	if existing != nil {
+		// The addresses the row's name tokens hold stay (#1732), as on
+		// every other converge (policyPass.forRow).
+		next.EgressAllow = egressaddr.MergeNameAddrs(next.EgressAllow, existing.EgressAllow)
+	}
 	if why := importUngateable(rec, next, cfg.DataDir); why != "" {
 		log.Printf("provision: %s: not swapping for import %s: %s", rec.Host, rec.Seed.ID, why)
 		return

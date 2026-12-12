@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -85,7 +86,7 @@ func (s *Server) egressGrantCheck(ctx context.Context, added []netip.Prefix) (no
 			return nil, ref
 		}
 	}
-	inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs)
+	inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs.AddrCache)
 	if err != nil {
 		s.policyLogf("console: egress grant check: list %s: %v", edgesfile.Prefix, err)
 		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: egressFleetListMsg}
@@ -249,6 +250,47 @@ func (s *Server) egressFloorBoxes(ctx context.Context) ([]status.Box, bool) {
 		boxes = append(boxes, withoutDetached(fb, detached)...)
 	}
 	return boxes, true
+}
+
+// egressGrantState is the grant check's memory: the edges files' addresses
+// (edgesfile.AddrCache) and the lookup of a name a grant adds (#1732), nil
+// for the console's own resolver (egressNameAddrs; tests set it).
+type egressGrantState struct {
+	edgesfile.AddrCache
+	lookup func(ctx context.Context, name string) ([]netip.Addr, error)
+}
+
+// egressNameLookupBudget bounds the console's lookup of one added name.
+const egressNameLookupBudget = 3 * time.Second
+
+// egressNameAddrs is the private addresses names resolve to from the
+// console, as single-address prefixes, for the grant's fleet check
+// (#1732). A name that does not resolve here adds nothing: the boxes check
+// every address they resolve it to against the same files.
+func (s *Server) egressNameAddrs(ctx context.Context, names []string) []netip.Prefix {
+	lookup := s.egressAddrs.lookup
+	if lookup == nil {
+		lookup = func(ctx context.Context, name string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", name)
+		}
+	}
+	var out []netip.Prefix
+	for _, name := range names {
+		lctx, cancel := context.WithTimeout(ctx, egressNameLookupBudget)
+		addrs, err := lookup(lctx, name)
+		cancel()
+		if err != nil {
+			s.policyLogf("console: egress grant check: %s does not resolve here (%v); its boxes check what it resolves to", name, err)
+			continue
+		}
+		for _, a := range addrs {
+			a = a.Unmap()
+			if egressaddr.InsideFence(a) {
+				out = append(out, netip.PrefixFrom(a, a.BitLen()))
+			}
+		}
+	}
+	return out
 }
 
 // edgesKeyBox is the box an edges file's key names: control/edges/<box>.json.
@@ -526,7 +568,7 @@ func (s *Server) egressReportPass(ctx context.Context) error {
 	}
 	conflicts := map[string]string{}
 	if len(allows) > 0 {
-		inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs)
+		inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs.AddrCache)
 		if err != nil {
 			return fmt.Errorf("list %s: %w", edgesfile.Prefix, err)
 		}

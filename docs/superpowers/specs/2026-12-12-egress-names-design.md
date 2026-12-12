@@ -52,20 +52,42 @@ through the policy cache at all after the first converge.
    `registry.SetEgressAllowIf` (compare-and-swap on the column, so a
    converge landing in between wins and the loop retries).
    - Re-asked at the TTL, clamped to 15 s .. 5 min.
-   - Any failure (timeout, SERVFAIL, NXDOMAIN, no addresses) keeps the last
-     good addresses and retries after 15 s, doubling to 5 min.
-   - An address that drops out of an answer stays for 5 minutes (rotating
-     answers, in-flight connections). Additions are immediate.
+   - Any failure (timeout, SERVFAIL, NXDOMAIN, no addresses, or an answer
+     whose every address is refused) keeps the last good addresses and
+     retries after 15 s, doubling to 5 min. An incomplete answer (A or
+     AAAA failed) adds and removes nothing.
+   - An address that drops out of an answer stays for 5 minutes from the
+     first good answer that left it out (rotating answers, in-flight
+     connections). Additions are immediate. An address the rules or the
+     fleet check refuse now is dropped at the next good answer.
    - Only addresses inside the instance fence that `egressaddr.Allowed`
      accepts are kept; a public answer is left out (already reachable);
      an address a box of this fleet publishes (control/edges/ addrs, the
      console grant check's inventory) is left out. At most 8 per name.
-     When the fleet's addresses cannot be read whole, nothing is resolved
-     that pass; a store that refuses the read (a fleet box without the
-     grant) is unchecked, as the console's `not_checked` boxes are.
-   - A name not resolved since the agent started keeps whatever its token
-     holds, so a restart or a nameserver outage never closes an address.
-5. **Root.** `EgressAsserter.desired` takes a name token's addresses as
+   - The fleet's addresses are read at most every 2 minutes. A read that
+     fails, or names a file it cannot read or a box that publishes no
+     addresses, cannot vouch for every box: the last whole read stands in,
+     and with none the loop resolves nothing (tokens stay). A store that
+     refuses the read (a fleet box: its door lists only app policies)
+     cannot check at all, the same position as the console's
+     `not_checked` boxes. For that case the console also resolves each
+     name a grant adds and checks its answer against every published box
+     address, refusing the grant as it would that address (a name that
+     does not resolve from the console is granted; its boxes check it
+     where they can). Root still refuses the box's own addresses
+     everywhere.
+   - The rows' token addresses seed the cache before a name's first
+     lookup, so an agent restart keeps them, and lets them linger, and a
+     name not resolved since the restart keeps its token.
+   - The converge's own write keeps the addresses the row holds at the
+     moment of the write (`registry.SetPolicy` merges name tokens with a
+     compare-and-swap), and so does the import swap.
+5. **Trust in the name.** Granting a name trusts whoever controls its DNS
+   zone to point the allow at any private address the box could otherwise
+   be granted, less the fleet's boxes, loopback, link-local and the
+   metadata service. Grant names you control (an ElastiCache endpoint in
+   your own account), as you would an address.
+6. **Root.** `EgressAsserter.desired` takes a name token's addresses as
    written and holds each to every rule an address entry meets
    (ParseEntry, AllowedPrefix, the box's own addresses), plus: a single
    address only, at most `MaxPerName` (8) per name, a stored-form name.
@@ -74,11 +96,19 @@ through the policy cache at all after the first converge.
    closes all) is unchanged; a second cap closes all above `MaxHeld` (64).
    The write is unchanged: one `set-property --runtime` replaces the list
    atomically and the running units are nudged; connections to addresses
-   that stay are untouched.
-6. **Claims, demo, hosts-used.** Under claims root writes no allow (ruling
+   that stay are untouched. Name tokens are read after the address
+   entries, so the entry cap never depends on token order, and a name
+   written twice is one name. Accepted (review round 1, Fable P2-2): an
+   address that lingers out is a revoke like an operator's, so if the
+   nudge of a running unit fails at that moment root restarts the slice's
+   units to close it, as it does today. It needs a failed nudge exactly
+   when a lingered address leaves (at most once per change, five minutes
+   after it); a follow-up can keep a name-only revoke owed and retry
+   instead.
+7. **Claims, demo, hosts-used.** Under claims root writes no allow (ruling
    9): names included, reported `under_claims`. Demo policies refuse names
    (Validate) and the demo door clears them. Hosts-used is not touched.
-7. **Visibility.** `carlos apps show` and `apps set` print names after the
+8. **Visibility.** `carlos apps show` and `apps set` print names after the
    addresses. Each box's status entry (`status.HostEgress.Names`) carries
    every name with the addresses its row holds, the last failure and since
    when, whether it is still pending, and notes on addresses left out;
