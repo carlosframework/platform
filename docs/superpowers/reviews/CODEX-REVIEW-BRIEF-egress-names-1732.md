@@ -1,6 +1,6 @@
 # Review brief: egress allows by DNS name (#1732), design + branch + census, round 1 of 3
 
-Repo carlos/platform, branch `egress-dns-1732`, commit TIP_PLACEHOLDER.
+Repo carlos/platform, branch `egress-dns-1732`, commit a026c2683910ff133563a6d83864cf6021060b2f (the brief's own commit; code at f7ac3f6b9).
 Under review: the design `docs/superpowers/specs/2026-12-12-egress-names-design.md`,
 the diff `origin/main...egress-dns-1732` (fetch from the amadan.net remote), and
 the census card `docs/superpowers/notes/census-proposal-egress-dns-1732.md`.
