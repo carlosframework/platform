@@ -22,4 +22,18 @@
 # does downgrade. "+auto" still lets a go.mod that needs a newer Go fetch it.
 GOTOOLCHAIN=go1.26.12+auto
 export GOTOOLCHAIN
+
+# Cgo off, as every build that ships is (make build, build-console,
+# media-image-binary, the cross check) and as the builds the tests start
+# themselves, code-health's scan and the census already ask for. The
+# hosted machines have a C compiler, so Go's own default there is cgo
+# ON, which compiled the whole tree once more than anything else used:
+# on 2026-12-12 that was 3.4 GiB of the 18.5 GiB build cache a passing
+# branch run leaves (cache-measure branch, runs 187c6abc and c18ed828),
+# and the hosted build cache saves nothing over its limit. No package of
+# this repo has cgo files (census_scope_test's checkRootNoCgo keeps it
+# that way, and sets cgo on itself to look). The race check needs cgo
+# and turns it back on (.amadan/test-gate.sh, GATE_RACE=1).
+CGO_ENABLED=0
+export CGO_ENABLED
 go version
