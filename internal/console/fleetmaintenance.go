@@ -79,7 +79,8 @@ func (m *fleetMaintenance) owes(key string) bool {
 }
 
 func (s *Store) migrateFleetMaintenance() error {
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS fleet_box_maintenance (
+	// Migrations run once at open, before any request: no caller context.
+	_, err := s.db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS fleet_box_maintenance (
   fleet TEXT PRIMARY KEY,
   label TEXT NOT NULL,
   account TEXT NOT NULL,
