@@ -1,0 +1,4 @@
+# Census overlay replica-hardening-1665, written by census-propose (#369). census-ruling-replica-hardening-1665, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-replica-hardening-1665.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	fbe447f7dfad7208ae2eda4ace95be3eb0b9e66f34be102142138fcf319ad509
+@coverage	third_party/ltx	41890d61fb57e9a29fd834775f8b4798ff6b07fadef7b469b73f22757a2df7f5

@@ -3,6 +3,7 @@ package ltx
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/crc64"
@@ -188,9 +189,11 @@ func (dec *Decoder) DecodePage(hdr *PageHeader, data []byte) error {
 		// CARLOS patch (sqlite-integrity-safe): the input never says io.EOF,
 		// so this is an lz4 frame that held no data. Only the zero page
 		// header may end the page block.
-		return io.ErrUnexpectedEOF
+		return dec.r.heldWith(io.ErrUnexpectedEOF)
 	} else if err != nil {
-		return err
+		// CARLOS patch (#1685): a malformed frame (a bad checksum, too few
+		// bytes) whose last bytes came with a read error keeps that cause.
+		return dec.r.heldWith(err)
 	}
 	dec.writeToHash(data)
 	dec.pageN++
@@ -290,12 +293,18 @@ func (dec *Decoder) writeToHash(b []byte) {
 // readLZ4Trailer reads the LZ4 trailer frame to ensure we hit EOF.
 func (dec *Decoder) readLZ4Trailer() error {
 	if _, err := io.ReadFull(dec.zr, make([]byte, 1)); err == nil {
-		return fmt.Errorf("expected lz4 end frame")
+		return dec.r.heldWith(fmt.Errorf("expected lz4 end frame"))
 	} else if err != io.EOF {
-		// CARLOS patch (sqlite-integrity-safe): keep the read's own error.
-		return fmt.Errorf("expected lz4 end frame: %w", err)
+		// CARLOS patch (sqlite-integrity-safe): keep the read's own error,
+		// and (#1685) one the input gave with the frame's last bytes.
+		return dec.r.heldWith(fmt.Errorf("expected lz4 end frame: %w", err))
 	}
-	return nil
+	// CARLOS patch (#1685): the frame is complete, so a page is a field
+	// like any other, and an error the input gave with its last bytes (the
+	// end mark or the content checksum) is reported here, as readFull
+	// reports one with a field's last bytes. Otherwise a caller that stops
+	// at this page (lastPageMatch) takes it as good over a failed read.
+	return dec.r.held()
 }
 
 // inputReader is the Decoder's input. CARLOS patch (sqlite-integrity-safe):
@@ -308,10 +317,11 @@ func (dec *Decoder) readLZ4Trailer() error {
 // Every other error is returned unchanged. An error that comes with bytes is
 // held and returned from then on: io.ReadFull drops an error that arrives
 // with the bytes that fill its buffer, and the next read could only say EOF.
-// readFull is where a decode call reads a field, and it reports a held
-// error once the field is complete, so no call that stops after a field
-// (DecodeHeader alone, DecodePage at the zero page header) succeeds over a
-// read that failed.
+// readFull is where a decode call reads a field, and readLZ4Trailer where a
+// page's lz4 frame ends; both report a held error once the field is
+// complete (held), so no call that stops after a field (DecodeHeader alone,
+// DecodePage at the zero page header or after a page) succeeds over a read
+// that failed.
 type inputReader struct {
 	r   io.Reader
 	err error // the input's own error, held since the read that returned it
@@ -342,16 +352,36 @@ func (in *inputReader) early() error {
 }
 
 // readFull fills b, then returns an error the input gave with b's last bytes.
-// The input's end (io.EOF) is no error for a complete field: a ranged read of
-// just the header ends there.
 func (in *inputReader) readFull(b []byte) error {
 	if _, err := io.ReadFull(in, b); err != nil {
 		return err
 	}
+	return in.held()
+}
+
+// held is the check for a field just completed: the error the input gave
+// with the field's last bytes, if any. The input's end (io.EOF) is no error
+// for a complete field: a ranged read of just the header, or of one page,
+// ends there. readFull and readLZ4Trailer (a page's lz4 frame) share it
+// (#1685).
+func (in *inputReader) held() error {
 	if in.err != nil && in.err != io.EOF {
 		return in.err
 	}
 	return nil
+}
+
+// heldWith is err, joined with the held error when the input gave one with
+// the bytes that err was decoded from (#1685): a frame the lz4 reader
+// rejects (bad checksum, short, malformed) after a connection reset still
+// says reset, so errors.Is finds the transport cause as well as the format
+// one.
+func (in *inputReader) heldWith(err error) error {
+	h := in.held()
+	if h == nil || errors.Is(err, h) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", h, err)
 }
 
 // ReadByte serves DecodePageIndex, which reads uvarints.
