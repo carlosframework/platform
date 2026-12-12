@@ -1,5 +1,5 @@
 {
-  "approved_by": "Paul (copy-review, no edits)",
+  "approved_by": "Paul (copy-review, no edits; EN-27 in a follow-up review, 2026-12-12)",
   "approved_on": "2026-12-12",
   "source": "#1732 egress names copy review; deck at the review's strings.json, release-note line handed to the release coordinator",
   "entries": [
@@ -158,6 +158,12 @@
       "key": "docs.livekit.no_egress",
       "file": "docs/site/live-streams-bring-your-own-livekit.md",
       "text": "- **No egress setting.** Instances can already reach public addresses, and LiveKit Cloud's API and project hosts are public. `carlos apps set --egress-allow` is only for private addresses and names that resolve to them."
+    },
+    {
+      "id": "EN-27",
+      "key": "agent.fail_no_usable",
+      "file": "internal/egressname/cache.go",
+      "text": "every address in the answer was left out"
     }
   ]
 }
