@@ -2674,6 +2674,27 @@ func (r *Registry) SetPolicy(host, egressAllow, size, processSizes, expiresAt st
 	return nil
 }
 
+// SetEgressAllowIf replaces a route's egress_allow with next only while it
+// still holds expect, in one statement, and reports whether it did: the
+// agent's names loop (#1732) rewrites the addresses inside a row's name
+// tokens this way, so a policy converge (SetPolicy) that landed between its
+// read and its write is never overwritten; the loop reads again and
+// retries. false with no error means the column moved or there is no such
+// row. Like SetPolicy it validates nothing and never touches a forward row.
+func (r *Registry) SetEgressAllowIf(ctx context.Context, host, expect, next string) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(ctx, remoteRequest{Method: "SetEgressAllowIf", Host: host, EgressAllow: next, ExpectEgressAllow: expect}, nil)
+		return out.Changed, err
+	}
+
+	res, err := r.sql.ExecContext(ctx, `UPDATE routes SET egress_allow = ? WHERE host = ? AND kind <> 'forward' AND egress_allow = ?`, next, host, expect)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // SetBuildState stores the agent's copy of a route's build-state object as a
 // narrow UPDATE: reconcile and the wake path refresh it, in both directions,
 // including down to "". Errors on an unmatched host, like SetUpdateSettings.

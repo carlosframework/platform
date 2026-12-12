@@ -63,15 +63,21 @@ func Key(sqid, app string) string { return release.AppPolicyKey(sqid, app) }
 // Policy is one app's signed operator policy. Account and App bind the
 // record to its key; Revision only increases; SignedAt starts its Lifetime.
 type Policy struct {
-	EgressMode  string                  `json:"egress_mode,omitempty"`
-	Demo        *demo.Descriptor        `json:"demo,omitempty"`
-	V           int                     `json:"v"`
-	Account     string                  `json:"account"`
-	App         string                  `json:"app"`
-	Revision    uint64                  `json:"revision"`
-	SignedAt    time.Time               `json:"signed_at"`
-	AppID       string                  `json:"app_id,omitempty"`
-	EgressAllow []string                `json:"egress_allow,omitempty"`
+	EgressMode  string           `json:"egress_mode,omitempty"`
+	Demo        *demo.Descriptor `json:"demo,omitempty"`
+	V           int              `json:"v"`
+	Account     string           `json:"account"`
+	App         string           `json:"app"`
+	Revision    uint64           `json:"revision"`
+	SignedAt    time.Time        `json:"signed_at"`
+	AppID       string           `json:"app_id,omitempty"`
+	EgressAllow []string         `json:"egress_allow,omitempty"`
+	// EgressNames is the DNS names the app may reach (#1732), in
+	// egressaddr.ParseName's form, sorted. The agent resolves them on the
+	// box. Additive: an older box decodes the field away and keeps its
+	// address entries, where a name inside EgressAllow would fail its
+	// Validate and close the whole policy.
+	EgressNames []string                `json:"egress_names,omitempty"`
 	DefaultSize string                  `json:"default_size,omitempty"`
 	Sizes       map[string]SizeOverride `json:"sizes,omitempty"`
 	// ProcessSizes is each capped worker's fleet size, keyed by worker
@@ -100,7 +106,7 @@ type SizeOverride struct {
 // release.MaxWorkers of them; a demo policy carries none.
 func (p Policy) Validate() error {
 	if p.Demo != nil || p.EgressMode != "" {
-		if p.Demo == nil || p.EgressMode != "deny-all" || p.DefaultSize != "small" || len(p.EgressAllow) != 0 || len(p.Sizes) != 0 || len(p.ProcessSizes) != 0 {
+		if p.Demo == nil || p.EgressMode != "deny-all" || p.DefaultSize != "small" || len(p.EgressAllow) != 0 || len(p.EgressNames) != 0 || len(p.Sizes) != 0 || len(p.ProcessSizes) != 0 {
 			return demo.ErrPolicy
 		}
 		if err := demo.ValidateBinding(*p.Demo, p.Account, p.App, p.Demo.Host, p.Demo.Lifetime, "demo"); err != nil {
@@ -155,6 +161,17 @@ func (p Policy) Validate() error {
 		}
 		prev = a
 	}
+	if total := len(p.EgressAllow) + len(p.EgressNames); total > egressaddr.MaxAllow {
+		return fmt.Errorf("%w: %d egress entries, at most %d", ErrInvalid, total, egressaddr.MaxAllow)
+	}
+	for i, n := range p.EgressNames {
+		if !egressaddr.ValidStoredName(n) {
+			return fmt.Errorf("%w: egress name %q", ErrInvalid, n)
+		}
+		if i > 0 && p.EgressNames[i-1] >= n {
+			return fmt.Errorf("%w: egress name %q out of order", ErrInvalid, n)
+		}
+	}
 	return nil
 }
 
@@ -171,13 +188,20 @@ func (p *Policy) SizeFor(host string, createdAt time.Time) string {
 	return p.DefaultSize
 }
 
-// EgressColumn is the allow as the registry stores it, space-separated.
-// Nil-safe: no policy is no allow.
+// EgressColumn is the allow as the registry stores it, space-separated:
+// the addresses and prefixes, then one token per name (#1732) holding no
+// addresses yet (egressaddr.NameToken). The agent's reconcile keeps the
+// addresses a row's tokens already hold (egressaddr.MergeNameAddrs), and
+// its names loop fills them in. Nil-safe: no policy is no allow.
 func (p *Policy) EgressColumn() string {
 	if p == nil {
 		return ""
 	}
-	return strings.Join(p.EgressAllow, " ")
+	out := slices.Clone(p.EgressAllow)
+	for _, n := range p.EgressNames {
+		out = append(out, egressaddr.NameToken(n, nil))
+	}
+	return strings.Join(out, " ")
 }
 
 // ProcessSizesColumn is ProcessSizes as the registry stores it

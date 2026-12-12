@@ -424,6 +424,9 @@ func routeWriterCases() []writerCase {
 		errCase("SetPolicy", true, nil, func(r *Registry, h string) error {
 			return r.SetPolicy(h, "api.example.com", "small", "", "2026-12-01T00:00:00Z")
 		}),
+		boolCase("SetEgressAllowIf", false, func(r *Registry, h string) (bool, error) {
+			return r.SetEgressAllowIf(context.Background(), h, "", "cache.example.com=10.0.3.17")
+		}),
 		errCase("SetBuildState", true, nil, func(r *Registry, h string) error { return r.SetBuildState(h, `{"state":"built"}`) }),
 		errCase("SetReplicas", true, nil, func(r *Registry, h string) error { return r.SetReplicas(h, "away") }),
 		errCase("SetReplica", true, nil, func(r *Registry, h string) error { return r.SetReplica(h, true) }),
@@ -585,7 +588,7 @@ var boolWriters = map[string]bool{
 	"DeleteWithdrawnRoute":    true,
 	"DeleteSeedRoute":         true,
 	"DeleteReplicaAssignment": true, "ReplaceReplicaAssignment": true,
-	"InstallLifetimeIf": true, "SetHoldIf": true, "SetHoldIfSeq": true, "HandHold": true, "ReleaseHold": true,
+	"InstallLifetimeIf": true, "SetEgressAllowIf": true, "SetHoldIf": true, "SetHoldIfSeq": true, "HandHold": true, "ReleaseHold": true,
 	"ReleaseHoldSeq": true, "DeleteIfHold": true, "DeleteIfHoldWithTimers": true, "DeleteIfUnchanged": true,
 	"RepointPlatformSocket (alias forward)": true, "RepointPlatformSocket (source forward)": true,
 }

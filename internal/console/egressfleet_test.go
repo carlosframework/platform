@@ -262,7 +262,7 @@ func TestEgressGrantChecksOnlyAddedAddresses(t *testing.T) {
 	cs.requests() // the fixture's own writes
 	ctx := context.Background()
 
-	nc, st, msg := s.checkEgressGrant(ctx, nil, "shop", []string{"10.0.5.20"}, []string{"10.0.5.20", "10.0.5.21"})
+	nc, st, msg := s.checkEgressGrant(ctx, nil, "shop", allowOf("10.0.5.20"), allowOf("10.0.5.20", "10.0.5.21"))
 	if st != 0 || nc == nil || len(nc) != 0 {
 		t.Fatalf("adding 10.0.5.21 beside a held 10.0.5.20 = %v %d %q, want [] 0", nc, st, msg)
 	}
@@ -270,7 +270,7 @@ func TestEgressGrantChecksOnlyAddedAddresses(t *testing.T) {
 		t.Fatalf("the first grant read %d edges files, want 2", got)
 	}
 	cs.requests()
-	if _, st, msg := s.checkEgressGrant(ctx, nil, "shop", nil, []string{"10.0.5.22"}); st != 0 {
+	if _, st, msg := s.checkEgressGrant(ctx, nil, "shop", allowOf(), allowOf("10.0.5.22")); st != 0 {
 		t.Fatalf("a second grant = %d %q", st, msg)
 	}
 	if got := cs.edgesGets(); got != 0 {
@@ -280,7 +280,7 @@ func TestEgressGrantChecksOnlyAddedAddresses(t *testing.T) {
 		t.Fatalf("a second grant listed edges %d times with ETags and %d without, want 1 and 0",
 			cs.listETags[edgesfile.Prefix], cs.lists[edgesfile.Prefix])
 	}
-	if _, st, _ := s.checkEgressGrant(ctx, nil, "shop", []string{"10.0.5.20"}, []string{"10.0.5.20", "10.0.1.6"}); st != http.StatusConflict {
+	if _, st, _ := s.checkEgressGrant(ctx, nil, "shop", allowOf("10.0.5.20"), allowOf("10.0.5.20", "10.0.1.6")); st != http.StatusConflict {
 		t.Fatalf("adding betty's address = %d, want 409", st)
 	}
 
@@ -292,7 +292,7 @@ func TestEgressGrantChecksOnlyAddedAddresses(t *testing.T) {
 		{[]string{"10.0.5.20"}, []string{"10.0.5.20"}},              // the same list again
 		{nil, []string{}},
 	} {
-		nc, st, msg := s.checkEgressGrant(ctx, nil, "shop", c.old, c.next)
+		nc, st, msg := s.checkEgressGrant(ctx, nil, "shop", allowOf(c.old...), allowOf(c.next...))
 		if st != 0 || nc == nil || len(nc) != 0 {
 			t.Errorf("%v -> %v with the store down = %v %d %q, want [] 0", c.old, c.next, nc, st, msg)
 		}

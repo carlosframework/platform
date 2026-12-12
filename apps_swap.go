@@ -25,7 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/updatewords"
 )
 
-const appsSetUsage = `usage: carlos apps set <app> [--copies <n>] [--swap overlap|hold] [--swap-concurrency <n>] [--interactive on|off] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size <size>]
+const appsSetUsage = `usage: carlos apps set <app> [--copies <n>] [--swap overlap|hold] [--swap-concurrency <n>] [--interactive on|off] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip|range|name,...>] [--size <size>]
 
   --swap overlap|hold     how a running instance takes a new build. overlap
                           starts the new build beside the old one and switches

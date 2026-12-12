@@ -54,6 +54,9 @@ type apiEgress struct {
 	Refused   []string `json:"refused,omitempty"`
 	State     string   `json:"state,omitempty"`
 	Detail    string   `json:"detail,omitempty"`
+	// Names is each name the allow grants, as the box resolved it
+	// (#1732); absent with none.
+	Names []status.EgressName `json:"names,omitempty"`
 }
 
 // egressView is h on the wire, nil when the box reported nothing for the
@@ -63,7 +66,7 @@ func egressView(h status.HostEgress, ok bool, conflicts map[string]string) *apiE
 	if !ok {
 		return nil
 	}
-	e := &apiEgress{Allowed: h.Allowed, Refused: h.Refused, State: h.State, Detail: h.Detail}
+	e := &apiEgress{Allowed: h.Allowed, Refused: h.Refused, State: h.State, Detail: h.Detail, Names: h.Names}
 	for _, a := range h.Allowed {
 		if _, hit := conflicts[a]; hit {
 			e.Conflicts = append(e.Conflicts, a)

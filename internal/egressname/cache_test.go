@@ -1,0 +1,594 @@
+package egressname
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/egressaddr"
+)
+
+// fakeDNS is a Lookup whose answers a test sets per name, counting calls.
+type fakeDNS struct {
+	mu        sync.Mutex
+	answers   map[string]func() (Answer, error)
+	calls     map[string]int
+	deadlines map[string]time.Time
+}
+
+func newFakeDNS() *fakeDNS {
+	return &fakeDNS{
+		answers:   map[string]func() (Answer, error){},
+		calls:     map[string]int{},
+		deadlines: map[string]time.Time{},
+	}
+}
+
+func (f *fakeDNS) lookup(ctx context.Context, name string) (Answer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls[name]++
+	if dl, ok := ctx.Deadline(); ok {
+		f.deadlines[name] = dl
+	}
+	fn, ok := f.answers[name]
+	if !ok {
+		return Answer{}, ErrNotFound
+	}
+	return fn()
+}
+
+// answer makes name resolve to addrs with ttl from now on.
+func (f *fakeDNS) answer(name string, ttl time.Duration, addrs ...string) {
+	var as []netip.Addr
+	for _, a := range addrs {
+		as = append(as, netip.MustParseAddr(a))
+	}
+	f.fail(name, nil)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answers[name] = func() (Answer, error) { return Answer{Addrs: as, TTL: ttl}, nil }
+}
+
+// fail makes name's lookup return err (nil clears nothing but is used by answer).
+func (f *fakeDNS) fail(name string, err error) {
+	if err == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answers[name] = func() (Answer, error) { return Answer{}, err }
+}
+
+// empty makes name's lookup return no addresses and no error.
+func (f *fakeDNS) empty(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answers[name] = func() (Answer, error) { return Answer{TTL: time.Minute}, nil }
+}
+
+func (f *fakeDNS) count(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[name]
+}
+
+// testClock is a clock a test advances.
+type testClock struct{ t time.Time }
+
+func (c *testClock) now() time.Time          { return c.t }
+func (c *testClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+var t0 = time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+func newTestCache(dns *fakeDNS) (*Cache, *testClock) {
+	clk := &testClock{t: t0}
+	return &Cache{Lookup: dns.lookup, Now: clk.now}, clk
+}
+
+func mustState(t *testing.T, c *Cache, name string) State {
+	t.Helper()
+	st, ok := c.State(name)
+	if !ok {
+		t.Fatalf("State(%q): unknown name", name)
+	}
+	return st
+}
+
+func wantAddrs(t *testing.T, st State, want ...string) {
+	t.Helper()
+	if !slices.Equal(st.Addrs, want) {
+		t.Fatalf("Addrs = %q, want %q", st.Addrs, want)
+	}
+}
+
+const name = "cache.example.com"
+
+// A new name is resolved on the first Refresh, and next due is now + TTL.
+func TestCacheFirstRefreshResolves(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.4.9", "10.0.3.17")
+	c, clk := newTestCache(dns)
+	if !c.NextDue().IsZero() {
+		t.Errorf("NextDue of an empty cache = %v, want zero", c.NextDue())
+	}
+	if !c.Refresh(context.Background(), []string{name}) {
+		t.Fatal("Refresh = false, want true for a first resolution")
+	}
+	st := mustState(t, c, name)
+	if !st.Resolved || st.Error != "" || !st.FailingSince.IsZero() || st.Name != name {
+		t.Fatalf("State = %+v, want resolved with no error", st)
+	}
+	wantAddrs(t, st, "10.0.3.17", "10.0.4.9")
+	if !st.ResolvedAt.Equal(clk.t) {
+		t.Errorf("ResolvedAt = %v, want %v", st.ResolvedAt, clk.t)
+	}
+	if want := t0.Add(time.Minute); !c.NextDue().Equal(want) {
+		t.Errorf("NextDue = %v, want %v", c.NextDue(), want)
+	}
+}
+
+// An unchanged answer is not a change.
+func TestCacheSameAnswerIsNotAChange(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.17")
+	c, clk := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	clk.advance(time.Minute)
+	if c.Refresh(context.Background(), []string{name}) {
+		t.Fatal("Refresh = true for the same addresses, want false")
+	}
+	if dns.count(name) != 2 {
+		t.Fatalf("lookups = %d, want 2", dns.count(name))
+	}
+}
+
+// The answer's TTL is clamped into [MinTTL, MaxTTL].
+func TestCacheClampsTTL(t *testing.T) {
+	for _, c := range []struct {
+		ttl, want time.Duration
+	}{
+		{time.Second, DefaultMinTTL},
+		{0, DefaultMinTTL},
+		{time.Minute, time.Minute},
+		{time.Hour, DefaultMaxTTL},
+	} {
+		dns := newFakeDNS()
+		dns.answer(name, c.ttl, "10.0.3.17")
+		cache, _ := newTestCache(dns)
+		cache.Refresh(context.Background(), []string{name})
+		if want := t0.Add(c.want); !cache.NextDue().Equal(want) {
+			t.Errorf("TTL %v: NextDue = %v, want now+%v", c.ttl, cache.NextDue(), c.want)
+		}
+	}
+}
+
+// The clamp uses the configured knobs when they are set.
+func TestCacheClampsToConfiguredKnobs(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer("a.example.com", time.Second, "10.0.3.1")
+	dns.answer("b.example.com", time.Hour, "10.0.3.2")
+	c, clk := newTestCache(dns)
+	c.MinTTL, c.MaxTTL = 2*time.Second, 20*time.Second
+	c.Refresh(context.Background(), []string{"a.example.com", "b.example.com"})
+	clk.advance(2 * time.Second)
+	c.Refresh(context.Background(), []string{"a.example.com", "b.example.com"})
+	if dns.count("a.example.com") != 2 || dns.count("b.example.com") != 1 {
+		t.Fatalf("lookups a=%d b=%d, want 2 and 1", dns.count("a.example.com"), dns.count("b.example.com"))
+	}
+	if want := t0.Add(20 * time.Second); !c.NextDue().After(t0.Add(2*time.Second)) || c.NextDue().After(want) {
+		t.Errorf("NextDue = %v, want within (t0+2s, t0+20s]", c.NextDue())
+	}
+}
+
+// A name that is not due is not looked up; once past due it is.
+func TestCacheLooksUpOnlyWhenDue(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.17")
+	c, clk := newTestCache(dns)
+	ctx := context.Background()
+	c.Refresh(ctx, []string{name})
+	clk.advance(59 * time.Second)
+	c.Refresh(ctx, []string{name})
+	if dns.count(name) != 1 {
+		t.Fatalf("lookups before due = %d, want 1", dns.count(name))
+	}
+	clk.advance(time.Second) // exactly due
+	c.Refresh(ctx, []string{name})
+	if dns.count(name) != 2 {
+		t.Fatalf("lookups at due = %d, want 2", dns.count(name))
+	}
+}
+
+// A changed answer adds the new address at once and keeps the old one for
+// Linger after the last answer it was in; a good answer after that drops it.
+func TestCacheLingersAnAddressThatLeft(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, 30*time.Second, "10.0.3.17")
+	c, clk := newTestCache(dns)
+	ctx := context.Background()
+	c.Refresh(ctx, []string{name})
+
+	clk.advance(30 * time.Second)
+	dns.answer(name, 30*time.Second, "10.0.4.9")
+	if !c.Refresh(ctx, []string{name}) {
+		t.Fatal("Refresh = false after the answer changed, want true")
+	}
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.4.9")
+
+	// Just inside Linger of the last answer 10.0.3.17 was in (t0).
+	clk.t = t0.Add(DefaultLinger - time.Second)
+	if c.Refresh(ctx, []string{name}) {
+		t.Fatal("Refresh = true inside the linger, want false")
+	}
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.4.9")
+
+	// Past Linger, and past due: the old address goes.
+	clk.t = t0.Add(DefaultLinger + time.Minute)
+	if !c.Refresh(ctx, []string{name}) {
+		t.Fatal("Refresh = false when the linger ended, want true")
+	}
+	wantAddrs(t, mustState(t, c, name), "10.0.4.9")
+}
+
+// An address that stays in answers never lingers out, however long it runs.
+func TestCacheLingerRestartsWhileAnAddressIsStillAnswered(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, 30*time.Second, "10.0.3.17", "10.0.4.9")
+	c, clk := newTestCache(dns)
+	ctx := context.Background()
+	c.Refresh(ctx, []string{name})
+	clk.advance(10 * time.Minute)
+	c.Refresh(ctx, []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.4.9")
+	// 10.0.4.9 leaves; 10.0.3.17 stays. The leaver lingers from now.
+	dns.answer(name, 30*time.Second, "10.0.3.17")
+	clk.advance(time.Minute)
+	c.Refresh(ctx, []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.4.9")
+}
+
+// A new address in an answer takes effect on that Refresh.
+func TestCacheAdditionsTakeEffectAtOnce(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, 30*time.Second, "10.0.3.17")
+	c, clk := newTestCache(dns)
+	ctx := context.Background()
+	c.Refresh(ctx, []string{name})
+	clk.advance(30 * time.Second)
+	dns.answer(name, 30*time.Second, "10.0.3.17", "10.0.3.18")
+	if !c.Refresh(ctx, []string{name}) {
+		t.Fatal("Refresh = false, want true for an added address")
+	}
+	wantAddrs(t, mustState(t, c, name), "10.0.3.17", "10.0.3.18")
+}
+
+// A failed lookup keeps the last good set, records why, and backs off
+// MinTTL, 2*MinTTL, 4*MinTTL... capped at MaxTTL, from the first failure's
+// time; a good answer clears the failure.
+func TestCacheFailureKeepsLastGoodAndBacksOff(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		fail    func(*fakeDNS)
+		wantErr string
+	}{
+		{"plain error", func(d *fakeDNS) { d.fail(name, errors.New("boom")) }, "the lookup failed: boom"},
+		{"not found", func(d *fakeDNS) { d.fail(name, ErrNotFound) }, "no such name"},
+		{"wrapped not found", func(d *fakeDNS) { d.fail(name, fmt.Errorf("looking up: %w", ErrNotFound)) }, "no such name"},
+		{"no addresses error", func(d *fakeDNS) { d.fail(name, ErrNoAddresses) }, "the name has no addresses"},
+		{"empty answer", func(d *fakeDNS) { d.empty(name) }, "the name has no addresses"},
+		{"no servers", func(d *fakeDNS) { d.fail(name, ErrNoServers) }, "this box has no nameservers"},
+		{"timeout", func(d *fakeDNS) { d.fail(name, context.DeadlineExceeded) }, "the lookup timed out"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dns := newFakeDNS()
+			dns.answer(name, time.Minute, "10.0.3.17")
+			cache, clk := newTestCache(dns)
+			ctx := context.Background()
+			cache.Refresh(ctx, []string{name})
+			clk.advance(time.Minute)
+			c.fail(dns)
+
+			first := clk.t
+			delay := DefaultMinTTL
+			for i := 0; i < 7; i++ {
+				if cache.Refresh(ctx, []string{name}) {
+					t.Fatalf("failure %d: Refresh = true, want false", i+1)
+				}
+				st := mustState(t, cache, name)
+				wantAddrs(t, st, "10.0.3.17")
+				if !st.Resolved {
+					t.Fatalf("failure %d: Resolved = false, want the last good set kept", i+1)
+				}
+				if st.Error != c.wantErr {
+					t.Fatalf("failure %d: Error = %q, want %q", i+1, st.Error, c.wantErr)
+				}
+				if !st.FailingSince.Equal(first) {
+					t.Fatalf("failure %d: FailingSince = %v, want %v", i+1, st.FailingSince, first)
+				}
+				if want := clk.t.Add(delay); !cache.NextDue().Equal(want) {
+					t.Fatalf("failure %d: NextDue = %v, want now+%v", i+1, cache.NextDue(), delay)
+				}
+				clk.t = cache.NextDue()
+				delay = min(delay*2, DefaultMaxTTL)
+			}
+			if delay != DefaultMaxTTL {
+				t.Fatalf("test did not reach the cap")
+			}
+
+			dns.answer(name, time.Minute, "10.0.3.17")
+			cache.Refresh(ctx, []string{name})
+			st := mustState(t, cache, name)
+			if st.Error != "" || !st.FailingSince.IsZero() {
+				t.Fatalf("after a good answer: Error=%q FailingSince=%v, want both clear", st.Error, st.FailingSince)
+			}
+			if want := clk.t.Add(time.Minute); !cache.NextDue().Equal(want) {
+				t.Fatalf("after a good answer NextDue = %v, want %v", cache.NextDue(), want)
+			}
+		})
+	}
+}
+
+// After a good answer the backoff starts over at MinTTL on the next failure.
+func TestCacheBackoffRestartsAfterASuccess(t *testing.T) {
+	dns := newFakeDNS()
+	dns.fail(name, errors.New("boom"))
+	c, clk := newTestCache(dns)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		c.Refresh(ctx, []string{name})
+		clk.t = c.NextDue()
+	}
+	dns.answer(name, 30*time.Second, "10.0.3.17")
+	c.Refresh(ctx, []string{name})
+	clk.t = c.NextDue()
+	dns.fail(name, errors.New("boom"))
+	c.Refresh(ctx, []string{name})
+	if want := clk.t.Add(DefaultMinTTL); !c.NextDue().Equal(want) {
+		t.Fatalf("NextDue = %v, want now+MinTTL", c.NextDue())
+	}
+	if st := mustState(t, c, name); !st.FailingSince.Equal(clk.t) {
+		t.Fatalf("FailingSince = %v, want the new run's start %v", st.FailingSince, clk.t)
+	}
+}
+
+// A name that never resolved and fails is unresolved with no addresses.
+func TestCacheNeverResolvedStaysUnresolved(t *testing.T) {
+	dns := newFakeDNS()
+	dns.fail(name, ErrNotFound)
+	c, clk := newTestCache(dns)
+	if c.Refresh(context.Background(), []string{name}) {
+		t.Fatal("Refresh = true for a failure, want false")
+	}
+	st := mustState(t, c, name)
+	if st.Resolved || len(st.Addrs) != 0 || st.Error != "no such name" || !st.FailingSince.Equal(clk.t) {
+		t.Fatalf("State = %+v, want unresolved, no addresses, no such name", st)
+	}
+	if !st.ResolvedAt.IsZero() {
+		t.Errorf("ResolvedAt = %v, want zero", st.ResolvedAt)
+	}
+}
+
+// Only private addresses the fence rules allow are held; each refusal is noted.
+func TestCacheFiltersAddressesAndNotesWhy(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "8.8.8.8", "127.0.0.1", "169.254.169.254", "10.0.3.1")
+	c, _ := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	st := mustState(t, c, name)
+	wantAddrs(t, st, "10.0.3.1")
+	if !st.Resolved || st.Error != "" {
+		t.Fatalf("State = %+v, want resolved without error", st)
+	}
+	if len(st.Notes) != 3 {
+		t.Fatalf("Notes = %q, want three", st.Notes)
+	}
+	for i, sub := range []string{"8.8.8.8 is a public address", "127.0.0.1 is loopback", "169.254.169.254 would reach the cloud metadata service"} {
+		if !strings.Contains(st.Notes[i], sub) {
+			t.Errorf("Notes[%d] = %q, want it to contain %q", i, st.Notes[i], sub)
+		}
+	}
+}
+
+// An answer of only refused addresses is a good answer holding nothing.
+func TestCacheAnswerOfOnlyRefusedAddressesHoldsNothing(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "8.8.8.8")
+	c, _ := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	st := mustState(t, c, name)
+	if !st.Resolved || len(st.Addrs) != 0 || st.Error != "" || len(st.Notes) != 1 {
+		t.Fatalf("State = %+v, want resolved, empty, one note", st)
+	}
+}
+
+// An IPv4-mapped IPv6 answer is held as the IPv4 address.
+func TestCacheUnmapsMappedAddresses(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "::ffff:10.0.3.1")
+	c, _ := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), "10.0.3.1")
+}
+
+// Check refuses an address beyond egressaddr's rules, and its reason is the note.
+func TestCacheCheckRefusesAnAddress(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.1", "10.0.3.2")
+	c, _ := newTestCache(dns)
+	var asked []netip.Addr
+	var mu sync.Mutex
+	c.Check = func(a netip.Addr) string {
+		mu.Lock()
+		asked = append(asked, a)
+		mu.Unlock()
+		if a == netip.MustParseAddr("10.0.3.2") {
+			return "10.0.3.2 is an address of box b1"
+		}
+		return ""
+	}
+	c.Refresh(context.Background(), []string{name})
+	st := mustState(t, c, name)
+	wantAddrs(t, st, "10.0.3.1")
+	if !slices.Equal(st.Notes, []string{"10.0.3.2 is an address of box b1"}) {
+		t.Fatalf("Notes = %q, want the Check reason", st.Notes)
+	}
+	if len(asked) != 2 {
+		t.Errorf("Check was asked about %v, want both addresses", asked)
+	}
+}
+
+// Check is not asked about an address egressaddr already refuses.
+func TestCacheCheckIsAskedAfterEgressaddr(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "8.8.8.8", "127.0.0.1")
+	c, _ := newTestCache(dns)
+	c.Check = func(a netip.Addr) string {
+		t.Errorf("Check asked about %v, which egressaddr refuses", a)
+		return ""
+	}
+	c.Refresh(context.Background(), []string{name})
+}
+
+// At most MaxPerName addresses are held, with a note saying so.
+func TestCacheCapsAddressesPerName(t *testing.T) {
+	var addrs []string
+	for i := 1; i <= 12; i++ {
+		addrs = append(addrs, fmt.Sprintf("10.0.3.%d", i))
+	}
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, addrs...)
+	c, _ := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	st := mustState(t, c, name)
+	if len(st.Addrs) != egressaddr.MaxPerName {
+		t.Fatalf("held %d addresses, want %d", len(st.Addrs), egressaddr.MaxPerName)
+	}
+	wantAddrs(t, st, addrs[:8]...)
+	if len(st.Notes) != 1 || !strings.Contains(st.Notes[0], "more than 8") {
+		t.Fatalf("Notes = %q, want one saying more than 8", st.Notes)
+	}
+}
+
+// A lingering address counts toward the cap, and the answer's own come first.
+func TestCacheCapKeepsTheLatestAnswerFirst(t *testing.T) {
+	var old, now []string
+	for i := 1; i <= 8; i++ {
+		old = append(old, fmt.Sprintf("10.0.3.%d", i))
+		now = append(now, fmt.Sprintf("10.0.4.%d", i))
+	}
+	dns := newFakeDNS()
+	dns.answer(name, 30*time.Second, old...)
+	c, clk := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	clk.advance(30 * time.Second)
+	dns.answer(name, 30*time.Second, now...)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), now...)
+}
+
+// One Refresh resolves every new name; names left out of the list are forgotten.
+func TestCacheRefreshesManyNamesAndForgetsTheRest(t *testing.T) {
+	dns := newFakeDNS()
+	var names []string
+	for i := 0; i < 50; i++ {
+		n := fmt.Sprintf("n%d.example.com", i)
+		names = append(names, n)
+		dns.answer(n, time.Minute, fmt.Sprintf("10.1.%d.1", i))
+	}
+	c, _ := newTestCache(dns)
+	ctx := context.Background()
+	if !c.Refresh(ctx, names) {
+		t.Fatal("Refresh = false, want true")
+	}
+	for i, n := range names {
+		if got := dns.count(n); got != 1 {
+			t.Errorf("%s looked up %d times, want 1", n, got)
+		}
+		st := mustState(t, c, n)
+		wantAddrs(t, st, fmt.Sprintf("10.1.%d.1", i))
+	}
+	// A duplicate in the list is one name.
+	if c.Refresh(ctx, append(slices.Clone(names[:10]), names[0])) {
+		t.Error("Refresh of known, not-due names = true, want false")
+	}
+	for i, n := range names {
+		_, ok := c.State(n)
+		if ok != (i < 10) {
+			t.Errorf("State(%s) known = %v, want %v", n, ok, i < 10)
+		}
+	}
+	for _, n := range names[:10] {
+		if dns.count(n) != 1 {
+			t.Errorf("%s looked up %d times, want still 1", n, dns.count(n))
+		}
+	}
+	// A forgotten name that comes back is looked up afresh.
+	c.Refresh(ctx, names[:11])
+	if dns.count(names[10]) != 2 {
+		t.Errorf("returning name looked up %d times, want 2", dns.count(names[10]))
+	}
+	if c.Refresh(ctx, nil) {
+		t.Error("Refresh(nil) = true, want false")
+	}
+	if !c.NextDue().IsZero() {
+		t.Errorf("NextDue after forgetting everything = %v, want zero", c.NextDue())
+	}
+}
+
+// NextDue is the earliest due time among the known names.
+func TestCacheNextDueIsTheEarliest(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer("a.example.com", time.Minute, "10.0.3.1")
+	dns.answer("b.example.com", 30*time.Second, "10.0.3.2")
+	c, _ := newTestCache(dns)
+	c.Refresh(context.Background(), []string{"a.example.com", "b.example.com"})
+	if want := t0.Add(30 * time.Second); !c.NextDue().Equal(want) {
+		t.Fatalf("NextDue = %v, want %v", c.NextDue(), want)
+	}
+}
+
+// State of a name the cache was never given is not ok.
+func TestCacheStateOfUnknownName(t *testing.T) {
+	c, _ := newTestCache(newFakeDNS())
+	if _, ok := c.State("nope.example.com"); ok {
+		t.Fatal("State of an unknown name is ok")
+	}
+}
+
+// State's Addrs and Notes are copies: changing them does not change the cache.
+func TestCacheStateIsACopy(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.1", "8.8.8.8")
+	c, _ := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	st := mustState(t, c, name)
+	st.Notes[0] = "changed"
+	st.Addrs[0] = "changed"
+	again := mustState(t, c, name)
+	if again.Notes[0] == "changed" || again.Addrs[0] == "changed" {
+		t.Fatalf("State aliases the cache: %+v", again)
+	}
+}
+
+// Lookup is given a context with a deadline, so a hung server cannot hold Refresh.
+func TestCacheLookupContextHasADeadline(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.1")
+	c := &Cache{Lookup: dns.lookup}
+	before := time.Now()
+	c.Refresh(context.Background(), []string{name})
+	dl, ok := dns.deadlines[name]
+	if !ok {
+		t.Fatal("Lookup's context has no deadline")
+	}
+	if d := dl.Sub(before); d <= 0 || d > time.Minute {
+		t.Fatalf("deadline is %v from the call, want a short positive time", d)
+	}
+}

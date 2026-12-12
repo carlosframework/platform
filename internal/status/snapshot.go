@@ -325,6 +325,29 @@ type HostEgress struct {
 	// operator views show it, a member never sees it.
 	Account string `json:"account,omitempty"`
 	App     string `json:"app,omitempty"`
+	// Names is each DNS name the host's allow grants (#1732), as the
+	// box's agent last resolved it. Additive: absent for a host with
+	// none, and from an older box.
+	Names []EgressName `json:"names,omitempty"`
+}
+
+// EgressName is one granted name on one host (#1732): the addresses its
+// row holds for it, which root then judges like any address, and the
+// agent's last lookup when it failed or left an address out.
+type EgressName struct {
+	Name  string   `json:"name"`
+	Addrs []string `json:"addrs,omitempty"`
+	// Error is the last lookup's failure; the addresses are the last
+	// ones it resolved to. FailingSince is when the failures began (UTC,
+	// RFC 3339). Both "" while lookups succeed.
+	Error        string `json:"error,omitempty"`
+	FailingSince string `json:"failing_since,omitempty"`
+	// Pending is true while the name has not resolved since the agent
+	// started: the addresses are what the row held before.
+	Pending bool `json:"pending,omitempty"`
+	// Notes names each address of the last answer that was left out, and
+	// why (a public address, a box of this fleet...).
+	Notes []string `json:"notes,omitempty"`
 }
 
 // HostUpdates is root's last update decision for one instance, for the

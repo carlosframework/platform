@@ -637,7 +637,7 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	}
 	notChecked := []string{}
 	if req.EgressAllow != nil {
-		nc, status, msg := s.checkEgressGrant(ctx, acct, app, old.EgressAllow, pol.EgressAllow)
+		nc, status, msg := s.checkEgressGrant(ctx, acct, app, old, pol)
 		if status != 0 {
 			jsonError(w, status, msg)
 			return
@@ -1388,13 +1388,16 @@ func (s *Server) applyPolicyChange(ctx context.Context, acct *Account, app strin
 	}
 	p := base
 	p.EgressAllow = slices.Clone(base.EgressAllow)
+	p.EgressNames = slices.Clone(base.EgressNames)
 	p.Sizes = maps.Clone(base.Sizes)
 	if req.EgressAllow != nil {
-		norm, err := egressaddr.Normalize(*req.EgressAllow)
+		// The list replaces both kinds of entry (#1732): addresses and
+		// prefixes, and names.
+		addrs, names, err := egressaddr.NormalizeEntries(*req.EgressAllow)
 		if err != nil {
 			return p, http.StatusBadRequest, err.Error()
 		}
-		p.EgressAllow = norm
+		p.EgressAllow, p.EgressNames = addrs, names
 	}
 	if req.DefaultSize != nil {
 		if v := *req.DefaultSize; v != "" {
@@ -1489,10 +1492,20 @@ func (s *Server) staleOverrides(ctx context.Context, acct *Account, app string, 
 // before the audit; notChecked is the reply's not_checked. Only what next
 // adds to old is checked (egressfleet.go), so a revoke never reads the
 // fleet's addresses and always goes through.
-func (s *Server) checkEgressGrant(ctx context.Context, acct *Account, app string, old, next []string) (notChecked []string, status int, msg string) {
+//
+// A name the grant adds (#1732) is held to release.EgressNamesFloor on
+// every fresh box; its addresses are checked against the fleet's on each
+// box, as it resolves them (internal/host's names loop).
+func (s *Server) checkEgressGrant(ctx context.Context, acct *Account, app string, oldPol, nextPol apppolicy.Policy) (notChecked []string, status int, msg string) {
+	old, next := oldPol.EgressAllow, nextPol.EgressAllow
 	added, err := grantAdded(old, next)
 	if err != nil {
 		return nil, http.StatusBadRequest, err.Error()
+	}
+	if slices.ContainsFunc(nextPol.EgressNames, func(n string) bool { return !slices.Contains(oldPol.EgressNames, n) }) {
+		if ref := s.egressNamesFloorRefusal(ctx); ref != nil {
+			return nil, ref.Status, ref.Msg
+		}
 	}
 	notChecked, ref := s.egressGrantCheck(ctx, added)
 	if ref != nil {
@@ -1530,7 +1543,8 @@ func policyAuditDetail(old, next apppolicy.Policy, req policyPutReq) string {
 		return v
 	}
 	if req.EgressAllow != nil {
-		a, b := allow(old.EgressAllow), allow(next.EgressAllow)
+		entries := func(p apppolicy.Policy) []string { return append(slices.Clone(p.EgressAllow), p.EgressNames...) }
+		a, b := allow(entries(old)), allow(entries(next))
 		add("egress allow: "+a+" -> "+b, a != b)
 	}
 	if req.DefaultSize != nil {

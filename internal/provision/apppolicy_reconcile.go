@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/apppolicy"
+	"github.com/carlosframework/platform/internal/egressaddr"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -232,9 +233,14 @@ func (pp *policyPass) cols(rec Record) appPolicyCols {
 // row whose expiry has passed, or that carries a column with no expiry, is
 // cleared as an expired policy is (Astra plan R1-3): an outage longer than
 // the lifetime closes the allow even if root never reads the store.
+//
+// A known allow keeps the addresses the row's name tokens already hold
+// (#1732, egressaddr.MergeNameAddrs): the names loop is the one writer of
+// those, so a converge never undoes a resolution or fights it.
 func (pp *policyPass) forRow(rec Record, existing registry.Route) appPolicyCols {
 	ap := pp.cols(rec)
 	if ap.Known {
+		ap.EgressAllow = egressaddr.MergeNameAddrs(ap.EgressAllow, existing.EgressAllow)
 		return ap
 	}
 	exp := rowPolicyExpiry(existing)

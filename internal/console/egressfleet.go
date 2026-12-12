@@ -53,6 +53,9 @@ const (
 	// release.EgressPrefixFloor (by label), the release it runs
 	// (boxReleaseWord) and the floor.
 	egressRangeBelowFloorMsg = "box %s reports %s. allowing a range needs v%s or later on every box. single addresses are unaffected"
+	// egressNameBelowFloorMsg is #1732's (copy review pending): filled as
+	// egressRangeBelowFloorMsg.
+	egressNameBelowFloorMsg  = "box %s reports %s. allowing a name needs v%s or later on every box. addresses and ranges are unaffected"
 	egressFleetUnreadableMsg = "box %s's address list could not be read. try again in a minute"
 	egressFleetOlderBoxMsg   = "box %s does not publish its addresses yet. upgrade it before granting an egress allow"
 	egressFleetListMsg       = "the fleet's address lists could not be read. try again in a minute"
@@ -180,12 +183,41 @@ func (s *Server) egressPrefixFloorRefusal(ctx context.Context) *doorRefusal {
 }
 
 // boxAtEgressPrefixFloor is boxAtTeamFloor against release.EgressPrefixFloor.
-func boxAtEgressPrefixFloor(b status.Box) bool {
+func boxAtEgressPrefixFloor(b status.Box) bool { return boxAtFloor(b, release.EgressPrefixFloor) }
+
+// boxAtFloor is whether b's heartbeat names a release at floor or later.
+func boxAtFloor(b status.Box, floor release.SemVer) bool {
 	if b.Metrics == nil {
 		return false
 	}
 	v, ok := release.ParseReleaseVersion(b.Metrics.Release)
-	return ok && v.Compare(release.EgressPrefixFloor) >= 0
+	return ok && v.Compare(floor) >= 0
+}
+
+// egressNamesFloorRefusal is egressPrefixFloorRefusal for a grant that
+// adds a name (#1732): refused, naming the first fresh box by label below
+// release.EgressNamesFloor, while one runs, and when the heartbeats cannot
+// all be read.
+func (s *Server) egressNamesFloorRefusal(ctx context.Context) *doorRefusal {
+	boxes, ok := s.egressFloorBoxes(ctx)
+	if !ok {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: egressFleetBoxesMsg}
+	}
+	now := time.Now()
+	var old *status.Box
+	for i, b := range boxes {
+		if status.BoxStale(b, now, status.SnapshotPeriod) || boxAtFloor(b, release.EgressNamesFloor) {
+			continue
+		}
+		if old == nil || b.Label < old.Label {
+			old = &boxes[i]
+		}
+	}
+	if old == nil {
+		return nil
+	}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(egressNameBelowFloorMsg,
+		old.Label, boxReleaseWord(*old), release.EgressNamesFloor.String())}
 }
 
 // egressFloorBoxes is every heartbeat of the deployment: the platform's and

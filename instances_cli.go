@@ -520,6 +520,51 @@ type apiEgress struct {
 	State     string   `json:"state,omitempty"`
 	Detail    string   `json:"detail,omitempty"`
 	Reason    string   `json:"reason,omitempty"` // the member projection's fixed reason
+	// Names is each granted name as the box resolved it (#1732); the
+	// operator view only, absent from an older console.
+	Names []apiEgressName `json:"names,omitempty"`
+}
+
+// apiEgressName mirrors status.EgressName.
+type apiEgressName struct {
+	Name         string   `json:"name"`
+	Addrs        []string `json:"addrs,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	FailingSince string   `json:"failing_since,omitempty"`
+	Pending      bool     `json:"pending,omitempty"`
+	Notes        []string `json:"notes,omitempty"`
+}
+
+// Copy for a name's line in the REASON cell (#1732; copy review pending):
+// the name and what it opens, then its state when that is not simply in
+// force.
+const (
+	egressNameLine    = "%s -> %s"
+	egressNameNone    = "nothing yet"
+	egressNameFailing = "%s since %s, keeping the last addresses"
+	egressNamePending = "not looked up since the agent started"
+)
+
+// egressNameReason is one name's part of the REASON cell, "" for a name
+// in force with nothing left out and no failure: the EGRESS cell already
+// lists its addresses.
+func egressNameReason(n apiEgressName) string {
+	var extra []string
+	switch {
+	case n.Error != "":
+		extra = append(extra, fmt.Sprintf(egressNameFailing, n.Error, n.FailingSince))
+	case n.Pending:
+		extra = append(extra, egressNamePending)
+	}
+	extra = append(extra, n.Notes...)
+	if len(extra) == 0 {
+		return ""
+	}
+	addrs := egressNameNone
+	if len(n.Addrs) > 0 {
+		addrs = strings.Join(n.Addrs, ",")
+	}
+	return fmt.Sprintf(egressNameLine, n.Name, addrs) + " (" + strings.Join(extra, "; ") + ")"
 }
 
 // Copy (approved by delegation, Luna pass 2026-10-26; #328). egressStateWords maps a
@@ -583,6 +628,11 @@ func egressReason(e *apiEgress) string {
 		return ""
 	}
 	parts := slices.Clone(e.Refused)
+	for _, n := range e.Names {
+		if r := egressNameReason(n); r != "" {
+			parts = append(parts, r)
+		}
+	}
 	for _, p := range []string{e.Detail, e.Reason} {
 		if p != "" {
 			parts = append(parts, p)

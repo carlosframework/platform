@@ -1,0 +1,77 @@
+package console
+
+import (
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/apppolicy"
+)
+
+// Through the door (#1732): a name is split from the addresses into the
+// policy's egress_names, held to EgressNamesFloor on every fresh box, and
+// counted with the addresses toward the 8-entry limit. A list with no new
+// name is never held up by the floor, and the audit names the names.
+func TestPolicyDoorNamesNeedTheFloorOnEveryBox(t *testing.T) {
+	t.Parallel()
+	fx := newPolicyFx(t, "code-policy-names-floor")
+	now := time.Now()
+	putEdgesAddrs(t, fx.rel, "annie", []string{"10.0.1.5"})
+	setBoxRelease(t, fx.rel, "annie", "v0.58.0", now)
+	putEdgesAddrs(t, fx.rel, "betty", []string{"10.0.1.6"})
+	setBoxRelease(t, fx.rel, "betty", "v0.57.1", now)
+
+	st, _, out := fx.put(t, "shop", `{"egress_allow":["10.0.40.96","Red.ABC.euw1.cache.amazonaws.com."]}`, policyCreate)
+	if want := "box betty reports v0.57.1. allowing a name needs v0.58.0 or later on every box. addresses and ranges are unaffected"; st != http.StatusConflict || errorOf(t, out) != want {
+		t.Fatalf("a name with betty on v0.57.1 = %d %s, want 409 %q", st, out, want)
+	}
+	fx.noObject(t, "shop")
+	addrOnly := fx.mustPut(t, "shop", `{"egress_allow":["10.0.40.96"]}`, policyCreate)
+
+	setBoxRelease(t, fx.rel, "betty", "v0.58.0", now)
+	named := fx.mustPut(t, "shop", `{"egress_allow":["10.0.40.96","Red.ABC.euw1.cache.amazonaws.com.","10.0.4.0/24"]}`, policyIfMatch(addrOnly.ETag))
+	if want := []string{"10.0.4.0/24", "10.0.40.96"}; !slices.Equal(named.Policy.EgressAllow, want) {
+		t.Fatalf("allow = %v, want %v", named.Policy.EgressAllow, want)
+	}
+	if want := []string{"red.abc.euw1.cache.amazonaws.com"}; !slices.Equal(named.Policy.EgressNames, want) {
+		t.Fatalf("names = %v, want %v", named.Policy.EgressNames, want)
+	}
+	evs := fx.policyEvents(t, "shop")
+	if len(evs) == 0 || !strings.Contains(evs[0].Detail, "10.0.4.0/24, 10.0.40.96, red.abc.euw1.cache.amazonaws.com") {
+		t.Fatalf("audit = %+v, want the names in the detail", evs)
+	}
+
+	// Below the floor again: keeping the name, or dropping it, is not held up.
+	setBoxRelease(t, fx.rel, "betty", "v0.57.1", now)
+	kept := fx.mustPut(t, "shop", `{"egress_allow":["10.0.40.96","red.abc.euw1.cache.amazonaws.com"]}`, policyIfMatch(named.ETag))
+	if !slices.Equal(kept.Policy.EgressNames, []string{"red.abc.euw1.cache.amazonaws.com"}) {
+		t.Fatalf("names = %v", kept.Policy.EgressNames)
+	}
+	dropped := fx.mustPut(t, "shop", `{"egress_allow":["10.0.40.96"]}`, policyIfMatch(kept.ETag))
+	if len(dropped.Policy.EgressNames) != 0 {
+		t.Fatalf("names after dropping = %v", dropped.Policy.EgressNames)
+	}
+}
+
+// Names count toward the 8 entries, and a bad name or a name with a port
+// is refused with its own text.
+func TestPolicyDoorRefusesBadNames(t *testing.T) {
+	t.Parallel()
+	fx := newPolicyFx(t, "code-policy-names-bad")
+	for body, want := range map[string]string{
+		`{"egress_allow":["red.example.com:6379"]}`: `"red.example.com:6379" has a port. an allow opens a name's addresses, never a port`,
+		`{"egress_allow":["*.example.com"]}`:        `"*.example.com" is a wildcard. name one host`,
+		`{"egress_allow":["redis"]}`:                `"redis" needs at least two labels, like cache.example.com`,
+		`{"egress_allow":["a.example.com","b.example.com","c.example.com","d.example.com","e.example.com","10.0.0.1","10.0.0.2","10.0.0.3","10.0.0.4"]}`: "at most 8 entries per app (9 given)",
+	} {
+		st, _, out := fx.put(t, "shop", body, policyCreate)
+		if st != http.StatusBadRequest || errorOf(t, out) != want {
+			t.Errorf("%s = %d %s, want 400 %q", body, st, out, want)
+		}
+	}
+}
+
+// allowOf is a policy holding only the address entries given.
+func allowOf(entries ...string) apppolicy.Policy { return apppolicy.Policy{EgressAllow: entries} }

@@ -333,3 +333,9 @@ func TestEgressPrefixFloorIsPinned(t *testing.T) {
 		}
 	}
 }
+
+func TestEgressNamesFloorIsPinned(t *testing.T) {
+	if EgressNamesFloor != (SemVer{Major: 0, Minor: 58, Patch: 0}) {
+		t.Fatalf("EgressNamesFloor = %+v, want v0.58.0 (the first release whose boxes resolve egress names, #1732)", EgressNamesFloor)
+	}
+}
