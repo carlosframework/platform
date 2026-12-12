@@ -367,7 +367,7 @@ func failureText(err error) string {
 	case errors.Is(err, errNoUsable):
 		return "every address in the answer was left out"
 	}
-	return "the lookup failed: " + err.Error()
+	return fmt.Sprintf("the lookup failed: %s", err)
 }
 
 // State is name's state, false when the cache does not know it.
