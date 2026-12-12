@@ -1734,6 +1734,22 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    claimFleetDrainUnsupportedMsg,
 	}},
+	// Maintenance (#1900) drains and relabels like the drain, and moves
+	// copies: a host-claim console refuses both verbs.
+	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/start": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.fleetBoxWorld(t) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/pi/boxes/pi-1/maintenance/start", `{}`),
+		status: http.StatusConflict,
+		msg:    msgMaintenanceClaims,
+	}},
+	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/end": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.fleetBoxWorld(t) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/pi/boxes/pi-1/maintenance/end", `{}`),
+		status: http.StatusConflict,
+		msg:    msgMaintenanceClaims,
+	}},
 	// Removing a managed box drains it, relabels its records and later
 	// terminates its machine (managed fleets 2c-lite Task 5, rule 7): a
 	// host-claim console refuses it before any read of the box.

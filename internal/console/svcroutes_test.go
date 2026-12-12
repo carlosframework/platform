@@ -214,6 +214,8 @@ var closedDoors = []string{
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain",
+	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/start",
+	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/end",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/remove",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags",
 	"POST /api/cli/fleets/{account}/{fleet}/remove",

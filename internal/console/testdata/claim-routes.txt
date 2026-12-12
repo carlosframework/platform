@@ -389,6 +389,8 @@ route POST /api/cli/fleets/{account}/new
 route POST /api/cli/fleets/{account}/{fleet}/boxes
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain
+route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/end
+route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/start
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/remove
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags
