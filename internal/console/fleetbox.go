@@ -70,6 +70,12 @@ type fleetView struct {
 	// app being placed (#892 S2 P7: replica placement and the copies door
 	// set it on their own copy of the view); nil refuses none.
 	DestRefused map[string]bool
+	// Maintenance is the fleet's box in maintenance (#1900), nil when none.
+	// reconcileReplicaFleet reads it from the store itself; CopyHealthy is
+	// what it read from the hub for the records with a copy on that box:
+	// record key, box, whether that copy serves (maintenanceCopyHealth).
+	Maintenance *fleetMaintenance
+	CopyHealthy map[string]map[string]bool
 }
 
 // fleetBoxView is one active box of the fleet (registry status "active"),

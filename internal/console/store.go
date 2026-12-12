@@ -769,6 +769,8 @@ func (s *Store) migrateFeatures() error {
 		s.migrateOperatorPages,
 		// Managed fleet reservations are separate from app and billing state.
 		s.migrateManaged,
+		// Fleet box maintenance (fleetmaintenance.go, #1900).
+		s.migrateFleetMaintenance,
 		// The alert engine's tables (alertstore.go), for the same reason.
 		s.migrateAlerts,
 		s.migrateDemo,

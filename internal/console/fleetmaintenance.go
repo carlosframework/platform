@@ -1,0 +1,942 @@
+package console
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/replicas"
+)
+
+// Fleet box maintenance (#1900): take one box of a bring-your-own fleet out
+// of service and put the same box back, keeping its label, token, claims
+// and hostname-history record.
+//
+// `carlos fleets maintenance start` is the drain (drainBoxHeld) with three
+// differences:
+//
+//   - Before anything is written it records the maintenance in the
+//     console's own store (fleet_box_maintenance, one row per fleet, so one
+//     box of a fleet at a time), with the record keys of every single-copy
+//     instance the drain moves (Moves).
+//   - Copy placement (replicaNext) treats a record with a copy on the box
+//     differently: its copy there is retired without a replacement, so the
+//     record runs below its count (Tito's boxes cannot hold a fourth copy),
+//     and only while every other copy of the record is on a fresh,
+//     non-draining box and serving (the hub's verdict, CopyHealthy), its
+//     assignment is at its count and nothing else of it is retiring. So an
+//     app loses at most one copy at a time and never its last. The record
+//     key is added to Owed before the assignment is written; while the box
+//     is in maintenance an owed record gets no copy anywhere else.
+//   - The box is never detached, so no add-box is needed to bring it back
+//     and the hostname history's growth rule (N9, #404) never applies.
+//
+// `carlos fleets maintenance end` needs the box fresh and at the label
+// floor. It writes the phase "ending" first, then clears the drain, moves
+// each Moves record back to the box when it can, and lets copy placement
+// refill each owed record, on this box only. A record put back leaves its
+// list; the row is deleted when both lists are empty. Whatever is left (a
+// write that lost a race, placement not ready yet) the relabel pass
+// finishes (continueFleetMaintenance), as it also finishes a start that
+// crashed between its row and its drain mark, and drops the row of a box
+// that was detached.
+//
+// Everything here runs under the fleet's lock (lockFleet), as the drain,
+// the relabel pass and replica placement do, so the read-modify-writes of
+// the row never race each other.
+
+// The phases of a maintenance row.
+const (
+	maintenanceStarted = "started"
+	maintenanceEnding  = "ending"
+)
+
+// fleetMaintenance is one fleet's maintenance row.
+type fleetMaintenance struct {
+	Fleet, Label, Account string
+	Phase                 string
+	StartedAt             int64 // unix nanoseconds
+	DrainingSince         int64 // the registry's drain start, 0 until it is known
+	StartedBy             string
+	// Moves are the record keys (provision.RecordKey) of the single-copy
+	// instances the start moved off the box; Owed those of the records
+	// whose copy on the box the maintenance retired. Both sorted.
+	Moves, Owed []string
+}
+
+func (m *fleetMaintenance) owes(key string) bool {
+	return m != nil && slices.Contains(m.Owed, key)
+}
+
+func (s *Store) migrateFleetMaintenance() error {
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS fleet_box_maintenance (
+  fleet TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  account TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('started','ending')),
+  started_at INTEGER NOT NULL,
+  draining_since INTEGER NOT NULL DEFAULT 0,
+  started_by TEXT NOT NULL,
+  moves TEXT NOT NULL DEFAULT '[]',
+  owed TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+)`)
+	return err
+}
+
+const fleetMaintenanceColumns = `fleet,label,account,phase,started_at,draining_since,started_by,moves,owed`
+
+func scanFleetMaintenance(row interface{ Scan(...any) error }) (*fleetMaintenance, error) {
+	var m fleetMaintenance
+	var moves, owed string
+	if err := row.Scan(&m.Fleet, &m.Label, &m.Account, &m.Phase, &m.StartedAt, &m.DrainingSince, &m.StartedBy, &moves, &owed); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(moves), &m.Moves); err != nil {
+		return nil, fmt.Errorf("fleet maintenance %s: moves: %w", m.Fleet, err)
+	}
+	if err := json.Unmarshal([]byte(owed), &m.Owed); err != nil {
+		return nil, fmt.Errorf("fleet maintenance %s: owed: %w", m.Fleet, err)
+	}
+	return &m, nil
+}
+
+// fleetMaintenance is fleet's maintenance row, nil when none.
+func (s *Store) fleetMaintenance(ctx context.Context, fleet string) (*fleetMaintenance, error) {
+	m, err := scanFleetMaintenance(s.db.QueryRowContext(ctx, `SELECT `+fleetMaintenanceColumns+` FROM fleet_box_maintenance WHERE fleet=?`, fleet))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return m, err
+}
+
+// insertFleetMaintenance writes m when fleet has no row; otherwise it
+// answers the row there, unchanged, with inserted false.
+func (s *Store) insertFleetMaintenance(ctx context.Context, m fleetMaintenance) (got *fleetMaintenance, inserted bool, err error) {
+	moves, owed := maintenanceKeysJSON(m.Moves), maintenanceKeysJSON(m.Owed)
+	res, err := s.db.ExecContext(ctx, `INSERT INTO fleet_box_maintenance(`+fleetMaintenanceColumns+`,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fleet) DO NOTHING`,
+		m.Fleet, m.Label, m.Account, m.Phase, m.StartedAt, m.DrainingSince, m.StartedBy, moves, owed, time.Now().UnixNano())
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	got, err = s.fleetMaintenance(ctx, m.Fleet)
+	if err == nil && got == nil {
+		err = fmt.Errorf("fleet maintenance %s: row missing after insert", m.Fleet)
+	}
+	return got, n == 1, err
+}
+
+// setFleetMaintenancePhase, setFleetMaintenanceDrain and
+// setFleetMaintenanceMoves each write one column of the row of m's fleet
+// and label, and update m. The owed list has its own writers
+// (addFleetMaintenanceOwed, dropFleetMaintenanceOwed), which copy
+// placement calls with a row it read itself, so no writer here carries a
+// stale copy of another's column. A row that is gone, or holds another
+// box, is an error: the caller's view of the maintenance is stale.
+func (s *Store) setFleetMaintenancePhase(ctx context.Context, m *fleetMaintenance, phase string) error {
+	if err := s.setFleetMaintenanceColumn(ctx, m, `phase=?`, phase); err != nil {
+		return err
+	}
+	m.Phase = phase
+	return nil
+}
+
+func (s *Store) setFleetMaintenanceDrain(ctx context.Context, m *fleetMaintenance, since int64) error {
+	if err := s.setFleetMaintenanceColumn(ctx, m, `draining_since=?`, since); err != nil {
+		return err
+	}
+	m.DrainingSince = since
+	return nil
+}
+
+func (s *Store) setFleetMaintenanceMoves(ctx context.Context, m *fleetMaintenance, moves []string) error {
+	if err := s.setFleetMaintenanceColumn(ctx, m, `moves=?`, maintenanceKeysJSON(moves)); err != nil {
+		return err
+	}
+	m.Moves = moves
+	return nil
+}
+
+func (s *Store) setFleetMaintenanceColumn(ctx context.Context, m *fleetMaintenance, set string, value any) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE fleet_box_maintenance SET `+set+`,updated_at=? WHERE fleet=? AND label=?`, value, time.Now().UnixNano(), m.Fleet, m.Label)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		err = fmt.Errorf("fleet maintenance %s/%s: no such row", m.Fleet, m.Label)
+	}
+	return err
+}
+
+// addFleetMaintenanceOwed and dropFleetMaintenanceOwed change the owed
+// list of fleet's row for label in one transaction, answering the row as
+// written. No row for that box is an error.
+func (s *Store) addFleetMaintenanceOwed(ctx context.Context, fleet, label, key string) (*fleetMaintenance, error) {
+	return s.editFleetMaintenanceOwed(ctx, fleet, label, func(owed []string) []string { return addKey(owed, key) })
+}
+
+func (s *Store) dropFleetMaintenanceOwed(ctx context.Context, fleet, label string, keys ...string) (*fleetMaintenance, error) {
+	return s.editFleetMaintenanceOwed(ctx, fleet, label, func(owed []string) []string {
+		for _, key := range keys {
+			owed = dropKey(owed, key)
+		}
+		return owed
+	})
+}
+
+func (s *Store) editFleetMaintenanceOwed(ctx context.Context, fleet, label string, edit func([]string) []string) (*fleetMaintenance, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	m, err := scanFleetMaintenance(tx.QueryRowContext(ctx, `SELECT `+fleetMaintenanceColumns+` FROM fleet_box_maintenance WHERE fleet=? AND label=?`, fleet, label))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("fleet maintenance %s/%s: no such row", fleet, label)
+	}
+	if err != nil {
+		return nil, err
+	}
+	next := edit(m.Owed)
+	if slices.Equal(next, m.Owed) {
+		return m, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE fleet_box_maintenance SET owed=?,updated_at=? WHERE fleet=? AND label=?`, maintenanceKeysJSON(next), time.Now().UnixNano(), fleet, label); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	m.Owed = next
+	return m, nil
+}
+
+// deleteFleetMaintenance removes fleet's row for label, if it is still
+// that box's.
+func (s *Store) deleteFleetMaintenance(ctx context.Context, fleet, label string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM fleet_box_maintenance WHERE fleet=? AND label=?`, fleet, label)
+	return err
+}
+
+// fleetMaintenanceLabels is every fleet's box in maintenance, by fleet.
+func (s *Store) fleetMaintenanceLabels(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT fleet,label FROM fleet_box_maintenance`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var fleet, label string
+		if err := rows.Scan(&fleet, &label); err != nil {
+			return nil, err
+		}
+		out[fleet] = label
+	}
+	return out, rows.Err()
+}
+
+func maintenanceKeysJSON(keys []string) string {
+	if keys == nil {
+		keys = []string{}
+	}
+	raw, _ := json.Marshal(keys)
+	return string(raw)
+}
+
+// addKey and dropKey keep a sorted, duplicate-free key list.
+func addKey(keys []string, key string) []string {
+	if slices.Contains(keys, key) {
+		return keys
+	}
+	keys = append(slices.Clone(keys), key)
+	sort.Strings(keys)
+	return keys
+}
+
+func dropKey(keys []string, key string) []string {
+	return slices.DeleteFunc(slices.Clone(keys), func(k string) bool { return k == key })
+}
+
+// Copy approved by Paul in the copy review of #1900 (ids fm.*, record
+// docs/superpowers/plans/2026-12-12-fleet-maintenance-copy.json).
+func msgMaintenanceManaged() string {
+	return "maintenance is for fleets whose boxes you run yourself. on a managed fleet, replace a box with carlos fleets boxes add and carlos fleets boxes remove"
+}
+
+func msgMaintenanceOther(fleet, label string) string {
+	return fmt.Sprintf("%s/%s is in maintenance. one box of a fleet is in maintenance at a time. end it with carlos fleets maintenance end %s %s first", fleet, label, fleet, label)
+}
+
+func msgMaintenanceDetached(fleet, label string) string {
+	return fmt.Sprintf("%s/%s is detached. there is nothing to take out of service", fleet, label)
+}
+
+func msgMaintenanceStuck(fleet, label string, apps []string) string {
+	return fmt.Sprintf("cannot start maintenance on %s/%s. no other box can take the instances of %s yet. nothing changed", fleet, label, strings.Join(apps, ", "))
+}
+
+const msgMaintenanceClaims = "carlos fleets maintenance is not available on this console"
+
+func msgMaintenanceNotIn(fleet, label string) string {
+	return fmt.Sprintf("%s/%s is not in maintenance. there is nothing to end", fleet, label)
+}
+
+func msgMaintenanceSilent(fleet, label string) string {
+	return fmt.Sprintf("%s/%s has not reported since its machine stopped. start the machine, wait until carlos fleets show lists its version, then run this again", fleet, label)
+}
+
+func msgMaintenanceNotReady(fleet, label, rel string) string {
+	return fmt.Sprintf("%s/%s reports, but cannot take instances yet: it runs %s. update it, then run this again", fleet, label, releaseOrUnknown(rel))
+}
+
+func msgMaintenanceRootfs(fleet, label string) string {
+	return fmt.Sprintf("%s/%s reports, but cannot run rootfs apps yet. wait a minute, then run this again", fleet, label)
+}
+
+const (
+	msgMaintenanceIncomplete = "could not read the whole fleet. nothing changed. try again"
+	msgMaintenanceStartFail  = "could not start maintenance. try again"
+	msgMaintenanceEndFail    = "could not end maintenance. try again"
+)
+
+func auditMaintenanceStart(fleet, label string) string {
+	return fmt.Sprintf("started maintenance on %s/%s (cli)", fleet, label)
+}
+
+func auditMaintenanceEnd(fleet, label string) string {
+	return fmt.Sprintf("ended maintenance on %s/%s (cli)", fleet, label)
+}
+
+// The start's and end's refusals, told apart by the doors.
+var (
+	errMaintenanceManaged    = errors.New("fleet maintenance: managed fleet")
+	errMaintenanceNotIn      = errors.New("fleet maintenance: box not in maintenance")
+	errMaintenanceSilent     = errors.New("fleet maintenance: box not reporting")
+	errMaintenanceIncomplete = errors.New("fleet maintenance: fleet not read whole")
+)
+
+// maintenanceOtherError is the start's refusal while another box of the
+// fleet is in maintenance.
+type maintenanceOtherError struct{ fleet, label string }
+
+func (e *maintenanceOtherError) Error() string { return msgMaintenanceOther(e.fleet, e.label) }
+
+// maintenanceStuckError is the start's refusal when some instance on the
+// box has nowhere to go.
+type maintenanceStuckError struct {
+	fleet, label string
+	apps         []string
+}
+
+func (e *maintenanceStuckError) Error() string { return msgMaintenanceStuck(e.fleet, e.label, e.apps) }
+
+// maintenanceNotReadyError is the end's refusal of a box that reports but
+// cannot take instances back.
+type maintenanceNotReadyError struct {
+	msg string
+}
+
+func (e *maintenanceNotReadyError) Error() string { return e.msg }
+
+// startFleetMaintenance is the start's work for fleet's box label, by
+// actor. already reports that the box was in maintenance before this call
+// (a re-run, which only makes sure the drain mark is there).
+func (s *Server) startFleetMaintenance(ctx context.Context, acct *Account, fleet, label, actor string, now time.Time) (already bool, err error) {
+	if s.cfg.HostClaim {
+		return false, errFleetDrainHostClaim
+	}
+	if s.cfg.Releases == nil || s.cfg.Registry == "" {
+		return false, errors.New("no release store configured")
+	}
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return false, err
+	}
+	f, err := reg.GetFleet(fleet)
+	if err != nil {
+		return false, err
+	}
+	if f == nil {
+		return false, fmt.Errorf("no fleet %q", fleet)
+	}
+	if f.Managed {
+		return false, errMaintenanceManaged
+	}
+	unlock := s.lockFleet(fleet)
+	defer unlock()
+	box, err := findFleetBox(reg, fleet, label)
+	if err != nil {
+		return false, err
+	}
+	if box == nil || box.Status != "active" {
+		return false, errFleetBoxNotActive
+	}
+	m, err := s.store.fleetMaintenance(ctx, fleet)
+	if err != nil {
+		return false, err
+	}
+	if m != nil && m.Label != label {
+		return false, &maintenanceOtherError{fleet: fleet, label: m.Label}
+	}
+	if m != nil {
+		// A re-run: the row is there; make sure the drain mark is too.
+		return true, s.ensureMaintenanceDrain(ctx, reg, m, now)
+	}
+	var row *fleetMaintenance
+	stuck, since, err := s.drainBoxHeldWith(ctx, fleet, label, now, func(plan []relabel) (*fleetMaintenance, error) {
+		next := fleetMaintenance{Fleet: fleet, Label: label, Account: acct.Sqid, Phase: maintenanceStarted, StartedAt: now.UnixNano(), StartedBy: actor}
+		for _, p := range plan {
+			next.Moves = addKey(next.Moves, replicaRecordKey(p.rec))
+		}
+		got, inserted, err := s.store.insertFleetMaintenance(ctx, next)
+		if err != nil {
+			return nil, err
+		}
+		if !inserted {
+			// Only a fleet lock held elsewhere could get here (another
+			// console process): refuse rather than share the row.
+			return nil, &maintenanceOtherError{fleet: fleet, label: got.Label}
+		}
+		row = got
+		return got, nil
+	})
+	if len(stuck) > 0 {
+		return false, &maintenanceStuckError{fleet: fleet, label: label, apps: stuck}
+	}
+	if errors.Is(err, errFleetDrainIncomplete) {
+		return false, errMaintenanceIncomplete
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := s.store.setFleetMaintenanceDrain(ctx, row, since); err != nil {
+		// The pass records the drain start later (ensureMaintenanceDrain).
+		log.Printf("console: fleet maintenance %s/%s: record the drain start: %v", fleet, label, err)
+	}
+	log.Printf("console: fleet maintenance %s/%s: started by %s, %d instances to move", fleet, label, actor, len(row.Moves))
+	return false, nil
+}
+
+// ensureMaintenanceDrain finishes a start that recorded its row and not yet
+// its drain mark, or not its drain start: the mark is set (SetFleetBoxDraining
+// keeps an existing start) and its start saved on the row. Phase started only.
+func (s *Server) ensureMaintenanceDrain(ctx context.Context, reg consoleRegistry, m *fleetMaintenance, now time.Time) error {
+	if m.Phase != maintenanceStarted {
+		return nil
+	}
+	since, err := reg.SetFleetBoxDraining(m.Fleet, m.Label, now.UnixNano())
+	if err != nil {
+		return err
+	}
+	if since == m.DrainingSince {
+		return nil
+	}
+	return s.store.setFleetMaintenanceDrain(ctx, m, since)
+}
+
+// endFleetMaintenance is the end's work for fleet's box label. pending
+// reports that something is left for the relabel pass to put back.
+func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, now time.Time) (pending bool, err error) {
+	if s.cfg.HostClaim {
+		return false, errFleetDrainHostClaim
+	}
+	if s.cfg.Releases == nil || s.cfg.Registry == "" {
+		return false, errors.New("no release store configured")
+	}
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return false, err
+	}
+	unlock := s.lockFleet(fleet)
+	defer unlock()
+	m, err := s.store.fleetMaintenance(ctx, fleet)
+	if err != nil {
+		return false, err
+	}
+	if m == nil || m.Label != label {
+		return false, errMaintenanceNotIn
+	}
+	box, err := findFleetBox(reg, fleet, label)
+	if err != nil {
+		return false, err
+	}
+	if box == nil || box.Status != "active" {
+		return false, errFleetBoxNotActive
+	}
+	v, err := s.loadFleetViewRequiredAt(ctx, fleet, now, true)
+	if err != nil {
+		return false, err
+	}
+	if !v.Complete {
+		return false, errMaintenanceIncomplete
+	}
+	b, ok := v.box(label)
+	if !ok || !b.Fresh {
+		return false, errMaintenanceSilent
+	}
+	if !b.AtLabelFloor {
+		return false, &maintenanceNotReadyError{msg: msgMaintenanceNotReady(fleet, label, b.Release)}
+	}
+	if m.Phase == maintenanceStarted && !(b.RootfsReady && b.AtRootfsFloor) {
+		for _, rec := range v.Records {
+			if slices.Contains(m.Moves, replicaRecordKey(rec)) && rec.Runtime == provision.RuntimeRootfsV1 {
+				return false, &maintenanceNotReadyError{msg: msgMaintenanceRootfs(fleet, label)}
+			}
+		}
+	}
+	if m.Phase != maintenanceEnding {
+		if err := s.store.setFleetMaintenancePhase(ctx, m, maintenanceEnding); err != nil {
+			return false, err
+		}
+		log.Printf("console: fleet maintenance %s/%s: ending", fleet, label)
+	}
+	return s.continueMaintenanceEnding(ctx, reg, &v, m, box, now)
+}
+
+// continueMaintenanceEnding is an ending maintenance's work from v (read
+// whole under the fleet lock): clear the drain, put back what it can, and
+// delete the row once nothing is left. pending reports that the row stays.
+func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegistry, v *fleetView, m *fleetMaintenance, box *registry.FleetBox, now time.Time) (pending bool, err error) {
+	if box.DrainingSince != 0 {
+		if _, err := reg.ClearFleetBoxDraining(m.Fleet, m.Label, box.DrainingSince); err != nil {
+			return true, err
+		}
+		box.DrainingSince = 0
+	}
+	for i := range v.Boxes {
+		if v.Boxes[i].Label == m.Label {
+			v.Boxes[i].Draining, v.Boxes[i].DrainingSince = false, time.Time{}
+		}
+	}
+	v.Maintenance = m
+	// Single-copy instances first: each Moves record still labelled to
+	// another box goes back, when this box can run it.
+	b, _ := v.box(m.Label)
+	var plan []relabel
+	keep := map[string]bool{}
+	byKey := map[string]provision.Record{}
+	for _, rec := range v.Records {
+		byKey[replicaRecordKey(rec)] = rec
+	}
+	for _, key := range m.Moves {
+		rec, ok := byKey[key]
+		if !ok || rec.ReplicaAssignment != nil || rec.FleetBox == "" || rec.FleetBox == m.Label || !fleetLabelsRecord(rec) {
+			continue // gone, now copies, already back, or unlabelled
+		}
+		movable, stateless, err := s.movableVerified(ctx, rec)
+		if err != nil {
+			log.Printf("console: fleet maintenance %s/%s: %s: its manifest cannot be verified: %v; kept for a later pass", m.Fleet, m.Label, rec.Host, err)
+			keep[key] = true
+			continue
+		}
+		if !movable {
+			continue
+		}
+		refused := s.recordDestinationsRefused(ctx, rec, m.Fleet, v.Boxes)
+		if refused[m.Label] || !b.destinationFor(rec.Runtime == provision.RuntimeRootfsV1) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
+			log.Printf("console: fleet maintenance %s/%s: %s cannot go back to the box yet; kept for a later pass", m.Fleet, m.Label, rec.Host)
+			keep[key] = true
+			continue
+		}
+		plan = append(plan, relabel{rec: rec, to: m.Label, reason: "maintenance end"})
+		keep[key] = true
+	}
+	for _, key := range s.writeRelabelsLanded(ctx, m.Fleet, plan, now) {
+		delete(keep, key)
+	}
+	var moves []string
+	for key := range keep {
+		moves = addKey(moves, key)
+	}
+	if !slices.Equal(moves, m.Moves) {
+		if err := s.store.setFleetMaintenanceMoves(ctx, m, moves); err != nil {
+			return true, err
+		}
+	}
+	// Then the copies: placement refills each owed record on this box
+	// (replicaNext), and applyReplicaAction drops it from Owed.
+	if err := s.reconcileReplicaFleet(ctx, m.Fleet, *v, now); err != nil {
+		log.Printf("console: fleet maintenance %s/%s: copy placement: %v; the relabel pass retries", m.Fleet, m.Label, err)
+	}
+	s.settleMaintenanceOwed(ctx, v, m)
+	if len(m.Moves) > 0 || len(m.Owed) > 0 {
+		return true, nil
+	}
+	if err := s.store.deleteFleetMaintenance(ctx, m.Fleet, m.Label); err != nil {
+		return true, err
+	}
+	log.Printf("console: fleet maintenance %s/%s: ended; everything is back", m.Fleet, m.Label)
+	return false, nil
+}
+
+// settleMaintenanceOwed drops each owed key that no longer needs this box:
+// its record is gone or has no assignment, holds a copy on the box again,
+// or, while ending, is at its count without one (the count was lowered).
+// v must be whole. m is refreshed from the store first, since copy
+// placement writes the owed list itself.
+func (s *Server) settleMaintenanceOwed(ctx context.Context, v *fleetView, m *fleetMaintenance) {
+	cur, err := s.store.fleetMaintenance(ctx, m.Fleet)
+	if err != nil || cur == nil || cur.Label != m.Label {
+		return
+	}
+	*m = *cur
+	if !v.Complete || len(m.Owed) == 0 {
+		return
+	}
+	byKey := map[string]provision.Record{}
+	for _, rec := range v.Records {
+		byKey[replicaRecordKey(rec)] = rec
+	}
+	var settled []string
+	for _, key := range m.Owed {
+		rec, ok := byKey[key]
+		done := !ok || rec.ReplicaAssignment == nil
+		if !done {
+			a := rec.ReplicaAssignment
+			done = a.Contains(m.Label) || (m.Phase == maintenanceEnding && len(a.Boxes) >= a.Desired)
+		}
+		if done {
+			settled = append(settled, key)
+		}
+	}
+	if len(settled) == 0 {
+		return
+	}
+	next, err := s.store.dropFleetMaintenanceOwed(ctx, m.Fleet, m.Label, settled...)
+	if err != nil {
+		log.Printf("console: fleet maintenance %s/%s: save owed copies: %v", m.Fleet, m.Label, err)
+		return
+	}
+	*m = *next
+}
+
+// continueFleetMaintenance is the relabel pass's share, under the fleet's
+// lock with the pass's view: drop the row of a box that is no longer
+// active, finish a start's drain mark, and carry an ending on.
+func (s *Server) continueFleetMaintenance(ctx context.Context, fleet string, v *fleetView, now time.Time) {
+	m, err := s.store.fleetMaintenance(ctx, fleet)
+	if err != nil {
+		log.Printf("console: fleet maintenance %s: read: %v", fleet, err)
+		jobFailed(ctx, err)
+		return
+	}
+	if m == nil {
+		return
+	}
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		jobFailed(ctx, err)
+		return
+	}
+	box, err := findFleetBox(reg, fleet, m.Label)
+	if err != nil {
+		jobFailed(ctx, err)
+		return
+	}
+	if box == nil || box.Status != "active" {
+		log.Printf("console: fleet maintenance %s/%s: the box is detached; maintenance dropped", fleet, m.Label)
+		if err := s.store.deleteFleetMaintenance(ctx, fleet, m.Label); err != nil {
+			jobFailed(ctx, err)
+		}
+		return
+	}
+	switch m.Phase {
+	case maintenanceStarted:
+		if err := s.ensureMaintenanceDrain(ctx, reg, m, now); err != nil {
+			log.Printf("console: fleet maintenance %s/%s: drain mark: %v", fleet, m.Label, err)
+			jobFailed(ctx, err)
+		}
+		s.settleMaintenanceOwed(ctx, v, m)
+	case maintenanceEnding:
+		if !v.Complete {
+			return
+		}
+		if b, ok := v.box(m.Label); !ok || !b.Fresh || !b.AtLabelFloor {
+			return // not back yet: the end's own checks, again
+		}
+		if _, err := s.continueMaintenanceEnding(ctx, reg, v, m, box, now); err != nil {
+			log.Printf("console: fleet maintenance %s/%s: %v", fleet, m.Label, err)
+			jobFailed(ctx, err)
+		}
+	}
+}
+
+// box is v's active box label.
+func (v fleetView) box(label string) (fleetBoxView, bool) {
+	for _, b := range v.Boxes {
+		if b.Label == label {
+			return b, true
+		}
+	}
+	return fleetBoxView{}, false
+}
+
+// maintenanceMayTake is the one-copy-at-a-time rule for a record with a
+// copy on the box in maintenance: its assignment is at its count n (two or
+// more), nothing of it is retiring, and every other copy is on a fresh,
+// non-draining box of v and serving by the hub's verdict.
+func maintenanceMayTake(rec provision.Record, current replicas.Assignment, v fleetView, label string, n int) bool {
+	if n < 2 || len(current.Retiring) > 0 || len(current.Boxes) < n {
+		return false
+	}
+	healthy := v.CopyHealthy[replicaRecordKey(rec)]
+	for _, other := range current.Boxes {
+		if other == label {
+			continue
+		}
+		b, ok := v.box(other)
+		if !ok || !b.Fresh || b.Draining || !healthy[other] {
+			return false
+		}
+	}
+	return true
+}
+
+// maintenanceCandidates is the boxes copy placement may use for rec while
+// v's fleet has a box in maintenance, or nil for no limit. take reports
+// that the record's copy on the box may be retired now; hold that the
+// record must stay as it is (its copy there waits for the rest of the app).
+func maintenanceCandidates(rec provision.Record, current replicas.Assignment, v fleetView, n int) (allowed []string, hold bool) {
+	m := v.Maintenance
+	if m == nil || rec.ReplicaAssignment == nil {
+		return nil, false
+	}
+	key := replicaRecordKey(rec)
+	switch m.Phase {
+	case maintenanceStarted:
+		if current.Contains(m.Label) {
+			if n < 2 {
+				return nil, false // one copy moves like any single instance
+			}
+			if !maintenanceMayTake(rec, current, v, m.Label, n) {
+				return nil, true
+			}
+			return slices.Clone(current.Boxes), false
+		}
+		if m.owes(key) {
+			return slices.Clone(current.Boxes), false
+		}
+	case maintenanceEnding:
+		if m.owes(key) {
+			return append(slices.Clone(current.Boxes), m.Label), false
+		}
+	}
+	return nil, false
+}
+
+// maintenanceCopyHealth fills v.CopyHealthy for every record with a copy on
+// the box in maintenance (phase started): record key, box, serving. A hub
+// that cannot be read leaves every copy not serving, so nothing is taken.
+func (s *Server) maintenanceCopyHealth(ctx context.Context, v *fleetView) {
+	m := v.Maintenance
+	if m == nil || m.Phase != maintenanceStarted {
+		return
+	}
+	var recs []provision.Record
+	for _, rec := range v.Records {
+		if a := rec.ReplicaAssignment; a != nil && a.Contains(m.Label) && replicas.ValidateAssignment(*a) == nil {
+			recs = append(recs, rec)
+		}
+	}
+	v.CopyHealthy = map[string]map[string]bool{}
+	if len(recs) == 0 {
+		return
+	}
+	views, err := s.replicaViews(ctx, recs)
+	if err != nil {
+		log.Printf("console: fleet maintenance %s/%s: copy health: %v; no copy is stopped this pass", m.Fleet, m.Label, err)
+		return
+	}
+	for _, rec := range recs {
+		healthy := map[string]bool{}
+		for _, c := range views[rec.Host].Copies {
+			if c.Healthy && c.Box != "" {
+				healthy[c.Box] = true
+			}
+		}
+		v.CopyHealthy[replicaRecordKey(rec)] = healthy
+	}
+}
+
+// maintenanceProgress is what is left on the box in maintenance, from v:
+// single-copy instances still labelled to it, and copies still assigned or
+// retiring there; waiting names the apps whose copy waits for the rest of
+// the app (maintenanceMayTake), sorted. Phase ending counts what is left to
+// put back instead, from the row.
+type maintenanceProgress struct {
+	State     string   `json:"state"` // emptying, empty or ending
+	Instances int      `json:"instances"`
+	Copies    int      `json:"copies"`
+	Waiting   []string `json:"waiting,omitempty"`
+	Since     string   `json:"since"`
+}
+
+func maintenanceProgressOf(v fleetView, m *fleetMaintenance, copies func(provision.Record) int) maintenanceProgress {
+	p := maintenanceProgress{Since: time.Unix(0, m.StartedAt).UTC().Format(time.RFC3339)}
+	if m.Phase == maintenanceEnding {
+		p.State, p.Instances, p.Copies = "ending", len(m.Moves), len(m.Owed)
+		return p
+	}
+	waiting := map[string]bool{}
+	for _, rec := range v.Records {
+		if !fleetLabelsRecord(rec) {
+			continue
+		}
+		a := rec.ReplicaAssignment
+		if a == nil {
+			if rec.FleetBox == m.Label {
+				p.Instances++
+			}
+			continue
+		}
+		if a.Contains(m.Label) || slices.Contains(a.Retiring, m.Label) {
+			p.Copies++
+		}
+		if a.Contains(m.Label) && !maintenanceMayTake(rec, *a, v, m.Label, copies(rec)) {
+			waiting[rec.App] = true
+		}
+	}
+	for app := range waiting {
+		p.Waiting = append(p.Waiting, app)
+	}
+	sort.Strings(p.Waiting)
+	p.State = "emptying"
+	if p.Instances == 0 && p.Copies == 0 {
+		p.State = "empty"
+	}
+	return p
+}
+
+// fleetMaintenanceView is fleet's maintenance progress for show, nil when
+// no box of it is in maintenance. A view that is not whole answers
+// complete false, with the row's phase and no counts.
+func (s *Server) fleetMaintenanceView(ctx context.Context, fleet string) (label string, p *maintenanceProgress, err error) {
+	m, err := s.store.fleetMaintenance(ctx, fleet)
+	if err != nil || m == nil {
+		return "", nil, err
+	}
+	v, err := s.loadFleetViewRequiredAt(ctx, fleet, time.Now(), true)
+	if err != nil {
+		return m.Label, nil, err
+	}
+	v.Maintenance = m
+	s.maintenanceCopyHealth(ctx, &v)
+	out := maintenanceProgressOf(v, m, func(rec provision.Record) int { return rec.ReplicaAssignment.Desired })
+	if !v.Complete && out.State != "ending" {
+		out.State, out.Instances, out.Copies, out.Waiting = "unknown", 0, 0, nil
+	}
+	return m.Label, &out, nil
+}
+
+// handleAPIFleetMaintenanceStart answers `carlos fleets maintenance start`.
+func (s *Server) handleAPIFleetMaintenanceStart(w http.ResponseWriter, r *http.Request) {
+	addr, acct, fleet, _, ok := s.apiFleet(w, r)
+	if !ok {
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests. wait a minute and try again")
+		return
+	}
+	var req struct{}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	label := r.PathValue("label")
+	if fleet.Managed {
+		jsonError(w, http.StatusConflict, msgMaintenanceManaged())
+		return
+	}
+	already, err := s.startFleetMaintenance(r.Context(), acct, fleet.Name, label, addr, time.Now())
+	var other *maintenanceOtherError
+	var stuck *maintenanceStuckError
+	var paused *fleetPausedError
+	switch {
+	case errors.Is(err, errFleetDrainHostClaim):
+		jsonError(w, http.StatusConflict, msgMaintenanceClaims)
+		return
+	case errors.Is(err, errMaintenanceManaged):
+		jsonError(w, http.StatusConflict, msgMaintenanceManaged())
+		return
+	case errors.Is(err, errFleetBoxNotActive):
+		jsonError(w, http.StatusConflict, msgMaintenanceDetached(fleet.Name, label))
+		return
+	case errors.As(err, &other), errors.As(err, &stuck), errors.As(err, &paused):
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, errMaintenanceIncomplete):
+		jsonError(w, http.StatusServiceUnavailable, msgMaintenanceIncomplete)
+		return
+	case err != nil:
+		log.Printf("console: fleet maintenance start %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusServiceUnavailable, msgMaintenanceStartFail)
+		return
+	}
+	if !already {
+		s.audit(acct, fleet.Name, addr, "fleet-maintenance-start", auditMaintenanceStart(fleet.Name, label))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"already": already})
+}
+
+// handleAPIFleetMaintenanceEnd answers `carlos fleets maintenance end`.
+func (s *Server) handleAPIFleetMaintenanceEnd(w http.ResponseWriter, r *http.Request) {
+	addr, acct, fleet, _, ok := s.apiFleet(w, r)
+	if !ok {
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests. wait a minute and try again")
+		return
+	}
+	var req struct{}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	label := r.PathValue("label")
+	pending, err := s.endFleetMaintenance(r.Context(), fleet.Name, label, time.Now())
+	var notReady *maintenanceNotReadyError
+	switch {
+	case errors.Is(err, errFleetDrainHostClaim):
+		jsonError(w, http.StatusConflict, msgMaintenanceClaims)
+		return
+	case errors.Is(err, errMaintenanceNotIn):
+		jsonError(w, http.StatusConflict, msgMaintenanceNotIn(fleet.Name, label))
+		return
+	case errors.Is(err, errFleetBoxNotActive):
+		jsonError(w, http.StatusConflict, msgMaintenanceDetached(fleet.Name, label))
+		return
+	case errors.Is(err, errMaintenanceSilent):
+		jsonError(w, http.StatusConflict, msgMaintenanceSilent(fleet.Name, label))
+		return
+	case errors.As(err, &notReady):
+		jsonError(w, http.StatusConflict, notReady.Error())
+		return
+	case errors.Is(err, errMaintenanceIncomplete):
+		jsonError(w, http.StatusServiceUnavailable, msgMaintenanceIncomplete)
+		return
+	case err != nil:
+		log.Printf("console: fleet maintenance end %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusServiceUnavailable, msgMaintenanceEndFail)
+		return
+	}
+	s.audit(acct, fleet.Name, addr, "fleet-maintenance-end", auditMaintenanceEnd(fleet.Name, label))
+	writeJSON(w, http.StatusOK, map[string]any{"pending": pending})
+}

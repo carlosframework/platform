@@ -1,0 +1,178 @@
+{
+  "approved_by": "Paul Campbell",
+  "approved_on": "2026-12-12",
+  "review": "copy-review ft46dpbehpzzraq2urexf3ppdu (approved with no edits)",
+  "discussion": "#1900",
+  "entries": [
+    {
+      "ID": "fm.help.start",
+      "File": "fleets.go",
+      "Text": "  maintenance start [--account <sqid|name>] <fleet> <label>\n                  take a box out of service and keep it in the fleet. its\n                  instances move to the fleet's other boxes, and its copies\n                  of apps that run several stop one at a time, so each app\n                  keeps all but one copy serving. the box keeps its label\n                  and token. follows until the box is empty; Ctrl-C stops\n                  only the following."
+    },
+    {
+      "ID": "fm.help.end",
+      "File": "fleets.go",
+      "Text": "  maintenance end [--account <sqid|name>] <fleet> <label>\n                  put a box back in service once its machine reports again.\n                  the instances maintenance moved go back to it, and the\n                  copies it stopped start there again."
+    },
+    {
+      "ID": "fm.usage.start",
+      "File": "fleets_maintenance.go",
+      "Text": "usage: carlos fleets maintenance start [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <fleet> <label>"
+    },
+    {
+      "ID": "fm.usage.end",
+      "File": "fleets_maintenance.go",
+      "Text": "usage: carlos fleets maintenance end [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <fleet> <label>"
+    },
+    {
+      "ID": "fm.usage.bare",
+      "File": "fleets_maintenance.go",
+      "Text": "usage: carlos fleets maintenance <start|end> [flags] <fleet> <label>"
+    },
+    {
+      "ID": "fm.start.ok",
+      "File": "fleets_maintenance.go",
+      "Text": "%s/%s is in maintenance. its instances are moving to the fleet's other boxes and its copies are stopping one at a time"
+    },
+    {
+      "ID": "fm.start.already",
+      "File": "fleets_maintenance.go",
+      "Text": "%s/%s is already in maintenance. following it"
+    },
+    {
+      "ID": "fm.start.progress",
+      "File": "fleets_maintenance.go",
+      "Text": "%s: %d instances to move, %d copies to stop"
+    },
+    {
+      "ID": "fm.start.waiting",
+      "File": "fleets_maintenance.go",
+      "Text": "  waiting for the other copies of %s to serve before stopping the copy here"
+    },
+    {
+      "ID": "fm.start.empty",
+      "File": "fleets_maintenance.go",
+      "Text": "%s/%s is empty. you can stop, resize or reboot its machine now"
+    },
+    {
+      "ID": "fm.start.next",
+      "File": "fleets_maintenance.go",
+      "Text": "  once its machine reports again, put it back with carlos fleets maintenance end %s %s"
+    },
+    {
+      "ID": "fm.start.interrupted",
+      "File": "fleets_maintenance.go",
+      "Text": "stopped following. %s/%s stays in maintenance. watch it with carlos fleets show %s"
+    },
+    {
+      "ID": "fm.end.ok",
+      "File": "fleets_maintenance.go",
+      "Text": "%s/%s is back in service. its instances are moving back and its copies are starting"
+    },
+    {
+      "ID": "fm.end.pending",
+      "File": "fleets_maintenance.go",
+      "Text": "  the console finishes the rest within 5 minutes. carlos fleets show %s shows when it is done"
+    },
+    {
+      "ID": "fm.show.emptying",
+      "File": "fleets_maintenance.go",
+      "Text": "maintenance: %d instances and %d copies left"
+    },
+    {
+      "ID": "fm.show.empty",
+      "File": "fleets_maintenance.go",
+      "Text": "maintenance: empty"
+    },
+    {
+      "ID": "fm.show.ending",
+      "File": "fleets_maintenance.go",
+      "Text": "maintenance: ending, %d instances and %d copies to put back"
+    },
+    {
+      "ID": "fm.ls.status",
+      "File": "fleets_maintenance.go",
+      "Text": "maintenance"
+    },
+    {
+      "ID": "fm.err.managed",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "maintenance is for fleets whose boxes you run yourself. on a managed fleet, replace a box with carlos fleets boxes add and carlos fleets boxes remove"
+    },
+    {
+      "ID": "fm.err.other",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "%s/%s is in maintenance. one box of a fleet is in maintenance at a time. end it with carlos fleets maintenance end %s %s first"
+    },
+    {
+      "ID": "fm.err.detached",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "%s/%s is detached. there is nothing to take out of service"
+    },
+    {
+      "ID": "fm.err.stuck",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "cannot start maintenance on %s/%s. no other box can take the instances of %s yet. nothing changed"
+    },
+    {
+      "ID": "fm.err.claims",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "carlos fleets maintenance is not available on this console"
+    },
+    {
+      "ID": "fm.err.notin",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "%s/%s is not in maintenance. there is nothing to end"
+    },
+    {
+      "ID": "fm.err.silent",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "%s/%s has not reported since its machine stopped. start the machine, wait until carlos fleets show lists its version, then run this again"
+    },
+    {
+      "ID": "fm.err.notready",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "%s/%s reports, but cannot take instances yet: it runs %s. update it, then run this again"
+    },
+    {
+      "ID": "fm.err.rootfs",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "%s/%s reports, but cannot run rootfs apps yet. wait a minute, then run this again"
+    },
+    {
+      "ID": "fm.err.incomplete",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "could not read the whole fleet. nothing changed. try again"
+    },
+    {
+      "ID": "fm.err.start503",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "could not start maintenance. try again"
+    },
+    {
+      "ID": "fm.err.end503",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "could not end maintenance. try again"
+    },
+    {
+      "ID": "fm.audit.start",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "started maintenance on %s/%s (cli)"
+    },
+    {
+      "ID": "fm.audit.end",
+      "File": "internal/console/fleetmaintenance.go",
+      "Text": "ended maintenance on %s/%s (cli)"
+    },
+    {
+      "ID": "fm.docs.start",
+      "File": "docs/site/cli.md",
+      "Text": "### carlos fleets maintenance start\n\nTakes one box out of service so you can resize, patch or reboot its machine, then put the same box back. Unlike `drain`, the box stays in the fleet: it keeps its label and token, and nothing has to be added again.\n\n```sh\ncarlos fleets maintenance start acme pi-1\n# once it says the box is empty, stop, resize or reboot the machine\ncarlos fleets maintenance end acme pi-1\n```\n\n`start` moves the box's instances to the fleet's other boxes, as `drain` does. If any instance has nowhere to go, nothing changes and the command names the apps.\n\nApps that run several copies (`--copies 2` or more) keep their other copies where they are. The copy on this box stops, and no new copy starts elsewhere, so the app runs one copy short until the box is back. A copy stops only while every other copy of its app is serving, so an app is never down more than one copy, and never loses its last. A copy stops the way it does on a restart, so a worker gets its usual time to finish.\n\nThe command follows the box until it is empty, then says you can stop the machine. Ctrl-C stops only the following. `carlos fleets show` shows the box as `maintenance` with what is left. One box of a fleet can be in maintenance at a time. Maintenance is for fleets whose boxes you run yourself; it is refused on a managed fleet.\n\nSet any update hold on the box before you stop its machine: the console refuses a hold for a box that is not reporting. A hold the box already has stays in force while it is in maintenance."
+    },
+    {
+      "ID": "fm.docs.end",
+      "File": "docs/site/cli.md",
+      "Text": "### carlos fleets maintenance end\n\nPuts a box back in service once its machine reports again. It is refused until the box reports a release that can take instances. The instances `start` moved go back to the box, and each app that ran one copy short starts its copy there again. Anything that cannot go back at once is finished by the console within 5 minutes; `carlos fleets show` shows the box as `maintenance: ending` until then.\n\nBoth `start` and `end` are safe to run again, for example after a closed terminal. The console's audit log records each one."
+    }
+  ]
+}

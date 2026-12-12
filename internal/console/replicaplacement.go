@@ -115,6 +115,20 @@ func (s *Server) replicaNext(rec provision.Record, v fleetView, n int) (replicas
 	if err != nil {
 		return replicas.Assignment{}, err
 	}
+	// A box in maintenance (#1900): its copy is retired with no replacement
+	// elsewhere, one copy of an app at a time, and a record it took a copy
+	// from gets one back on that box only (maintenanceCandidates).
+	allowed, hold := maintenanceCandidates(rec, current, v, n)
+	if hold {
+		return current, nil
+	}
+	if allowed != nil {
+		for i := range candidates {
+			if !slices.Contains(allowed, candidates[i].Label) {
+				candidates[i].Eligible = false
+			}
+		}
+	}
 	next, err := replicas.Place(current, candidates)
 	if err != nil {
 		return next, err
@@ -307,7 +321,30 @@ func (s *Server) applyReplicaAction(ctx context.Context, rec provision.Record, v
 				return nil, err
 			}
 		}
-		return provision.SetRecordReplicaAssignment(ctx, s.cfg.Releases, id, want, action.next)
+		// Maintenance (#1900): a copy taken off the box in maintenance is
+		// owed before the assignment that takes it is written, so a crash
+		// between the two leaves a debt, never an untracked short record.
+		m, key := v.Maintenance, replicaRecordKey(rec)
+		taking := m != nil && m.Phase == maintenanceStarted && rec.ReplicaAssignment != nil &&
+			rec.ReplicaAssignment.Contains(m.Label) && !action.next.Contains(m.Label)
+		if taking {
+			got, err := s.store.addFleetMaintenanceOwed(ctx, fleet, m.Label, key)
+			if err != nil {
+				return nil, err
+			}
+			m.Owed = got.Owed
+			log.Printf("console: fleet maintenance %s/%s: stopping the copy of %s there", fleet, m.Label, rec.Host)
+		}
+		out, err := provision.SetRecordReplicaAssignment(ctx, s.cfg.Releases, id, want, action.next)
+		if err == nil && m != nil && m.Phase == maintenanceEnding && m.owes(key) && action.next.Contains(m.Label) {
+			if got, derr := s.store.dropFleetMaintenanceOwed(ctx, fleet, m.Label, key); derr != nil {
+				log.Printf("console: fleet maintenance %s/%s: %s is back; save owed copies: %v", fleet, m.Label, rec.Host, derr)
+			} else {
+				m.Owed = got.Owed
+			}
+			log.Printf("console: fleet maintenance %s/%s: the copy of %s is back there", fleet, m.Label, rec.Host)
+		}
+		return out, err
 	default:
 		return nil, replicas.ErrInvalid
 	}
@@ -395,6 +432,16 @@ func (s *Server) reconcileReplicaFleet(ctx context.Context, fleet string, v flee
 	if !v.Complete || v.HasSidecars || len(v.ReplicaApps) == 0 {
 		return nil
 	}
+	// The maintenance row is read here, under the fleet lock, so every
+	// caller (the pass, a kick, the drain, maintenance end) places from
+	// the store's answer, never a copy it carried (#1900). An unreadable
+	// row places nothing.
+	m, err := s.store.fleetMaintenance(ctx, fleet)
+	if err != nil {
+		return fmt.Errorf("fleet maintenance: %w", err)
+	}
+	v.Maintenance, v.CopyHealthy = m, nil
+	s.maintenanceCopyHealth(ctx, &v)
 	value, _ := s.replicaPlacements.LoadOrStore(fleet, &replicaPlacementCache{records: map[string]replicaPlacementObservation{}, apps: map[AppRef]int{}})
 	cache := value.(*replicaPlacementCache)
 	apps := make([]AppRef, 0, len(v.ReplicaApps))

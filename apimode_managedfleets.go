@@ -18,11 +18,14 @@ type apiManagedCheck struct {
 }
 
 type apiFleetShowBox struct {
-	Label     string                     `json:"label"`
-	State     string                     `json:"state"`
-	Version   string                     `json:"version"`
-	LastError string                     `json:"last_error"`
-	Checks    map[string]apiManagedCheck `json:"checks"`
+	// Maintenance is where the box's maintenance stands (#1900), absent
+	// for a box not in maintenance.
+	Maintenance *apiFleetMaintenance       `json:"maintenance,omitempty"`
+	Label       string                     `json:"label"`
+	State       string                     `json:"state"`
+	Version     string                     `json:"version"`
+	LastError   string                     `json:"last_error"`
+	Checks      map[string]apiManagedCheck `json:"checks"`
 	// Boot is the console's sentence for how far a box that missed its
 	// readiness deadline got. Absent otherwise.
 	Boot string `json:"boot,omitempty"`

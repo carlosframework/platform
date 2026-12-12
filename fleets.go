@@ -34,7 +34,7 @@ import (
 )
 
 // COPY: managed create, boxes add and show help additions.
-const fleetsUsage = `usage: carlos fleets <create|boxes|remove|add-box|rotate-token|tag-box|drain|detach-box|secrets-key|show|ls> [flags]
+const fleetsUsage = `usage: carlos fleets <create|boxes|remove|add-box|rotate-token|tag-box|drain|maintenance|detach-box|secrets-key|show|ls> [flags]
 
   create --bucket <bucket> [--account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes
@@ -96,6 +96,19 @@ const fleetsUsage = `usage: carlos fleets <create|boxes|remove|add-box|rotate-to
                   access while its instances leave. once they have moved,
                   terminate its machine and detach it with
                   detach-box --terminated.
+
+  maintenance start [--account <sqid|name>] <fleet> <label>
+                  take a box out of service and keep it in the fleet. its
+                  instances move to the fleet's other boxes, and its copies
+                  of apps that run several stop one at a time, so each app
+                  keeps all but one copy serving. the box keeps its label
+                  and token. follows until the box is empty; Ctrl-C stops
+                  only the following.
+
+  maintenance end [--account <sqid|name>] <fleet> <label>
+                  put a box back in service once its machine reports again.
+                  the instances maintenance moved go back to it, and the
+                  copies it stopped start there again.
 
   detach-box [--terminated] [--account <sqid|name>] <fleet> <label>
                   the hard revocation rotate-token is not: flips the box to
@@ -166,6 +179,7 @@ func fleetsCommand() *clireg.Node {
 			raw("rotate-token", cust, runFleetsRotateToken),
 			raw("tag-box", cust, runFleetsTagBox),
 			raw("drain", cust, runFleetsDrain),
+			fleetsMaintenanceCommand(),
 			raw("detach-box", cust, runFleetsDetachBox),
 			raw("secrets-key", cust, runFleetsSecretsKey),
 			raw("show", cust, runFleetsShow),
@@ -528,6 +542,9 @@ func runFleetsList(args []string) {
 			st := b.Status
 			if b.Draining && st == "active" {
 				st = "draining"
+			}
+			if b.Maintenance && b.Status == "active" {
+				st = msgMaintenanceLsStatus
 			}
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f.Name, f.Bucket, key, stale, paused, b.Label, st, tags)
 		}

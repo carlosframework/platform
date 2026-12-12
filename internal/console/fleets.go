@@ -58,6 +58,9 @@ type fleetBoxWire struct {
 	// Draining is additive (managed fleets 1b, Task 6): present only for a
 	// box `carlos fleets drain` has begun draining.
 	Draining bool `json:"draining,omitempty"`
+	// Maintenance is additive (#1900): present only for the box of its
+	// fleet that is in maintenance.
+	Maintenance bool `json:"maintenance,omitempty"`
 }
 
 type fleetWire struct {
@@ -365,6 +368,11 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]fleetWire, 0)
+	inMaintenance, err := s.store.fleetMaintenanceLabels(r.Context())
+	if err != nil {
+		// The column, not the list: no box reads as in maintenance.
+		log.Printf("console: fleet list %s: maintenance: %v", acct.Sqid, err)
+	}
 	for _, f := range all {
 		if f.Account != acct.Sqid {
 			continue
@@ -376,6 +384,9 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		view := fleetWire{Name: f.Name, Bucket: f.Bucket, Boxes: fleetBoxViews(boxes), SecretsKeyFP: f.SecretsKeyFP}
+		for i := range view.Boxes {
+			view.Boxes[i].Maintenance = view.Boxes[i].Status == "active" && inMaintenance[f.Name] == view.Boxes[i].Label
+		}
 		// A heartbeat listing that cannot be read costs the column, not the
 		// list: the column then says unknown, never not paused.
 		paused, err := s.labelsPausedFor(r.Context(), f.Name, boxes)

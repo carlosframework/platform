@@ -1071,6 +1071,8 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetRotateBox},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetDetachBox},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetDrainBox},
+	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/start", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetMaintenanceStart},
+	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/maintenance/end", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetMaintenanceEnd},
 	// Removing a managed box (managedremove.go) drains it and, once it
 	// proves nothing runs, terminates its machine: a human act like drain.
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/remove", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIManagedBoxRemove},

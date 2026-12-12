@@ -19,11 +19,14 @@ type managedCheck struct {
 }
 
 type fleetShowBox struct {
-	Label     string                  `json:"label"`
-	State     string                  `json:"state"`
-	Version   string                  `json:"version"`
-	LastError string                  `json:"last_error"`
-	Checks    map[string]managedCheck `json:"checks"`
+	// Maintenance is where the box's maintenance stands (#1900), absent
+	// for a box not in maintenance. Bring-your-own fleets only.
+	Maintenance *maintenanceProgress    `json:"maintenance,omitempty"`
+	Label       string                  `json:"label"`
+	State       string                  `json:"state"`
+	Version     string                  `json:"version"`
+	LastError   string                  `json:"last_error"`
+	Checks      map[string]managedCheck `json:"checks"`
 	// Boot explains how far a box that missed its readiness deadline got,
 	// from the last breadcrumb its console output carried. Managed only.
 	Boot string `json:"boot,omitempty"`
@@ -127,8 +130,21 @@ func (s *Server) handleAPIFleetShow(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// A box in maintenance carries what is left on it (#1900). A view that
+	// cannot be read costs the counts, not the page.
+	mLabel, progress, err := s.fleetMaintenanceView(r.Context(), fleet.Name)
+	if err != nil {
+		log.Printf("console: fleet show %s: maintenance: %v", fleet.Name, err)
+	}
 	for _, b := range boxes {
-		out.Boxes = append(out.Boxes, fleetShowBox{Label: b.Label, State: b.Status, Version: versions[b.Label], Checks: map[string]managedCheck{}})
+		box := fleetShowBox{Label: b.Label, State: b.Status, Version: versions[b.Label], Checks: map[string]managedCheck{}}
+		if b.Status == "active" && b.Label == mLabel {
+			if progress == nil {
+				progress = &maintenanceProgress{State: "unknown"}
+			}
+			box.Maintenance = progress
+		}
+		out.Boxes = append(out.Boxes, box)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
