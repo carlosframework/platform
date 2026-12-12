@@ -8,8 +8,8 @@
 //
 // Every zero value in a Script means "off" (preflight F9): Script{} is a
 // complete stream of DefaultChunks with DefaultUsage, [DONE] and a clean
-// close. The response events, the content chunks then the tool call, are
-// numbered from 1; Gate and FailAfter count them.
+// close. The response events (the reasoning, the content chunks, then the
+// tool calls) are numbered from 1; Gate and FailAfter count them.
 package fakevendor
 
 import (
@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/carlosframework/platform/internal/inference/wire"
 )
@@ -52,18 +53,31 @@ type Script struct {
 	RetryAfter string
 	// Param is a refusal body's error.param; "" sends null.
 	Param string
+	// Body is a refusal's whole body, in place of the one naming Canary.
+	Body []byte
 
 	// NonStream answers one chat.completion JSON body instead of a stream.
 	NonStream bool
-	// Chunks are the content deltas, one event each. Nil (with no
-	// ToolCall) is DefaultChunks(); an empty non-nil slice is no content.
+	// Reasoning are reasoning_content deltas before the content, one event
+	// each.
+	Reasoning []string
+	// Chunks are the content deltas, one event each. Nil (with no tool
+	// call) is DefaultChunks(); an empty non-nil slice is no content.
 	Chunks []string
 	// ToolCall is one tool-call event after the chunks.
 	ToolCall *wire.ToolCall
+	// ToolCalls are tool calls as providers stream them, after ToolCall:
+	// an event with the id and name, then the arguments over several.
+	ToolCalls []wire.ToolCall
 	// Usage nil is DefaultUsage() unless OmitUsage. A stream carries it in
 	// a usage-only chunk before [DONE].
 	Usage     *wire.Usage
 	OmitUsage bool
+
+	// FirstByteDelay waits before the status line, and ChunkDelay between
+	// one numbered event and the next. A wait ends when the client goes
+	// away, and the script is then abandoned.
+	FirstByteDelay, ChunkDelay time.Duration
 
 	// FailAfter N > 0 aborts the connection after event N: the client sees
 	// N events, then io.ErrUnexpectedEOF (no finish, usage or [DONE]). For
@@ -85,17 +99,23 @@ type Script struct {
 	ErrorEvent bool
 }
 
-// events is how many numbered events the script's stream has.
+// events is how many numbered events the script's stream has, counted
+// without writing any.
 func (s Script) events() int {
-	n := len(s.chunks())
+	n := len(s.Reasoning) + len(s.chunks())
 	if s.ToolCall != nil {
 		n++
+	}
+	for _, tc := range s.ToolCalls {
+		n += 1 + len(pieces(tc.Arguments))
 	}
 	return n
 }
 
+func (s Script) callsTools() bool { return s.ToolCall != nil || len(s.ToolCalls) > 0 }
+
 func (s Script) chunks() []string {
-	if s.Chunks == nil && s.ToolCall == nil {
+	if s.Chunks == nil && !s.callsTools() {
 		return DefaultChunks()
 	}
 	return s.Chunks
@@ -191,6 +211,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if gated && s.Gate == BeforeHeaders && !h.hold(r, s, id) {
 		return
 	}
+	if !wait(r, s.FirstByteDelay) {
+		return
+	}
 	w.Header().Set("X-Request-Id", id)
 	model := modelOf(body)
 	var ok bool
@@ -226,6 +249,21 @@ func (h *Handler) hold(r *http.Request, s Script, id string) bool {
 	}
 }
 
+// wait is d, or false if the client went away first.
+func wait(r *http.Request, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
+
 func (h *Handler) done(r *http.Request, id string) {
 	if h.Done != nil {
 		h.Done(r, id)
@@ -254,6 +292,9 @@ func writeRefusal(w http.ResponseWriter, s Script) bool {
 	b, _ := json.Marshal(map[string]any{"error": map[string]any{
 		"message": "scripted refusal " + Canary, "type": "invalid_request_error", "param": param, "code": nil,
 	}})
+	if s.Body != nil {
+		b = s.Body
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(s.Status)
 	_, err := w.Write(b)
@@ -304,15 +345,26 @@ func (h *Handler) writeStream(w http.ResponseWriter, r *http.Request, s Script, 
 	if rc.Flush() != nil {
 		return false
 	}
+	sent := 0
 	send := func(data []byte) bool {
+		sent++
 		_, err := fmt.Fprintf(w, "data: %s\n\n", data)
 		return err == nil && rc.Flush() == nil
 	}
-	for i, ev := range bodyEvents(s, model, id) {
-		if !send(ev) {
+	// paced is send after ChunkDelay, unless nothing has been sent: the
+	// gap between chunks, and before the finish chunk.
+	paced := func(data []byte) bool {
+		if sent > 0 && !wait(r, s.ChunkDelay) {
 			return false
 		}
-		n := i + 1
+		return send(data)
+	}
+	// Each event is built as it is sent, so a long reply is never held
+	// whole, and nothing is built past a cut or a client that left.
+	ok := eachEvent(s, model, id, func(n int, ev []byte) bool {
+		if !paced(ev) {
+			return false
+		}
 		if gated && s.Gate == n && !h.hold(r, s, id) {
 			return false
 		}
@@ -320,15 +372,19 @@ func (h *Handler) writeStream(w http.ResponseWriter, r *http.Request, s Script, 
 			h.done(r, id)
 			panic(http.ErrAbortHandler)
 		}
+		return true
+	})
+	if !ok {
+		return false
 	}
 	if s.ErrorEvent {
 		return send(errorObject())
 	}
 	finish := "stop"
-	if s.ToolCall != nil {
+	if s.callsTools() {
 		finish = "tool_calls"
 	}
-	if !send(chunk(model, id, map[string]any{}, finish)) {
+	if !paced(chunk(model, id, map[string]any{}, finish)) {
 		return false
 	}
 	if u := usage(s); u != nil {
@@ -364,28 +420,56 @@ func chunk(model, id string, delta any, finish string) []byte {
 	return b
 }
 
-// bodyEvents are the numbered events: the content chunks, then the tool
-// call.
-func bodyEvents(s Script, model, id string) [][]byte {
-	var out [][]byte
-	for i, c := range s.chunks() {
-		delta := map[string]any{"content": c}
-		if i == 0 {
+// eachEvent calls fn with each numbered event in turn, from 1: the
+// reasoning, the content chunks, then the tool calls, the first naming the
+// assistant role. It stops, false, as soon as fn returns false.
+func eachEvent(s Script, model, id string, fn func(n int, ev []byte) bool) bool {
+	n := 0
+	emit := func(delta map[string]any) bool {
+		if n == 0 {
 			delta["role"] = "assistant"
 		}
-		out = append(out, chunk(model, id, delta, ""))
+		n++
+		return fn(n, chunk(model, id, delta, ""))
 	}
+	for _, c := range s.Reasoning {
+		if !emit(map[string]any{"reasoning_content": c}) {
+			return false
+		}
+	}
+	for _, c := range s.chunks() {
+		if !emit(map[string]any{"content": c}) {
+			return false
+		}
+	}
+	call := func(v map[string]any) bool { return emit(map[string]any{"tool_calls": []any{v}}) }
+	index := 0
 	if tc := s.ToolCall; tc != nil {
-		delta := map[string]any{"tool_calls": []any{map[string]any{
-			"index": 0, "id": tc.ID, "type": "function",
-			"function": map[string]any{"name": tc.Name, "arguments": tc.Arguments},
-		}}}
-		if len(out) == 0 {
-			delta["role"] = "assistant"
+		if !call(toolCall(index, *tc, tc.Arguments)) {
+			return false
 		}
-		out = append(out, chunk(model, id, delta, ""))
+		index++
 	}
-	return out
+	for _, tc := range s.ToolCalls {
+		if !call(toolCall(index, tc, "")) {
+			return false
+		}
+		for _, p := range pieces(tc.Arguments) {
+			if !call(map[string]any{"index": index, "function": map[string]any{"arguments": p}}) {
+				return false
+			}
+		}
+		index++
+	}
+	return true
+}
+
+// toolCall is a tool call's first delta, carrying args.
+func toolCall(index int, tc wire.ToolCall, args string) map[string]any {
+	return map[string]any{
+		"index": index, "id": tc.ID, "type": "function",
+		"function": map[string]any{"name": tc.Name, "arguments": args},
+	}
 }
 
 type usageBody struct {
@@ -419,13 +503,24 @@ func completion(s Script, model, id string) []byte {
 	if cs := s.chunks(); len(cs) > 0 {
 		msg["content"] = strings.Join(cs, "")
 	}
+	if len(s.Reasoning) > 0 {
+		msg["reasoning_content"] = strings.Join(s.Reasoning, "")
+	}
 	finish := "stop"
-	if tc := s.ToolCall; tc != nil {
+	if s.callsTools() {
 		finish = "tool_calls"
-		msg["tool_calls"] = []any{map[string]any{
-			"id": tc.ID, "type": "function",
-			"function": map[string]any{"name": tc.Name, "arguments": tc.Arguments},
-		}}
+		calls := s.ToolCalls
+		if s.ToolCall != nil {
+			calls = append([]wire.ToolCall{*s.ToolCall}, calls...)
+		}
+		var out []any
+		for _, tc := range calls {
+			out = append(out, map[string]any{
+				"id": tc.ID, "type": "function",
+				"function": map[string]any{"name": tc.Name, "arguments": tc.Arguments},
+			})
+		}
+		msg["tool_calls"] = out
 	}
 	body := map[string]any{
 		"id": "chatcmpl-" + id, "object": "chat.completion", "created": 0, "model": model,

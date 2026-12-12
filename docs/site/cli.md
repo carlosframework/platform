@@ -3013,6 +3013,62 @@ Then point an alias at it with `-vendor fake`. The command refuses any
 address that is not a loopback IP, such as `0.0.0.0` or a hostname. Do not
 run it on a production box.
 
+To test an agent that uses tools, give the command a file of scripts:
+
+```sh
+carlos inference fake-vendor -listen 127.0.0.1:9911 -script scripts.json
+```
+
+```json
+{"scripts": [
+  {"name": "edit-one-file", "replies": [
+    {"tool_calls": [{"id": "call_1", "name": "edit",
+                     "arguments": {"path": "greet.txt", "edits": [{"oldText": "teh", "newText": "the"}]}}],
+     "usage": {"prompt_tokens": 1200, "cached_tokens": 1000, "completion_tokens": 30, "reasoning_tokens": 10}},
+    {"tool_calls": [{"id": "call_2", "name": "bash", "arguments": {"command": "cat greet.txt"}}]},
+    {"text": "Fixed the typo in greet.txt."}]},
+  {"name": "busy", "replies": [{"status": 429, "body": {"error": {"message": "Slow down."}}}]},
+  {"name": "cut-off", "replies": [{"text": "This reply stops here.", "fail_after": 1}]},
+  {"name": "silent", "replies": [{"text": "Sorry for the wait.", "first_byte_delay": "90s"}]}
+]}
+```
+
+A request uses a script when its first user message contains the script's
+name in a marker, such as `[fake-script:edit-one-file]`. Without a marker,
+or with a name the file does not have, it gets the usual short reply.
+
+The first request gets the script's first reply. Once the results of that
+reply's tool calls come back, the next request gets the second reply, and so
+on. A new user message starts the script again. The fake provider keeps no
+state: a retried request gets the same reply, and tasks running at the same
+time do not affect each other.
+
+A reply has one of these:
+
+- `text`: the answer. It ends the script.
+- `tool_calls`: one or more calls, each with an `id` that is unique in the
+  script, a `name`, and `arguments` as a JSON object.
+- `status`: an HTTP refusal from 400 to 599, with an optional JSON `body`. It
+  ends the script.
+
+A reply can also have:
+
+- `reasoning`: reasoning text sent before the answer or the calls.
+- `usage`: the token counts to report. Without it, the reply reports the
+  usual ones. `"no_usage": true` reports none.
+- `first_byte_delay`: how long to wait before answering, such as `90s`.
+- `chunk_delay`: how long to wait between chunks. Text, reasoning and
+  arguments are sent in chunks of up to 16 characters, and in at least two.
+- `fail_after`: drop the connection after this many chunks. It ends the
+  script.
+
+For a request that does not stream, the fake writes one JSON body.
+`chunk_delay` does not apply, and `fail_after` writes only that many bytes
+of it before dropping the connection.
+
+The command checks the file when it starts, and stops with the reason if
+anything in it is wrong. To change a script, restart the command.
+
 ### carlos email
 
 Tenant email sending. `carlos email enable` is the whole path in one

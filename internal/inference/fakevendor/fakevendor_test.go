@@ -75,13 +75,19 @@ func TestCheckListen(t *testing.T) {
 // the API root and a stop that waits for Serve's result.
 func serve(t *testing.T) (string, func() error) {
 	t.Helper()
+	return serveScripts(t, nil)
+}
+
+// serveScripts is serve with scripts.
+func serveScripts(t *testing.T, scripts *fakevendor.Scripts) (string, func() error) {
+	t.Helper()
 	ln, err := fakevendor.Listen("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- fakevendor.Serve(ctx, ln) }()
+	go func() { done <- fakevendor.Serve(ctx, ln, scripts) }()
 	stopped := false
 	stop := func() error {
 		cancel()
