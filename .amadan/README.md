@@ -106,6 +106,42 @@ To add a check, put its script in `checks/` and its name in
 `20-checks@10`'s list, and rename the step to the new count: its fence
 fails a count that does not match the list.
 
+### Some checks run on `main` only
+
+`race`, `staticcheck` and `govulncheck` (`main_only` in `20-checks@10`)
+run on the default branch and are skipped on every other branch (Paul,
+2026-12-12). A skipped check's shard prints a line saying so and passes;
+the rest of its chain still runs. So a branch run is the gate plus
+`cross`, `minio-contract`, `gitleaks`, `code-health` and
+`code-health-record`, and every merge still gets all of them, because
+each merge to `main` is a new commit with a run of its own.
+
+The reason is cost. `race` was the checks step's long pole at about
+620 s and the analyzer chain took about 545 s, while everything else
+finished in two minutes or less; platform runs about 70 hosted jobs a
+day. On the branch that made the change, the checks step took 160 s
+instead of about 620. The price is that a race, a staticcheck finding
+or a new advisory turns `main` red after the merge instead of the
+branch before it, so read `main`'s run after you merge. `govulncheck`
+lost least: it turns red when vuln.go.dev publishes an advisory,
+whatever the branch changed.
+
+`code-health` stays on branches. The ratchet exists to stop a new
+offence before it lands, and on its own it took 160 s, against 113 s
+for `minio-contract`, the next longest: it adds under a minute.
+
+To run them on a branch anyway, before a merge you would rather not
+find out about afterwards, put a line `CI-Checks: all` in the tip
+commit's message. Every check also runs when amadan leaves
+`AMADAN_BRANCH` or `AMADAN_DEFAULT_BRANCH` unset.
+
+The skip lives in `20-checks@10` rather than in a separate pipeline
+(`.amadan/<name>.d` with `push main` in `<name>.on`): a pipeline's
+verdict is not `main`'s CI status, so a race would leave `main`'s dot
+green; it would build everything again on a second machine; and amadan
+registers a new pipeline only from `main`'s own run, so it could not be
+tried on a branch before it lands.
+
 ## `govulncheck`: what turns it red
 
 govulncheck sorts each known vulnerability by how close the code gets to

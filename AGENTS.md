@@ -278,7 +278,10 @@ anything.
   `amadan ci status carlos/platform -branch <branch>` (exit 0 pass, 1
   fail, 2 pending, 3 no status yet) before calling it green.
 - **After a merge, read `main`'s run too.** Each branch was green against
-  the base it was cut from, not against what landed beside it. A red
+  the base it was cut from, not against what landed beside it. And
+  `race`, `staticcheck` and `govulncheck` run only on `main` (since
+  2026-12-12; `.amadan/README.md` says why and how to run them on a
+  branch), so `main`'s run is the first to show their findings. A red
   `main` is worth knowing about the same day. On 2026-08-31, when merges
   still happened on GitHub, amadan's `main` was 86 commits and three days
   behind, and the gate had not run on `main` once in that window; landing

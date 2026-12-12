@@ -42,8 +42,10 @@
 #
 # WEIGHTS. GATE_WEIGHTS=1 runs the split packages' shards with -json
 # and, instead of their logs, prints a fresh test-weights.tsv measured on
-# whatever machine ran it. Set it in .amadan/ci.d/10-gate for one push to
-# measure on CI itself, copy the printed file in, and unset it again. It
+# whatever machine ran it (gzipped and base64-encoded, so that it fits in
+# the tail of the log CI keeps; the line before it says how to decode
+# it). Set it in .amadan/ci.d/10-gate for one push to measure on CI
+# itself, copy the printed file in, and unset it again. It
 # still gates (exit status and the fence are unchanged), but a passing
 # shard's log is not printed and a failing one shows, decoded, the output
 # of the tests that failed and of the package (a panic or a timeout). A red run prints no weights: a shard that died
@@ -461,8 +463,19 @@ if [ -n "$shard_json" ] && [ -n "$failed" ]; then
 elif [ -n "$shard_json" ] && [ -n "$shard_logs" ]; then
 	# shellcheck disable=SC2086 # one file per split shard, on purpose
 	.amadan/test-weights.sh $shard_logs
-	echo "=== test-weights.tsv measured on this run"
-	cat .amadan/test-weights.tsv
+	# CI keeps only the last 333 KB or so of a step's log, and the file
+	# outgrew that: printed plain, its head scrolled away (2026-12-10).
+	# So it goes out compressed, about a tenth of the size, where gzip and
+	# base64 are there to do it.
+	if command -v gzip >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1; then
+		echo "=== test-weights.tsv measured on this run, gzipped and base64:"
+		echo "=== the lines up to '=== end' are: base64 -d | gunzip >.amadan/test-weights.tsv"
+		gzip -9c .amadan/test-weights.tsv >"$out/weights.gz"
+		base64 "$out/weights.gz"
+	else
+		echo "=== test-weights.tsv measured on this run"
+		cat .amadan/test-weights.tsv
+	fi
 	echo "=== end test-weights.tsv"
 fi
 

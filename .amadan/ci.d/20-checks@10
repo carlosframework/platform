@@ -35,12 +35,43 @@
 # side by side with them, off the critical path, each with GOMAXPROCS=6.
 # A chain runs every check whatever an earlier one says, and its shard
 # fails if any of them fails.
+#
+# MAIN ONLY. The checks in main_only run on the default branch and are
+# skipped on every other branch (Paul, 2026-12-12). They are the expensive
+# ones: race is the step's long pole (about 620 s, 55 GB at peak) and the
+# analyzer chain takes about 545 s, while the rest finish in two minutes
+# or less. code-health stays on branches: the ratchet is there to stop an
+# offence before it lands, and alone it takes about 160 s.
+# platform runs about 70 hosted jobs a day and every merge gets a run of
+# its own on main, so a branch run that stops at the cheap checks halves
+# what it costs, and the expensive ones still run once per change, on
+# main's run after the merge. The price is that a race, a staticcheck
+# finding or a new vulnerability shows up on main rather than on the
+# branch: read main's run after a merge (AGENTS.md says so anyway).
+# govulncheck was the least useful on a branch in any case: it turns red
+# when vuln.go.dev publishes an advisory, whatever the branch changed.
+#
+# A skipped check prints a line saying so and why, and its shard passes;
+# the others in its chain still run. The decision is made here, in one
+# place, so `make race` and the rest behave as they always did.
+# Every check runs when either branch name is unknown (amadan leaves
+# AMADAN_BRANCH or AMADAN_DEFAULT_BRANCH unset then), or when the tip
+# commit's message has a "CI-Checks: all" line, for a branch whose author
+# wants race or the analyzers before the merge rather than after.
+#
+# A main-only pipeline (.amadan/<name>.d with "push main" in <name>.on)
+# was the alternative, and is not used: its verdict is not main's CI
+# status, so a race on main would leave main's dot green; it would build
+# everything again on a second machine; and amadan only registers a new
+# pipeline from main's own run, so nothing of it could be tried on a branch
+# before it lands.
 set -eu
 
 shard=${AMADAN_SHARD:?this step must be run by amadan CI, which sets AMADAN_SHARD}
 shards=${AMADAN_SHARD_COUNT:?this step must be run by amadan CI, which sets AMADAN_SHARD_COUNT}
 
 checks="race staticcheck+code-health+govulncheck cross:0 cross:1 cross:2 cross:3 cross:4 minio-contract gitleaks code-health-record"
+main_only="race staticcheck govulncheck"
 
 # The fences. The shard count in this file's name must be the number of
 # checks above: with fewer shards a check silently stops running and CI
@@ -78,6 +109,14 @@ if [ "$listed" != "$present" ]; then
 	echo "add a new check's name to the list (and rename this step to the new count)"
 	exit 1
 fi
+# A main-only name that is not a check would skip nothing, and the check it
+# was meant to name would run on every branch without anyone noticing.
+for one in $main_only; do
+	if ! echo "$listed" | grep -qx "$one"; then
+		echo "main_only names '$one', which is not a check in the list"
+		exit 1
+	fi
+done
 
 # Each cross target's index is its position among the cross entries, and
 # the :N in the list must say so, so a duplicated or skipped index cannot
@@ -97,6 +136,34 @@ done
 
 eval "check=\${$((shard + 1))}"
 echo "=== $check (shard $shard of $shards) ==="
+
+# MAIN ONLY (see the header): on a branch, drop the main-only checks from
+# this shard's entry and say so. An entry left empty passes.
+branch=${AMADAN_BRANCH:-}
+default=${AMADAN_DEFAULT_BRANCH:-}
+if [ -n "$branch" ] && [ -n "$default" ] && [ "$branch" != "$default" ]; then
+	if git log -1 --format=%B 2>/dev/null | grep -Eqi '^CI-Checks:[[:space:]]*all[[:space:]]*$'; then
+		echo "=== branch '$branch': the tip commit says 'CI-Checks: all', so the main-only checks ($main_only) run too"
+	else
+		kept=""
+		for one in $(echo "$check" | tr + ' '); do
+			case " $main_only " in
+			*" $one "*)
+				echo "=== $one: skipped on branch '$branch'. It runs only on $default, after the merge, to halve what a branch run costs;"
+				echo "    its findings show up on $default's run. A tip commit with a 'CI-Checks: all' line runs it here too."
+				;;
+			*) kept="${kept:+$kept+}$one" ;;
+			esac
+		done
+		if [ -z "$kept" ]; then
+			exit 0
+		fi
+		check=$kept
+	fi
+elif [ -z "$branch" ] || [ -z "$default" ]; then
+	echo "=== branch '${branch:-?}', default branch '${default:-?}': not both known, so the main-only checks ($main_only) run too"
+fi
+
 case $check in
 cross:*)
 	AMADAN_SHARD=${check#cross:}
@@ -140,6 +207,12 @@ race)
 	exit "$status"
 	;;
 *)
-	exec ".amadan/checks/$check"
+	# Timed like a chain's checks, so every shard's log says how long its
+	# check took.
+	began=$(date +%s)
+	status=0
+	".amadan/checks/$check" || status=$?
+	echo "=== $check: $(($(date +%s) - began)) s"
+	exit "$status"
 	;;
 esac
