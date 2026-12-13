@@ -386,4 +386,5 @@ plan14-root-reads-fleet-maintenance-1900.tsv	599e0cf351a97bbd0a894c5af709f17de94
 plan14-root-reads-egress-dns-1732.tsv	649b7038cf3405ce7bc34d9717385aff30baaeb1fc13852677c0999c9ef80d34
 plan14-root-reads-plain-backup-1663-t1.tsv	bfbba65b718d3d83f78c90934b047fd1128575bb1d037a23b53904c36fc1791c
 plan14-root-reads-plain-backup-1663-t4.tsv	1b2101992e1886732b8df16af59319474b48bbc8ba9f45b5986f691a9e20dd9e
-plan14-root-reads-litestream-cleanup-1896.tsv	1b2101992e1886732b8df16af59319474b48bbc8ba9f45b5986f691a9e20dd9e
+plan14-root-reads-plain-backup-1663-t5.tsv	22798b936e9f7b9b641dd415b4a2d7d9d00c87a0e28f14a05c9ccb58c33371f3
+plan14-root-reads-litestream-cleanup-1896.tsv	22798b936e9f7b9b641dd415b4a2d7d9d00c87a0e28f14a05c9ccb58c33371f3

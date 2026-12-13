@@ -577,7 +577,9 @@ reads `off` in the published record and in the fleet row.
 
     Each gives an error naming the check, and no write.
   - `TestPlainVerifyWrites`: one write of `VerdictKey(bucket)` with
-    `ExpiresAt = now+35d`, plus the change-index bump.
+    `ExpiresAt = now+35d`, plus the change-index bump. The command prints
+    the written object's key and version id, which Task 14's verdict gate
+    compares.
   - `TestPlainVerifyWriteRefusedIsError`: the double answers 403 on the
     verdict PUT. The command fails, saying the identity isn't an
     operator.
@@ -969,10 +971,13 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
   - **The day-25 escalation, the break-glass (astra plan R2 P2, spec
     §4.5).**
     1. Exit 3 posts to the deployment's operator alert channel.
-    2. The operator opens a reviewed tofu change that lifts
-       `PlainCopiesAreNeverDeleted` for `plain/r7/hosts/<host>/` only.
-    3. After review and apply, the operator deletes every version under
-       that prefix and reruns the check to exit 0.
+    2. The operator opens a reviewed tofu change that exempts one
+       temporary role from `PlainCopiesAreNeverDeleted`. The role's own
+       policy allows listing the bucket's versions, and deleting them
+       under `plain/r7/hosts/<host>/` only. (A deny on `plain/*` can't
+       leave out one host's prefix.)
+    3. After review and apply, the operator takes that role, deletes every
+       version under that prefix and reruns the check to exit 0.
     4. The operator reverts the change, and records each step on the
        request.
   - **While deletions are handled by hand:** each request gets a daily
@@ -989,10 +994,63 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
 Each deployment's evidence is recorded at that deployment's gate entry
 on #1663.
 
-- [ ] **Step 1:** Release and roll Tasks 0-13, dev first. Every slice-1
+**The verdict gate (Paul, 2026-12-13, after astra Task 5 R1 and R2).**
+Only an operator may establish a verdict. A policy change takes time to
+reach every S3 front end, so a listing straight after the apply proves
+nothing on its own. Run this gate right before **every**
+`CARLOS_PLAIN_COPIES=on` (Step 4.3 and Step 7), and record it:
+
+1. At least 24 hours after Step 1's apply, on one box for **each** box
+   role of the deployment, as `carlos`, a PUT to
+   `control/plain-verdicts/_gate-<unix>.json` gets AccessDenied. If any
+   succeeds, stop, delete every version of the object as an operator, and
+   start again a day later.
+2. **After** that refusal, run `plain-verify` for each bucket being
+   switched on, and keep the key and version id it prints.
+3. List every version and delete marker under `control/plain-verdicts/`.
+   Each one's key and version id must be a pair that a recorded
+   `plain-verify` run printed, for a bucket on Step 1's list. Anything else
+   blocks switch-on until an operator knows who wrote it and has deleted
+   every version of it. Then run this gate again from 1.
+4. On each box being switched on, `<data>/monitor/plain-verdict.json`
+   equals the record from 2. A box that differs gets its agent restarted
+   through the normal roll, not bare, and is checked again.
+
+Any miss leaves the switch off. The monthly renewal (Step 10) repeats 3.
+
+**What this does not prove (astra Task 5 R3 P1).** AWS gives no time by
+which a bucket policy is in force everywhere, so no check can show that
+the last write allowed under the old policy has landed. The day's wait
+makes that remote, and it is accepted: it takes a box credential already
+stolen before the apply, and what it gains is copies going to a bucket
+that operators had not verified.
+
+- [ ] **Step 1: The bucket policy, before any box reads a verdict.** A
+  box role can write the whole deployment bucket until the policy is
+  applied, so a verdict from before then proves nothing. Check every
+  caller of `deployment-buckets` for `data_noncurrent_days > 7`,
+  including carloku's pin. Before each first apply:
+  - `aws s3api get-bucket-policy` on the data bucket answers
+    `NoSuchBucketPolicy`, and the calling root has no
+    `aws_s3_bucket_policy` for it: the module's policy replaces whatever
+    is there;
+  - the caller sets `operator_role_arns`, without which nobody can write
+    a verdict.
+
+  On dev only, before the apply, plant a verdict from a box role for a
+  data bucket that is not on the bucket list below. The listing after the
+  apply must find it. Record that, and delete it as an operator.
+
+  Then apply, and after it:
+  - list `control/plain-verdicts/`, versions included. It must be empty.
+    Stop on anything there: find out who wrote it, and delete it as an
+    operator before going on. This catches old records early; the
+    verdict gate above is what switch-on relies on;
+  - write the **bucket list**: the data buckets this module makes. Any
+    other data bucket of the deployment gets no verdict and no copies in
+    slice 1 (spec §4.7), and is neither probed nor verified below.
+- [ ] **Step 2:** Release and roll Tasks 0-13, dev first. Every slice-1
   host shows `off`.
-- [ ] **Step 2:** Check every caller of `deployment-buckets` for
-  `data_noncurrent_days > 7`, including carloku's pin, then apply.
 - [ ] **Step 3:** Exclude `plain/` from every offsite copy, and keep the
   evidence string.
 - [ ] **Step 4: The canary (the gate).** Dev starts at the 2026-12-21
@@ -1002,8 +1060,8 @@ on #1663.
      assigned to it.
   2. Run `carlos ops plain-probe` on it, then `carlos ops plain-verify`
      for its bucket.
-  3. Set `CARLOS_PLAIN_COPIES=on` on **that box only**, and let one drill
-     upload.
+  3. Pass the verdict gate, then set `CARLOS_PLAIN_COPIES=on` on **that
+     box only**, and let one drill upload.
   4. Run `plain-delete-check --expect-some`, and record the version ids
      under all three prefixes.
   5. **Turn the canary's switch off right away.**
@@ -1021,11 +1079,13 @@ on #1663.
   version ids, the injected failure, the retry, the exit-0 run, and the
   days since `T`.
 - [ ] **Step 6:** Run `carlos ops plain-probe` on one general box per
-  data bucket, then `carlos ops plain-verify --bucket <name>
+  bucket on Step 1's list, then `carlos ops plain-verify --bucket <name>
   --offsite-excluded "<evidence>"`.
-- [ ] **Step 7:** Set `CARLOS_PLAIN_COPIES=on` on the general boxes.
+- [ ] **Step 7:** Pass the verdict gate, then set `CARLOS_PLAIN_COPIES=on`
+  on the general boxes.
 - [ ] **Step 8: Witness.** A test box set to `on` and pointed at a
-  second bucket with no verdict makes zero PUTs.
+  second bucket with no verdict makes zero PUTs. On dev that is
+  the bucket Step 1 planted a verdict for.
 - [ ] **Step 9:** After the next drill:
   - eligible hosts show `ok`;
   - pull one copy with `--plain` and seed an instance from it;
@@ -1034,7 +1094,8 @@ on #1663.
     outcome, and stored bytes;
   - record the `plain/` storage metric, for dev and flagship.
 - [ ] **Step 10 (astra plan R2 P2):** add the monthly renewal to the
-  release recipe. It runs `plain-probe` on a box for each bucket, **then**
+  release recipe. It runs `plain-probe` on a box for each bucket on Step 1's
+  list, **then**
   `plain-verify`, because verify refuses a probe older than 24 hours.
 
 **Targets:** the dev canary starts 2026-12-21. Dev switches on about
