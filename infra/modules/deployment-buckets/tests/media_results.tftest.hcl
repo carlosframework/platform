@@ -89,13 +89,13 @@ run "the_existing_rules_are_unchanged" {
     error_message = "the db-reads/ delete-marker rule must stay as it was"
   }
 
-  # The data bucket's configuration is its own resource and keeps its one
-  # rule.
+  # The data bucket's configuration is its own resource and holds its own
+  # two rules (data_lifecycle.tftest.hcl).
   assert {
     condition = (
-      length(aws_s3_bucket_lifecycle_configuration.data.rule) == 1 &&
-      one(aws_s3_bucket_lifecycle_configuration.data.rule).id == "expire-noncurrent"
+      length(aws_s3_bucket_lifecycle_configuration.data.rule) == 2 &&
+      toset([for r in aws_s3_bucket_lifecycle_configuration.data.rule : r.id]) == toset(["expire-noncurrent", "expire-plain-r7"])
     )
-    error_message = "the data bucket's lifecycle must stay as it was"
+    error_message = "the data bucket's lifecycle holds exactly the noncurrent rule and the plain copies rule"
   }
 }

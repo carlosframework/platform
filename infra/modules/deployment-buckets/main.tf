@@ -174,8 +174,16 @@ resource "aws_s3_bucket_versioning" "data" {
 # version forever: on 2026-10-24 one flagship data bucket held 14.5 GB of
 # current objects and was billed for 1,657 GB. A noncurrent version expires
 # data_noncurrent_days after it is replaced (7 by default, the restore
-# window), delete markers with nothing behind them go, and abandoned
-# multipart uploads go after 7 days. Current objects never expire.
+# window, and at most), delete markers with nothing behind them go, and
+# abandoned multipart uploads go after 7 days.
+#
+# Daily plain copies (plain-backup spec 2026-12-12 §4.7): a current object
+# under plain/r7/ expires 7 days after it is written, and is a noncurrent
+# version like any other from then. These two rules are what deletes a copy,
+# and nothing else can (PlainCopiesAreNeverDeleted below): a bucket policy
+# does not bind lifecycle. No other current object in this bucket expires.
+# The rule has no switch, because taking it away would keep the copies
+# already there for good.
 resource "aws_s3_bucket_lifecycle_configuration" "data" {
   bucket = aws_s3_bucket.data.id
 
@@ -191,6 +199,17 @@ resource "aws_s3_bucket_lifecycle_configuration" "data" {
     }
     abort_incomplete_multipart_upload {
       days_after_initiation = 7
+    }
+  }
+
+  rule {
+    id     = "expire-plain-r7"
+    status = "Enabled"
+    filter {
+      prefix = "plain/r7/"
+    }
+    expiration {
+      days = 7
     }
   }
 
@@ -360,6 +379,67 @@ resource "aws_s3_bucket_policy" "deployment_box_records" {
             "aws:PrincipalArn" = length(local.seeds_floor_writers) > 0 ? local.seeds_floor_writers : ["arn:aws:iam::000000000000:role/nobody"]
           }
         }
+      },
+      # The verdict that a data bucket is fit for daily plain copies
+      # (plain-backup spec 2026-12-12 §4.4): boxes upload to a bucket only
+      # while its verdict says so, and every box role may write this whole
+      # bucket, so a box that could write one could pass its own bucket.
+      # Only an operator, running `carlos ops plain-verify`, writes or
+      # deletes them. With nobody named, the Deny covers everyone and no
+      # box uploads.
+      {
+        Sid       = "OnlyOperatorsWritePlainVerdicts"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/plain-verdicts/*"
+        Condition = {
+          ArnNotLike = {
+            "aws:PrincipalArn" = length(var.operator_role_arns) > 0 ? var.operator_role_arns : ["arn:aws:iam::000000000000:role/nobody"]
+          }
+        }
+      },
+    ]
+  })
+}
+
+# --- Daily plain copies (plain-backup spec 2026-12-12 §4.7) -----------------
+# The restore drill uploads a plain SQLite copy of each instance it passes
+# under plain/ in the data bucket. Every box role may write and delete this
+# whole bucket, so without these a bug or a stolen box credential could
+# replace or remove the copies kept for exactly that day. A copy is created
+# once and then only the lifecycle rules above remove it.
+#
+# This is the data bucket's whole policy. A bucket holds one, and this
+# resource replaces it: a statement for this bucket joins this list and
+# never gets a resource of its own, here or in the root that calls this
+# module. Every statement names plain/ and nothing wider: leases, replicas
+# and moves live in this bucket and are rewritten and deleted constantly.
+resource "aws_s3_bucket_policy" "data_plain" {
+  bucket     = aws_s3_bucket.data.id
+  depends_on = [aws_s3_bucket_public_access_block.data]
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # The qualifier leaves multipart preparation alone and still covers
+        # its completion, as on the box evidence above.
+        Sid       = "PlainCopiesAreCreateOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.data.arn}/plain/*"
+        Condition = {
+          Null = { "s3:if-none-match" = "true" }
+          Bool = { "s3:ObjectCreationOperation" = "true" }
+        }
+      },
+      {
+        Sid       = "PlainCopiesAreNeverDeleted"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = "${aws_s3_bucket.data.arn}/plain/*"
       },
     ]
   })

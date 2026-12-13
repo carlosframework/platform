@@ -9,7 +9,7 @@ variable "data_bucket_name" {
 }
 
 variable "operator_role_arns" {
-  description = "IAM role ARNs of human operators. Only these may write a box bind (control/boxes/*.bind.json) or the moves floor and its authorization (control/moves-protocol.json, control/moves-protocol-auth.json), and they may write the seeds floor. Empty means nobody can: the safe default until operators are named."
+  description = "IAM role ARNs of human operators. Only these may write a box bind (control/boxes/*.bind.json) or the moves floor and its authorization (control/moves-protocol.json, control/moves-protocol-auth.json) or a data bucket's verdict for daily plain copies (control/plain-verdicts/), and they may write the seeds floor. Empty means nobody can: the safe default until operators are named."
   type        = list(string)
   default     = []
 }
@@ -43,12 +43,12 @@ variable "seeds_floor_writer_role_arns" {
 }
 
 variable "data_noncurrent_days" {
-  description = "Days a replaced or deleted object in the data bucket is kept as a noncurrent version before it expires. Defaults to the 7-day restore window. Longer retention for a plan belongs in litestream's per-instance retention, not here."
+  description = "Days a replaced or deleted object in the data bucket is kept as a noncurrent version before it expires, from 1 to 7. Defaults to the 7-day restore window. A deleted instance's daily plain copies count on 7 at most. Longer retention for a plan belongs in litestream's per-instance retention, not here."
   type        = number
   default     = 7
 
   validation {
-    condition     = var.data_noncurrent_days >= 1 && floor(var.data_noncurrent_days) == var.data_noncurrent_days
-    error_message = "data_noncurrent_days must be a whole number of days, at least 1."
+    condition     = var.data_noncurrent_days >= 1 && var.data_noncurrent_days <= 7 && floor(var.data_noncurrent_days) == var.data_noncurrent_days
+    error_message = "data_noncurrent_days must be a whole number of days, from 1 to 7."
   }
 }

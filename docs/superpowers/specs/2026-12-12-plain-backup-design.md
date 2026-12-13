@@ -189,6 +189,14 @@ verdict uploads nothing and reports `bucket_unverified`. Verdicts are
 renewed by re-running step 2 at least monthly; the release recipe gains
 that line.
 
+**Before any switch-on (Paul, 2026-12-13).** The reader trusts the verdict
+it finds, and until the prefix's deny is in force any box role can write
+one. So each switch-on passes a gate first: a box's write to the prefix is
+seen refused, the verdicts are then written afresh, every version under
+the prefix is matched to an operator's run, and each box's local file is
+matched to it. The plan's Task 14 has the steps. Nothing in the reader
+checks who wrote a verdict.
+
 ### 4.5 Deletion, measured from the request (astra R3 P1.4)
 
 - **Instance delete request.** Retirement's first durable step makes the
@@ -206,16 +214,20 @@ Before vs after the final check:
 The last copy then becomes current-eligible within 8 days (7, rounded up
 to the next UTC midnight) and noncurrent-eligible within 7 more. S3
 counts noncurrent expiry from the delete marker it creates at the current
-expiry, so the total is 15 days 10 minutes from the request. S3 removes
-eligible objects asynchronously, and AWS advises against relying on
-lifecycle alone for a contractual deadline. So:
+expiry, so the nominal total is 15 days 10 minutes from the request. That
+is a schedule and not a bound: S3 acts on eligible objects
+asynchronously, and a late delete marker starts the second 7 days late
+too. AWS advises against relying on lifecycle alone for a contractual
+deadline. So:
 
 - **Inventory.** The DPA's `backup_inventory` row gains the
   `plain/r7/hosts/<host>/` prefix. Its operator action can't delete there
   (R4); it lists every version under the prefix and marks the row `done`
   only when none remain. Rows still holding plain versions 25 days after
   the request alert operators. The break-glass is a reviewed tofu change
-  that lifts the deny for that prefix.
+  that exempts one temporary role from `PlainCopiesAreNeverDeleted`. That
+  role may only list the bucket and delete versions under that host's
+  prefix, and goes when the change is reverted.
 - **Hold.** A deployment doesn't switch on until the DPA's on-request
   measurement (DPA spec `:720-726`), rerun with plain copies, shows
   verified removal within 30 days of the request.
@@ -253,8 +265,10 @@ identity and `since` must equal the admitted record's.
 
 - **Lifecycle.** `deployment-buckets` gains a rule expiring current
   objects under `plain/r7/` after 7 days, and a precondition that
-  `data_noncurrent_days` is at most 7. Buckets under `region-remote-host`
-  get no verdict until that module carries the same rule.
+  `data_noncurrent_days` is at most 7. Buckets under `region-remote-host`,
+  and region data buckets written by hand in a deployment's own root, get
+  no verdict until they carry the same rule and denies. Their instances
+  get no copies.
 - **Immutability (R4).** Two denies on `plain/*` for every principal:
   - `PutObject` without `If-None-Match` where `s3:ObjectCreationOperation`
     is true;
