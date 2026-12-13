@@ -116,28 +116,10 @@ func (s *Server) replicaNext(rec provision.Record, v fleetView, n int) (replicas
 		return replicas.Assignment{}, err
 	}
 	// A box in maintenance (#1900): its copy is retired with no replacement
-	// elsewhere, one copy of an app at a time, and a record it took a copy
-	// from gets one back on that box only (maintenanceCandidates).
+	// elsewhere, one copy of an app at a time, never below the floor
+	// placeWithMaintenance enforces.
 	mp := maintenancePlacementFor(rec, current, v, n, candidates)
-	for i := range candidates {
-		if mp.pin != "" && candidates[i].Label == mp.pin {
-			candidates[i].Eligible = true
-		}
-		if mp.restrict && !slices.Contains(mp.allowed, candidates[i].Label) {
-			candidates[i].Eligible = false
-		}
-	}
-	if mp.release && v.MaintenanceReleased != nil {
-		v.MaintenanceReleased[replicaRecordKey(rec)] = true
-	}
-	place := current
-	if mp.capDesired > 0 && mp.capDesired < place.Desired {
-		place.Desired = mp.capDesired
-	}
-	next, err := replicas.Place(place, candidates)
-	if err == nil {
-		next.Desired = current.Desired
-	}
+	next, err := placeWithMaintenance(current, candidates, mp)
 	if err != nil {
 		return next, err
 	}
@@ -343,16 +325,7 @@ func (s *Server) applyReplicaAction(ctx context.Context, rec provision.Record, v
 			m.Owed = got.Owed
 			log.Printf("console: fleet maintenance %s/%s: stopping the copy of %s there", fleet, m.Label, rec.Host)
 		}
-		out, err := provision.SetRecordReplicaAssignment(ctx, s.cfg.Releases, id, want, action.next)
-		if err == nil && m != nil && m.Phase == maintenanceEnding && m.owes(key) && action.next.Contains(m.Label) {
-			if got, derr := s.store.dropFleetMaintenanceOwed(ctx, fleet, m.Label, key); derr != nil {
-				log.Printf("console: fleet maintenance %s/%s: %s is back; save owed copies: %v", fleet, m.Label, rec.Host, derr)
-			} else {
-				m.Owed = got.Owed
-			}
-			log.Printf("console: fleet maintenance %s/%s: the copy of %s is back there", fleet, m.Label, rec.Host)
-		}
-		return out, err
+		return provision.SetRecordReplicaAssignment(ctx, s.cfg.Releases, id, want, action.next)
 	default:
 		return nil, replicas.ErrInvalid
 	}
@@ -448,23 +421,8 @@ func (s *Server) reconcileReplicaFleet(ctx context.Context, fleet string, v flee
 	if err != nil {
 		return fmt.Errorf("fleet maintenance: %w", err)
 	}
-	v.Maintenance, v.CopyHealthy, v.MaintenanceReleased = m, nil, map[string]bool{}
+	v.Maintenance, v.CopyHealthy = m, nil
 	s.maintenanceCopyHealth(ctx, &v)
-	defer func() {
-		// Owed records the box cannot take back are not owed any more.
-		if m == nil || len(v.MaintenanceReleased) == 0 {
-			return
-		}
-		var keys []string
-		for key := range v.MaintenanceReleased {
-			keys = append(keys, key)
-		}
-		if _, err := s.store.dropFleetMaintenanceOwed(ctx, fleet, m.Label, keys...); err != nil {
-			log.Printf("console: fleet maintenance %s/%s: release owed copies: %v", fleet, m.Label, err)
-		} else {
-			log.Printf("console: fleet maintenance %s/%s: the box cannot take back %v; placed as usual", fleet, m.Label, keys)
-		}
-	}()
 	value, _ := s.replicaPlacements.LoadOrStore(fleet, &replicaPlacementCache{records: map[string]replicaPlacementObservation{}, apps: map[AppRef]int{}})
 	cache := value.(*replicaPlacementCache)
 	apps := make([]AppRef, 0, len(v.ReplicaApps))

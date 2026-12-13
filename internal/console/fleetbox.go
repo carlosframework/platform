@@ -76,9 +76,6 @@ type fleetView struct {
 	// record key, box, whether that copy serves (maintenanceCopyHealth).
 	Maintenance *fleetMaintenance
 	CopyHealthy map[string]map[string]bool
-	// MaintenanceReleased collects, during one placement pass, the owed
-	// records the box in maintenance cannot take back.
-	MaintenanceReleased map[string]bool
 }
 
 // fleetBoxView is one active box of the fleet (registry status "active"),

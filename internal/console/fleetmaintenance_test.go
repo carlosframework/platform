@@ -116,8 +116,9 @@ func showMaintenance(t *testing.T, fx *consoleFixture, token, label string) *mai
 // end: the start retires the box's copy of each record with no replacement
 // on the spare, owes it, and keeps the box active and draining; a re-run
 // is "already"; another box is refused; the end is refused while the box
-// is silent, then refills each record on that box, clears the drain and
-// drops the row.
+// is silent, then clears the drain, drops the row and hands each record to
+// ordinary placement, which refills it at its count (here the spare and the
+// returned box are both free, so placement spreads them by load).
 func TestMaintenanceRunsCopiesShortAndPutsThemBack(t *testing.T) {
 	fx, token, reg := replicaPlacementWorld(t)
 	relabelPass(t, fx)
@@ -190,7 +191,10 @@ func TestMaintenanceRunsCopiesShortAndPutsThemBack(t *testing.T) {
 		t.Fatalf("end = %d %q %v", code, msg, out)
 	}
 	for _, h := range hosts {
-		wantReplicaBoxes(t, fx, h, []string{"pi-1", "pi-2"}, nil)
+		a := shopRec(t, fx, h).ReplicaAssignment
+		if a == nil || len(a.Boxes) != 2 || !a.Contains("pi-1") || len(a.Retiring) != 0 {
+			t.Fatalf("%s after end: %+v; want two copies, one on pi-1", h, a)
+		}
 	}
 	if m := maintenanceRow(t, fx); m != nil {
 		t.Fatalf("row after end: %+v", m)
@@ -533,5 +537,53 @@ func TestMaintenanceEndRefusedOnAPausedFleet(t *testing.T) {
 	code, msg, _ := maintenancePost(t, fx, token, "pi-1", "end")
 	if code != http.StatusConflict || msg != (&fleetPausedError{fleet: "pi", box: "pi-3", rel: "v0.0.1"}).Error() {
 		t.Fatalf("end on a paused fleet = %d %q", code, msg)
+	}
+}
+
+// TestMaintenanceOwedSingleCopyIsNotPinnedToALostBox (Fable round 2,
+// P2-B): an owed record lowered to one copy whose only box is lost gets a
+// copy on a spare, not an empty assignment.
+func TestMaintenanceOwedSingleCopyIsNotPinnedToALostBox(t *testing.T) {
+	fx, token, _ := copiesWorldWithSpare(t)
+	fx.srv.replicaHealth = hubReading(fx, nil)
+	if code, msg, _ := maintenancePost(t, fx, token, "pi-2", "start"); code != http.StatusOK {
+		t.Fatalf("start = %d %q", code, msg)
+	}
+	wantReplicaBoxes(t, fx, "a.example.com", []string{"pi-1"}, []string{"pi-2"})
+	if code, out := copiesPut(t, fx, token, `{"copies":1}`); code != 200 {
+		t.Fatalf("lower the count: %d %s", code, out)
+	}
+	copiesBeat(t, fx, "pi-1", release.StatelessReplicasFloor, time.Now().Add(-time.Hour))
+	relabelPass(t, fx)
+	a := shopRec(t, fx, "a.example.com").ReplicaAssignment
+	if a == nil || !slices.Equal(a.Boxes, []string{"pi-3"}) {
+		t.Fatalf("a after its only box was lost: %+v; want its copy on pi-3", a)
+	}
+}
+
+// TestMaintenanceEndHandsCopiesToOrdinaryPlacement (Astra round 2, P1-1
+// ending): the end is one pass, so a record whose copy on the box is still
+// retiring (no stop proof yet) is placed as usual from then on: losing its
+// survivor puts a copy on the spare, not nowhere, and no row is left.
+func TestMaintenanceEndHandsCopiesToOrdinaryPlacement(t *testing.T) {
+	fx, token, _ := copiesWorldWithSpare(t)
+	fx.srv.replicaHealth = hubReading(fx, nil)
+	if code, msg, _ := maintenancePost(t, fx, token, "pi-2", "start"); code != http.StatusOK {
+		t.Fatalf("start = %d %q", code, msg)
+	}
+	wantReplicaBoxes(t, fx, "a.example.com", []string{"pi-1"}, []string{"pi-2"})
+	copiesBeat(t, fx, "pi-2", release.StatelessReplicasFloor, time.Now())
+	if code, msg, out := maintenancePost(t, fx, token, "pi-2", "end"); code != http.StatusOK || out["pending"] {
+		t.Fatalf("end = %d %q %v", code, msg, out)
+	}
+	if m := maintenanceRow(t, fx); m != nil {
+		t.Fatalf("row after the end's one pass: %+v", m)
+	}
+	copiesBeat(t, fx, "pi-1", release.StatelessReplicasFloor, time.Now().Add(-time.Hour))
+	relabelPass(t, fx)
+	for _, h := range []string{"a.example.com", "b.example.com"} {
+		if a := shopRec(t, fx, h).ReplicaAssignment; a == nil || !a.Contains("pi-3") {
+			t.Fatalf("%s after its survivor was lost: %+v; want a copy on pi-3", h, a)
+		}
 	}
 }

@@ -34,22 +34,34 @@ import (
 //     record runs below its count (Tito's boxes cannot hold a fourth copy),
 //     and only while every other copy of the record is on a fresh,
 //     non-draining box and serving (the hub's verdict, CopyHealthy), its
-//     assignment is at its count and nothing else of it is retiring. So an
-//     app loses at most one copy at a time and never its last. The record
-//     key is added to Owed before the assignment is written; while the box
-//     is in maintenance an owed record gets no copy anywhere else.
+//     assignment is at its count and nothing else of it is retiring. The
+//     record key is added to Owed before the assignment is written; while
+//     the box is in maintenance an owed record gets no copy anywhere else.
+//     One rule bounds all of it, enforced in one place
+//     (placeWithMaintenance): maintenance never leaves an assignment with
+//     fewer copies than ordinary placement would give it, capped at n-1
+//     (and never below one), so an app loses at most one copy to it and
+//     ordinary repair of every other box still runs.
 //   - The box is never detached, so no add-box is needed to bring it back
 //     and the hostname history's growth rule (N9, #404) never applies.
 //
 // `carlos fleets maintenance end` needs the box fresh and at the label
-// floor. It writes the phase "ending" first, then clears the drain, moves
-// each Moves record back to the box when it can, and lets copy placement
-// refill each owed record, on this box only. A record put back leaves its
-// list; the row is deleted when both lists are empty. Whatever is left (a
-// write that lost a race, placement not ready yet) the relabel pass
-// finishes (continueFleetMaintenance), as it also finishes a start that
-// crashed between its row and its drain mark, and drops the row of a box
-// that was detached.
+// floor, and is one pass: it writes the phase "ending", clears the start's
+// drain mark, tries once to move each Moves record back to the box (one
+// that cannot go stays where it is), deletes the row and hands the copies
+// to ordinary placement, which refills each record at its count, on this
+// box when it is the one free. The phase is only a crash marker: a pass
+// that finds an ending row finishes the same pass (continueFleetMaintenance),
+// as it also finishes a start that crashed between its row and its drain
+// mark, and drops the row of a box that was detached.
+//
+// Empty (maintenanceProgressOf) is the console's view plus the box's
+// heartbeat. It does not prove that every moved instance has finished its
+// final sync and released its lease: the box deletes a moved route before
+// its stop completes. A graceful shutdown of the machine does that work
+// (the agent checkpoints and releases every lease on stop), which is why
+// the machine must be stopped, resized or rebooted with one. A box-side
+// proof is the follow-up (#1930).
 //
 // Everything here runs under the fleet's lock (lockFleet), as the drain,
 // the relabel pass and replica placement do, so the read-modify-writes of
@@ -458,7 +470,8 @@ func (s *Server) ensureMaintenanceDrain(ctx context.Context, reg consoleRegistry
 }
 
 // endFleetMaintenance is the end's work for fleet's box label. pending
-// reports that something is left for the relabel pass to put back.
+// reports that the end's one pass could not finish now (the drain mark
+// moved under it, or a write failed) and the relabel pass finishes it.
 func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, now time.Time) (pending bool, err error) {
 	if s.cfg.HostClaim {
 		return false, errFleetDrainHostClaim
@@ -519,9 +532,11 @@ func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, n
 	return s.continueMaintenanceEnding(ctx, reg, &v, m, box, now)
 }
 
-// continueMaintenanceEnding is an ending maintenance's work from v (read
-// whole under the fleet lock): clear the drain, put back what it can, and
-// delete the row once nothing is left. pending reports that the row stays.
+// continueMaintenanceEnding is the end's one pass from v (read whole under
+// the fleet lock): clear the start's drain mark, try once to move each
+// Moves record back, delete the row and hand the copies to ordinary
+// placement. pending reports that the row stays for the relabel pass to
+// finish (the drain mark moved under us, or a write failed).
 func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegistry, v *fleetView, m *fleetMaintenance, box *registry.FleetBox, now time.Time) (pending bool, err error) {
 	// The maintenance clears only its own drain, once: the start recorded
 	// its start time (0 only if the start crashed before it could, when
@@ -544,91 +559,71 @@ func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegis
 			}
 		}
 	}
-	if box.DrainingSince != 0 {
-		// Someone else's drain: nothing goes back to a box being drained.
-		log.Printf("console: fleet maintenance %s/%s: the box is draining again (since %d); nothing is put back", m.Fleet, m.Label, box.DrainingSince)
-		return true, nil
-	}
-	for i := range v.Boxes {
-		if v.Boxes[i].Label == m.Label {
-			v.Boxes[i].Draining, v.Boxes[i].DrainingSince = false, time.Time{}
-		}
-	}
-	v.Maintenance = m
 	paused, _ := v.labelsPausedBy()
-	// Single-copy instances first: each Moves record still labelled to
-	// another box goes back, when this box can run it.
+	switch {
+	case box.DrainingSince != 0:
+		// Someone else's drain: nothing goes back to a box being drained.
+		log.Printf("console: fleet maintenance %s/%s: the box is draining again (since %d); its instances stay where they are", m.Fleet, m.Label, box.DrainingSince)
+	case paused != "":
+		// Rule 8: no label moves while the fleet is paused. The end door
+		// refuses a paused fleet; this is a resumed end that met one.
+		log.Printf("console: fleet maintenance %s/%s: the fleet is paused; its instances stay where they are", m.Fleet, m.Label)
+	default:
+		for i := range v.Boxes {
+			if v.Boxes[i].Label == m.Label {
+				v.Boxes[i].Draining, v.Boxes[i].DrainingSince = false, time.Time{}
+			}
+		}
+		s.moveMaintenanceBack(ctx, v, m, now)
+	}
+	if err := s.store.deleteFleetMaintenance(ctx, m.Fleet, m.Label); err != nil {
+		return true, err
+	}
+	log.Printf("console: fleet maintenance %s/%s: ended", m.Fleet, m.Label)
+	// The row is gone, so placement is ordinary: each record below its
+	// count is refilled where it fits, the box among the candidates.
+	if err := s.reconcileReplicaFleet(ctx, m.Fleet, *v, now); err != nil {
+		log.Printf("console: fleet maintenance %s/%s: copy placement: %v; the relabel pass retries", m.Fleet, m.Label, err)
+	}
+	return false, nil
+}
+
+// moveMaintenanceBack tries once to move each of m's Moves records still
+// labelled to another box back to m's box. One that cannot go (gone, now
+// copies, its manifest unverifiable, refused by the app's destinations, the
+// box below a floor it needs, a write that lost a race) stays where it is.
+func (s *Server) moveMaintenanceBack(ctx context.Context, v *fleetView, m *fleetMaintenance, now time.Time) {
 	b, _ := v.box(m.Label)
-	var plan []relabel
-	keep := map[string]bool{}
 	byKey := map[string]provision.Record{}
 	for _, rec := range v.Records {
 		byKey[replicaRecordKey(rec)] = rec
 	}
+	var plan []relabel
 	for _, key := range m.Moves {
-		if paused != "" {
-			keep[key] = true // rule 8: no label moves while the fleet is paused
-			continue
-		}
 		rec, ok := byKey[key]
 		if !ok || rec.ReplicaAssignment != nil || rec.FleetBox == "" || rec.FleetBox == m.Label || !fleetLabelsRecord(rec) {
 			continue // gone, now copies, already back, or unlabelled
 		}
 		movable, stateless, err := s.movableVerified(ctx, rec)
-		if err != nil {
-			log.Printf("console: fleet maintenance %s/%s: %s: its manifest cannot be verified: %v; kept for a later pass", m.Fleet, m.Label, rec.Host, err)
-			keep[key] = true
+		if err != nil || !movable {
+			log.Printf("console: fleet maintenance %s/%s: %s stays on %s (movable %v, %v)", m.Fleet, m.Label, rec.Host, rec.FleetBox, movable, err)
 			continue
 		}
-		if !movable {
-			continue
-		}
-		refused := s.recordDestinationsRefused(ctx, rec, m.Fleet, v.Boxes)
-		if refused[m.Label] {
-			// The app may not run on this box any more: it stays where it
-			// is, and the maintenance stops waiting for it.
-			log.Printf("console: fleet maintenance %s/%s: %s may not run on the box any more; left on %s", m.Fleet, m.Label, rec.Host, rec.FleetBox)
-			continue
-		}
-		if !b.destinationFor(rec.Runtime == provision.RuntimeRootfsV1) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
-			log.Printf("console: fleet maintenance %s/%s: %s cannot go back to the box yet; kept for a later pass", m.Fleet, m.Label, rec.Host)
-			keep[key] = true
+		if s.recordDestinationsRefused(ctx, rec, m.Fleet, v.Boxes)[m.Label] ||
+			!b.destinationFor(rec.Runtime == provision.RuntimeRootfsV1) || (stateless && !atStatelessRuntimeFloor(b.Release)) {
+			log.Printf("console: fleet maintenance %s/%s: %s cannot run on the box now; it stays on %s", m.Fleet, m.Label, rec.Host, rec.FleetBox)
 			continue
 		}
 		plan = append(plan, relabel{rec: rec, to: m.Label, reason: "maintenance end"})
-		keep[key] = true
 	}
-	for _, key := range s.writeRelabelsLanded(ctx, m.Fleet, plan, now) {
-		delete(keep, key)
+	landed := s.writeRelabelsLanded(ctx, m.Fleet, plan, now)
+	if len(landed) < len(plan) {
+		log.Printf("console: fleet maintenance %s/%s: %d of %d moves back landed; the rest stay where they are", m.Fleet, m.Label, len(landed), len(plan))
 	}
-	var moves []string
-	for key := range keep {
-		moves = addKey(moves, key)
-	}
-	if !slices.Equal(moves, m.Moves) {
-		if err := s.store.setFleetMaintenanceMoves(ctx, m, moves); err != nil {
-			return true, err
-		}
-	}
-	// Then the copies: placement refills each owed record on this box
-	// (replicaNext), and applyReplicaAction drops it from Owed.
-	if err := s.reconcileReplicaFleet(ctx, m.Fleet, *v, now); err != nil {
-		log.Printf("console: fleet maintenance %s/%s: copy placement: %v; the relabel pass retries", m.Fleet, m.Label, err)
-	}
-	s.settleMaintenanceOwed(ctx, v, m)
-	if len(m.Moves) > 0 || len(m.Owed) > 0 {
-		return true, nil
-	}
-	if err := s.store.deleteFleetMaintenance(ctx, m.Fleet, m.Label); err != nil {
-		return true, err
-	}
-	log.Printf("console: fleet maintenance %s/%s: ended; everything is back", m.Fleet, m.Label)
-	return false, nil
 }
 
 // settleMaintenanceOwed drops each owed key that no longer needs this box:
-// its record is gone or has no assignment, holds a copy on the box again,
-// or, while ending, is at its count without one (the count was lowered).
+// its record is gone, has no assignment or holds a copy on the box again.
 // v must be whole. m is refreshed from the store first, since copy
 // placement writes the owed list itself.
 func (s *Server) settleMaintenanceOwed(ctx context.Context, v *fleetView, m *fleetMaintenance) {
@@ -650,7 +645,7 @@ func (s *Server) settleMaintenanceOwed(ctx context.Context, v *fleetView, m *fle
 		done := !ok || rec.ReplicaAssignment == nil
 		if !done {
 			a := rec.ReplicaAssignment
-			done = a.Contains(m.Label) || (m.Phase == maintenanceEnding && len(a.Boxes) >= a.Desired)
+			done = a.Contains(m.Label)
 		}
 		if done {
 			settled = append(settled, key)
@@ -669,7 +664,7 @@ func (s *Server) settleMaintenanceOwed(ctx context.Context, v *fleetView, m *fle
 
 // continueFleetMaintenance is the relabel pass's share, under the fleet's
 // lock with the pass's view: drop the row of a box that is no longer
-// active, finish a start's drain mark, and carry an ending on.
+// active, finish a start's drain mark, and finish an end's one pass.
 func (s *Server) continueFleetMaintenance(ctx context.Context, fleet string, v *fleetView, now time.Time) {
 	m, err := s.store.fleetMaintenance(ctx, fleet)
 	if err != nil {
@@ -706,10 +701,10 @@ func (s *Server) continueFleetMaintenance(ctx context.Context, fleet string, v *
 		s.settleMaintenanceOwed(ctx, v, m)
 	case maintenanceEnding:
 		if !v.Complete {
-			return
+			return // the end's pass needs every record: the next pass
 		}
 		if b, ok := v.box(m.Label); !ok || !b.Fresh || !b.AtLabelFloor {
-			return // not back yet: the end's own checks, again
+			return // the end door's own conditions, again
 		}
 		if _, err := s.continueMaintenanceEnding(ctx, reg, v, m, box, now); err != nil {
 			log.Printf("console: fleet maintenance %s/%s: %v", fleet, m.Label, err)
@@ -750,7 +745,8 @@ func maintenanceMayTake(rec provision.Record, current replicas.Assignment, v fle
 }
 
 // maintenancePlacement is how copy placement treats one record while its
-// fleet has a box in maintenance (maintenancePlacementFor).
+// fleet has a box in maintenance (maintenancePlacementFor). Applied only
+// through placeWithMaintenance.
 type maintenancePlacement struct {
 	// restrict limits placement to allowed (which may be empty).
 	restrict bool
@@ -758,75 +754,97 @@ type maintenancePlacement struct {
 	// pin keeps the box in maintenance eligible, so the record's copy
 	// there stays while ordinary repair runs around it.
 	pin string
-	// capDesired, when above 0, places at most that many copies; the
-	// record keeps its count.
-	capDesired int
-	// release stops owing the record: the box cannot take it back.
-	release bool
 }
 
+func (mp maintenancePlacement) active() bool { return mp.restrict || mp.pin != "" }
+
 // maintenancePlacementFor is the one-copy-at-a-time rule applied to rec,
-// from the candidates placement computed (#1900):
+// from the candidates placement computed (#1900). Only phase started
+// changes anything; an ending (the end's crash marker) places as usual.
 //
-//   - phase started, a copy on the box, n >= 2: when maintenanceMayTake
-//     holds, placement is restricted to the record's current boxes, so the
-//     copy on the (draining, ineligible) box retires with no replacement;
-//     otherwise the box is pinned eligible and ordinary placement runs, so
-//     a lost box elsewhere is still retired and replaced and a count
-//     change still converges, and the copy here waits;
-//   - phase started, an owed record: restricted to its current boxes
-//     while n-1 of them can carry a copy, else placed up to n-1 copies
-//     anywhere, so another box failing never leaves it below n-1;
-//   - phase ending, an owed record: restricted to its current boxes and
-//     the box, when the box can take it; when the box is up and still
-//     cannot (its size, the app's destinations, its floors), the record is
-//     released to ordinary placement; while the box is not up, it waits.
+//   - a copy on the box, n >= 2: when maintenanceMayTake holds, placement
+//     is restricted to the record's current boxes, so the copy on the
+//     (draining, ineligible) box retires with no replacement; otherwise
+//     the box is pinned eligible and ordinary placement runs, so a lost
+//     box elsewhere is still retired and replaced and a count change
+//     still converges, and the copy here waits;
+//   - a copy on the box, n = 1: it moves like a single instance, to
+//     another box when one can take it; when none can, the box is pinned
+//     and the copy stays (the start's empty never comes);
+//   - an owed record: restricted to its current boxes, so the copy taken
+//     is not placed anywhere else while the box is out.
+//
+// placeWithMaintenance holds every one of these to the floor.
 func maintenancePlacementFor(rec provision.Record, current replicas.Assignment, v fleetView, n int, candidates []replicas.Candidate) maintenancePlacement {
 	m := v.Maintenance
-	if m == nil || rec.ReplicaAssignment == nil {
+	if m == nil || m.Phase != maintenanceStarted || rec.ReplicaAssignment == nil {
 		return maintenancePlacement{}
 	}
-	eligible := map[string]bool{}
-	for _, c := range candidates {
-		eligible[c.Label] = c.Eligible
-	}
-	key := replicaRecordKey(rec)
-	switch m.Phase {
-	case maintenanceStarted:
-		if current.Contains(m.Label) {
-			if n < 2 {
-				return maintenancePlacement{} // one copy moves like any single instance
-			}
-			if maintenanceMayTake(rec, current, v, m.Label, n) {
-				return maintenancePlacement{restrict: true, allowed: slices.Clone(current.Boxes)}
+	if current.Contains(m.Label) {
+		if n < 2 {
+			for _, c := range candidates {
+				if c.Eligible && c.Label != m.Label && !slices.Contains(current.Retiring, c.Label) {
+					return maintenancePlacement{}
+				}
 			}
 			return maintenancePlacement{pin: m.Label}
 		}
-		if m.owes(key) {
-			serving := 0
-			for _, box := range current.Boxes {
-				if eligible[box] {
-					serving++
-				}
-			}
-			if serving >= n-1 {
-				return maintenancePlacement{restrict: true, allowed: slices.Clone(current.Boxes)}
-			}
-			return maintenancePlacement{capDesired: max(n-1, 1)}
+		if maintenanceMayTake(rec, current, v, m.Label, n) {
+			return maintenancePlacement{restrict: true, allowed: slices.Clone(current.Boxes)}
 		}
-	case maintenanceEnding:
-		if !m.owes(key) {
-			return maintenancePlacement{}
-		}
-		if eligible[m.Label] {
-			return maintenancePlacement{restrict: true, allowed: append(slices.Clone(current.Boxes), m.Label)}
-		}
-		if b, ok := v.box(m.Label); ok && b.Fresh && !b.Draining && !slices.Contains(current.Retiring, m.Label) {
-			return maintenancePlacement{release: true}
-		}
+		return maintenancePlacement{pin: m.Label}
+	}
+	if m.owes(replicaRecordKey(rec)) {
 		return maintenancePlacement{restrict: true, allowed: slices.Clone(current.Boxes)}
 	}
 	return maintenancePlacement{}
+}
+
+// maintenanceFloor is the fewest copies maintenance may leave a record
+// with when ordinary placement would give it ordinary of its n: never
+// more than one below ordinary's answer at the count, and never fewer
+// than ordinary when ordinary itself is short (#1900, A1). n-1 is held
+// to at least one, so a record of one copy is never left with none.
+func maintenanceFloor(ordinary, n int) int {
+	return min(ordinary, max(n-1, 1))
+}
+
+// placeWithMaintenance is the one place maintenance changes a copy
+// placement, and the one place its floor is enforced. It places
+// current as usual, then with mp applied, and answers the second unless it
+// falls below maintenanceFloor of the first; then it answers ordinary
+// placement capped at the floor, so the record runs short by at most the
+// one copy maintenance took and every other lost copy is still replaced.
+func placeWithMaintenance(current replicas.Assignment, candidates []replicas.Candidate, mp maintenancePlacement) (replicas.Assignment, error) {
+	ordinary, err := replicas.Place(current, candidates)
+	if err != nil || !mp.active() {
+		return ordinary, err
+	}
+	adjusted := slices.Clone(candidates)
+	for i := range adjusted {
+		if mp.pin != "" && adjusted[i].Label == mp.pin {
+			adjusted[i].Eligible = true
+		}
+		if mp.restrict && !slices.Contains(mp.allowed, adjusted[i].Label) {
+			adjusted[i].Eligible = false
+		}
+	}
+	next, err := replicas.Place(current, adjusted)
+	if err != nil {
+		return replicas.Assignment{}, err
+	}
+	floor := maintenanceFloor(len(ordinary.Boxes), current.Desired)
+	if len(next.Boxes) >= floor {
+		return next, nil
+	}
+	short := current
+	short.Desired = floor
+	capped, err := replicas.Place(short, candidates)
+	if err != nil {
+		return replicas.Assignment{}, err
+	}
+	capped.Desired = current.Desired
+	return capped, nil
 }
 
 // maintenanceCopyHealth fills v.CopyHealthy for every record with a copy on
@@ -909,8 +927,10 @@ func maintenanceProgressOf(v fleetView, m *fleetMaintenance, copies func(provisi
 	if p.Instances == 0 && p.Copies == 0 {
 		// Labels and stop proofs are the console's side. Empty also needs
 		// the box's own word: a heartbeat taken after the start that holds
-		// no instance route, which a box drops only once the instance has
-		// stopped and synced. Until then, the box's count is what is left.
+		// no instance route. A box drops a moved route before its stop and
+		// final sync finish, so this is not proof they have (the graceful
+		// shutdown the docs require is; #1930 is the box-side proof).
+		// Until then, the box's count is what is left.
 		b, ok := v.box(m.Label)
 		reported := ok && b.Fresh && b.LastSeen.After(time.Unix(0, m.StartedAt))
 		switch {

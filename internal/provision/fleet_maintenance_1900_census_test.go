@@ -13,22 +13,23 @@ package provision
 //     no longer has a write site and leaves the inventory.
 //   - Server.applyReplicaAction keeps its three typed writers. Before
 //     SetRecordReplicaAssignment it may add the record's key to the
-//     console store's maintenance row (owed), and after it drop it; neither
-//     is a record write.
+//     console store's maintenance row (owed); that is not a record write.
 //   - Server.reconcileReplicaFleet and Server.replicaNext read the
-//     maintenance row and restrict the candidates placement may use; they
-//     write nothing. key-site, as before.
+//     maintenance row and place through placeWithMaintenance, which
+//     restricts or pins the candidates and enforces the floor; they write
+//     nothing. key-site, as before.
 //   - The new units in fleetmaintenance.go use replicaRecordKey only to name
 //     records in the console store's maintenance row and in maps; record
-//     writes go through writeRelabelsLanded and reconcileReplicaFleet.
+//     writes go through writeRelabelsLanded (moveMaintenanceBack, the end's
+//     one try at moving single instances back) and reconcileReplicaFleet.
 //     key-site.
 //   - var routeDecls registers the two maintenance doors beside the drain;
 //     key-site / lit:instances,lit:sidecars, as before.
 func fleetMaintenance1900WriteCensusInventory() []censusEntry {
 	repins := map[[2]string]string{
-		{"internal/console/replicaplacement.go", "Server.applyReplicaAction"}:    "120b64c5ab175650433686da0329c5cb98814dc9b12d1e3fbbd4b10bc6449463",
-		{"internal/console/replicaplacement.go", "Server.reconcileReplicaFleet"}: "863f7fbe47a7c675201c065fb98a6ce9ec8858b6a509acf18484a8db1f51d695",
-		{"internal/console/replicaplacement.go", "Server.replicaNext"}:           "d9f042573fca5dc01e1299fffd8d6243f63abeb385556158251d17ad50af1710",
+		{"internal/console/replicaplacement.go", "Server.applyReplicaAction"}:    "a89e615f4a5ac6922d5f9e5d306c5a05c6d34c0b67c3b02eeb48cc3970b5938b",
+		{"internal/console/replicaplacement.go", "Server.reconcileReplicaFleet"}: "123778fe28b837f56adaaeb0209719030dce06eef75ad13c4f51d4e0e0ec222e",
+		{"internal/console/replicaplacement.go", "Server.replicaNext"}:           "655becb2eda22c31a4d29943f07ce5be76f24306016a3eb927b112c8dc049376",
 		{"internal/console/routedecls.go", "var routeDecls"}:                     "25455bec16c8f70368680eea57540bf860ad717f682c353a2398c24cefbcf6dc",
 	}
 	removed := map[[2]string]bool{
@@ -37,11 +38,11 @@ func fleetMaintenance1900WriteCensusInventory() []censusEntry {
 	added := []censusEntry{
 		{"internal/console/fleetrelabel.go", "Server.writeRelabelsLanded", "record-writer", "key:SetRecordFleetBox,key:replicaRecordKey", "8a83c04ccb4d2593964ca13c924a138e51d42e04430f2bcc31c47419dbb204d9"},
 		{"internal/console/fleetmaintenance.go", "maintenanceMayTake", "key-site", "key:replicaRecordKey", "7a9f160d062085b17550a28c79477af3a66b56abb7ed7906b7833a5165afdf97"},
-		{"internal/console/fleetmaintenance.go", "maintenancePlacementFor", "key-site", "key:replicaRecordKey", "94e37a91981f5668fc5ba60e4a30e01b22e5633ef1d6e56cfd4227d849b2bf86"},
-		{"internal/console/fleetmaintenance.go", "Server.continueMaintenanceEnding", "key-site", "key:replicaRecordKey", "126aaddf4c6d77bd5a65269d4b113a3fe45c4fa162a0a88bc956aeb3146cf476"},
+		{"internal/console/fleetmaintenance.go", "maintenancePlacementFor", "key-site", "key:replicaRecordKey", "e06a3b91a9f944bfeb3d828bce74537d4234a89a0b344a78d7e1c5c32f111f1d"},
+		{"internal/console/fleetmaintenance.go", "Server.moveMaintenanceBack", "key-site", "key:replicaRecordKey", "10699c0e576bf5edd56d3cb59c175a2bd1b93805295a5ffb3e05f8a9be86737b"},
 		{"internal/console/fleetmaintenance.go", "Server.endFleetMaintenance", "key-site", "key:replicaRecordKey", "c122bc08b1f62196c1fd6d3f212612c626563bcd76515085e289d4b566fb4e1e"},
 		{"internal/console/fleetmaintenance.go", "Server.maintenanceCopyHealth", "key-site", "key:replicaRecordKey", "a165b638368ae2107f2a63f8b39ff371db8e5131e12035ba639eb57fede3892f"},
-		{"internal/console/fleetmaintenance.go", "Server.settleMaintenanceOwed", "key-site", "key:replicaRecordKey", "16cd8d67b001e7bb707796329978992c6d6cfcc11ec864d5b920596dc875b26b"},
+		{"internal/console/fleetmaintenance.go", "Server.settleMaintenanceOwed", "key-site", "key:replicaRecordKey", "4ae347347ebd6a4447c7f306aeeb6d4ca3f932c283ad2f6677891dd728fe63ea"},
 		{"internal/console/fleetmaintenance.go", "Server.startFleetMaintenance", "key-site", "key:replicaRecordKey", "295a884eefe85622aa28e57aa46b53a8a311186ecc587c430a6fd8b2200cae10"},
 	}
 	base := pdfHealth1870WriteCensusInventory()

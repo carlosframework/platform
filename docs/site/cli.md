@@ -3467,11 +3467,13 @@ Apps that run several copies (`--copies 2` or more) keep their other copies wher
 
 The command follows the box until it is empty, then says you can stop the machine. Ctrl-C stops only the following. `carlos fleets show` shows the box as `maintenance` with what is left. One box of a fleet can be in maintenance at a time. Maintenance is for fleets whose boxes you run yourself; it is refused on a managed fleet.
 
+Stop, resize or reboot the machine with a graceful shutdown: `sudo shutdown` on the machine, or a normal stop or reboot from your cloud provider. Never force a stop or cut the power. The shutdown is what gives each instance that moved off the box time to save its data and hand over.
+
 Set any update hold on the box before you stop its machine: the console refuses a hold for a box that is not reporting. A hold the box already has stays in force while it is in maintenance.
 
 ### carlos fleets maintenance end
 
-Puts a box back in service once its machine reports again. It is refused until the box reports a release that can take instances. The instances `start` moved go back to the box, and each app that ran one copy short starts its copy there again. Anything that cannot go back at once is finished by the console within 5 minutes; `carlos fleets show` shows the box as `maintenance: ending` until then.
+Puts a box back in service once its machine reports again. It is refused until the box reports a release that can take instances. The instances `start` moved go back to the box; one that cannot run there now stays where it is. Each app that ran one copy short starts its copy again, on this box or on another box with room. If the console is interrupted, it finishes within 5 minutes; `carlos fleets show` shows the box as `maintenance: ending` until then.
 
 Both `start` and `end` are safe to run again, for example after a closed terminal. The console's audit log records each one.
 
