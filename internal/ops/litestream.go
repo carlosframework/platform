@@ -164,6 +164,10 @@ func RenderLitestreamConfig(dbPaths []string, t ReplicaTarget) string {
 	// the flagship's Irish box) reads only this stanza; both honour it.
 	b.WriteString("logging:\n")
 	b.WriteString("  level: warn\n")
+	// Idle databases otherwise list L1 and L0 every 15 seconds (#1896).
+	// Litestream 0.5.15 also runs cleanup after each successful L1
+	// compaction. Leave capture, upload and retention windows unchanged.
+	b.WriteString("l0-retention-check-interval: 1h\n")
 	// Global snapshot policy: applies to every database below.
 	b.WriteString("snapshot:\n")
 	fmt.Fprintf(&b, "  interval: %s\n", SnapshotInterval)
