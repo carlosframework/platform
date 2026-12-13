@@ -1,0 +1,58 @@
+[
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "w=80,h=80,fit=cover",
+    "source": "/media/avatar.jpg",
+    "query": "",
+    "s": "vectorsa.HJgcwdNmB2v6KS7s-cmGDg"
+  },
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "h=120",
+    "source": "/media/banner.png",
+    "query": "",
+    "s": "vectorsa.ZCjQPpk2AfgdBCrmVq2g0A"
+  },
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "w=320",
+    "source": "/media/photo.jpg",
+    "query": "v=3&path=a%2Fb",
+    "s": "vectorsa.Ek23K6AwTPfJz3IlYPePkw"
+  },
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "w=640",
+    "source": "/media/hero.webp",
+    "query": "",
+    "s": "vectorsa.gfXnUQRznZ14f3TV2N3klA"
+  },
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "w=800,q=90,f=png",
+    "source": "/media/chart.png",
+    "query": "",
+    "s": "vectorsa.7Lnr5R4T20uneQOi806c1w"
+  },
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "w=160",
+    "source": "/media/gallery/",
+    "query": "",
+    "s": "vectorsa.Hb1OhT_Um1myxIWb-z_zmQ"
+  },
+  {
+    "key": "vectorsb.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8",
+    "options": "w=48,h=48",
+    "source": "/media/avatar.jpg",
+    "query": "size=small",
+    "s": "vectorsb.2QuU_G9pPdLSp_ljzBUs0g"
+  },
+  {
+    "key": "vectorsb.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8",
+    "options": "w=1,h=1,fit=cover,q=1,f=avif",
+    "source": "/media/avatar.jpg",
+    "query": "a=/",
+    "s": "vectorsb.ygIC8APOBRCVG_U4MbtrWg"
+  }
+]

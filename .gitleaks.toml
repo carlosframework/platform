@@ -104,6 +104,28 @@ regexes = ['''^QVdTOmZha2UtcmVnaXN0cnktcGFzc3dvcmQ=$''']
 description = "fake instance key shared by tests and plans"
 regexes = ['''^q\+/Zk3vJ0aW1Yx9sR7tUe2oPl4mN8bC6dF5gH0iJ1kA=$''']
 
+# Edge image resizing's signature label, "carlos-img-v1": the fixed
+# domain-separation prefix of the URL signature's MAC input, not a key.
+# The spec, the plans, the code and the docs recipes all quote it.
+[[allowlists]]
+description = "image signature domain label"
+targetRules = ["generic-api-key"]
+regexes = ['''^carlos-img-v1$''']
+
+# The image signature's shared test vectors: two keys typed by hand
+# (secret bytes 0x01..0x20 and 0xe0..0xff, kids "vectorsa" and
+# "vectorsb") that protect nothing. That file and the tests that read
+# it only.
+[[allowlists]]
+description = "image signature test-vector keys"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^internal/imageurl/testdata/sign-vectors\.json$''', '''_test\.go$''']
+regexes = [
+  '''^vectorsa\.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA$''',
+  '''^vectorsb\.4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8$''',
+]
+
 # RFC 6455's sample Sec-WebSocket-Key ("the sample nonce", base64), the
 # one every WebSocket handshake test and its spec quotes. A nonce is not a
 # secret even when it is not the RFC's.
