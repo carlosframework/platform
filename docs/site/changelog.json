@@ -3,6 +3,234 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.58.0",
+      "date": "2026-12-13",
+      "sha": "3105341e6c9729cee4297ebcf5c8695a419c3768",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.58.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Change an app's email prefix.** `carlos email undeclare --app <app>` removes an app's email. Its mail variables come out of its config and its team environments' config, and its credential is deleted. It keeps its sending domains, so you can enable email again straight away, with a new `--env-prefix` if you want one. Until now the prefix couldn't change once email was enabled.\n- **Email prefixes must end in `_SMTP`.** `carlos email enable` now refuses any other prefix, before anything is set up, because email submission needs it to find the From address. Apps already enabled with another prefix keep working. To move one, undeclare its email and enable it again.\n- **Bigger config changes.** One config change can now carry up to 1 MiB, up from 256 KiB.\n- **Safer replica reads.** A read error that arrived with the last bytes of a database page used to be missed. The read now fails, and is tried again.\n- **`carlos secrets status`.** For platform operators. It counts the secrets in a deployment's app config by encryption format, and checks that they open with the key you hold. It reads the deployment bucket directly. This is groundwork for post-quantum secrets: nothing writes the new format yet.\n- **Scripted fake inference provider.** `carlos inference fake-vendor -script <file>` answers with replies you script, including tool calls, delays, refusals and dropped connections, for testing agents that use tools.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes.\n- **Don't set `CARLOS_SECRETS_KEM_KEY` on boxes yet.** Boxes can read post-quantum secrets, but they take that key only from a later release.\n- **Rolling back.** You can roll back to v0.57.1. An app whose email was undeclared on v0.58.0 stays undeclared; enable it again as usual."
+      },
+      "changes": [
+        {
+          "sha": "3105341e6c9729cee4297ebcf5c8695a419c3768",
+          "date": "2026-12-13",
+          "subject": "email: carlos email undeclare, and an env prefix must end in _SMTP",
+          "branch": "email-prefix-move",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/email-prefix-move",
+          "commits": 12,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1895,
+              "title": "email: a prefix declared without _SMTP can never move to submission",
+              "state": "closed"
+            },
+            {
+              "id": 1897,
+              "title": "Stopping rule 2: the prefix move keeps breaking one-transport-per-bundle — choose the cut",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-email"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "f8a9e5ea03c0aa0a12a12310822ecfd133b7e666",
+          "date": "2026-12-13",
+          "subject": "Post-quantum secrets slice 1a: CSB3 readers, secrets status, CME2",
+          "branch": "pq-slice1a",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/pq-slice1a",
+          "commits": 25,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-secrets"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d4274be2602cd022760398d52ee51fc3e8fae544",
+          "date": "2026-12-12",
+          "subject": "inference: fake vendor can follow a script (#1910)",
+          "branch": "fake-vendor-script",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fake-vendor-script",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 1910,
+              "title": "Inference: a fake vendor that can follow a script",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-inference"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "1d1e2a24cf56de88dfb10bbee0484757a99f0151",
+          "date": "2026-12-12",
+          "subject": "ltx: fail DecodePage on a read error held with a page's last bytes (#1685)",
+          "branch": "replica-hardening-1665",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/replica-hardening-1665",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1443,
+              "title": "Flagship replica stopped restoring (equipo-staging, 11-26)",
+              "state": "open"
+            },
+            {
+              "id": 1665,
+              "title": "Box-wide litestream runs upstream 0.5.15, without the #1443 fork fixes",
+              "state": "open"
+            },
+            {
+              "id": 1685,
+              "title": "ltx DecodePage can drop a read error delivered with a page's LZ4 checksum",
+              "state": "closed"
+            },
+            {
+              "id": 1901,
+              "title": "Fix #1685 ltx LZ4-checksum held error (Opus)",
+              "state": "closed"
+            },
+            {
+              "id": 1902,
+              "title": "Investigate #1665 box-wide litestream; note + options",
+              "state": "closed"
+            },
+            {
+              "id": 1903,
+              "title": "Paul's ruling on #1665 fix",
+              "state": "closed"
+            },
+            {
+              "id": 1904,
+              "title": "Astra diff + census review",
+              "state": "closed"
+            },
+            {
+              "id": 1905,
+              "title": "CI green, merge on Paul's go",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2552d7299645b9243101cf98430a77a1bb858790",
+          "date": "2026-12-12",
+          "subject": "CI: cgo off and scratch cache for arm64 cross; build cache 18.5 to 13.3 GiB",
+          "branch": "ci-cache-size",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ci-cache-size",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0cbdc9b88ace5c6d595236913f93e1699b163ee6",
+          "date": "2026-12-12",
+          "subject": "CI: heavy checks on main only; rebalanced shards (~1,200 s to 675 s)",
+          "branch": "ci-cost-cuts",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ci-cost-cuts",
+          "commits": 6,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2202a5a7a2e8885302b697d5e341eeceff7eb41f",
+          "date": "2026-12-11",
+          "subject": "ci: run the post-gate checks side by side in one sharded step",
+          "branch": "ci-checks-concurrent",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ci-checks-concurrent",
+          "commits": 5,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "96a2192fdbaeb008796a9b29418579139627e737",
+          "date": "2026-12-11",
+          "subject": "changelog: regenerate through v0.57.1 (release step 11b)",
+          "branch": "changelog-v0.57.1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.57.1",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.57.1",
       "date": "2026-12-11",
       "sha": "631d1546f5b738c05d2ee02b36381e35b2da8d44",
