@@ -57,8 +57,8 @@ const (
 	// egressNameBelowFloorMsg is #1732's (approved, EN record): filled as
 	// egressRangeBelowFloorMsg.
 	egressNameBelowFloorMsg = "box %s reports %s. allowing a name needs v%s or later on every box. addresses and ranges are unaffected"
-	// egressNameOperatorMsg is #1732 ruling A3's (EN-28, copy review
-	// pending): a name added by anyone but a system operator.
+	// egressNameOperatorMsg is #1732 ruling A3's (approved, EN-28): a
+	// name added by anyone but a system operator.
 	egressNameOperatorMsg    = "only a system operator can allow a host name for now. addresses and ranges are unaffected"
 	egressFleetUnreadableMsg = "box %s's address list could not be read. try again in a minute"
 	egressFleetOlderBoxMsg   = "box %s does not publish its addresses yet. upgrade it before granting an egress allow"

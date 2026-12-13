@@ -1,5 +1,5 @@
 {
-  "approved_by": "Paul (copy-review, no edits; EN-27 in a follow-up review, 2026-12-12)",
+  "approved_by": "Paul (copy-review, no edits; EN-27 in a follow-up review, 2026-12-12; EN-28 and EN-29, ruling A3, no edits, 2026-12-13)",
   "approved_on": "2026-12-12",
   "source": "#1732 egress names copy review; deck at the review's strings.json, release-note line handed to the release coordinator",
   "entries": [
@@ -145,7 +145,7 @@
       "id": "EN-24",
       "key": "docs.cli.egress_names",
       "file": "docs/site/cli.md",
-      "text": "An entry can also be a host name, such as `tito-production-red.abc123.euw1.cache.amazonaws.com`, for a managed service whose addresses change. Each box looks the name up through its own nameservers and allows the private addresses it resolves to, at most 8 per name. It asks again when the answer's time to live runs out, at most every 15 seconds and at least every 5 minutes, and a change reaches running instances within seconds, with no restart. An address that drops out of the answer stays allowed for 5 more minutes. When a lookup fails, the box keeps the addresses it had and says so in `carlos status --layout`. A name takes no port, and it counts as one of the 8 entries. Public addresses in the answer are left out because instances can reach them already, and so are addresses the rules above refuse and addresses of the deployment's boxes. A name can be added only while every box runs v0.58.0 or later. Once an app has a name, do not roll a console back below v0.58.0: an older console drops the app's names the next time it signs the policy."
+      "text": "An entry can also be a host name, such as `tito-production-red.abc123.euw1.cache.amazonaws.com`, for a managed service whose addresses change. Each box looks the name up through its own nameservers and allows the private addresses it resolves to, at most 8 per name. It asks again when the answer's time to live runs out, at most every 15 seconds and at least every 5 minutes, and a change reaches running instances within seconds, with no restart. An address that drops out of the answer stays allowed for 5 more minutes. When a lookup fails, the box keeps the addresses it had and says so in `carlos status --layout`. A name takes no port, and it counts as one of the 8 entries. Public addresses in the answer are left out because instances can reach them already, and so are addresses the rules above refuse, the box's own addresses, and addresses of boxes that publish their address list. Fleet boxes never publish one, so on your own fleet a name could point at another of your boxes: adding a name trusts whoever controls its DNS. For now, only system operators can add a name. A name can be added only while every box runs v0.58.0 or later. Once an app has a name, do not roll a console back below v0.58.0: an older console drops the app's names the next time it signs the policy."
     },
     {
       "id": "EN-25",
@@ -164,6 +164,18 @@
       "key": "agent.fail_no_usable",
       "file": "internal/egressname/cache.go",
       "text": "every address in the answer was left out"
+    },
+    {
+      "id": "EN-28",
+      "key": "console.egress_names_operator_only",
+      "file": "internal/console/egressfleet.go",
+      "text": "only a system operator can allow a host name for now. addresses and ranges are unaffected"
+    },
+    {
+      "id": "EN-29",
+      "key": "docs.cli.egress_names_trust",
+      "file": "docs/site/cli.md",
+      "text": "Public addresses in the answer are left out because instances can reach them already, and so are addresses the rules above refuse, the box's own addresses, and addresses of boxes that publish their address list. Fleet boxes never publish one, so on your own fleet a name could point at another of your boxes: adding a name trusts whoever controls its DNS. For now, only system operators can add a name."
     }
   ]
 }
