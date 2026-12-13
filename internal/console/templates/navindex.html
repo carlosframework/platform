@@ -21,7 +21,9 @@
     {{end}}
   </div>
 </div>
-<nav class="index-nav" {{if or (eq .IndexOf "accounts") (eq .IndexOf "account")}}aria-labelledby="index-title"{{else}}aria-label="{{if eq .IndexOf "settings"}}Settings sections{{else}}App sections{{end}}"{{end}}>
+{{if and (eq .IndexOf "accounts") (gt (len .Accounts) 7)}}<input type="search" class="index-find" placeholder="Find an account" aria-label="Find an account" autocomplete="off" spellcheck="false" hidden>
+<p class="index-none" role="status" hidden>No account matches that.</p>
+{{end}}<nav class="index-nav" {{if or (eq .IndexOf "accounts") (eq .IndexOf "account")}}aria-labelledby="index-title"{{else}}aria-label="{{if eq .IndexOf "settings"}}Settings sections{{else}}App sections{{end}}"{{end}}>
   {{range .IndexLinks}}<a id="nav-{{.Key}}" href="{{.Href}}" class="index-row index-key-{{.Key}}">
     <span class="index-icon" aria-hidden="true">{{template "index_icon" .}}</span>
     <span class="index-label">{{.Label}}</span>

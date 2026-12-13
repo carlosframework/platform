@@ -15,9 +15,7 @@ func (s *Server) handleAccountsIndex(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
 		return
 	}
-	for i := range accounts {
-		accounts[i].Seg = preferredSeg(accounts, &accounts[i])
-	}
+	chromeAccounts(accounts)
 	p := page{
 		Title: "Accounts", Address: addr, CSRF: csrfToken(raw),
 		Accounts: accounts, IndexOf: indexAccounts,

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -44,4 +45,24 @@ func preferredSeg(accts []Account, a *Account) string {
 		}
 	}
 	return a.Name
+}
+
+// sortAccountsByName puts a viewer's accounts in the order the switcher and
+// the phone's Accounts page list them: by name, ignoring case, so a long list
+// reads like an index. Equal names keep AccountsFor's order (oldest first).
+// Display only: the landing fallback's "first membership" still means the
+// oldest, so callers sort their own copy for the chrome.
+func sortAccountsByName(accts []Account) {
+	slices.SortStableFunc(accts, func(a, b Account) int {
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+}
+
+// chromeAccounts readies a viewer's accounts for the chrome (the switcher
+// and the phone's Accounts page): name order, and each one's link segment.
+func chromeAccounts(accts []Account) {
+	sortAccountsByName(accts)
+	for i := range accts {
+		accts[i].Seg = preferredSeg(accts, &accts[i])
+	}
 }

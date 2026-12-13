@@ -122,6 +122,30 @@
     if (find && window.matchMedia("(pointer: fine)").matches) find.focus();
   });
 })();
+// The phone's Accounts page gets the switcher's find box (rendered only for
+// a long list, hidden until this runs): typing narrows the accounts by name
+// or id, and Enter opens the first one left. New account always stays: rows
+// are picked by href, since an account's id may itself read "new".
+(function () {
+  var find = document.querySelector(".index-find");
+  if (!find) return;
+  var none = document.querySelector(".index-none");
+  var rows = Array.prototype.slice.call(document.querySelectorAll(".index-nav a[href^='/a/']"));
+  find.hidden = false;
+  find.addEventListener("input", function () {
+    var q = find.value.trim().toLowerCase(), any = false;
+    rows.forEach(function (a) {
+      a.hidden = q !== "" && a.textContent.toLowerCase().indexOf(q) < 0;
+      if (!a.hidden) any = true;
+    });
+    none.hidden = any;
+  });
+  find.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter") return;
+    var first = rows.filter(function (a) { return !a.hidden; })[0];
+    if (first) { e.preventDefault(); first.click(); }
+  });
+})();
 </script>
 <script data-profile-menu>
 // Enhancement only: Escape closes the profile menu and returns focus to its

@@ -3281,9 +3281,7 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Accounts = accts
 	}
-	for i := range p.Accounts {
-		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
-	}
+	chromeAccounts(p.Accounts)
 	// The header chrome wants an account to name in the switcher's trigger.
 	// memberAccount, not currentAccount: looking at this page must never mint.
 	// A user with no memberships at all simply gets the wordmark header.
@@ -4171,9 +4169,7 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 	if len(p.Accounts) == 0 {
 		p.Accounts = []Account{*acct}
 	}
-	for i := range p.Accounts {
-		p.Accounts[i].Seg = preferredSeg(p.Accounts, &p.Accounts[i])
-	}
+	chromeAccounts(p.Accounts)
 	p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, acct))
 	p.PlanNotices, p.planNotice.seen = s.planBanner(r.Context(), acct, role, time.Now())
 	p.planNotice.ctx, p.planNotice.accountID = r.Context(), acct.ID

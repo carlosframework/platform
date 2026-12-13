@@ -356,6 +356,7 @@ const (
 	whyFromAddress    = "the console's own configured From address for its outgoing mail; names no principal and grants nothing"
 	whyAppMailFilter  = "a recipient filter over one app's own mail events, after that app's authorisation; grants nothing"
 	whyOperatorSearch = "the operator-only people search (LIKE is the search, not a match); grants nothing"
+	whySortOrder      = "the display order of a list of the viewer's own accounts; compares nothing and grants nothing"
 	whyJSONField      = "a JSON field name in an untrusted fleet chunk, matched regardless of case as encoding/json matches it, so the strict reader counts what the decoder will build (#1716); not an identity"
 )
 
@@ -502,6 +503,8 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/relayops.go: relayMastersEnv: strings.ToUpper(strings.ReplaceAll(region, \"-\", \"_\"))":                                               {1, whyEnvName},
 	"internal/console/resolve.go: matchAccounts: strings.EqualFold(accts[i].Name, seg)":                                                                      {1, whyAccountName},
 	"internal/console/resolve.go: preferredSeg: strings.EqualFold(accts[i].Name, a.Name)":                                                                    {1, whyAccountName},
+	"internal/console/resolve.go: sortAccountsByName: strings.ToLower(a.Name)":                                                                               {1, whySortOrder},
+	"internal/console/resolve.go: sortAccountsByName: strings.ToLower(b.Name)":                                                                               {1, whySortOrder},
 	"internal/console/scanhook.go: validCallbackPath: strings.ToLower(p)":                                                                                    {1, whyURL},
 	"internal/console/server.go: (*Server).handleNewCanary: strings.ToLower(strings.TrimSpace(r.FormValue(\"name\")))":                                       {1, whyAppName},
 	"internal/console/canary_retire.go: (*Server).handleRetireCanary: strings.ToLower(strings.TrimSpace(r.FormValue(\"name\")))":                             {1, whyAppName},

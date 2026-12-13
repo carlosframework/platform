@@ -1139,6 +1139,9 @@
     gap: 0.75rem; min-height: 3.75rem; padding: 0.75rem 0.875rem; border-bottom: 1px solid var(--rule);
     color: var(--ink); text-decoration: none; overflow-wrap: anywhere;
   }
+  .index-find { display: block; width: 100%; max-width: 32rem; box-sizing: border-box; margin: 0 0 0.75rem; }
+  .index-none { margin: 0 0 0.75rem; color: var(--muted); }
+  .index-nav a[hidden] { display: none; }
   .index-context { display: flex; align-items: center; gap: 0.875rem; max-width: 32rem; margin: 0.25rem 0 1.5rem; }
   .index-context-copy { min-width: 0; }
   .index-context h1 { margin: 0; }
@@ -1347,6 +1350,30 @@
 
 
     if (find && window.matchMedia("(pointer: fine)").matches) find.focus();
+  });
+})();
+
+
+
+
+(function () {
+  var find = document.querySelector(".index-find");
+  if (!find) return;
+  var none = document.querySelector(".index-none");
+  var rows = Array.prototype.slice.call(document.querySelectorAll(".index-nav a[href^='/a/']"));
+  find.hidden = false;
+  find.addEventListener("input", function () {
+    var q = find.value.trim().toLowerCase(), any = false;
+    rows.forEach(function (a) {
+      a.hidden = q !== "" && a.textContent.toLowerCase().indexOf(q) < 0;
+      if (!a.hidden) any = true;
+    });
+    none.hidden = any;
+  });
+  find.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter") return;
+    var first = rows.filter(function (a) { return !a.hidden; })[0];
+    if (first) { e.preventDefault(); first.click(); }
   });
 })();
 </script>
