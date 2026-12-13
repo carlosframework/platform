@@ -1,7 +1,7 @@
 {
   "approved_by": "Paul (copy-review, no edits; EN-27 in a follow-up review, 2026-12-12; EN-28 and EN-29, ruling A3, no edits, 2026-12-13)",
   "approved_on": "2026-12-12",
-  "source": "#1732 egress names copy review; deck at the review's strings.json, release-note line handed to the release coordinator",
+  "source": "#1732 egress names copy review; deck at the review's strings.json, release-note line handed to the release coordinator. The floor release was renumbered v0.58.0 -> v0.59.0 at merge (v0.58.0 shipped without #1732), as the review allowed (\"may be renumbered at release\"); no other word changed",
   "entries": [
     {
       "id": "EN-01",
@@ -19,7 +19,7 @@
       "id": "EN-03",
       "key": "cli.apps_set.policy_usage",
       "file": "apps_policy.go",
-      "text": "Only system operators may pass --egress-allow or --size. A change reaches\nthe app's boxes within seconds on a box following the deployment's change index, or within about 33 minutes on another box.\n--egress-allow takes at most 8 entries. A range must start at its first address, so\n10.0.64.5/20 is refused; write 10.0.64.0/20. Ranges need v0.43.0 or later on\nevery box, and a box refuses a range that holds one of its own addresses.\nA name, such as cache.example.com, needs v0.58.0 or later on every box. Each box\nlooks it up and follows its addresses as they change; when a lookup fails, the\nbox keeps the addresses it had."
+      "text": "Only system operators may pass --egress-allow or --size. A change reaches\nthe app's boxes within seconds on a box following the deployment's change index, or within about 33 minutes on another box.\n--egress-allow takes at most 8 entries. A range must start at its first address, so\n10.0.64.5/20 is refused; write 10.0.64.0/20. Ranges need v0.43.0 or later on\nevery box, and a box refuses a range that holds one of its own addresses.\nA name, such as cache.example.com, needs v0.59.0 or later on every box. Each box\nlooks it up and follows its addresses as they change; when a lookup fails, the\nbox keeps the addresses it had."
     },
     {
       "id": "EN-04",
@@ -145,7 +145,7 @@
       "id": "EN-24",
       "key": "docs.cli.egress_names",
       "file": "docs/site/cli.md",
-      "text": "An entry can also be a host name, such as `tito-production-red.abc123.euw1.cache.amazonaws.com`, for a managed service whose addresses change. Each box looks the name up through its own nameservers and allows the private addresses it resolves to, at most 8 per name. It asks again when the answer's time to live runs out, at most every 15 seconds and at least every 5 minutes, and a change reaches running instances within seconds, with no restart. An address that drops out of the answer stays allowed for 5 more minutes. When a lookup fails, the box keeps the addresses it had and says so in `carlos status --layout`. A name takes no port, and it counts as one of the 8 entries. Public addresses in the answer are left out because instances can reach them already, and so are addresses the rules above refuse, the box's own addresses, and addresses of boxes that publish their address list. Fleet boxes never publish one, so on your own fleet a name could point at another of your boxes: adding a name trusts whoever controls its DNS. For now, only system operators can add a name. A name can be added only while every box runs v0.58.0 or later. Once an app has a name, do not roll a console back below v0.58.0: an older console drops the app's names the next time it signs the policy."
+      "text": "An entry can also be a host name, such as `tito-production-red.abc123.euw1.cache.amazonaws.com`, for a managed service whose addresses change. Each box looks the name up through its own nameservers and allows the private addresses it resolves to, at most 8 per name. It asks again when the answer's time to live runs out, at most every 15 seconds and at least every 5 minutes, and a change reaches running instances within seconds, with no restart. An address that drops out of the answer stays allowed for 5 more minutes. When a lookup fails, the box keeps the addresses it had and says so in `carlos status --layout`. A name takes no port, and it counts as one of the 8 entries. Public addresses in the answer are left out because instances can reach them already, and so are addresses the rules above refuse, the box's own addresses, and addresses of boxes that publish their address list. Fleet boxes never publish one, so on your own fleet a name could point at another of your boxes: adding a name trusts whoever controls its DNS. For now, only system operators can add a name. A name can be added only while every box runs v0.59.0 or later. Once an app has a name, do not roll a console back below v0.59.0: an older console drops the app's names the next time it signs the policy."
     },
     {
       "id": "EN-25",

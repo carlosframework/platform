@@ -44,7 +44,7 @@ the app's boxes within seconds on a box following the deployment's change index,
 --egress-allow takes at most 8 entries. A range must start at its first address, so
 10.0.64.5/20 is refused; write 10.0.64.0/20. Ranges need v0.43.0 or later on
 every box, and a box refuses a range that holds one of its own addresses.
-A name, such as cache.example.com, needs v0.58.0 or later on every box. Each box
+A name, such as cache.example.com, needs v0.59.0 or later on every box. Each box
 looks it up and follows its addresses as they change; when a lookup fails, the
 box keeps the addresses it had.`
 	appsSetBadEgress        = "apps set: --egress-allow: %v"

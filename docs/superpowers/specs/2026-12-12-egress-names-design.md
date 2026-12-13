@@ -36,7 +36,7 @@ through the policy cache at all after the first converge.
    name inside `egress_allow` would fail an older Validate and close the
    whole policy (sizes included). The console refuses a grant that adds a
    name while any fresh box runs below `release.EgressNamesFloor`
-   (v0.58.0), as #1357 did for ranges, so a name is never silently ignored.
+   (v0.59.0), as #1357 did for ranges, so a name is never silently ignored.
    Only a system operator may add a name (section 5, ruling A3).
    The audit detail lists names with the addresses.
 3. **Row column.** The policy converge writes each name into the row's

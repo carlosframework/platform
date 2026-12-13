@@ -23,18 +23,18 @@ func TestPolicyDoorNamesNeedTheFloorOnEveryBox(t *testing.T) {
 	fx.srv.egressAddrs.lookup = fakeNameLookup(map[string][]string{"red.abc.euw1.cache.amazonaws.com": {"10.0.3.17"}})
 	now := time.Now()
 	putEdgesAddrs(t, fx.rel, "annie", []string{"10.0.1.5"})
-	setBoxRelease(t, fx.rel, "annie", "v0.58.0", now)
+	setBoxRelease(t, fx.rel, "annie", "v0.59.0", now)
 	putEdgesAddrs(t, fx.rel, "betty", []string{"10.0.1.6"})
-	setBoxRelease(t, fx.rel, "betty", "v0.57.1", now)
+	setBoxRelease(t, fx.rel, "betty", "v0.58.0", now)
 
 	st, _, out := fx.put(t, "shop", `{"egress_allow":["10.0.40.96","Red.ABC.euw1.cache.amazonaws.com."]}`, policyCreate)
-	if want := "box betty reports v0.57.1. allowing a name needs v0.58.0 or later on every box. addresses and ranges are unaffected"; st != http.StatusConflict || errorOf(t, out) != want {
-		t.Fatalf("a name with betty on v0.57.1 = %d %s, want 409 %q", st, out, want)
+	if want := "box betty reports v0.58.0. allowing a name needs v0.59.0 or later on every box. addresses and ranges are unaffected"; st != http.StatusConflict || errorOf(t, out) != want {
+		t.Fatalf("a name with betty on v0.58.0 = %d %s, want 409 %q", st, out, want)
 	}
 	fx.noObject(t, "shop")
 	addrOnly := fx.mustPut(t, "shop", `{"egress_allow":["10.0.40.96"]}`, policyCreate)
 
-	setBoxRelease(t, fx.rel, "betty", "v0.58.0", now)
+	setBoxRelease(t, fx.rel, "betty", "v0.59.0", now)
 	named := fx.mustPut(t, "shop", `{"egress_allow":["10.0.40.96","Red.ABC.euw1.cache.amazonaws.com.","10.0.4.0/24"]}`, policyIfMatch(addrOnly.ETag))
 	if want := []string{"10.0.4.0/24", "10.0.40.96"}; !slices.Equal(named.Policy.EgressAllow, want) {
 		t.Fatalf("allow = %v, want %v", named.Policy.EgressAllow, want)
@@ -48,7 +48,7 @@ func TestPolicyDoorNamesNeedTheFloorOnEveryBox(t *testing.T) {
 	}
 
 	// Below the floor again: keeping the name, or dropping it, is not held up.
-	setBoxRelease(t, fx.rel, "betty", "v0.57.1", now)
+	setBoxRelease(t, fx.rel, "betty", "v0.58.0", now)
 	kept := fx.mustPut(t, "shop", `{"egress_allow":["10.0.40.96","red.abc.euw1.cache.amazonaws.com"]}`, policyIfMatch(named.ETag))
 	if !slices.Equal(kept.Policy.EgressNames, []string{"red.abc.euw1.cache.amazonaws.com"}) {
 		t.Fatalf("names = %v", kept.Policy.EgressNames)
@@ -106,7 +106,7 @@ func TestPolicyDoorChecksANamesAnswerAgainstTheFleet(t *testing.T) {
 	fx := newPolicyFx(t, "code-policy-names-fleet")
 	now := time.Now()
 	putEdgesAddrs(t, fx.rel, "annie", []string{"10.0.1.5"})
-	setBoxRelease(t, fx.rel, "annie", "v0.58.0", now)
+	setBoxRelease(t, fx.rel, "annie", "v0.59.0", now)
 	fx.srv.egressAddrs.lookup = fakeNameLookup(map[string][]string{
 		"sneaky.example.com": {"8.8.8.8", "10.0.1.5"},
 		"pub.example.com":    {"8.8.8.8"},

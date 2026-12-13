@@ -264,7 +264,7 @@ var EgressPrefixFloor = SemVer{Major: 0, Minor: 43, Patch: 0}
 // refuses a grant that adds a name while any fresh box of the deployment
 // runs below it: a name is never accepted where it would be silently
 // ignored. TestEgressNamesFloorIsPinned pins it.
-var EgressNamesFloor = SemVer{Major: 0, Minor: 58, Patch: 0}
+var EgressNamesFloor = SemVer{Major: 0, Minor: 59, Patch: 0}
 
 // RegionalDomainsFloor is the first platform release that reads a regional
 // custom-domain claim (#447). A box below it skips the claim entirely: a
