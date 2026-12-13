@@ -82,7 +82,11 @@ func printFleetShow(w io.Writer, out apiFleetShowReply) {
 		if version == "" {
 			version = "unknown"
 		} // COPY
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", b.Label, b.State, version, b.LastError)
+		state := b.State
+		if b.Maintenance != nil {
+			state = maintenanceState(*b.Maintenance)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", b.Label, state, version, b.LastError)
 	}
 	tw.Flush()
 	for _, b := range out.Boxes {

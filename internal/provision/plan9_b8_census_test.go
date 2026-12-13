@@ -366,7 +366,7 @@ func TestPlan9B8RecordWriteCensus(t *testing.T) {
 	if len(got) < 100 {
 		t.Fatalf("census found only %d units under %s; the walk is broken", len(got), root)
 	}
-	inventory := emailUndeclareWriteCensusInventory()
+	inventory := fleetMaintenance1900WriteCensusInventory()
 	problems := append(censusDiff(inventory, got), censusPolicy(inventory)...)
 	if len(problems) > 0 {
 		t.Fatalf("record-write census rejected %d site(s); update the explicit inventory only after reviewing the source:\n  %s", len(problems), strings.Join(problems, "\n  "))

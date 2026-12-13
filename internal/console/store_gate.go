@@ -336,6 +336,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"billing_restore_checks":   {NonApp: "an account's late-restore verification obligations; names no app"},
 	"managed_ops":              {NonApp: "account-owned fleet operations; no app identity"},
 	"managed_boxes":            {NonApp: "fleet box reservations; no app identity"},
+	"fleet_box_maintenance":    {NonApp: "a fleet box's maintenance (#1900); its key lists name records, and it is never written on a host-claim console, which refuses maintenance"},
 	"managed_request_aliases":  {NonApp: "account-scoped fleet request replay; no app identity"},
 	"managed_fleet_storage":    {NonApp: "fleet storage and sealed credentials; no app identity"},
 	"billing_operations":       {NonApp: "an account's billing operations, each one prepared provider request and its outcome, keyed by subscription; names no app"},

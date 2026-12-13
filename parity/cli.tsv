@@ -131,6 +131,8 @@ fleets create	customer	-	-	-	-	-
 fleets detach-box	customer	-	-	-	-	-
 fleets drain	customer	-	-	-	-	-
 fleets ls	customer	-	-	-	-	-
+fleets maintenance end	customer	-	-	-	-	-
+fleets maintenance start	customer	-	-	-	-	-
 fleets remove	customer	-	-	-	-	-
 fleets rotate-token	customer	-	-	-	-	-
 fleets secrets-key	customer	-	-	-	-	-
