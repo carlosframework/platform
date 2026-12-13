@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
@@ -817,7 +818,7 @@ func TestScopedPassTouchesOnlyMovedApp(t *testing.T) {
 	// Build states live in the same counting store, under inst/<host>/.
 	bs := &buildStates{hibBucket: "hib", prefix: func(h string) string { return "inst/" + h },
 		storeFor: storesOf(map[string]release.Store{"hib": w.live}), reg: reg, optDir: t.TempDir(), bakeDir: t.TempDir(), now: time.Now}
-	legs := &passLegs{store: w.live, reg: reg, optDir: t.TempDir(), priv: pk, dd: dd, bs: bs,
+	legs := &passLegs{store: w.live, reg: reg, optDir: t.TempDir(), keys: appconfigtest.Keys(t, pk, nil), dd: dd, bs: bs,
 		cfg: func() provision.ReconcileConfig {
 			return provision.ReconcileConfig{DataDir: dd, Layout: flatLayout, Policies: armedPolicyCache.Load(),
 				Now: func() time.Time { return passNow }}

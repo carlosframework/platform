@@ -585,7 +585,12 @@ func coldRootSealedWake(t *testing.T) {
 	raw = append(raw, []byte("EXTRA=after-restore\n")...)
 	lifecycleCheck(t, "env update", os.WriteFile(env, raw, 0600))
 	deadline := time.Now().Add(5 * time.Second)
-	sealer, err := hostfiles.NewItemSealer(haEscrowKey(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))), appconfig.Binding{Account: "bab", App: "lifecycle"}, lifecycleHost)
+	sealer, err := hostfiles.NewItemSealer(haEscrowKeys(func(name string) string {
+		if name == "CARLOS_SECRETS_KEY" { // the box's key (haplacement_root_linux_test.go)
+			return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+		}
+		return ""
+	}), appconfig.Binding{Account: "bab", App: "lifecycle"}, lifecycleHost)
 	lifecycleCheck(t, "original binding", err)
 	var restoredEnv []byte
 	for time.Now().Before(deadline) {

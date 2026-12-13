@@ -13,6 +13,9 @@ package console
 //     appconfig.NewSealer, which seal to whatever key they are handed, and
 //     sealWith, the unexported core the two envelope writers share;
 //   - archive.Seal (internal/moves/archive), which does the same for a move;
+//   - secretseal.Seal and secretseal.SealSuite (internal/secretseal), the
+//     CSB3 envelope's sealers (PQ secrets spec decision 4), which seal to
+//     whatever KEM key they are handed;
 //   - console's chooseSealKey, sealKeyFor without the sealer: whoever reads
 //     its key could build one.
 //
@@ -53,14 +56,16 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/sourceguardtest"
 )
 
 const (
-	sgModule    = "github.com/carlosframework/platform"
-	sgAppconfig = sgModule + "/internal/appconfig"
-	sgArchive   = sgModule + "/internal/moves/archive"
-	sgConsole   = sgModule + "/internal/console"
-	sgHost      = sgModule + "/internal/host"
+	sgModule     = "github.com/carlosframework/platform"
+	sgAppconfig  = sgModule + "/internal/appconfig"
+	sgArchive    = sgModule + "/internal/moves/archive"
+	sgConsole    = sgModule + "/internal/console"
+	sgHost       = sgModule + "/internal/host"
+	sgSecretSeal = sgModule + "/internal/secretseal"
 
 	sgSeal          = sgAppconfig + ".Seal"
 	sgSealBound     = sgAppconfig + ".SealBound"
@@ -69,6 +74,9 @@ const (
 	sgSealWith      = sgAppconfig + ".sealWith"
 	sgArchiveSeal   = sgArchive + ".Seal"
 	sgChooseSealKey = "(*" + sgConsole + ".Server).chooseSealKey"
+
+	sgSecretSealSeal  = sgSecretSeal + ".Seal"
+	sgSecretSealSuite = sgSecretSeal + ".SealSuite"
 )
 
 // sgSealerMethods are Sealer's own methods, by types.Func.FullName: with
@@ -84,7 +92,8 @@ var sgSealerMethods = []string{
 }
 
 // sgTargets is every guarded function, by types.Func.FullName.
-var sgTargets = []string{sgSeal, sgSealBound, sgSealUnbound, sgNewSealer, sgSealWith, sgArchiveSeal, sgChooseSealKey}
+var sgTargets = []string{sgSeal, sgSealBound, sgSealUnbound, sgNewSealer, sgSealWith, sgArchiveSeal, sgChooseSealKey,
+	sgSecretSealSeal, sgSecretSealSuite}
 
 // sealGuardAllowed is the allowlist: an enclosing function (FullName) and
 // the guarded functions it may use. Nothing else may use any of them.
@@ -115,6 +124,16 @@ var sealGuardAllowed = map[string][]string{
 	// CARLOS_SECRETS_KEY: the deployment key on a platform box, the fleet's
 	// on a fleet box (durability §5.4, plan 3a choice 2).
 	"(*" + sgModule + "/internal/hostfiles.ItemSealer).seal": {sgSealBound},
+	// The CSB3 envelope's own writer, built on the suite sealer. Nothing in
+	// production seals CSB3 yet (PQ secrets slice 1a); sealKeyFor's and the
+	// browser form's CSB3 seals get their rows with the code that makes
+	// them.
+	sgSecretSealSeal: {sgSecretSealSuite},
+	// The CME2 maintenance envelope's writer, on the same suite with its
+	// own info and AAD. It seals private operation input, output and
+	// environment snapshots, never a secret, and nothing in production
+	// calls it yet.
+	sgModule + "/internal/maintenance.Seal": {sgSecretSealSuite},
 }
 
 // sgFinding is one use the allowlist does not admit.
@@ -141,60 +160,21 @@ func sgRoot(t *testing.T) string {
 	return root
 }
 
-// sgEnv type-checks the files a linux/amd64 build compiles. Files left out
-// by build constraints are checked by sgIgnoredFiles.
-func sgEnv() []string {
-	return append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
-}
-
 // sgReaches reports whether a package can name a guarded function: it is
-// one of their packages, or it imports one. A package that imports neither
+// one of their packages, or it imports one. A package that imports none
 // cannot refer to their objects (chooseSealKey is unexported).
 func sgReaches(path string, imports map[string]*packages.Package) bool {
-	for _, p := range []string{sgAppconfig, sgArchive, sgConsole} {
+	for _, p := range []string{sgAppconfig, sgArchive, sgConsole, sgSecretSeal} {
 		if path == p {
 			return true
 		}
 	}
-	return imports[sgAppconfig] != nil || imports[sgArchive] != nil
+	return imports[sgAppconfig] != nil || imports[sgArchive] != nil || imports[sgSecretSeal] != nil
 }
 
-// sgList is every package of the module, names, imports and files only.
-func sgList(t *testing.T, root string) []*packages.Package {
-	t.Helper()
-	cfg := &packages.Config{Dir: root, Env: sgEnv(),
-		Mode: packages.NeedName | packages.NeedImports | packages.NeedFiles}
-	pkgs, err := packages.Load(cfg, "./...")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if packages.PrintErrors(pkgs) > 0 {
-		t.Fatal("listing the module failed")
-	}
-	return pkgs
-}
-
-// sgLoad type-checks the named packages from source, with overlay.
-func sgLoad(t *testing.T, root string, overlay map[string][]byte, paths []string) []*packages.Package {
-	t.Helper()
-	cfg := &packages.Config{Dir: root, Env: sgEnv(), Overlay: overlay,
-		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax |
-			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}
-	pkgs, err := packages.Load(cfg, paths...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if packages.PrintErrors(pkgs) > 0 {
-		t.Fatal("type-checking the guarded packages failed")
-	}
-	return pkgs
-}
-
-// sgIsSealer reports whether typ is appconfig.Sealer.
-func sgIsSealer(typ types.Type) bool {
-	n, ok := types.Unalias(typ).(*types.Named)
-	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == sgAppconfig && n.Obj().Name() == "Sealer"
-}
+// sgIsSealer reports whether typ is appconfig.Sealer or *appconfig.Sealer:
+// an element literal elided in a []*Sealer is recorded with type *Sealer.
+func sgIsSealer(typ types.Type) bool { return sourceguardtest.IsNamed(typ, sgAppconfig, "Sealer") }
 
 // sgScan returns every use the allowlist does not admit, and how often each
 // allowed (enclosing, target) pair was seen. Positions are relative to root.
@@ -244,7 +224,7 @@ func sgScan(root string, pkgs []*packages.Package) ([]sgFinding, map[string]int)
 						in = fn.FullName()
 					}
 				}
-				writes := sgWrites(decl)
+				writes := sourceguardtest.Writes(decl, false)
 				ast.Inspect(decl, func(n ast.Node) bool {
 					switch n := n.(type) {
 					case *ast.Ident:
@@ -293,62 +273,12 @@ func sgScan(root string, pkgs []*packages.Package) ([]sgFinding, map[string]int)
 	return out, seen
 }
 
-// sgWrites is every identifier in decl that names something being written:
-// the selector chain of an assignment's or an increment's target, of a
-// range's assigned key and value, and of an operand whose address is taken
-// (through the pointer, a write). For a Sealer field, that is building a
-// sealer.
-func sgWrites(decl ast.Decl) map[*ast.Ident]bool {
-	out := map[*ast.Ident]bool{}
-	var mark func(e ast.Expr)
-	mark = func(e ast.Expr) {
-		switch e := e.(type) {
-		case *ast.Ident:
-			out[e] = true
-		case *ast.SelectorExpr:
-			out[e.Sel] = true
-			mark(e.X)
-		case *ast.IndexExpr:
-			mark(e.X)
-		case *ast.StarExpr:
-			mark(e.X)
-		case *ast.ParenExpr:
-			mark(e.X)
-		}
-	}
-	ast.Inspect(decl, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.AssignStmt:
-			if n.Tok != token.DEFINE {
-				for _, e := range n.Lhs {
-					mark(e)
-				}
-			}
-		case *ast.IncDecStmt:
-			mark(n.X)
-		case *ast.RangeStmt:
-			if n.Tok == token.ASSIGN {
-				if n.Key != nil {
-					mark(n.Key)
-				}
-				if n.Value != nil {
-					mark(n.Value)
-				}
-			}
-		case *ast.UnaryExpr:
-			if n.Op == token.AND {
-				mark(n.X)
-			}
-		}
-		return true
-	})
-	return out
-}
-
 // sgIgnoredFiles names every non-test .go file under root, the module path
 // modPath, that the linux listing does not compile and that could name a
-// guarded function: it imports appconfig or archive, or it belongs to
-// appconfig, archive or console and mentions a guarded name. It walks the
+// guarded function: it imports appconfig, archive or secretseal, or it
+// belongs to one of those or to console and names a guarded function (or
+// Sealer) as an identifier anywhere in its syntax: a call, a function value
+// or a declaration, by its own package's unqualified name too. It walks the
 // source tree as go does (no testdata, vendor, "." or "_" directories, no
 // nested module), so it sees what the listing never returns: a file left out
 // by build constraints, and a package whose every file is for another GOOS
@@ -356,7 +286,12 @@ func sgWrites(decl ast.Decl) map[*ast.Ident]bool {
 // load under that file's GOOS or tags.
 func sgIgnoredFiles(t *testing.T, root, modPath string, pkgs []*packages.Package) []string {
 	t.Helper()
-	names := []string{"chooseSealKey", "NewSealer", "SealBound", "SealUnbound", "sealWith", "Seal(", "Sealer{"}
+	// Each guarded function's bare name, from sgTargets, so a new target is
+	// covered here too; and Sealer, whose literal only NewSealer may build.
+	names := map[string]bool{"Sealer": true}
+	for _, target := range sgTargets {
+		names[target[strings.LastIndex(target, ".")+1:]] = true
+	}
 	compiled := map[string]bool{}
 	for _, pkg := range pkgs {
 		for _, path := range pkg.GoFiles {
@@ -388,13 +323,13 @@ func sgIgnoredFiles(t *testing.T, root, modPath string, pkgs []*packages.Package
 		if err != nil {
 			return err
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ImportsOnly)
+		f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
 		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		hit := ""
 		for _, imp := range f.Imports {
-			if p, _ := strconv.Unquote(imp.Path.Value); p == sgAppconfig || p == sgArchive {
+			if p, _ := strconv.Unquote(imp.Path.Value); p == sgAppconfig || p == sgArchive || p == sgSecretSeal {
 				hit = "imports " + p
 			}
 		}
@@ -404,12 +339,12 @@ func sgIgnoredFiles(t *testing.T, root, modPath string, pkgs []*packages.Package
 			pkgPath += "/" + dir
 		}
 		if hit == "" && sgReaches(pkgPath, nil) {
-			for _, name := range names {
-				if bytes.Contains(src, []byte(name)) {
-					hit = "mentions " + name
-					break
+			ast.Inspect(f, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && hit == "" && names[id.Name] {
+					hit = "names " + id.Name
 				}
-			}
+				return hit == ""
+			})
 		}
 		if hit != "" {
 			out = append(out, filepath.ToSlash(r)+": "+hit)
@@ -425,14 +360,14 @@ func sgIgnoredFiles(t *testing.T, root, modPath string, pkgs []*packages.Package
 
 func TestOnlySealKeyForBuildsSealers(t *testing.T) {
 	root := sgRoot(t)
-	listed := sgList(t, root)
+	listed := sourceguardtest.List(t, root)
 	var paths []string
 	for _, p := range listed {
 		if sgReaches(p.PkgPath, p.Imports) {
 			paths = append(paths, p.PkgPath)
 		}
 	}
-	pkgs := sgLoad(t, root, nil, paths)
+	pkgs := sourceguardtest.Load(t, root, nil, paths)
 	t.Logf("type-checked %d package(s) that can reach a sealing function: %s", len(pkgs), strings.Join(paths, " "))
 
 	t.Run("targets resolve", func(t *testing.T) {
@@ -511,16 +446,28 @@ func TestOnlySealKeyForBuildsSealers(t *testing.T) {
 
 	t.Run("a package wholly for another GOOS", func(t *testing.T) {
 		dir := filepath.Join(root, "internal", "console", "testdata", "sealguard", "darwinonly")
-		got := sgIgnoredFiles(t, dir, sgModule+"/internal/console/testdata/sealguard/darwinonly", sgList(t, dir))
+		got := sgIgnoredFiles(t, dir, sgModule+"/internal/console/testdata/sealguard/darwinonly", sourceguardtest.List(t, dir))
 		want := []string{"sealy/sealy.go: imports " + sgAppconfig}
 		if !slices.Equal(got, want) {
 			t.Errorf("a package whose every file is for darwin: the guard named %v, want %v", got, want)
 		}
 	})
 
+	t.Run("a same-package file another build compiles", func(t *testing.T) {
+		// The fixture's tree stands in for the module root, so its
+		// internal/secretseal is the guarded package: the excluded file
+		// names Seal without importing anything.
+		dir := filepath.Join(root, "internal", "console", "testdata", "sealguard", "excluded")
+		got := sgIgnoredFiles(t, dir, sgModule, sourceguardtest.List(t, dir))
+		want := []string{"internal/secretseal/excluded.go: names Seal"}
+		if !slices.Equal(got, want) {
+			t.Errorf("a darwin-only file of secretseal using its own Seal as a value: the guard named %v, want %v", got, want)
+		}
+	})
+
 	t.Run("fixtures are named", func(t *testing.T) {
 		overlay, want := sgFixtures(t, root)
-		fpkgs := sgLoad(t, root, overlay, []string{sgConsole, sgAppconfig})
+		fpkgs := sourceguardtest.Load(t, root, overlay, []string{sgConsole, sgAppconfig})
 		findings, _ := sgScan(root, fpkgs)
 		var got []string
 		for _, f := range findings {
@@ -578,7 +525,10 @@ func TestOnlySealKeyForBuildsSealers(t *testing.T) {
 //     sealKeyFor nor the config PUT's check;
 //   - method: a new method on Sealer that fills a zero sealer's fields from
 //     its arguments;
-//   - methodwrite: one of Sealer's named methods (Bound) writing a field.
+//   - methodwrite: one of Sealer's named methods (Bound) writing a field;
+//   - secretseal: a console function sealing CSB3 with secretseal.Seal, and
+//     a package-level function value of secretseal.SealSuite, both
+//     bypassing sealKeyFor.
 //
 // The darwinonly fixture, a package whose every file is for darwin, is
 // walked by its own subtest: it is not laid over anything.
@@ -603,6 +553,7 @@ func sgFixtures(t *testing.T, root string) (map[string][]byte, []string) {
 		filepath.Join(appconfigDir, "zz_sealguard_fields.go"):   read("ctor/fieldassign.go"),
 		filepath.Join(appconfigDir, "zz_sealguard_sealwith.go"): read("ctor/sealwith.go"),
 		filepath.Join(appconfigDir, "zz_sealguard_method.go"):   read("ctor/method.go"),
+		filepath.Join(consoleDir, "zz_sealguard_secretseal.go"): read("secretseal/secretseal.go"),
 	}
 	// methodwrite: one of Sealer's own methods writes a field. Only NewSealer
 	// may; the fixture rewrites Bound in an overlay of the real sealer.go.
@@ -657,5 +608,7 @@ func sgFixtures(t *testing.T, root string) (map[string][]byte, []string) {
 		"appconfig.Sealer.binding write in (*" + sgAppconfig + ".Sealer).SealGuardFill",
 		"appconfig.Sealer.bound write in (*" + sgAppconfig + ".Sealer).SealGuardFill",
 		"appconfig.Sealer.bound write in (" + sgAppconfig + ".Sealer).Bound",
+		sgSecretSealSeal + " in " + sgConsole + ".sealGuardPQ",
+		sgSecretSealSuite + " in ",
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -145,7 +146,7 @@ func TestGrantMintsAndDelivers(t *testing.T) {
 	if v := vars["TITO_S3_ACCESS_KEY"]; v.Kind != "secret" || v.Envelope == "" {
 		t.Fatalf("TITO_S3_ACCESS_KEY = %+v", v)
 	}
-	gotID, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, vars["TITO_S3_ACCESS_KEY"].Envelope)
+	gotID, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "titogo"}, vars["TITO_S3_ACCESS_KEY"].Envelope)
 	if err != nil || string(gotID) != rec.Provisioned.KeyID {
 		t.Fatalf("delivered access key = %q, %v; want %q", gotID, err, rec.Provisioned.KeyID)
 	}
@@ -153,7 +154,7 @@ func TestGrantMintsAndDelivers(t *testing.T) {
 	if sk.Kind != "secret" || sk.Value != "" {
 		t.Fatalf("TITO_S3_SECRET_KEY = %+v (secret must never be plaintext)", sk)
 	}
-	gotSecret, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, sk.Envelope)
+	gotSecret, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "titogo"}, sk.Envelope)
 	if err != nil || string(gotSecret) != secret {
 		t.Fatalf("delivered secret = %q, %v; want %q", gotSecret, err, secret)
 	}
@@ -244,7 +245,7 @@ func TestGrantResumesAfterEachStepFailure(t *testing.T) {
 				t.Fatalf("recorded key %q not live: %v", rec.Provisioned.KeyID, u.Keys)
 			}
 			env := mustVars(t, s, "bab", "titogo")["TITO_S3_SECRET_KEY"].Envelope
-			got, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, env)
+			got, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "titogo"}, env)
 			if err != nil || string(got) != u.Keys[rec.Provisioned.KeyID] {
 				t.Fatalf("delivered secret = %q, %v; want %q", got, err, u.Keys[rec.Provisioned.KeyID])
 			}
@@ -278,11 +279,11 @@ func TestGrantResumesAfterEachStepFailure(t *testing.T) {
 			t.Fatalf("recorded key = %q, want the SECOND mint MEMKEY2", rec.Provisioned.KeyID)
 		}
 		vars := mustVars(t, s, "bab", "titogo")
-		gotID, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, vars["TITO_S3_ACCESS_KEY"].Envelope)
+		gotID, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "titogo"}, vars["TITO_S3_ACCESS_KEY"].Envelope)
 		if err != nil || string(gotID) != "MEMKEY2" {
 			t.Fatalf("delivered access key = %q, %v; want MEMKEY2", gotID, err)
 		}
-		gotSecret, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, vars["TITO_S3_SECRET_KEY"].Envelope)
+		gotSecret, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "titogo"}, vars["TITO_S3_SECRET_KEY"].Envelope)
 		if err != nil || string(gotSecret) != u.Keys["MEMKEY2"] {
 			t.Fatalf("delivered secret = %q, %v; want %q", gotSecret, err, u.Keys["MEMKEY2"])
 		}
@@ -400,7 +401,7 @@ func TestGrantRepairsWrongKindVar(t *testing.T) {
 		t.Fatalf("secret not repaired: %+v", sk)
 	}
 	live := p.Users["carlos-store-bab-titogo"].Keys[rec.Provisioned.KeyID]
-	got, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, sk.Envelope)
+	got, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "titogo"}, sk.Envelope)
 	if err != nil || string(got) != live {
 		t.Fatalf("repaired secret = %q, %v; want %q", got, err, live)
 	}
@@ -595,7 +596,7 @@ func openVar(t *testing.T, priv *ecdh.PrivateKey, s release.Store, acct, app, na
 	if v.Kind != "secret" || v.Envelope == "" {
 		t.Fatalf("%s = %+v, want a sealed secret", name, v)
 	}
-	plain, err := appconfig.Open(priv, appconfig.Binding{Account: acct, App: app}, v.Envelope)
+	plain, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: acct, App: app}, v.Envelope)
 	if err != nil {
 		t.Fatalf("open %s: %v", name, err)
 	}

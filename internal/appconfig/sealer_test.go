@@ -21,7 +21,7 @@ func TestSealerSealsToItsKeyAndRecordsTheFingerprint(t *testing.T) {
 		if v.SealedTo != KeyFingerprint(pub) || v.SealedTo != s.Fingerprint() {
 			t.Fatalf("bound=%v: SealedTo = %q, want %q", bound, v.SealedTo, KeyFingerprint(pub))
 		}
-		got, err := Open(priv, b, v.Envelope)
+		got, err := openP256ForTest(t, priv, b, v.Envelope)
 		if err != nil || string(got) != "s3kr1t" {
 			t.Fatalf("bound=%v: Open = %q, %v", bound, got, err)
 		}

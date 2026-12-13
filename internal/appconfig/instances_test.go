@@ -481,7 +481,7 @@ func TestSyncRendersTheInstanceOverlayForItsOwnRouteOnly(t *testing.T) {
 	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
 	unitRoute(t, reg, "cart.example.com", "titogo", "bab", "")
 
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	book, err := os.ReadFile(filepath.Join(envDir, "book.example.com.env"))
@@ -506,7 +506,7 @@ func TestSyncRendersTheInstanceOverlayForItsOwnRouteOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMergedHost: %v", err)
 	}
-	rendered, err := RenderEnv(want, priv, Binding{Account: "bab", App: "titogo"})
+	rendered, err := RenderEnv(want, testKeys(t, priv, nil), Binding{Account: "bab", App: "titogo"})
 	if err != nil {
 		t.Fatalf("RenderEnv: %v", err)
 	}
@@ -531,7 +531,7 @@ func TestSyncCostsOneListingPerAppAndOneGetPerOverlay(t *testing.T) {
 	unitRoute(t, reg, "desk.example.com", "titogo", "bab", "")
 
 	s := newCountingStore(base)
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	if got := s.n(s.lists, InstancesConfigPrefix("bab", "titogo")); got != 1 {
@@ -578,7 +578,7 @@ func TestSyncPaysNoGetForAnExecBackedRoutesOverlay(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	s := newCountingStore(base)
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	if got := s.n(s.gets, InstanceConfigKey("bab", "titogo", "book.example.com")); got != 0 {
@@ -612,7 +612,7 @@ func TestSyncPrintsNothingForAnExecBackedRoutesOverlayGetFailure(t *testing.T) {
 	failing := &failingKeyStore{Store: base, failKey: InstanceConfigKey("bab", "titogo", "book.example.com"),
 		err: errors.New("s3: transient 503 SlowDown")}
 	out := captureStdout(t, func() {
-		if err := Sync(ctx, reg, failing, priv, envDir, func(string) error { return nil }, nil); err != nil {
+		if err := Sync(ctx, reg, failing, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
 	})
@@ -652,7 +652,7 @@ func TestSyncReportsEachRoutesOverlayGetFailureSeparately(t *testing.T) {
 		map[string]Var{"TENANT": {Kind: "env", Value: "book"}}, nil); err != nil {
 		t.Fatalf("ApplyInstance: %v", err)
 	}
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync (baseline): %v", err)
 	}
 	delivered, err := os.ReadFile(filepath.Join(envDir, "book.example.com.env"))
@@ -678,7 +678,7 @@ func TestSyncReportsEachRoutesOverlayGetFailureSeparately(t *testing.T) {
 	putInstanceRaw(t, ctx, s, "bab", "titogo", "cart.example.com", &Manifest{Schema: 3, App: "titogo"})
 
 	out := captureStdout(t, func() {
-		if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+		if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
 	})
@@ -720,7 +720,7 @@ func TestSyncLeavesTheFileAloneWhenTheOverlayListingFails(t *testing.T) {
 	failing := &failingListStore{Store: base, failPrefix: InstancesConfigPrefix("bab", "titogo"),
 		err: errors.New("s3: transient 503 SlowDown")}
 	out := captureStdout(t, func() {
-		if err := Sync(ctx, reg, failing, priv, envDir, func(string) error { return nil }, nil); err != nil {
+		if err := Sync(ctx, reg, failing, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
 	})
@@ -756,7 +756,7 @@ func TestSyncDedupsTheOverlayListingFailureAcrossTwoRoutesOfOneApp(t *testing.T)
 	failing := &failingListStore{Store: base, failPrefix: InstancesConfigPrefix("bab", "titogo"),
 		err: errors.New("s3: transient 503 SlowDown")}
 	out := captureStdout(t, func() {
-		if err := Sync(ctx, reg, failing, priv, envDir, func(string) error { return nil }, nil); err != nil {
+		if err := Sync(ctx, reg, failing, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
 	})
@@ -801,7 +801,7 @@ func TestSyncExecDedupsTheOverlayListingFailureAcrossTwoRoutesOfOneApp(t *testin
 	failing := &failingListStore{Store: base, failPrefix: InstancesConfigPrefix("bab", "titogo"),
 		err: errors.New("s3: transient 503 SlowDown")}
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, failing, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, failing, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -853,7 +853,7 @@ func TestSyncRefusesToDropHandStagedKeysForAnOverlayAlone(t *testing.T) {
 
 	var restarted []string
 	out := captureStdout(t, func() {
-		if err := Sync(ctx, reg, s, priv, envDir, func(h string) error {
+		if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(h string) error {
 			restarted = append(restarted, h)
 			return nil
 		}, nil); err != nil {
@@ -883,7 +883,7 @@ func TestSyncConvergesAnOverlayAloneWhenNothingIsLost(t *testing.T) {
 		t.Fatalf("ApplyInstance: %v", err)
 	}
 	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	cur, err := os.ReadFile(filepath.Join(envDir, "book.example.com.env"))
@@ -906,7 +906,7 @@ func TestSyncStillLeavesUnconfiguredAppsAlone(t *testing.T) {
 	if err := os.WriteFile(path, []byte(staged), 0o600); err != nil {
 		t.Fatalf("stage file: %v", err)
 	}
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	cur, err := os.ReadFile(path)
@@ -940,7 +940,7 @@ func TestSyncExecRendersTheInstanceOverlayForItsOwnRouteOnly(t *testing.T) {
 	}
 
 	s := newCountingStore(base)
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	book, err := os.ReadFile(filepath.Join(dd, "book.example.com.config.env"))
@@ -989,7 +989,7 @@ func TestSyncExecNeverReadsExecDeliveryFromTheInstanceLayer(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dd, "router.example.com.config.env")); !os.IsNotExist(err) {
@@ -1002,7 +1002,7 @@ func TestSyncExecNeverReadsExecDeliveryFromTheInstanceLayer(t *testing.T) {
 	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
 		t.Fatalf("SetExecDelivery: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec (opted in): %v", err)
 	}
 	cur, err := os.ReadFile(filepath.Join(dd, "router.example.com.config.env"))
@@ -1045,7 +1045,7 @@ func TestSyncExecReportsEachRoutesOverlayGetFailureSeparately(t *testing.T) {
 	}
 
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -1093,7 +1093,7 @@ func TestSyncExecConvergesAnOverlayAloneInsteadOfRemoving(t *testing.T) {
 			t.Fatalf("stage %s: %v", host, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	book, err := os.ReadFile(filepath.Join(dd, "book.example.com.config.env"))
@@ -1140,7 +1140,7 @@ func TestSyncExecMassRemovalGuardHoldsRemovalsButNotOverlays(t *testing.T) {
 		}
 	}
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -1235,7 +1235,7 @@ func TestOnePassOverEveryInstanceLayerShape(t *testing.T) {
 
 	acks := map[string]ConfigAck{}
 	collect := func(a ConfigAck) { acks[a.Host] = a }
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", collect); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", collect); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	read := func(host string) string {
@@ -1276,7 +1276,7 @@ func TestOnePassOverEveryInstanceLayerShape(t *testing.T) {
 		t.Fatalf("DeleteInstanceConfig: %v", err)
 	}
 	acks = map[string]ConfigAck{}
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", collect); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", collect); err != nil {
 		t.Fatalf("SyncExec (after delete): %v", err)
 	}
 	if got := read("book.example.com"); !strings.Contains(got, "TENANT=none\n") {
@@ -1306,7 +1306,7 @@ func TestSyncConvergesBackToTheBundleAfterAnOverlayIsDeleted(t *testing.T) {
 	}
 	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
 
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	before, err := os.ReadFile(filepath.Join(envDir, "book.example.com.env"))
@@ -1320,7 +1320,7 @@ func TestSyncConvergesBackToTheBundleAfterAnOverlayIsDeleted(t *testing.T) {
 	if err := DeleteInstanceConfig(ctx, s, "bab", "titogo", "book.example.com"); err != nil {
 		t.Fatalf("DeleteInstanceConfig: %v", err)
 	}
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync (after delete): %v", err)
 	}
 	after, err := os.ReadFile(filepath.Join(envDir, "book.example.com.env"))
@@ -1353,7 +1353,7 @@ func TestSyncDoesNotRestartAnUnchangedSiblingWhileAnOverlayIsResolved(t *testing
 		restarted = append(restarted, host)
 		return nil
 	}
-	if err := Sync(ctx, reg, s, priv, envDir, record, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, record, nil); err != nil {
 		t.Fatalf("Sync (baseline): %v", err)
 	}
 	restarted = nil
@@ -1362,7 +1362,7 @@ func TestSyncDoesNotRestartAnUnchangedSiblingWhileAnOverlayIsResolved(t *testing
 		map[string]Var{"TENANT": {Kind: "env", Value: "book"}}, nil); err != nil {
 		t.Fatalf("ApplyInstance: %v", err)
 	}
-	if err := Sync(ctx, reg, s, priv, envDir, record, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, record, nil); err != nil {
 		t.Fatalf("Sync (overlay pass): %v", err)
 	}
 	if len(restarted) != 1 || restarted[0] != "book.example.com" {
@@ -1394,7 +1394,7 @@ func TestSyncExecDoesNotBounceAnUnchangedSiblingWhileAnOverlayIsResolved(t *test
 		bounced = append(bounced, host)
 		return nil
 	}
-	if err := SyncExec(ctx, reg, s, priv, dd, record, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, record, "", nil); err != nil {
 		t.Fatalf("SyncExec (baseline): %v", err)
 	}
 	bounced = nil
@@ -1403,7 +1403,7 @@ func TestSyncExecDoesNotBounceAnUnchangedSiblingWhileAnOverlayIsResolved(t *test
 		map[string]Var{"TENANT": {Kind: "env", Value: "book"}}, nil); err != nil {
 		t.Fatalf("ApplyInstance: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, priv, dd, record, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, record, "", nil); err != nil {
 		t.Fatalf("SyncExec (overlay pass): %v", err)
 	}
 	if len(bounced) != 1 || bounced[0] != "book.example.com" {

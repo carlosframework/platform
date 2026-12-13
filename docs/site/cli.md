@@ -1447,6 +1447,8 @@ In direct-bucket mode, `carlos secrets set` refuses for any account that owns a 
 
 `carlos secrets fingerprint` prints the fingerprint of the `CARLOS_SECRETS_KEY` in `/etc/carlos/host.env`, or in the file you name with `--file`. It runs on your machine, calls no console and never prints the key.
 
+`carlos secrets status` counts the secrets stored in a deployment's app config by encryption format: the old format (v1), P-256 (CSB2) and post-quantum (CSB3). It is for platform operators and reads the deployment bucket directly, so run it with bucket credentials set. It counts config only, not escrow. If your terminal holds `CARLOS_SECRETS_KEY` or `CARLOS_SECRETS_KEM_KEY`, it also checks that each secret opens with the key you hold. Don't put `CARLOS_SECRETS_KEM_KEY` in a box's host.env yet: boxes take that key only from a later release.
+
 Versions, digests and `--if-version` work as they do for `carlos env`, see
 [Config versions and digests](#config-versions-and-digests). A secret's digest
 is computed from its sealed envelope, so it reveals nothing about the value

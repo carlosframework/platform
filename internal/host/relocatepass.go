@@ -149,13 +149,11 @@ func relocationRuntimeConfig(getenv func(string) string, a *ClaimAssembly, provi
 	}
 	cfg.ReleasePub = in.Pub
 	cfg.Ratchet = pointerRatchet(false, cfg.OptDir, cfg.DataDir, getenv)
-	if raw := getenv("CARLOS_SECRETS_KEY"); raw != "" {
-		key, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
-		if err != nil {
-			return RelocationAssemblyConfig{}, err
-		}
-		cfg.SecretsKey = key
+	keys, err := appconfig.LoadKeys(getenv)
+	if err != nil {
+		return RelocationAssemblyConfig{}, err
 	}
+	cfg.SecretsKeys = keys
 	return cfg, nil
 }
 

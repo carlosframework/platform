@@ -1,6 +1,6 @@
 #!/bin/sh
 # Every check after the gate, side by side: a check per shard (one shard
-# runs three, in turn; see MEMORY).
+# runs three, in turn, see MEMORY; another runs two, see WASM).
 #
 # amadan runs steps one after another and the shards of one step at the
 # same time. These checks used to be eight steps of their own (20-cross@5
@@ -36,6 +36,10 @@
 # A chain runs every check whatever an earlier one says, and its shard
 # fails if any of them fails.
 #
+# WASM. The wasm check (internal/secretseal builds for js/wasm) takes a few
+# seconds, so it rides after code-health-record, the shortest check, rather
+# than taking a shard and renaming the step.
+#
 # MAIN ONLY. The checks in main_only run on the default branch and are
 # skipped on every other branch (Paul, 2026-12-12). They are the expensive
 # ones: race is the step's long pole (about 620 s, 55 GB at peak) and the
@@ -70,7 +74,7 @@ set -eu
 shard=${AMADAN_SHARD:?this step must be run by amadan CI, which sets AMADAN_SHARD}
 shards=${AMADAN_SHARD_COUNT:?this step must be run by amadan CI, which sets AMADAN_SHARD_COUNT}
 
-checks="race staticcheck+code-health+govulncheck cross:0 cross:1 cross:2 cross:3 cross:4 minio-contract gitleaks code-health-record"
+checks="race staticcheck+code-health+govulncheck cross:0 cross:1 cross:2 cross:3 cross:4 minio-contract gitleaks code-health-record+wasm"
 main_only="race staticcheck govulncheck"
 
 # The fences. The shard count in this file's name must be the number of

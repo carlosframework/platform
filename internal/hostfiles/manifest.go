@@ -39,9 +39,10 @@ type Entry struct {
 	Deleted bool   `json:"deleted,omitempty"`
 	Torn    bool   `json:"torn,omitempty"`
 	Skipped string `json:"skipped,omitempty"`
-	// Sealed is "v2" for a sealed platform item (sealed.go): Object holds
-	// an appconfig v2 envelope of the item, and SHA256 and Size are the
-	// envelope's, so checkEntry and fetch verify it as any other object.
+	// Sealed is "v2" or "v3" for a sealed platform item (sealed.go):
+	// Object holds an envelope of the item, CSB2 for "v2" and CSB3 for
+	// "v3", and SHA256 and Size are the envelope's, so checkEntry and fetch
+	// verify it as any other object.
 	// PlainMAC is ItemSealer.MAC of the plaintext. Both are additive: an
 	// entry without them is as before.
 	Sealed   string `json:"sealed,omitempty"`

@@ -351,6 +351,51 @@ func TestEnvFormBoundedInput(t *testing.T) {
 	}
 }
 
+// The settings form takes a post of exactly 1 MiB and refuses one byte
+// more as too large, with nothing written. Built from the literal, like
+// TestAPIConfigPutAtCap, so the bodies are the contract and not whatever
+// the constant says.
+func TestEnvFormAtCap(t *testing.T) {
+	const limit = 1 << 20
+	e := newEnvFx(t)
+	e.saving()
+	f := envFields(t, e.page(t))
+	f.Set("op", "save")
+	f.Set("val.default.LOG_LEVEL", "")
+	pad := limit - len(f.Encode())
+	// encoded is the whole form with LOG_LEVEL padded to n bytes of 'a',
+	// which URL-encodes as itself.
+	encoded := func(n int) string {
+		f.Set("val.default.LOG_LEVEL", strings.Repeat("a", n))
+		return f.Encode()
+	}
+
+	over := encoded(pad + 1)
+	if len(over) != limit+1 {
+		t.Fatalf("over-cap form is %d bytes, want %d", len(over), limit+1)
+	}
+	status, body := e.rawPost(t, "application/x-www-form-urlencoded", over)
+	if status != http.StatusRequestEntityTooLarge || !strings.Contains(body, "This form is too large.") {
+		t.Fatalf("form of %d bytes = %d, want 413 and the too-large line:\n%s", limit+1, status, envBanner(body))
+	}
+	e.noWrites(t)
+
+	at := encoded(pad)
+	if len(at) != limit {
+		t.Fatalf("at-cap form is %d bytes, want %d", len(at), limit)
+	}
+	status, body = e.rawPost(t, "application/x-www-form-urlencoded", at)
+	if status == http.StatusRequestEntityTooLarge || strings.Contains(body, "This form is too large.") {
+		t.Fatalf("form of exactly %d bytes refused as too large (%d)", limit, status)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("form of exactly %d bytes = %d, want 200:\n%s", limit, status, envBanner(body))
+	}
+	if got := e.stored(t).Vars["LOG_LEVEL"].Value; len(got) != pad {
+		t.Fatalf("stored LOG_LEVEL is %d bytes, want %d", len(got), pad)
+	}
+}
+
 // failRead makes key fail every read ("" heals it).
 func (e *envFx) failRead(key string) {
 	e.spy.mu.Lock()

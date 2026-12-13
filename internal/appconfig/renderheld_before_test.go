@@ -27,7 +27,7 @@ func TestRenderHeldBeforeAnswersTheHashBeforeTheWrite(t *testing.T) {
 	path := ConfigEnvPath(dd, rt)
 
 	refused := errors.New("the journal refused")
-	if _, err := RenderHeldBefore(ctx, s, priv, dd, rt, heldOp, heldBox, func(string) error { return refused }); !errors.Is(err, refused) {
+	if _, err := RenderHeldBefore(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, func(string) error { return refused }); !errors.Is(err, refused) {
 		t.Fatalf("a refusing callback: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -38,7 +38,7 @@ func TestRenderHeldBeforeAnswersTheHashBeforeTheWrite(t *testing.T) {
 	}
 
 	var told string
-	got, err := RenderHeldBefore(ctx, s, priv, dd, rt, heldOp, heldBox, func(sha string) error {
+	got, err := RenderHeldBefore(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, func(sha string) error {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Errorf("the file was there before the callback: %v", err)
 		}

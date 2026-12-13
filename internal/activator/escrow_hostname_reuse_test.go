@@ -29,7 +29,7 @@ func TestEscrowHostnameReuseInheritsOrRefusesAfterKeyChange(t *testing.T) {
 			next, nrt := otherBox(t, b, rt)
 			nrt.Incarnation = 2
 			if changeKey {
-				next.EscrowKey = testEscrowKey(t)
+				next.EscrowKeys = testEscrowKeys(t)
 			}
 			if err := next.Registry.Upsert(nrt); err != nil {
 				t.Fatal(err)

@@ -368,3 +368,123 @@ func TestCensusCardReviewsAnEnvelopeAlone(t *testing.T) {
 		t.Errorf("card:\n%s", card)
 	}
 }
+
+// moveFixture moves the frozen legacy unit Wake whole into a new unit,
+// wakeBody, in the same file: the scan has no Wake and a wakeBody with the
+// same reads.
+func moveFixture(t *testing.T) (rootReadScan, rootReadInventory, string) {
+	t.Helper()
+	got, inv, seal := proposeFixture(t)
+	got.Entries = append(got.Entries[1:], rootReadEntry{File: "internal/a/a.go", Unit: "wakeBody", Kinds: "registry:Host@3,registry:DBPath@13", Digest: strings.Repeat("9", 64)})
+	delete(got.Declarations, "internal/a/a.go:Wake")
+	got.Declarations["internal/a/a.go:wakeBody"] = strings.Repeat("9", 64)
+	return got, inv, seal
+}
+
+// A unit moved whole is recorded as a transfer, not a deletion beside an
+// unrelated new unit (AGENTS.md, "Getting a change approved"): a new unit
+// whose claim starts "moved from <file>:<unit>; " carries that removed
+// unit's class, task and basis, with the ruling and claim appended as a
+// body change would, and the removed unit's retirement names where it
+// went. The overlay still leaves the census clean.
+func TestCensusProposalRecordsAMoveWithItsPriorBasis(t *testing.T) {
+	got, inv, seal := moveFixture(t)
+	cs := classifyRootReads(got, inv, seal)
+	if c := classesOf(cs); c["internal/a/a.go:Wake"] != censusRemoved || c["internal/a/a.go:wakeBody"] != censusNew {
+		t.Fatalf("classes = %v, want Wake removed and wakeBody new", c)
+	}
+	claim := "moved from internal/a/a.go:Wake; the wake's body, called only by Wake's callers"
+	p, err := proposeRootReads(got, inv, seal, "x", map[string]string{"internal/a/a.go:wakeBody": claim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := strings.Join([]string{"internal/a/a.go", "wakeBody", "legacy", "accepted-legacy", "accepted-legacy;rev3=J1;basis=root-route;rev3=census-ruling-x;basis=" + claim, "registry:Host@3,registry:DBPath@13", strings.Repeat("9", 64)}, "\t")
+	e := classifiedRootRead{rootReadEntry: rootReadEntry{File: "internal/a/a.go", Unit: "wakeBody", Kinds: "registry:Host@3,registry:DBPath@13", Digest: strings.Repeat("9", 64)}, Class: "legacy", Task: "accepted-legacy", Basis: "accepted-legacy;rev3=J1;basis=root-route;rev3=census-ruling-x;basis=" + claim}
+	for _, line := range []string{
+		"@legacy\t" + rootReadLegacyFingerprint(e) + "\t" + row,
+		row,
+		"@remove\tinternal/a/a.go\tWake",
+		"@removed\tinternal/a/a.go\tWake\tH3\tcensus-ruling-x;absent;basis=moved to internal/a/a.go:wakeBody, not deleted: its disposition and basis go with it (see that unit)",
+	} {
+		if !strings.Contains(p.Overlay, line+"\n") {
+			t.Errorf("overlay lacks %q:\n%s", line, p.Overlay)
+		}
+	}
+	after := cloneRootReadInventory(inv)
+	if err := loadRootReadInventory(writeOverlay(t, p.Overlay), &after, true); err != nil {
+		t.Fatalf("%v\n%s", err, p.Overlay)
+	}
+	if errs := censusDiscrepancies(got, after, p.Seal); len(errs) != 0 {
+		t.Fatalf("after the proposal: %v\n%s", errs, p.Overlay)
+	}
+	for _, want := range []string{
+		"moved from `internal/a/a.go:Wake`, carrying its disposition: legacy, task accepted-legacy, basis accepted-legacy;rev3=J1;basis=root-route",
+		"moved to `internal/a/a.go:wakeBody`",
+	} {
+		if !strings.Contains(p.Card, want) {
+			t.Errorf("card lacks %q:\n%s", want, p.Card)
+		}
+	}
+	if strings.Contains(p.Card, "`internal/a/a.go:wakeBody`: reads") {
+		t.Errorf("the card calls the moved unit new:\n%s", p.Card)
+	}
+}
+
+func TestCensusProposalRefusesABadMove(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit   func(*rootReadScan)
+		claims map[string]string
+		want   string
+	}{
+		"from a unit that is still there": {
+			edit:   func(*rootReadScan) {},
+			claims: map[string]string{"internal/a/a.go:wakeBody": "moved from internal/a/b.go:Route; no"},
+			want:   "not a removed unit",
+		},
+		"from a unit nobody had": {
+			edit:   func(*rootReadScan) {},
+			claims: map[string]string{"internal/a/a.go:wakeBody": "moved from internal/a/z.go:Gone; no"},
+			want:   "not a removed unit",
+		},
+		"two units from one": {
+			edit: func(g *rootReadScan) {
+				g.Entries = append(g.Entries, rootReadEntry{File: "internal/a/a.go", Unit: "wakeTail", Kinds: "registry:Host@3", Digest: strings.Repeat("6", 64)})
+				g.Declarations["internal/a/a.go:wakeTail"] = strings.Repeat("6", 64)
+			},
+			claims: map[string]string{
+				"internal/a/a.go:wakeBody": "moved from internal/a/a.go:Wake; half",
+				"internal/a/a.go:wakeTail": "moved from internal/a/a.go:Wake; the other half",
+			},
+			want: "moved to two units",
+		},
+		// An authority unit's move would drop J4's production-caller check,
+		// which follows the old key only (final re-review, Important).
+		"from an authority unit": {
+			edit: func(g *rootReadScan) {
+				var kept []rootReadEntry
+				for _, e := range g.Entries {
+					if e.Unit != "Route" {
+						kept = append(kept, e)
+					}
+				}
+				g.Entries = append(kept, rootReadEntry{File: "internal/a/b.go", Unit: "routeBody", Kinds: "registry:Host@2", Digest: strings.Repeat("5", 64)})
+				delete(g.Declarations, "internal/a/b.go:Route")
+				g.Declarations["internal/a/b.go:routeBody"] = strings.Repeat("5", 64)
+			},
+			claims: map[string]string{
+				"internal/a/a.go:wakeBody":  "moved from internal/a/a.go:Wake; the wake's body",
+				"internal/a/b.go:routeBody": "moved from internal/a/b.go:Route; the route read",
+			},
+			want: "only a frozen legacy unit",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, inv, seal := moveFixture(t)
+			tc.edit(&got)
+			_, err := proposeRootReads(got, inv, seal, "x", tc.claims)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want one mentioning %q", err, tc.want)
+			}
+		})
+	}
+}

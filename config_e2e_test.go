@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -249,7 +250,7 @@ func TestConfigE2EThroughConsole(t *testing.T) {
 	if !ok || bankVar.Kind != "secret" || bankVar.Envelope == "" {
 		t.Fatalf("stored manifest BANK_KEY = %+v, want a sealed secret envelope", bankVar)
 	}
-	plaintext, err := appconfig.Open(secPriv, appconfig.Binding{Account: release.OpsAccount, App: app}, bankVar.Envelope)
+	plaintext, err := appconfigtest.Open(t, secPriv, appconfig.Binding{Account: release.OpsAccount, App: app}, bankVar.Envelope)
 	if err != nil {
 		t.Fatalf("Open the stored envelope with the test's private key: %v", err)
 	}

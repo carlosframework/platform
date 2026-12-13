@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -220,7 +221,7 @@ func TestHALaunchAcknowledgedEnvWritesNothing(t *testing.T) {
 func TestHAPublicationRefusesWithoutAKey(t *testing.T) {
 	ctx := context.Background()
 	b, rt := haLaunchBackend(t, "shop.example.com")
-	b.EscrowKey = nil
+	b.EscrowKeys = appconfig.Keys{}
 	writeEnv(t, b, rt, "CARLOS_ADMIN_TOKEN=t1\n")
 	writeFiles(t, b, rt, map[string]string{"instance.key": "k1"})
 	if _, err := b.openHostFiles(ctx, rt); err == nil {

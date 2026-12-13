@@ -160,7 +160,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"errors"
 	"flag"
@@ -614,7 +613,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		wireCurrentInputs(cache, eb)
 		// Durability 3a: an HA host's secrets publish sealed to this
 		// box's own key, and nothing publishes without one.
-		eb.EscrowKey = haEscrowKey(os.Getenv("CARLOS_SECRETS_KEY"))
+		eb.EscrowKeys = haEscrowKeys(os.Getenv)
 		// Durability 3a, the detector: a raw secret item a box on an older
 		// release published after a host was sealed pages an operator.
 		wireRawSecretPages(eb, PageOperator, metricsBoxLabel(os.Getenv, readMachineID()))
@@ -1948,14 +1947,16 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 // (/etc/carlos/apps needs root). Inert until CARLOS_SECRETS_KEY is set,
 // the same convention as every other optional loop.
 func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string, writes hostwrite.Config) {
-	raw := os.Getenv("CARLOS_SECRETS_KEY")
-	if raw == "" {
-		log.Printf("agent: config sync loop disabled: CARLOS_SECRETS_KEY not set")
-		return
-	}
-	priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
+	keys, err := appconfig.LoadKeys(os.Getenv)
 	if err != nil {
 		log.Printf("agent: config sync loop disabled: %v", err)
+		return
+	}
+	if problem := keys.KEMProblem(); problem != nil {
+		log.Printf("agent: config sync loop: %v", problem)
+	}
+	if keys.P256() == nil {
+		log.Printf("agent: config sync loop disabled: CARLOS_SECRETS_KEY not set")
 		return
 	}
 	ctx := context.Background()
@@ -1969,7 +1970,7 @@ func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string, w
 	for {
 		time.Sleep(delay)
 		delay = time.Hour + rand.N(10*time.Minute)
-		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
+		if err := syncExecSerialized(ctx, reg, store, keys, dd, svc, writes); err != nil {
 			log.Printf("agent: config sync: %v", err)
 		}
 	}
@@ -1990,19 +1991,19 @@ var configSyncMu = make(passLock, 1)
 // syncExecSerialized is the one way either config loop runs SyncExec — the
 // mutex lives in a shared wrapper, not at the call sites, so a future third
 // caller cannot forget it.
-func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
-	return syncExecSerializedFiltered(ctx, nil, reg, store, priv, dd, svc, writes...)
+func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, keys appconfig.Keys, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
+	return syncExecSerializedFiltered(ctx, nil, reg, store, keys, dd, svc, writes...)
 }
 
 // syncExecSerializedFiltered is syncExecSerialized over the routes keep
 // accepts (nil: every route): the scoped pass's config leg (S3 change-index
 // design §4.5). The filter is applied where SyncExec chooses its routes
 // (appconfig.WithRouteFilter), so a route it leaves out costs no read.
-func syncExecSerializedFiltered(ctx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
+func syncExecSerializedFiltered(ctx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, keys appconfig.Keys, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
 	// A joining managed box bounces nothing (managedGateStart).
-	return syncExecLocked(ctx, ctx, keep, reg, store, priv, dd, configLegs{awake: managedAwake(svc, reg), restart: managedGateStart(bounce(svc))}, nil, writes...)
+	return syncExecLocked(ctx, ctx, keep, reg, store, keys, dd, configLegs{awake: managedAwake(svc, reg), restart: managedGateStart(bounce(svc))}, nil, writes...)
 }
 
 // configDirsPending is what the last config pass could not write because a
@@ -2607,14 +2608,16 @@ func (t *stageThrottle) request(host, ver string) {
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in genPollPass, which is tested.
 func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string, writes hostwrite.Config) {
-	raw := os.Getenv("CARLOS_SECRETS_KEY")
-	if raw == "" {
-		log.Printf("agent: config generation loop disabled: CARLOS_SECRETS_KEY not set")
-		return
-	}
-	priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
+	keys, err := appconfig.LoadKeys(os.Getenv)
 	if err != nil {
 		log.Printf("agent: config generation loop disabled: %v", err)
+		return
+	}
+	if problem := keys.KEMProblem(); problem != nil {
+		log.Printf("agent: config generation loop: %v", problem)
+	}
+	if keys.P256() == nil {
+		log.Printf("agent: config generation loop disabled: CARLOS_SECRETS_KEY not set")
 		return
 	}
 	ctx := context.Background()
@@ -2640,13 +2643,13 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string, wr
 			log.Printf("agent: config generation poll: list routes: %v", err)
 			continue
 		}
-		configGenTick(ctx, routes, reg, store, priv, dd, svc, writes, cache)
+		configGenTick(ctx, routes, reg, store, keys, dd, svc, writes, cache)
 	}
 }
 
 // configGenTick is one tick of configGenLoop over the routes it listed, split
 // out so a test can run the loop's own decision.
-func configGenTick(ctx context.Context, routes []registry.Route, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes hostwrite.Config, cache *genCache) {
+func configGenTick(ctx context.Context, routes []registry.Route, reg *registry.Registry, store release.Store, keys appconfig.Keys, dd string, svc *activator.Service, writes hostwrite.Config, cache *genCache) {
 	execChanged, unitChanged, readErrs := genPollPass(ctx, routes, store, cache)
 	if len(readErrs) > 0 {
 		// ONE line per pass, never one per app: a bucket having a bad
@@ -2678,7 +2681,7 @@ func configGenTick(ctx context.Context, routes []registry.Route, reg *registry.R
 	if !execChanged {
 		return
 	}
-	if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
+	if err := syncExecSerialized(ctx, reg, store, keys, dd, svc, writes); err != nil {
 		log.Printf("agent: config generation sync: %v", err)
 	}
 }
@@ -3502,12 +3505,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		declinedHoldsStay("no release key")
 		return // ditto
 	}
-	var priv *ecdh.PrivateKey
-	if raw := os.Getenv("CARLOS_SECRETS_KEY"); raw != "" {
-		if p, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY"); err == nil {
-			priv = p
-		}
-	}
+	// A CARLOS_SECRETS_KEY that does not parse leaves no keys (LoadKeys
+	// returns the zero Keys), and the config leg is omitted; configSyncLoop
+	// logged that, and any KEM key problem, already.
+	keys, _ := appconfig.LoadKeys(os.Getenv)
 	dd := dataDir()
 	optDir := release.OptDir()
 	// d is built empty first so the restart dispatch can be wrapped in its
@@ -3598,7 +3599,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// making it — and it is what lets a recovery promote through the console
 	// converge immediately even mid-hold.
 	legs := &passLegs{store: store, reg: reg, pub: pub, optDir: optDir, restart: restart, opts: opts,
-		priv: priv, dd: dd, svc: svc, writes: writes, bs: bs, startup: startup,
+		keys: keys, dd: dd, svc: svc, writes: writes, bs: bs, startup: startup,
 		cfg: func() provision.ReconcileConfig {
 			return BoxProvisionConfig(reg, os.Getenv, judge, configure)
 		}}
@@ -3933,17 +3934,21 @@ func BoxProvisionConfig(reg *registry.Registry, getenv func(string) string, judg
 // reconcile pass fills it, the activator's HA classification reads it.
 var boxLifetimes = &provision.LifetimeIndex{}
 
-// haEscrowKey is CARLOS_SECRETS_KEY parsed, as the moves pass parses it,
-// for region HA's sealed publication (ExecBackend.EscrowKey). A key that
-// is unset or does not parse is logged and nil: HA publication and escrow
-// refuse on this box.
-func haEscrowKey(raw string) *ecdh.PrivateKey {
-	priv, err := appconfig.ParsePrivateKey(strings.TrimSpace(raw), "CARLOS_SECRETS_KEY")
+// haEscrowKeys is the box's secrets keys for region HA's sealed
+// publication and escrow (ExecBackend.EscrowKeys), loaded as every box
+// site loads them (appconfig.LoadKeys, surrounding space trimmed). A
+// CARLOS_SECRETS_KEY that is unset or does not parse is logged and leaves
+// no P-256 key: HA publication and escrow refuse on this box.
+func haEscrowKeys(getenv func(string) string) appconfig.Keys {
+	k, err := appconfig.LoadKeys(trimmedEnv(getenv))
 	if err != nil {
 		log.Printf("agent: escrow: CARLOS_SECRETS_KEY does not parse; HA publication and escrow refuse on this box")
-		return nil
+		return appconfig.Keys{}
 	}
-	return priv
+	if k.P256() == nil {
+		log.Printf("agent: escrow: no CARLOS_SECRETS_KEY; HA publication and escrow refuse on this box")
+	}
+	return k
 }
 
 // rawSecretPageTimeout bounds one detector page: the sinks' own publish
@@ -5866,8 +5871,8 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 	// declared unit's outcome; a pass that skips config sync for want of
 	// a usable key leaves the step's record as it is. A joining managed
 	// box restarts no unit (managedGatedUnitOps).
-	adoptConfigSync(os.Getenv("CARLOS_SECRETS_KEY"), namedUnits, managedGatedUnitOps(managedGate, productionUnitOps(appconfig.DefaultEnvDir)), func(secretsPriv *ecdh.PrivateKey, ops *appconfig.UnitOps) error {
-		return appconfig.SyncUnits(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckRootFunc(ctx, store), ops, claims.Writes)
+	adoptConfigSync(os.Getenv, namedUnits, managedGatedUnitOps(managedGate, productionUnitOps(appconfig.DefaultEnvDir)), func(secretsKeys appconfig.Keys, ops *appconfig.UnitOps) error {
+		return appconfig.SyncUnits(ctx, reg, store, secretsKeys, appconfig.DefaultEnvDir, restart, configAckRootFunc(ctx, store), ops, claims.Writes)
 	}, writeNamedUnitsStatus)
 	if *configOnly {
 		// Everything below is release adoption and its reporting — the half

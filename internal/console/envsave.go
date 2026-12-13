@@ -206,9 +206,10 @@ func (s *Server) envFormSave(w http.ResponseWriter, r *http.Request, p page, acc
 	// Any other refusal: nothing was written, the draft stays, less what
 	// the refusal is about (never drawn back), and the row it names opens.
 	switch ref.Code {
-	case configRefusalKeylessFleet, configRefusalSealedWrongKey, configRefusalSealedUnchecked, configRefusalSealedOld:
+	case configRefusalKeylessFleet, configRefusalSealedWrongKey, configRefusalSealedUnchecked, configRefusalSealedOld, configRefusalSealedFormat:
 		// Every secret on the page was sealed by the same page to the same
-		// key: if one is refused for its key, all of them would be.
+		// key, in the same format: if one is refused for its key or its
+		// format, all of them would be.
 		d.Secrets = map[string]envSecret{}
 	default:
 		if ref.Var != "" {

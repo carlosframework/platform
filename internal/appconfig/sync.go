@@ -11,7 +11,6 @@ package appconfig
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"os"
@@ -52,8 +51,8 @@ const DefaultEnvDir = "/etc/carlos/apps"
 // Sync is SyncUnits with no unit ops: the carlos-app@ half only. A stamped
 // route (one naming its own unit, Stamped) is skipped with a log line.
 // Production (RunAdopt) calls SyncUnits with the real ops.
-func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck), options ...hostwrite.Config) error {
-	return SyncWithCallbacks(ctx, reg, s, priv, envDir, Callbacks{Restart: restart, Ack: ack}, options...)
+func Sync(ctx context.Context, reg *registry.Registry, s release.Store, keys Keys, envDir string, restart func(host string) error, ack func(ConfigAck), options ...hostwrite.Config) error {
+	return SyncWithCallbacks(ctx, reg, s, keys, envDir, Callbacks{Restart: restart, Ack: ack}, options...)
 }
 
 // SyncUnits is Sync plus the stamped half (spec
@@ -62,11 +61,11 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 // unit's EnvironmentFile source through a marker-owned drop-in, and
 // restarted by unit through ops, never through the host-keyed restart.
 // ops nil is Sync.
-func SyncUnits(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck), ops *UnitOps, options ...hostwrite.Config) error {
-	return SyncWithCallbacks(ctx, reg, s, priv, envDir, Callbacks{Restart: restart, Ack: ack, Units: ops}, options...)
+func SyncUnits(ctx context.Context, reg *registry.Registry, s release.Store, keys Keys, envDir string, restart func(host string) error, ack func(ConfigAck), ops *UnitOps, options ...hostwrite.Config) error {
+	return SyncWithCallbacks(ctx, reg, s, keys, envDir, Callbacks{Restart: restart, Ack: ack, Units: ops}, options...)
 }
 
-func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, callbacks Callbacks, options ...hostwrite.Config) error {
+func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.Store, keys Keys, envDir string, callbacks Callbacks, options ...hostwrite.Config) error {
 	restart, ack, ops := callbacks.Restart, callbacks.Ack, callbacks.Units
 	routes, err := reg.List()
 	if err != nil {
@@ -372,7 +371,7 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 				plan.outcomes.refuse(rt.Host, say(rt.Host, "stamped but planned no unit; skipped"))
 				continue
 			}
-			work[unit] = prepareStamped(rt, unit, m, defaultMissing, priv, envDir, ops, plan)
+			work[unit] = prepareStamped(rt, unit, m, defaultMissing, keys, envDir, ops, plan)
 			continue
 		}
 		// Only unit-backed routes read /etc/carlos/apps — an exec-backed
@@ -387,7 +386,7 @@ func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.St
 			fmt.Printf("  %s: exec-backed — config delivered by the agent's in-process loop to /data/<host>.config.env, not this pass\n", rt.Host)
 			continue
 		}
-		if err := syncHostClaimed(ctx, selected[rt.Host], rt, m, defaultMissing, priv, envDir, restart, instETag, ack, callbacks); err != nil && hostWrites.Enabled {
+		if err := syncHostClaimed(ctx, selected[rt.Host], rt, m, defaultMissing, keys, envDir, restart, instETag, ack, callbacks); err != nil && hostWrites.Enabled {
 			plan.outcomes.abandon(err.Error())
 			plan.outcomes.emit()
 			return err
@@ -630,13 +629,13 @@ func routeBinding(rt registry.Route) Binding {
 // and a restart was attempted — never on the "up to date" early return,
 // since nothing was delivered on that pass and the ack already on file (if
 // any) from a previous pass still describes what the route is running.
-func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck)) {
-	_ = syncHostClaimed(context.Background(), legacyHostWork{}, rt, m, defaultMissing, priv, envDir, restart, instETag, ack)
+func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, keys Keys, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck)) {
+	_ = syncHostClaimed(context.Background(), legacyHostWork{}, rt, m, defaultMissing, keys, envDir, restart, instETag, ack)
 }
 
-func syncHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck), options ...Callbacks) error {
+func syncHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, defaultMissing bool, keys Keys, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck), options ...Callbacks) error {
 	callbacks := configCallbacks(work, restart, ack, options)
-	hr, err := prepareHost(rt, m, defaultMissing, priv, envDir)
+	hr, err := prepareHost(rt, m, defaultMissing, keys, envDir)
 	if hr == nil {
 		return err
 	}
@@ -655,7 +654,7 @@ func syncHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route
 		fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
 		return err
 	}
-	return finishHost(ctx, work, rt, m, priv, instETag, ack, callbacks, id)
+	return finishHost(ctx, work, rt, m, keys, instETag, ack, callbacks, id)
 }
 
 // hostRender is what prepareHost decided for one route: where its env file
@@ -675,15 +674,15 @@ type hostRender struct {
 // the write so the stamped path (unitsync.go, prepareStamped) shares every
 // refusal and decides what else must happen before the env file lands
 // (spec §3.2 step 1, codex R2-2).
-func prepareHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string) (*hostRender, error) {
-	hr, _, err := prepareHostSaying(rt, m, defaultMissing, priv, envDir)
+func prepareHost(rt registry.Route, m *Manifest, defaultMissing bool, keys Keys, envDir string) (*hostRender, error) {
+	hr, _, err := prepareHostSaying(rt, m, defaultMissing, keys, envDir)
 	return hr, err
 }
 
 // prepareHostSaying is prepareHost with the line it printed: with a nil
 // render, refusal is that line's text after the host, the reason the
 // stamped path's outcome carries (UnitOps.Outcome).
-func prepareHostSaying(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string) (hr *hostRender, refusal string, err error) {
+func prepareHostSaying(rt registry.Route, m *Manifest, defaultMissing bool, keys Keys, envDir string) (hr *hostRender, refusal string, err error) {
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
 	// as release's live/<host> symlinks, but this one is one line to pin.
@@ -752,7 +751,7 @@ func prepareHostSaying(rt registry.Route, m *Manifest, defaultMissing bool, priv
 				rt.App, alone, len(lost), path, strings.Join(lost, ", "), rt.App), nil
 		}
 	}
-	rendered, err := RenderEnv(m, priv, routeBinding(rt))
+	rendered, err := RenderEnv(m, keys, routeBinding(rt))
 	if err != nil {
 		return nil, say(rt.Host, "render config: %v", err), err
 	}
@@ -804,14 +803,14 @@ func commitHostSaying(host, path string, rendered []byte) string {
 
 // finishHost is the restart-and-ack half of syncHostClaimed, after the
 // file landed.
-func finishHost(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, instETag string, ack func(ConfigAck), callbacks Callbacks, id hostwrite.Identity) error {
+func finishHost(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, keys Keys, instETag string, ack func(ConfigAck), callbacks Callbacks, id hostwrite.Identity) error {
 	// The config-adoption ack (spec §5): built from what THIS pass actually
 	// rendered and did, not re-derived later from the file on disk — the
 	// route's shape, the relay identities (if any) it just wrote, and
 	// whether the restart below woke a real process or found a hibernating
 	// one with nothing to wake.
 	a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
-	if suffixes, err := relaySuffixesFromRelayVar(m, priv, routeBinding(rt)); err != nil {
+	if suffixes, err := relaySuffixesFromRelayVar(m, keys, routeBinding(rt)); err != nil {
 		// A CARLOS_RELAY entry that fails to decode is loud on its own —
 		// RenderEnv already refused this render if the failure were a
 		// decrypt error shared by every var, so this is specific to the
@@ -821,7 +820,7 @@ func finishHost(ctx context.Context, work hostwrite.Work, rt registry.Route, m *
 	} else {
 		a.RelaySuffixes = suffixes
 	}
-	if identity, err := inferenceIdentityFromVar(m, priv, routeBinding(rt)); err != nil {
+	if identity, err := inferenceIdentityFromVar(m, keys, routeBinding(rt)); err != nil {
 		fmt.Printf("  %s: config updated, but CARLOS_INFERENCE could not be read for the config-ack: %v\n", rt.Host, err)
 	} else {
 		a.InferenceIdentity = identity

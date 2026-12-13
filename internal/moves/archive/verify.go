@@ -2,7 +2,6 @@ package archive
 
 import (
 	"archive/tar"
-	"crypto/ecdh"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -52,14 +51,14 @@ func (m Manifest) check() error {
 	return nil
 }
 
-// Verify is T5 (§7.3): it opens the sealed object with priv, streams the
+// Verify is T5 (§7.3): it opens the sealed object with keys, streams the
 // tar out of zstd and checks everything the manifest promised: the
 // plaintext digest, every entry's path, size and sha256, the entry types
 // (regular files and directories only), the limits, and the sealed digest
 // of the bytes it read. It writes nothing and returns the first mismatch.
 // Open's own verdict (every chunk authenticated, the final chunk present
 // and last) wins over any mismatch found in what it produced.
-func Verify(sealed io.Reader, m Manifest, priv *ecdh.PrivateKey, b appconfig.Binding) error {
+func Verify(sealed io.Reader, m Manifest, keys appconfig.Keys, b appconfig.Binding) error {
 	if err := m.check(); err != nil {
 		return err
 	}
@@ -67,7 +66,7 @@ func Verify(sealed io.Reader, m Manifest, priv *ecdh.PrivateKey, b appconfig.Bin
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		err := Open(io.TeeReader(sealed, sealedHash), m.SealedDataKey, priv, b, pw)
+		err := Open(io.TeeReader(sealed, sealedHash), m.SealedDataKey, keys, b, pw)
 		pw.CloseWithError(err)
 		done <- err
 	}()

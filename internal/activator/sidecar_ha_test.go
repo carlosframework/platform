@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostfiles"
@@ -190,7 +191,7 @@ func TestSidecarHARefusals(t *testing.T) {
 				s.b.Lifetimes = &provision.LifetimeIndex{}
 				s.b.Cfg.Record = nil
 			case "no-key":
-				s.b.EscrowKey = nil
+				s.b.EscrowKeys = appconfig.Keys{}
 			case "unstamped-lock":
 				s.rt.HA = false
 				s.b.Lifetimes = &provision.LifetimeIndex{}

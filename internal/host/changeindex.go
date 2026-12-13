@@ -7,7 +7,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"fmt"
 	"log"
@@ -378,7 +377,7 @@ type passLegs struct {
 	optDir  string
 	restart func(string) error
 	opts    []release.PassOption
-	priv    *ecdh.PrivateKey // nil: no config leg (no CARLOS_SECRETS_KEY)
+	keys    appconfig.Keys // P256() nil: no config leg (no CARLOS_SECRETS_KEY)
 	dd      string
 	svc     *activator.Service
 	writes  hostwrite.Config
@@ -588,8 +587,8 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 		log.Printf("agent: fast converge adopt pass: %v", err)
 	}
 	mark("adopt")
-	if l.priv != nil {
-		if err := syncExecSerializedFiltered(ctx, keep, l.reg, store, l.priv, l.dd, l.svc, l.writes); err != nil {
+	if l.keys.P256() != nil {
+		if err := syncExecSerializedFiltered(ctx, keep, l.reg, store, l.keys, l.dd, l.svc, l.writes); err != nil {
 			log.Printf("agent: fast converge config sync: %v", err)
 		}
 		mark("config")

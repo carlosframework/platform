@@ -6,7 +6,6 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -48,8 +47,18 @@ func nonceFor(index uint64, last bool) ([]byte, []byte) {
 // the data key sealed with appconfig.SealBound (a v2 envelope bound to b,
 // with its own fresh ephemeral key and nonce) and the sha256 of what it
 // wrote. Never deterministic. SealBound by name (F4): when this was written
-// appconfig.Seal still wrote unbound v1 envelopes by default.
+// appconfig.Seal still wrote unbound v1 envelopes by default. Archives are
+// still CSB2: a CSB3 archive writer is PQ secrets slice 1b.
 func Seal(plain io.Reader, pub *ecdh.PublicKey, b appconfig.Binding, w io.Writer) (sealedDataKey, sealedSHA string, err error) {
+	return seal(plain, func(dataKey []byte) (string, error) {
+		return appconfig.SealBound(pub, b, dataKey)
+	}, w)
+}
+
+// seal is Seal with the data key's wrapping handed in: wrap returns the
+// data key's envelope. Seal wraps with SealBound; the tests wrap with CSB3
+// and v1 to exercise Open.
+func seal(plain io.Reader, wrap func(dataKey []byte) (string, error), w io.Writer) (sealedDataKey, sealedSHA string, err error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return "", "", err
@@ -85,7 +94,7 @@ func Seal(plain io.Reader, pub *ecdh.PublicKey, b appconfig.Binding, w io.Writer
 			break
 		}
 	}
-	sealedDataKey, err = appconfig.SealBound(pub, b, key)
+	sealedDataKey, err = wrap(key)
 	if err != nil {
 		return "", "", err
 	}
@@ -100,26 +109,30 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// boundEnvelope reports whether an appconfig envelope is v2 (bound to an
-// account and app). Twin of appconfig's unexported boundPrefix and
-// splitVersion (crypto.go): appconfig.Open opens a v1 envelope under any
-// binding, so Open checks the version itself.
+// boundEnvelope reports whether a data key's envelope is bound to an
+// account and app: CSB2 or CSB3. appconfig.OpenKeys opens a v1 envelope
+// under any binding, so Open checks the version itself.
 func boundEnvelope(envelope string) bool {
-	raw, err := base64.StdEncoding.DecodeString(envelope)
-	return err == nil && len(raw) > 4 && string(raw[:4]) == "CSB2"
+	switch appconfig.EnvelopeVersionOf(envelope) {
+	case appconfig.EnvelopeCSB2, appconfig.EnvelopeCSB3:
+		return true
+	}
+	return false
 }
 
-// Open reverses Seal into w. An unbound (v1) data key, a data key sealed
-// for another binding, any tampered chunk, a stream cut short and data
-// after the final chunk all return ErrSealed. Each chunk is written to w
-// only after it authenticates, but the stream as a whole is authentic only
-// when Open returns nil: a reader must treat what it got as provisional
-// until then.
-func Open(sealed io.Reader, sealedDataKey string, priv *ecdh.PrivateKey, b appconfig.Binding, w io.Writer) error {
+// Open reverses Seal into w, opening the data key with keys
+// (appconfig.OpenKeys): a CSB2 data key needs keys.P256(), a CSB3 one
+// keys.KEM(). An unbound (v1) data key, a data key sealed for another
+// binding or to a key not held, any tampered chunk, a stream cut short and
+// data after the final chunk all return ErrSealed. Each chunk is written to
+// w only after it authenticates, but the stream as a whole is authentic
+// only when Open returns nil: a reader must treat what it got as
+// provisional until then.
+func Open(sealed io.Reader, sealedDataKey string, keys appconfig.Keys, b appconfig.Binding, w io.Writer) error {
 	if !boundEnvelope(sealedDataKey) {
 		return fmt.Errorf("%w: the data key is not bound to an app", ErrSealed)
 	}
-	key, err := appconfig.Open(priv, b, sealedDataKey)
+	key, err := appconfig.OpenKeys(keys, b, sealedDataKey, "")
 	if err != nil {
 		return fmt.Errorf("%w: data key: %v", ErrSealed, err)
 	}

@@ -110,7 +110,7 @@ func (w *ixWorld) pass(t *testing.T, ix *OverlayIndex, dd string) ixPass {
 		opts = append(opts, WithOverlayIndex(ix))
 	}
 	p.out = captureStdout(t, func() {
-		if err := SyncExec(w.ctx, w.reg, w.count, w.priv, dd, func(h string) error { p.restarts = append(p.restarts, h); return nil }, "",
+		if err := SyncExec(w.ctx, w.reg, w.count, testKeys(t, w.priv, nil), dd, func(h string) error { p.restarts = append(p.restarts, h); return nil }, "",
 			func(a ConfigAck) { p.acks = append(p.acks, a) }, opts...); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
@@ -408,7 +408,7 @@ func TestSyncExecHostCachedAnswerStopsAtTheMutation(t *testing.T) {
 		asked, restarted, acked := 0, 0, 0
 		cb := Callbacks{Restart: func(string) error { restarted++; return nil }, Ack: func(ConfigAck) { acked++ },
 			beforeMutate: func() error { asked++; return errOverlayUnconfirmed }}
-		err := syncExecHostClaimed(w.ctx, legacyHostWork{}, w.rt, c.m, Key("bab", "titogo"), w.priv, w.dd,
+		err := syncExecHostClaimed(w.ctx, legacyHostWork{}, w.rt, c.m, Key("bab", "titogo"), testKeys(t, w.priv, nil), w.dd,
 			cb.Restart, "", "", cb.Ack, cb)
 		stopped := errors.Is(err, errOverlayUnconfirmed)
 		if stopped != c.wantStop || (asked == 1) != c.wantStop {
@@ -524,7 +524,7 @@ func TestOverlayIndexEvictsDepartedAppsOnFullPassOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	captureStdout(t, func() {
-		if err := SyncExec(w.ctx, w.reg, w.count, w.priv, w.dd, nil, "", nil, WithOverlayIndex(ix),
+		if err := SyncExec(w.ctx, w.reg, w.count, testKeys(t, w.priv, nil), w.dd, nil, "", nil, WithOverlayIndex(ix),
 			WithRouteFilter(func(rt registry.Route) bool { return rt.App == "cafe" })); err != nil {
 			t.Fatalf("filtered SyncExec: %v", err)
 		}
@@ -594,7 +594,7 @@ func TestOverlayIndexGateMarksNeverOutliveHostSets(t *testing.T) {
 	filtered := func() {
 		t.Helper()
 		captureStdout(t, func() {
-			if err := SyncExec(w.ctx, w.reg, w.count, w.priv, w.dd, nil, "", nil, WithOverlayIndex(ix),
+			if err := SyncExec(w.ctx, w.reg, w.count, testKeys(t, w.priv, nil), w.dd, nil, "", nil, WithOverlayIndex(ix),
 				WithRouteFilter(func(rt registry.Route) bool { return rt.App == "cafe" })); err != nil {
 				t.Fatalf("filtered SyncExec: %v", err)
 			}

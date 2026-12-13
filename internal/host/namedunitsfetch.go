@@ -11,7 +11,6 @@ package host
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -320,25 +319,29 @@ func writeNamedUnitsStatus(st status.NamedUnitsStatus) error {
 }
 
 // adoptConfigSync is runAdoptUnderRootRelease's config sync (inert until
-// the box holds CARLOS_SECRETS_KEY) and the record's second write: ops
-// gets an Outcome that appends each declared unit's state to st.Units,
-// and once sync returns st is written again, the fetch outcome with the
-// units beside it. Without a usable key nothing syncs and nothing is
-// written; the step's own record stands. Never fatal.
-func adoptConfigSync(secretsKey string, st status.NamedUnitsStatus, ops *appconfig.UnitOps, sync func(priv *ecdh.PrivateKey, ops *appconfig.UnitOps) error, write func(status.NamedUnitsStatus) error) {
-	if secretsKey == "" {
-		return
-	}
-	priv, err := appconfig.ParsePrivateKey(secretsKey, "CARLOS_SECRETS_KEY")
+// the box holds CARLOS_SECRETS_KEY, read with the KEM key through getenv)
+// and the record's second write: ops gets an Outcome that appends each
+// declared unit's state to st.Units, and once sync returns st is written
+// again, the fetch outcome with the units beside it. Without a usable
+// CARLOS_SECRETS_KEY nothing syncs and nothing is written; the step's own
+// record stands. Never fatal.
+func adoptConfigSync(getenv func(string) string, st status.NamedUnitsStatus, ops *appconfig.UnitOps, sync func(keys appconfig.Keys, ops *appconfig.UnitOps) error, write func(status.NamedUnitsStatus) error) {
+	keys, err := appconfig.LoadKeys(getenv)
 	if err != nil {
 		log.Printf("adopt: config sync disabled: %v", err)
+		return
+	}
+	if problem := keys.KEMProblem(); problem != nil {
+		log.Printf("adopt: config sync: %v", problem)
+	}
+	if keys.P256() == nil {
 		return
 	}
 	st.Units = nil
 	ops.Outcome = func(host, unit, state, reason string) {
 		st.Units = append(st.Units, status.NamedUnitDelivery{Host: host, Unit: unit, State: state, Reason: reason})
 	}
-	if err := sync(priv, ops); err != nil {
+	if err := sync(keys, ops); err != nil {
 		log.Printf("adopt: config sync: %v", err)
 	}
 	if err := write(st); err != nil {

@@ -100,7 +100,7 @@ func TestSyncExecWritesConfigFileAndBouncesOnChange(t *testing.T) {
 	}
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "inst.example.com.config.env"))
@@ -118,7 +118,7 @@ func TestSyncExecWritesConfigFileAndBouncesOnChange(t *testing.T) {
 	}
 	// Second pass, nothing changed: no bounce.
 	bounced = nil
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (second): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -156,7 +156,7 @@ func TestSyncExecWritesANestedRouteIntoItsInstanceDir(t *testing.T) {
 	}
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	nestedPath := filepath.Join(provision.InstanceDir(dd, host), host+".config.env")
@@ -210,7 +210,7 @@ func TestSyncExecSkipsAHostTheLayoutPassHolds(t *testing.T) {
 	var asked []string
 	fenced := func(h string) bool { asked = append(asked, h); return h == held }
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil, SkipFenced(fenced)); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil, SkipFenced(fenced)); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -282,7 +282,7 @@ func TestSyncExecFIFOAtANestedBundleDoesNotHangThePass(t *testing.T) {
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
 	done := make(chan error, 1)
-	go func() { done <- SyncExec(ctx, reg, s, pk, dd, bounce, "", nil) }()
+	go func() { done <- SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil) }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -365,7 +365,7 @@ func TestSyncExecRemovesFileWhenManifestDeleted(t *testing.T) {
 		t.Fatalf("stage: %v", err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -410,7 +410,7 @@ func TestSyncExecMassRemovalGuardRefusesWhenEveryGroupResolvesAbsent(t *testing.
 		t.Fatalf("stage b: %v", err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -455,7 +455,7 @@ func TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence(t *testing.T) {
 		t.Fatalf("stage b: %v", err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -510,7 +510,7 @@ func TestSyncExecRendersEachRoutesBoundEnvironment(t *testing.T) {
 			t.Fatalf("Upsert %s: %v", rt.Host, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	want := map[string]string{
@@ -554,7 +554,7 @@ func TestSyncExecLeavesFileUntouchedWhenBoundEnvironmentIsMissing(t *testing.T) 
 		t.Fatalf("stage: %v", err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -617,7 +617,7 @@ func TestSyncExecOverlayOnlyAppDropsStaleKeys(t *testing.T) {
 		t.Fatalf("stage: %v", err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -665,7 +665,7 @@ func TestSyncExecMassRemovalGuardIgnoresErroredGroups(t *testing.T) {
 		}
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -704,7 +704,7 @@ func TestSyncExecNeverTouchesInstanceEnvOrOutOfScopeRoutes(t *testing.T) {
 			t.Fatalf("Upsert %s: %v", rt.Host, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if got, _ := os.ReadFile(own); string(got) != "CARLOS_ADMIN_TOKEN=tok\n" {
@@ -744,7 +744,7 @@ func TestSyncExecReapsOnlyItsOwnNamespace(t *testing.T) {
 			t.Fatalf("stage %s: %v", name, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	for name, keep := range files {
@@ -789,7 +789,7 @@ func TestSyncExecReapsOnlyItsOwnNamespaceWithAddrShapeInTheMix(t *testing.T) {
 		}
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -820,7 +820,7 @@ func TestSyncExecEmptyRegistryRemovesNothing(t *testing.T) {
 	if err := os.WriteFile(path, []byte("X=1\n"), 0o600); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -833,7 +833,7 @@ func TestSyncExecRefusesNonBareHostname(t *testing.T) {
 	pk, _ := ParsePrivateKey(priv, "test")
 	m := &Manifest{Schema: 1, App: "eleven", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
 	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
-		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", pk, dd, func(string) error { return nil }, "", "", nil)
+		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", testKeys(t, pk, nil), dd, func(string) error { return nil }, "", "", nil)
 	}
 	ents, err := os.ReadDir(dd)
 	if err != nil {
@@ -868,7 +868,7 @@ func TestSyncExecOptedInAddrRouteMaterializesFile(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -893,7 +893,7 @@ func TestSyncExecOptedInAddrRouteMaterializesFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(10 * time.Millisecond) // ensure a rewrite would move mtime
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec (second pass): %v", err)
 	}
 	after, err := os.Stat(path)
@@ -928,7 +928,7 @@ func TestSyncExecOptedInMultiAddrRouteMaterializesFile(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	bounces := 0
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error {
 		bounces++
 		return nil
 	}, "", nil); err != nil {
@@ -967,7 +967,7 @@ func TestSyncExecUnoptedAddrRouteIsSkipped(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dd, "demo.go.tito.io.config.env")); !os.IsNotExist(err) {
@@ -1011,7 +1011,7 @@ func TestSyncExecUnrecognizedExecDeliveryValueIgnoredNotFatal(t *testing.T) {
 	}
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil)
+		syncErr = SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec: %v", syncErr)
@@ -1060,7 +1060,7 @@ func TestSyncExecOptedInAddrRouteFetchFailureLogsAndLeavesFileAsIs(t *testing.T)
 	}
 	// First pass materializes normally — this is the file a transient
 	// blip must leave exactly as it is.
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec (initial): %v", err)
 	}
 	path := filepath.Join(dd, "demo.go.tito.io.config.env")
@@ -1075,7 +1075,7 @@ func TestSyncExecOptedInAddrRouteFetchFailureLogsAndLeavesFileAsIs(t *testing.T)
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, failing, pk, dd, bounce, "", nil)
+		syncErr = SyncExec(ctx, reg, failing, testKeys(t, pk, nil), dd, bounce, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec (blip): %v", syncErr)
@@ -1143,7 +1143,7 @@ func TestSyncExecOptedInAddrRouteIsNeverBounced(t *testing.T) {
 		bounced = append(bounced, h)
 		return nil
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (initial write): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -1154,7 +1154,7 @@ func TestSyncExecOptedInAddrRouteIsNeverBounced(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "2"}); err != nil {
 		t.Fatalf("SetEnv (change): %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (changed content): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -1203,7 +1203,7 @@ func TestSyncExecSocketRouteStillBouncesAlongsideOptedInAddrRoute(t *testing.T) 
 		bounced = append(bounced, h)
 		return nil
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if !slices.Contains(bounced, "inst.example.com") {
@@ -1249,7 +1249,7 @@ func TestSyncExecOptedInAddrRouteHonorsBoundEnvironment(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -1288,7 +1288,7 @@ func TestSyncExecOptedInAddrAppWithNoVarsConvergesToEmptyFile(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -1340,7 +1340,7 @@ func TestSyncExecMassRemovalGuardUnaffectedByOptedInAddrAppWithContent(t *testin
 		t.Fatalf("stage eleven: %v", err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "", nil); err != nil {
@@ -1398,7 +1398,7 @@ func TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec (opted in): %v", err)
 	}
 	path := filepath.Join(dd, "demo.go.tito.io.config.env")
@@ -1414,7 +1414,7 @@ func TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass(t *testing.T) {
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce, "", nil)
+		syncErr = SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec (opted out): %v", syncErr)
@@ -1440,7 +1440,7 @@ func TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass(t *testing.T) {
 	// changed must repeat it, since nothing about the risk (stale
 	// plaintext secrets, forever) has gone away.
 	out2 := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce, "", nil)
+		syncErr = SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec (opted out, second pass): %v", syncErr)
@@ -1475,7 +1475,7 @@ func TestSyncExecNoOptOutWarningWhenNeverOptedIn(t *testing.T) {
 	}
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil)
+		syncErr = SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec: %v", syncErr)
@@ -1515,7 +1515,7 @@ func TestSyncExecAddrFileCarriesHeaderSocketFileDoesNot(t *testing.T) {
 			t.Fatalf("Upsert %s: %v", rt.Host, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	addrGot, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -1569,7 +1569,7 @@ func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
 
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (set): %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -1586,7 +1586,7 @@ func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
 		t.Fatalf("Unset (all vars): %v", err)
 	}
 	bounced = nil
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (unset): %v", err)
 	}
 	got, err = os.ReadFile(path)
@@ -1623,7 +1623,7 @@ func TestReapSparesLiveRoutesInstanceEnvWithConfigSuffix(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -1686,7 +1686,7 @@ func TestSyncExecRefusesConfigNamespaceCollision(t *testing.T) {
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
 	out = captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -1757,7 +1757,7 @@ func TestSyncExecFetchFailureLeavesOtherGroupsConverging(t *testing.T) {
 	failing := &failingKeyStore{Store: s, failKey: Key("bab", "appa"), err: blipErr}
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, failing, pk, dd, bounce, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, failing, testKeys(t, pk, nil), dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(stalePath)
@@ -1982,7 +1982,7 @@ func TestSyncExecOptInResolvesPerEnvironment(t *testing.T) {
 					t.Fatalf("Upsert %s: %v", rt.Host, err)
 				}
 			}
-			if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+			if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 				t.Fatalf("SyncExec: %v", err)
 			}
 			assertConfigFile(t, dd, "connect.go.tito.io", tc.wantRelayFile)
@@ -2031,7 +2031,7 @@ func TestSyncExecEnvScopedOptInDeliversTheMergedBundle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "connect.go.tito.io"+configEnvSuffix))
@@ -2076,7 +2076,7 @@ func TestSyncExecEnvBundleFetchErrorLeavesFileAlone(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	path := filepath.Join(dd, "connect.go.tito.io"+configEnvSuffix)
@@ -2088,7 +2088,7 @@ func TestSyncExecEnvBundleFetchErrorLeavesFileAlone(t *testing.T) {
 	blip := &failingKeyStore{Store: s, failKey: EnvironmentKey("bab", "titogo", "relay"),
 		err: errors.New("503 SlowDown")}
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, blip, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, blip, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec (blip): %v", err)
 		}
 	})
@@ -2156,7 +2156,7 @@ func TestSyncExecWritesConfigFileForASidecarRoute(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "oncarlos.test", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "bot.eleven.bdm.sidecar.internal.config.env"))
@@ -2195,7 +2195,7 @@ func TestSyncExecSidecarRouteIsNeverBounced(t *testing.T) {
 	}
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "oncarlos.test", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec (initial write): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -2204,7 +2204,7 @@ func TestSyncExecSidecarRouteIsNeverBounced(t *testing.T) {
 	if err := SetEnv(ctx, s, "bdm", "eleven", map[string]string{"BOT_TOKEN": "two"}); err != nil {
 		t.Fatalf("SetEnv (change): %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "oncarlos.test", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec (changed content): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -2287,7 +2287,7 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 		t.Fatalf("stage: %v", err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
 	}, "oncarlos.test", nil); err != nil {
@@ -2313,7 +2313,7 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 	if err := os.WriteFile(agreed, []byte("OLD=1\n"), 0o600); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "oncarlos.test", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(agreed); !os.IsNotExist(err) {
@@ -2369,7 +2369,7 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccountEvenWithAnOverlay(t *t
 	}
 	var bounced []string
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+		if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error {
 			bounced = append(bounced, h)
 			return nil
 		}, "oncarlos.test", nil); err != nil {
@@ -2414,7 +2414,7 @@ func TestSyncExecWritesConfigAckForSocketExecRoute(t *testing.T) {
 	var acks []ConfigAck
 	ack := func(a ConfigAck) { acks = append(acks, a) }
 	bounce := func(h string) error { return nil }
-	if err := SyncExec(ctx, reg, s, priv, dd, bounce, "", ack); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, bounce, "", ack); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 
@@ -2461,7 +2461,7 @@ func TestSyncExecWritesConfigAckForTCPExecFileRoute(t *testing.T) {
 
 	var acks []ConfigAck
 	ack := func(a ConfigAck) { acks = append(acks, a) }
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", ack); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "", ack); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 
@@ -2508,7 +2508,7 @@ func TestSyncExecReportsTheDeliveredRevision(t *testing.T) {
 		Restart:   func(h string) error { order = append(order, "restart:"+h); return nil },
 		Delivered: func(h, rev string) { order = append(order, "delivered:"+h); revs = append(revs, rev) },
 	}
-	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+	if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"delivered:inst.example.com", "restart:inst.example.com"}
@@ -2519,7 +2519,7 @@ func TestSyncExecReportsTheDeliveredRevision(t *testing.T) {
 		t.Fatalf("rev = %q, want the rendered identity", revs[0])
 	}
 	order = nil
-	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+	if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 		t.Fatal(err)
 	}
 	if len(order) != 0 {
@@ -2528,7 +2528,7 @@ func TestSyncExecReportsTheDeliveredRevision(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "info"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+	if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 		t.Fatal(err)
 	}
 	if len(revs) != 2 || revs[1] == revs[0] {
@@ -2577,7 +2577,7 @@ func TestSyncExecSplitsDeliveryByManagement(t *testing.T) {
 		Ack:       func(a ConfigAck) { acks[a.Host] = a },
 		Managed:   func(rt registry.Route) bool { return rt.Host == mInst || rt.Host == mBot },
 	}
-	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+	if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string][]string{
@@ -2602,7 +2602,7 @@ func TestSyncExecSplitsDeliveryByManagement(t *testing.T) {
 	}
 	calls = map[string][]string{}
 	cb.Managed = nil
-	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+	if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 		t.Fatal(err)
 	}
 	want = map[string][]string{
@@ -2637,7 +2637,7 @@ func TestSyncExecAcksDeliveredOnWake(t *testing.T) {
 		Restart: func(string) error { restarts++; return ErrDeliveredOnWake },
 		Ack:     func(a ConfigAck) { acks = append(acks, a) },
 	}
-	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+	if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 		t.Fatal(err)
 	}
 	if restarts != 1 || len(acks) != 1 {
@@ -2709,7 +2709,7 @@ func TestSyncExecWithRouteFilter(t *testing.T) {
 	s := &keyReadStore{Store: base}
 	keep := WithRouteFilter(func(rt registry.Route) bool { return rt.App != "cafe" })
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error { bounced = append(bounced, h); return nil }, "", nil, keep); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error { bounced = append(bounced, h); return nil }, "", nil, keep); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	var shopRead bool
@@ -2753,7 +2753,7 @@ func TestSyncExecLeavesAStampedRoutesOldFileAlone(t *testing.T) {
 	if err := reg.Upsert(rt); err != nil {
 		t.Fatal(err)
 	}
-	if err := SyncExec(ctx, reg, s, privKey, dataDir, nil, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, privKey, nil), dataDir, nil, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dataDir, "relay.example.com.config.env")
@@ -2770,7 +2770,7 @@ func TestSyncExecLeavesAStampedRoutesOldFileAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, privKey, dataDir, nil, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, privKey, nil), dataDir, nil, "", nil); err != nil {
 			t.Fatal(err)
 		}
 	})

@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"errors"
 	"log"
@@ -298,14 +297,11 @@ func claimInputPolicy(route func(string) (*registry.Route, error), store release
 			return nil
 		}
 		if id.Config != "" && id.Release == "" {
-			var private *ecdh.PrivateKey
-			if raw := os.Getenv("CARLOS_SECRETS_KEY"); raw != "" {
-				private, err = appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
-				if err != nil {
-					return err
-				}
+			keys, err := appconfig.LoadKeys(os.Getenv)
+			if err != nil {
+				return err
 			}
-			return appconfig.CheckRenderedIdentity(ctx, store, private, *rt, id)
+			return appconfig.CheckRenderedIdentity(ctx, store, keys, *rt, id)
 		}
 		if id.Release != "" && id.Config == "" {
 			return release.CheckRouteReleaseIdentity(ctx, store, pub, *rt, id)

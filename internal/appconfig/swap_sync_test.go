@@ -38,7 +38,7 @@ func TestAPolicyOnlyBundleNeitherWritesTheFileNorRestarts(t *testing.T) {
 	pass := func() {
 		t.Helper()
 		bounced, delivered, acks = nil, nil, nil
-		if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+		if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	}
@@ -101,7 +101,7 @@ func TestAnEmptyRenderStillConvergesAnExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var bounced []string
-	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error { bounced = append(bounced, h); return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error { bounced = append(bounced, h); return nil }, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(filepath.Join(dd, "full.example.com.config.env")); err != nil || len(got) != 0 {

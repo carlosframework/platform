@@ -14,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/provision"
@@ -252,7 +253,7 @@ func TestScheduleTokenErrorCarriesNoAbsolutePath(t *testing.T) {
 func escrowedTickBox(t *testing.T, dd string, reg *registry.Registry, store release.Store, key *ecdh.PrivateKey) *activator.Service {
 	t.Helper()
 	cfg := activator.Config{Bucket: "hib", Idle: time.Hour}
-	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: cfg, OptDir: t.TempDir(), DataDir: dd, FilesStore: store, EscrowKey: key, Registry: reg}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: cfg, OptDir: t.TempDir(), DataDir: dd, FilesStore: store, EscrowKeys: appconfigtest.Keys(t, key, nil), Registry: reg}
 	return activator.New(cfg, &activator.SplitBackend{Exec: eb, Unit: &activator.UnitBackend{OptDir: t.TempDir()}}, reg)
 }
 
@@ -293,7 +294,7 @@ func TestScheduledTickNeverMintsForAnEscrowedHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seal, err := hostfiles.NewItemSealer(key, appconfig.Binding{Account: release.RouteAccount(rt), App: rt.App}, host)
+	seal, err := hostfiles.NewItemSealer(appconfigtest.Keys(t, key, nil), appconfig.Binding{Account: release.RouteAccount(rt), App: rt.App}, host)
 	if err != nil {
 		t.Fatal(err)
 	}

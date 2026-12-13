@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -361,7 +362,7 @@ func TestAPIConfigPutRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, err := appconfig.Open(pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, m.Vars["BANK_KEY"].Envelope)
+	opened, err := appconfigtest.Open(t, pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, m.Vars["BANK_KEY"].Envelope)
 	if err != nil {
 		t.Fatalf("stored envelope does not open: %v", err)
 	}
@@ -907,7 +908,7 @@ func TestAPIConfigPutLargeEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := appconfig.Open(pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, m.Vars["BIG_KEY"].Envelope)
+	got, err := appconfigtest.Open(t, pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, m.Vars["BIG_KEY"].Envelope)
 	if err != nil || len(got) != 16<<10 {
 		t.Fatalf("stored envelope does not open to the plaintext: %v", err)
 	}
@@ -924,6 +925,56 @@ func TestAPIConfigPutLargeEnvelope(t *testing.T) {
 		if _, ok := m.Vars["TOO_BIG"]; ok {
 			t.Fatal("over-cap PUT wrote to the bucket")
 		}
+	}
+}
+
+// TestAPIConfigPutAtCap: the PUT door takes a body of exactly 1 MiB and
+// refuses one byte more, writing nothing. 1 MiB is the contract a bulk
+// edit of CSB3 envelopes (about 2.3 KB each in base64) is sized against,
+// so the test builds its bodies from the literal, not the constant, and
+// then pins the constant to it.
+func TestAPIConfigPutAtCap(t *testing.T) {
+	const limit = 1 << 20
+	fx, token := configFixture(t, "code-config-at-cap")
+
+	// body is one env var whose value pads the JSON to exactly n bytes;
+	// 'a' is ValidVarValue-legal and needs no JSON escaping.
+	body := func(n int) []byte {
+		const prefix, suffix = `{"set":{"PAD":{"kind":"env","value":"`, `"}}}`
+		b := []byte(prefix + strings.Repeat("a", n-len(prefix)-len(suffix)) + suffix)
+		if len(b) != n {
+			t.Fatalf("body is %d bytes, want %d", len(b), n)
+		}
+		return b
+	}
+	put := func(raw []byte) (int, map[string]any) {
+		req, err := http.NewRequest(http.MethodPut, configURL(fx, "titogo"), bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		return doJSON(t, req)
+	}
+
+	if status, out := put(body(limit + 1)); status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("PUT of %d bytes = %d %v, want 413", limit+1, status, out)
+	}
+	if _, found := storedManifest(t, fx, "titogo"); found {
+		t.Fatal("an over-cap PUT wrote to the bucket")
+	}
+
+	at := body(limit)
+	if status, out := put(at); status != http.StatusOK {
+		t.Fatalf("PUT of exactly %d bytes = %d %v, want 200", limit, status, out)
+	}
+	m, found := storedManifest(t, fx, "titogo")
+	if want := limit - len(`{"set":{"PAD":{"kind":"env","value":"`) - len(`"}}}`); !found || len(m.Vars["PAD"].Value) != want {
+		t.Fatalf("stored PAD is %d bytes (found=%v), want %d", len(m.Vars["PAD"].Value), found, want)
+	}
+
+	if configPutMaxBytes != limit {
+		t.Errorf("configPutMaxBytes = %d, want %d", configPutMaxBytes, limit)
 	}
 }
 

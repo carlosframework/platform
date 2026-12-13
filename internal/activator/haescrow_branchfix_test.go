@@ -36,7 +36,7 @@ func TestHAKeptWakeChangedKeyRefusesEscrow(t *testing.T) {
 			sealA := sealerOf(t, s.b, s.rt)
 			before := prefixObjects(t, s.b, s.rt)
 			next := s.restart(t)
-			next.b.EscrowKey = testEscrowKey(t)
+			next.b.EscrowKeys = testEscrowKeys(t)
 			sealB := sealerOf(t, next.b, next.rt)
 			counted := &escrowCountingStore{Store: next.b.FilesStore}
 			next.b.FilesStore = counted
@@ -76,7 +76,7 @@ func TestHAKeptWakeChangedKeyRefusesEscrow(t *testing.T) {
 			}
 			// Restoring key A does not bypass the operator's conflict marker,
 			// including the already-acknowledged env fast path.
-			next.b.EscrowKey = s.b.EscrowKey
+			next.b.EscrowKeys = s.b.EscrowKeys
 			if err := next.b.launchForTest(next.rt); err == nil || !strings.Contains(err.Error(), "ALERT: ") {
 				t.Fatalf("restoring key A bypassed the conflict marker: %v", err)
 			}

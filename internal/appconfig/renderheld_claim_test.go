@@ -42,7 +42,7 @@ func TestRenderHeldUnderWritesThroughTheClaimSelection(t *testing.T) {
 	rt := landingRow()
 	work := &recordingWork{}
 	var seen HeldRender
-	hr, err := RenderHeldUnder(ctx, s, priv, dd, rt, heldOp, heldBox, func(pre HeldRender) (hostwrite.Work, error) {
+	hr, err := RenderHeldUnder(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, func(pre HeldRender) (hostwrite.Work, error) {
 		seen = pre
 		return work, nil
 	})
@@ -78,19 +78,19 @@ func TestRenderHeldUnderRefusals(t *testing.T) {
 	t.Setenv("CARLOS_HOST_CLAIM", "1")
 	rt := landingRow()
 	shut := &recordingWork{shut: true}
-	if _, err := RenderHeldUnder(ctx, s, priv, dd, rt, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) { return shut, nil }); !errors.Is(err, hostwrite.ErrUnavailable) {
+	if _, err := RenderHeldUnder(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) { return shut, nil }); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("a refused selection: %v", err)
 	}
 	selectErr := errors.New("no selection")
-	if _, err := RenderHeldUnder(ctx, s, priv, dd, rt, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) { return nil, selectErr }); !errors.Is(err, selectErr) {
+	if _, err := RenderHeldUnder(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) { return nil, selectErr }); !errors.Is(err, selectErr) {
 		t.Fatalf("a failed selection: %v", err)
 	}
-	if _, err := RenderHeldUnder(ctx, s, priv, dd, rt, heldOp, heldBox, nil); !errors.Is(err, hostwrite.ErrUnavailable) {
+	if _, err := RenderHeldUnder(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, nil); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("no selection: %v", err)
 	}
 	ready := rt
 	ready.Status = "ready"
-	if _, err := RenderHeldUnder(ctx, s, priv, dd, ready, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) { return &recordingWork{}, nil }); !errors.Is(err, ErrNotHeld) {
+	if _, err := RenderHeldUnder(ctx, s, testKeys(t, priv, nil), dd, ready, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) { return &recordingWork{}, nil }); !errors.Is(err, ErrNotHeld) {
 		t.Fatalf("a row SyncExec owns: %v", err)
 	}
 	if _, err := os.Stat(ConfigEnvPath(dd, rt)); !os.IsNotExist(err) {
@@ -139,20 +139,20 @@ func TestRenderHeldUnderBeforeJournalsBeforeTheWrite(t *testing.T) {
 
 	t.Run("refusals", func(t *testing.T) {
 		pick := func(HeldRender) (hostwrite.Work, error) { return &recordingWork{}, nil }
-		if _, err := RenderHeldUnderBefore(ctx, s, priv, dd, rt, heldOp, heldBox, pick, nil); !errors.Is(err, hostwrite.ErrUnavailable) {
+		if _, err := RenderHeldUnderBefore(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, pick, nil); !errors.Is(err, hostwrite.ErrUnavailable) {
 			t.Fatalf("no before: %v", err)
 		}
-		if _, err := RenderHeldUnderBefore(ctx, s, priv, dd, rt, heldOp, heldBox, nil, func(string) error { return nil }); !errors.Is(err, hostwrite.ErrUnavailable) {
+		if _, err := RenderHeldUnderBefore(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, nil, func(string) error { return nil }); !errors.Is(err, hostwrite.ErrUnavailable) {
 			t.Fatalf("no work: %v", err)
 		}
 		ready := rt
 		ready.Status = "ready"
-		if _, err := RenderHeldUnderBefore(ctx, s, priv, dd, ready, heldOp, heldBox, pick, func(string) error { return nil }); !errors.Is(err, ErrNotHeld) {
+		if _, err := RenderHeldUnderBefore(ctx, s, testKeys(t, priv, nil), dd, ready, heldOp, heldBox, pick, func(string) error { return nil }); !errors.Is(err, ErrNotHeld) {
 			t.Fatalf("a row SyncExec owns: %v", err)
 		}
 		other := rt
 		other.HoldOp = "mv-other"
-		if _, err := RenderHeldUnderBefore(ctx, s, priv, dd, other, heldOp, heldBox, pick, func(string) error { return nil }); !errors.Is(err, ErrNotHeld) {
+		if _, err := RenderHeldUnderBefore(ctx, s, testKeys(t, priv, nil), dd, other, heldOp, heldBox, pick, func(string) error { return nil }); !errors.Is(err, ErrNotHeld) {
 			t.Fatalf("a row another op holds: %v", err)
 		}
 		noAck(t)
@@ -161,7 +161,7 @@ func TestRenderHeldUnderBeforeJournalsBeforeTheWrite(t *testing.T) {
 	t.Run("a refusing journal writes nothing", func(t *testing.T) {
 		var log []string
 		refused := errors.New("the journal refused")
-		_, err := RenderHeldUnderBefore(ctx, s, priv, dd, rt, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) {
+		_, err := RenderHeldUnderBefore(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, func(HeldRender) (hostwrite.Work, error) {
 			log = append(log, "select")
 			return orderedWork{&log}, nil
 		}, func(string) error {
@@ -183,7 +183,7 @@ func TestRenderHeldUnderBeforeJournalsBeforeTheWrite(t *testing.T) {
 			seen HeldRender
 			told string
 		)
-		hr, err := RenderHeldUnderBefore(ctx, s, priv, dd, rt, heldOp, heldBox, func(pre HeldRender) (hostwrite.Work, error) {
+		hr, err := RenderHeldUnderBefore(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox, func(pre HeldRender) (hostwrite.Work, error) {
 			log = append(log, "select")
 			seen = pre
 			return orderedWork{&log}, nil

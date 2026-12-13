@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
@@ -196,7 +197,7 @@ func (b *fskBox) sync(t *testing.T) string {
 		t.Fatal(err)
 	}
 	// The pass may refuse a host it cannot render; what matters is the file.
-	_ = syncExecSerialized(context.Background(), b.reg, b.store, priv, b.dd, nil)
+	_ = syncExecSerialized(context.Background(), b.reg, b.store, appconfigtest.Keys(t, priv, nil), b.dd, nil)
 	raw, err := os.ReadFile(filepath.Join(b.dd, fskHost+".config.env"))
 	if os.IsNotExist(err) {
 		return ""

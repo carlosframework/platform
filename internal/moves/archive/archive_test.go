@@ -22,6 +22,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 )
 
 func filesFixture(t *testing.T) (dir, env string) {
@@ -751,7 +752,9 @@ func digestBytes(b []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func keys(t *testing.T) (*ecdh.PublicKey, *ecdh.PrivateKey, appconfig.Binding) {
+// keys is a fresh P-256 key pair, the private half as the Keys a box opens
+// with (LoadKeys, through appconfigtest), and a binding.
+func keys(t *testing.T) (*ecdh.PublicKey, appconfig.Keys, appconfig.Binding) {
 	t.Helper()
 	privB64, pubB64, err := appconfig.GenerateKey()
 	if err != nil {
@@ -765,7 +768,7 @@ func keys(t *testing.T) (*ecdh.PublicKey, *ecdh.PrivateKey, appconfig.Binding) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pu, pk, appconfig.Binding{Account: "bab", App: "app"}
+	return pu, appconfigtest.Keys(t, pk, nil), appconfig.Binding{Account: "bab", App: "app"}
 }
 
 func TestSealOpenExtractRoundTrip(t *testing.T) {
@@ -849,7 +852,7 @@ func TestOpenRefusesAnUnboundDataKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := appconfig.Open(priv, b, key)
+	raw, err := appconfig.OpenKeys(priv, b, key, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -858,7 +861,7 @@ func TestOpenRefusesAnUnboundDataKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The v1 key is the right key: appconfig opens it under any binding.
-	if again, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "other"}, v1); err != nil || !bytes.Equal(again, raw) {
+	if again, err := appconfig.OpenKeys(priv, appconfig.Binding{Account: "bab", App: "other"}, v1, ""); err != nil || !bytes.Equal(again, raw) {
 		t.Fatalf("fixture: %v", err)
 	}
 	if err := Open(bytes.NewReader(sealed.Bytes()), v1, priv, b, &bytes.Buffer{}); !errors.Is(err, ErrSealed) {
@@ -968,7 +971,7 @@ type sealedArchive struct {
 	tarz, sealed []byte
 	m            Manifest
 	pub          *ecdh.PublicKey
-	priv         *ecdh.PrivateKey
+	priv         appconfig.Keys
 	b            appconfig.Binding
 }
 
@@ -1137,7 +1140,7 @@ func TestVerifyRefusesWhatTheManifestDoesNotPromise(t *testing.T) {
 	}
 
 	// A downgraded data key in the manifest is refused.
-	raw, err := appconfig.Open(a.priv, a.b, a.m.SealedDataKey)
+	raw, err := appconfig.OpenKeys(a.priv, a.b, a.m.SealedDataKey, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1213,7 +1216,7 @@ func TestOpenRequiresTheFinalFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := appconfig.Open(priv, b, key)
+	raw, err := appconfig.OpenKeys(priv, b, key, "")
 	if err != nil {
 		t.Fatal(err)
 	}

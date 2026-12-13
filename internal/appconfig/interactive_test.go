@@ -132,7 +132,7 @@ func TestSettingInteractiveRestartsNothing(t *testing.T) {
 	pass := func() {
 		t.Helper()
 		bounced = nil
-		if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error { bounced = append(bounced, h); return nil }, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(h string) error { bounced = append(bounced, h); return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	}

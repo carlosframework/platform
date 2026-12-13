@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -95,7 +96,7 @@ func newWalkWorld(t *testing.T, n int) *walkWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legs := &passLegs{store: door, reg: b.reg, pub: pub, optDir: t.TempDir(), priv: priv, dd: b.dd,
+	legs := &passLegs{store: door, reg: b.reg, pub: pub, optDir: t.TempDir(), keys: appconfigtest.Keys(t, priv, nil), dd: b.dd,
 		cfg: func() provision.ReconcileConfig {
 			c := BoxProvisionConfig(b.reg, getenv, judge, nil)
 			c.Lifetimes = &provision.LifetimeIndex{}

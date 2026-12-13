@@ -131,6 +131,23 @@ condition = "AND"
 paths = ['''^internal/registrar/openprovider/testdata/lookup\.json$''']
 regexes = ['''^1a2b3c4d5e6f$''']
 
+# A published test vector: entry 5 (MLKEM1024-P384, HKDF-SHA384,
+# AES-256-GCM) of the IETF draft HPKE post-quantum vectors, copied from Go
+# 1.26's src/crypto/hpke/testdata/hpke-pq.json (the fixture's provenance
+# field names the file and its sha256). Its shared_secret, key and
+# exporter_secret are public, published values that protect nothing. That
+# file and those three values only.
+[[allowlists]]
+description = "IETF draft HPKE PQ test vector (public values)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^internal/secretseal/testdata/hpke-pq-mlkem1024-p384\.json$''']
+regexes = [
+  '''^295f5c336824d9726e2d92b0f6c4bbc689038071ac6a61bd9427d6779e5ef3f6$''',
+  '''^30875ecda9168f62085985807a0792185babd2da480ec2ecf2d54c4fdab7e54d$''',
+  '''^8c9e05ea5fabd826b79fffb7af5024973728298ae7246b9b387333f5a26996cc2e203748fff2108dfaa79e71a236e1df$''',
+]
+
 # The password the minio-contract check gives a user of the MinIO it starts on
 # loopback for one job and then deletes; the plan that wrote the step
 # quotes it.

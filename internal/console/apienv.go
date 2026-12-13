@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -338,7 +339,20 @@ func (s *Server) handleAPIEnvironmentFork(w http.ResponseWriter, r *http.Request
 		}
 		stripped = platformManagedList(managed, src.SortedKeys())
 		err = appconfig.ForkEnvironment(ctx, s.cfg.Releases, acct.Sqid, app, from, to, req.Scope, stripped)
+		var formatErr *appconfig.ForkFormatError
 		switch {
+		case errors.As(err, &formatErr):
+			// Nothing was created. The sentence names only vars whose
+			// stored names pass ValidVarName (Names), and nothing is
+			// logged: a stored name that fails it never reaches a response
+			// or a log line. With no valid name there is no list, so the
+			// refusal counts them instead.
+			msg := envFill(copyForkSealedFormat, "env", from, "names", formatErr.Names())
+			if len(formatErr.Vars) == 0 {
+				msg = envFill(copyForkSealedFormatAllBadNames, "env", from, "count", strconv.Itoa(formatErr.Invalid))
+			}
+			jsonError(w, http.StatusConflict, msg)
+			return errAnswered
 		case errors.Is(err, appconfig.ErrEnvironmentMissing):
 			jsonError(w, http.StatusNotFound, "no such environment")
 			return errAnswered
@@ -372,6 +386,23 @@ func (s *Server) handleAPIEnvironmentFork(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"from": from, "to": to, "scope": req.Scope, "stripped": stripped})
 }
+
+// copyForkSealedFormat is the fork door's refusal of a fork that would
+// retain a CSB3 secret. {env} is the source environment; {names} is
+// appconfig.ForkFormatError.Names, which carries only names that pass
+// ValidVarName.
+//
+// fork.sealedformat (approved by Paul, review eqi3vvcitroy2gbx5rotjn7nee)
+const copyForkSealedFormat = "Environment {env} holds secrets sealed with the post-quantum format (CSB3), which this deployment doesn't accept yet: {names}. Nothing was forked."
+
+// copyForkSealedFormatAllBadNames is the same refusal when no retained
+// CSB3 var has a stored name that passes ValidVarName, so there is no name
+// to list. {env} is the source environment; {count} is
+// appconfig.ForkFormatError.Invalid.
+//
+// fork.sealedformat.allbadnames (approved by Paul, review
+// eqi3vvcitroy2gbx5rotjn7nee)
+const copyForkSealedFormatAllBadNames = "Environment {env} holds {count} secrets sealed with the post-quantum format (CSB3), which this deployment doesn't accept yet. Their stored names aren't valid variable names, so they aren't listed. Nothing was forked."
 
 // errAnswered marks a refusal the door has already written.
 var errAnswered = errors.New("console: answered")

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
@@ -546,7 +547,7 @@ func openSecret(t *testing.T, priv string, v appconfig.Var) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := appconfig.Open(pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, v.Envelope)
+	plain, err := appconfigtest.Open(t, pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, v.Envelope)
 	if err != nil {
 		t.Fatalf("open envelope: %v", err)
 	}

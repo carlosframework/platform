@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -58,7 +59,7 @@ func newWakeConfigKit(t *testing.T, vars map[string]string) *wakeConfigKit {
 	}
 	open := func(context.Context) (release.Store, error) { k.opens++; return k.store, nil }
 	k.deliver = func(ctx context.Context, rt registry.Route) {
-		deliverConfigBeforeWake(ctx, rt, k.reg, open, priv, k.dd, hostwrite.Config{})
+		deliverConfigBeforeWake(ctx, rt, k.reg, open, appconfigtest.Keys(t, priv, nil), k.dd, hostwrite.Config{})
 	}
 	return k
 }
@@ -77,7 +78,7 @@ func TestConfigBeforeWakeWritesANewNestedInstancesConfig(t *testing.T) {
 	k := newWakeConfigKit(t, map[string]string{"WOODSTAR_WORLD": "https://woodstar.app"})
 	// The pass every loop runs leaves the directory to the activator and
 	// writes nothing: the state the wake used to start from.
-	if err := syncExecSerialized(k.ctx, k.reg, k.store, k.priv, k.dd, nil, hostwrite.Config{}); err != nil {
+	if err := syncExecSerialized(k.ctx, k.reg, k.store, appconfigtest.Keys(t, k.priv, nil), k.dd, nil, hostwrite.Config{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(provision.InstanceDir(k.dd, k.rt.Host)); !os.IsNotExist(err) {
@@ -158,7 +159,7 @@ func TestConfigBeforeWakeFollowsWhatThePassesSettled(t *testing.T) {
 	k := newWakeConfigKit(t, nil)
 	pass := func() {
 		t.Helper()
-		if err := syncExecSerialized(k.ctx, k.reg, k.store, k.priv, k.dd, nil, hostwrite.Config{}); err != nil {
+		if err := syncExecSerialized(k.ctx, k.reg, k.store, appconfigtest.Keys(t, k.priv, nil), k.dd, nil, hostwrite.Config{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -392,7 +393,7 @@ func TestSyncExecSerializedArmedServesOverlayListingFromIndex(t *testing.T) {
 	dd := t.TempDir()
 	prefix := appconfig.InstancesConfigPrefix("bab", "eleven")
 	for i := 0; i < 2; i++ {
-		if err := syncExecSerialized(ctx, reg, s, priv, dd, nil); err != nil {
+		if err := syncExecSerialized(ctx, reg, s, appconfigtest.Keys(t, priv, nil), dd, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -401,7 +402,7 @@ func TestSyncExecSerializedArmedServesOverlayListingFromIndex(t *testing.T) {
 	}
 	armedOverlayIndex.Store(nil)
 	for i := 0; i < 2; i++ {
-		if err := syncExecSerialized(ctx, reg, s, priv, dd, nil); err != nil {
+		if err := syncExecSerialized(ctx, reg, s, appconfigtest.Keys(t, priv, nil), dd, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

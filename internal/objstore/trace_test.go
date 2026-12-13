@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -231,7 +232,7 @@ func TestHealthyRegrantNeverReapsOrMints(t *testing.T) {
 	if _, ok := keys[first.Provisioned.KeyID]; !ok || len(keys) != 1 {
 		t.Fatalf("keys = %v, want only the delivered %s", keys, first.Provisioned.KeyID)
 	}
-	delivered, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "shop"},
+	delivered, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "shop"},
 		envVars(t, dir, "bab", "shop", "eu")["SHOP_S3_ACCESS_KEY"].Envelope)
 	if err != nil || string(delivered) != first.Provisioned.KeyID {
 		t.Fatalf("delivered key id = %q, %v, want %s", delivered, err, first.Provisioned.KeyID)

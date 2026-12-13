@@ -581,7 +581,7 @@ func stdinTerminal(fd uintptr, console, cygwin func(uintptr) bool) bool {
 }
 
 // secretsStdinMaxBytes caps what `secrets set KEY -` reads. No per-value
-// limit exists for config values; the console takes 256 KiB per request
+// limit exists for config values; the console takes 1 MiB per request
 // (configPutMaxBytes) and sealing grows a value by about 4/3, so 64 KiB of
 // plaintext is a generous single secret that still fits. Read as N+1 bytes
 // so a wrong file or an unending producer costs bounded memory.
@@ -1190,6 +1190,9 @@ func runEnvSync(args []string) {
 		colorFor(os.Stdout).ok("config sync requested"), appName)
 }
 
+// secretsUsage is carlos secrets' help. Its status line is copy id
+// cli.usage.secrets_status (approved by Paul, review
+// eqi3vvcitroy2gbx5rotjn7nee).
 const secretsUsage = `usage: carlos secrets <command>
 
 commands:
@@ -1199,6 +1202,7 @@ commands:
   list   --app <a> [--environment <name>] [--digests] [--json]                            list a secret's key names only — never values
   genkey                                                              mint a CARLOS_SECRETS_KEY/PUBKEY pair
   fingerprint [--file <path>]   print the fingerprint of the key in a host.env, never the key
+  status   count stored secrets by format (operators, direct bucket access)
 
 --environment names a bundle at apps/<acct>/<app>/environments/<name>.json —
 see "carlos env" for the full explanation; the same bundle backs both env
@@ -1242,6 +1246,7 @@ func secretsCommand() *clireg.Node {
 			raw("list", cust, runSecretsList),
 			skipGolden(raw("genkey", cust, runSecretsGenkey), "prints a freshly generated key pair: no two runs agree"),
 			raw("fingerprint", cust, runSecretsFingerprint),
+			skipGolden(rawErr("status", clireg.Operator, runSecretsStatus), "reads a deployment bucket: no two environments agree"),
 		},
 		Fallback: func(args, consumed []string) {
 			fmt.Fprint(os.Stderr, secretsUsage)

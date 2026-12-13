@@ -4,8 +4,6 @@ package activator
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -268,11 +266,7 @@ func TestDemoDatabaseRejectsOtherDurabilityPaths(t *testing.T) {
 	rt := demoDataRoute(t, b)
 	spy := &demoDataSpy{Store: release.NewDirStore(t.TempDir())}
 	b.FilesStore = spy
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b.EscrowKey = key
+	b.EscrowKeys = testEscrowKeys(t)
 	var haReads atomic.Int64
 	b.Cfg.Record = func(context.Context, registry.Route) (RecordFacts, error) {
 		haReads.Add(1)

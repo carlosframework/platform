@@ -59,6 +59,7 @@ env-digest	config	cli-only	env digest				Computes a digest on this machine.
 secrets	config	both	secrets set ; secrets unset ; secrets list	GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/settings/environments			The browser seals the value before it is sent.
 secrets-genkey	config	cli-only	secrets genkey				The private key must stay on this machine.
 secrets-fingerprint	config	cli-only	secrets fingerprint				Reads a key file on this machine.
+op-secrets-status	operator	operator	secrets status				Platform operators only, with the deployment bucket's credentials. Counts config secrets by format; checks recipients only with the keys in the operator's own terminal.
 features-list	config	both	features list	GET /a/{sqid}/apps/{app}/settings/{section}			
 features-set	config	gap	features set		wp-settings		The Features section prints the CLI command.
 

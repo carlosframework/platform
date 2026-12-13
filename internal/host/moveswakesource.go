@@ -48,7 +48,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -123,12 +122,7 @@ func (s *movesWakeSources) Open(ctx context.Context, store release.Store, data l
 	if a, ok := read.(*claimMoveReadAccess); ok && a == nil {
 		return ClaimMovesOwners{}, nil, hostwrite.ErrUnavailable
 	}
-	secrets := s.Getenv("CARLOS_SECRETS_KEY")
-	envKey, err := moves.ReportKeyFromSecrets(secrets)
-	if err != nil {
-		return ClaimMovesOwners{}, nil, err
-	}
-	priv, err := appconfig.ParsePrivateKey(secrets, "CARLOS_SECRETS_KEY")
+	envKey, keys, err := movesWakeKeys(s.Getenv)
 	if err != nil {
 		return ClaimMovesOwners{}, nil, err
 	}
@@ -145,7 +139,7 @@ func (s *movesWakeSources) Open(ctx context.Context, store release.Store, data l
 		Launch: movesReadLaunch(read),
 		EnvKey: envKey, Admitted: MovesRecordAdmittedAttempts,
 		Works:   read.HeldWork,
-		Render:  movesProbeRender(store, priv, s.DataDir, actor.Box),
+		Render:  movesProbeRender(store, keys, s.DataDir, actor.Box),
 		Release: heldReleaseProbeRelease(via, store, actor.Box, s.OptDir, s.DataDir, release.NewRootProofGate(release.ProofPolicyPath, s.DataDir)),
 		NewID:   s.newID, Now: s.now, Page: PageOperator}
 	if !owners.valid() {
@@ -209,11 +203,29 @@ func movesReadLaunch(read ClaimMoveReadAccess) func(context.Context, registry.Ro
 	}
 }
 
+// movesWakeKeys reads CARLOS_SECRETS_KEY once and derives from that one
+// value both the env report key and the held render's keys (the KEM key
+// read through getenv), so the two can never come from different keys.
+func movesWakeKeys(getenv func(string) string) ([]byte, appconfig.Keys, error) {
+	secrets := getenv("CARLOS_SECRETS_KEY")
+	envKey, err := moves.ReportKeyFromSecrets(secrets)
+	if err != nil {
+		return nil, appconfig.Keys{}, err
+	}
+	// secrets is a 32-byte key (ReportKeyFromSecrets), so it parses or
+	// fails here; it is never absent.
+	keys, err := loadKeysAt(secrets, getenv)
+	if err != nil {
+		return nil, appconfig.Keys{}, err
+	}
+	return envKey, keys, nil
+}
+
 // movesProbeRender is the held render under the claim for the probe and
 // recovery owners (appconfig.RenderHeldUnder, the held render authority).
-func movesProbeRender(store release.Store, priv *ecdh.PrivateKey, dataDir, box string) func(ctx context.Context, rt registry.Route, op string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
+func movesProbeRender(store release.Store, keys appconfig.Keys, dataDir, box string) func(ctx context.Context, rt registry.Route, op string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
 	return func(ctx context.Context, rt registry.Route, op string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
-		return appconfig.RenderHeldUnder(ctx, store, priv, dataDir, rt, op, box, work)
+		return appconfig.RenderHeldUnder(ctx, store, keys, dataDir, rt, op, box, work)
 	}
 }
 

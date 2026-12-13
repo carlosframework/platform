@@ -269,6 +269,7 @@ secrets fingerprint	customer	-	-	-	-	-
 secrets genkey	customer	-	-	-	-	-
 secrets list	customer	-	-	-	-	-
 secrets set	customer	-	-	-	-	-
+secrets status	operator	-	-	-	-	-
 secrets unset	customer	-	-	-	-	-
 services create	customer	-	-	-	-	-
 services ls	customer	-	-	-	-	-

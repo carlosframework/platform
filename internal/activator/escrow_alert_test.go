@@ -58,12 +58,12 @@ func TestSweepLogsAJoinedAlertAsAnAlert(t *testing.T) {
 	const host = "alertjoin.example.com"
 	ctx := context.Background()
 	b, rt := escrowBackend(t, host)
-	b.EscrowKey = testEscrowKey(t)
+	b.EscrowKeys = testEscrowKeys(t)
 	writeEnv(t, b, rt, envA)
 	mustPublish(t, b, rt)
 
 	nb := restartEscrow(t, b)
-	nb.EscrowKey = testEscrowKey(t)
+	nb.EscrowKeys = testEscrowKeys(t)
 	holdLease(t, nb, rt)
 
 	buf := captureLog(t)

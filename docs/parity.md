@@ -463,6 +463,7 @@ Discussion #1645.
 | Row | Area | CLI | Console | Note |
 |---|---|---|---|---|
 | apps-show | apps | `apps show` |  | Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size). |
+| op-secrets-status | operator | `secrets status` |  | Platform operators only, with the deployment bucket's credentials. Counts config secrets by format; checks recipients only with the keys in the operator's own terminal. |
 | domains-cert | domains | `domains cert import`<br>`domains cert remove` |  | Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it. |
 | email-pause | email | `email pause`<br>`email resume` |  | Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
 | push-pause | push | `push pause`<br>`push resume` |  | Operator only: pause and resume need a platform operator. |

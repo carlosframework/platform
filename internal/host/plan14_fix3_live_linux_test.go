@@ -184,7 +184,7 @@ func TestR2UnguardedConsoleUpdate(t *testing.T) {
 			}
 			dir := t.TempDir()
 			for i := 0; i < 2; i++ {
-				if err := appconfig.Sync(t.Context(), f.e.root.reg, f.e.store, nil, dir, f.restart(), nil); err != nil {
+				if err := appconfig.Sync(t.Context(), f.e.root.reg, f.e.store, appconfig.Keys{}, dir, f.restart(), nil); err != nil {
 					t.Fatal(err)
 				}
 			}

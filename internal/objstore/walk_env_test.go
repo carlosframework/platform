@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -76,7 +77,7 @@ func TestGrantInDeliversToTheEnvironmentBundle(t *testing.T) {
 	if sealed.Kind != "secret" || sealed.Envelope == "" {
 		t.Fatalf("TITO_S3_SECRET_KEY = %+v, want a sealed secret", sealed)
 	}
-	plain, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, sealed.Envelope)
+	plain, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "titogo"}, sealed.Envelope)
 	if err != nil {
 		t.Fatal(err)
 	}

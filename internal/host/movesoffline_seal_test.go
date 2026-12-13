@@ -25,6 +25,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
@@ -355,7 +356,7 @@ func (sw *sealWorld) openArchive(seal moves.OfflineReport) (files, env string) {
 		t.Fatal(err)
 	}
 	bind := appconfig.Binding{Account: sw.acct, App: "app"}
-	if err := archive.Verify(bytes.NewReader(sealed), m, sw.priv, bind); err != nil {
+	if err := archive.Verify(bytes.NewReader(sealed), m, appconfigtest.Keys(t, sw.priv, nil), bind); err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
 	sum := sha256.Sum256(sealed)
@@ -363,7 +364,7 @@ func (sw *sealWorld) openArchive(seal moves.OfflineReport) (files, env string) {
 		t.Fatalf("manifest %+v against the seal %+v", m, seal)
 	}
 	var plain bytes.Buffer
-	if err := archive.Open(bytes.NewReader(sealed), m.SealedDataKey, sw.priv, bind, &plain); err != nil {
+	if err := archive.Open(bytes.NewReader(sealed), m.SealedDataKey, appconfigtest.Keys(t, sw.priv, nil), bind, &plain); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	parent := t.TempDir()

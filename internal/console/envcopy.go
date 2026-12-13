@@ -84,6 +84,7 @@ type envPageCopy struct {
 	RefSealedWrongKey  string // {name}
 	RefSealedUnchecked string // {name}
 	RefSealedOld       string // {name}
+	RefSealedFormat    string // {name}
 	RefNotFound        string
 	RefConflict        string
 	RefNothingToRemove string // {name}
@@ -128,6 +129,12 @@ type envPageCopy struct {
 	KeyChanged          string
 	TryAgain            string
 }
+
+// copyWriteSealedFormatForm is the settings form's line for
+// configRefusalSealedFormat. {name} is the var.
+//
+// write.sealedformat.form (approved by Paul, review eqi3vvcitroy2gbx5rotjn7nee)
+const copyWriteSealedFormatForm = "{name} was sealed in a format this app's servers don't accept yet. Reload the page and enter it again."
 
 // envCopyDraft is the section's copy before {console} is filled.
 var envCopyDraft = envPageCopy{
@@ -198,6 +205,7 @@ var envCopyDraft = envPageCopy{
 	RefSealedWrongKey:  "{name} was sealed to a key this app's servers don't have. Reload the page and enter it again.",
 	RefSealedUnchecked: "{console} couldn't check which key sealed {name}. Reload the page and enter it again.",
 	RefSealedOld:       "{name} was sealed in an older format this app's servers don't accept. Reload the page and enter it again.",
+	RefSealedFormat:    copyWriteSealedFormatForm,
 	RefNotFound:        "This app or environment isn't here any more.",
 	RefConflict:        "Someone else saved these settings first. Your other changes are still here. Enter your secrets again.",
 	RefNothingToRemove: "{name} is already gone.",
@@ -340,6 +348,7 @@ func (c envPageCopy) refusal(ref *configRefusal, fleet string) string {
 		configRefusalSealedWrongKey:  c.RefSealedWrongKey,
 		configRefusalSealedUnchecked: c.RefSealedUnchecked,
 		configRefusalSealedOld:       c.RefSealedOld,
+		configRefusalSealedFormat:    c.RefSealedFormat,
 		configRefusalNotFound:        c.RefNotFound,
 		configRefusalConflict:        c.RefConflict,
 		configRefusalNothingToRemove: c.RefNothingToRemove,

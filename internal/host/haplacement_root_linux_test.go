@@ -153,7 +153,7 @@ func TestColdPlacementRootAgent(t *testing.T) {
 	lifecycleCheck(t, "files store", err)
 	ctl := coldRootControlClient(t, ref)
 	manager := cgroup.SetupRetaining(t.Logf)
-	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: cfg, Registry: reg, DataDir: "/data", OptDir: "/opt/carlos", FilesStore: files, EscrowKey: haEscrowKey(os.Getenv("CARLOS_SECRETS_KEY")), Control: ctl, Cgroups: manager}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: cfg, Registry: reg, DataDir: "/data", OptDir: "/opt/carlos", FilesStore: files, EscrowKeys: haEscrowKeys(os.Getenv), Control: ctl, Cgroups: manager}
 	if os.Getenv("COLD_ROOT_NO_PROOF") != "1" {
 		deadline := time.Now().Add(time.Minute)
 		for {

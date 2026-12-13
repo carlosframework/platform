@@ -55,7 +55,7 @@ func TestSealOpenGoldenVector(t *testing.T) {
 	}
 	// SealUnbound is the same v1 shape; and a v1 envelope — every one in a
 	// production bucket today — opens under ANY binding (see Open).
-	opened, err := Open(recipientPriv, Binding{Account: "zzz", App: "other"}, got)
+	opened, err := openP256ForTest(t, recipientPriv, Binding{Account: "zzz", App: "other"}, got)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestSealOpenRoundTripRandomKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
-	got, err := Open(privKey, testBinding, envelope)
+	got, err := openP256ForTest(t, privKey, testBinding, envelope)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestOpenRejectsTamperedCiphertext(t *testing.T) {
 	}
 	raw[len(raw)-1] ^= 0xFF // flip a ciphertext byte
 	tampered := base64.StdEncoding.EncodeToString(raw)
-	if _, err := Open(privKey, testBinding, tampered); err == nil {
+	if _, err := openP256ForTest(t, privKey, testBinding, tampered); err == nil {
 		t.Fatal("Open accepted tampered ciphertext, want an error")
 	}
 }

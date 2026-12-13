@@ -491,7 +491,15 @@ app or a tenant can write is the reviewer's to check.
    - `body`, `sites`, `reads`: the unit keeps its disposition, re-frozen
      with the claim;
    - `new`: a unit with no row, written `legacy`, `accepted-legacy`,
-     frozen;
+     frozen. A unit moved whole (renamed, or moved to another file) is a
+     removal and a new unit to the census; record it as one transfer by
+     starting the new unit's claim `moved from <file>:<unit>; `. The new
+     unit then carries the removed unit's disposition and basis, re-frozen
+     with the claim, and the removal names where it went. Only a frozen
+     `legacy` unit can move this way: census-propose refuses any other
+     source class (an authority unit's obligations, J4's caller check
+     among them, follow its old key), so such a move stays a removal and
+     a new unit, decided apart;
    - `quiet`: still declared, reads nothing now: retired while it reads
      nothing;
    - `removed`: gone from the tree, `@removed ...;absent;`; it fails if

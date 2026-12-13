@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -102,7 +103,7 @@ func backendLike(t *testing.T, b *ExecBackend) *ExecBackend {
 	nb := testExecBackend(t)
 	nb.Cfg = b.Cfg
 	nb.OptDir, nb.DataDir, nb.RunDirOverride = b.OptDir, b.DataDir, b.RunDirOverride
-	nb.FilesStore, nb.EscrowKey, nb.Registry, nb.Lifetimes = b.FilesStore, b.EscrowKey, b.Registry, b.Lifetimes
+	nb.FilesStore, nb.EscrowKeys, nb.Registry, nb.Lifetimes = b.FilesStore, b.EscrowKeys, b.Registry, b.Lifetimes
 	nb.Control, nb.StartupSwept = b.Control, b.StartupSwept
 	haFixtures.Store(nb, haFixOf(b))
 	t.Cleanup(func() { haFixtures.Delete(nb) })
@@ -352,7 +353,7 @@ func TestNotReadyRefusesRestoreMintAndFirstLaunch(t *testing.T) {
 	s.wire(nb)
 	s.a = newTrackedService(t, Config{Bucket: nb.Cfg.Bucket, Idle: time.Hour}, nb, nb.Registry)
 	t.Cleanup(s.abandon)
-	nb.EscrowKey = nil
+	nb.EscrowKeys = appconfig.Keys{}
 	if nb.escrowModeOf(s.rt) != escrowNoKey {
 		t.Fatalf("mode %v", nb.escrowModeOf(s.rt))
 	}
@@ -413,7 +414,7 @@ func TestNoKeyAndNoEscrowLaunchesAsBefore(t *testing.T) {
 	s := escrowService(t, escrowHost)
 	store := s.b.FilesStore
 	cs := &escrowCountingStore{Store: store}
-	s.b.FilesStore, s.b.EscrowKey = cs, nil
+	s.b.FilesStore, s.b.EscrowKeys = cs, appconfig.Keys{}
 	e, err := s.wakeForTest(ctx)
 	if err != nil {
 		t.Fatalf("wake: %v\n%s", err, s.ctl.joined())
@@ -1076,8 +1077,8 @@ func TestSweepNeverStarvesLaterHosts(t *testing.T) {
 func TestAFleetBoxSealsToItsOwnKey(t *testing.T) {
 	ctx := context.Background()
 	b, rt := escrowBackend(t, escrowHost)
-	fleetKey, deploymentKey := testEscrowKey(t), testEscrowKey(t)
-	b.EscrowKey = fleetKey
+	fleetKey, deploymentKey := testEscrowKeys(t), testEscrowKeys(t)
+	b.EscrowKeys = fleetKey
 	writeEnv(t, b, rt, envA)
 	mustPublish(t, b, rt)
 	m := loadManifest(t, b, rt)
@@ -1087,7 +1088,7 @@ func TestAFleetBoxSealsToItsOwnKey(t *testing.T) {
 	}
 	other := restartEscrow(t, b)
 	holdLease(t, other, rt)
-	other.EscrowKey = deploymentKey
+	other.EscrowKeys = deploymentKey
 	if _, err := hostfiles.ReadSealed(ctx, b.FilesStore, prefix, m, hostfiles.SealedEnvItem, nil, sealerOf(t, other, rt)); err == nil {
 		t.Fatal("another key opened the fleet box's escrow")
 	}
@@ -1120,8 +1121,8 @@ func TestABoxThatChangesKeyFailsClosed(t *testing.T) {
 			ctx := context.Background()
 			s := escrowService(t, escrowHost)
 			b, rt := s.b, s.rt
-			keyA, keyB := testEscrowKey(t), testEscrowKey(t)
-			b.EscrowKey = keyA
+			keyA, keyB := testEscrowKeys(t), testEscrowKeys(t)
+			b.EscrowKeys = keyA
 			writeEnv(t, b, rt, envA)
 			trio := map[string]string{}
 			if tc.trio {
@@ -1145,7 +1146,7 @@ func TestABoxThatChangesKeyFailsClosed(t *testing.T) {
 			// Keep the bucket, ledger and local files, but none of A's
 			// in-memory escrow or publisher state, as on an agent restart.
 			nb := restartEscrow(t, b)
-			nb.EscrowKey = keyB
+			nb.EscrowKeys = keyB
 			cs := &escrowCountingStore{Store: nb.FilesStore}
 			nb.FilesStore = cs
 			s.b = nb

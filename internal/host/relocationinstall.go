@@ -698,7 +698,7 @@ func (a ClaimAssembly) relocationInstall(cfg RelocationAssemblyConfig) func(cont
 		}
 		held := rt
 		held.Status, held.HoldOp = "relocating", c.Op.ID
-		rendered, err := render(ctx, a.Claims, cfg.SecretsKey, cfg.DataDir, held, c.Op.ID, box, func(pre appconfig.HeldRender) (hostwrite.Work, error) {
+		rendered, err := render(ctx, a.Claims, cfg.SecretsKeys, cfg.DataDir, held, c.Op.ID, box, func(pre appconfig.HeldRender) (hostwrite.Work, error) {
 			w, err := src.SelectAt(ctx, o.Host, relocationActionHeldConfig, captured)
 			if err != nil {
 				return nil, err

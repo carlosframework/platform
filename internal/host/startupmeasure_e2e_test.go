@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
@@ -298,7 +299,7 @@ func measureStartup(t *testing.T, n int, lat time.Duration) string {
 		t.Logf("serial read: %v", err)
 	}
 	tick.done("serial read")
-	legs := &passLegs{store: door, reg: b.reg, pub: pub, optDir: optDir, priv: priv, dd: b.dd, startup: slog,
+	legs := &passLegs{store: door, reg: b.reg, pub: pub, optDir: optDir, keys: appconfigtest.Keys(t, priv, nil), dd: b.dd, startup: slog,
 		cfg: func() provision.ReconcileConfig {
 			c := BoxProvisionConfig(b.reg, getenv, judge, nil)
 			c.Lifetimes = &provision.LifetimeIndex{}

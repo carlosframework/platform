@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/mailwire"
 	"github.com/carlosframework/platform/internal/provision"
@@ -216,7 +217,7 @@ func (w *submissionWorld) renderEnv(t *testing.T, env string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := appconfig.RenderEnv(m, priv, appconfig.Binding{Account: "bab", App: "titogo"})
+	out, err := appconfig.RenderEnv(m, appconfigtest.Keys(t, priv, nil), appconfig.Binding{Account: "bab", App: "titogo"})
 	if err != nil {
 		t.Fatal(err)
 	}

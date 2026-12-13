@@ -4,7 +4,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -166,7 +165,7 @@ func (f *installFixture) onBox(r ClaimRuntimeResources, actor hostbox.Actor) {
 // render stands for appconfig.RenderHeldUnder: it selects its work with
 // the merged versions, as production does, and writes the held config in
 // the host's instance directory through that work.
-func (f *installFixture) render(ctx context.Context, _ release.Store, _ *ecdh.PrivateKey, dataDir string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
+func (f *installFixture) render(ctx context.Context, _ release.Store, _ appconfig.Keys, dataDir string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
 	f.renders++
 	pre := appconfig.HeldRender{BundleETags: map[string]string{"default": "d1", "environment": "e1"}, OverlayETag: "o1"}
 	w, err := work(pre)
@@ -484,7 +483,7 @@ func TestRelocationInstallKeyCheckNeedsTheEnvItWrote(t *testing.T) {
 	f := newInstallFixture(t, map[string]string{hostfiles.EnvItem: "CARLOS_ADMIN_TOKEN=t\n", hostfiles.WakeItem: installWake()})
 	f.configs = map[string]string{"CARLOS_INSTANCE_KEY": configured}
 	repinWithKey(t, f.buildFixture, &hostrelocate.KeyPin{Source: instancekey.SourceConfig, SHA256: instancekey.Digest(configured)})
-	f.cfg.render = func(ctx context.Context, s release.Store, k *ecdh.PrivateKey, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
+	f.cfg.render = func(ctx context.Context, s release.Store, k appconfig.Keys, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
 		if err := os.Remove(f.paths().EnvPath); err != nil {
 			return appconfig.HeldRender{}, err
 		}
@@ -581,7 +580,7 @@ func TestRelocationInstallStagesThroughTheClaimPathWithClaimsOn(t *testing.T) {
 // the claim is not written.
 func TestRelocationInstallStopsWhenTheLeaseIsLost(t *testing.T) {
 	f := newInstallFixture(t, nil)
-	f.cfg.render = func(ctx context.Context, s release.Store, k *ecdh.PrivateKey, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
+	f.cfg.render = func(ctx context.Context, s release.Store, k appconfig.Keys, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
 		f.localErr = execlease.ErrLost
 		return f.render(ctx, s, k, d, rt, op, box, work)
 	}
@@ -1151,7 +1150,7 @@ func TestRelocationInstallKeyCheckRefusesWhatTheTenantPlants(t *testing.T) {
 				f := newInstallFixture(t, map[string]string{hostfiles.EnvItem: "CARLOS_ADMIN_TOKEN=t\n", hostfiles.WakeItem: installWake()})
 				f.configs = map[string]string{"CARLOS_INSTANCE_KEY": configured}
 				repinWithKey(t, f.buildFixture, &hostrelocate.KeyPin{Source: instancekey.SourceConfig, SHA256: instancekey.Digest(configured)})
-				f.cfg.render = func(ctx context.Context, s release.Store, k *ecdh.PrivateKey, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
+				f.cfg.render = func(ctx context.Context, s release.Store, k appconfig.Keys, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
 					r, err := f.render(ctx, s, k, d, rt, op, box, work)
 					if err != nil {
 						return r, err
@@ -1191,7 +1190,7 @@ func TestRelocationInstallKeyCheckNeedsTheConfigItRendered(t *testing.T) {
 	const configured = "configured-key"
 	f := newInstallFixture(t, map[string]string{hostfiles.EnvItem: "CARLOS_ADMIN_TOKEN=t\nCARLOS_INSTANCE_KEY=" + configured + "\n", hostfiles.WakeItem: installWake()})
 	repinWithKey(t, f.buildFixture, &hostrelocate.KeyPin{Source: instancekey.SourcePlatform, SHA256: instancekey.Digest(configured)})
-	f.cfg.render = func(ctx context.Context, s release.Store, k *ecdh.PrivateKey, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
+	f.cfg.render = func(ctx context.Context, s release.Store, k appconfig.Keys, d string, rt registry.Route, op, box string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error) {
 		r, err := f.render(ctx, s, k, d, rt, op, box, work)
 		if err != nil {
 			return r, err
