@@ -559,6 +559,13 @@ func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegis
 			}
 		}
 	}
+	if box.DrainingSince == 0 {
+		for i := range v.Boxes {
+			if v.Boxes[i].Label == m.Label {
+				v.Boxes[i].Draining, v.Boxes[i].DrainingSince = false, time.Time{}
+			}
+		}
+	}
 	paused, _ := v.labelsPausedBy()
 	switch {
 	case box.DrainingSince != 0:
@@ -569,11 +576,6 @@ func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegis
 		// refuses a paused fleet; this is a resumed end that met one.
 		log.Printf("console: fleet maintenance %s/%s: the fleet is paused; its instances stay where they are", m.Fleet, m.Label)
 	default:
-		for i := range v.Boxes {
-			if v.Boxes[i].Label == m.Label {
-				v.Boxes[i].Draining, v.Boxes[i].DrainingSince = false, time.Time{}
-			}
-		}
 		s.moveMaintenanceBack(ctx, v, m, now)
 	}
 	if err := s.store.deleteFleetMaintenance(ctx, m.Fleet, m.Label); err != nil {
@@ -759,8 +761,9 @@ type maintenancePlacement struct {
 func (mp maintenancePlacement) active() bool { return mp.restrict || mp.pin != "" }
 
 // maintenancePlacementFor is the one-copy-at-a-time rule applied to rec,
-// from the candidates placement computed (#1900). Only phase started
-// changes anything; an ending (the end's crash marker) places as usual.
+// from the candidates placement computed (#1900). Phase started applies
+// the rules below; an ending (the end's crash marker) only pins a copy on
+// the box until its drain mark is cleared, and otherwise places as usual.
 //
 //   - a copy on the box, n >= 2: when maintenanceMayTake holds, placement
 //     is restricted to the record's current boxes, so the copy on the
@@ -777,7 +780,18 @@ func (mp maintenancePlacement) active() bool { return mp.restrict || mp.pin != "
 // placeWithMaintenance holds every one of these to the floor.
 func maintenancePlacementFor(rec provision.Record, current replicas.Assignment, v fleetView, n int, candidates []replicas.Candidate) maintenancePlacement {
 	m := v.Maintenance
-	if m == nil || m.Phase != maintenanceStarted || rec.ReplicaAssignment == nil {
+	if m == nil || rec.ReplicaAssignment == nil {
+		return maintenancePlacement{}
+	}
+	if m.Phase == maintenanceEnding {
+		// Until the end's pass has cleared the drain mark (a clear that
+		// failed or lost a race, a crash between the phase and the clear),
+		// the box is still draining: a copy waiting there stays, pinned,
+		// rather than retire as an ordinary drain would retire it (Fable
+		// round 3, P2-1). Nothing is taken and nothing is restricted.
+		if m.DrainingSince != maintenanceDrainCleared && current.Contains(m.Label) {
+			return maintenancePlacement{pin: m.Label}
+		}
 		return maintenancePlacement{}
 	}
 	if current.Contains(m.Label) {

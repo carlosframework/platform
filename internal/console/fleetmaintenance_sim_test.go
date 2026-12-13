@@ -16,7 +16,8 @@ import (
 // proofs, every placement of a record while a box is in maintenance has at
 // least maintenanceFloor(ordinary, n) copies, where ordinary is what the
 // same placement gives with no maintenance; the box in maintenance never
-// gains a copy; and once the maintenance ends (the row is gone),
+// gains a copy; an end that has not cleared the box's drain mark yet
+// retires no copy there; and once the maintenance ends (the row is gone),
 // ordinary placement refills the record to its count wherever boxes can
 // take it, so nothing waits on maintenance bookkeeping.
 func TestMaintenanceFloorSimulation(t *testing.T) {
@@ -74,11 +75,18 @@ func simulateMaintenance(t *testing.T, r *rand.Rand, seed int64, steps int) {
 	rec := provision.Record{Account: "acct", App: "app", Host: "h.example.com"}
 	key := replicaRecordKey(rec)
 	endAt := steps/2 + r.Intn(steps/2)
+	// An end whose drain clear has not happened yet (it failed, lost a
+	// race, or the console died after writing the phase) leaves the row
+	// ending with the box still draining, for a few passes.
+	endingAt := endAt - r.Intn(4)
 	fail := func(step int, format string, args ...any) {
 		t.Helper()
 		t.Fatalf("seed %d step %d (n %d, fresh %v, fits %v, healthy %v, owed %v): %s", seed, step, sim.n, sim.fresh, sim.fits, sim.healthy, sim.m != nil && sim.m.owes(key), fmt.Sprintf(format, args...))
 	}
 	for step := 0; step < steps; step++ {
+		if step == endingAt && sim.m != nil {
+			sim.m.Phase, sim.m.DrainingSince = maintenanceEnding, 1
+		}
 		if step == endAt {
 			sim.m = nil // maintenance end: the row is deleted
 			sim.fresh[simBox], sim.fits[simBox] = true, true
@@ -115,10 +123,13 @@ func simulateMaintenance(t *testing.T, r *rand.Rand, seed int64, steps int) {
 		if sim.m != nil && next.Contains(simBox) && !current.Contains(simBox) {
 			fail(step, "the box in maintenance gained a copy: %v from %v", next, current)
 		}
+		if sim.m != nil && sim.m.Phase == maintenanceEnding && current.Contains(simBox) && !next.Contains(simBox) {
+			fail(step, "an ending with its drain mark still set retired the copy on the box: %v from %v", next, current)
+		}
 		if sim.m == nil && !slices.Equal(next.Boxes, ordinary.Boxes) {
 			fail(step, "after the end placement is not ordinary: %v, ordinary %v", next, ordinary)
 		}
-		if sim.m != nil && current.Contains(simBox) && !next.Contains(simBox) {
+		if sim.m != nil && sim.m.Phase == maintenanceStarted && current.Contains(simBox) && !next.Contains(simBox) {
 			sim.m.Owed = addKey(sim.m.Owed, key) // applyReplicaAction owes it first
 		}
 		sim.current = next

@@ -38,7 +38,7 @@ func fleetMaintenance1900WriteCensusInventory() []censusEntry {
 	added := []censusEntry{
 		{"internal/console/fleetrelabel.go", "Server.writeRelabelsLanded", "record-writer", "key:SetRecordFleetBox,key:replicaRecordKey", "8a83c04ccb4d2593964ca13c924a138e51d42e04430f2bcc31c47419dbb204d9"},
 		{"internal/console/fleetmaintenance.go", "maintenanceMayTake", "key-site", "key:replicaRecordKey", "7a9f160d062085b17550a28c79477af3a66b56abb7ed7906b7833a5165afdf97"},
-		{"internal/console/fleetmaintenance.go", "maintenancePlacementFor", "key-site", "key:replicaRecordKey", "e06a3b91a9f944bfeb3d828bce74537d4234a89a0b344a78d7e1c5c32f111f1d"},
+		{"internal/console/fleetmaintenance.go", "maintenancePlacementFor", "key-site", "key:replicaRecordKey", "33528a1e2bf4e74036b12108bcbcf8b6df3e1be353c0b158203b06989947af41"},
 		{"internal/console/fleetmaintenance.go", "Server.moveMaintenanceBack", "key-site", "key:replicaRecordKey", "10699c0e576bf5edd56d3cb59c175a2bd1b93805295a5ffb3e05f8a9be86737b"},
 		{"internal/console/fleetmaintenance.go", "Server.endFleetMaintenance", "key-site", "key:replicaRecordKey", "c122bc08b1f62196c1fd6d3f212612c626563bcd76515085e289d4b566fb4e1e"},
 		{"internal/console/fleetmaintenance.go", "Server.maintenanceCopyHealth", "key-site", "key:replicaRecordKey", "a165b638368ae2107f2a63f8b39ff371db8e5131e12035ba639eb57fede3892f"},
