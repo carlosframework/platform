@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 49 |
 | partial | 10 |
-| gap | 78 |
+| gap | 80 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 177 |
+| Total | 179 |
 
 ## account
 
@@ -153,6 +153,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | fleets-tag-box | both | `fleets tag-box` | `POST /a/{sqid}/fleets/{fleet}/tags` |  |  |
 | fleets-detach-box | both | `fleets detach-box` | `POST /a/{sqid}/fleets/{fleet}/detach` |  |  |
 | fleets-drain | gap | `fleets drain` |  | [wp-fleets-relay](#wp-fleets-relay) |  |
+| fleets-maintenance-start | gap | `fleets maintenance start` |  | [wp-fleets-relay](#wp-fleets-relay) |  |
+| fleets-maintenance-end | gap | `fleets maintenance end` |  | [wp-fleets-relay](#wp-fleets-relay) |  |
 | fleets-secrets-key | gap | `fleets secrets-key` |  | [wp-fleets-relay](#wp-fleets-relay) | The fleet page shows the fingerprint and prints the CLI command. |
 | links-unlink | gap |  | `POST /a/{sqid}/links/{id}/unlink` | [wp-cli-verbs](#wp-cli-verbs) |  |
 | links-ls | both | `links ls` | `GET /a/{sqid}/fleet` |  |  |
@@ -405,6 +407,8 @@ Discussion #739.
 - `fleets-boxes-remove` (fleets), CLI has `fleets boxes remove`
 - `fleets-remove` (fleets), CLI has `fleets remove`
 - `fleets-drain` (fleets), CLI has `fleets drain`
+- `fleets-maintenance-start` (fleets), CLI has `fleets maintenance start`
+- `fleets-maintenance-end` (fleets), CLI has `fleets maintenance end`
 - `fleets-secrets-key` (fleets), CLI has `fleets secrets-key`
 
 <a id="wp-db-run"></a>

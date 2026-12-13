@@ -131,6 +131,9 @@ func (s *Server) fleetRelabelPass(ctx context.Context, now time.Time) error {
 			// from the listing this view already read (managedlost.go).
 			s.noteManagedLost(ctx, f.Name, v, now)
 		}
+		// A box in maintenance (#1900): finish a start's drain mark, carry
+		// an ending on, drop the row of a detached box.
+		s.continueFleetMaintenance(ctx, f.Name, &v, now)
 		if err := s.reconcileReplicaFleet(ctx, f.Name, v, now); err != nil {
 			jobFailed(ctx, err)
 			log.Printf("console: replica placement %s: %v", f.Name, err)
@@ -284,14 +287,20 @@ func (s *Server) relabelPlan(ctx context.Context, fleet string, v fleetView, now
 // announces them with one serial bump when any landed, and answers how
 // many records were written.
 func (s *Server) writeRelabels(ctx context.Context, fleet string, plan []relabel, now time.Time) int {
+	return len(s.writeRelabelsLanded(ctx, fleet, plan, now))
+}
+
+// writeRelabelsLanded is writeRelabels answering the record key
+// (replicaRecordKey) of each write that landed.
+func (s *Server) writeRelabelsLanded(ctx context.Context, fleet string, plan []relabel, now time.Time) (landed []string) {
 	if len(plan) == 0 {
-		return 0
+		return nil
 	}
 	reg, err := s.openPassRegistry()
 	if err != nil {
 		log.Printf("console: fleet relabel %s: registry: %v", fleet, err)
 		jobFailed(ctx, err)
-		return 0
+		return nil
 	}
 	moved := 0
 	for _, p := range plan {
@@ -317,6 +326,7 @@ func (s *Server) writeRelabels(ctx context.Context, fleet string, plan []relabel
 			jobFailed(ctx, err)
 		default:
 			moved++
+			landed = append(landed, replicaRecordKey(p.rec))
 			log.Printf("console: fleet relabel %s: %s from %s to %s (%s)", fleet, p.rec.Host, boxOrNone(p.rec.FleetBox), p.to, p.reason)
 		}
 	}
@@ -328,7 +338,7 @@ func (s *Server) writeRelabels(ctx context.Context, fleet string, plan []relabel
 		// timeout (a detach door's) are still announced.
 		s.bumpSerial(ctx)
 	}
-	return moved
+	return landed
 }
 
 func boxOrNone(label string) string {
@@ -507,6 +517,14 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 	}
 	unlock := s.lockFleet(fleet)
 	defer unlock()
+	// While a box of the fleet is in maintenance (#1900) no drain runs:
+	// draining another box could take a record's last copy, and draining
+	// the box itself would fight the maintenance's own drain mark.
+	if m, err := s.store.fleetMaintenance(ctx, fleet); err != nil {
+		return nil, err
+	} else if m != nil {
+		return nil, &maintenanceOtherError{fleet: fleet, label: m.Label}
+	}
 	stuck, _, err = s.drainBoxHeld(ctx, fleet, label, time.Now())
 	return stuck, err
 }
@@ -519,6 +537,15 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 // drain: the enrolment drain's clear never runs for it (the removal owns
 // the drain, managed fleets 2c-lite Task 4), so no door clears it.
 func (s *Server) drainBoxHeld(ctx context.Context, fleet, label string, now time.Time) (stuck []string, since int64, err error) {
+	return s.drainBoxHeldWith(ctx, fleet, label, now, nil)
+}
+
+// drainBoxHeldWith is drainBoxHeld with beforeDrain, which maintenance
+// start (#1900) passes: it runs once the plan is known and nothing is
+// stranded, before anything is written, and its error stops the drain
+// with nothing written. The maintenance it answers is what replica
+// placement reads from the store in this same call.
+func (s *Server) drainBoxHeldWith(ctx context.Context, fleet, label string, now time.Time, beforeDrain func(plan []relabel) (*fleetMaintenance, error)) (stuck []string, since int64, err error) {
 	ctx = withAppPolicyMemo(ctx) // each app's policy read once a drain (#892 S2 P7)
 	if s.cfg.HostClaim {
 		return nil, 0, errFleetDrainHostClaim
@@ -671,6 +698,11 @@ func (s *Server) drainBoxHeld(ctx context.Context, fleet, label string, now time
 		}
 		sort.Strings(stuck)
 		return stuck, 0, nil
+	}
+	if beforeDrain != nil {
+		if _, err := beforeDrain(plan); err != nil {
+			return nil, 0, err
+		}
 	}
 	if managedReady != nil && managedReady.Removal == nil {
 		if err := s.finishManagedDrain(ctx, *managedReady, now); err != nil {

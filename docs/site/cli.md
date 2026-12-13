@@ -3529,6 +3529,32 @@ To check that a box holds the registered key, run `carlos secrets fingerprint` o
 
 You can replace a fleet's key only while none of its apps holds a sealed value. Unset those apps' secrets, register the new key, set the secrets again and rotate the credentials the console minted. If a key may have leaked, take the box off the fleet first. A box that has never run an instance can be detached at once with `carlos fleets detach-box <fleet> <label>`. Otherwise drain it with `carlos fleets drain <fleet> <label>`, terminate its machine once its instances have moved, then detach it with `carlos fleets detach-box --terminated <fleet> <label>`. Rotate the credentials after detaching. The drain needs the box's current token: rotating first would cut the box off before it sees its instances leave. A detached box stops reading the platform's store.
 
+### carlos fleets maintenance start
+
+Takes one box out of service so you can resize, patch or reboot its machine, then put the same box back. Unlike `drain`, the box stays in the fleet: it keeps its label and token, and nothing has to be added again.
+
+```sh
+carlos fleets maintenance start acme pi-1
+# once it says the box is empty, stop, resize or reboot the machine
+carlos fleets maintenance end acme pi-1
+```
+
+`start` moves the box's instances to the fleet's other boxes, as `drain` does. If any instance has nowhere to go, nothing changes and the command names the apps.
+
+Apps that run several copies (`--copies 2` or more) keep their other copies where they are. The copy on this box stops, and no new copy starts elsewhere, so the app runs one copy short until the box is back. A copy stops only while every other copy of its app is serving, so an app is never down more than one copy, and never loses its last. A copy stops the way it does on a restart, so a worker gets its usual time to finish.
+
+The command follows the box until it is empty, then says you can stop the machine. Ctrl-C stops only the following. `carlos fleets show` shows the box as `maintenance` with what is left. One box of a fleet can be in maintenance at a time. Maintenance is for fleets whose boxes you run yourself; it is refused on a managed fleet.
+
+Stop, resize or reboot the machine with a graceful shutdown: `sudo shutdown` on the machine, or a normal stop or reboot from your cloud provider. Never force a stop or cut the power. The shutdown is what gives each instance that moved off the box time to save its data and hand over.
+
+Set any update hold on the box before you stop its machine: the console refuses a hold for a box that is not reporting. A hold the box already has stays in force while it is in maintenance.
+
+### carlos fleets maintenance end
+
+Puts a box back in service once its machine reports again. It is refused until the box reports a release that can take instances. The instances `start` moved go back to the box; one that cannot run there now stays where it is. Each app that ran one copy short starts its copy again, on this box or on another box with room. If the console is interrupted, it finishes within 5 minutes; `carlos fleets show` shows the box as `maintenance: ending` until then.
+
+Both `start` and `end` are safe to run again, for example after a closed terminal. The console's audit log records each one.
+
 <!-- COPY: managed fleet command documentation awaits controller review. -->
 ### carlos fleets create
 

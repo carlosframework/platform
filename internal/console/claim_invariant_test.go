@@ -155,6 +155,8 @@ var claimUnsupported = map[string]string{
 	errManagedHostClaim.Error(): "managed enrolment refuses host-claim consoles before reading reservations or granting authority; claim-bound reservation transactions remain unavailable",
 	copyLinkedHostClaim: "a linked app is an apps row that no claim operation gates (linked deployments slice 1); " +
 		"the publish and unpublish doors refuse after linkRoute's gate and before they read or write any app",
+	msgMaintenanceClaims: "fleet box maintenance (#1900) runs the drain and rewrites copy assignments, which no claim operation gates; " +
+		"both maintenance doors refuse before they read the box or write anything",
 	claimFleetDrainUnsupportedMsg: "a drain relabels the box's instance records (managed fleets 1b, rule 5), which no claim operation gates; " +
 		"the drain door refuses after its caller gates and the box lookup, before it reads the fleet's records or writes anything",
 	msgManagedFleetRemoveHostClaim: "removing a managed fleet sets its removal gate and drains every box (relabelling instance records, which no claim operation gates), then " +

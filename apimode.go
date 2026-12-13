@@ -5351,6 +5351,8 @@ type apiFleetBox struct {
 	// Draining is present for a box `carlos fleets drain` has begun
 	// draining (managed fleets 1b).
 	Draining bool `json:"draining,omitempty"`
+	// Maintenance is present for a box in maintenance (#1900).
+	Maintenance bool `json:"maintenance,omitempty"`
 }
 
 type apiFleetView struct {

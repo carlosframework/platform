@@ -2,7 +2,7 @@ package provision
 
 // egressNames1732WriteCensusInventory is the record-write census for
 // branch egress-dns-1732 (egress allows by DNS name, #1732), layered on
-// emailUndeclareWriteCensusInventory (main's newest layer at the branch's
+// fleetMaintenance1900WriteCensusInventory (main's newest layer at the branch's
 // last merge of main), keeping every repin of that layer and the ones
 // under it.
 // Reviewed by the branch author against the source, and the unit by
@@ -23,7 +23,7 @@ func egressNames1732WriteCensusInventory() []censusEntry {
 	classes := map[[2]string]string{
 		{"internal/provision/seedswap.go", "swapImport"}: "record-writer",
 	}
-	base := emailUndeclareWriteCensusInventory()
+	base := fleetMaintenance1900WriteCensusInventory()
 	entries := make([]censusEntry, 0, len(base))
 	for _, e := range base {
 		id := [2]string{e.File, e.Unit}

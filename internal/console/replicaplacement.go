@@ -115,7 +115,11 @@ func (s *Server) replicaNext(rec provision.Record, v fleetView, n int) (replicas
 	if err != nil {
 		return replicas.Assignment{}, err
 	}
-	next, err := replicas.Place(current, candidates)
+	// A box in maintenance (#1900): its copy is retired with no replacement
+	// elsewhere, one copy of an app at a time, never below the floor
+	// placeWithMaintenance enforces.
+	mp := maintenancePlacementFor(rec, current, v, n, candidates)
+	next, err := placeWithMaintenance(current, candidates, mp)
 	if err != nil {
 		return next, err
 	}
@@ -307,6 +311,20 @@ func (s *Server) applyReplicaAction(ctx context.Context, rec provision.Record, v
 				return nil, err
 			}
 		}
+		// Maintenance (#1900): a copy taken off the box in maintenance is
+		// owed before the assignment that takes it is written, so a crash
+		// between the two leaves a debt, never an untracked short record.
+		m, key := v.Maintenance, replicaRecordKey(rec)
+		taking := m != nil && m.Phase == maintenanceStarted && rec.ReplicaAssignment != nil &&
+			rec.ReplicaAssignment.Contains(m.Label) && !action.next.Contains(m.Label)
+		if taking {
+			got, err := s.store.addFleetMaintenanceOwed(ctx, fleet, m.Label, key)
+			if err != nil {
+				return nil, err
+			}
+			m.Owed = got.Owed
+			log.Printf("console: fleet maintenance %s/%s: stopping the copy of %s there", fleet, m.Label, rec.Host)
+		}
 		return provision.SetRecordReplicaAssignment(ctx, s.cfg.Releases, id, want, action.next)
 	default:
 		return nil, replicas.ErrInvalid
@@ -395,6 +413,16 @@ func (s *Server) reconcileReplicaFleet(ctx context.Context, fleet string, v flee
 	if !v.Complete || v.HasSidecars || len(v.ReplicaApps) == 0 {
 		return nil
 	}
+	// The maintenance row is read here, under the fleet lock, so every
+	// caller (the pass, a kick, the drain, maintenance end) places from
+	// the store's answer, never a copy it carried (#1900). An unreadable
+	// row places nothing.
+	m, err := s.store.fleetMaintenance(ctx, fleet)
+	if err != nil {
+		return fmt.Errorf("fleet maintenance: %w", err)
+	}
+	v.Maintenance, v.CopyHealthy = m, nil
+	s.maintenanceCopyHealth(ctx, &v)
 	value, _ := s.replicaPlacements.LoadOrStore(fleet, &replicaPlacementCache{records: map[string]replicaPlacementObservation{}, apps: map[AppRef]int{}})
 	cache := value.(*replicaPlacementCache)
 	apps := make([]AppRef, 0, len(v.ReplicaApps))

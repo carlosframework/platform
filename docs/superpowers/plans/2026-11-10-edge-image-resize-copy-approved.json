@@ -1,0 +1,260 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "IMG-1",
+      "text": "pixel sizes a page may resize images in your asset folders to without a signed URL, for example 48,80,112,160. up to 8 sizes, each 16 to 4096",
+      "original": "pixel sizes a page may resize images in your asset folders to without a signed URL, for example 48,80,112,160. up to 8 sizes, each 16 to 4096",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-2",
+      "text": "ship with no image sizes, ignoring any saved in .carlos/config",
+      "original": "ship with no image sizes, ignoring any saved in .carlos/config",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-8",
+      "text": "--image-sizes and --no-image-sizes cannot be used together. pick one.",
+      "original": "--image-sizes and --no-image-sizes cannot be used together. pick one.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-3",
+      "text": "declare 1 to 8 image sizes, for example 48,80,112,160.",
+      "original": "declare 1 to 8 image sizes, for example 48,80,112,160.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-4",
+      "text": "image size <size> must be from 16 to 4096 pixels.",
+      "original": "image size <size> must be from 16 to 4096 pixels.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-5",
+      "text": "image size <size> is listed twice. list each size once.",
+      "original": "image size <size> is listed twice. list each size once.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-6",
+      "text": "image size <size> is not a whole number. write sizes in pixels with commas between, for example 48,80,112,160.",
+      "original": "image size <size> is not a whole number. write sizes in pixels with commas between, for example 48,80,112,160.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-7",
+      "text": "image sizes need an asset folder to resize from. declare the folder your images are in with --assets, for example /media/.",
+      "original": "image sizes need an asset folder to resize from. declare the folder your images are in with --assets, for example /media/.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-9",
+      "text": "ignoring the image sizes saved in .carlos/config, because a static site has no asset folders to resize from.",
+      "original": "ignoring the image sizes saved in .carlos/config, because a static site has no asset folders to resize from.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-10",
+      "text": "version <version> was already shipped with different image sizes. ship a new version to change them.",
+      "original": "version <version> was already shipped with different image sizes. ship a new version to change them.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-11",
+      "text": "this console is older than --image-sizes and stored the release without your image sizes, so pages could not ask for resized images without a signed URL. nothing was promoted. update the console, then ship again under a new version.",
+      "original": "this console is older than --image-sizes and stored the release without your image sizes, so pages could not ask for resized images without a signed URL. nothing was promoted. update the console, then ship again under a new version.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-16",
+      "text": "<app> has no image key to rotate. run carlos images key --app <app> to create one.",
+      "original": "<app> has no image key to rotate. run carlos images key --app <app> to create one.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-17",
+      "text": "<app> runs on a fleet with its own secrets key, so it cannot have an image key yet. nothing was changed. unsigned URLs at the sizes it declares still work.",
+      "original": "<app> runs on a fleet with its own secrets key, so it cannot have an image key yet. nothing was changed. unsigned URLs at the sizes it declares still work.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-28",
+      "text": "these instances of <app> use an environment a team scope owns, which the image key cannot reach yet: <hosts>. nothing was changed. unsigned URLs at the sizes it declares still work.",
+      "original": "these instances of <app> use an environment a team scope owns, which the image key cannot reach yet: <hosts>. nothing was changed. unsigned URLs at the sizes it declares still work.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-12",
+      "text": "<app> has image key <kid>. the app reads it from CARLOS_IMAGE_KEY after its next restart.",
+      "original": "<app> has image key <kid>. the app reads it from CARLOS_IMAGE_KEY after its next restart.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-13",
+      "text": "<app> has a new image key <kid>. URLs signed with <previous kid> keep working until the next rotation. the app reads the new key from CARLOS_IMAGE_KEY after its next restart.",
+      "original": "<app> has a new image key <kid>. URLs signed with <previous kid> keep working until the next rotation. the app reads the new key from CARLOS_IMAGE_KEY after its next restart.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-14",
+      "text": "deleted the image keys of <app>. servers that can reach the platform stop accepting its signed URLs within about a minute. a server that cannot stops within an hour. unsigned URLs at its declared sizes keep working.",
+      "original": "deleted the image keys of <app>. servers that can reach the platform stop accepting its signed URLs within about a minute. a server that cannot stops within an hour. unsigned URLs at its declared sizes keep working.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-15",
+      "text": "the image key change for <app> did not reach <parts>. run <command> to finish it.",
+      "original": "the image key change for <app> did not reach <parts>. run <command> to finish it.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-24",
+      "text": "this console predates `carlos images` (deploy a console built from current main)",
+      "original": "this console predates `carlos images` (deploy a console built from current main)",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-18",
+      "text": "this URL is not signed, and <app> only allows unsigned URLs at the sizes it declares, with no quality or format, so servers will refuse it. set CARLOS_IMAGE_KEY to sign it, or add the size to --image-sizes and ship again.",
+      "original": "this URL is not signed, and <app> only allows unsigned URLs at the sizes it declares, with no quality or format, so servers will refuse it. set CARLOS_IMAGE_KEY to sign it, or add the size to --image-sizes and ship again.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-19",
+      "text": "CARLOS_IMAGE_KEY is not an image key. it should hold the value your app receives: a key id, a dot, then the key. unset it to print an unsigned URL.",
+      "original": "CARLOS_IMAGE_KEY is not an image key. it should hold the value your app receives: a key id, a dot, then the key. unset it to print an unsigned URL.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-20",
+      "text": "say how big to make the image with --w, --h or both.",
+      "original": "say how big to make the image with --w, --h or both.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-21",
+      "text": "--fit cover needs both --w and --h, because it fills that exact box and crops the rest.",
+      "original": "--fit cover needs both --w and --h, because it fills that exact box and crops the rest.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-22",
+      "text": "<flag> must be <allowed>.",
+      "original": "<flag> must be <allowed>.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-23",
+      "text": "the source path <path> must start with / and be clean, with no doubled slashes and no . or .. parts, for example /media/avatar.jpg.",
+      "original": "the source path <path> must start with / and be clean, with no doubled slashes and no . or .. parts, for example /media/avatar.jpg.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-25",
+      "text": "SIZES\\tKEYS\\n\\nno key",
+      "original": "SIZES\\tKEYS\\n\\nno key",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-26",
+      "text": "Manages the key an app signs image URLs with. Servers resize any image under an app's asset folders when a page asks for `/.carlos/img/` followed by the options and the image's path, for example `/.carlos/img/w=80,h=80,fit=cover/media/avatar.jpg`. The sizes the release declares with `--image-sizes` work unsigned. Any other size, a quality or a format needs a URL signed with the app's key.\\n\\n`carlos images key --app shop` creates the key. The app reads it from `CARLOS_IMAGE_KEY` after its next restart and signs URLs in its own code. Running the command again never changes the key. It finishes anything a run that stopped part way left undone. `carlos images rotate-key --app shop` makes a new key, and URLs signed with the previous one keep working until the next rotation. `carlos images key --app shop --delete` removes both. Servers that can reach the platform stop accepting the app's signed URLs within about a minute, and a server that cannot within an hour. An app on a fleet with its own secrets key, or with an instance on an environment a team scope owns, cannot have a key yet.\\n\\n`carlos images url --app shop --w 80 --h 80 --fit cover /media/avatar.jpg` prints the URL, signed when `CARLOS_IMAGE_KEY` is set and unsigned otherwise. It starts with `/.carlos/img/`, so it works on every hostname of the app. `--w` and `--h` take 1 to 4096 pixels. `--fit cover` fills the box and crops the rest, where the default fits the whole image inside it. `--q` sets a quality from 1 to 100, and `--f` asks for `avif`, `webp`, `jpeg` or `png` instead of the best format the visitor's browser accepts. `carlos assets status --app shop` shows the image sizes each instance serves and the key ids it holds.",
+      "original": "Manages the key an app signs image URLs with. Servers resize any image under an app's asset folders when a page asks for `/.carlos/img/` followed by the options and the image's path, for example `/.carlos/img/w=80,h=80,fit=cover/media/avatar.jpg`. The sizes the release declares with `--image-sizes` work unsigned. Any other size, a quality or a format needs a URL signed with the app's key.\\n\\n`carlos images key --app shop` creates the key. The app reads it from `CARLOS_IMAGE_KEY` after its next restart and signs URLs in its own code. Running the command again never changes the key. It finishes anything a run that stopped part way left undone. `carlos images rotate-key --app shop` makes a new key, and URLs signed with the previous one keep working until the next rotation. `carlos images key --app shop --delete` removes both. Servers that can reach the platform stop accepting the app's signed URLs within about a minute, and a server that cannot within an hour. An app on a fleet with its own secrets key, or with an instance on an environment a team scope owns, cannot have a key yet.\\n\\n`carlos images url --app shop --w 80 --h 80 --fit cover /media/avatar.jpg` prints the URL, signed when `CARLOS_IMAGE_KEY` is set and unsigned otherwise. It starts with `/.carlos/img/`, so it works on every hostname of the app. `--w` and `--h` take 1 to 4096 pixels. `--fit cover` fills the box and crops the rest, where the default fits the whole image inside it. `--q` sets a quality from 1 to 100, and `--f` asks for `avif`, `webp`, `jpeg` or `png` instead of the best format the visitor's browser accepts. `carlos assets status --app shop` shows the image sizes each instance serves and the key ids it holds.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-27",
+      "text": "`--image-sizes 48,80,112,160` lets a page ask for images in your asset folders at those sizes without a signed URL, for example `/.carlos/img/w=80/media/avatar.jpg`. Give 1 to 8 sizes in pixels, each 16 to 4096, with none twice. Unsigned, a page may ask for a width from the list, a square of one of those sizes, or a height from the list on its own, fitted inside or cropped to cover. Any other size, a quality or a format needs a signed URL (see [carlos images](/docs/cli#carlos-images)). The sizes need `--assets`, and they belong to the release as the folders do.\\n\\n`carlos deploy` takes the same `--image-sizes` flag and passes it to the ship. Save the list as `\"imageSizes\": [48, 80, 112, 160]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-image-sizes` ships with none. A static site ignores saved sizes. `--image-sizes` and `--no-image-sizes` cannot be given together.",
+      "original": "`--image-sizes 48,80,112,160` lets a page ask for images in your asset folders at those sizes without a signed URL, for example `/.carlos/img/w=80/media/avatar.jpg`. Give 1 to 8 sizes in pixels, each 16 to 4096, with none twice. Unsigned, a page may ask for a width from the list, a square of one of those sizes, or a height from the list on its own, fitted inside or cropped to cover. Any other size, a quality or a format needs a signed URL (see [carlos images](/docs/cli#carlos-images)). The sizes need `--assets`, and they belong to the release as the folders do.\\n\\n`carlos deploy` takes the same `--image-sizes` flag and passes it to the ship. Save the list as `\"imageSizes\": [48, 80, 112, 160]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-image-sizes` ships with none. A static site ignores saved sizes. `--image-sizes` and `--no-image-sizes` cannot be given together.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ],
+  "review": "qv7ppftxn6xtbuq4b4yaquubgm",
+  "generation": 1
+}

@@ -182,6 +182,8 @@ fleets-rotate-token	fleets	both	fleets rotate-token	POST /a/{sqid}/fleets/{fleet
 fleets-tag-box	fleets	both	fleets tag-box	POST /a/{sqid}/fleets/{fleet}/tags			
 fleets-detach-box	fleets	both	fleets detach-box	POST /a/{sqid}/fleets/{fleet}/detach			
 fleets-drain	fleets	gap	fleets drain		wp-fleets-relay		
+fleets-maintenance-start	fleets	gap	fleets maintenance start		wp-fleets-relay		
+fleets-maintenance-end	fleets	gap	fleets maintenance end		wp-fleets-relay		
 fleets-secrets-key	fleets	gap	fleets secrets-key		wp-fleets-relay		The fleet page shows the fingerprint and prints the CLI command.
 links-unlink	fleets	gap		POST /a/{sqid}/links/{id}/unlink	wp-cli-verbs		
 links-ls	fleets	both	links ls	GET /a/{sqid}/fleet			
