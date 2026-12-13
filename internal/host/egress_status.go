@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/egressaddr"
+	"github.com/carlosframework/platform/internal/egressname"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -70,6 +72,7 @@ func egressStatusProbe(c egressStatusReader, rows []registry.Route, agentStates 
 		return nil
 	}
 	egressStatusErrs.Store(0)
+	names := egressNameStates(rowNames(rows))
 
 	var out map[string]status.HostEgress
 	for _, rt := range rows {
@@ -86,7 +89,8 @@ func egressStatusProbe(c egressStatusReader, rows []registry.Route, agentStates 
 		if h.State == "" && rt.Kind == "instance" && rt.Account != "" && rt.App != "" {
 			h.State = agentPolicyState(agentStates[rt.Account+"/"+rt.App])
 		}
-		if h.State == "" && h.Detail == "" && len(h.Allowed) == 0 && len(h.Refused) == 0 {
+		h.Names = rowEgressNames(rt, names)
+		if h.State == "" && h.Detail == "" && len(h.Allowed) == 0 && len(h.Refused) == 0 && len(h.Names) == 0 {
 			continue
 		}
 		if !rootSaid || (attributed && rep.Account == rt.Account && rep.App == rt.App) {
@@ -112,4 +116,31 @@ func agentPolicyState(v string) string {
 		return instancectl.EgressExpired
 	}
 	return ""
+}
+
+// rowEgressNames is the names rt's allow grants (#1732), each with the
+// addresses its token holds and the names loop's word on it (states, the
+// loop's state by name; a name it does not know is pending). nil for a
+// row with no name token.
+func rowEgressNames(rt registry.Route, states map[string]egressname.State) []status.EgressName {
+	if !nameRow(rt) {
+		return nil
+	}
+	var out []status.EgressName
+	for _, tok := range strings.Fields(rt.EgressAllow) {
+		name, addrs, ok := egressaddr.SplitNameToken(tok)
+		if !ok {
+			continue
+		}
+		e := status.EgressName{Name: name, Addrs: addrs, Pending: true}
+		if st, ok := states[name]; ok {
+			e.Pending = !st.Resolved
+			e.Error, e.Notes = st.Error, st.Notes
+			if !st.FailingSince.IsZero() {
+				e.FailingSince = st.FailingSince.UTC().Format(time.RFC3339)
+			}
+		}
+		out = append(out, e)
+	}
+	return out
 }

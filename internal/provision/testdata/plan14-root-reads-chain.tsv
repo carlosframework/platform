@@ -383,3 +383,4 @@ plan14-root-reads-fake-vendor-script.tsv	76d63cfd00777f8c0f083357db8e3c4fd66021d
 plan14-root-reads-pq-slice1a.tsv	599e0cf351a97bbd0a894c5af709f17de94cfcf6e7f422a7de2b2ad0692e80e1
 plan14-root-reads-email-undeclare.tsv	599e0cf351a97bbd0a894c5af709f17de94cfcf6e7f422a7de2b2ad0692e80e1
 plan14-root-reads-fleet-maintenance-1900.tsv	599e0cf351a97bbd0a894c5af709f17de94cfcf6e7f422a7de2b2ad0692e80e1
+plan14-root-reads-egress-dns-1732.tsv	649b7038cf3405ce7bc34d9717385aff30baaeb1fc13852677c0999c9ef80d34

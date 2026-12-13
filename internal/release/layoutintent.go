@@ -258,6 +258,14 @@ var TeamEnvironmentFloor = SemVer{Major: 0, Minor: 30, Patch: 0}
 // refuses prefixes for longer). TestEgressPrefixFloorIsPinned pins it.
 var EgressPrefixFloor = SemVer{Major: 0, Minor: 43, Patch: 0}
 
+// EgressNamesFloor is the first platform release whose boxes resolve the
+// DNS names an egress allow grants (#1732). An older box decodes a
+// policy's egress_names away and opens only its addresses, so the console
+// refuses a grant that adds a name while any fresh box of the deployment
+// runs below it: a name is never accepted where it would be silently
+// ignored. TestEgressNamesFloorIsPinned pins it.
+var EgressNamesFloor = SemVer{Major: 0, Minor: 59, Patch: 0}
+
 // RegionalDomainsFloor is the first platform release that reads a regional
 // custom-domain claim (#447). A box below it skips the claim entirely: a
 // regional claim is stamped schema 2, and every older reader refuses a

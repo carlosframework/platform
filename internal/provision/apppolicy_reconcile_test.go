@@ -640,3 +640,41 @@ func signUnchecked(t *testing.T, priv ed25519.PrivateKey, p apppolicy.Policy) []
 	return mustJSON(t, map[string]string{"payload": payload,
 		"sig": base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte("carlos app-policy v1\n"+payload)))})
 }
+
+// A policy with a name (#1732) mints its row with an empty token, keeps
+// the addresses the names loop wrote into it on every later converge
+// (expiry-only re-signs included), and drops the token when the policy
+// drops the name.
+func TestReconcileKeepsResolvedNameAddresses(t *testing.T) {
+	fx := newPolicyFixture(t)
+	p := fx.policy(1, apppolicy.Policy{EgressAllow: []string{"10.0.40.96"}, EgressNames: []string{"red.example.com"}})
+	fx.putPolicy(p)
+	fx.putRecord(fx.record(policyHost))
+	fx.run()
+	wantCols(t, fx.row(policyHost), "10.0.40.96 red.example.com=", "", fx.now.Add(apppolicy.Lifetime).Unix())
+
+	// The names loop fills the token.
+	if ok, err := fx.reg.SetEgressAllowIf(context.Background(), policyHost, "10.0.40.96 red.example.com=", "10.0.40.96 red.example.com=10.0.3.17"); err != nil || !ok {
+		t.Fatalf("SetEgressAllowIf = %v, %v", ok, err)
+	}
+	fx.now = fx.now.Add(12 * time.Hour)
+	p.SignedAt = fx.now
+	p.Revision++
+	fx.putPolicy(p)
+	fx.run()
+	wantCols(t, fx.row(policyHost), "10.0.40.96 red.example.com=10.0.3.17", "", fx.now.Add(apppolicy.Lifetime).Unix())
+
+	// A second name joins with an empty token; the first keeps its addresses.
+	p.EgressNames = []string{"a.example.com", "red.example.com"}
+	p.Revision++
+	fx.putPolicy(p)
+	fx.run()
+	wantCols(t, fx.row(policyHost), "10.0.40.96 a.example.com= red.example.com=10.0.3.17", "", fx.now.Add(apppolicy.Lifetime).Unix())
+
+	// The name goes: so do its addresses.
+	p.EgressNames = []string{"a.example.com"}
+	p.Revision++
+	fx.putPolicy(p)
+	fx.run()
+	wantCols(t, fx.row(policyHost), "10.0.40.96 a.example.com=", "", fx.now.Add(apppolicy.Lifetime).Unix())
+}

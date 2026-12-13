@@ -213,6 +213,12 @@ func errCase(name string, refuses bool, edit func(*Route), f func(r *Registry, h
 
 // boolCase is a writer answering whether it changed a row; on a forward host
 // it answers false with no error.
+// withEncloses is c naming the writer functions it reaches.
+func withEncloses(c writerCase, fns ...string) writerCase {
+	c.encloses = fns
+	return c
+}
+
 func boolCase(name string, held bool, f func(r *Registry, host string) (bool, error)) writerCase {
 	return writerCase{name: name, encloses: []string{name},
 		setup: func(t *testing.T, r *Registry) (string, writerCall) {
@@ -424,6 +430,12 @@ func routeWriterCases() []writerCase {
 		errCase("SetPolicy", true, nil, func(r *Registry, h string) error {
 			return r.SetPolicy(h, "api.example.com", "small", "", "2026-12-01T00:00:00Z")
 		}),
+		withEncloses(errCase("SetPolicy (name tokens)", true, nil, func(r *Registry, h string) error {
+			return r.SetPolicy(h, "10.0.5.20 cache.example.com=", "small", "", "2026-12-01T00:00:00Z")
+		}), "SetPolicy", "setPolicyMergingNames"),
+		boolCase("SetEgressAllowIf", false, func(r *Registry, h string) (bool, error) {
+			return r.SetEgressAllowIf(context.Background(), h, "", "cache.example.com=10.0.3.17")
+		}),
 		errCase("SetBuildState", true, nil, func(r *Registry, h string) error { return r.SetBuildState(h, `{"state":"built"}`) }),
 		errCase("SetReplicas", true, nil, func(r *Registry, h string) error { return r.SetReplicas(h, "away") }),
 		errCase("SetReplica", true, nil, func(r *Registry, h string) error { return r.SetReplica(h, true) }),
@@ -585,7 +597,7 @@ var boolWriters = map[string]bool{
 	"DeleteWithdrawnRoute":    true,
 	"DeleteSeedRoute":         true,
 	"DeleteReplicaAssignment": true, "ReplaceReplicaAssignment": true,
-	"InstallLifetimeIf": true, "SetHoldIf": true, "SetHoldIfSeq": true, "HandHold": true, "ReleaseHold": true,
+	"InstallLifetimeIf": true, "SetEgressAllowIf": true, "SetHoldIf": true, "SetHoldIfSeq": true, "HandHold": true, "ReleaseHold": true,
 	"ReleaseHoldSeq": true, "DeleteIfHold": true, "DeleteIfHoldWithTimers": true, "DeleteIfUnchanged": true,
 	"RepointPlatformSocket (alias forward)": true, "RepointPlatformSocket (source forward)": true,
 }

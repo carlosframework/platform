@@ -123,6 +123,8 @@ type remoteRequest struct {
 	Size            string
 	ProcessSizes    string
 	PolicyExpiresAt string
+	// SetEgressAllowIf's expected column (#1732); its new one is EgressAllow.
+	ExpectEgressAllow string
 
 	// SetFleetAssignment's two columns (managed fleets 1b).
 	Assigned string
@@ -546,6 +548,8 @@ func (r *Registry) dispatchRemoteMore(ctx context.Context, q remoteRequest) (out
 	switch q.Method {
 	case "FleetChannelsHeld":
 		out.StringMap, err = r.fleetChannelsHeldRemote()
+	case "SetEgressAllowIf":
+		out.Changed, err = r.SetEgressAllowIf(ctx, q.Host, q.ExpectEgressAllow, q.EgressAllow)
 	default:
 		err = r.dispatchRemoteEdgeRules(ctx, q, &out)
 	}

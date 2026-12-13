@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -53,6 +54,12 @@ const (
 	// release.EgressPrefixFloor (by label), the release it runs
 	// (boxReleaseWord) and the floor.
 	egressRangeBelowFloorMsg = "box %s reports %s. allowing a range needs v%s or later on every box. single addresses are unaffected"
+	// egressNameBelowFloorMsg is #1732's (approved, EN record): filled as
+	// egressRangeBelowFloorMsg.
+	egressNameBelowFloorMsg = "box %s reports %s. allowing a name needs v%s or later on every box. addresses and ranges are unaffected"
+	// egressNameOperatorMsg is #1732 ruling A3's (approved, EN-28): a
+	// name added by anyone but a system operator.
+	egressNameOperatorMsg    = "only a system operator can allow a host name for now. addresses and ranges are unaffected"
 	egressFleetUnreadableMsg = "box %s's address list could not be read. try again in a minute"
 	egressFleetOlderBoxMsg   = "box %s does not publish its addresses yet. upgrade it before granting an egress allow"
 	egressFleetListMsg       = "the fleet's address lists could not be read. try again in a minute"
@@ -82,7 +89,7 @@ func (s *Server) egressGrantCheck(ctx context.Context, added []netip.Prefix) (no
 			return nil, ref
 		}
 	}
-	inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs)
+	inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs.AddrCache)
 	if err != nil {
 		s.policyLogf("console: egress grant check: list %s: %v", edgesfile.Prefix, err)
 		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: egressFleetListMsg}
@@ -180,12 +187,64 @@ func (s *Server) egressPrefixFloorRefusal(ctx context.Context) *doorRefusal {
 }
 
 // boxAtEgressPrefixFloor is boxAtTeamFloor against release.EgressPrefixFloor.
-func boxAtEgressPrefixFloor(b status.Box) bool {
+func boxAtEgressPrefixFloor(b status.Box) bool { return boxAtFloor(b, release.EgressPrefixFloor) }
+
+// boxAtFloor is whether b's heartbeat names a release at floor or later.
+func boxAtFloor(b status.Box, floor release.SemVer) bool {
 	if b.Metrics == nil {
 		return false
 	}
 	v, ok := release.ParseReleaseVersion(b.Metrics.Release)
-	return ok && v.Compare(release.EgressPrefixFloor) >= 0
+	return ok && v.Compare(floor) >= 0
+}
+
+// egressNamesFloorRefusal is egressPrefixFloorRefusal for a grant that
+// adds a name (#1732): refused, naming the first fresh box by label below
+// release.EgressNamesFloor, while one runs, and when the heartbeats cannot
+// all be read.
+// egressNamesGrantor reports whether addr may add a host name to an egress
+// allow (#1732, ruling A3): a box of a fleet checks a name's later answers
+// only against its own addresses, so granting a name trusts its DNS zone,
+// and only a system operator may, until a signed list of the deployment's
+// box addresses reaches every box (the follow-up on #1732). The set is the
+// policy door's own (apiSystemRoller): an owner of the OPS account or an
+// address on SystemOperators. It is checked here again so the rule holds
+// for names if that door ever admits anyone else. A failed role read is no.
+func (s *Server) egressNamesGrantor(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	if s.systemOperator(addr) {
+		return true
+	}
+	role, err := s.store.Role(OpsAccountID, addr)
+	if err != nil {
+		s.policyLogf("console: egress names: role %s: %v", addr, err)
+		return false
+	}
+	return role == RoleOwner
+}
+
+func (s *Server) egressNamesFloorRefusal(ctx context.Context) *doorRefusal {
+	boxes, ok := s.egressFloorBoxes(ctx)
+	if !ok {
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: egressFleetBoxesMsg}
+	}
+	now := time.Now()
+	var old *status.Box
+	for i, b := range boxes {
+		if status.BoxStale(b, now, status.SnapshotPeriod) || boxAtFloor(b, release.EgressNamesFloor) {
+			continue
+		}
+		if old == nil || b.Label < old.Label {
+			old = &boxes[i]
+		}
+	}
+	if old == nil {
+		return nil
+	}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(egressNameBelowFloorMsg,
+		old.Label, boxReleaseWord(*old), release.EgressNamesFloor.String())}
 }
 
 // egressFloorBoxes is every heartbeat of the deployment: the platform's and
@@ -217,6 +276,47 @@ func (s *Server) egressFloorBoxes(ctx context.Context) ([]status.Box, bool) {
 		boxes = append(boxes, withoutDetached(fb, detached)...)
 	}
 	return boxes, true
+}
+
+// egressGrantState is the grant check's memory: the edges files' addresses
+// (edgesfile.AddrCache) and the lookup of a name a grant adds (#1732), nil
+// for the console's own resolver (egressNameAddrs; tests set it).
+type egressGrantState struct {
+	edgesfile.AddrCache
+	lookup func(ctx context.Context, name string) ([]netip.Addr, error)
+}
+
+// egressNameLookupBudget bounds the console's lookup of one added name.
+const egressNameLookupBudget = 3 * time.Second
+
+// egressNameAddrs is the private addresses names resolve to from the
+// console, as single-address prefixes, for the grant's fleet check
+// (#1732). A name that does not resolve here adds nothing: the boxes check
+// every address they resolve it to against the same files.
+func (s *Server) egressNameAddrs(ctx context.Context, names []string) []netip.Prefix {
+	lookup := s.egressAddrs.lookup
+	if lookup == nil {
+		lookup = func(ctx context.Context, name string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", name)
+		}
+	}
+	var out []netip.Prefix
+	for _, name := range names {
+		lctx, cancel := context.WithTimeout(ctx, egressNameLookupBudget)
+		addrs, err := lookup(lctx, name)
+		cancel()
+		if err != nil {
+			s.policyLogf("console: egress grant check: %s does not resolve here (%v); its boxes check what it resolves to", name, err)
+			continue
+		}
+		for _, a := range addrs {
+			a = a.Unmap()
+			if egressaddr.InsideFence(a) {
+				out = append(out, netip.PrefixFrom(a, a.BitLen()))
+			}
+		}
+	}
+	return out
 }
 
 // edgesKeyBox is the box an edges file's key names: control/edges/<box>.json.
@@ -494,7 +594,7 @@ func (s *Server) egressReportPass(ctx context.Context) error {
 	}
 	conflicts := map[string]string{}
 	if len(allows) > 0 {
-		inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs)
+		inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs.AddrCache)
 		if err != nil {
 			return fmt.Errorf("list %s: %w", edgesfile.Prefix, err)
 		}

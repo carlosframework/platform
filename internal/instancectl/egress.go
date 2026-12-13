@@ -962,50 +962,113 @@ func (e *EgressAsserter) Reports() map[string]EgressReport {
 // addresses (#1357: an entry may be a prefix, and IPAddressAllow beats
 // IPAddressDeny, so a prefix holding one cannot be carved out). It returns
 // each entry's own prefix to write, never widened or masked, sorted, and a
-// refusal per entry refused. More than egressaddr.MaxAllow accepted closes
-// them all, and tooMany says so. When the box's addresses cannot be read,
+// refusal per entry refused. More than egressaddr.MaxAllow address and
+// prefix entries accepted closes them all, as does more than
+// egressaddr.MaxHeld with names' addresses counted, and tooMany says so. When the box's addresses cannot be read,
 // no entry is accepted: an allow that might name the box itself is never
 // written.
+//
+// A name token (#1732, egressaddr.SplitNameToken: "<name>=<addr>,...") is
+// the addresses the agent resolved for a name the operator granted. Root
+// never resolves anything: it takes the token's addresses as written, and
+// holds each to every rule an address entry meets, and to two more: it is
+// a single address, never a prefix, and a name opens at most
+// egressaddr.MaxPerName of them. A token whose name is not a stored name
+// is refused whole.
 func (e *EgressAsserter) desired(host string, allow []string) (want []netip.Prefix, refused []string, tooMany string) {
 	local, lerr := e.localAddrs()
 	if lerr != nil {
 		e.logf("egress: %s: this box's addresses: %v; every entry is closed", host, lerr)
 	}
 	seen := map[netip.Prefix]bool{}
-	for _, s := range allow {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
+	// one judges one address or prefix s; label prefixes its refusals (a
+	// name token's name), and single requires a single address.
+	one := func(s, label string, single bool) {
 		p, err := egressaddr.ParseEntry(s)
 		if err == nil && seen[p] {
-			continue
+			return
 		}
 		if err == nil {
 			seen[p] = true
 			err = egressaddr.AllowedPrefix(p)
 		}
+		if err == nil && single && !p.IsSingleIP() {
+			err = fmt.Errorf("%s is a range. a name opens single addresses only", s)
+		}
 		if err != nil {
 			// egressaddr's errors already name the entry.
-			refused = append(refused, err.Error())
-			continue
+			refused = append(refused, label+err.Error())
+			return
 		}
 		if lerr != nil {
-			refused = append(refused, s+": this box's addresses could not be read")
-			continue
+			refused = append(refused, label+s+": this box's addresses could not be read")
+			return
 		}
 		if lp, ok := overlapsLocal(p, local); ok {
 			if p.IsSingleIP() {
-				refused = append(refused, fmt.Sprintf("%s: this box has an address in %s", s, lp))
+				refused = append(refused, fmt.Sprintf("%s%s: this box has an address in %s", label, s, lp))
 			} else {
-				refused = append(refused, fmt.Sprintf("%s: overlaps an address or range of this box (%s)", s, lp))
+				refused = append(refused, fmt.Sprintf("%s%s: overlaps an address or range of this box (%s)", label, s, lp))
 			}
-			continue
+			return
 		}
 		want = append(want, p)
 	}
-	if len(want) > egressaddr.MaxAllow {
-		return nil, refused, fmt.Sprintf("the policy has more than %d addresses (%d); every one is closed", egressaddr.MaxAllow, len(want))
+	// Address and prefix entries first, so their count, and the cap on it,
+	// never depends on where name tokens sit in the column or what they
+	// hold: a name's address already seen as an entry is that entry.
+	entries := 0
+	var tokens []string
+	for _, s := range allow {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, _, isName := egressaddr.SplitNameToken(s); isName {
+			tokens = append(tokens, s)
+			continue
+		}
+		before := len(want)
+		one(s, "", false)
+		entries += len(want) - before
+	}
+	// Then each name once, its tokens' addresses together (a name written
+	// twice is one name), at most MaxPerName distinct addresses.
+	var names []string
+	byName := map[string][]string{}
+	for _, s := range tokens {
+		name, addrs, _ := egressaddr.SplitNameToken(s)
+		if !egressaddr.ValidStoredName(name) {
+			refused = append(refused, fmt.Sprintf("%q is not a valid host name", name))
+			continue
+		}
+		if _, ok := byName[name]; !ok {
+			names = append(names, name)
+		}
+		for _, a := range addrs {
+			if a = strings.TrimSpace(a); a != "" && !slices.Contains(byName[name], a) {
+				byName[name] = append(byName[name], a)
+			}
+		}
+		if byName[name] == nil {
+			byName[name] = []string{}
+		}
+	}
+	for _, name := range names {
+		addrs := byName[name]
+		if len(addrs) > egressaddr.MaxPerName {
+			refused = append(refused, fmt.Sprintf("%s: resolved to %d addresses, more than %d; the rest are closed", name, len(addrs), egressaddr.MaxPerName))
+			addrs = addrs[:egressaddr.MaxPerName]
+		}
+		for _, a := range addrs {
+			one(a, name+": ", true)
+		}
+	}
+	if entries > egressaddr.MaxAllow {
+		return nil, refused, fmt.Sprintf("the policy has more than %d addresses (%d); every one is closed", egressaddr.MaxAllow, entries)
+	}
+	if len(want) > egressaddr.MaxHeld {
+		return nil, refused, fmt.Sprintf("the policy and its names hold more than %d addresses (%d); every one is closed", egressaddr.MaxHeld, len(want))
 	}
 	slices.SortFunc(want, comparePrefix)
 	return want, refused, ""

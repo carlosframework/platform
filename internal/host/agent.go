@@ -649,7 +649,10 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		armEdgeFenceStatus(ctl.EdgeFence)
 		// A grant or revoke the agent converged into the registry reaches
 		// root on the next 2 s beat rather than root's 30 s loop (#328).
-		go egressNudgeLoop(agentCtx, reg, ctl)
+		// The names an egress allow grants (#1732) are resolved by the
+		// agent, which writes their addresses into the rows' tokens; the
+		// nudge carries each change to root (egressLoops).
+		egressLoops(agentCtx, reg, ctl)
 		eb.LayoutFacts = activator.LayoutInputs{
 			DataDir: dd,
 			// A journal that cannot be read is not proof there isn't one: an

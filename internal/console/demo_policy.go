@@ -52,7 +52,7 @@ func (s *Server) writeDemoPolicy(ctx context.Context, d DemoRow, life AppLife) (
 	base.Demo = &descriptor
 	base.EgressMode = "deny-all"
 	base.DefaultSize = "small"
-	base.EgressAllow = nil
+	base.EgressAllow, base.EgressNames = nil, nil
 	base.Sizes = nil
 	_, announce, ref = s.writePolicy(ctx, acct, d.App, "demo", hold, base, next, etag, "demo deny-all small policy", row.ProcessSizesTracked)
 	if ref != nil {

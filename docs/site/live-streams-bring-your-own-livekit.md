@@ -16,7 +16,7 @@ You need:
 
 What the platform needs from your app:
 
-- **No egress setting.** Instances can already reach public addresses, and LiveKit Cloud's API and project hosts are public. `carlos apps set --egress-allow` is only for private addresses, and it takes IP addresses, not hostnames.
+- **No egress setting.** Instances can already reach public addresses, and LiveKit Cloud's API and project hosts are public. `carlos apps set --egress-allow` is only for private addresses and names that resolve to them.
 - **A public route for LiveKit's webhook.** LiveKit calls your app when a recording is done. Any path on your app's own hostname works, such as `https://shop.example.com/livekit/webhook`. A host behind [carlos gate](/docs/cli#carlos-gate) can't receive it, because the gate asks every request for the password.
 - **The store's region in every recording request.** If you leave both the region and endpoint out, LiveKit asks S3 for the bucket's location, and a write credential isn't allowed to ask. The platform gives you the region with the credential.
 - **No tags on recordings.** LiveKit can tag the files it uploads. Leave that empty: a write credential can't tag objects, so S3 refuses the upload.

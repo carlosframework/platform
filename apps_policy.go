@@ -36,14 +36,17 @@ import (
 
 // Copy (approved by delegation, Luna pass 2026-10-26; deck copy-instance-policy-plan1.md).
 const (
-	appsSetFlagEgress    = `private addresses or ranges every instance of the app may reach, comma-separated, never a port. a range is no wider than /16 (IPv4) or /48 (IPv6). pass the whole list; "" clears it. system operators only`
+	appsSetFlagEgress    = `private addresses, ranges or host names every instance of the app may reach, comma-separated, never a port. a range is no wider than /16 (IPv4) or /48 (IPv6). a name opens the private addresses it resolves to, and follows them as they change. pass the whole list; "" clears it. system operators only`
 	appsSetFlagSize      = "the size the app's instances run at: small, standard, large or xlarge, or 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g on your own fleet. default uses the build's size. system operators only"
 	instancesSetFlagSize = "this instance's size: small, standard, large or xlarge, or 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g on your own fleet. default follows the app's size. system operators only"
 	appsSetPolicyUsage   = `Only system operators may pass --egress-allow or --size. A change reaches
 the app's boxes within seconds on a box following the deployment's change index, or within about 33 minutes on another box.
 --egress-allow takes at most 8 entries. A range must start at its first address, so
 10.0.64.5/20 is refused; write 10.0.64.0/20. Ranges need v0.43.0 or later on
-every box, and a box refuses a range that holds one of its own addresses.`
+every box, and a box refuses a range that holds one of its own addresses.
+A name, such as cache.example.com, needs v0.59.0 or later on every box. Each box
+looks it up and follows its addresses as they change; when a lookup fails, the
+box keeps the addresses it had.`
 	appsSetBadEgress        = "apps set: --egress-allow: %v"
 	appsSetBadSize          = "apps set: --size is small, standard, large, xlarge, one of 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g, or default, not %q"
 	instancesSetBadSize     = "instances set: --size is small, standard, large, xlarge, one of 4g, 6g, 8g, 12g, 16g, 24g, 32g, 48g, 96g or 192g, or default, not %q"
@@ -242,9 +245,18 @@ func printPolicyWarnings(w io.Writer, warnings []string) {
 // apiPolicyBody is the part of the policy object (apppolicy.Policy) the CLI
 // shows.
 type apiPolicyBody struct {
-	EgressAllow []string                   `json:"egress_allow"`
+	EgressAllow []string `json:"egress_allow"`
+	// EgressNames is the names the allow grants (#1732); absent from an
+	// older console.
+	EgressNames []string                   `json:"egress_names"`
 	DefaultSize string                     `json:"default_size"`
 	Sizes       map[string]apiSizeOverride `json:"sizes"`
+}
+
+// entries is the allow's entries as the operator wrote them: the
+// addresses and ranges, then the names (#1732).
+func (p apiPolicyBody) entries() []string {
+	return append(slices.Clone(p.EgressAllow), p.EgressNames...)
 }
 
 type apiSizeOverride struct {
@@ -258,13 +270,14 @@ type apiSizeOverride struct {
 func appsPolicyChangeFrom(fs *flag.FlagSet, egress, size string) (*policyChange, error) {
 	var c policyChange
 	if flagWasSet(fs, "egress-allow") {
-		norm, err := egressaddr.Normalize(strings.Split(egress, ","))
+		// Names (#1732) travel in the same list as addresses: the door
+		// splits them, and an older console refuses a name as an entry
+		// that is not an address.
+		addrs, names, err := egressaddr.NormalizeEntries(strings.Split(egress, ","))
 		if err != nil {
 			return nil, fmt.Errorf(appsSetBadEgress, err)
 		}
-		if norm == nil {
-			norm = []string{} // [] clears; null would leave the allow as it is
-		}
+		norm := append(append([]string{}, addrs...), names...) // [] clears; null would leave the allow as it is
 		c.EgressAllow = &norm
 	}
 	if flagWasSet(fs, "size") {
@@ -455,10 +468,10 @@ func appsSetPolicyRun(ctx context.Context, sess *apiSession, acct apiAcct, app s
 		return fmt.Errorf(appsSetError, err)
 	}
 	if c.EgressAllow != nil {
-		if len(got.Policy.EgressAllow) == 0 {
+		if entries := got.Policy.entries(); len(entries) == 0 {
 			fmt.Fprintf(stdout, appsSetEgressCleared+"\n", app)
 		} else {
-			fmt.Fprintf(stdout, appsSetEgressDone+"\n", app, strings.Join(got.Policy.EgressAllow, ", "))
+			fmt.Fprintf(stdout, appsSetEgressDone+"\n", app, strings.Join(entries, ", "))
 		}
 		if len(got.NotChecked) > 0 {
 			fmt.Fprintf(stdout, appsSetEgressNotChecked+"\n", strings.Join(got.NotChecked, ", "))
@@ -545,9 +558,9 @@ func appsShowRun(ctx context.Context, sess *apiSession, acct apiAcct, app string
 	}
 	p := got.Policy
 	egress := appsShowNone
-	if len(p.EgressAllow) > 0 {
-		shown := make([]string, len(p.EgressAllow))
-		for i, a := range p.EgressAllow {
+	if entries := p.entries(); len(entries) > 0 {
+		shown := make([]string, len(entries))
+		for i, a := range entries {
 			shown[i] = a
 			if slices.Contains(got.EgressConflicts, a) {
 				shown[i] = "!" + a

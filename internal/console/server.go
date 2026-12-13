@@ -43,7 +43,6 @@ import (
 	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
-	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetstore"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -1633,7 +1632,8 @@ type Server struct {
 	// kept under its ETag (edgesfile.AddrCache): the egress grant check
 	// (egressfleet.go) re-reads only a file that changed. Zero value is
 	// ready to use.
-	egressAddrs edgesfile.AddrCache
+	// It also carries the lookup of a name a grant adds (#1732).
+	egressAddrs egressGrantState
 	// egressReport is the fleet-address report's memory (egressfleet.go):
 	// its schedule, its last findings and its alert slots. Zero value is
 	// ready to use.
