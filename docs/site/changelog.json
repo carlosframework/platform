@@ -3,6 +3,218 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.59.0",
+      "date": "2026-12-13",
+      "sha": "badda62ee6745ac3f2871a8fa4d5d656da6e03cc",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.59.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Let an app reach a private service by its host name.** `carlos apps set <app> --egress-allow` now takes host names as well as addresses and ranges, for services whose addresses change, such as an ElastiCache endpoint. Each box looks the name up, allows the private addresses it finds and follows them when they change, with no restart. If a lookup fails, the box keeps the addresses it had. For now, only system operators can add a name.\n- **Take a fleet box out of service and put it back.** On a fleet whose boxes you run yourself, `carlos fleets maintenance start <fleet> <box>` empties a box so you can resize, patch or reboot its machine. `carlos fleets maintenance end <fleet> <box>` puts the same box back, with nothing to add again. An app with several copies runs one copy short until the box returns, and never loses its last copy.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes.\n- **Host names need v0.59.0 everywhere.** The console refuses a name until every box reports v0.59.0 or later. Run `carlos update` before changing an app's egress allow: an older CLI doesn't show names, and because `--egress-allow` replaces the whole list, setting it from an older CLI removes them.\n- **Shut a box in maintenance down gracefully.** Use `sudo shutdown`, or a normal stop or reboot from your cloud provider. Never force a stop or cut the power: the shutdown gives each instance that moved off the box time to save its data.\n- **Rolling back.** You can roll back to v0.58.0 until an app has a host name in its egress allow. After that, keep the console on v0.59.0 or later: an older console drops the names the next time it signs the app's policy. End any fleet maintenance before you roll the console back."
+      },
+      "changes": [
+        {
+          "sha": "badda62ee6745ac3f2871a8fa4d5d656da6e03cc",
+          "date": "2026-12-13",
+          "subject": "egress allows by DNS name: follow a host's private addresses (#1732)",
+          "branch": "egress-dns-1732",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/egress-dns-1732",
+          "commits": 20,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1732,
+              "title": "Egress-allow changes reach only newly started copies on fleet boxes",
+              "state": "closed"
+            },
+            {
+              "id": 1929,
+              "title": "Egress names: signed per-app list of box addresses, then lift operator-only (#1732 follow-up)",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-apps",
+            "/docs/cli#carlos-status",
+            "/docs/live-streams-bring-your-own-livekit#before-you-start"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "3acc78a04478b5c9ba31ebf0ee8bc2794811bb67",
+          "date": "2026-12-13",
+          "subject": "image resize: spec rev 5, plans, approved copy, imageurl grammar",
+          "branch": "design-edge-image-resize",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/design-edge-image-resize",
+          "commits": 24,
+          "discussions": [
+            {
+              "id": 814,
+              "title": "Plan 1 T0: copy record, gate and copy review (IMG-1 to IMG-28)",
+              "state": "closed"
+            },
+            {
+              "id": 815,
+              "title": "Plan 1 T1: option grammar, canonical form, unsigned allowance",
+              "state": "closed"
+            },
+            {
+              "id": 816,
+              "title": "Plan 1 T2: signature and shared vectors (RISKY+F)",
+              "state": "closed"
+            },
+            {
+              "id": 817,
+              "title": "Plan 1 T3: Accept negotiation and format class",
+              "state": "open"
+            },
+            {
+              "id": 818,
+              "title": "Plan 1 T4: declared sizes in manifest, ship, deploy, console, config",
+              "state": "open"
+            },
+            {
+              "id": 819,
+              "title": "Plan 1 T5: image keys on records and route rows",
+              "state": "open"
+            },
+            {
+              "id": 820,
+              "title": "Plan 1 T6: console key state, doors and fan-out (RISKY+F)",
+              "state": "open"
+            },
+            {
+              "id": 821,
+              "title": "Plan 1 T7: box sizes and keys, authorisation (RISKY+F)",
+              "state": "open"
+            },
+            {
+              "id": 822,
+              "title": "Plan 1 T8: helper wire, helper client, stub helper (RISKY)",
+              "state": "open"
+            },
+            {
+              "id": 823,
+              "title": "Plan 1 T9: admission and worker-exit accounting (RISKY)",
+              "state": "open"
+            },
+            {
+              "id": 824,
+              "title": "Plan 1 T10: serving on a box with the route (RISKY)",
+              "state": "open"
+            },
+            {
+              "id": 825,
+              "title": "Plan 1 T11: backhaul keeps home diagnostics, two scrub lists (RISKY)",
+              "state": "open"
+            },
+            {
+              "id": 826,
+              "title": "Plan 1 T12: meters",
+              "state": "open"
+            },
+            {
+              "id": 827,
+              "title": "Plan 1 T13: arming on the box",
+              "state": "open"
+            },
+            {
+              "id": 828,
+              "title": "Plan 1 T14: CLI verbs, status columns, parity and docs",
+              "state": "open"
+            },
+            {
+              "id": 829,
+              "title": "Plan 1 T15: two-edge acceptance with the stub helper",
+              "state": "open"
+            },
+            {
+              "id": 830,
+              "title": "Plan 1 T16: census and CI (merge goes to parent)",
+              "state": "open"
+            },
+            {
+              "id": 831,
+              "title": "Plan 1: final branch review (Astra + Fable)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2f150577abbebb07ef384153d840c96a5a5a7180",
+          "date": "2026-12-13",
+          "subject": "fleets maintenance: take one box out of service and back (#1900)",
+          "branch": "fleet-maintenance",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fleet-maintenance",
+          "commits": 13,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1900,
+              "title": "Fleet box maintenance: take a box out of service and bring it back (resize, patch, reboot)",
+              "state": "open"
+            },
+            {
+              "id": 1930,
+              "title": "fleets maintenance: box-side proof that a box is empty (#1900 B2)",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-fleets-maintenance-start",
+            "/docs/cli#carlos-fleets-maintenance-end"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "8f5256864f2bf5b565a8321aab013d22caefdac2",
+          "date": "2026-12-13",
+          "subject": "changelog: add v0.58.0 (release step 11b)",
+          "branch": "changelog-v0.58.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.58.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.58.0",
       "date": "2026-12-13",
       "sha": "3105341e6c9729cee4297ebcf5c8695a419c3768",
