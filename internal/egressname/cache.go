@@ -16,8 +16,9 @@ package egressname
 //   - An incomplete answer (A or AAAA failed) never removes a held
 //     address: it keeps every address the name holds, adds the answer's
 //     new ones only while there is room under egressaddr.MaxPerName, and
-//     counts as a failure, reported and retried like one. This is the one
-//     place the rule is kept (applyIncompleteLocked).
+//     counts as a failure, reported and retried like one. Every failure
+//     keeps the held addresses through one helper (keptHeld), never
+//     rebuilding them from what has lingered, so the cap always holds.
 //   - An address that leaves an answer stays open for Linger from the
 //     first good answer that left it out, so a name whose answers rotate
 //     does not close and reopen the same addresses, and a connection to an
@@ -241,9 +242,12 @@ func (c *Cache) apply(name string, ans Answer, err error) bool {
 		}
 	}
 	if len(current) == 0 {
-		// Nothing usable: a failure, so the last good addresses stay.
-		changed := !slices.Equal(heldOf(e.gone, nil), e.held)
-		e.held = heldOf(e.gone, nil)
+		// Nothing usable: a failure, so the addresses the name holds stay,
+		// less any now refused. Never rebuilt from gone, which can hold
+		// more than the cap (Astra R3).
+		held := keptHeld(e)
+		changed := !slices.Equal(held, e.held)
+		e.held = held
 		e.notes = notes
 		c.failLocked(e, errNoUsable, now, minTTL, maxTTL)
 		return changed
@@ -288,12 +292,7 @@ var errIncomplete = errors.New("one of the A and AAAA queries failed")
 // report and the retry, with the failed query's error. current is the
 // answer's usable addresses, never empty. Callers hold c.mu.
 func (c *Cache) applyIncompleteLocked(e *entry, current []netip.Addr, notes []string, ans Answer, now time.Time, minTTL, maxTTL time.Duration) bool {
-	var held []netip.Addr
-	for _, a := range e.held {
-		if _, ok := e.gone[a]; ok {
-			held = append(held, a)
-		}
-	}
+	held := keptHeld(e)
 	for _, a := range current {
 		if slices.Contains(held, a) {
 			e.gone[a] = time.Time{}
@@ -320,6 +319,20 @@ func (c *Cache) applyIncompleteLocked(e *entry, current []netip.Addr, notes []st
 	}
 	c.failLocked(e, err, now, minTTL, maxTTL)
 	return changed
+}
+
+// keptHeld is what a failure keeps (an all-refused answer, an incomplete
+// answer): the addresses e holds, less any apply just dropped from gone as
+// now refused. It never adds and never reads the rest of gone, so it stays
+// within egressaddr.MaxPerName as e.held does. Callers hold c.mu.
+func keptHeld(e *entry) []netip.Addr {
+	var held []netip.Addr
+	for _, a := range e.held {
+		if _, ok := e.gone[a]; ok {
+			held = append(held, a)
+		}
+	}
+	return held
 }
 
 // failLocked records a failed lookup on e: the error, when the failures

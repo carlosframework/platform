@@ -62,7 +62,12 @@ through the policy cache at all after the first converge.
      is room under the 8 per name, lingers nothing out, and counts as a
      failure: reported with the failed query's error and retried on the
      failure backoff. The rule is kept in one place,
-     `egressname.Cache.applyIncompleteLocked`.
+     `egressname.Cache.applyIncompleteLocked`. Every failure that reaches
+     the address list (an incomplete answer, an answer whose every address
+     is refused) keeps what the name holds through one helper,
+     `keptHeld`, less only addresses now refused, and never rebuilds the
+     list from what lingers, so the 8 per name always holds (review
+     round 3).
    - An address that drops out of an answer stays for 5 minutes from the
      first good answer that left it out (rotating answers, in-flight
      connections). Additions are immediate. An address the rules or the
@@ -163,4 +168,5 @@ merge), `internal/instancectl` (desired with tokens), `internal/host`
 row), `internal/provision` (merge on converge), `internal/console` (floor,
 split, audit, refusals, system operator only), CLI. Ruling B guards:
 an incomplete answer at the cap removes nothing, adds only within the cap,
-and keeps a restart's seed.
+and keeps a restart's seed; an all-refused answer never takes a name past
+the cap (round 3).

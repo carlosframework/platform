@@ -490,6 +490,52 @@ func TestCacheIncompleteAnswerAtTheCapRemovesNothing(t *testing.T) {
 	}
 }
 
+// Astra R3 guard: an answer whose every address is refused keeps the held
+// addresses as they are, never rebuilt from what lingers, so the name
+// never holds more than the cap. Astra's sequence: 10.0.3.1, then eight
+// IPv6 addresses (10.0.3.1 cut by the cap but still remembered), then an
+// all-public answer, then an incomplete 10.0.3.1. Every step holds the
+// eight IPv6 addresses and nothing more; none is closed.
+func TestCacheAllRefusedAnswerNeverExceedsTheCap(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.1")
+	c, clock := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+
+	var v6 []string
+	for i := 1; i <= 8; i++ {
+		v6 = append(v6, fmt.Sprintf("fd00::%d", i))
+	}
+	dns.answer(name, time.Minute, v6...)
+	clock.advance(time.Minute)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), v6...)
+
+	for _, step := range []struct {
+		label string
+		ans   Answer
+	}{
+		{"all refused, complete", Answer{Addrs: []netip.Addr{netip.MustParseAddr("8.8.8.8")}, TTL: time.Minute}},
+		{"all refused, incomplete", Answer{Addrs: []netip.Addr{netip.MustParseAddr("8.8.8.8")}, TTL: time.Minute, Incomplete: true}},
+		{"incomplete with the cut address", Answer{Addrs: []netip.Addr{netip.MustParseAddr("10.0.3.1")}, TTL: time.Minute, Incomplete: true}},
+	} {
+		ans := step.ans
+		c.Lookup = func(context.Context, string) (Answer, error) { return ans, nil }
+		clock.advance(10 * time.Minute)
+		if c.Refresh(context.Background(), []string{name}) {
+			t.Errorf("%s: changed the name", step.label)
+		}
+		st := mustState(t, c, name)
+		if len(st.Addrs) > egressaddr.MaxPerName {
+			t.Fatalf("%s: %d addresses %v, more than the cap", step.label, len(st.Addrs), st.Addrs)
+		}
+		wantAddrs(t, st, v6...)
+		if st.Error == "" {
+			t.Errorf("%s: State = %+v, want a failure", step.label, st)
+		}
+	}
+}
+
 // An incomplete answer adds its new addresses while there is room under
 // the cap, keeping every held one first.
 func TestCacheIncompleteAnswerAddsOnlyWithinTheCap(t *testing.T) {
