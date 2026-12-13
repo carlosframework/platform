@@ -113,7 +113,7 @@ func TestAgentWiresTheHAWake(t *testing.T) {
 		"eb.Registry = reg",
 		"eb.StartupSwept = seedSweptAtStart.Load",
 		"eb.FilesStore = fs",
-		`eb.EscrowKey = haEscrowKey(os.Getenv("CARLOS_SECRETS_KEY"))`,
+		`eb.EscrowKeys = haEscrowKeys(os.Getenv)`,
 		`lease.SetObligationDir(filepath.Join(dd, ".ha-owed"))`,
 	} {
 		i := strings.Index(body, want)
@@ -123,20 +123,28 @@ func TestAgentWiresTheHAWake(t *testing.T) {
 	}
 }
 
-// The escrow key is CARLOS_SECRETS_KEY parsed (surrounding space
-// trimmed); one that is unset or does not parse is nil, and HA publication
-// refuses on the box.
+// The escrow keys are LoadKeys of the environment, surrounding space
+// trimmed: their P-256 key is CARLOS_SECRETS_KEY. One that is unset or does
+// not parse leaves no P-256 key, and HA publication refuses on the box.
 func TestHAEscrowKeyParsesTheSecretsKey(t *testing.T) {
 	priv, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw := base64.StdEncoding.EncodeToString(priv.Bytes())
-	if got := haEscrowKey(" " + raw + "\n"); got == nil || !got.Equal(priv) {
+	env := func(v string) func(string) string {
+		return func(name string) string {
+			if name == "CARLOS_SECRETS_KEY" {
+				return v
+			}
+			return ""
+		}
+	}
+	if got := haEscrowKeys(env(" " + raw + "\n")).P256(); got == nil || !got.Equal(priv) {
 		t.Fatalf("the escrow key is %v, want the configured one", got)
 	}
 	for _, bad := range []string{"", "not-a-key"} {
-		if got := haEscrowKey(bad); got != nil {
+		if got := haEscrowKeys(env(bad)).P256(); got != nil {
 			t.Fatalf("%q parsed as an escrow key", bad)
 		}
 	}

@@ -23,7 +23,6 @@ package appconfig
 
 import (
 	"context"
-	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -367,7 +366,7 @@ const carlosRelayVar = "CARLOS_RELAY"
 //
 // Returns nil, nil when the manifest carries no CARLOS_RELAY entry at all
 // — an ordinary route the relay was never enabled for, not an error.
-func relaySuffixesFromRelayVar(m *Manifest, priv *ecdh.PrivateKey, b Binding) (map[string]string, error) {
+func relaySuffixesFromRelayVar(m *Manifest, keys Keys, b Binding) (map[string]string, error) {
 	v, ok := m.Vars[carlosRelayVar]
 	if !ok {
 		return nil, nil
@@ -377,10 +376,10 @@ func relaySuffixesFromRelayVar(m *Manifest, priv *ecdh.PrivateKey, b Binding) (m
 	case "env":
 		val = v.Value
 	case "secret":
-		if priv == nil {
+		if keys.None() {
 			return nil, fmt.Errorf("var %s: secret entry but no decryption key was supplied", carlosRelayVar)
 		}
-		plain, err := Open(priv, b, v.Envelope)
+		plain, err := OpenKeys(keys, b, v.Envelope, v.SealedTo)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt %s: %w", carlosRelayVar, err)
 		}
@@ -416,7 +415,7 @@ const carlosInferenceVar = "CARLOS_INFERENCE"
 //
 // Returns "", nil when the manifest carries no CARLOS_INFERENCE entry, an
 // app inference was never enabled for.
-func inferenceIdentityFromVar(m *Manifest, priv *ecdh.PrivateKey, b Binding) (string, error) {
+func inferenceIdentityFromVar(m *Manifest, keys Keys, b Binding) (string, error) {
 	v, ok := m.Vars[carlosInferenceVar]
 	if !ok {
 		return "", nil
@@ -426,10 +425,10 @@ func inferenceIdentityFromVar(m *Manifest, priv *ecdh.PrivateKey, b Binding) (st
 	case "env":
 		val = v.Value
 	case "secret":
-		if priv == nil {
+		if keys.None() {
 			return "", fmt.Errorf("var %s: secret entry but no decryption key was supplied", carlosInferenceVar)
 		}
-		plain, err := Open(priv, b, v.Envelope)
+		plain, err := OpenKeys(keys, b, v.Envelope, v.SealedTo)
 		if err != nil {
 			return "", fmt.Errorf("decrypt %s: %w", carlosInferenceVar, err)
 		}

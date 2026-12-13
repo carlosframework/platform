@@ -669,9 +669,20 @@ func (s *Server) handleAPIEmailDeclare(w http.ResponseWriter, r *http.Request) {
 	// THE ENV PREFIX IS FIXED ONCE DELIVERED — mail.Declare enforces this
 	// too, but checking it here first keeps the refusal a clean 409 naming
 	// the reason, instead of a stringified backend error.
-	if rec0 != nil && rec0.Declared != nil && rec0.Provisioned != nil && rec0.Declared.EnvPrefix != prefix {
-		jsonError(w, http.StatusConflict,
-			fmt.Sprintf("the env prefix is %q and cannot move after delivery", rec0.Declared.EnvPrefix))
+	locked, err := mail.PrefixLocked(ctx, s.cfg.Releases, acct.Sqid, app, rec0)
+	if err != nil {
+		log.Printf("console: api email declare %s/%s: prefix: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
+		return
+	}
+	if locked && rec0.Declared.EnvPrefix != prefix {
+		jsonError(w, http.StatusConflict, fmt.Sprintf(undeclareCopy.PrefixLocked, app, rec0.Declared.EnvPrefix))
+		return
+	}
+	// And a prefix email submission could never use is refused before it is
+	// delivered under (#1895). mail.Declare enforces this too.
+	if _, err := mail.MailFromName(prefix); err != nil && !rec0.PrefixDelivered() {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf(undeclareCopy.PrefixNotSMTP, prefix))
 		return
 	}
 	changed := rec0 == nil || rec0.Declared == nil || rec0.Declared.EnvPrefix != prefix || rec0.Declared.From != from
@@ -741,7 +752,9 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
 		return
 	}
-	if rec == nil {
+	// A record with no declaration is an app that undeclared email: what it
+	// keeps (the grant, a pause) is not email anybody declared.
+	if rec == nil || rec.Declared == nil {
 		// Still carries default_host (I4, review follow-up), even on this
 		// 404: `carlos email enable` with no -from makes its FIRST call
 		// here, before anything has ever been declared, and that is
@@ -1374,6 +1387,10 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, mail.ErrNoDomains):
 		jsonError(w, http.StatusConflict, "no verified sending domain for this app — verify a domain first")
 		return
+	case errors.Is(err, mail.ErrPrefixNotSMTP):
+		// Declared before the declare door refused it, and never delivered.
+		jsonError(w, http.StatusConflict, fmt.Sprintf(undeclareCopy.PrefixNotSMTP, s.mailEnvPrefix(ctx, acct.Sqid, app)))
+		return
 	case err != nil && strings.Contains(err.Error(), "is not at any verified domain"):
 		// Not a backend failure: the member's own declared From address
 		// does not match any domain this app can send from yet. Safe to
@@ -1468,6 +1485,82 @@ func (s *Server) handleAPIEmailRotate(w http.ResponseWriter, r *http.Request) {
 	s.audit(acct, app, addr, "email-rotate", "rotated the email credential (cli)")
 	s.bumpSerial(ctx)
 	s.mailWalkReply(ctx, w, acct, app, rec)
+}
+
+// ---- undeclare --------------------------------------------------------------
+
+// handleAPIEmailUndeclare answers `carlos email undeclare`: the app's
+// credential, its delivered variables and its declaration go, and the app
+// can be enabled again, under another env prefix if it likes (#1895). A
+// MEMBER VERB like rotate and `domains rm`: it only ever removes what this
+// app's own enable made.
+//
+// THE ACCOUNT LOCK IS WHAT MAKES IT SAFE: every door that delivers an email
+// credential holds it from the key choice through the delivery, so none can
+// deliver one between two steps of this walk (mail/undeclare.go). Then the
+// app lock, in that order, against a re-declare.
+func (s *Server) handleAPIEmailUndeclare(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	defer s.lockAccount(acct.Sqid)()
+	defer s.lockApp(acct.Sqid, app)()
+	ctx, cancel := context.WithTimeout(r.Context(), mailEnableTimeout)
+	defer cancel()
+	envs, err := s.ownedEnvironmentNames(ctx, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api email undeclare %s/%s: owned environments: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, undeclareCopy.Failed)
+		return
+	}
+	vars, err := mail.Undeclare(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, envs)
+	var standalones *mail.StandaloneExistError
+	switch {
+	case errors.Is(err, mail.ErrNotDeclared):
+		jsonError(w, http.StatusNotFound, fmt.Sprintf(undeclareCopy.NotDeclared, app))
+		return
+	case errors.Is(err, mail.ErrSubmissionOn):
+		jsonError(w, http.StatusConflict, fmt.Sprintf(undeclareCopy.SubmissionOn, app))
+		return
+	case errors.Is(err, mail.ErrInstanceSendersExist), errors.Is(err, mail.ErrPerInstance):
+		jsonError(w, http.StatusConflict, fmt.Sprintf(undeclareCopy.InstanceSenders, app))
+		return
+	case errors.As(err, &standalones):
+		jsonError(w, http.StatusConflict, fmt.Sprintf(undeclareCopy.Standalones, app, strings.Join(standalones.Names, ", ")))
+		return
+	case errors.Is(err, mail.ErrConsoleMailReserved):
+		jsonError(w, http.StatusConflict, undeclareCopy.Reserved)
+		return
+	case errors.Is(err, mail.ErrUserUnderOldName):
+		log.Printf("console: api email undeclare %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusConflict, fmt.Sprintf(undeclareCopy.OldName, app))
+		return
+	case errors.Is(err, mail.ErrCallerClaimed):
+		log.Printf("console: api email undeclare %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusConflict, fmt.Sprintf(undeclareCopy.Shared, app))
+		return
+	case err != nil:
+		// Some of it may be gone already, the variables first: boxes must
+		// read that, and the log must say who did it.
+		log.Printf("console: api email undeclare %s/%s: %v", acct.Sqid, app, err)
+		s.audit(acct, app, addr, "email-undeclare", "started undeclaring email; it did not finish (cli)")
+		s.bumpSerial(ctx)
+		if errors.Is(err, release.ErrCASConflict) {
+			jsonError(w, http.StatusConflict, undeclareCopy.Changed)
+			return
+		}
+		jsonError(w, http.StatusBadGateway, undeclareCopy.Failed)
+		return
+	}
+	s.audit(acct, app, addr, "email-undeclare", "undeclared email and removed its credential (cli)")
+	// The app's config bundle changed: boxes read config only when the
+	// serial moves.
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{"app": app, "undeclared": true, "removed_vars": vars})
 }
 
 // ---- standalone credentials ---------------------------------------------

@@ -110,7 +110,7 @@ func TestRenderHeldWritesALandingRowSyncExecSkips(t *testing.T) {
 	if err := reg.Upsert(rt); err != nil {
 		t.Fatal(err)
 	}
-	if err := SyncExec(ctx, reg, s, priv, dd, nil, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, nil, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	path := ConfigEnvPath(dd, rt)
@@ -118,7 +118,7 @@ func TestRenderHeldWritesALandingRowSyncExecSkips(t *testing.T) {
 		t.Fatalf("SyncExec wrote a landing row's file: %v", err)
 	}
 
-	got, err := RenderHeld(ctx, s, priv, dd, rt, heldOp, heldBox)
+	got, err := RenderHeld(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox)
 	if err != nil {
 		t.Fatalf("RenderHeld: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestRenderHeldWritesALandingRowSyncExecSkips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := RenderEnv(m, priv, routeBinding(rt))
+	want, err := RenderEnv(m, testKeys(t, priv, nil), routeBinding(rt))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,14 +163,14 @@ func TestRenderHeldAcksASecondCallWithNoChange(t *testing.T) {
 	}
 	heldFixture(t, ctx, s)
 	rt := landingRow()
-	first, err := RenderHeld(ctx, s, priv, dd, rt, heldOp, heldBox)
+	first, err := RenderHeld(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox)
 	if err != nil {
 		t.Fatalf("RenderHeld: %v", err)
 	}
 	if err := s.Delete(ctx, ConfigAckKey(heldBox, heldHost)); err != nil {
 		t.Fatal(err)
 	}
-	second, err := RenderHeld(ctx, s, priv, dd, rt, heldOp, heldBox)
+	second, err := RenderHeld(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox)
 	if err != nil {
 		t.Fatalf("second RenderHeld: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestRenderHeldRefusesWhileHostClaimIsWired(t *testing.T) {
 	heldFixture(t, ctx, s)
 	t.Setenv("CARLOS_HOST_CLAIM", "1")
 	rt := landingRow()
-	if _, err := RenderHeld(ctx, s, priv, dd, rt, heldOp, heldBox); !errors.Is(err, ErrHeldClaimWired) {
+	if _, err := RenderHeld(ctx, s, testKeys(t, priv, nil), dd, rt, heldOp, heldBox); !errors.Is(err, ErrHeldClaimWired) {
 		t.Fatalf("RenderHeld with the claim wired: %v, want ErrHeldClaimWired", err)
 	}
 	if _, err := os.Stat(ConfigEnvPath(dd, rt)); !os.IsNotExist(err) {
@@ -231,7 +231,7 @@ func TestRenderHeldRefusesWhatItDoesNotOwn(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rt := landingRow()
 			tc.mutate(&rt)
-			if _, err := RenderHeld(ctx, s, priv, dd, rt, tc.op, tc.box); !errors.Is(err, ErrNotHeld) {
+			if _, err := RenderHeld(ctx, s, testKeys(t, priv, nil), dd, rt, tc.op, tc.box); !errors.Is(err, ErrNotHeld) {
 				t.Fatalf("RenderHeld: %v, want ErrNotHeld", err)
 			}
 			if _, err := os.Stat(ConfigEnvPath(dd, landingRow())); !os.IsNotExist(err) {

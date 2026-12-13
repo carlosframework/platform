@@ -2,12 +2,13 @@ package maintenance
 
 import (
 	"bytes"
-	"crypto/ecdh"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/carlosframework/platform/internal/secretseal"
 )
 
 const (
@@ -98,7 +99,7 @@ func DecodeInput(frame []byte) (Input, error) {
 	return in, nil
 }
 
-func SealInput(pub *ecdh.PublicKey, binding Binding, in Input) (string, error) {
+func SealInput(pub *secretseal.PublicKey, binding Binding, in Input) (string, error) {
 	if binding.Direction != DirectionInput {
 		return "", ErrInput
 	}
@@ -114,7 +115,7 @@ func SealInput(pub *ecdh.PublicKey, binding Binding, in Input) (string, error) {
 	return sealed, nil
 }
 
-func OpenInput(priv *ecdh.PrivateKey, binding Binding, sealed string) (Input, error) {
+func OpenInput(priv *secretseal.PrivateKey, binding Binding, sealed string) (Input, error) {
 	if binding.Direction != DirectionInput {
 		return Input{}, ErrInput
 	}

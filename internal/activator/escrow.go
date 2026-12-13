@@ -472,7 +472,7 @@ func (b *ExecBackend) keylessEscrowed(ctx context.Context, rt registry.Route, fr
 // files store, a key, and a sealer for the row. Anything else wraps
 // ErrEscrowNotReady.
 func (b *ExecBackend) escrowReady(rt registry.Route) error {
-	if b.FilesStore == nil || b.EscrowKey == nil {
+	if b.FilesStore == nil || b.EscrowKeys.P256() == nil {
 		return ErrEscrowNotReady
 	}
 	if _, err := b.sealerFor(rt); err != nil {
@@ -1589,7 +1589,7 @@ func (s *sweepTally) add(f func(r *EscrowSweepReport)) {
 // box that is not ready publishes nothing.
 func (b *ExecBackend) EscrowSweep(ctx context.Context, rows []registry.Route) EscrowSweepReport {
 	var tally sweepTally
-	if b.FilesStore == nil || b.EscrowKey == nil {
+	if b.FilesStore == nil || b.EscrowKeys.P256() == nil {
 		return tally.rep
 	}
 	// The layout from the rows in hand: one registry read per sweep, not

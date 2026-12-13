@@ -2,12 +2,13 @@ package maintenance
 
 import (
 	"context"
-	"crypto/ecdh"
 	"encoding/base64"
 	"errors"
 	"io"
 	"os"
 	"time"
+
+	"github.com/carlosframework/platform/internal/secretseal"
 )
 
 const MaxResultBytes = 64 << 10
@@ -57,7 +58,7 @@ func CaptureResult(ctx context.Context, pipe *os.File) ([]byte, error) {
 	return body, nil
 }
 
-func SealResult(pub *ecdh.PublicKey, binding Binding, body []byte) (string, error) {
+func SealResult(pub *secretseal.PublicKey, binding Binding, body []byte) (string, error) {
 	if binding.Direction != DirectionResult || len(body) > MaxResultBytes {
 		return "", ErrResult
 	}
@@ -71,9 +72,8 @@ func SealResult(pub *ecdh.PublicKey, binding Binding, body []byte) (string, erro
 // OpenResult decrypts bytes for the recipient. Encryption alone does not prove
 // which worker produced them; callers must verify the authenticated operation
 // outcome before treating these bytes as execution or completion evidence.
-func OpenResult(priv *ecdh.PrivateKey, binding Binding, sealed string) ([]byte, error) {
-	const overhead = len(envelopePrefix) + ephemeralBytes + nonceBytes + tagBytes
-	if binding.Direction != DirectionResult || len(sealed) > base64.StdEncoding.EncodedLen(overhead+MaxResultBytes) {
+func OpenResult(priv *secretseal.PrivateKey, binding Binding, sealed string) ([]byte, error) {
+	if binding.Direction != DirectionResult || len(sealed) > base64.StdEncoding.EncodedLen(envelopeOverhead+MaxResultBytes) {
 		return nil, ErrResult
 	}
 	body, err := Open(priv, binding, sealed)
@@ -82,6 +82,9 @@ func OpenResult(priv *ecdh.PrivateKey, binding Binding, sealed string) ([]byte, 
 	}
 	// The decoded bound is necessary even after the encoded-length check:
 	// base64 padding can give adjacent raw lengths the same encoded length.
+	// (With CME2's overhead, envelopeOverhead+MaxResultBytes is a multiple
+	// of three, so today the ceiling alone refuses one byte more; this
+	// check keeps the limit if either constant changes.)
 	if len(body) > MaxResultBytes {
 		clear(body)
 		return nil, ErrResult

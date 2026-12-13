@@ -52,10 +52,20 @@ func Listen(addr string) (net.Listener, error) {
 	return net.Listen("tcp", bind)
 }
 
-// Serve serves a zero Handler on ln until ctx ends, then shuts down,
-// giving open requests shutdownGrace. It closes ln. A clean stop is nil.
-func Serve(ctx context.Context, ln net.Listener) error {
-	srv := &http.Server{Handler: &Handler{}, ReadHeaderTimeout: readHeaderTimeout}
+// Serve answers on ln with scripts, or with the default alone when scripts
+// is nil, until ctx ends. It then shuts down, giving open requests
+// shutdownGrace, and closes ln. A clean stop is nil.
+func Serve(ctx context.Context, ln net.Listener, scripts *Scripts) error {
+	h := &Handler{}
+	if scripts != nil {
+		h.Next = scripts.Next
+	}
+	return serveWith(ctx, ln, h)
+}
+
+// serveWith is Serve with its handler given.
+func serveWith(ctx context.Context, ln net.Listener, h http.Handler) error {
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: readHeaderTimeout}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
 	select {

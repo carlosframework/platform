@@ -657,7 +657,7 @@ func TestEnvCopyNoDashes(t *testing.T) {
 		configRefusalEnvName, configRefusalEnvDefault, configRefusalVarName, configRefusalVarValue,
 		configRefusalEnvEnvelope, configRefusalSecretEnvelope, configRefusalSecretPlaintext, configRefusalVarKind,
 		configRefusalKeylessFleet, configRefusalSealedWrongKey, configRefusalSealedUnchecked, configRefusalSealedOld,
-		configRefusalNotFound, configRefusalConflict, configRefusalNothingToRemove, configRefusalStore, configRefusalSealKey,
+		configRefusalSealedFormat, configRefusalNotFound, configRefusalConflict, configRefusalNothingToRemove, configRefusalStore, configRefusalSealKey,
 	} {
 		line := c.refusal(&configRefusal{Code: code, Var: "API_KEY"}, "home")
 		if line == "" || strings.Contains(line, "{") {

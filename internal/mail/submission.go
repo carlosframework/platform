@@ -28,9 +28,10 @@ var (
 	// ErrSubmissionOn refuses a walk that would mint or deliver an SMTP
 	// credential (Rotate, EnableEnvironment) for a switched app.
 	ErrSubmissionOn = errors.New("mail: submission is on for this app; switch it off first")
-	// ErrPrefixNotSMTP refuses the switch for a declaration whose env prefix
-	// cannot name the From variable rastrillo reads (G3 build note).
-	ErrPrefixNotSMTP = errors.New("mail: the declared env prefix does not end in _SMTP, so the submit transport's From variable cannot be named; re-declare with a prefix ending in _SMTP")
+	// ErrPrefixNotSMTP refuses a declaration, and the switch for one made
+	// before Declare checked, whose env prefix cannot name the From variable
+	// rastrillo reads (G3 build note).
+	ErrPrefixNotSMTP = errors.New("mail: the env prefix does not end in _SMTP, so the submit transport's From variable cannot be named")
 	// ErrSubmissionOff is DeliverMailFromIn against an app that is not
 	// switched: its owned environments get their own SMTP credential from
 	// EnableEnvironment instead, and a From variable alone would leave them
@@ -112,15 +113,13 @@ func bundleFor(ctx context.Context, s release.Store, acct, app, env string) (*ap
 }
 
 // applyBundle writes sets and unsets into the default bundle (env == "")
-// or an environment's.
-func applyBundle(ctx context.Context, s release.Store, acct, app, env string, sets map[string]appconfig.Var, unsets []string) error {
-	var err error
-	if env == "" {
-		_, err = appconfig.Apply(ctx, s, acct, app, sets, unsets)
-	} else {
-		_, err = appconfig.ApplyEnvironment(ctx, s, acct, app, env, sets, unsets)
+// or an environment's, and returns the names that write removed.
+func applyBundle(ctx context.Context, s release.Store, acct, app, env string, sets map[string]appconfig.Var, unsets []string) ([]string, error) {
+	r, err := appconfig.ApplyIf(ctx, s, acct, app, env, "", sets, unsets)
+	if err != nil {
+		return nil, err
 	}
-	return err
+	return r.Unset, nil
 }
 
 // writeMailFromIn makes one bundle a switched app's: it holds the From
@@ -149,7 +148,7 @@ func writeMailFromIn(ctx context.Context, s release.Store, acct, app, env, prefi
 		return nil
 	}
 	sets := map[string]appconfig.Var{mf: {Kind: "env", Value: from}}
-	if err := applyBundle(ctx, s, acct, app, env, sets, unsets); err != nil {
+	if _, err := applyBundle(ctx, s, acct, app, env, sets, unsets); err != nil {
 		return fmt.Errorf("mail: deliver %s to %s/%s%s: %w", mf, acct, app, envLabel(env), err)
 	}
 	return nil
@@ -173,7 +172,7 @@ func addMailFromIn(ctx context.Context, s release.Store, acct, app, env, prefix,
 	if cur, ok := m.Vars[mf]; ok && cur.Kind == "env" && cur.Value == from {
 		return nil
 	}
-	if err := applyBundle(ctx, s, acct, app, env, map[string]appconfig.Var{mf: {Kind: "env", Value: from}}, nil); err != nil {
+	if _, err := applyBundle(ctx, s, acct, app, env, map[string]appconfig.Var{mf: {Kind: "env", Value: from}}, nil); err != nil {
 		return fmt.Errorf("mail: deliver %s to %s/%s%s: %w", mf, acct, app, envLabel(env), err)
 	}
 	return nil
@@ -202,7 +201,7 @@ func removeMailFromIn(ctx context.Context, s release.Store, acct, app, env, pref
 	if _, ok := m.Vars[mf]; !ok {
 		return nil
 	}
-	if err := applyBundle(ctx, s, acct, app, env, nil, []string{mf}); err != nil {
+	if _, err := applyBundle(ctx, s, acct, app, env, nil, []string{mf}); err != nil {
 		return fmt.Errorf("mail: remove %s from %s/%s%s: %w", mf, acct, app, envLabel(env), err)
 	}
 	return nil

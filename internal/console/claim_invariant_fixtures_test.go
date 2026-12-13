@@ -1950,6 +1950,11 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/push/pause", `{"paused":true}`),
 	}},
+	"route DELETE /api/cli/apps/{account}/{app}/email": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.emailProvisioned(t) },
+		do:    claimAPI(http.MethodDelete, "/api/cli/apps/bab/titogo/email", ``),
+	}},
 	"route POST /api/cli/apps/{account}/{app}/email/rotate": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) {

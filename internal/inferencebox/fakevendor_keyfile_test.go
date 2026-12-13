@@ -21,7 +21,7 @@ func TestKeyFileLoadsTheFakeVendor(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
-	go func() { served <- fakevendor.Serve(ctx, ln) }()
+	go func() { served <- fakevendor.Serve(ctx, ln, nil) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-served; err != nil {

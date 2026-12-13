@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/mattn/go-isatty"
 )
 
@@ -164,7 +165,7 @@ func TestSecretsSetLiteralStoresANamedValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	priv, _ := appconfig.ParsePrivateKey(privB64, "test")
-	got, err := appconfig.Open(priv, appconfig.Binding{Account: fx.account, App: "shop"}, m.Vars["FILTER"].Envelope)
+	got, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: fx.account, App: "shop"}, m.Vars["FILTER"].Envelope)
 	if err != nil || string(got) != "FILTER=active" {
 		t.Fatalf("stored value = %q %v, want FILTER=active", got, err)
 	}
@@ -254,7 +255,7 @@ func TestSecretsSetStoresTheStdinValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	priv, _ := appconfig.ParsePrivateKey(privB64, "test")
-	got, err := appconfig.Open(priv, appconfig.Binding{Account: fx.account, App: "shop"}, m.Vars["API_KEY"].Envelope)
+	got, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: fx.account, App: "shop"}, m.Vars["API_KEY"].Envelope)
 	if err != nil || string(got) != "hunter2" {
 		t.Fatalf("stored value = %q %v, want hunter2", got, err)
 	}

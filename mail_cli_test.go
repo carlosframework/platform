@@ -189,6 +189,28 @@ func TestAPISessionEmailDomainRemoveWireShape(t *testing.T) {
 	}
 }
 
+func TestAPISessionEmailUndeclareWireShape(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps/acct/app/email" || r.Method != http.MethodDelete {
+			t.Errorf("path/method = %s %s", r.Method, r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"app": "app", "undeclared": true, "removed_vars": []string{"APP_HOST", "APP_USER"}})
+	}))
+	defer ts.Close()
+
+	res, err := newTestSession(ts.URL).emailUndeclare(context.Background(), apiAcct{Seg: "acct"}, "app")
+	if err != nil {
+		t.Fatalf("emailUndeclare: %v", err)
+	}
+	var buf bytes.Buffer
+	printEmailUndeclared(&buf, res)
+	for _, want := range []string{"removed email from app", "APP_HOST, APP_USER", "carlos email enable --app app"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("output = %q, want %q in it", buf.String(), want)
+		}
+	}
+}
+
 // TestPrintDomainRemovalSaysWhichOfTheThreeThingsHappened: the outcomes are
 // not interchangeable — a sibling app kept the domain alive (nothing was
 // released), this app was the last one (the claim is free for any account),
@@ -1135,7 +1157,7 @@ func TestEmailVerbDispatchAndRefusals(t *testing.T) {
 		if err == nil {
 			t.Fatalf("carlos %v exited 0:\n%s", args, out)
 		}
-		if !strings.Contains(out, "usage: carlos email <enable|domains|status|test|credentials|submission|instance|addresses|per-instance|rotate|pause|resume>") {
+		if !strings.Contains(out, "usage: carlos email <enable|undeclare|domains|status|test|credentials|submission|instance|addresses|per-instance|rotate|pause|resume>") {
 			t.Fatalf("carlos %v = %q, want the email usage block", args, out)
 		}
 	}
@@ -1145,6 +1167,7 @@ func TestEmailVerbDispatchAndRefusals(t *testing.T) {
 		{"email", "status", "-app", "keymail"},
 		{"email", "test", "-app", "keymail", "-to", "a@b.com"},
 		{"email", "rotate", "-app", "keymail"},
+		{"email", "undeclare", "-app", "keymail"},
 		{"email", "pause", "-app", "keymail"},
 		{"email", "resume", "-app", "keymail"},
 		{"email", "credentials", "create", "-app", "keymail", "-name", "laptop"},

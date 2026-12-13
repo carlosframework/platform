@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/layout/pubclass"
@@ -452,7 +453,7 @@ func fskEscrow(t *testing.T, fx *consoleFixture, privateKey string) *hostfiles.I
 	if err != nil {
 		t.Fatal(err)
 	}
-	seal, err := hostfiles.NewItemSealer(priv, appconfig.Binding{Account: fx.sqid, App: "shop"}, ltOne)
+	seal, err := hostfiles.NewItemSealer(appconfigtest.Keys(t, priv, nil), appconfig.Binding{Account: fx.sqid, App: "shop"}, ltOne)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +610,7 @@ func TestFleetKeyReplacementRefusedWhileATrashedAppRetainsSecrets(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-				if plain, err := appconfig.Open(priv, appconfig.Binding{Account: fx.sqid, App: "shop"}, m.Vars["API_KEY"].Envelope); err != nil || string(plain) != "value" {
+				if plain, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: fx.sqid, App: "shop"}, m.Vars["API_KEY"].Envelope); err != nil || string(plain) != "value" {
 					t.Errorf("restored sealed value with A = %q, %v", plain, err)
 				}
 			}

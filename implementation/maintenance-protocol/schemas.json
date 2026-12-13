@@ -78,8 +78,8 @@
       "properties": {
         "public_key": {
           "type": "string",
-          "minLength": 88,
-          "maxLength": 88
+          "minLength": 2220,
+          "maxLength": 2220
         },
         "fingerprint": {
           "$ref": "#/$defs/digest"
@@ -212,7 +212,7 @@
         },
         "input_envelope": {
           "type": "string",
-          "maxLength": 98620,
+          "maxLength": 100740,
           "minLength": 1
         },
         "input_envelope_digest": {
@@ -853,7 +853,7 @@
         },
         "result_envelope": {
           "type": "string",
-          "maxLength": 87512,
+          "maxLength": 89628,
           "minLength": 1
         }
       }
@@ -914,7 +914,7 @@
         "checker_input_envelope": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 98620
+          "maxLength": 100740
         },
         "checker_input_envelope_digest": {
           "$ref": "#/$defs/digest"
@@ -1118,7 +1118,7 @@
         "environment_envelope": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 1398232
+          "maxLength": 1400348
         }
       }
     },
@@ -1146,7 +1146,7 @@
             {
               "type": "string",
               "minLength": 1,
-              "maxLength": 87512
+              "maxLength": 89628
             },
             {
               "type": "null"
@@ -1193,7 +1193,7 @@
         },
         "input_envelope": {
           "type": "string",
-          "maxLength": 98620,
+          "maxLength": 100740,
           "minLength": 1
         },
         "input_envelope_digest": {

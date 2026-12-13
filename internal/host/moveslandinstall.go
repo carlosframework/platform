@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -406,21 +405,21 @@ func (ir *installRun) extractArchive(ctx context.Context, seal moves.Seal, want 
 	}
 	defer f.Close()
 	bind := appconfig.Binding{Account: ir.rec.Account, App: ir.rec.App}
-	if err := archive.Verify(f, m, cfg.SecretsPriv, bind); err != nil {
+	if err := archive.Verify(f, m, cfg.SecretsKeys, bind); err != nil {
 		return fmt.Errorf("verify the archive: %w", err)
 	}
-	return openAndExtract(f, m, cfg.SecretsPriv, bind, dir, envPath)
+	return openAndExtract(f, m, cfg.SecretsKeys, bind, dir, envPath)
 }
 
 // openAndExtract pipes the opened archive into Extract, as carriedEnv does.
-func openAndExtract(f *os.File, m archive.Manifest, priv *ecdh.PrivateKey, bind appconfig.Binding, dir, envPath string) error {
+func openAndExtract(f *os.File, m archive.Manifest, keys appconfig.Keys, bind appconfig.Binding, dir, envPath string) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		err := archive.Open(f, m.SealedDataKey, priv, bind, pw)
+		err := archive.Open(f, m.SealedDataKey, keys, bind, pw)
 		pw.CloseWithError(err)
 		done <- err
 	}()

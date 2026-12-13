@@ -159,11 +159,13 @@ func TestWriteConfigNeverEchoesContent(t *testing.T) {
 	v1 := skSeal(t, fx, k.pub, false)
 	depPub, depFP := mustTestSecretsKey()
 	wrong := skSeal(t, fx, depPub, true)
+	csb3, kemFP := csb3For(t, fx.sqid, "shop", cwMarker)
 	secret := cwSecret
 	got = append(got,
 		outcome{"sealed unchecked", write("shop", "", nil, secret(v2, ""), nil), configRefusalSealedUnchecked, []string{v2}},
 		outcome{"sealed wrong key (fleet)", write("shop", "", nil, secret(wrong, depFP), nil), configRefusalSealedWrongKey, []string{wrong}},
 		outcome{"sealed old", write("shop", "", nil, secret(v1, k.fp), nil), configRefusalSealedOld, []string{v1}},
+		outcome{"sealed format", write("shop", "", nil, secret(csb3, kemFP), nil), configRefusalSealedFormat, []string{csb3}},
 		outcome{"not found", write("ghost", "", nil, secret(v2, k.fp), nil), configRefusalNotFound, []string{v2}},
 		outcome{"seal key", func() *configRefusal {
 			_, ref := fx.srv.writeConfig(ctx, &Account{Sqid: "zzzz"}, "shop", "", nil, secret(v2, k.fp), nil)
@@ -230,8 +232,8 @@ func TestWriteConfigNeverEchoesContent(t *testing.T) {
 		configRefusalVarValue, configRefusalEnvEnvelope, configRefusalSecretEnvelope,
 		configRefusalSecretPlaintext, configRefusalVarKind, configRefusalKeylessFleet,
 		configRefusalSealedWrongKey, configRefusalSealedUnchecked, configRefusalSealedOld,
-		configRefusalNotFound, configRefusalConflict, configRefusalNothingToRemove,
-		configRefusalStore, configRefusalSealKey,
+		configRefusalSealedFormat, configRefusalNotFound, configRefusalConflict,
+		configRefusalNothingToRemove, configRefusalStore, configRefusalSealKey,
 	} {
 		if !seen[c] {
 			t.Errorf("code %s not exercised", c)

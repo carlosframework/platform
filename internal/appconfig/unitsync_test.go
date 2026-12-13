@@ -211,7 +211,7 @@ func TestSyncUnitsPreparesAStampedRoute(t *testing.T) {
 	f.states["relay.service"] = UnitState{ID: "relay.service", LoadState: "loaded"}
 	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
 
-	if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, f.ops()); err != nil {
 		t.Fatalf("SyncUnits: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(envDir, "relay.example.com.env"))
@@ -231,7 +231,7 @@ func TestSyncUnitsWithNilOpsSkipsStampedRoutes(t *testing.T) {
 	ctx, s, reg, envDir, priv := unitKit(t)
 	upsertStamped(t, reg, "relay.example.com", "relay.service", nil)
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, nil); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, nil); err != nil {
 			t.Fatalf("SyncUnits: %v", err)
 		}
 	})
@@ -253,7 +253,7 @@ func TestSyncUnitsDoesNothingWithoutTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted := 0
-	if err := SyncUnits(ctx, reg, s, priv, envDir, func(string) error { restarted++; return nil }, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { restarted++; return nil }, nil, f.ops()); err != nil {
 		t.Fatalf("SyncUnits: %v", err)
 	}
 	ents, _ := os.ReadDir(envDir)
@@ -278,7 +278,7 @@ func TestSyncUnitsRefusesBadShapesNamesAndHosts(t *testing.T) {
 	stampDeclared(t, f, reg, "gone.example.com", "gone.service", nil)
 
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, f.ops()); err != nil {
 			t.Fatalf("SyncUnits: %v", err)
 		}
 	})
@@ -308,7 +308,7 @@ func TestSyncUnitsRefusesTwoRoutesOnOneUnit(t *testing.T) {
 	stampDeclared(t, f, reg, "a.example.com", "relay.service", nil)
 	upsertStamped(t, reg, "b.example.com", "relay.service", nil)
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, f.ops()); err != nil {
 			t.Fatalf("SyncUnits: %v", err)
 		}
 	})
@@ -329,7 +329,7 @@ func TestSyncUnitsRefusesAnUnmarkedDropIn(t *testing.T) {
 	foreign := []byte("[Service]\nEnvironmentFile=/x\n")
 	os.WriteFile(filepath.Join(dropInDir(f.root, "relay.service"), DropInFile), foreign, 0o644)
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, f.ops()); err != nil {
 			t.Fatalf("SyncUnits: %v", err)
 		}
 	})
@@ -357,7 +357,7 @@ func TestSyncUnitsWritesMarkerBeforeFiles(t *testing.T) {
 	os.Chmod(envDir, 0o500)
 	t.Cleanup(func() { os.Chmod(envDir, 0o700) })
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, f.ops()); err != nil {
 			t.Fatalf("SyncUnits: %v", err)
 		}
 	})
@@ -380,7 +380,7 @@ func TestSyncUnitsCarlosAppRoutesUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	var restarted []string
-	if err := SyncUnits(ctx, reg, s, priv, envDir, func(h string) error { restarted = append(restarted, h); return nil }, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(h string) error { restarted = append(restarted, h); return nil }, nil, f.ops()); err != nil {
 		t.Fatalf("SyncUnits: %v", err)
 	}
 	if len(restarted) != 1 || restarted[0] != "km.example.com" {
@@ -395,7 +395,7 @@ func TestSyncUnitsCarlosAppRoutesUnchanged(t *testing.T) {
 func syncOnce(t *testing.T, ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, f *fakeUnits) string {
 	t.Helper()
 	return captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, f.ops()); err != nil {
 			t.Fatalf("SyncUnits: %v", err)
 		}
 	})
@@ -664,7 +664,7 @@ func TestSyncUnitsReaperNeverRemovesUnmarkedOrSymlinked(t *testing.T) {
 		Status: "ready", Backing: registry.BackingUnit}); err != nil {
 		t.Fatal(err)
 	}
-	if err := SyncUnits(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil, f.ops()); err != nil {
 		t.Fatal(err)
 	}
 	if cur, _, _, _ := readDropIn(f.ops(), "foreign.service"); string(cur) != string(foreign) {
@@ -684,7 +684,7 @@ func TestSyncUnitsEmptyRegistryReapsNoDeclaredDropIn(t *testing.T) {
 	ensureDropInDir(f.ops(), "relay.service")
 	writeDropIn(f.root, "relay.service", renderDropIn(envDir, f.base, "relay.service", "relay.example.com"))
 	f.declare(t, Declaration{Host: "relay.example.com", Account: "bab", App: "relay", Unit: "relay.service"})
-	if err := SyncUnits(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil, f.ops()); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists, _, _ := readDropIn(f.ops(), "relay.service"); !exists {
@@ -953,7 +953,7 @@ func TestSyncUnitsUnitBackedRowWithAStampStaysOnTheCarlosAppPath(t *testing.T) {
 	// for a host no declaration names.
 	upsertStamped(t, reg, "console.example.com", "console.service", func(r *registry.Route) { r.Backing = registry.BackingUnit })
 	var restarted []string
-	if err := SyncUnits(ctx, reg, s, priv, envDir, func(h string) error { restarted = append(restarted, h); return nil }, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(h string) error { restarted = append(restarted, h); return nil }, nil, f.ops()); err != nil {
 		t.Fatalf("SyncUnits: %v", err)
 	}
 	if len(restarted) != 1 || restarted[0] != "console.example.com" {
@@ -1007,7 +1007,7 @@ func TestSyncUnitsRefusesAStampRootCannotBind(t *testing.T) {
 			ops := f.ops()
 			tc.arm(f, ops)
 			out := captureStdout(t, func() {
-				if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, ops); err != nil {
+				if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, ops); err != nil {
 					t.Fatalf("SyncUnits: %v", err)
 				}
 			})
@@ -1208,7 +1208,7 @@ func TestSyncUnitsDeclarationAddsNoBucketReads(t *testing.T) {
 	f.loaded("relay.service", envDir, "relay.example.com")
 	stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
 	s := &keyReadStore{Store: base}
-	if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, f.ops()); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.restarted) != 1 {
@@ -1251,7 +1251,7 @@ func TestSyncUnitsRefusesABackingChangeOnADeclaredHost(t *testing.T) {
 			stampDeclared(t, f, reg, "relay.example.com", "relay.service", nil)
 			var restarted []string
 			hostRestart := func(h string) error { restarted = append(restarted, h); return nil }
-			if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+			if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 				t.Fatal(err)
 			}
 			before, err := os.ReadFile(filepath.Join(envDir, "relay.example.com.env"))
@@ -1264,7 +1264,7 @@ func TestSyncUnitsRefusesABackingChangeOnADeclaredHost(t *testing.T) {
 				t.Fatal(err)
 			}
 			out := captureStdout(t, func() {
-				if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+				if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -1303,7 +1303,7 @@ func TestSyncUnitsKeepsADeclaredHostsEnvFileWhenItsRowGoes(t *testing.T) {
 			}
 			hostRestarts := 0
 			hostRestart := func(string) error { hostRestarts++; return nil }
-			if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+			if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 				t.Fatal(err)
 			}
 			if len(f.restarted) != 1 || hostRestarts != 1 {
@@ -1317,7 +1317,7 @@ func TestSyncUnitsKeepsADeclaredHostsEnvFileWhenItsRowGoes(t *testing.T) {
 			}
 			f.reloads, f.restarted = 0, nil
 			out := captureStdout(t, func() {
-				if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+				if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -1499,7 +1499,7 @@ func TestSyncUnitsKeepsAFormerHostsEnvFileWhileItsDropInLoadsIt(t *testing.T) {
 	stampDeclared(t, f, reg, "old.example.com", "relay.service", nil)
 	hostRestarts := 0
 	hostRestart := func(string) error { hostRestarts++; return nil }
-	if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.ReadFile(filepath.Join(envDir, "old.example.com.env"))
@@ -1513,7 +1513,7 @@ func TestSyncUnitsKeepsAFormerHostsEnvFileWhileItsDropInLoadsIt(t *testing.T) {
 	// (1) H1's row becomes unit-backed for another app: refused, file intact.
 	upsertStamped(t, reg, "old.example.com", "relay.service", func(r *registry.Route) { r.Backing = registry.BackingUnit; r.Unit = ""; r.App = "shop" })
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -1533,7 +1533,7 @@ func TestSyncUnitsKeepsAFormerHostsEnvFileWhileItsDropInLoadsIt(t *testing.T) {
 	if err := reg.Upsert(registry.Route{Host: "km.example.com", Kind: "instance", App: "relay", Account: "bab", Status: "ready", Backing: registry.BackingUnit}); err != nil {
 		t.Fatal(err)
 	}
-	if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(envDir, "old.example.com.env")); err != nil {
@@ -1545,7 +1545,7 @@ func TestSyncUnitsKeepsAFormerHostsEnvFileWhileItsDropInLoadsIt(t *testing.T) {
 	// (3) The declaration removed: the drop-in is reaped, and with nothing
 	// loading it any more, so is the file.
 	f.undeclare(t)
-	if err := SyncUnits(ctx, reg, s, priv, envDir, hostRestart, nil, f.ops()); err != nil {
+	if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, hostRestart, nil, f.ops()); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists, _, _ := readDropIn(f.ops(), "relay.service"); exists {
@@ -1578,7 +1578,7 @@ func TestSyncUnitsAbsentThenEmptyDeclarationStopsCleanup(t *testing.T) {
 	}}
 	hostRestarts := 0
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, func(string) error { hostRestarts++; return nil }, nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { hostRestarts++; return nil }, nil, f.ops()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -1594,7 +1594,7 @@ func TestSyncUnitsAbsentThenEmptyDeclarationStopsCleanup(t *testing.T) {
 	// Absent alone declares nothing and does not trip: the next pass, with
 	// the empty file still there, delivers nothing and reaps nothing.
 	out = captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, func(string) error { hostRestarts++; return nil }, nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { hostRestarts++; return nil }, nil, f.ops()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -1615,7 +1615,7 @@ func TestSyncUnitsRefusesAnOrdinaryRowWhoseHostIsDeclared(t *testing.T) {
 	f.declare(t, Declaration{Host: "km.example.com", Account: "bab", App: "shop", Unit: "km.service"})
 	hostRestarts := 0
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, func(string) error { hostRestarts++; return nil }, nil, f.ops()); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { hostRestarts++; return nil }, nil, f.ops()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -1640,7 +1640,7 @@ func syncWithOutcomes(t *testing.T, ctx context.Context, reg *registry.Registry,
 		calls = append(calls, outcomeCall{host, unit, state, reason})
 	}
 	out := captureStdout(t, func() {
-		if err := SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, ops); err != nil {
+		if err := SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, ops); err != nil {
 			t.Fatalf("SyncUnits: %v", err)
 		}
 	})
@@ -1908,7 +1908,7 @@ func TestSyncUnitsGatedRestartRetriesAfterAdmission(t *testing.T) {
 	}
 	pass := func() {
 		captureStdout(t, func() {
-			_ = SyncUnits(ctx, reg, s, priv, envDir, noHostRestart(t), nil, ops)
+			_ = SyncUnits(ctx, reg, s, testKeys(t, priv, nil), envDir, noHostRestart(t), nil, ops)
 		})
 	}
 	pass()

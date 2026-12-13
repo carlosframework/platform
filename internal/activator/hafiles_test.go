@@ -12,18 +12,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// testEscrowKey is a CARLOS_SECRETS_KEY for a test box.
-func testEscrowKey(t *testing.T) *ecdh.PrivateKey {
+// testEscrowKeys is a test box's keys: a fresh CARLOS_SECRETS_KEY, loaded
+// as a box loads it (appconfig.LoadKeys, through appconfigtest).
+func testEscrowKeys(t *testing.T) appconfig.Keys {
 	t.Helper()
 	k, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return k
+	return appconfigtest.Keys(t, k, nil)
 }
 
 // sealerOf is the sealer b publishes and restores rt's secrets with.

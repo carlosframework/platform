@@ -2,8 +2,9 @@ package provision
 
 // egressNames1732WriteCensusInventory is the record-write census for
 // branch egress-dns-1732 (egress allows by DNS name, #1732), layered on
-// pdfHealth1870WriteCensusInventory (main's newest layer at the branch's
-// base), keeping every repin of that layer and the ones under it.
+// emailUndeclareWriteCensusInventory (main's newest layer at the branch's
+// last merge of main), keeping every repin of that layer and the ones
+// under it.
 // Reviewed by the branch author against the source, and the unit by
 // Astra in review round 2 (ASTRA-FINDINGS-egress-names-1732-R2.md). No
 // record write is added or reclassified; one digest moves.
@@ -22,7 +23,7 @@ func egressNames1732WriteCensusInventory() []censusEntry {
 	classes := map[[2]string]string{
 		{"internal/provision/seedswap.go", "swapImport"}: "record-writer",
 	}
-	base := pdfHealth1870WriteCensusInventory()
+	base := emailUndeclareWriteCensusInventory()
 	entries := make([]censusEntry, 0, len(base))
 	for _, e := range base {
 		id := [2]string{e.File, e.Unit}

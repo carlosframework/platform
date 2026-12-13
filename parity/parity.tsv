@@ -59,6 +59,7 @@ env-digest	config	cli-only	env digest				Computes a digest on this machine.
 secrets	config	both	secrets set ; secrets unset ; secrets list	GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/settings/environments			The browser seals the value before it is sent.
 secrets-genkey	config	cli-only	secrets genkey				The private key must stay on this machine.
 secrets-fingerprint	config	cli-only	secrets fingerprint				Reads a key file on this machine.
+op-secrets-status	operator	operator	secrets status				Platform operators only, with the deployment bucket's credentials. Counts config secrets by format; checks recipients only with the keys in the operator's own terminal.
 features-list	config	both	features list	GET /a/{sqid}/apps/{app}/settings/{section}			
 features-set	config	gap	features set		wp-settings		The Features section prints the CLI command.
 
@@ -145,6 +146,7 @@ store-destroy	storage	console-only		POST /a/{sqid}/apps/{app}/store/destroy			Ne
 # email
 email-enable	email	gap	email enable		wp-email-storage		The Email section prints the CLI command.
 email-status	email	both	email status	GET /a/{sqid}/apps/{app}/settings/{section}			
+email-undeclare	email	gap	email undeclare		wp-email-storage		Removes an app's email: its variables, its credential and its declaration.
 email-domains	email	gap	email domains add ; email domains rm		wp-email-storage		add waits for the domain to verify.
 email-test	email	gap	email test		wp-email-storage		
 email-events	email	gap	email events ; email events push		wp-email-storage		

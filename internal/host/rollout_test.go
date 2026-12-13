@@ -16,6 +16,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -938,7 +939,7 @@ func TestRefusingConfigSyncDoesNotAckAnAwakeManagedHostAsRestarted(t *testing.T)
 	}
 	acks := map[string]appconfig.ConfigAck{}
 	cb.Ack = func(a appconfig.ConfigAck) { acks[a.Host] = a }
-	if err := appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, t.TempDir(), "", cb); err != nil {
+	if err := appconfig.SyncExecWithCallbacks(ctx, reg, store, appconfigtest.Keys(t, priv, nil), t.TempDir(), "", cb); err != nil {
 		t.Fatal(err)
 	}
 	awake, ok := acks["awake.example.com"]
@@ -1014,7 +1015,7 @@ func TestArmedConfigSyncSplitsManagedFromUnmanaged(t *testing.T) {
 	cb.Delivered = func(h, rev string) { delivered = append(delivered, h); report(h, rev) }
 	acks := map[string]appconfig.ConfigAck{}
 	cb.Ack = m.DeferAck(func(_ context.Context, a appconfig.ConfigAck) { acks[a.Host] = a })
-	if err := appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, t.TempDir(), "", cb); err != nil {
+	if err := appconfig.SyncExecWithCallbacks(ctx, reg, store, appconfigtest.Keys(t, priv, nil), t.TempDir(), "", cb); err != nil {
 		t.Fatal(err)
 	}
 	// The manager's writer writes the acks (Task 11); Close writes what is

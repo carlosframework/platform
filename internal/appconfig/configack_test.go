@@ -80,7 +80,7 @@ func TestSyncWritesConfigAckNamingRelaySuffixes(t *testing.T) {
 	var acks []ConfigAck
 	ack := func(a ConfigAck) { acks = append(acks, a) }
 	restart := func(host string) error { return nil }
-	if err := Sync(ctx, reg, s, priv, envDir, restart, ack); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, restart, ack); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -132,7 +132,7 @@ func TestSyncAckReportsRestartFailure(t *testing.T) {
 	ack := func(a ConfigAck) { acks = append(acks, a) }
 	restartErr := errors.New("systemctl try-restart carlos-app@meet.example.com: exit status 1")
 	restart := func(host string) error { return restartErr }
-	if err := Sync(ctx, reg, s, priv, envDir, restart, ack); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, restart, ack); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -168,7 +168,7 @@ func TestSyncAckWithoutRelayHasNilSuffixes(t *testing.T) {
 	var acks []ConfigAck
 	ack := func(a ConfigAck) { acks = append(acks, a) }
 	restart := func(host string) error { return nil }
-	if err := Sync(ctx, reg, s, priv, envDir, restart, ack); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, restart, ack); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -210,7 +210,7 @@ func TestSyncAckHibernatingRouteReportsNoRestart(t *testing.T) {
 	// nothing — the no-op restart callers everywhere in this package rely
 	// on returning nil for.
 	restart := func(host string) error { return nil }
-	if err := Sync(ctx, reg, s, priv, envDir, restart, ack); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, restart, ack); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -258,7 +258,7 @@ func TestConfigAckNamesTheInstanceOverlayItRendered(t *testing.T) {
 		}
 	}
 	acks := map[string]ConfigAck{}
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil },
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil },
 		func(a ConfigAck) { acks[a.Host] = a }); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -304,7 +304,7 @@ func TestSyncExecConfigAckNamesTheInstanceOverlayItRendered(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	var got []ConfigAck
-	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "",
+	if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "",
 		func(a ConfigAck) { got = append(got, a) }); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}

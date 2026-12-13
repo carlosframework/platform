@@ -31,7 +31,7 @@ func TestSyncExecLeavesTheInstanceKeyAlone(t *testing.T) {
 		if err := SetEnv(ctx, s, "acct", "shop", vars); err != nil {
 			t.Fatal(err)
 		}
-		if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatal(err)
 		}
 		// The render happened: <host>.config.env carries this pass's

@@ -310,6 +310,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/environments/fork":                    linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/resolve":        linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/email":                                linkedRefuse,
+	"DELETE /api/cli/apps/{account}/{app}/email":                              linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/email":                                 linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/email/events":                          linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/email/events/push":                     linkedRefuse,

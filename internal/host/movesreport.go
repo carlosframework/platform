@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -394,7 +393,7 @@ func (w *movesWorker) verifyArchive(ctx context.Context, rec provision.Record, r
 		out.check = moves.Check{Reason: reason}
 		return out, keep
 	}
-	if cfg.SecretsPriv == nil {
+	if cfg.SecretsKeys.P256() == nil {
 		out.check = moves.Check{Reason: t2NoKey}
 		return out, false
 	}
@@ -431,10 +430,10 @@ func (w *movesWorker) verifyArchive(ctx context.Context, rec provision.Record, r
 		return fail(t5Unreadable, false, err)
 	}
 	defer f.Close()
-	if err := archive.Verify(f, m, cfg.SecretsPriv, bind); err != nil {
+	if err := archive.Verify(f, m, cfg.SecretsKeys, bind); err != nil {
 		return fail(t5Refused, true, err)
 	}
-	env, err := carriedEnv(f, m, cfg.SecretsPriv, bind, tmp, rec.Host)
+	env, err := carriedEnv(f, m, cfg.SecretsKeys, bind, tmp, rec.Host)
 	if err != nil {
 		return fail(t5Refused, true, err)
 	}
@@ -461,14 +460,14 @@ func downloadVersion(ctx context.Context, vs lease.VersionedStore, bucket, key, 
 
 // carriedEnv extracts the verified archive into a scratch directory and
 // returns its <host>.env (nil when it carries none).
-func carriedEnv(f *os.File, m archive.Manifest, priv *ecdh.PrivateKey, bind appconfig.Binding, tmp, host string) ([]byte, error) {
+func carriedEnv(f *os.File, m archive.Manifest, keys appconfig.Keys, bind appconfig.Binding, tmp, host string) ([]byte, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		err := archive.Open(f, m.SealedDataKey, priv, bind, pw)
+		err := archive.Open(f, m.SealedDataKey, keys, bind, pw)
 		pw.CloseWithError(err)
 		done <- err
 	}()

@@ -51,7 +51,7 @@ func TestSyncExecChangedSelectionBeforeMutationWritesNothing(t *testing.T) {
 	bounces := atomic.Int64{}
 	done := make(chan error, 1)
 	go func() {
-		done <- syncExecHostClaimed(t.Context(), w, rt, &Manifest{Vars: map[string]Var{"A": {Kind: "env", Value: "one"}}}, Key("bab", "app"), nil, dir, func(string) error {
+		done <- syncExecHostClaimed(t.Context(), w, rt, &Manifest{Vars: map[string]Var{"A": {Kind: "env", Value: "one"}}}, Key("bab", "app"), Keys{}, dir, func(string) error {
 			bounces.Add(1)
 			return nil
 		}, "", "", nil)
@@ -80,7 +80,7 @@ func TestSyncExecChangedSelectionBeforeRemovalPreservesBytes(t *testing.T) {
 	w := newPausedConfigWork()
 	done := make(chan error, 1)
 	go func() {
-		done <- syncExecHostClaimed(t.Context(), w, registry.Route{Host: host, Account: "bab", App: "app"}, nil, Key("bab", "app"), nil, dir, func(string) error { return nil }, "", "", nil)
+		done <- syncExecHostClaimed(t.Context(), w, registry.Route{Host: host, Account: "bab", App: "app"}, nil, Key("bab", "app"), Keys{}, dir, func(string) error { return nil }, "", "", nil)
 	}()
 	<-w.entered
 	w.valid.Store(false)
@@ -102,7 +102,7 @@ func TestSyncEnabledMissingProviderRefusesBeforeConfigReads(t *testing.T) {
 	if err := reg.Upsert(registry.Route{Host: "app.example", Kind: "instance", Account: "bab", App: "app", Backing: registry.BackingUnit, Status: "ready"}); err != nil {
 		t.Fatal(err)
 	}
-	err = Sync(t.Context(), reg, nil, nil, t.TempDir(), func(string) error { return nil }, nil, hostwrite.Config{Enabled: true})
+	err = Sync(t.Context(), reg, nil, Keys{}, t.TempDir(), func(string) error { return nil }, nil, hostwrite.Config{Enabled: true})
 	if !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("Sync missing provider = %v", err)
 	}
@@ -114,7 +114,7 @@ func TestSyncRejectsMultipleHostWriteConfigurations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	if err := Sync(context.Background(), reg, nil, nil, t.TempDir(), nil, nil, hostwrite.Config{}, hostwrite.Config{}); !errors.Is(err, errHostWriteOptions) {
+	if err := Sync(context.Background(), reg, nil, Keys{}, t.TempDir(), nil, nil, hostwrite.Config{}, hostwrite.Config{}); !errors.Is(err, errHostWriteOptions) {
 		t.Fatalf("multiple configs = %v", err)
 	}
 }
@@ -159,9 +159,9 @@ func TestClaimDisabledConfigErrorContinuesHostsAndReaps(t *testing.T) {
 				},
 			}
 			if exec {
-				err = SyncExecWithCallbacks(t.Context(), reg, store, nil, dir, "", callbacks)
+				err = SyncExecWithCallbacks(t.Context(), reg, store, Keys{}, dir, "", callbacks)
 			} else {
-				err = SyncWithCallbacks(t.Context(), reg, store, nil, dir, callbacks)
+				err = SyncWithCallbacks(t.Context(), reg, store, Keys{}, dir, callbacks)
 			}
 			if err != nil {
 				t.Fatalf("legacy pass aborted: %v", err)
@@ -227,9 +227,9 @@ func TestClaimEnabledConfigReadAndRenderFailures(t *testing.T) {
 				writes := hostwrite.Config{Enabled: true, Selector: configTestSelector{}}
 				var err error
 				if shape == "unit" {
-					err = Sync(t.Context(), reg, store, nil, dir, restart, ack, writes)
+					err = Sync(t.Context(), reg, store, Keys{}, dir, restart, ack, writes)
 				} else {
-					err = SyncExec(t.Context(), reg, store, nil, dir, restart, "", ack, WithHostWrite(writes))
+					err = SyncExec(t.Context(), reg, store, Keys{}, dir, restart, "", ack, WithHostWrite(writes))
 				}
 				if err == nil {
 					t.Fatal("enabled pass reported success after config " + failure + " failure")
@@ -278,9 +278,9 @@ func TestClaimConfigRefusesHostnameOnlyCallbacks(t *testing.T) {
 			writes := hostwrite.Config{Enabled: true, Selector: configTestSelector{}}
 			var err error
 			if shape == "unit" {
-				err = Sync(t.Context(), reg, store, nil, dir, restart, ack, writes)
+				err = Sync(t.Context(), reg, store, Keys{}, dir, restart, ack, writes)
 			} else {
-				err = SyncExec(t.Context(), reg, store, nil, dir, restart, "", ack, WithHostWrite(writes))
+				err = SyncExec(t.Context(), reg, store, Keys{}, dir, restart, "", ack, WithHostWrite(writes))
 			}
 			if calls != 0 {
 				t.Fatalf("enabled callbacks lost selection: %d effects, err=%v", calls, err)
@@ -384,9 +384,9 @@ func TestClaimConfigCallbacksRetainSelection(t *testing.T) {
 				writes := hostwrite.Config{Enabled: true, Selector: selector}
 				var err error
 				if shape == "unit" {
-					err = SyncWithCallbacks(t.Context(), reg, store, nil, dir, callbacks, writes)
+					err = SyncWithCallbacks(t.Context(), reg, store, Keys{}, dir, callbacks, writes)
 				} else {
-					err = SyncExecWithCallbacks(t.Context(), reg, store, nil, dir, "", callbacks, WithHostWrite(writes))
+					err = SyncExecWithCallbacks(t.Context(), reg, store, Keys{}, dir, "", callbacks, WithHostWrite(writes))
 				}
 				wantRestarts, wantAcks := 1, 1
 				if shape == "exec-removal" {
@@ -480,7 +480,7 @@ func TestSyncExecFencedHostWithHostWrites(t *testing.T) {
 						}
 						var err error
 						if api == "legacy" {
-							err = SyncExec(t.Context(), reg, store, nil, dir, restart, "", ack, opts...)
+							err = SyncExec(t.Context(), reg, store, Keys{}, dir, restart, "", ack, opts...)
 						} else {
 							callbacks := Callbacks{Restart: restart, Ack: ack,
 								SelectedRestart: func(_ context.Context, s hostwrite.Selection) error { return restart(s.Host) },
@@ -492,7 +492,7 @@ func TestSyncExecFencedHostWithHostWrites(t *testing.T) {
 									return nil
 								},
 							}
-							err = SyncExecWithCallbacks(t.Context(), reg, store, nil, dir, "", callbacks, opts...)
+							err = SyncExecWithCallbacks(t.Context(), reg, store, Keys{}, dir, "", callbacks, opts...)
 						}
 						wantCalls := 1
 						if api == "legacy" && mode == "enabled" {
@@ -532,10 +532,10 @@ func TestSyncExecRejectsMultipleHostWriteConfigurations(t *testing.T) {
 	reg := testRegistry(t)
 	defer reg.Close()
 	opts := []SyncOption{WithHostWrite(hostwrite.Config{Enabled: true}), SkipFenced(func(string) bool { return true }), WithHostWrite(hostwrite.Config{})}
-	if err := SyncExec(t.Context(), reg, nil, nil, t.TempDir(), nil, "", nil, opts...); !errors.Is(err, errHostWriteOptions) {
+	if err := SyncExec(t.Context(), reg, nil, Keys{}, t.TempDir(), nil, "", nil, opts...); !errors.Is(err, errHostWriteOptions) {
 		t.Fatalf("multiple configs = %v", err)
 	}
-	if err := SyncExecWithCallbacks(t.Context(), reg, nil, nil, t.TempDir(), "", Callbacks{}, opts...); !errors.Is(err, errHostWriteOptions) {
+	if err := SyncExecWithCallbacks(t.Context(), reg, nil, Keys{}, t.TempDir(), "", Callbacks{}, opts...); !errors.Is(err, errHostWriteOptions) {
 		t.Fatalf("multiple configs with callbacks = %v", err)
 	}
 }

@@ -61,6 +61,8 @@ import (
 
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/types/typeutil"
+
+	"github.com/carlosframework/platform/internal/sourceguardtest"
 )
 
 const (
@@ -101,7 +103,7 @@ func TestConsoleJSONNeverCarriesGateHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := &packages.Config{Dir: root, Env: sgEnv(),
+	cfg := &packages.Config{Dir: root, Env: sourceguardtest.Env(),
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax |
 			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports,
 	}

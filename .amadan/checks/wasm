@@ -1,0 +1,23 @@
+#!/bin/sh
+# internal/secretseal, the CSB3 secrets envelope, builds for js/wasm.
+#
+# It is the one envelope package the console's browser form will build to
+# WebAssembly (PQ secrets spec decision 4,
+# docs/superpowers/specs/2026-12-06-pq-secrets-envelope-design.md), so it
+# must keep building there. internal/appconfig cannot: it reaches
+# modernc.org/sqlite, which does not build for js/wasm.
+# TestImportsOnlyStandardLibrary keeps secretseal a leaf; this keeps the
+# target honest, since a standard-library package can still fail to build
+# for js/wasm.
+#
+# Red means secretseal, or something it imports, no longer builds or vets
+# for GOOS=js GOARCH=wasm.
+#
+# A few seconds, so it runs on every branch, chained after
+# code-health-record in .amadan/ci.d/20-checks@10.
+set -eu
+. .amadan/go-toolchain.sh
+
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go build ./internal/secretseal
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go vet ./internal/secretseal
+echo "wasm: internal/secretseal builds and vets for js/wasm"

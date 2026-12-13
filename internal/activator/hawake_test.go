@@ -62,7 +62,7 @@ func haRecord(host string, ha bool) provision.Record {
 // instance on the nested layout: the real lease against the lock fixture
 // (this box is Self{a, i-a}, an obligation store set), NestedOK nil with a
 // control channel, StartupSwept true, a files store and an escrow key
-// (EscrowKey), a registry holding the route, the restoreReplica seam
+// (EscrowKeys), a registry holding the route, the restoreReplica seam
 // counting calls, and a record in the deployment store saying the host is
 // HA. Its lifetime index is empty.
 func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Route) {
@@ -87,7 +87,7 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 	b.Control = ctl
 	b.StartupSwept = func() bool { return true }
 	b.FilesStore = release.NewDirStore(t.TempDir())
-	b.EscrowKey = testEscrowKey(t)
+	b.EscrowKeys = testEscrowKeys(t)
 	b.Lifetimes = &provision.LifetimeIndex{}
 	if err := os.MkdirAll(b.DataDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -708,7 +708,7 @@ func TestRestoreRefusesAnUnopenableSealedItem(t *testing.T) {
 		seal func(t *testing.T, s *haSvc) (*hostfiles.ItemSealer, string)
 	}{
 		{"wrong key", func(t *testing.T, s *haSvc) (*hostfiles.ItemSealer, string) {
-			other, err := hostfiles.NewItemSealer(testEscrowKey(t), appconfig.Binding{Account: release.RouteAccount(s.rt), App: s.rt.App}, s.rt.Host)
+			other, err := hostfiles.NewItemSealer(testEscrowKeys(t), appconfig.Binding{Account: release.RouteAccount(s.rt), App: s.rt.App}, s.rt.Host)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -718,7 +718,7 @@ func TestRestoreRefusesAnUnopenableSealedItem(t *testing.T) {
 			// This box's key and binding, so the envelope opens; the
 			// digest names another host.
 			const elsewhere = "other.example.com"
-			other, err := hostfiles.NewItemSealer(s.b.EscrowKey, appconfig.Binding{Account: release.RouteAccount(s.rt), App: s.rt.App}, elsewhere)
+			other, err := hostfiles.NewItemSealer(s.b.EscrowKeys, appconfig.Binding{Account: release.RouteAccount(s.rt), App: s.rt.App}, elsewhere)
 			if err != nil {
 				t.Fatal(err)
 			}

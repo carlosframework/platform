@@ -21,6 +21,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -293,7 +294,7 @@ func TestDeclinedLegsLeaveAHeldInstanceRunning(t *testing.T) {
 	}
 	acks := map[string]appconfig.ConfigAck{}
 	cb.Ack = func(a appconfig.ConfigAck) { acks[a.Host] = a }
-	if err := appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, t.TempDir(), "", cb); err != nil {
+	if err := appconfig.SyncExecWithCallbacks(ctx, reg, store, appconfigtest.Keys(t, priv, nil), t.TempDir(), "", cb); err != nil {
 		t.Fatal(err)
 	}
 	slices.Sort(restarted)

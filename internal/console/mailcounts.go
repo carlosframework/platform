@@ -266,6 +266,14 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 		if pz == nil || cur.PerInstance {
 			return false
 		}
+		// A sender with nothing to send through keeps its pause: Undeclare
+		// leaves one on an app whose credential it removed, SetSenderPaused
+		// refuses such a sender, and this runs on the status read that
+		// `carlos email enable` starts with. Enable mints the next key
+		// paused, and the resume after that lifts it.
+		if !mail.CanSend(cur) {
+			return false
+		}
 		// A pause dated earlier TODAY (or a clock oddity puts it in the
 		// future) is not a day roll yet; the plan's hourly pause (#1076)
 		// lifts on the hour roll the same way.

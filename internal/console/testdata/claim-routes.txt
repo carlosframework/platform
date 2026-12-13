@@ -19,6 +19,7 @@ route /fleet/legal/letterhead
 route /fleet/legal/publish
 route DELETE /api/cli/accounts/{account}/subdomain
 route DELETE /api/cli/apps/{account}/{app}/domains/{host}
+route DELETE /api/cli/apps/{account}/{app}/email
 route DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}
 route DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}
 route DELETE /api/cli/apps/{account}/{app}/email/events/push

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -40,7 +41,7 @@ func newConfigWorld(t *testing.T) (*ciWorld, *passLegs) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legs := &passLegs{store: w.live, reg: restartTestRegistry(t), optDir: t.TempDir(), priv: pk, dd: dd,
+	legs := &passLegs{store: w.live, reg: restartTestRegistry(t), optDir: t.TempDir(), keys: appconfigtest.Keys(t, pk, nil), dd: dd,
 		cfg: func() provision.ReconcileConfig { return rcfg }}
 	return w, legs
 }

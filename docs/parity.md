@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 49 |
 | partial | 10 |
-| gap | 77 |
+| gap | 78 |
 | cli-only | 21 |
 | console-only | 19 |
-| Total | 176 |
+| Total | 177 |
 
 ## account
 
@@ -126,6 +126,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---|---|---|---|---|
 | email-enable | gap | `email enable` |  | [wp-email-storage](#wp-email-storage) | The Email section prints the CLI command. |
 | email-status | both | `email status` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
+| email-undeclare | gap | `email undeclare` |  | [wp-email-storage](#wp-email-storage) | Removes an app's email: its variables, its credential and its declaration. |
 | email-domains | gap | `email domains add`<br>`email domains rm` |  | [wp-email-storage](#wp-email-storage) | add waits for the domain to verify. |
 | email-test | gap | `email test` |  | [wp-email-storage](#wp-email-storage) |  |
 | email-events | gap | `email events`<br>`email events push` |  | [wp-email-storage](#wp-email-storage) |  |
@@ -361,6 +362,7 @@ Discussion #737.
 - `store-uploads` (storage), CLI has `store uploads enable`, `store uploads status`, `store uploads disable`
 - `store-versioning` (storage), CLI has `store versioning on`, `store versioning status`, `store versions`, `store restore`
 - `email-enable` (email), CLI has `email enable`
+- `email-undeclare` (email), CLI has `email undeclare`
 - `email-domains` (email), CLI has `email domains add`, `email domains rm`
 - `email-test` (email), CLI has `email test`
 - `email-events` (email), CLI has `email events`, `email events push`
@@ -463,6 +465,7 @@ Discussion #1645.
 | Row | Area | CLI | Console | Note |
 |---|---|---|---|---|
 | apps-show | apps | `apps show` |  | Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size). |
+| op-secrets-status | operator | `secrets status` |  | Platform operators only, with the deployment bucket's credentials. Counts config secrets by format; checks recipients only with the keys in the operator's own terminal. |
 | domains-cert | domains | `domains cert import`<br>`domains cert remove` |  | Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it. |
 | email-pause | email | `email pause`<br>`email resume` |  | Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
 | push-pause | push | `push pause`<br>`push resume` |  | Operator only: pause and resume need a platform operator. |

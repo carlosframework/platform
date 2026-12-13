@@ -2,7 +2,6 @@ package appconfig
 
 import (
 	"context"
-	"crypto/ecdh"
 
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/registry"
@@ -17,12 +16,12 @@ import (
 // digest is refused (instance-key plan ruling 27): a configuration change
 // is in flight, and the home may already hold the new key. The value
 // never leaves this function.
-func ConfiguredKeyDigest(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, rt registry.Route) (string, error) {
+func ConfiguredKeyDigest(ctx context.Context, s release.Store, keys Keys, rt registry.Route) (string, error) {
 	m, _, err := LoadMergedHostVersions(ctx, s, release.RouteAccount(rt), rt.App, rt.Environment, rt.Host)
 	if err != nil || m == nil {
 		return "", err
 	}
-	rendered, err := RenderEnv(m, priv, routeBinding(rt))
+	rendered, err := RenderEnv(m, keys, routeBinding(rt))
 	if err != nil {
 		return "", err
 	}
@@ -39,12 +38,12 @@ func ConfiguredKeyDigest(ctx context.Context, s release.Store, priv *ecdh.Privat
 // file to wait for (SyncExec keeps an absent file absent), so false is
 // "no config to wait for". A stateless release waits for the file
 // otherwise (#511 drill 1, R20). The values never leave this function.
-func ConfiguredEnv(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, rt registry.Route) (bool, error) {
+func ConfiguredEnv(ctx context.Context, s release.Store, keys Keys, rt registry.Route) (bool, error) {
 	m, _, err := LoadMergedHostVersions(ctx, s, release.RouteAccount(rt), rt.App, rt.Environment, rt.Host)
 	if err != nil || m == nil {
 		return false, err
 	}
-	rendered, err := RenderEnv(m, priv, routeBinding(rt))
+	rendered, err := RenderEnv(m, keys, routeBinding(rt))
 	if err != nil {
 		return false, err
 	}

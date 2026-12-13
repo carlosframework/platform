@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
@@ -200,7 +201,7 @@ func TestComposeHeldEnvReportsShadowedNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := provision.Record{Host: p1Host, Account: "bab", App: "app"}
-	env, _, shadowed, in, err := composeHeldEnv(priv, "uk", true)(ctx, s, rec, []byte("APP_MODE=carried\nCARRIED=1\n"))
+	env, _, shadowed, in, err := composeHeldEnv(appconfigtest.Keys(t, priv, nil), "uk", true)(ctx, s, rec, []byte("APP_MODE=carried\nCARRIED=1\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +216,7 @@ func TestComposeHeldEnvReportsShadowedNames(t *testing.T) {
 		t.Fatalf("inputs %+v, want the bundle etag %q", in, etag)
 	}
 	// No cache on the live box: no CARLOS_PURGE.
-	env, _, _, _, err = composeHeldEnv(priv, "uk", false)(ctx, s, rec, nil)
+	env, _, _, _, err = composeHeldEnv(appconfigtest.Keys(t, priv, nil), "uk", false)(ctx, s, rec, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

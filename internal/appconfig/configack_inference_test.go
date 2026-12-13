@@ -51,7 +51,7 @@ func TestInferenceIdentityFromVar(t *testing.T) {
 	b := Binding{Account: "abc", App: "meet"}
 
 	t.Run("sealed value gives its identity", func(t *testing.T) {
-		got, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), priv, b)
+		got, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), testKeys(t, priv, nil), b)
 		if err != nil {
 			t.Fatalf("inferenceIdentityFromVar: %v", err)
 		}
@@ -62,7 +62,7 @@ func TestInferenceIdentityFromVar(t *testing.T) {
 
 	t.Run("env value gives its identity", func(t *testing.T) {
 		m := &Manifest{Vars: map[string]Var{carlosInferenceVar: {Kind: "env", Value: inferenceValue(t, inferenceTestIdentity)}}}
-		got, err := inferenceIdentityFromVar(m, priv, b)
+		got, err := inferenceIdentityFromVar(m, testKeys(t, priv, nil), b)
 		if err != nil || got != inferenceTestIdentity {
 			t.Fatalf("inferenceIdentityFromVar = %q, %v; want %q, nil", got, err, inferenceTestIdentity)
 		}
@@ -70,7 +70,7 @@ func TestInferenceIdentityFromVar(t *testing.T) {
 
 	t.Run("no var gives empty and nil", func(t *testing.T) {
 		m := &Manifest{Vars: map[string]Var{"LOG_LEVEL": {Kind: "env", Value: "debug"}}}
-		got, err := inferenceIdentityFromVar(m, priv, b)
+		got, err := inferenceIdentityFromVar(m, testKeys(t, priv, nil), b)
 		if got != "" || err != nil {
 			t.Fatalf("inferenceIdentityFromVar = %q, %v; want \"\", nil", got, err)
 		}
@@ -89,7 +89,7 @@ func TestInferenceIdentityFromVar(t *testing.T) {
 	}
 	for name, value := range bad {
 		t.Run(name, func(t *testing.T) {
-			got, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, value), priv, b)
+			got, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, value), testKeys(t, priv, nil), b)
 			if err == nil {
 				t.Fatalf("inferenceIdentityFromVar = %q, nil; want an error", got)
 			}
@@ -103,13 +103,13 @@ func TestInferenceIdentityFromVar(t *testing.T) {
 	}
 
 	t.Run("secret entry without a private key", func(t *testing.T) {
-		if _, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), nil, b); err == nil {
+		if _, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), Keys{}, b); err == nil {
 			t.Fatal("want an error: a sealed entry cannot be read without the key")
 		}
 	})
 
 	t.Run("sealed to another app", func(t *testing.T) {
-		got, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), priv, Binding{Account: "abc", App: "shop"})
+		got, err := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), testKeys(t, priv, nil), Binding{Account: "abc", App: "shop"})
 		if err == nil {
 			t.Fatalf("inferenceIdentityFromVar = %q, nil; want the envelope's binding to refuse", got)
 		}
@@ -117,13 +117,13 @@ func TestInferenceIdentityFromVar(t *testing.T) {
 
 	t.Run("unknown kind", func(t *testing.T) {
 		m := &Manifest{Vars: map[string]Var{carlosInferenceVar: {Kind: "file", Value: inferenceValue(t, inferenceTestIdentity)}}}
-		if _, err := inferenceIdentityFromVar(m, priv, b); err == nil {
+		if _, err := inferenceIdentityFromVar(m, testKeys(t, priv, nil), b); err == nil {
 			t.Fatal("want an error for an unknown var kind")
 		}
 	})
 
 	t.Run("result never contains the key", func(t *testing.T) {
-		got, _ := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), priv, b)
+		got, _ := inferenceIdentityFromVar(sealedInferenceManifest(t, pub, inferenceValue(t, inferenceTestIdentity)), testKeys(t, priv, nil), b)
 		if strings.Contains(got, inferenceTestSecret) || strings.Contains(got, "cik1.") {
 			t.Fatalf("identity %q carries the key", got)
 		}
@@ -178,7 +178,7 @@ func TestAckCarriesInferenceIdentity(t *testing.T) {
 			t.Fatalf("Upsert: %v", err)
 		}
 		var acks []ConfigAck
-		if err := Sync(ctx, reg, s, priv, t.TempDir(), func(string) error { return nil },
+		if err := Sync(ctx, reg, s, testKeys(t, priv, nil), t.TempDir(), func(string) error { return nil },
 			func(a ConfigAck) { acks = append(acks, a) }); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
@@ -212,7 +212,7 @@ func TestAckCarriesInferenceIdentity(t *testing.T) {
 			t.Fatalf("Upsert: %v", err)
 		}
 		var acks []ConfigAck
-		if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "",
+		if err := SyncExec(ctx, reg, s, testKeys(t, priv, nil), dd, func(string) error { return nil }, "",
 			func(a ConfigAck) { acks = append(acks, a) }); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
@@ -235,7 +235,7 @@ func TestAckCarriesInferenceIdentity(t *testing.T) {
 		heldFixture(t, ctx, s)
 		const identity = "bab:eleven:inc00001:0123456789abcdef"
 		sealInferenceConfigFor(t, ctx, s, pub, "bab", "eleven", inferenceValue(t, identity))
-		if _, err := RenderHeld(ctx, s, priv, dd, landingRow(), heldOp, heldBox); err != nil {
+		if _, err := RenderHeld(ctx, s, testKeys(t, priv, nil), dd, landingRow(), heldOp, heldBox); err != nil {
 			t.Fatalf("RenderHeld: %v", err)
 		}
 		a := readAck(t, ctx, s)
@@ -255,7 +255,7 @@ func TestAckCarriesInferenceIdentity(t *testing.T) {
 			t.Fatalf("Upsert: %v", err)
 		}
 		var acks []ConfigAck
-		if err := Sync(ctx, reg, s, priv, t.TempDir(), func(string) error { return nil },
+		if err := Sync(ctx, reg, s, testKeys(t, priv, nil), t.TempDir(), func(string) error { return nil },
 			func(a ConfigAck) { acks = append(acks, a) }); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
@@ -280,7 +280,7 @@ func TestAckCarriesInferenceIdentity(t *testing.T) {
 			t.Fatalf("Upsert: %v", err)
 		}
 		var acks []ConfigAck
-		if err := Sync(ctx, reg, s, priv, t.TempDir(), func(string) error { return nil },
+		if err := Sync(ctx, reg, s, testKeys(t, priv, nil), t.TempDir(), func(string) error { return nil },
 			func(a ConfigAck) { acks = append(acks, a) }); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}

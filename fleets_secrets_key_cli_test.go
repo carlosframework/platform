@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -448,7 +449,7 @@ func TestSecretsSetSendsSealedTo(t *testing.T) {
 		t.Fatal("a fleet app's secret was sealed v1")
 	}
 	priv, _ := appconfig.ParsePrivateKey(privB64, "test")
-	if got, err := appconfig.Open(priv, appconfig.Binding{Account: fx.account, App: "shop"}, v.Envelope); err != nil || string(got) != "hunter2" {
+	if got, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: fx.account, App: "shop"}, v.Envelope); err != nil || string(got) != "hunter2" {
 		t.Fatalf("home's private key does not open the value: %q %v", got, err)
 	}
 

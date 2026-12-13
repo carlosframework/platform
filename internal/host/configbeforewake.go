@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"log"
 	"os"
 	"sync"
@@ -228,7 +227,7 @@ func (s *settledHosts) has(host string) bool {
 // under: the pass's own for the config loops, a budget of its own for a
 // wake's pass (configBeforeWakeAckBudget). more are that caller's further
 // options.
-func syncExecLocked(ctx, ackCtx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, legs configLegs, more []appconfig.SyncOption, writes ...hostwrite.Config) error {
+func syncExecLocked(ctx, ackCtx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, keys appconfig.Keys, dd string, legs configLegs, more []appconfig.SyncOption, writes ...hostwrite.Config) error {
 	pending := map[string]string{}
 	outcomes := map[string]bool{}
 	opts := []appconfig.SyncOption{
@@ -254,9 +253,9 @@ func syncExecLocked(ctx, ackCtx context.Context, keep func(registry.Route) bool,
 	// the caller holds, is what makes ConfigDelivered serial per host.
 	var err error
 	if cb, ok := rolloutConfigCallbacks(ackCtx, store, legs); ok {
-		err = appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, dd, os.Getenv("PLATFORM_APPS_DOMAIN"), cb, opts...)
+		err = appconfig.SyncExecWithCallbacks(ctx, reg, store, keys, dd, os.Getenv("PLATFORM_APPS_DOMAIN"), cb, opts...)
 	} else {
-		err = appconfig.SyncExec(ctx, reg, store, priv, dd, legs.restart, os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ackCtx, store, "agent"), opts...)
+		err = appconfig.SyncExec(ctx, reg, store, keys, dd, legs.restart, os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ackCtx, store, "agent"), opts...)
 	}
 	// A filtered pass names only the routes it kept, so it is never
 	// complete: a host it left out keeps its wait (pendingDirs.record).
@@ -273,10 +272,10 @@ func syncExecLocked(ctx, ackCtx context.Context, keep func(registry.Route) bool,
 func configBeforeWake(reg *registry.Registry, dd string, writes hostwrite.Config) func(context.Context, registry.Route) {
 	return func(ctx context.Context, rt registry.Route) {
 		g := armedConfigGuard.Load()
-		if g == nil || g.priv == nil {
+		if g == nil || g.keys.P256() == nil {
 			return
 		}
-		deliverConfigBeforeWake(ctx, rt, reg, g.deployStore, g.priv, dd, writes)
+		deliverConfigBeforeWake(ctx, rt, reg, g.deployStore, g.keys, dd, writes)
 	}
 }
 
@@ -290,7 +289,7 @@ func configBeforeWake(reg *registry.Registry, dd string, writes hostwrite.Config
 // that will not open, or with the config lock in hand, never at a wait for
 // the lock that timed out. Lstat only: a nested row's file is on ground its
 // tenant can write, and nothing here follows or opens it.
-func deliverConfigBeforeWake(wake context.Context, rt registry.Route, reg *registry.Registry, openStore func(context.Context) (release.Store, error), priv *ecdh.PrivateKey, dd string, writes hostwrite.Config) {
+func deliverConfigBeforeWake(wake context.Context, rt registry.Route, reg *registry.Registry, openStore func(context.Context) (release.Store, error), keys appconfig.Keys, dd string, writes hostwrite.Config) {
 	if !appconfig.ExecSpawned(rt) {
 		return
 	}
@@ -325,7 +324,7 @@ func deliverConfigBeforeWake(wake context.Context, rt registry.Route, reg *regis
 		return
 	}
 	only := func(r registry.Route) bool { return r.Host == host }
-	if err := syncExecLocked(ctx, ackCtx, only, reg, store, priv, dd, wakeConfigLegs, []appconfig.SyncOption{appconfig.MakeInstanceDir()}, writes); err != nil {
+	if err := syncExecLocked(ctx, ackCtx, only, reg, store, keys, dd, wakeConfigLegs, []appconfig.SyncOption{appconfig.MakeInstanceDir()}, writes); err != nil {
 		log.Printf("agent: %s: config before its wake: %v; config sync delivers it", host, err)
 	}
 }

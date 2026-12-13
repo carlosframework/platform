@@ -17,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/lease"
@@ -422,7 +423,7 @@ func realLaunchEnv(h *phase1Harness) { h.realEnv = true }
 // composition over the carried env with the target's region.
 func (h *phase1Harness) heldEnv(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, map[string]bool, error) {
 	if h.realEnv {
-		env, instance, _, _, err := composeHeldEnv(h.cfg.SecretsPriv, h.dst, false)(ctx, s, rec, carried)
+		env, instance, _, _, err := composeHeldEnv(h.cfg.SecretsKeys, h.dst, false)(ctx, s, rec, carried)
 		return env, instance, err
 	}
 	env := map[string]string{}
@@ -563,7 +564,7 @@ func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	}
 	h.cfg.Staging = func(context.Context, string) (lease.StagingWriter, error) { return h.f, nil }
 	h.cfg.Versioned = func(context.Context, string, string) (lease.VersionedStore, error) { return h.vs, nil }
-	h.cfg.SecretsKey, h.cfg.SecretsPriv, h.cfg.SecretsPub = privB64, priv, priv.PublicKey()
+	h.cfg.SecretsKey, h.cfg.SecretsKeys, h.cfg.SecretsPub = privB64, appconfigtest.Keys(t, priv, nil), priv.PublicKey()
 	h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) { return h.env, nil, nil }
 	if h.realEnv {
 		src := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: h.cfg.DataDir, Region: h.src}

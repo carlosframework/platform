@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"log"
 	"os"
@@ -114,24 +113,20 @@ func configuredEnv(getenv func(string) string, open func(context.Context) (relea
 
 // configuredRead is configuredKey's store and key handling around one
 // read of rt's configuration.
-func configuredRead[T any](getenv func(string) string, open func(context.Context) (release.Store, error), read func(context.Context, release.Store, *ecdh.PrivateKey, registry.Route) (T, error)) func(context.Context, registry.Route) (T, error) {
+func configuredRead[T any](getenv func(string) string, open func(context.Context) (release.Store, error), read func(context.Context, release.Store, appconfig.Keys, registry.Route) (T, error)) func(context.Context, registry.Route) (T, error) {
 	var (
 		mu    sync.Mutex
 		store release.Store
-		priv  *ecdh.PrivateKey
+		keys  appconfig.Keys
 	)
 	return func(ctx context.Context, rt registry.Route) (T, error) {
 		var none T
 		mu.Lock()
 		if store == nil {
-			var k *ecdh.PrivateKey
-			if raw := getenv("CARLOS_SECRETS_KEY"); raw != "" {
-				var err error
-				k, err = appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
-				if err != nil {
-					mu.Unlock()
-					return none, err
-				}
+			k, err := appconfig.LoadKeys(getenv)
+			if err != nil {
+				mu.Unlock()
+				return none, err
 			}
 			st, err := open(ctx)
 			if errors.Is(err, errNoDeployStore) && noSealedConfigFlag(getenv) {
@@ -142,9 +137,9 @@ func configuredRead[T any](getenv func(string) string, open func(context.Context
 				mu.Unlock()
 				return none, err
 			}
-			store, priv = st, k
+			store, keys = st, k
 		}
-		st, k := store, priv
+		st, k := store, keys
 		mu.Unlock()
 		return read(ctx, st, k, rt)
 	}

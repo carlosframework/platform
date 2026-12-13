@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -61,7 +62,7 @@ func TestConfigGenTickWritesANestedRowsConfigOnceItsDirAppears(t *testing.T) {
 	cfgPath := func(h string) string { return filepath.Join(provision.InstanceDir(dd, h), h+".config.env") }
 
 	// The boot pass (configSyncLoop's first, a minute after start).
-	if err := syncExecSerialized(ctx, reg, s, priv, dd, nil, hostwrite.Config{}); err != nil {
+	if err := syncExecSerialized(ctx, reg, s, appconfigtest.Keys(t, priv, nil), dd, nil, hostwrite.Config{}); err != nil {
 		t.Fatalf("a nested row with no directory failed the pass: %v", err)
 	}
 	if b, err := os.ReadFile(cfgPath(woken)); err != nil || string(b) != "STORE_BUCKET=store-shop\n" {
@@ -80,7 +81,7 @@ func TestConfigGenTickWritesANestedRowsConfigOnceItsDirAppears(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		configGenTick(ctx, routes, reg, s, priv, dd, nil, hostwrite.Config{}, cache)
+		configGenTick(ctx, routes, reg, s, appconfigtest.Keys(t, priv, nil), dd, nil, hostwrite.Config{}, cache)
 	}
 	for range 2 {
 		tick()
@@ -184,9 +185,9 @@ func TestConfigGenTickRetriesAHostAPassLeftUndone(t *testing.T) {
 		if _, due := configDirsPending.peek(); due {
 			passes++
 		}
-		configGenTick(ctx, routes, reg, s, priv, dd, nil, hostwrite.Config{}, cache)
+		configGenTick(ctx, routes, reg, s, appconfigtest.Keys(t, priv, nil), dd, nil, hostwrite.Config{}, cache)
 	}
-	if err := syncExecSerialized(ctx, reg, s, priv, dd, nil, hostwrite.Config{}); err != nil {
+	if err := syncExecSerialized(ctx, reg, s, appconfigtest.Keys(t, priv, nil), dd, nil, hostwrite.Config{}); err != nil {
 		t.Fatal(err)
 	}
 	tick() // seeds the cache

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/inference/authority"
 	"github.com/carlosframework/platform/internal/inference/creds"
 	"github.com/carlosframework/platform/internal/lease"
@@ -132,7 +133,7 @@ func inferenceDelivered(t *testing.T, rel release.Store, priv, sqid, app string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := appconfig.Open(pk, appconfig.Binding{Account: sqid, App: app}, v.Envelope)
+	plain, err := appconfigtest.Open(t, pk, appconfig.Binding{Account: sqid, App: app}, v.Envelope)
 	if err != nil {
 		t.Fatalf("open %s/%s's %s: %v", sqid, app, inferenceVar, err)
 	}

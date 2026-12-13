@@ -95,7 +95,7 @@ func (k *inputsKit) undeliver(t *testing.T) {
 
 func (k *inputsKit) sync(t *testing.T) {
 	t.Helper()
-	if err := appconfig.SyncExec(context.Background(), k.reg, k.s, nil, k.b.DataDir, func(string) error { return nil }, "", nil); err != nil {
+	if err := appconfig.SyncExec(context.Background(), k.reg, k.s, appconfig.Keys{}, k.b.DataDir, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 }

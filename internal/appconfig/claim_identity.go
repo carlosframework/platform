@@ -2,7 +2,6 @@ package appconfig
 
 import (
 	"context"
-	"crypto/ecdh"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -10,7 +9,7 @@ import (
 
 // CheckRenderedIdentity recomputes the exact current ordinary render. It is
 // read-only and uses the same merge, binding and encoding as the config writers.
-func CheckRenderedIdentity(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, rt registry.Route, id hostwrite.Identity) error {
+func CheckRenderedIdentity(ctx context.Context, s release.Store, keys Keys, rt registry.Route, id hostwrite.Identity) error {
 	if id.Config == "" || id.Release != "" {
 		return hostwrite.ErrUnavailable
 	}
@@ -20,7 +19,7 @@ func CheckRenderedIdentity(ctx context.Context, s release.Store, priv *ecdh.Priv
 	}
 	var rendered []byte
 	if m != nil {
-		rendered, err = RenderEnv(m, priv, routeBinding(rt))
+		rendered, err = RenderEnv(m, keys, routeBinding(rt))
 		if err != nil {
 			return err
 		}

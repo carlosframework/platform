@@ -51,6 +51,24 @@ esac
 
 echo "cross-compiling $GOOS/$GOARCH"
 
+# darwin/arm64 and windows/arm64 build in a scratch build cache, thrown
+# away after: nothing else in the run compiles their packages (both are
+# PIE on arm64, compiled differently from linux/arm64), and kept, they
+# were 2.1 GiB of the hosted build cache (1.1 GiB each, measured
+# 2026-12-12 on the cache-measure branch) for a build that runs beside
+# code-health and is never the step's slowest shard. The others share
+# what the gate and code-health compile anyway: linux/arm64 the gate's,
+# darwin/amd64 and windows/amd64 code-health's linux/amd64 load.
+case "$GOOS/$GOARCH" in
+darwin/arm64 | windows/arm64)
+	scratch_cache=$(mktemp -d "${TMPDIR:-/tmp}/cross-gocache-XXXXXX")
+	trap 'rm -rf "$scratch_cache"' EXIT
+	GOCACHE=$scratch_cache
+	export GOCACHE
+	echo "build cache: a scratch one, removed after (nothing else builds $GOOS/$GOARCH)"
+	;;
+esac
+
 # CGO_ENABLED=0 is already the default when cross-compiling; explicit
 # here so that adding a cgo dependency fails loudly rather than quietly
 # changing what this covers. The tree is pure Go today.

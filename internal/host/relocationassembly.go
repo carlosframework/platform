@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -62,7 +61,7 @@ type RelocationAssemblyConfig struct {
 	OptDir              string // the box's opt root: the version store and live/<host>
 	WorkDir             string // the build's scratch: <DataDir>/relocate/build
 	ReleaseDir          string // <DataDir>/relocate/release
-	SecretsKey          *ecdh.PrivateKey
+	SecretsKeys         appconfig.Keys
 	Activator           RelocationActivator
 	// Source is the bound assembly's WorkSource (ClaimProviders.Selector):
 	// the install authority's guard, identity, Local and Prepare (ruling 46).
@@ -88,7 +87,7 @@ type RelocationAssemblyConfig struct {
 	// render, materialize and verifyLive are appconfig.RenderHeldUnder,
 	// release.MaterializeHeldUnder (with ReleasePub and Ratchet bound) and
 	// release.VerifyHeldLiveUnder; nil is those. Tests replace them.
-	render      func(context.Context, release.Store, *ecdh.PrivateKey, string, registry.Route, string, string, func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error)
+	render      func(context.Context, release.Store, appconfig.Keys, string, registry.Route, string, string, func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error)
 	materialize func(context.Context, release.Store, string, registry.Route, string, *release.ProofGate, hostwrite.Work, func(func() error) error) (*release.Manifest, error)
 	verifyLive  func(context.Context, release.Store, string, registry.Route, string, *release.ProofGate, func(func() error) error) error
 }

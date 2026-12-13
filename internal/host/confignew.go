@@ -55,7 +55,7 @@ const configNewFirstWait = 2 * time.Second
 // newConfigFirst. Nil (the step is off for the pass) when the box has no
 // config key or the registry cannot be listed.
 func (l *passLegs) hostsBefore() map[string]bool {
-	if l.priv == nil {
+	if l.keys.P256() == nil {
 		return nil
 	}
 	routes, err := l.reg.List()
@@ -85,7 +85,7 @@ func configNew(dd string, before map[string]bool, rt registry.Route) bool {
 // listed, and reports whether it ran a pass. Every failure is a line: the
 // pass set's config leg delivers whatever this leaves.
 func (l *passLegs) newConfigFirst(ctx context.Context, store release.Store, before map[string]bool) bool {
-	if l.priv == nil || before == nil {
+	if l.keys.P256() == nil || before == nil {
 		return false
 	}
 	routes, err := l.reg.List()
@@ -112,7 +112,7 @@ func (l *passLegs) newConfigFirst(ctx context.Context, store release.Store, befo
 	defer configSyncMu.Unlock()
 	keep := func(rt registry.Route) bool { return fresh[rt.Host] }
 	legs := configLegs{awake: managedAwake(l.svc, l.reg), restart: managedGateStart(bounce(l.svc))}
-	if err := syncExecLocked(ctx, ctx, keep, l.reg, store, l.priv, l.dd, legs, []appconfig.SyncOption{appconfig.MakeInstanceDir()}, l.writes); err != nil {
+	if err := syncExecLocked(ctx, ctx, keep, l.reg, store, l.keys, l.dd, legs, []appconfig.SyncOption{appconfig.MakeInstanceDir()}, l.writes); err != nil {
 		log.Printf("agent: new routes' config first: %v; this pass's config leg delivers it", err)
 	}
 	return true

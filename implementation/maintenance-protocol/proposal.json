@@ -56,7 +56,7 @@
   "approved_requirements": [
     "Exact account/app/primary-host scope; no first-visitor authority",
     "Private JSON stdin <=65536; argv 1..32 and aggregate <=8192; result <=65536; default timeout300s hard600s",
-    "Existing CME1 P256/HKDF-SHA256/AES-GCM binding and CMI1 exact-byte framing; no new crypto",
+    "Existing CME2 MLKEM1024-P384/HKDF-SHA384/AES-256-GCM binding and CMI1 exact-byte framing; no new crypto",
     "Input encrypts to deployment secrets public key; result to durable per-request CLI key; console never gets private decrypting key",
     "Fresh browser current-owner review, immutable preflight/env/artifact/record/recipient pins; bearer is not fresh consent",
     "No execution until matching durable guard+record projection, lifecycle, checked lease/stop/DB/containment prerequisites",
@@ -163,7 +163,7 @@
     "schemas": "schemas.json; every object additionalProperties=false, all listed fields required; nullable only where declared",
     "json": "UTF-8; reject duplicate keys, case aliases, trailing data, invalid/noncanonical encodings, out-of-range/noninteger numbers; parse int64/uint64 without float64. Request JSON schema is not a runtime parser implementation.",
     "scope": "Canonical configured HTTPS console origin, exact controlname account/app/host; path selectors and every body selector agree. No alias, wildcard, path route, selector default, environment override or executable path.",
-    "bytes": "Envelope strings are unchanged canonical StdBase64 CME1; envelope digest is SHA256 of exact ASCII envelope bytes, declared new wire convention. Public hashes never cover argv/stdin/environment plaintext. Recipient is SHA256 of raw P256 public point per existing RecipientFingerprint.",
+    "bytes": "Envelope strings are unchanged canonical StdBase64 CME2; envelope digest is SHA256 of exact ASCII envelope bytes, declared new wire convention. Public hashes never cover argv/stdin/environment plaintext. Recipient is SHA256 of the raw MLKEM1024-P384 KEM public key bytes per existing RecipientFingerprint.",
     "caps": {
       "prepare_body": 131072,
       "status_body": 16384,
@@ -219,8 +219,8 @@
     }
   ],
   "ordering": [
-    "Target GET is read-only, human-current-owner authorized. Public deployment encryption key comes from authenticated console Config.SecretsPub source, not silent terminal env override. Pin target artifact signed manifest and record identity/revision; target response is not preflight or approval.",
-    "Client creates independent cryptographic32-byte request/attempt IDs and per-request result key. Read exact input privately; SealInput with binding Version1/DirectionInput and deployment recipient. App operation IDs remain only inside private signed stdin.",
+    "Target GET is read-only, human-current-owner authorized. The CME2 recipient is the deployment's authenticated MLKEM1024-P384 public key (1665 bytes, base64 2220), served by the authenticated console, not silent terminal env override. The P-256 deployment secrets key (Config.SecretsPub) is not a CME2 recipient and is never a fallback. Until an MLKEM1024-P384 deployment public key is provisioned and served, maintenance is unavailable: Target GET refuses and the client seals nothing. Pin target artifact signed manifest and record identity/revision; target response is not preflight or approval.",
+    "Client creates independent cryptographic32-byte request/attempt IDs and per-request result key. Read exact input privately; SealInput with binding Version2/DirectionInput and deployment recipient. App operation IDs remain only inside private signed stdin.",
     "Build exact prepare JSON once. Store private key, IDs, fingerprint, exact body, input path/private hash in exclusive0600 pending file outside repositories. Check file sync/close and parent sync before POST. Interrupted file is preserved; a read is not durability proof. Future pending loader must validate all bindings and execute a checked durability barrier before resend.",
     "Authenticated POST creates immutable server request bytes and server metadata once. Same request ID with identical body returns same request/digest/expiry. Any differing bytes/scope/recipient/attempt gives409. Lost response resends identical body; do not re-encrypt. Client-supplied predecessor is only a reference and never execution authorization.",
     "Coordinator assigns exactly one authenticated enrolled box to immutable request/attempt. Preflight reads existing DB/record/artifact/config without stopping serving, restoring, seeding, or EnsureAdminToken. Worker returns encrypted DirectionEnvironment snapshot plus authoritative preflight facts; console cannot decrypt the map.",
@@ -229,7 +229,7 @@
     "Worker rechecks current owner authorization and immutable candidate, exact record revision and private merged environment equality, artifact signature/hash, guard/projection/lifecycle and lease/containment before durable executing state and one spawn. The approved private snapshot is actual command environment. Any changed source or pin refuses; no refresh of approval in place.",
     "Capture bounded stdout; independently verify Wait, process-tree cleanup, lease, DB, checkpoint/restore and semantic receipts. SealResult is only encryption. Publication and terminal outcome require the authenticated-worker path below; missing publication never becomes invented empty success.",
     "CLI fetch verifies authenticated server outcome and stored reference digest, assigned worker provenance established server-side, request/attempt/scope, approved record/artifact/environment/input ciphertext hashes, recipient and terminal outcome, then decrypts. Save output durably before optional explicit key cleanup; failed output retains pending key.",
-    "Home completion adapter additionally checks existing signed app receipt against retained installation/role/generation/authorization stream and exact prepared operation. It finalizes encrypted result record and independent floor before accepted-head CAS. A local parseable file, CME1 success, or browser approval alone cannot advance Home accepted state."
+    "Home completion adapter additionally checks existing signed app receipt against retained installation/role/generation/authorization stream and exact prepared operation. It finalizes encrypted result record and independent floor before accepted-head CAS. A local parseable file, CME2 success, or browser approval alone cannot advance Home accepted state."
   ],
   "worker_provenance": {
     "status": "UNRESOLVED DESIGN DEPENDENCY; no endpoint may publish accepted execution until this is implemented and reviewed",
@@ -313,7 +313,7 @@
     "Checker wrong argv/serving artifact/ciphertext/recipient/environment/record pins prevents launch; checker failure, malformed output, timeout or lease loss prevents resume-ready",
     "Retry/resume new request+attempt retain same trusted lifecycle OperationID; forged root, missing head, stale predecessor or simultaneous forked approval cannot replace claim or execute",
     "Lineage lookup uses bounded current trusted references, never arbitrary-depth predecessor traversal; crash during head/guard/projection updates stays fenced",
-    "Maximal 32-argument CMI1 frame73868 bytes plus CME1 overhead97 yields98620 base64 characters, accepted by both input schema fields; old98616 cap rejects it.",
+    "Maximal 32-argument CMI1 frame73868 bytes plus CME2 overhead1685 yields100740 base64 characters, accepted by both input schema fields; old98620 cap rejects it.",
     "Browser sqid resolves through accountApp; mismatched stored account refuses before fresh-auth and 303 returns exact review route.",
     "Changing lifecycle OperationID, expected head revision or predecessor outcome invalidates candidate_digest and held-POST approval; no latest-head substitution.",
     "Retry null predecessor and retry/resume predecessor differing from path reject before draft creation; predecessor digest means request reference, not outcome reference.",

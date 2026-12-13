@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -491,7 +490,8 @@ func TestAdoptRunsNamedUnitsStepBeforeConfigSync(t *testing.T) {
 	restartEnd := restart + strings.Index(body[restart:], "\n\t}\n")
 	step := at("runNamedUnitsStep(")
 	pub := at("release.ParsePublicKey(")
-	secrets := at(`os.Getenv("CARLOS_SECRETS_KEY")`)
+	// The keys are read where adoptConfigSync is handed os.Getenv.
+	secrets := at("adoptConfigSync(os.Getenv,")
 	sync := at("appconfig.SyncUnits(")
 	for _, s := range []string{"runNamedUnitsStep(", "adoptNamedUnitsStep(", "writeNamedUnitsStatus("} {
 		want := 0
@@ -610,10 +610,16 @@ func TestAdoptWritesNamedUnitsStatusAfterSync(t *testing.T) {
 		if err := write(st); err != nil {
 			t.Fatal(err)
 		}
-		adoptConfigSync(secretsKey, st, &appconfig.UnitOps{}, func(priv *ecdh.PrivateKey, ops *appconfig.UnitOps) error {
+		getenv := func(name string) string {
+			if name == "CARLOS_SECRETS_KEY" {
+				return secretsKey
+			}
+			return ""
+		}
+		adoptConfigSync(getenv, st, &appconfig.UnitOps{}, func(keys appconfig.Keys, ops *appconfig.UnitOps) error {
 			synced++
-			if priv == nil || ops.Outcome == nil {
-				t.Fatalf("sync got priv=%v Outcome nil=%v", priv, ops.Outcome == nil)
+			if keys.P256() == nil || ops.Outcome == nil {
+				t.Fatalf("sync got P-256 key=%v Outcome nil=%v", keys.P256(), ops.Outcome == nil)
 			}
 			ops.Outcome("a.example.com", "shop.service", "delivered", "")
 			ops.Outcome("b.example.com", "shop-b.service", "refused", "delivery blocked: why")
