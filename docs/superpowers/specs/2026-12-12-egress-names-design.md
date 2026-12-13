@@ -37,6 +37,7 @@ through the policy cache at all after the first converge.
    whole policy (sizes included). The console refuses a grant that adds a
    name while any fresh box runs below `release.EgressNamesFloor`
    (v0.58.0), as #1357 did for ranges, so a name is never silently ignored.
+   Only a system operator may add a name (section 5, ruling A3).
    The audit detail lists names with the addresses.
 3. **Row column.** The policy converge writes each name into the row's
    existing `egress_allow` column as a token `<name>=`, after the address
@@ -54,8 +55,14 @@ through the policy cache at all after the first converge.
    - Re-asked at the TTL, clamped to 15 s .. 5 min.
    - Any failure (timeout, SERVFAIL, NXDOMAIN, no addresses, or an answer
      whose every address is refused) keeps the last good addresses and
-     retries after 15 s, doubling to 5 min. An incomplete answer (A or
-     AAAA failed) adds and removes nothing.
+     retries after 15 s, doubling to 5 min.
+   - An incomplete answer (one of A and AAAA failed) never removes a held
+     address (ruling B, stopping rule 2 on review round 2). It keeps every
+     address the name holds, adds the answer's new ones only while there
+     is room under the 8 per name, lingers nothing out, and counts as a
+     failure: reported with the failed query's error and retried on the
+     failure backoff. The rule is kept in one place,
+     `egressname.Cache.applyIncompleteLocked`.
    - An address that drops out of an answer stays for 5 minutes from the
      first good answer that left it out (rotating answers, in-flight
      connections). Additions are immediate. An address the rules or the
@@ -78,15 +85,33 @@ through the policy cache at all after the first converge.
      everywhere.
    - The rows' token addresses seed the cache before a name's first
      lookup, so an agent restart keeps them, and lets them linger, and a
-     name not resolved since the restart keeps its token.
+     name not resolved since the restart keeps its token. A name is seeded
+     from the union of every row's addresses for it, whatever the rows'
+     order (ruling B), within the 8 per name.
    - The converge's own write keeps the addresses the row holds at the
      moment of the write (`registry.SetPolicy` merges name tokens with a
      compare-and-swap), and so does the import swap.
 5. **Trust in the name.** Granting a name trusts whoever controls its DNS
    zone to point the allow at any private address the box could otherwise
-   be granted, less the fleet's boxes, loopback, link-local and the
-   metadata service. Grant names you control (an ElastiCache endpoint in
-   your own account), as you would an address.
+   be granted, less loopback, link-local, the metadata service, the box's
+   own addresses and the addresses of boxes that publish theirs. Grant
+   names you control (an ElastiCache endpoint in your own account), as you
+   would an address.
+
+   **Ruling A3 (Paul, 2026-12-13, stopping rule 2 on review round 2).** A
+   box of a fleet cannot read the published box addresses (its store
+   refuses), and fleet boxes publish none, so a fleet box checks a name's
+   later answers only against its own addresses; the console's grant-time
+   check covers only the answer it saw. That gap is accepted, on one
+   condition: a name may be added only by a system operator, the policy
+   door's own set (an owner of the OPS account or an address on
+   SystemOperators), checked again at the grant
+   (`Server.egressNamesGrantor`, refusal `egressNameOperatorMsg`, 403) so
+   the rule holds for names if the door ever admits anyone else. Keeping
+   or dropping a name, and every address or range, are unaffected. The
+   follow-up, filed on #1732: a signed per-app list of the deployment's
+   box addresses delivered to every box, so a fleet box checks each answer
+   against every box; then the operator-only restriction can be lifted.
 6. **Root.** `EgressAsserter.desired` takes a name token's addresses as
    written and holds each to every rule an address entry meets
    (ParseEntry, AllowedPrefix, the box's own addresses), plus: a single
@@ -134,5 +159,8 @@ through the policy cache at all after the first converge.
 clamp, many names, cap, refusals), `internal/egressaddr` (names, tokens,
 merge), `internal/instancectl` (desired with tokens), `internal/host`
 (names loop: fill, follow a change, keep on failure, restart, lost CAS,
-40 names, fleet address, unreadable fleet), `internal/provision` (merge
-on converge), `internal/console` (floor, split, audit, refusals), CLI.
+40 names, fleet address, unreadable fleet, restart seeded from every
+row), `internal/provision` (merge on converge), `internal/console` (floor,
+split, audit, refusals, system operator only), CLI. Ruling B guards:
+an incomplete answer at the cap removes nothing, adds only within the cap,
+and keeps a restart's seed.

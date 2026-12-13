@@ -205,15 +205,32 @@ func (n *egressNames) pass(ctx context.Context, rows []registry.Route) {
 // rows already hold for it (egressname.Cache.Seed), so a restarted agent
 // keeps them and lets them linger.
 func (n *egressNames) seed(rows []registry.Route) {
+	held := map[string][]string{}
+	var names []string
 	for _, rt := range rows {
 		if !nameRow(rt) {
 			continue
 		}
 		for _, tok := range strings.Fields(rt.EgressAllow) {
-			if name, addrs, ok := egressaddr.SplitNameToken(tok); ok && egressaddr.ValidStoredName(name) {
-				n.cache.Seed(name, addrs)
+			name, addrs, ok := egressaddr.SplitNameToken(tok)
+			if !ok || !egressaddr.ValidStoredName(name) {
+				continue
+			}
+			if _, seen := held[name]; !seen {
+				names = append(names, name)
+				held[name] = []string{}
+			}
+			for _, a := range addrs {
+				if !slices.Contains(held[name], a) {
+					held[name] = append(held[name], a)
+				}
 			}
 		}
+	}
+	// Every row's addresses for a name together, whatever the rows' order:
+	// the cache seeds a name once, from the first call.
+	for _, name := range names {
+		n.cache.Seed(name, held[name])
 	}
 }
 

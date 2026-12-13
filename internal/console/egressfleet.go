@@ -54,9 +54,12 @@ const (
 	// release.EgressPrefixFloor (by label), the release it runs
 	// (boxReleaseWord) and the floor.
 	egressRangeBelowFloorMsg = "box %s reports %s. allowing a range needs v%s or later on every box. single addresses are unaffected"
-	// egressNameBelowFloorMsg is #1732's (copy review pending): filled as
+	// egressNameBelowFloorMsg is #1732's (approved, EN record): filled as
 	// egressRangeBelowFloorMsg.
-	egressNameBelowFloorMsg  = "box %s reports %s. allowing a name needs v%s or later on every box. addresses and ranges are unaffected"
+	egressNameBelowFloorMsg = "box %s reports %s. allowing a name needs v%s or later on every box. addresses and ranges are unaffected"
+	// egressNameOperatorMsg is #1732 ruling A3's (EN-28, copy review
+	// pending): a name added by anyone but a system operator.
+	egressNameOperatorMsg    = "only a system operator can allow a host name for now. addresses and ranges are unaffected"
 	egressFleetUnreadableMsg = "box %s's address list could not be read. try again in a minute"
 	egressFleetOlderBoxMsg   = "box %s does not publish its addresses yet. upgrade it before granting an egress allow"
 	egressFleetListMsg       = "the fleet's address lists could not be read. try again in a minute"
@@ -199,6 +202,29 @@ func boxAtFloor(b status.Box, floor release.SemVer) bool {
 // adds a name (#1732): refused, naming the first fresh box by label below
 // release.EgressNamesFloor, while one runs, and when the heartbeats cannot
 // all be read.
+// egressNamesGrantor reports whether addr may add a host name to an egress
+// allow (#1732, ruling A3): a box of a fleet checks a name's later answers
+// only against its own addresses, so granting a name trusts its DNS zone,
+// and only a system operator may, until a signed list of the deployment's
+// box addresses reaches every box (the follow-up on #1732). The set is the
+// policy door's own (apiSystemRoller): an owner of the OPS account or an
+// address on SystemOperators. It is checked here again so the rule holds
+// for names if that door ever admits anyone else. A failed role read is no.
+func (s *Server) egressNamesGrantor(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	if s.systemOperator(addr) {
+		return true
+	}
+	role, err := s.store.Role(OpsAccountID, addr)
+	if err != nil {
+		s.policyLogf("console: egress names: role %s: %v", addr, err)
+		return false
+	}
+	return role == RoleOwner
+}
+
 func (s *Server) egressNamesFloorRefusal(ctx context.Context) *doorRefusal {
 	boxes, ok := s.egressFloorBoxes(ctx)
 	if !ok {

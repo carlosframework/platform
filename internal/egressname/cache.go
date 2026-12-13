@@ -13,7 +13,11 @@ package egressname
 //     addresses, or an answer whose every address is refused) changes
 //     nothing: the name keeps the last addresses it resolved to, and is
 //     asked again after MinTTL, doubling to MaxTTL while it keeps failing.
-//     An incomplete answer (A or AAAA failed) adds and removes nothing.
+//   - An incomplete answer (A or AAAA failed) never removes a held
+//     address: it keeps every address the name holds, adds the answer's
+//     new ones only while there is room under egressaddr.MaxPerName, and
+//     counts as a failure, reported and retried like one. This is the one
+//     place the rule is kept (applyIncompleteLocked).
 //   - An address that leaves an answer stays open for Linger from the
 //     first good answer that left it out, so a name whose answers rotate
 //     does not close and reopen the same addresses, and a connection to an
@@ -244,18 +248,19 @@ func (c *Cache) apply(name string, ans Answer, err error) bool {
 		c.failLocked(e, errNoUsable, now, minTTL, maxTTL)
 		return changed
 	}
+	if ans.Incomplete {
+		return c.applyIncompleteLocked(e, current, notes, ans, now, minTTL, maxTTL)
+	}
 	for _, a := range current {
 		e.gone[a] = time.Time{}
 	}
-	if !ans.Incomplete {
-		for a, since := range e.gone {
-			switch {
-			case slices.Contains(current, a):
-			case since.IsZero():
-				e.gone[a] = now
-			case !now.Before(since.Add(linger)):
-				delete(e.gone, a)
-			}
+	for a, since := range e.gone {
+		switch {
+		case slices.Contains(current, a):
+		case since.IsZero():
+			e.gone[a] = now
+		case !now.Before(since.Add(linger)):
+			delete(e.gone, a)
 		}
 	}
 	held := heldOf(e.gone, current)
@@ -268,6 +273,52 @@ func (c *Cache) apply(name string, ans Answer, err error) bool {
 	e.held, e.resolved, e.lastOK, e.notes = held, true, now, notes
 	e.err, e.failing, e.fails = "", time.Time{}, 0
 	e.next = now.Add(min(max(ans.TTL, minTTL), maxTTL))
+	return changed
+}
+
+// errIncomplete stands in for an incomplete answer that carries no Missing.
+var errIncomplete = errors.New("one of the A and AAAA queries failed")
+
+// applyIncompleteLocked records an incomplete answer (one of A and AAAA
+// failed) on e. Such an answer says what the name has, never what it
+// lacks, so it removes nothing: every address the name holds stays (bar
+// one the rules or Check now refuse, dropped by apply before this), the
+// answer's new addresses are added only while there is room under
+// egressaddr.MaxPerName, and nothing lingers out. It is a failure for the
+// report and the retry, with the failed query's error. current is the
+// answer's usable addresses, never empty. Callers hold c.mu.
+func (c *Cache) applyIncompleteLocked(e *entry, current []netip.Addr, notes []string, ans Answer, now time.Time, minTTL, maxTTL time.Duration) bool {
+	var held []netip.Addr
+	for _, a := range e.held {
+		if _, ok := e.gone[a]; ok {
+			held = append(held, a)
+		}
+	}
+	for _, a := range current {
+		if slices.Contains(held, a) {
+			e.gone[a] = time.Time{}
+			continue
+		}
+		if len(held) < egressaddr.MaxPerName {
+			held = append(held, a)
+			e.gone[a] = time.Time{}
+		}
+	}
+	// What gone holds beyond held was never opened, or was cut by the cap:
+	// forget it, so a later answer cannot linger it back in.
+	for a := range e.gone {
+		if !slices.Contains(held, a) {
+			delete(e.gone, a)
+		}
+	}
+	slices.SortFunc(held, netip.Addr.Compare)
+	changed := !e.resolved || !slices.Equal(held, e.held)
+	e.held, e.resolved, e.notes = held, true, notes
+	err := ans.Missing
+	if err == nil {
+		err = errIncomplete
+	}
+	c.failLocked(e, err, now, minTTL, maxTTL)
 	return changed
 }
 

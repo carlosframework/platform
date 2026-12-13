@@ -440,6 +440,113 @@ func TestCacheIncompleteAnswerRemovesNothing(t *testing.T) {
 	wantAddrs(t, mustState(t, c, name), "10.0.3.1", "fd00::1")
 }
 
+// Astra R2 P1-3 guard: an incomplete answer never removes a held address,
+// even when its new addresses would fill the per-name cap. One IPv4 and
+// seven IPv6 addresses held, then eight new IPv4 addresses while AAAA
+// fails: every held address stays, no new one fits, and the name reports
+// the failure and backs off.
+func TestCacheIncompleteAnswerAtTheCapRemovesNothing(t *testing.T) {
+	dns := newFakeDNS()
+	first := []string{"10.0.3.1"}
+	for i := 1; i <= 7; i++ {
+		first = append(first, fmt.Sprintf("fd00::%d", i))
+	}
+	dns.answer(name, time.Minute, first...)
+	c, clock := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	wantAddrs(t, mustState(t, c, name), first...)
+
+	var v4 []netip.Addr
+	for i := 1; i <= 8; i++ {
+		v4 = append(v4, netip.MustParseAddr(fmt.Sprintf("10.0.4.%d", i)))
+	}
+	aaaaErr := errors.New("10.0.0.2:53 AAAA: server failure")
+	c.Lookup = func(context.Context, string) (Answer, error) {
+		return Answer{Addrs: v4, TTL: time.Minute, Incomplete: true, Missing: aaaaErr}, nil
+	}
+	clock.advance(time.Minute)
+	if c.Refresh(context.Background(), []string{name}) {
+		t.Fatal("an incomplete answer with no room changed the name")
+	}
+	st := mustState(t, c, name)
+	wantAddrs(t, st, first...)
+	if want := "the lookup failed: " + aaaaErr.Error(); st.Error != want || st.FailingSince.IsZero() {
+		t.Fatalf("State = %+v, want Error %q and FailingSince set", st, want)
+	}
+	// Retried after MinTTL, like any failure, not after the answer's TTL.
+	if due := c.NextDue(); !due.Equal(clock.now().Add(DefaultMinTTL)) {
+		t.Fatalf("NextDue = %v, want now+MinTTL", due)
+	}
+
+	// A complete answer afterwards is a success: its address comes in
+	// first, and the old ones linger under the cap as usual.
+	dns.answer(name, time.Minute, "10.0.4.1")
+	c.Lookup = dns.lookup
+	clock.advance(time.Minute)
+	c.Refresh(context.Background(), []string{name})
+	st = mustState(t, c, name)
+	if st.Error != "" || !slices.Contains(st.Addrs, "10.0.4.1") || !slices.Contains(st.Addrs, "10.0.3.1") || len(st.Addrs) != egressaddr.MaxPerName {
+		t.Fatalf("after a complete answer State = %+v, want 10.0.4.1 added beside lingering addresses", st)
+	}
+}
+
+// An incomplete answer adds its new addresses while there is room under
+// the cap, keeping every held one first.
+func TestCacheIncompleteAnswerAddsOnlyWithinTheCap(t *testing.T) {
+	dns := newFakeDNS()
+	dns.answer(name, time.Minute, "10.0.3.1", "10.0.3.2", "fd00::1")
+	c, clock := newTestCache(dns)
+	c.Refresh(context.Background(), []string{name})
+	var v4 []netip.Addr
+	for i := 1; i <= 8; i++ {
+		v4 = append(v4, netip.MustParseAddr(fmt.Sprintf("10.0.4.%d", i)))
+	}
+	c.Lookup = func(context.Context, string) (Answer, error) {
+		return Answer{Addrs: v4, TTL: time.Minute, Incomplete: true}, nil
+	}
+	clock.advance(time.Minute)
+	if !c.Refresh(context.Background(), []string{name}) {
+		t.Fatal("new addresses with room were not added")
+	}
+	st := mustState(t, c, name)
+	if len(st.Addrs) != egressaddr.MaxPerName {
+		t.Fatalf("Addrs = %v, want %d", st.Addrs, egressaddr.MaxPerName)
+	}
+	for _, a := range []string{"10.0.3.1", "10.0.3.2", "fd00::1"} {
+		if !slices.Contains(st.Addrs, a) {
+			t.Fatalf("Addrs = %v, lost held %s", st.Addrs, a)
+		}
+	}
+	if st.Error == "" {
+		t.Fatalf("State = %+v, want the incomplete answer reported as a failure", st)
+	}
+	// A cut address was never opened: a later complete answer that leaves
+	// it out does not linger it in.
+	dns.answer(name, time.Minute, "10.0.3.1")
+	c.Lookup = dns.lookup
+	clock.advance(time.Minute)
+	c.Refresh(context.Background(), []string{name})
+	if st := mustState(t, c, name); slices.Contains(st.Addrs, "10.0.4.8") {
+		t.Fatalf("Addrs = %v, an address the cap cut came back", st.Addrs)
+	}
+}
+
+// An incomplete first answer after a restart keeps the seeded addresses.
+func TestCacheIncompleteFirstAnswerKeepsTheSeed(t *testing.T) {
+	c, clock := newTestCache(newFakeDNS())
+	c.Seed(name, []string{"10.0.3.1", "fd00::1"})
+	c.Lookup = func(context.Context, string) (Answer, error) {
+		return Answer{Addrs: []netip.Addr{netip.MustParseAddr("10.0.4.9")}, TTL: time.Minute, Incomplete: true}, nil
+	}
+	clock.advance(time.Second)
+	c.Refresh(context.Background(), []string{name})
+	st := mustState(t, c, name)
+	if !st.Resolved {
+		t.Fatalf("State = %+v, want resolved (held addresses are known)", st)
+	}
+	wantAddrs(t, st, "10.0.3.1", "10.0.4.9", "fd00::1")
+}
+
 // Seed keeps a row's addresses across a restart: a changed first answer
 // adds the new address and lets the seeded one linger for Linger from
 // that answer, not drop it at once. A seeded address the rules refuse is

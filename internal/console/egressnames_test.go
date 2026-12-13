@@ -121,3 +121,48 @@ func TestPolicyDoorChecksANamesAnswerAgainstTheFleet(t *testing.T) {
 		t.Fatalf("names = %v, want %v", got.Policy.EgressNames, want)
 	}
 }
+
+// Ruling A3 (#1732): adding a name needs a system operator, the policy
+// door's own set (an OPS owner or an address on SystemOperators), checked
+// at the grant whatever let the caller through the door. An OPS member, an
+// owner of another account and an empty caller are refused before any
+// fleet read; keeping or dropping a name, and every address or range, are
+// not affected.
+func TestEgressNamesNeedASystemOperator(t *testing.T) {
+	t.Parallel()
+	fx := newPolicyFx(t, "code-policy-names-operator")
+	fx.srv.egressAddrs.lookup = fakeNameLookup(map[string][]string{"red.abc.euw1.cache.amazonaws.com": {"10.0.3.17"}})
+	fx.srv.cfg.SystemOperators = []string{"ops@keymail.dev"}
+	if err := fx.st.AddMember(OpsAccountID, "sam@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for addr, want := range map[string]bool{
+		"paul@keymail.dev":  true,  // OPS owner
+		"ops@keymail.dev":   true,  // listed system operator
+		"sam@keymail.dev":   false, // OPS member
+		"stranger@else.com": false,
+		"":                  false,
+	} {
+		if got := fx.srv.egressNamesGrantor(addr); got != want {
+			t.Errorf("egressNamesGrantor(%q) = %v, want %v", addr, got, want)
+		}
+	}
+
+	ctx := context.Background()
+	const red = "red.abc.euw1.cache.amazonaws.com"
+	named := apppolicy.Policy{EgressAllow: []string{"10.0.40.96"}, EgressNames: []string{red}}
+	for _, addr := range []string{"sam@keymail.dev", "stranger@else.com", ""} {
+		_, st, msg := fx.srv.checkEgressGrant(ctx, nil, "shop", addr, allowOf("10.0.40.96"), named)
+		if st != http.StatusForbidden || msg != egressNameOperatorMsg {
+			t.Errorf("%q adding a name = %d %q, want 403 %q", addr, st, msg, egressNameOperatorMsg)
+		}
+		// Keeping the name, dropping it, or changing addresses is not a
+		// name grant.
+		if _, st, msg := fx.srv.checkEgressGrant(ctx, nil, "shop", addr, named, named); st != 0 {
+			t.Errorf("%q keeping a name = %d %q, want 0", addr, st, msg)
+		}
+		if _, st, msg := fx.srv.checkEgressGrant(ctx, nil, "shop", addr, named, allowOf("10.0.40.96")); st != 0 {
+			t.Errorf("%q dropping a name = %d %q, want 0", addr, st, msg)
+		}
+	}
+}

@@ -37,6 +37,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - other `changed registry schema`: closed only if it is the registry schema (re-pinned)
 - reads `internal/registry/remote_dispatch.go:Registry.dispatchRemoteMore`: +registry:Changed, +registry:EgressAllow, +registry:ExpectEgressAllow, +registry:Host; keeps legacy, task accepted-legacy
 
-Seal: `5cbb09239253bd263b293f1ff7fdf7a5c21447f12a01428d75e00d2ad0b4b20b` → `58429e5b0ba9280a5ec78109aaf71b0d53c3cc890ee83bf23f6bc4867aef66a9`.
+Seal: `5cbb09239253bd263b293f1ff7fdf7a5c21447f12a01428d75e00d2ad0b4b20b` → `b2281dcacdcc471d3dbf869ccc0b2e27a0c74f45b9c4372171210f0d5ce02ecb`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-egress-dns-1732.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

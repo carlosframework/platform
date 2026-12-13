@@ -56,6 +56,8 @@ type Answer struct {
 	// the answer is the other's alone: it says what the name has, never
 	// what it lacks, so a caller adds from it and removes nothing.
 	Incomplete bool
+	// Missing is why the other query failed, set with Incomplete.
+	Missing error
 }
 
 // Resolver asks recursive nameservers for the addresses of a name.
@@ -137,6 +139,10 @@ func (r *Resolver) lookupOn(ctx context.Context, server netip.AddrPort, qname st
 		aaaa = nil
 	}
 	incomplete := aaaaErr != nil
+	var missing error
+	if incomplete {
+		missing = aaaaErr
+	}
 	addrs := append(a, aaaa...)
 	if len(addrs) == 0 {
 		return Answer{}, ErrNoAddresses
@@ -150,7 +156,7 @@ func (r *Resolver) lookupOn(ctx context.Context, server netip.AddrPort, qname st
 	}
 	slices.SortFunc(addrs, netip.Addr.Compare)
 	addrs = slices.Compact(addrs)
-	return Answer{Addrs: addrs, TTL: ttl, Incomplete: incomplete}, nil
+	return Answer{Addrs: addrs, TTL: ttl, Incomplete: incomplete, Missing: missing}, nil
 }
 
 // query does one question against one server, retrying over TCP on truncation,

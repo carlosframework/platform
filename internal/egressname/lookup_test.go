@@ -166,6 +166,9 @@ func TestAAAAServfailStillSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantAnswer(t, got, addrs("10.0.0.1"), 20*time.Second)
+	if !got.Incomplete || got.Missing == nil {
+		t.Fatalf("Answer = %+v, want Incomplete with the AAAA failure in Missing", got)
+	}
 }
 
 func TestNXDOMAINIsDefinitive(t *testing.T) {

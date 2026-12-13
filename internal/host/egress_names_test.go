@@ -390,3 +390,31 @@ func TestEgressNamesRestartKeepsRowAddressesLingering(t *testing.T) {
 		t.Fatalf("%q, want %q", got, want)
 	}
 }
+
+// Astra R2 P2-5 guard: a restarted agent seeds a name from every row's
+// addresses for it, whatever order the rows list in. An empty token
+// listed first, or rows holding different addresses, lose none of them:
+// a changed first answer keeps them all for the linger.
+func TestEgressNamesRestartSeedsFromEveryRow(t *testing.T) {
+	const name = "svc.example.com"
+	for _, tc := range []struct {
+		label string
+		a, b  string
+		want  string
+	}{
+		{"empty token first", name + "=", name + "=10.0.3.17", name + "=10.0.3.17,10.0.4.9"},
+		{"empty token last", name + "=10.0.3.17", name + "=", name + "=10.0.3.17,10.0.4.9"},
+		{"different addresses", name + "=10.0.3.17", name + "=10.0.3.18", name + "=10.0.3.17,10.0.3.18,10.0.4.9"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			h := newNamesHarness(t, instanceRow("a.example.com", tc.a), instanceRow("b.example.com", tc.b))
+			h.dns.answer(name, "10.0.4.9")
+			h.n.tick(context.Background())
+			for _, host := range []string{"a.example.com", "b.example.com"} {
+				if got := h.reg.col(host); got != tc.want {
+					t.Errorf("%s: %q, want %q", host, got, tc.want)
+				}
+			}
+		})
+	}
+}

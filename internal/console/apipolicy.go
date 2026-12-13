@@ -637,7 +637,7 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 	}
 	notChecked := []string{}
 	if req.EgressAllow != nil {
-		nc, status, msg := s.checkEgressGrant(ctx, acct, app, old, pol)
+		nc, status, msg := s.checkEgressGrant(ctx, acct, app, addr, old, pol)
 		if status != 0 {
 			jsonError(w, status, msg)
 			return
@@ -1493,10 +1493,11 @@ func (s *Server) staleOverrides(ctx context.Context, acct *Account, app string, 
 // adds to old is checked (egressfleet.go), so a revoke never reads the
 // fleet's addresses and always goes through.
 //
-// A name the grant adds (#1732) is held to release.EgressNamesFloor on
-// every fresh box; its addresses are checked against the fleet's on each
-// box, as it resolves them (internal/host's names loop).
-func (s *Server) checkEgressGrant(ctx context.Context, acct *Account, app string, oldPol, nextPol apppolicy.Policy) (notChecked []string, status int, msg string) {
+// A name the grant adds (#1732) needs a system operator (addr,
+// egressNamesGrantor) and release.EgressNamesFloor on every fresh box; its
+// addresses are checked against the fleet's on each box, as it resolves
+// them (internal/host's names loop).
+func (s *Server) checkEgressGrant(ctx context.Context, acct *Account, app, addr string, oldPol, nextPol apppolicy.Policy) (notChecked []string, status int, msg string) {
 	old, next := oldPol.EgressAllow, nextPol.EgressAllow
 	added, err := grantAdded(old, next)
 	if err != nil {
@@ -1509,6 +1510,9 @@ func (s *Server) checkEgressGrant(ctx context.Context, acct *Account, app string
 		}
 	}
 	if len(addedNames) > 0 {
+		if !s.egressNamesGrantor(addr) {
+			return nil, http.StatusForbidden, egressNameOperatorMsg
+		}
 		if ref := s.egressNamesFloorRefusal(ctx); ref != nil {
 			return nil, ref.Status, ref.Msg
 		}
