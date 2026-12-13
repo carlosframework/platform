@@ -224,6 +224,8 @@ help	tooling	cli-only	help				Prints usage.
 
 # operator
 op-pages	operator	operator		GET /fleet ; GET /fleet/activity ; GET /fleet/index ; GET /fleet/people ; GET /fleet/people/{address} ; GET /fleet/metrics			Operator pages with no CLI read.
+op-accounts	operator	operator		GET /fleet/accounts			Every account, its owner, apps and last deploy.
+op-apps	operator	operator		GET /fleet/apps			Every app, its address, state and last deploy.
 op-alerts	operator	operator		GET /fleet/alerts ; GET /fleet/alerts/history ; /fleet/alerts/connectors ; /fleet/alerts/connectors/{id}/test ; /fleet/alerts/connectors/{id}/confirm-link ; /fleet/alerts/connectors/{id}/delete ; /fleet/alerts/rules/{rule} ; /fleet/alerts/rules/copy_unhealthy/apps ; /fleet/alerts/rules/copy_unhealthy/apps/delete			Fleet alert connectors and rules, operator pages only.
 op-alert-links	operator	operator		GET /alerts/confirm/{token} ; POST /alerts/confirm/{token} ; GET /alerts/unsubscribe/{token} ; POST /alerts/unsubscribe/{token} ; GET /alerts/snooze/{token} ; POST /alerts/snooze/{token}			Links in fleet alert emails; the token is the credential.
 op-protection	operator	operator		GET /fleet/protection ; GET /fleet/protection/data			The fleet-wide protection view.

@@ -1,0 +1,39 @@
+{{/* Accounts (/fleet/accounts, opaccounts.go): Sort by, then one card
+     holding the search, the Show menu and the list, a Fiesta list grid
+     (the phone rule: ops.css). Desktop: account, owner (and how many more),
+     plan, apps deployed of all (a link to the account's apps on /fleet/apps), joined, last deploy (and its app) and, with
+     billing on, the margin. On a phone: the account with its ID and its
+     Activity link under it, and the margin with the last deploy under it;
+     with billing off, the last deploy alone. Each row is named
+     account-<sqid>, the anchor opAccountHref links to. Every word comes
+     from .OpAccounts (its fixed words as .W). */}}
+{{define "ops_accounts"}}{{template "op_top" .}}
+{{with .OpAccounts}}{{$w := .W}}{{$margin := .Margin}}
+{{template "op_page_header" .Header}}
+{{if .TestMode}}{{template "op_bill_testmode"}}{{end}}
+<div co-dirsort><span aria-hidden="true">{{$w.SortBy}}</span>{{template "op_seg_tabs" .Sort}}</div>
+{{with .Fallback}}<p co-note>{{.}}</p>{{end}}
+{{if and .Deleted (or .Rows .Refused)}}<p co-note>{{.Deleted}} <a href="{{.DeletedHref}}">{{$w.DeletedLink}}</a></p>{{end}}
+<div rst-card>
+{{template "op_list_bar" .Bar}}
+{{- if .Rows}}
+<div role="table" aria-label="{{.Header.Title}}" co-list co-cols="{{if $margin}}dirAccounts{{else}}dirAccountsNoMargin{{end}}">
+  <div rst-lrow="head" role="row"><span role="columnheader">{{$w.ColAccount}}</span><span class="rst-m-hide" role="columnheader">{{$w.ColOwner}}</span><span class="rst-m-hide" role="columnheader">{{$w.ColPlan}}</span><span class="rst-m-hide" role="columnheader">{{$w.ColApps}}</span><span class="rst-m-hide" role="columnheader">{{$w.ColJoined}}</span>{{if $margin}}<span class="rst-m-hide" role="columnheader">{{$w.ColDeploy}}</span><span role="columnheader" co-num>{{$w.ColMargin}}</span>{{else}}<span role="columnheader" co-val>{{$w.ColDeploy}}</span>{{end}}</div>
+  {{- range .Rows}}
+  <div rst-lrow role="row" id="account-{{.Sqid}}"><span role="rowheader"><a class="rst-nm" href="{{.Path}}">{{.Name}}</a><small>{{.Sqid}} · <a href="{{.ActivityHref}}">{{$w.Activity}}</a></small></span><span class="rst-m-hide" role="cell">{{.Owner}}{{with .More}} <small co-more>{{.}}</small>{{end}}</span>{{if .PlanName}}<span class="rst-m-hide" role="cell">{{.PlanName}}</span>{{else}}<span class="rst-m-hide rst-cell-mut" role="cell">{{$w.None}}</span>{{end}}<span class="rst-m-hide" role="cell"><a href="{{.AppsHref}}">{{.AppsText}}</a></span><span class="rst-m-hide rst-cell-mut" role="cell" title="{{fmtTime .Created}}">{{ago .Created}}</span>
+    {{- if $margin}}{{if .LastDeploy.IsZero}}<span class="rst-m-hide rst-cell-mut" role="cell">{{$w.Never}}</span>{{else}}<span class="rst-m-hide" role="cell" title="{{fmtTime .LastDeploy}}">{{ago .LastDeploy}}<small co-sub>{{.LastDeployApp}}</small></span>{{end}}<span role="cell" co-num co-val{{with .MarginWhy}} co-na title="{{.}}"{{end}}>{{.MarginText}}{{if .LastDeploy.IsZero}}<small co-phone>{{$w.Never}}</small>{{else}}<small co-phone title="{{fmtTime .LastDeploy}}">{{ago .LastDeploy}}</small>{{end}}</span>
+    {{- else}}{{if .LastDeploy.IsZero}}<span class="rst-cell-mut" role="cell" co-val>{{$w.Never}}</span>{{else}}<span role="cell" co-val title="{{fmtTime .LastDeploy}}">{{ago .LastDeploy}}<small co-sub>{{.LastDeployApp}}</small></span>{{end}}{{end}}</div>
+  {{- end}}
+</div>
+{{- else if .Refused}}
+{{template "op_empty" (opEmpty "" .Refused)}}
+{{- else if .Deleted}}
+<div rst-empty><p rst-empty-body>{{.Deleted}} <a href="{{.DeletedHref}}">{{$w.DeletedLink}}</a></p></div>
+{{- else}}
+{{template "op_empty" (opEmpty "" .Empty)}}
+{{- end}}
+</div>
+{{if .Rows}}{{with .MarginNote}}<p co-note>{{.}}</p>{{end}}{{with .CostsNote}}<p co-note>{{.}}</p>{{end}}{{template "op_bill_whys" .Whys}}{{end}}
+{{with .Pager.Items}}{{template "op_pagination" $.OpAccounts.Pager}}{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

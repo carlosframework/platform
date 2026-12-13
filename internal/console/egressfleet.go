@@ -503,11 +503,7 @@ func (s *Server) StartEgressReport(ctx context.Context) {
 	t := time.NewTicker(egressReportTick)
 	defer t.Stop()
 	for {
-		if s.egressReportDue(s.egressClock()) {
-			if err := s.jobs.Run(ctx, "StartEgressReport", s.egressReportPass); err != nil {
-				s.policyLogf("console: egress report: %v", err)
-			}
-		}
+		s.egressReportStep(ctx, s.egressClock())
 		select {
 		case <-ctx.Done():
 			return
@@ -516,7 +512,26 @@ func (s *Server) StartEgressReport(ctx context.Context) {
 	}
 }
 
-// egressReportDue reports whether a pass should run at now. It makes no
+// egressReportStep is one tick of the loop: the due check, then the pass
+// when due, or an Idle record when it was due and had nothing to check. It
+// reports whether a pass ran.
+func (s *Server) egressReportStep(ctx context.Context, now time.Time) bool {
+	due, idle := s.egressReportDue(now)
+	if idle {
+		s.jobs.Skipped("StartEgressReport", JobSkipIdle, jobNoteEgressIdle)
+	}
+	if !due {
+		return false
+	}
+	if err := s.jobs.Run(ctx, "StartEgressReport", s.egressReportPass); err != nil {
+		s.policyLogf("console: egress report: %v", err)
+	}
+	return true
+}
+
+// egressReportDue reports whether a pass should run at now, and idle when
+// the schedule made it due but there was nothing to check (no live allow,
+// no unopened row, no findings, no error). It makes no
 // store request: it reads the report's memory, the watch's last
 // observation, and (only when one of those makes a pass due) the console's
 // own policy rows. A pass is due when one of these holds and at least one
@@ -532,10 +547,10 @@ func (s *Server) StartEgressReport(ctx context.Context) {
 //
 // A nil or unusable watch leaves only the first pass and the backstop. The
 // pass marks the generation before it reads, so recovery costs one pass.
-func (s *Server) egressReportDue(now time.Time) bool {
+func (s *Server) egressReportDue(now time.Time) (due, idle bool) {
 	st := &s.egressReport
 	st.mu.Lock()
-	due := !st.ran || !now.Before(st.next)
+	due = !st.ran || !now.Before(st.next)
 	if !due {
 		if gen, ok := s.egressEdgesGen(); ok {
 			due = !st.genOK || gen != st.gen
@@ -544,17 +559,20 @@ func (s *Server) egressReportDue(now time.Time) bool {
 	findings := len(st.conflicts) > 0
 	st.mu.Unlock()
 	if !due {
-		return false
+		return false, false
 	}
 	if findings {
-		return true
+		return true, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressReportTick)
 	defer cancel()
 	allows, unopened, err := s.egressLiveAllows(ctx)
 	// A failed read, or a row that does not open, is due, so the pass says
 	// why (and marks the schedule); with no allow it requests nothing.
-	return err != nil || len(allows) > 0 || len(unopened) > 0
+	if err != nil || len(allows) > 0 || len(unopened) > 0 {
+		return true, false
+	}
+	return false, true
 }
 
 // egressReportPass checks every live allow against every box's published

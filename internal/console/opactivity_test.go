@@ -218,7 +218,7 @@ func TestActivityPageFiltersByKindAndAccount(t *testing.T) {
 		t.Errorf("account=shop shows %q, want %q", got, want)
 	}
 	for _, r := range rows {
-		if r.Account != `<a href="/fleet/activity?account=`+sqid+`">shop</a>` {
+		if r.Account != `<a href="`+opAccountHref(sqid)+`">shop</a>` {
 			t.Errorf("account=shop shows a row of %s", r.Account)
 		}
 	}
@@ -309,7 +309,7 @@ func TestActivityFollowsADeletedAccountsLink(t *testing.T) {
 		t.Fatalf("a member-facing lookup of the deleted notes = %+v, %v; want nil", a, err)
 	}
 
-	link := `<a href="/fleet/activity?account=` + notes.Sqid + `">notes</a>`
+	link := `<a href="` + opAccountHref(notes.Sqid) + `">notes</a>`
 	var deleted *feedRow
 	rows := feedRows(t, peopleGet(t, fx, w.c, "/fleet/activity"))
 	for i, r := range rows {
@@ -366,5 +366,26 @@ func TestParseFeedQuery(t *testing.T) {
 		if got := parseFeedQuery(v); got != tc.want {
 			t.Errorf("parseFeedQuery(%q) = %+v, want %+v", tc.raw, got, tc.want)
 		}
+	}
+}
+
+// TestActivityAccountLinksGoToAccountRow: an Activity row's account name
+// links to its row on Accounts; the filter chip still narrows with ?account=.
+func TestActivityAccountLinksGoToAccountRow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	w := seedOperatorWorld(t, fx)
+	body := peopleGet(t, fx, w.c, "/fleet/activity")
+	if want := `<a href="` + opAccountHref(w.shop.Sqid) + `">shop</a>`; !strings.Contains(body, want) {
+		t.Errorf("/fleet/activity has no %s", want)
+	}
+	if strings.Contains(body, `<a href="/fleet/activity?account=`+w.shop.Sqid+`">shop</a>`) || strings.Contains(body, `href="/a/`) {
+		t.Error("an account name still links to the filter, or into /a/")
+	}
+	filtered := peopleGet(t, fx, w.c, "/fleet/activity?account="+w.shop.Sqid)
+	if line := feedFilterLine(filtered); !strings.Contains(line, `<a href="/fleet/activity">Show all accounts</a>`) {
+		t.Errorf("the filter chip = %q", line)
+	}
+	if strings.Contains(filtered, `href="/a/`) {
+		t.Error("the filtered page links into /a/")
 	}
 }

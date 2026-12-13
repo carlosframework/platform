@@ -1,47 +1,56 @@
-{{/* The operator pages' shell: Rastrillo v0.29.0's ui/layouts/console.html,
-     ported by hand in the same DOM order (bar, back strip, rail, main), so
-     the reading and focus order is the same at every width. Its per-page
-     blocks (view, up, nav) are .Op's fields (opshell.go). It loads only the
-     console's own /static/ files, minus busy.js and light.js, and carries
-     nothing from layout.html: the customer console's look is its own.
+{{/* The operator pages' shell: Fiesta 2.1.0's one-row console
+     (examples/layout-console-page), written by hand in the same DOM order
+     (bar, rail, main, foot), so the reading and focus order is the same at
+     every width. Its per-page blocks (view, up, nav) are .Op's fields
+     (opshell.go). It loads only the console's own /static/ files: the
+     Fiesta release files in fiesta/2.1.0/ (minus busy.js and light.js) and
+     ops.css. It carries nothing from layout.html: the customer console's
+     look is its own.
 
-     On a phone the index (/fleet/index) is the rail alone, headed by the
-     bar's <h1>; every other page shows its content under a back strip that
-     returns to its row on the index. Each page's <h1> is its page header's,
-     so the bar's <h1> is written only on the index. */}}
+     Below 800px the bar is the phone's one header row: the up link (an
+     icon named Back) at the start, the brand centred, the operator's
+     avatar at the end opening the account card. The up link returns to
+     the page's row on the index (/fleet/index), where the rail is the
+     whole page; the index writes the link too, hidden, since Fiesta's
+     one-row rules key on it. From 800px the bar is the brand and the
+     operator's address with a caret, and the rail sits beside the page.
+
+     Each page's <h1> is its page header's, so the bar's <h1> (Fiesta's
+     index title) is written only on the index. The account card has no
+     Appearance or Language rows: the operator pages have neither. */}}
 {{define "op_top"}}<!doctype html>
 <html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <title>{{.Title}} · CARLOS operator</title>
-<link rel="stylesheet" href="{{asset "rastrillo/tokens.css"}}">
-<link rel="stylesheet" href="{{asset "rastrillo/day.css"}}">
-<link rel="stylesheet" href="{{asset "rastrillo/shell.css"}}">
+<link rel="stylesheet" href="{{asset "fiesta/2.1.0/core.css"}}">
+<link rel="stylesheet" href="{{asset "fiesta/2.1.0/extras.css"}}">
+<link rel="stylesheet" href="{{asset "fiesta/2.1.0/day.css"}}">
+<link rel="stylesheet" href="{{asset "fiesta/2.1.0/shell-console.css"}}">
 <link rel="stylesheet" href="{{asset "ops.css"}}">
-<script defer src="{{asset "rastrillo/rastrillo.js"}}"></script>
-<script defer src="{{asset "rastrillo/anchor.js"}}"></script>
-<script defer blocking="render" src="{{asset "rastrillo/shell.js"}}"></script>
+<script defer src="{{asset "fiesta/2.1.0/fiesta.js"}}"></script>
+<script defer src="{{asset "fiesta/2.1.0/anchor.js"}}"></script>
+<script defer blocking="render" src="{{asset "fiesta/2.1.0/shell.js"}}"></script>
 </head>
 <body>
 <div rst-shell-console="{{.Op.View}}">
 <a rst-skip href="#main">Skip to content</a>
 <header rst-shell-bar>
-{{if eq .Op.View "index"}}<h1 rst-shell-title><span>CARLOS operator</span><span>{{.Title}}</span></h1>
+<a rst-shell-up href="{{.Op.Up}}" rel="up" aria-label="Back">{{icon "chevron-left"}}</a>
+{{if eq .Op.View "index"}}<h1 rst-shell-title><span><a rst-shell-brand href="/fleet">CARLOS operator</a></span><span>{{.Title}}</span></h1>
 {{end}}<a rst-shell-brand href="/fleet">CARLOS operator</a>
-<details rst-shell-menu name="rst-shell-menu"><summary><span rst-shell-menu-label>{{icon "menu"}}Menu</span><span rst-shell-avatar>{{template "op_profile" .}}</span></summary></details>
-<div rst-shell-tail>
+<details rst-dropdown rst-shell-account name="rst-shell-menu">
+<summary><span rst-shell-avatar>{{template "op_profile" .}}</span><span rst-shell-account-label>{{.Address}}</span><span rst-caret aria-hidden="true">{{icon "chevron-down"}}</span></summary>
+<div rst-dropdown-menu>
 <div rst-shell-who>{{template "op_profile" .}}</div>
-<details rst-dropdown rst-shell-account name="rst-menus">
-<summary>{{.Address}}<span rst-caret aria-hidden="true">{{icon "chevron-down"}}</span></summary>
-<div rst-dropdown-menu><a href="/">Customer console</a><form method="post" action="/auth/signout">
+<a href="/">Customer console</a><hr><form method="post" action="/auth/signout">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button type="submit">Sign out</button>
-</form></div>
-</details>
+</form>
 </div>
+</details>
 </header>
-<div rst-shell-back><a href="{{.Op.Up}}" rel="up">Back</a></div>
 <aside rst-shell-rail>
 <nav rst-shell-nav aria-label="Operator pages">{{range opRail .Op}}
 <a id="nav-{{.Key}}" href="{{.Href}}"{{if eq .Key $.Op.Rail}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
@@ -51,9 +60,9 @@
 <div rst-page>
 {{end}}
 
-{{/* op_profile is the signed-in person as the bar shows them: Rastrillo's
+{{/* op_profile is the signed-in person as the bar shows them: Fiesta's
      empty avatar and the address. */}}
-{{define "op_profile"}}<span rst-person-av="empty placeholder" aria-hidden="true"></span><span rst-person-name>{{.Address}}</span>{{end}}
+{{define "op_profile"}}<span rst-person-av="empty" aria-hidden="true"></span><span rst-person-name>{{.Address}}</span>{{end}}
 
 {{define "op_bottom"}}
 </div>

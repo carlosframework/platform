@@ -73,14 +73,14 @@ func TestEconomicsTabs(t *testing.T) {
 func TestEconomicsAccountsListBar(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedEconomicsGolden(t, fx)
-	// Tiered "hosted", so the fixture prices to "partial" (see
+	// Tiered "hosted", so the fixture prices to "inside" (its only revenue was once request pricing; O1.10) (see
 	// TestEconomicsAccountsPageContent).
 	if err := fx.st.SetAccountTier(OpsAccountID, "hosted"); err != nil {
 		t.Fatal(err)
 	}
 	c := econOperator(t, fx)
 
-	body := econGet(t, fx, c, "/fleet/economics/accounts?period=7d&pos=partial&q=op")
+	body := econGet(t, fx, c, "/fleet/economics/accounts?period=7d&pos=inside&q=op")
 	if n := strings.Count(body, "<div rst-lbar>"); n != 1 {
 		t.Fatalf("%d list bars, want 1:\n%s", n, body)
 	}
@@ -88,19 +88,19 @@ func TestEconomicsAccountsListBar(t *testing.T) {
 	for _, want := range []string{
 		`<form rst-search method="get" action="/fleet/economics/accounts">`,
 		`<input type="search" name="q" value="op" placeholder="Filter accounts" aria-label="Filter accounts">`,
-		`<input type="hidden" name="pos" value="partial">`,
+		`<input type="hidden" name="pos" value="inside">`,
 		`<input type="hidden" name="period" value="7d">`,
 		`<button class="rst-sr-only" type="submit">Filter</button>`,
-		`<summary rst-btn aria-label="Filter by free-tier position: partial">partial 1 `,
+		`<summary rst-btn aria-label="Filter by free-tier position: inside">inside 1 `,
 		`<a href="?period=7d&amp;q=op">All</a>`,
-		`<a href="?period=7d&amp;pos=partial&amp;q=op" aria-current="true">partial 1 `,
+		`<a href="?period=7d&amp;pos=inside&amp;q=op" aria-current="true">inside 1 `,
 	} {
 		if !strings.Contains(bar, want) {
 			t.Errorf("the list bar lacks %s in:\n%s", want, bar)
 		}
 	}
 	// The clear link drops q and keeps the filter and the period.
-	if !strings.Contains(bar, `<a rst-search-clear href="/fleet/economics/accounts?period=7d&amp;pos=partial"`) {
+	if !strings.Contains(bar, `<a rst-search-clear href="/fleet/economics/accounts?period=7d&amp;pos=inside"`) {
 		t.Errorf("the clear link does not keep pos and period:\n%s", bar)
 	}
 	for _, gone := range []string{"Back to the dashboard", `class="listctl"`, "<button>Filter</button>"} {
@@ -115,7 +115,7 @@ func TestEconomicsAccountsListBar(t *testing.T) {
 	for _, want := range []string{
 		`<summary rst-btn aria-label="Filter by free-tier position: All">All `,
 		`<a href="?" aria-current="true">All `,
-		`<a href="?pos=partial">partial 1</a>`,
+		`<a href="?pos=inside">inside 1</a>`,
 	} {
 		if !strings.Contains(bar, want) {
 			t.Errorf("unfiltered: the list bar lacks %s in:\n%s", want, bar)

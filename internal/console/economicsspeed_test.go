@@ -153,7 +153,7 @@ func econReference(t *testing.T, fx *consoleFixture, period string, now time.Tim
 	if err != nil {
 		return econRef{err: err}
 	}
-	if err := fx.srv.foldStorageAndCensus(ctx, st, from, to, sweep.PerAccount); err != nil {
+	if err := fx.srv.foldStorageAndCensus(ctx, st, from, to, sweep); err != nil {
 		return econRef{err: err}
 	}
 	fleet, err := fx.srv.fleetMeters(ctx, st, from, to)

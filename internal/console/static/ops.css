@@ -1,7 +1,9 @@
 /*
  * The console's own styles for the operator pages. Rules here use the co-
- * prefix. Nothing else lives in this file: the design system is the
- * Rastrillo files in rastrillo/, which are never edited here.
+ * prefix, or name a Fiesta component only to place it on these pages.
+ * The design system is the Fiesta 2.1.0 release files in fiesta/2.1.0/,
+ * which are never edited here. (Comments below that say "Rastrillo" mean
+ * the same components: Fiesta is Rastrillo's design system renamed.)
  */
 
 /* A card that holds prose or a form rather than list rows: Rastrillo's
@@ -25,7 +27,6 @@
 [co-cols="people"]   { --rst-cols: minmax(12rem, 2fr) minmax(8rem, 1fr) 7rem 7rem; }
 [co-cols="activity"] { --rst-cols: 6rem minmax(10rem, 1.2fr) 6rem minmax(12rem, 2fr) minmax(7rem, 1fr); }
 [co-cols="boxes"]    { --rst-cols: minmax(8rem, 1fr) 7rem 6rem minmax(9rem, 1.4fr) 8rem; }
-[co-cols="jobs"]     { --rst-cols: minmax(10rem, 1.5fr) 9rem 8rem 7rem 6rem minmax(10rem, 2fr); }
 [co-cols="persons"]  { --rst-cols: minmax(12rem, 2fr) 7rem 7rem 6rem; }
 [co-cols="accounts"] { --rst-cols: minmax(10rem, 2fr) 7rem minmax(6rem, 1fr) 5rem 6rem; }
 [co-cols="feed"]     { --rst-cols: 6rem minmax(10rem, 1.2fr) minmax(7rem, 1fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
@@ -36,16 +37,12 @@
    rst-m-hide hides the rest, at the same 800px). These lists have no
    kebab, so each keeps two cells on two columns and hides the others,
    head row included: one row per line, never a cell wrapped below. The
-   activity lists lead with When at the desktop's fixed width, so "0m ago"
-   and "21h47m ago" rows keep What in one column. The dashboard's latest
-   activity is one row per person, so it keeps Who beside Last active.
+   activity lists keep What (the dashboard's latest activity, one row per
+   person, keeps Who) at the start and move When to the end (below).
    Activity's folded bursts (co-fold) lay out like its rows. */
 @media (max-width: 800px) {
-  [co-cols] > [rst-lrow] { grid-template-columns: minmax(0, 1fr) auto; }
-  [co-cols="activity"] > [rst-lrow],
-  [co-cols="feed"] > [rst-lrow],
-  [co-cols="feed"] > [co-fold] > [rst-lrow],
-  [co-cols="personfeed"] > [rst-lrow] { grid-template-columns: 6rem minmax(0, 1fr); }
+  [co-cols] > [rst-lrow],
+  [co-cols="feed"] > [co-fold] > [rst-lrow] { grid-template-columns: minmax(0, 1fr) auto; }
   [co-cols="people"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="persons"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="accounts"] > [rst-lrow] > :is(:nth-child(2), :nth-child(n+4)),
@@ -53,26 +50,126 @@
   [co-cols="feed"] > [rst-lrow] > :is(:nth-child(2), :nth-child(3), :nth-child(5)),
   [co-cols="feed"] > [co-fold] > [rst-lrow] > :is(:nth-child(2), :nth-child(3), :nth-child(5)),
   [co-cols="personfeed"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
-  [co-cols="personaccts"] > [rst-lrow] > :nth-child(n+3),
-  [co-cols="boxes"] > [rst-lrow] > :nth-child(n+3),
-  [co-cols="jobs"] > [rst-lrow] > :nth-child(n+3) { display: none; }
+  [co-cols="personaccts"] > [rst-lrow] > :nth-child(n+3) { display: none; }
 }
 
-/* The jobs list is six columns, about 56rem with Rastrillo's gaps and
-   padding: wider than the main column beside the 15rem rail on a 1,024 px
-   window. So the card is a size container, and when it is narrower than
-   that (and the window is wider than a phone, whose two-cell rule above
-   applies), each row keeps its five short cells on one line and the note
-   takes a line of its own under them, or none when it is empty. */
-[co-cols="jobs"] { container-type: inline-size; }
+/* Background jobs: seven columns; when the list is narrower than 64rem
+   (and the window is wider than a phone, whose two-cell rule applies) the
+   Note takes its own line under the row, or none when it is empty. On a
+   phone the Note is the name's small line instead (co-phone). */
+[co-cols="jobs"] { --rst-cols: minmax(10rem, 1.5fr) 8rem 7rem 8rem 7.5rem 10.5rem minmax(10rem, 2fr); container-type: inline-size; }
 @media (min-width: 801px) {
-  @container (max-width: 56rem) {
-    [co-cols="jobs"] > [rst-lrow] { grid-template-columns: minmax(8rem, 1fr) 8rem 6.5rem 5.5rem 6.5rem; }
-    [co-cols="jobs"] > [rst-lrow] > :nth-child(6) { grid-column: 1 / -1; }
-    [co-cols="jobs"] > [rst-lrow] > :nth-child(6):empty,
-    [co-cols="jobs"] > [rst-lrow="head"] > :nth-child(6) { display: none; }
+  @container (max-width: 64rem) {
+    [co-cols="jobs"] > [rst-lrow] { grid-template-columns: minmax(8rem, 1fr) 7rem 6.5rem 8rem 7.5rem 10.5rem; }
+    [co-cols="jobs"] > [rst-lrow] > :nth-child(7) { color: var(--rst-text-muted); font-size: var(--rst-fs-sm); grid-column: 1 / -1; margin-block-start: calc(-1 * var(--rst-sp-2)); }
+    [co-cols="jobs"] > [rst-lrow] > :nth-child(7):empty,
+    [co-cols="jobs"] > [rst-lrow~="head"] > :nth-child(7) { display: none; }
   }
 }
+
+/* Fiesta list grids ([co-list]: a role="table" inside an rst-card, rows
+   rst-lrow role="row", the name cell role="rowheader"; Fiesta's
+   examples/list-grid). Desktop columns come from co-cols. Below 800px
+   every row is two columns: the name cell (a.rst-nm or span.rst-nm, and
+   at most one muted <small> line) and one value cell (co-val: one primary
+   value, end-aligned, and at most one muted <small> under it). Every
+   other cell is rst-m-hide; a value shown only on the phone's second line
+   is co-phone. Head cells never wrap. Fiesta's phone grid keeps a 32px
+   kebab column; these lists have no kebab, so the phone grid drops it.
+   The lists above move onto this shape one by one. */
+[co-list] [rst-status] { white-space: nowrap; }
+[co-list] [rst-lrow~="head"] > * { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[co-list] [role="rowheader"] > small { color: var(--rst-text-muted); display: block; font-size: var(--rst-fs-xs); font-weight: 400; }
+[co-list] [role="rowheader"] > small, [co-list] .rst-nm small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[co-list] [role="rowheader"] > .rst-nm { display: block; }
+[co-more] { color: var(--rst-text-muted); font-size: var(--rst-fs-xs); }
+[co-list] [role="rowheader"] > small[co-phone], [co-list] [co-phone] { display: none; }
+[co-list] a[co-ext] { overflow: hidden; text-overflow: ellipsis; }
+
+@media (max-width: 800px) {
+  [co-list] > [rst-lrow] { align-items: start; grid-template-columns: minmax(0, 1fr) auto; }
+  [co-list] > [rst-lrow~="head"] { align-items: center; }
+  [co-list] > [rst-lrow]:not([rst-lrow~="head"]) > [role="rowheader"] { align-content: start; }
+  /* A row with no second line on either side is one line, centred in
+     the row's tap height, so it does not sit at the top of an empty band. */
+  [co-list] > [rst-lrow]:not(:has(> [role="rowheader"] small, > [co-val] small, > [co-val] [rst-meter])) { align-items: center; }
+  [co-list] > [rst-lrow]:not(:has(> [role="rowheader"] small, > [co-val] small, > [co-val] [rst-meter])) > [role="rowheader"] { align-content: center; }
+  [co-list] [role="rowheader"] > small[co-phone], [co-list] [co-phone] { display: block; }
+  /* A name keeps to one line; at the very narrowest it is cut short
+     rather than wrapped, so every row keeps the same two-line shape. */
+  [co-list] [role="rowheader"] > .rst-nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  [co-list] [role="rowheader"] > .rst-nm > small { white-space: nowrap; }
+  [co-list] [co-val] { align-items: flex-end; display: flex; flex-direction: column; font-variant-numeric: tabular-nums; text-align: end; white-space: nowrap; }
+  [co-list] [co-val] > small { color: var(--rst-text-muted); font-size: var(--rst-fs-xs); }
+  [co-list] [co-val] > [rst-meter] { align-self: stretch; display: flex; }
+}
+
+/* The narrowest phones (320 to 360px): names one step smaller, so the
+   longest names stay whole beside their value, and the Sort by tabs one
+   step smaller still, so three stay on one line. */
+@media (max-width: 22.5rem) {
+  [co-list] [role="rowheader"] > .rst-nm { font-size: var(--rst-fs-sm); }
+  [co-dirsort] > [rst-seg-tabs] a { font-size: var(--rst-fs-xs); }
+}
+
+/* The directory (Accounts): seven columns with billing on, six without
+   the Margin. A long owner address is cut with an ellipsis. When the list
+   is narrower than all of them need (the rail beside a narrow window; a
+   phone has its own two-cell rule), Plan and Joined step out and the rest
+   keep their line. The account a link names by its anchor (opAccountHref)
+   is lit, and scrolls in clear of the page's top edge. Each row's Activity
+   link is in the accent, as the other operator lists' links are. */
+[co-cols="dirAccounts"] { --rst-cols: minmax(9rem, 2fr) minmax(9rem, 1.2fr) 5.5rem 8.5rem 6rem 7rem 7rem; container-type: inline-size; }
+[co-cols="dirAccountsNoMargin"] { --rst-cols: minmax(9rem, 2fr) minmax(9rem, 1.2fr) 5.5rem 8.5rem 6rem 7rem; container-type: inline-size; }
+[co-cols^="dirAccounts"] > [rst-lrow] > :nth-child(2) { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (min-width: 801px) {
+  @container (max-width: 60rem) {
+    [co-cols="dirAccounts"] > [rst-lrow] { grid-template-columns: minmax(8rem, 2fr) minmax(8rem, 1.2fr) 8.5rem 7rem 7rem; }
+    [co-cols="dirAccounts"] > [rst-lrow] > :is(:nth-child(3), :nth-child(5)) { display: none; }
+  }
+  @container (max-width: 52rem) {
+    [co-cols="dirAccountsNoMargin"] > [rst-lrow] { grid-template-columns: minmax(8rem, 2fr) minmax(8rem, 1.2fr) 8.5rem 7rem; }
+    [co-cols="dirAccountsNoMargin"] > [rst-lrow] > :is(:nth-child(3), :nth-child(5)) { display: none; }
+  }
+}
+/* The directory (Apps): App, Account, Address, State, Last release, Last
+   deploy. State is wide enough that "Not deployed yet" keeps one line, and
+   "by <who>" under the deploy time keeps one line too. A long address is
+   cut with an ellipsis. When the list is narrower than all six need (the
+   rail beside a narrow window), Last release steps out, as Accounts' Plan
+   and Joined do. */
+[co-cols="dirApps"] { --rst-cols: minmax(6rem, 0.9fr) minmax(7rem, 0.9fr) minmax(11rem, 1.8fr) 9.5rem minmax(7rem, 1fr) minmax(11rem, 1.3fr); container-type: inline-size; }
+[co-cols="dirApps"] small[co-sub] { white-space: nowrap; }
+[co-cols="dirApps"] > [rst-lrow] > :nth-child(3) { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (min-width: 801px) {
+  @container (max-width: 58rem) {
+    [co-cols="dirApps"] > [rst-lrow] { grid-template-columns: minmax(6rem, 1fr) minmax(6rem, 1fr) minmax(8rem, 1.6fr) 9.5rem minmax(10rem, 1.2fr); }
+    [co-cols="dirApps"] > [rst-lrow] > :nth-child(5) { display: none; }
+  }
+}
+/* Links in a directory row's cells (an account, an address, an account's
+   apps) are in the accent, as the other operator lists' links are. */
+[co-cols^="dir"] > [rst-lrow] > [role="cell"] a { color: var(--rst-accent); }
+[co-cols^="dir"] > [rst-lrow]:target { background-color: var(--rst-accent-soft); }
+[co-cols^="dir"] > [rst-lrow] { scroll-margin-block-start: var(--rst-sp-6); }
+[co-cols^="dir"] [role="rowheader"] > small a { color: var(--rst-accent); }
+
+/* Sort by, above a directory list: the label then the tabs on one line;
+   on a phone the label over the tabs, and the tabs share the full width
+   with the 0.25rem step as padding, so three stay on one line at 320px. */
+[co-dirsort] { align-items: center; color: var(--rst-text-muted); display: flex; flex-wrap: wrap; font-size: var(--rst-fs-sm); gap: var(--rst-sp-2); margin-block: var(--rst-sp-3); }
+[co-dirsort] > [rst-seg-tabs] { margin: 0; }
+@media (max-width: 800px) {
+  [co-dirsort] { align-items: flex-start; flex-direction: column; gap: var(--rst-sp-1); }
+  [co-dirsort] > [rst-seg-tabs] { box-sizing: border-box; flex-wrap: nowrap; inline-size: 100%; }
+  [co-dirsort] > [rst-seg-tabs] a { flex: 1 1 auto; padding-inline: var(--rst-sp-1); text-align: center; white-space: nowrap; }
+}
+
+/* Section heads: the button never wraps inside itself; when heading and
+   button do not fit one line (320px), the button moves under the heading
+   at the end, and the heading keeps the whole line. */
+[rst-box-head] { flex-wrap: wrap; row-gap: var(--rst-sp-1); }
+[rst-box-head] > [rst-btn] { margin-inline-start: auto; white-space: nowrap; }
 
 /* A page's view switch under a stats band: the band has no margin of its
    own, so the switch keeps the gap a section head would. */
@@ -111,6 +208,8 @@
 
 /* A quiet note under a table or a band: what today's pages wrote as a
    <p class="small">. */
+[co-jobsline] { margin: 0 0 var(--rst-sp-4); }
+[co-jobsrest] { color: var(--rst-text-muted); }
 [co-note] { color: var(--rst-text-faint); font-size: var(--rst-fs-sm); margin: var(--rst-sp-2) 0 0; }
 
 /* A data table inside a card. The wrapper scrolls sideways on a narrow
@@ -124,6 +223,12 @@
 /* The dashboard's needs-attention list, inside Rastrillo's callout. */
 [co-attention] { margin: 0; padding-inline-start: 1.1rem; }
 [co-attention] li { margin: 0.15rem 0; }
+/* One alert item as stacked lines: its title and when it started, then
+   Affected, Reason, What to do and the links, joined by a middle dot. */
+[co-attention] [co-line] { display: block; }
+[co-attention] [co-note] { margin: 0; white-space: nowrap; }
+[co-attention] [co-line="links"] { margin-block-start: var(--rst-sp-1); }
+[co-attention] [co-line="links"] > * + *::before { color: var(--rst-text-faint); content: "\00b7"; display: inline-block; margin-inline: var(--rst-sp-2); text-decoration: none; }
 
 /* The dashboard's new-people chart: one bar per day, oldest first, each
    bar's height a bucket of 5% (co-h 0 to 20) set by the server, so the
@@ -154,20 +259,59 @@
 [co-h="19"] { block-size: 95%; }
 [co-h="20"] { block-size: 100%; }
 
-/* A data table's low-value columns on a phone: the operator lists above
-   keep two cells a row at 800px and below, and a table drops the columns
-   marked co-m-hide the same way, head included, so what stays fits: such
-   a table also tightens its cells and lets its headings and its first
-   (name) column wrap. A table with no such column scrolls as before. A
-   cell that holds a sentence may wrap (co-wrap) rather than widen its
-   table. */
-@media (max-width: 800px) {
-  [co-table] [co-m-hide] { display: none; }
-  [co-table]:has([co-m-hide]) :is(th, td) { padding-inline: 0.6rem; }
-  [co-table]:has([co-m-hide]) th { white-space: normal; }
-  [co-table]:has([co-m-hide]) td:first-child { overflow-wrap: anywhere; white-space: normal; }
-}
 [co-table] [co-wrap] { white-space: normal; }
+
+/* A data table on a phone (co-phone-rows): below 800px each row is laid
+   out as the operator lists' rows are, two columns, minmax(0, 1fr) auto.
+   The first cell is the name, on one line, cut with an ellipsis; a
+   [co-note] inside it (a box's label, an account's ID) is its muted
+   second line. A name that is not the first cell is co-m-name. The
+   value cell (co-m-val) sits at the end, top-aligned, in
+   tabular figures. One cell may be the name's second line (co-m-sub) and
+   one the value's (co-m-subval); the head row's cells for those columns
+   sit the same way, so each second line keeps its heading. A head cell
+   that says more than its column's name is a co-m-hide span with all of
+   it, for wide screens, beside a co-phone span with the name; the rest is
+   a muted line above the table (p[co-phone], first in the wrapper). A control
+   (a form, a row's buttons) is its own line under the row (co-m-line).
+   Every other cell is co-m-hide. Head cells never wrap: when the two do
+   not fit, each gives up width in turn and is cut with an ellipsis. A
+   table with no co-phone-rows keeps its columns and scrolls in its
+   wrapper. A cell that holds a sentence may wrap (co-wrap) rather than
+   widen its table. */
+.co-table-wrap > p[co-phone], [co-table] th > [co-phone] { display: none; }
+@media (max-width: 800px) {
+  [co-table] th > [co-phone] { display: inline; }
+  .co-table-wrap > p[co-phone] { display: block; margin: 0; padding: 0.68rem 1rem 0; }
+  [co-table] [co-m-hide] { display: none; }
+  [co-phone-rows], [co-phone-rows] > tbody { display: block; }
+  [co-phone-rows] tr { align-items: baseline; border-block-end: 1px solid var(--rst-line); column-gap: var(--rst-sp-4); display: grid; font-variant-numeric: tabular-nums; grid-template-columns: minmax(0, 1fr) auto; padding: 0.68rem 1rem; }
+  [co-phone-rows] tr:last-child { border-block-end: 0; }
+  [co-phone-rows] tr:not(:has(> td)) { align-items: center; grid-template-columns: minmax(0, auto) minmax(0, auto); justify-content: space-between; padding-block: 0.55rem; }
+  [co-phone-rows] tr > :is(th, td) { border: 0; min-inline-size: 0; padding: 0; }
+  [co-phone-rows] tr > :is(:first-child:not([co-m-sub]), [co-m-name]) { grid-column: 1; grid-row: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  [co-phone-rows] tr > :first-child > [co-note] { display: block; font-size: var(--rst-fs-xs); margin: 0; overflow: hidden; text-overflow: ellipsis; }
+  [co-phone-rows] [co-m-val] { align-items: flex-end; display: flex; flex-direction: column; gap: var(--rst-sp-1); grid-column: 2; grid-row: 1; text-align: end; white-space: nowrap; }
+  [co-phone-rows] td[co-m-val] { font-size: var(--rst-fs-sm); }
+  [co-phone-rows] th[co-m-val] { display: block; overflow: hidden; text-overflow: ellipsis; }
+  [co-phone-rows] th[scope="row"] { color: inherit; font-size: inherit; font-weight: 400; letter-spacing: 0; text-transform: none; }
+  [co-phone-rows] td[colspan][co-m-val] { color: var(--rst-text-muted); font-size: var(--rst-fs-xs); }
+  [co-phone-rows] tr:has(> [co-m-sub]):not(:has(> [co-m-subval])) > [co-m-val] { grid-row: 1 / span 2; }
+  [co-phone-rows] [co-m-sub] { font-size: var(--rst-fs-xs); grid-column: 1; grid-row: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  [co-phone-rows] [co-m-subval] { align-items: flex-end; display: flex; flex-direction: column; font-size: var(--rst-fs-xs); grid-column: 2; grid-row: 2; text-align: end; white-space: nowrap; }
+  [co-phone-rows] td:is([co-m-sub], [co-m-subval]) { color: var(--rst-text-muted); }
+  [co-phone-rows] th:is([co-m-sub], [co-m-subval]) { font-size: calc(var(--rst-fs-xs) - 1px); }
+  [co-phone-rows] [co-m-subval] > [rst-meter] { align-self: stretch; }
+  [co-phone-rows] [co-m-val] > [rst-meter] { align-items: stretch; flex-direction: column-reverse; gap: var(--rst-sp-1); text-align: end; }
+  [co-phone-rows] [co-m-val] > [rst-meter] > [rst-meter-bar] { flex: none; }
+  [co-phone-rows] [co-m-line] { align-items: center; display: flex; flex-wrap: wrap; gap: var(--rst-sp-2); grid-column: 1 / -1; margin-block-start: var(--rst-sp-2); }
+  [co-phone-rows] [co-m-line] > [co-tier] { margin: 0; }
+}
+@media (max-width: 22.5rem) {
+  [co-stats] [rst-stats] > [rst-stat~="lead"] > [rst-stat-num] { font-size: var(--rst-fs-lg); }
+  [co-cols]:not([co-list]) > [rst-lrow] > .rst-nm { font-size: var(--rst-fs-sm); }
+  [co-phone-rows] td:is(:first-child:not([co-m-sub]), [co-m-name]) { font-size: var(--rst-fs-sm); }
+}
 
 /* A table too wide for the column at any width (the economics accounts
    list, thirteen columns): tighter cells, and headings that may wrap. */
@@ -177,7 +321,9 @@
 
 /* Stacked parts that would otherwise touch: two table cards in a row, a
    box's readings and its units, and a section after a table. */
-.co-table-wrap + .co-table-wrap, [co-spark-stats] + * { margin-block-start: var(--rst-sp-3); }
+.co-table-wrap + .co-table-wrap { margin-block-start: var(--rst-sp-3); }
+[co-stats]:has(> [co-spark-stats]) { margin-block-end: 0; }
+[co-stats]:has(> [co-spark-stats]) + * { margin-block-start: var(--rst-sp-3); }
 [co-section] { margin-block-start: 1.5rem; }
 
 /* Links in a quiet note: the accent, not the browser's default blue. */
@@ -292,11 +438,60 @@ a[rst-stat]:hover [co-statlink] { text-decoration: underline; }
    restore tests): the customer console's .tile-warn, in this shell's
    warning ink. */
 [rst-stat].tile-warn [rst-stat-num] { color: var(--rst-tone-warning-fg); }
-/* With that tile the Dashboard's band holds six cells: narrower bases
-   keep them on one row at desktop widths instead of leaving the sixth
-   alone on a second. A band without a linked cell is untouched. */
+/* A band with a linked cell (the Dashboard's Business band, whose Paying
+   accounts cell links to Billing): narrower bases keep its four cells on
+   one row at desktop widths instead of leaving the last alone on a second.
+   A band without a linked cell is untouched. */
 [rst-stats]:has(a[rst-stat]) [rst-stat] { flex-basis: 7rem; }
 [rst-stats]:has(a[rst-stat]) [rst-stat~="lead"] { flex-basis: 12rem; }
+
+/* KPI band: Fiesta's stat band, stacked when narrow. Wider than 44rem
+   the band is one row of cells. Narrower (every phone, and a narrow desktop
+   window) each stat is one row: label at the start, figure at the end,
+   and the note or delta as a muted line under the label. No 2 + 1 wrap at
+   any width, and no label wraps. A cell showing Not available yet sits in
+   a display: contents wrapper (co-statna), and a linked cell is an
+   a[rst-stat]; both stack the same way. */
+[co-stats] { container-type: inline-size; margin-block-end: var(--rst-sp-4); }
+/* A band that is a card keeps the gap Fiesta gives a card in the main
+   column (none under a section head), now that co-stats wraps it. */
+[rst-page] > [co-stats]:has(> [rst-card]) { margin-block-start: var(--rst-sp-4); }
+[rst-page] > [rst-box-head] + [co-stats] { margin-block-start: 0; }
+[co-cols="dashmargins"] { --rst-cols: minmax(10rem, 2fr) 6rem 8rem; }
+@container (max-width: 44rem) {
+  [co-stats] > [rst-stats] { display: block; }
+  [co-stats] [rst-stat] { align-items: baseline; border-block-start: 1px solid var(--rst-line); border-inline-start: 0; column-gap: var(--rst-sp-4); display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: var(--rst-sp-3) var(--rst-sp-4); }
+  [co-stats] > [rst-stats] > [rst-stat]:first-child,
+  [co-stats] > [rst-stats] > [co-statna]:first-child > [rst-stat] { border-block-start: 0; }
+  [co-stats] > [rst-stats] > [co-statna]:not(:first-child) > [rst-stat] { border-inline-start: 0; }
+  [co-stats] [rst-stat-label] { grid-column: 1; grid-row: 1; white-space: nowrap; }
+  [co-stats] [rst-stat-num] { font-size: var(--rst-fs-lg); grid-column: 2; grid-row: 1; text-align: end; }
+  [co-stats] [rst-stat~="lead"] [rst-stat-num] { font-size: 1.5rem; }
+  [co-stats] [rst-stat-note] { grid-column: 1; grid-row: 2; }
+  [co-stats] [rst-stat-delta] { font-size: var(--rst-fs-xs); grid-column: 1; grid-row: 2; }
+  [co-stats] [co-statflag] { grid-column: 1; grid-row: 3; justify-self: start; white-space: nowrap; }
+  [co-stats] [co-statlink] { grid-column: 2; grid-row: 2; margin-block-start: 0; text-align: end; }
+  /* Not available yet is a word, not a figure: small, with its reason
+     across the whole row under it, and the link and flag below that. */
+  [co-stats] [co-statna] [rst-stat-num] { font-size: var(--rst-fs-sm); }
+  /* A label longer than its row leaves beside the figure is cut with an
+     ellipsis rather than run under it; beside Not available yet (at
+     320px) the label wraps instead, so it still reads in full. */
+  [co-stats] [rst-stat-label] { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
+  [co-stats] [co-statna] [rst-stat-label] { white-space: normal; }
+  [co-stats] [co-statna] [rst-stat-note] { grid-column: 1 / -1; }
+  [co-stats] [co-statna] [co-statflag] { grid-row: 4; }
+  [co-stats] [co-statna] [co-statlink] { grid-row: 3; }
+  /* A cell with a delta and a note, or two notes (Billing, Economics):
+     each its own line under the label. Economics' pool reads as a
+     sentence, so it takes the line under the label across the row; a
+     metric's sparkline sits under its label. */
+  [co-stats] :is([rst-stat-delta], [rst-stat-note]) ~ [rst-stat-note] { grid-row: 3; }
+  [co-stats] [rst-stat-delta] ~ [rst-stat-note] ~ [co-statflag] { grid-row: 4; }
+  [co-stats] [rst-stat] [rst-stat-num][co-pool] { font-size: var(--rst-fs-base); grid-column: 1 / -1; grid-row: 2; text-align: start; }
+  [co-stats] [rst-stat]:has([co-pool]) [rst-stat-note] { grid-row: 3; }
+  [co-stats] [co-spark] { grid-column: 1; grid-row: 2; margin-block-start: var(--rst-sp-1); }
+}
 
 /* Earned this month beside the funnel; one above the other on a phone.
    The ARR chart has up to 90 bars, so they sit closer. */
@@ -311,7 +506,7 @@ a[rst-stat]:hover [co-statlink] { text-decoration: underline; }
 
 @media (max-width: 800px) {
   [co-billtwo] { grid-template-columns: minmax(0, 1fr); }
-  [co-cols="billfunnel"] > [rst-lrow] { grid-template-columns: 8.5rem minmax(0, 1fr); }
+  [co-cols="billfunnel"] > [rst-lrow] { grid-template-columns: minmax(0, 10rem) minmax(0, 1fr); }
   [co-cols="billpaying"] > [rst-lrow] > :is(:nth-child(2), :nth-child(n+4)),
   [co-cols="billmonths"] > [rst-lrow] > :is(:nth-child(n+2):nth-child(-n+6), :nth-child(n+8)),
   [co-cols="billpayments"] > [rst-lrow] > :is(:nth-child(1), :nth-child(3), :nth-child(5)),
@@ -327,3 +522,42 @@ a[rst-stat]:hover [co-statlink] { text-decoration: underline; }
 [co-billsync] [co-note] { margin: 0; }
 [co-billsync] progress { inline-size: 12rem; }
 [co-billsync] [hidden] { display: none; }
+
+/* Model vs. bill (Task 6): a two-column list grid, not a data table. The
+   two values that are words ("Not measured", "... thousand, not priced")
+   are the name's small line on a phone; Backhaul's note is the one small
+   line allowed to wrap. */
+[co-cols="model"] { --rst-cols: minmax(12rem, 1fr) minmax(6rem, auto); }
+[co-list] .rst-nm small[co-wrap] { white-space: normal; }
+[co-cols="model"] .rst-nm { font-weight: 400; }
+[co-cols="model"] > [co-total] { border-block-start: 1px solid var(--rst-line-strong); }
+[co-cols="model"] > [co-total] .rst-nm, [co-cols="model"] > [co-total] [co-num] { font-weight: 650; }
+@media (max-width: 800px) {
+  [co-cols="model"] > [rst-lrow]:not([rst-lrow~="head"]) { font-size: var(--rst-fs-sm); }
+}
+
+/* Every list's phone head and name (Task 10b): a head row's cells never
+   wrap; when the two shown do not fit side by side each gives up width in
+   turn and is cut with an ellipsis, the second at the end. A row's name
+   keeps to one line, cut with an ellipsis, so rows stay one height. The
+   activity lists put What (on the dashboard, Who) at the start and When
+   at the end. */
+@media (max-width: 800px) {
+  [co-cols] > [rst-lrow~="head"] { grid-template-columns: minmax(0, auto) minmax(0, auto); justify-content: space-between; }
+  [co-cols] > [rst-lrow~="head"] > * { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  [co-cols] > [rst-lrow~="head"] > * + * { text-align: end; }
+  [co-cols]:not([co-list]) > [rst-lrow]:not([rst-lrow~="head"]) > :first-child { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  :is([co-cols="activity"], [co-cols="feed"], [co-cols="personfeed"]) > [rst-lrow] > :first-child,
+  [co-cols="feed"] > [co-fold] > [rst-lrow] > :first-child { order: 1; text-align: end; white-space: nowrap; }
+  :is([co-cols="activity"], [co-cols="feed"], [co-cols="personfeed"]) > [rst-lrow~="head"] > * + * { text-align: start; }
+  /* The webhook signing key wraps inside its card. */
+  [co-pad] > pre { overflow-wrap: anywhere; white-space: pre-wrap; }
+  /* A form's fields in a row of forms (Alerts' add a connector) keep
+     inside their card at 320px. */
+  [co-actions] > form, [co-actions] label { max-inline-size: 100%; min-inline-size: 0; }
+  /* Notes that name a header or a setting (Alerts, Economics) break the
+     long word instead of pushing the page sideways at 320px, and Legal's
+     logo picker keeps inside its card. */
+  [rst-page] :is(p, dd) { overflow-wrap: break-word; }
+  [co-pad] input[type="file"] { max-inline-size: 100%; }
+}

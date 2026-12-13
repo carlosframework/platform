@@ -15,8 +15,9 @@ import (
 	"testing"
 )
 
-// rastrilloVersion is static/rastrillo/VERSION: the tag and commit the design
-// system files were copied from, and one line per file.
+// rastrilloVersion is static/rastrillo/VERSION, or static/fiesta/2.1.0/VERSION
+// in the same format: the tag and commit the design system files were copied
+// from, and one line per file.
 type rastrilloVersion struct {
 	Tag, Commit string
 	Files       []rastrilloFile
@@ -58,9 +59,11 @@ func parseRastrilloVersion(r io.Reader) (rastrilloVersion, error) {
 	return v, nil
 }
 
-func readRastrilloVersion(t *testing.T) rastrilloVersion {
+// readVendorVersion parses the VERSION file of a directory of copied design
+// system files under static/ (static/rastrillo, static/fiesta/2.1.0).
+func readVendorVersion(t *testing.T, dir string) rastrilloVersion {
 	t.Helper()
-	f, err := staticFS.Open("static/rastrillo/VERSION")
+	f, err := staticFS.Open(dir + "/VERSION")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,11 +91,27 @@ func TestParseRastrilloVersionRejectsJunk(t *testing.T) {
 // TestRastrilloCopiesMatchVersion pins the copies to VERSION: change one byte
 // of any file and this fails. Not acceptance: it reads the embedded files.
 func TestRastrilloCopiesMatchVersion(t *testing.T) {
-	v := readRastrilloVersion(t)
-	if v.Tag != "v0.30.2" {
-		t.Errorf("tag = %q, want v0.30.2", v.Tag)
+	assertVendorCopiesMatchVersion(t, "static/rastrillo", "v0.30.2")
+}
+
+// TestFiestaCopiesMatchVersion holds the operator shell's Fiesta files to
+// their VERSION the same way.
+func TestFiestaCopiesMatchVersion(t *testing.T) {
+	v := assertVendorCopiesMatchVersion(t, "static/fiesta/2.1.0", "v2.1.0")
+	if v.Commit != "e0cd659909c3d4031e852b5311a50c8c4c81b78a" {
+		t.Errorf("commit = %q, want v2.1.0's e0cd659", v.Commit)
 	}
-	entries, err := staticFS.ReadDir("static/rastrillo")
+}
+
+// assertVendorCopiesMatchVersion checks dir's VERSION names tag, lists
+// exactly the files beside it, and gives each one's SHA-256.
+func assertVendorCopiesMatchVersion(t *testing.T, dir, tag string) rastrilloVersion {
+	t.Helper()
+	v := readVendorVersion(t, dir)
+	if v.Tag != tag {
+		t.Errorf("%s: tag = %q, want %s", dir, v.Tag, tag)
+	}
+	entries, err := staticFS.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +123,7 @@ func TestRastrilloCopiesMatchVersion(t *testing.T) {
 	}
 	for _, f := range v.Files {
 		listed = append(listed, f.Name)
-		b, err := staticFS.ReadFile("static/rastrillo/" + f.Name)
+		b, err := staticFS.ReadFile(dir + "/" + f.Name)
 		if err != nil {
 			t.Errorf("%s: %v", f.Name, err)
 			continue
@@ -117,18 +136,30 @@ func TestRastrilloCopiesMatchVersion(t *testing.T) {
 	sort.Strings(onDisk)
 	sort.Strings(listed)
 	if strings.Join(onDisk, " ") != strings.Join(listed, " ") {
-		t.Errorf("files in static/rastrillo (%v) differ from the VERSION list (%v)", onDisk, listed)
+		t.Errorf("files in %s (%v) differ from the VERSION list (%v)", dir, onDisk, listed)
 	}
+	return v
 }
 
 // TestRastrilloCopiesMatchTheTag compares each copy with the Rastrillo
 // repository at the tag. It needs a checkout, so RASTRILLO_REPO names one.
 func TestRastrilloCopiesMatchTheTag(t *testing.T) {
-	repo := os.Getenv("RASTRILLO_REPO")
+	assertVendorCopiesMatchTheTag(t, "RASTRILLO_REPO", "static/rastrillo")
+}
+
+// TestFiestaCopiesMatchTheTag does the same for the Fiesta files, against
+// the checkout FIESTA_REPO names.
+func TestFiestaCopiesMatchTheTag(t *testing.T) {
+	assertVendorCopiesMatchTheTag(t, "FIESTA_REPO", "static/fiesta/2.1.0")
+}
+
+func assertVendorCopiesMatchTheTag(t *testing.T, env, dir string) {
+	t.Helper()
+	repo := os.Getenv(env)
 	if repo == "" {
-		t.Skip("RASTRILLO_REPO is not set")
+		t.Skip(env + " is not set")
 	}
-	v := readRastrilloVersion(t)
+	v := readVendorVersion(t, dir)
 	git := func(args ...string) []byte {
 		t.Helper()
 		out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).Output()
@@ -142,7 +173,7 @@ func TestRastrilloCopiesMatchTheTag(t *testing.T) {
 	}
 	for _, f := range v.Files {
 		want := git("show", v.Tag+":"+f.Source)
-		got, err := staticFS.ReadFile("static/rastrillo/" + f.Name)
+		got, err := staticFS.ReadFile(dir + "/" + f.Name)
 		if err != nil {
 			t.Errorf("%s: %v", f.Name, err)
 			continue

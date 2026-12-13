@@ -35,6 +35,8 @@
 {{/* meter: a capacity bar beside its text. The text is what a reader gets;
      the bar is decoration over it, hence aria-hidden. */}}
 {{define "op_meter"}}{{$p := .Percent}}{{if lt $p 0}}{{$p = 0}}{{end}}{{if gt $p 100}}{{$p = 100}}{{end}}<span rst-meter><meter rst-meter-bar value="{{$p}}" min="0" max="100" aria-hidden="true"></meter><span rst-meter-num{{with .NumClass}} class="{{.}}"{{end}}>{{.Text}}</span></span>{{end}}
+{{/* op_meter for a phone's second line: shown only below 800px (co-phone). */}}
+{{define "op_meter_phone"}}{{$p := .Percent}}{{if lt $p 0}}{{$p = 0}}{{end}}{{if gt $p 100}}{{$p = 100}}{{end}}<span rst-meter co-phone><meter rst-meter-bar value="{{$p}}" min="0" max="100" aria-hidden="true"></meter><span rst-meter-num{{with .NumClass}} class="{{.}}"{{end}}>{{.Text}}</span></span>{{end}}
 
 {{/* seg-tabs: a segmented control of server-rendered links. */}}
 {{define "op_seg_tabs"}}<nav rst-seg-tabs aria-label="{{.Label}}">{{range .Items}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}</nav>{{end}}
@@ -90,16 +92,20 @@
 </nav>{{end}}
 
 {{/* jobs: the background jobs table (data []opJobRow), one row per
-     configured job: its label, status pill, when its last run finished
-     (the exact time as the title), its S3 requests since the console
-     started and per finished run (jobs.go), and the first line of its
-     last error. */}}
-{{define "op_jobs"}}<div rst-box-head id="jobs"><h2>Background jobs</h2></div>
-<div rst-card co-cols="jobs">
-  <div rst-lrow="head"><span>Job</span><span>Status</span><span>Last ran</span><span>S3 requests</span><span>Average S3 requests</span><span>Note</span></div>
+     configured job, a Fiesta list grid (the phone rule: ops.css). Desktop:
+     label, status pill, when its last run finished, when it last checked
+     (the exact time as the title on both), its S3 requests since the
+     console started and per finished run (jobs.go), and the first line of
+     its note. On a phone: the label with the note under it, and the status
+     with the last check under it. */}}
+{{define "op_jobs"}}<div rst-box-head id="jobs"><h2 id="jobs-h">Background jobs</h2></div>
+<div rst-card>
+<div role="table" aria-labelledby="jobs-h" co-list co-cols="jobs">
+  <div rst-lrow="head" role="row"><span role="columnheader">Job</span><span role="columnheader" co-val>Status</span><span class="rst-m-hide" role="columnheader">Last ran</span><span class="rst-m-hide" role="columnheader">Last checked</span><span class="rst-m-hide" role="columnheader" co-num>S3 requests</span><span class="rst-m-hide" role="columnheader" co-num>Average S3 requests</span><span class="rst-m-hide" role="columnheader">Note</span></div>
   {{- range .}}
-  <div rst-lrow><span>{{.Label}}</span><span>{{template "op_status" .Status}}</span>{{if .LastRan.IsZero}}<span>{{ago .LastRan}}</span>{{else}}<span title="{{fmtTime .LastRan}}">{{ago .LastRan}}</span>{{end}}<span>{{.S3}}</span><span>{{.S3PerRun}}</span><span>{{.Note}}</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">{{.Label}}{{with .Note}}<small co-phone>{{.}}</small>{{end}}</span></span><span role="cell" co-val>{{template "op_status" .Status}}<small co-phone{{if not .LastChecked.IsZero}} title="{{fmtTime .LastChecked}}"{{end}}>{{ago .LastChecked}}</small></span>{{if .LastRan.IsZero}}<span class="rst-m-hide" role="cell">{{ago .LastRan}}</span>{{else}}<span class="rst-m-hide" role="cell" title="{{fmtTime .LastRan}}">{{ago .LastRan}}</span>{{end}}{{if .LastChecked.IsZero}}<span class="rst-m-hide" role="cell">{{ago .LastChecked}}</span>{{else}}<span class="rst-m-hide" role="cell" title="{{fmtTime .LastChecked}}">{{ago .LastChecked}}</span>{{end}}<span class="rst-m-hide" role="cell" co-num>{{.S3}}</span><span class="rst-m-hide" role="cell" co-num>{{.S3PerRun}}</span><span class="rst-m-hide" role="cell">{{.Note}}</span></div>
   {{- end}}
+</div>
 </div>{{end}}
 
 {{/* An audit row's actor (a string): a link to their person page when

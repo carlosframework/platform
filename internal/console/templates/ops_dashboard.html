@@ -5,7 +5,7 @@
      word computed in Go arrives in .Dash. */}}
 {{define "ops_dashboard"}}{{template "op_top" .}}
 {{template "op_page_header" (opHeader .Title (printf "Who uses %s, what they do, and whether everything is running." .Brand))}}
-{{with .Dash}}
+{{with .Dash}}{{$d := .}}
 <div rst-callout rst-tone="{{.Tone}}">
   <span rst-callout-ic aria-hidden="true">{{icon .Icon}}</span>
   <div rst-callout-body>
@@ -13,18 +13,58 @@
     {{- if .Attention}}
     <ul co-attention>
       {{- range .Attention}}
-      <li>{{.Lead}}{{with .Code}}<code>{{.}}</code>{{end}}{{.Tail}}{{if .Href}} <a href="{{.Href}}">{{.Link}}</a>{{end}}</li>
+      {{- if .Alert}}{{with .Alert}}
+      <li><strong>{{.Title}}</strong> <span co-note>{{.Since}}</span>
+        {{- if .Affected}}
+        <span co-line>{{$d.AlertMembersLabel}}: {{range $i, $r := .Affected}}{{if $i}}, {{end}}{{if $r.Href}}<a href="{{$r.Href}}">{{$r.Label}}</a>{{else}}{{$r.Label}}{{end}}{{end}}{{with .More}} {{.}}{{end}}</span>
+        {{- end}}
+        {{- with .Reason}}
+        <span co-line>{{.}}</span>
+        {{- end}}
+        {{- with .WhatToDo}}
+        <span co-line>{{$d.WhatToDoLabel}}: {{.}}</span>
+        {{- end}}
+        <span co-line="links"><a href="{{.IncidentHref}}">{{$d.IncidentLabel}}</a>{{with .BackupsHref}}<a href="{{.}}">{{$d.BackupsLabel}}</a>{{end}}</span>
+      </li>
+      {{- end}}{{else}}
+      <li>{{.Lead}}{{with .Code}}<code>{{.}}</code>{{end}}{{.Tail}}{{if .Href}} <a href="{{.Href}}">{{.Link}}</a>{{end}}</li>{{end}}
       {{- end}}
     </ul>
     {{- end}}
   </div>
 </div>
 {{$na := .NotAvailable}}{{with .Stats}}
+<div co-stats>
 <div rst-stats rst-card>
   {{- range .}}
   {{if eq .Value $na}}<div co-statna>{{template "op_stat" .}}</div>{{else}}{{template "op_stat" .}}{{end}}
   {{- end}}
 </div>
+</div>
+{{end}}
+{{with .Business}}
+<div rst-box-head><h2>{{.Heading}}</h2></div>
+{{if .TestMode}}{{template "op_bill_testmode"}}{{end}}
+<div co-stats>
+<div rst-stats>
+  {{- range .Stats}}
+  {{if eq .Value $na}}<div co-statna>{{template "op_stat" .}}</div>{{else}}{{template "op_stat" .}}{{end}}
+  {{- end}}
+</div>
+</div>
+{{if .MarginsHead}}<div rst-box-head><h2 id="dash-margins-h">{{.MarginsHead}}</h2>{{if .Margins}}<a rst-btn="ghost" href="{{.MarginsHref}}">{{.MarginsLink}}</a>{{end}}</div>{{end}}
+{{if .Margins}}
+<div rst-card>
+<div role="table" aria-labelledby="dash-margins-h" co-list co-cols="dashmargins">
+  <div rst-lrow="head" role="row"><span role="columnheader">{{.ColAccount}}</span><span role="columnheader" co-num>{{.ColMargin}}</span><span class="rst-m-hide" role="columnheader" co-num>{{.ColEarns}}</span></div>
+  {{- range .Margins}}
+  <div rst-lrow role="row"><span role="rowheader"><a class="rst-nm" href="{{.Href}}">{{.Name}}</a></span><span role="cell" co-num>{{.Margin}}</span><span class="rst-m-hide" role="cell" co-num>{{.Earns}}</span></div>
+  {{- end}}
+</div>
+</div>
+{{with .Note}}<p co-note>{{.}}</p>{{end}}
+{{else if .MarginsWhy}}{{template "op_empty" (opEmpty "" .MarginsWhy)}}
+{{else if .MarginsEmpty}}{{template "op_empty" (opEmpty "" .MarginsEmpty)}}{{end}}
 {{end}}
 <div rst-box-head><h2>New people, last 30 days</h2></div>
 <div rst-card>
@@ -58,13 +98,14 @@
 <div rst-card co-cols="activity">
   <div rst-lrow="head">{{range .ActorsHead}}<span>{{.}}</span>{{end}}</div>
   {{- range .Actors}}
-  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}<span>{{.ActionsText}}</span>{{template "op_what" .Latest}}{{if .Apps}}<span>{{.Apps}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}<span>{{.ActionsText}}</span>{{template "op_what" .Latest}}{{if .RecentApp}}<span><a href="{{.AppHref}}">{{.RecentApp}}</a>{{.MoreText}}{{if .Open}} <a href="{{.Open}}" target="_blank" rel="noopener" co-ext aria-label="{{.OpenLabel}}">{{.OpenText}}</a>{{end}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
   {{- end}}
 </div>
 {{else}}{{template "op_empty" (opEmpty "" "Nothing has happened yet.")}}{{end}}
 {{end}}
 {{template "ops_dashboard_boxes" .Dash}}
-{{template "op_jobs" .Dash.Jobs}}
+{{if .Dash.JobsLine}}<div rst-box-head><h2>Background jobs</h2><a rst-btn="ghost" href="/fleet/boxes#jobs">{{.Dash.JobsLink}}</a></div>
+<p co-jobsline>{{if .Dash.JobsFailed}}{{template "op_status" (opPill .Dash.JobsFailed "negative")}}{{with .Dash.JobsRest}}<span co-jobsrest>{{.}}</span>{{end}}{{else}}{{template "op_status" (opPill .Dash.JobsLine "neutral")}}{{end}}</p>{{end}}
 {{template "op_bottom" .}}{{end}}
 
 {{/* The dashboard's Boxes section (data *dashView): one row per box, its
@@ -74,10 +115,13 @@
 {{define "ops_dashboard_boxes"}}<div rst-box-head><h2>Boxes</h2><a rst-btn="ghost" href="/fleet/boxes">All boxes</a></div>
 {{if .HostsUnread}}{{template "op_empty" (opEmpty "" .HostsUnread)}}{{end}}
 {{if .Boxes}}
-<div rst-card co-cols="boxes">
-  <div rst-lrow="head"><span>Box</span><span>Status</span><span>Region</span><span>Load</span><span>Last report</span></div>
+<div rst-card>
+<div role="table" aria-label="Boxes" co-list co-cols="boxes">
+  <div rst-lrow="head" role="row"><span role="columnheader">Box</span><span role="columnheader" co-val>Status</span><span class="rst-m-hide" role="columnheader">Region</span><span class="rst-m-hide" role="columnheader">Memory used</span><span class="rst-m-hide" role="columnheader">Last report</span></div>
   {{- range .Boxes}}
-  <div rst-lrow><a class="rst-nm" href="/fleet/boxes#box-{{.Label}}">{{.Label}}</a><span>{{template "op_status" .Status}}</span>{{if eq .Region .Unknown}}<span class="rst-cell-mut">{{.Region}}</span>{{else}}<span>{{.Region}}</span>{{end}}{{with .Meter}}{{template "op_meter" .}}{{else}}<span class="rst-cell-mut">{{.Unknown}}</span>{{end}}{{if .LastSeen.IsZero}}<span class="rst-cell-mut">{{.Unknown}}</span>{{else}}<span class="rst-cell-mut" title="{{fmtTime .LastSeen}}">{{ago .LastSeen}}</span>{{end}}</div>
+  <div rst-lrow role="row"><span role="rowheader"><a class="rst-nm" href="/fleet/boxes#box-{{.Label}}">{{.Label}}<small co-phone>{{.Region}}</small></a></span><span role="cell" co-val>{{template "op_status" .Status}}{{with .Meter}}{{template "op_meter_phone" .}}{{else}}<small co-phone>{{.Unknown}}</small>{{end}}</span>{{if eq .Region .Unknown}}<span class="rst-m-hide rst-cell-mut" role="cell">{{.Region}}</span>{{else}}<span class="rst-m-hide" role="cell">{{.Region}}</span>{{end}}{{with .Meter}}<span class="rst-m-hide" role="cell">{{template "op_meter" .}}</span>{{else}}<span class="rst-m-hide rst-cell-mut" role="cell">{{.Unknown}}</span>{{end}}{{if .LastSeen.IsZero}}<span class="rst-m-hide rst-cell-mut" role="cell">{{.Unknown}}</span>{{else}}<span class="rst-m-hide rst-cell-mut" role="cell" title="{{fmtTime .LastSeen}}">{{ago .LastSeen}}</span>{{end}}</div>
   {{- end}}
 </div>
+</div>
 {{else if not .HostsUnread}}{{template "op_empty" (opEmpty "" "No box has published a reading yet.")}}{{end}}{{end}}
+

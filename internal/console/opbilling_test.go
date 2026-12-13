@@ -278,7 +278,7 @@ func TestBuildOpBillingView(t *testing.T) {
 		t.Fatalf("paying list: %+v, %d rows", v.PayingList, len(v.Paying))
 	}
 	p := v.Paying[0]
-	if p.Status.Label != billCopyStatusPaid || p.Href != "/fleet/activity?account=acca" || p.Plan != "Personal" ||
+	if p.Status.Label != billCopyStatusPaid || p.Href != opAccountHref("acca") || p.Plan != "Personal" ||
 		p.Since != "paying since 7 Nov 2026" || p.Renews != "7 Nov 2027" {
 		t.Errorf("paying row = %+v", p)
 	}
@@ -627,8 +627,8 @@ func TestOverviewCapsAtFive(t *testing.T) {
 	for _, r := range v.Paying {
 		got = append(got, r.Href)
 	}
-	want := []string{"/fleet/activity?account=acc8", "/fleet/activity?account=acc7", "/fleet/activity?account=acc6",
-		"/fleet/activity?account=acc5", "/fleet/activity?account=acc4"}
+	want := []string{opAccountHref("acc8"), opAccountHref("acc7"), opAccountHref("acc6"),
+		opAccountHref("acc5"), opAccountHref("acc4")}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("paying rows = %q, want %q", got, want)
 	}
@@ -680,7 +680,7 @@ func TestOverviewRowsAreLinks(t *testing.T) {
 	for _, g := range []string{"free", "sponsored", "house", "ours"} {
 		want = append(want, "/fleet/billing/accounts?tab="+g)
 	}
-	want = append(want, "/fleet/activity?account=accf")
+	want = append(want, opAccountHref("accf"))
 	if v.Recent[0].Href != "" || v.Recent[0].Account != billCopyStatusUnmatched ||
 		v.Recent[1].Href != "" || v.Recent[1].Account != billCopyDeletedAccount || v.Recent[1].Status.Label != billCopyStatusRefunded {
 		t.Errorf("unmatched and deleted rows: %+v, %+v", v.Recent[0], v.Recent[1])
@@ -702,6 +702,13 @@ func TestOverviewRowsAreLinks(t *testing.T) {
 func overviewFixture(t *testing.T) (*consoleFixture, *Account) {
 	t.Helper()
 	fx := newConsoleFixture(t)
+	return fx, seedOverview(t, fx)
+}
+
+// seedOverview makes fx overviewFixture's world and returns its paying
+// account.
+func seedOverview(t *testing.T, fx *consoleFixture) *Account {
+	t.Helper()
 	enableBilling(t, fx.srv)
 	fx.srv.opNow = func() time.Time { return overviewNow }
 	if err := fx.st.PutEURRates(fxrate.Rates{Day: "2026-11-06", PerEUR: map[string]float64{"usd": 1.12}}, overviewNow.Add(-time.Hour)); err != nil {
@@ -728,7 +735,7 @@ func overviewFixture(t *testing.T) (*consoleFixture, *Account) {
 	charge.Amount, charge.Tax, charge.Settled, charge.SettledTax, charge.Fee = 2400, 0, 2400, 0, 100
 	charge.At = time.Date(2026, 9, 20, 0, 0, 0, 0, time.UTC)
 	recordPayment(t, fx.st, charge)
-	return fx, acct
+	return acct
 }
 
 func TestOverviewAfterMidnightFailure(t *testing.T) {
@@ -977,7 +984,7 @@ func TestBillingAccountsTabsAndCounts(t *testing.T) {
 		t.Errorf("rate note %q", v.RateNote)
 	}
 	r := v.Rows[0]
-	if r.Href != "/fleet/activity?account=acc13" || r.Joined != "1 Sep 2026" || r.Plan != "Free" ||
+	if r.Href != opAccountHref("acc13") || r.Joined != "1 Sep 2026" || r.Plan != "Free" ||
 		r.Earns.Text != "€10.00" || r.Costs.Text != "€0.00" || r.Margin.Text != "€10.00" || r.Costs.Native != "" {
 		t.Errorf("first row = %+v", r)
 	}
@@ -1215,7 +1222,7 @@ func TestBillingAccountsServed(t *testing.T) {
 		t.Fatalf("page = %d", status)
 	}
 	for _, s := range []string{
-		`<a class="rst-nm" href="/fleet/activity?account=` + acct.Sqid + `">`, "<span co-num>€2.00</span>",
+		`<a class="rst-nm" href="` + opAccountHref(acct.Sqid) + `">`, "<span co-num>€2.00</span>",
 		billCopyFunnelPaying + " 1", fmt.Sprintf(billCopyAccountsMonthNote, "October"),
 	} {
 		if !strings.Contains(body, s) {
@@ -1436,7 +1443,7 @@ func TestPaymentsUnmatchedAndDeleted(t *testing.T) {
 	deleted.AccountID = 99
 	rows := []paymentRow{live, unmatched, deleted}
 	v := paymentsBuild(rows, len(rows), overviewGood(), "", "", 1)
-	if r := v.Rows[0]; r.Href != "/fleet/activity?account=acca" || r.Account != "acca-shop" || r.Status.Label != billCopyStatusPaid {
+	if r := v.Rows[0]; r.Href != opAccountHref("acca") || r.Account != "acca-shop" || r.Status.Label != billCopyStatusPaid {
 		t.Errorf("live row %+v", r)
 	}
 	if r := v.Rows[1]; r.Href != "" || r.Account != billCopyStatusUnmatched || r.What != billCopyWhatOnceOff {
@@ -1446,7 +1453,7 @@ func TestPaymentsUnmatchedAndDeleted(t *testing.T) {
 		t.Errorf("deleted row %+v", r)
 	}
 	body := renderPayments(t, v)
-	if got := overviewRowLinks(body); !reflect.DeepEqual(got, []string{"/fleet/activity?account=acca"}) {
+	if got := overviewRowLinks(body); !reflect.DeepEqual(got, []string{opAccountHref("acca")}) {
 		t.Errorf("row links %q, want only the live account's", got)
 	}
 	if n := strings.Count(body, "<div rst-lrow>"); n != 2 {
@@ -1626,7 +1633,7 @@ func TestBillingPaymentsFilters(t *testing.T) {
 	}
 	// The overview's month rows land on that month.
 	_, _, body := get(t, c, fx.ts.URL+"/fleet/billing/payments?month=2026-09")
-	if !strings.Contains(body, `href="/fleet/activity?account=`+acct.Sqid+`"`) || !strings.Contains(body, "September 2026") ||
+	if !strings.Contains(body, `href="`+opAccountHref(acct.Sqid)+`"`) || !strings.Contains(body, "September 2026") ||
 		!strings.Contains(body, "<span co-num>€24.00</span>") || !strings.Contains(body, "<span co-num>€23.00</span>") {
 		t.Errorf("September: no row of the account's, or no €24.00 charged and €23.00 net")
 	}
@@ -1645,5 +1652,41 @@ func TestBillingPaymentsServedPages(t *testing.T) {
 		if n := strings.Count(body, "<div rst-lrow co-rowlink>"); n != 3 || !strings.Contains(body, "Page 2 of 2") {
 			t.Errorf("page %s: %d rows, want the last 3 of 53 on page 2 of 2", page, n)
 		}
+	}
+}
+
+// TestBillingAccountsSayStorageRequestsUnmeasured: the costs on the Accounts
+// page leave out storage requests, and the page says so (costs.note.s3).
+func TestBillingAccountsSayStorageRequestsUnmeasured(t *testing.T) {
+	fx, _ := overviewFixture(t)
+	c := signInOperator(t, fx)
+	status, _, body := get(t, c, fx.ts.URL+"/fleet/billing/accounts")
+	if status != 200 {
+		t.Fatalf("/fleet/billing/accounts = %d", status)
+	}
+	if !strings.Contains(body, html.EscapeString(costsNoteS3)) {
+		t.Errorf("the page does not carry %q:\n%s", costsNoteS3, body)
+	}
+}
+
+// TestOpBillingTilesMRRUnchanged: the Billing overview's MRR tile, built
+// by opBillingMRR since the Dashboard shares it, reads as it always did
+// for overviewFixture (a twelfth of €24.00 a year), on the page and in the
+// view, with its note.
+func TestOpBillingTilesMRRUnchanged(t *testing.T) {
+	fx, _ := overviewFixture(t)
+	const mrr = "€2.00"
+	in, err := fx.srv.opBillingInputs(context.Background(), overviewNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tile := buildOpBillingView(in).Tiles[1]
+	if tile.Label != billCopyTileMRR || tile.Value != mrr || tile.Note != billCopyMRRNote {
+		t.Errorf("MRR tile = %+v, want %s with the note %q", tile, mrr, billCopyMRRNote)
+	}
+	status, _, body := get(t, signInOperator(t, fx), fx.ts.URL+"/fleet/billing")
+	want := "<span rst-stat-label>" + billCopyTileMRR + "</span><span rst-stat-num>" + mrr + "</span>"
+	if status != http.StatusOK || !strings.Contains(body, want) {
+		t.Errorf("/fleet/billing = %d, lacks %s", status, want)
 	}
 }

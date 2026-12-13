@@ -187,9 +187,11 @@ route GET /auth/email/link
 route GET /auth/signin
 route GET /auth/stepup/callback
 route GET /fleet
+route GET /fleet/accounts
 route GET /fleet/activity
 route GET /fleet/alerts
 route GET /fleet/alerts/history
+route GET /fleet/apps
 route GET /fleet/backups
 route GET /fleet/boxes
 route GET /fleet/economics

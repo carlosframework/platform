@@ -40,11 +40,15 @@ func (s *Server) StartLifetimeRecoveryPass(ctx context.Context) {
 // lifetimeRecoveryIteration is one pass as a unit: skipped unless admitted on.
 // It reports whether the pass ran.
 func (s *Server) lifetimeRecoveryIteration(ctx context.Context) bool {
-	return s.lifetimesIteration(ctx, "lifetime recovery", true, true, func(ctx context.Context) {
+	ran, off := s.lifetimesIterationWhy(ctx, "lifetime recovery", true, true, func(ctx context.Context) {
 		if err := s.jobs.Run(ctx, "StartLifetimeRecoveryPass", s.recoverLifetimes); err != nil {
 			log.Printf("console: lifetime recovery pass: %v", err)
 		}
 	})
+	if off {
+		s.jobs.Skipped("StartLifetimeRecoveryPass", JobSkipWaiting, jobNoteLifetimesOff)
+	}
+	return ran
 }
 
 // recoverLifetimes is one pass: the retirements of every kind (those

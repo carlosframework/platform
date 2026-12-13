@@ -2789,3 +2789,35 @@ func TestRecoveryRemovesThePreviousOwnersStaleRecord(t *testing.T) {
 		})
 	}
 }
+
+// With lifetimes off, the recovery and migration passes are Waiting, not
+// Not run yet, and the operator's jobs table says so (O1.4).
+func TestLifetimeRecoveryWaitingIsRecorded(t *testing.T) {
+	l := newLifetimesFx(t)
+	l.fx.srv.cfg.LifetimesMigrate = true
+	if l.fx.srv.lifetimeRecoveryIteration(context.Background()) {
+		t.Fatal("recovery ran with the cutover off")
+	}
+	if ran, _ := l.fx.srv.incarnationMigrationPass(context.Background()); ran {
+		t.Fatal("migration ran with the cutover off")
+	}
+	for _, name := range []string{"StartLifetimeRecoveryPass", "StartIncarnationMigrationPass"} {
+		st, ok := jobStatusOf(l.fx.srv, name)
+		if !ok || st.Skip != JobSkipWaiting || st.SkipNote != jobNoteLifetimesOff {
+			t.Fatalf("%s = %+v (present %v), want Waiting with its note", name, st, ok)
+		}
+	}
+	c := signInOperator(t, l.fx)
+	status, _, body := get(t, c, l.fx.ts.URL+"/fleet/boxes")
+	if status != 200 {
+		t.Fatalf("/fleet/boxes = %d", status)
+	}
+	jobs := body[strings.Index(body, `id="jobs"`):]
+	for _, name := range []string{"StartLifetimeRecoveryPass", "StartIncarnationMigrationPass"} {
+		row := jobs[strings.Index(jobs, ">"+jobLabels[name]+"<"):]
+		row = row[:strings.Index(row, "</div>")]
+		if !strings.Contains(row, ">"+jobWordWaiting+"</span>") || !strings.Contains(row, jobNoteLifetimesOff) {
+			t.Errorf("%s row lacks Waiting and its note: %s", name, row)
+		}
+	}
+}

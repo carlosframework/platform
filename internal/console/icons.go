@@ -104,7 +104,10 @@ const (
 		`<path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/>` +
 		`<path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/></svg>`
 
-	// The operator pages' narrow-screen rail toggle (Lucide: menu).
+	// The operator bar's way back on a phone, an icon link named "Back"
+	// (Lucide: chevron-left).
+	iconChevronLeft template.HTML = iconOpen + `<path d="m15 18-6-6 6-6"/></svg>`
+	// The Logs row's mark on the customer console's index (Lucide: menu).
 	iconMenu template.HTML = iconOpen + `<path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h16"/></svg>`
 
 	// The profile menu's button (Lucide: user-round).
@@ -198,6 +201,7 @@ var icons = map[string]template.HTML{
 
 	"external-link":  iconExternalLink,
 	"chevron-down":   iconChevronDown,
+	"chevron-left":   iconChevronLeft,
 	"check":          iconCheck,
 	"plus":           iconPlus,
 	"star":           iconStar,

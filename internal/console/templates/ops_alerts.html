@@ -12,18 +12,18 @@
 <p co-note>{{alertText "conn.help"}}</p>
 {{if .Connectors}}
 <div rst-card class="co-table-wrap">
-<table co-table>
+<table co-table co-phone-rows>
   <tr>
-    <th>{{alertText "conn.col.name"}}</th><th>{{alertText "conn.col.kind"}}</th>
-    <th>{{alertText "conn.col.target"}}</th><th>{{alertText "conn.col.status"}}</th><th></th>
+    <th>{{alertText "conn.col.name"}}</th><th co-m-hide>{{alertText "conn.col.kind"}}</th>
+    <th co-m-hide>{{alertText "conn.col.target"}}</th><th co-m-val>{{alertText "conn.col.status"}}</th><th co-m-hide></th>
   </tr>
   {{range .Connectors}}
   <tr id="connector-{{.ID}}">
     <td>{{.Name}}{{with .Owner}} <span co-note>{{.}}</span>{{end}}</td>
-    <td>{{.Kind}}</td>
-    <td>{{emptyOrDash .Target}}</td>
-    <td>{{template "op_status" (opPill .Status .Tone)}}</td>
-    <td><div co-actions>
+    <td co-m-hide>{{.Kind}}</td>
+    <td co-m-hide>{{emptyOrDash .Target}}</td>
+    <td co-m-val>{{template "op_status" (opPill .Status .Tone)}}</td>
+    <td co-m-line><div co-actions>
       <form method="post" action="/fleet/alerts/connectors/{{.ID}}/test">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <button rst-btn type="submit">{{alertText "conn.btn.test"}}</button>

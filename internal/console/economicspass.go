@@ -342,14 +342,30 @@ type usageSweep struct {
 	// defaults to false for it, matching the honesty rule: a caller must
 	// show "unmetered", never a zero that reads as "confirmed no egress".
 	EgressMetered map[string]bool
-	// ReadFailures counts the metrics and edge day objects in [from, to]
-	// that exist but could not be used: a Get that failed with anything
-	// but os.ErrNotExist (an over-cap object included), or a body that
-	// does not parse. An absent object is not a failure. A day can be
+	// ReadFailures counts the metrics, edge and storage day objects in
+	// [from, to] that exist but could not be used: a Get that failed with
+	// anything but os.ErrNotExist (an over-cap object included), or a body
+	// that does not parse. An absent object is not a failure. A day can be
 	// covered by one box's good object while another box's failed, so
 	// CoveredDays alone cannot say a sweep read everything; a sweep with
 	// ReadFailures above 0 is not a complete read.
 	ReadFailures int
+	// badStorage is the storage days counted in ReadFailures: each is read
+	// twice (sweepUsage, then foldStorageAndCensus) and counted once.
+	badStorage map[string]bool
+}
+
+// storageFailed counts date's storage day as a read failure, once. err is
+// its read or its parse; nil and a missing object count nothing.
+func (u *usageSweep) storageFailed(date string, err error) {
+	if err == nil || errors.Is(err, os.ErrNotExist) || u.badStorage[date] {
+		return
+	}
+	if u.badStorage == nil {
+		u.badStorage = map[string]bool{}
+	}
+	u.badStorage[date] = true
+	u.ReadFailures++
 }
 
 // sweepUsage reads every UTC day in [from, to] (both truncated to midnight,
@@ -555,12 +571,16 @@ func (s *Server) sweepUsage(ctx context.Context, st release.Store, from, to time
 		// makes the day covered, exactly as before this sweep existed — but
 		// its bytes are not accumulated: that needs statementsPass's
 		// ValidAccount guard and pass-scoped dedup logging. Missing = skip,
-		// uncovered by storage (metrics/edge may still have covered it).
-		if raw, _, gerr := st.Get(ctx, usage.StorageDayKey(date)); gerr == nil {
+		// uncovered by storage (metrics/edge may still have covered it); any
+		// other failure is counted.
+		raw, _, serr := st.Get(ctx, usage.StorageDayKey(date))
+		if serr == nil {
 			var sd usage.StorageDay
-			if jerr := json.Unmarshal(raw, &sd); jerr == nil {
-				covered = true
-			}
+			serr = json.Unmarshal(raw, &sd)
+		}
+		sweep.storageFailed(date, serr)
+		if serr == nil {
+			covered = true
 		}
 
 		if covered {
@@ -574,9 +594,9 @@ func (s *Server) sweepUsage(ctx context.Context, st release.Store, from, to time
 
 // foldStorageAndCensus reads each UTC day's storage and census objects in
 // [from, to] (both truncated to midnight, inclusive) and folds their meters
-// into dst (account -> meter -> value) — MeterStorageGBMonth and
-// MeterAppMonths, the two families sweepUsage deliberately leaves out (see
-// its doc comment). Shared by statementsPass and buildEconomicsView
+// into sweep.PerAccount — MeterStorageGBMonth and MeterAppMonths, the two
+// families sweepUsage deliberately leaves out (see its doc comment). A
+// storage day it cannot read or parse counts in sweep.ReadFailures. Shared by statementsPass and buildEconomicsView
 // (economicsview.go) so the two never disagree about a period's storage/
 // app-existence numbers — the bug this fixes: the view path used to call
 // sweepUsage alone and never see these meters at all.
@@ -596,12 +616,12 @@ func (s *Server) sweepUsage(ctx context.Context, st release.Store, from, to time
 // per key for this ONE CALL — matching the pre-split pass-scoped behaviour,
 // since each of statementsPass and buildEconomicsView calls this exactly
 // once per invocation. Its reads go through st, as sweepUsage's do.
-func (s *Server) foldStorageAndCensus(ctx context.Context, st release.Store, from, to time.Time, dst map[string]map[string]float64) error {
+func (s *Server) foldStorageAndCensus(ctx context.Context, st release.Store, from, to time.Time, sweep *usageSweep) error {
 	touch := func(acct string) map[string]float64 {
-		mm := dst[acct]
+		mm := sweep.PerAccount[acct]
 		if mm == nil {
 			mm = map[string]float64{}
-			dst[acct] = mm
+			sweep.PerAccount[acct] = mm
 		}
 		return mm
 	}
@@ -614,9 +634,12 @@ func (s *Server) foldStorageAndCensus(ctx context.Context, st release.Store, fro
 		y, mo, _ := d.Date()
 		daysInMonth := time.Date(y, mo+1, 0, 0, 0, 0, 0, time.UTC).Day()
 
-		if raw, _, gerr := st.Get(ctx, usage.StorageDayKey(date)); gerr == nil {
+		raw, _, gerr := st.Get(ctx, usage.StorageDayKey(date))
+		sweep.storageFailed(date, gerr)
+		if gerr == nil {
 			var sd usage.StorageDay
 			if jerr := json.Unmarshal(raw, &sd); jerr != nil {
+				sweep.storageFailed(date, jerr)
 				log.Printf("console: fold storage/census: parse %s: %v", usage.StorageDayKey(date), jerr)
 				jobFailed(ctx, fmt.Errorf("fold storage/census: parse %s: %w", usage.StorageDayKey(date), jerr))
 			} else {
@@ -968,7 +991,7 @@ func (s *Server) statementsPass(ctx context.Context, now time.Time) error {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
 	meters := sweep.PerAccount // account -> meter -> value; folded into below
-	if err := s.foldStorageAndCensus(ctx, st, monthStart, nowUTC, meters); err != nil {
+	if err := s.foldStorageAndCensus(ctx, st, monthStart, nowUTC, sweep); err != nil {
 		return fmt.Errorf("console: statements pass: %w", err)
 	}
 	fleetMM, err := s.fleetMeters(ctx, st, monthStart, nowUTC)

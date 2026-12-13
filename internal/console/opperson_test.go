@@ -132,8 +132,8 @@ func TestPersonPageShowsThePerson(t *testing.T) {
 	if !strings.Contains(accounts, "<span>Account</span><span>Role</span><span>Plan</span><span>Apps</span>") {
 		t.Errorf("accounts head:\n%s", accounts)
 	}
-	shopRow := fmt.Sprintf(`<a class="rst-nm" href="/fleet/activity?account=%s">shop</a><span>owner</span>`, w.shop.Sqid)
-	notesRow := fmt.Sprintf(`<a class="rst-nm" href="/fleet/activity?account=%s">notes</a><span>member</span>`, w.notes.Sqid)
+	shopRow := fmt.Sprintf(`<a class="rst-nm" href="%s">shop</a><span>owner</span>`, opAccountHref(w.shop.Sqid))
+	notesRow := fmt.Sprintf(`<a class="rst-nm" href="%s">notes</a><span>member</span>`, opAccountHref(w.notes.Sqid))
 	si, ni := strings.Index(accounts, shopRow), strings.Index(accounts, notesRow)
 	if si < 0 || ni < 0 || si > ni {
 		t.Errorf("accounts are not shop (owner) then notes (member), in the order ann joined them:\n%s", accounts)
@@ -288,7 +288,7 @@ func TestActivityFiltersByPerson(t *testing.T) {
 	}
 
 	// With a kind: her deploy only. The kind's links keep the person, and
-	// an account link in a row keeps both.
+	// an account link in a row goes to the account's row on Accounts.
 	body = peopleGet(t, fx, w.c, "/fleet/activity?who=ann@example.com&kind=deploys")
 	if got := feedWhats(feedRows(t, body)); len(got) != 1 || got[0] != "Made v2 live" {
 		t.Errorf("ann's deploys = %q, want [Made v2 live]", got)
@@ -296,8 +296,8 @@ func TestActivityFiltersByPerson(t *testing.T) {
 	if !strings.Contains(body, "kind=signins&amp;who=ann%40example.com") {
 		t.Error("the kind dropdown drops the person")
 	}
-	if !strings.Contains(body, fmt.Sprintf("account=%s&amp;kind=deploys&amp;who=ann%%40example.com", w.shop.Sqid)) {
-		t.Error("a row's account link drops the person")
+	if !strings.Contains(body, `href="`+opAccountHref(w.shop.Sqid)+`">shop</a>`) {
+		t.Error("a row's account link does not go to the account's row")
 	}
 	// Account and person together: both lines, each clearing only itself.
 	body = peopleGet(t, fx, w.c, fmt.Sprintf("/fleet/activity?who=ann@example.com&account=%s", w.notes.Sqid))
@@ -336,8 +336,8 @@ func TestPersonLookupPrefersTheExactAddress(t *testing.T) {
 	if err := fx.st.RecordActivity(w.notes.ID, "notes", legacy, Activity{Action: "rename", Detail: "Renamed by the legacy row"}, w.now); err != nil {
 		t.Fatal(err)
 	}
-	shopLink := fmt.Sprintf(`href="/fleet/activity?account=%s">shop</a>`, w.shop.Sqid)
-	notesLink := fmt.Sprintf(`href="/fleet/activity?account=%s">notes</a>`, w.notes.Sqid)
+	shopLink := fmt.Sprintf(`href="%s">shop</a>`, opAccountHref(w.shop.Sqid))
+	notesLink := fmt.Sprintf(`href="%s">notes</a>`, opAccountHref(w.notes.Sqid))
 	for _, c := range []struct {
 		path, h1, has, hasNot, did, didNot string
 	}{
@@ -360,5 +360,23 @@ func TestPersonLookupPrefersTheExactAddress(t *testing.T) {
 	// The People list's link for the legacy row carries its own case.
 	if !strings.Contains(peopleGet(t, fx, w.c, "/fleet/people"), `<a class="rst-nm" href="/fleet/people/Ann@example.com">Ann@example.com</a>`) {
 		t.Error("People does not link the legacy row by its stored address")
+	}
+}
+
+// TestPersonPageLinksAccountRows: a person's accounts list and feed rows
+// link each account to its row on Accounts, never into /a/.
+func TestPersonPageLinksAccountRows(t *testing.T) {
+	fx := newConsoleFixture(t)
+	w := seedOperatorWorld(t, fx)
+	body := personGet(t, fx, w.c, "ann@example.com")
+	want := `href="` + opAccountHref(w.shop.Sqid) + `">shop</a>`
+	if !strings.Contains(personSection(t, body, "Accounts"), want) {
+		t.Errorf("the accounts list has no %s", want)
+	}
+	if !strings.Contains(personSection(t, body, "Latest activity"), want) {
+		t.Errorf("the feed rows have no %s", want)
+	}
+	if strings.Contains(body, `href="/a/`) {
+		t.Error("the page links into /a/")
 	}
 }

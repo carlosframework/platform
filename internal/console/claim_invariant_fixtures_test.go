@@ -1105,6 +1105,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /fleet/index":                claimRead("operator section index; reads nothing remote"),
 	"route GET /fleet/metrics":              claimRead("operator box metrics"),
 	"route GET /fleet/people":               claimRead("operator people and accounts list; SQLite only"),
+	"route GET /fleet/accounts":             claimRead("operator accounts list; SQLite and the billing sync's memory; writes nothing"),
+	"route GET /fleet/apps":                 claimRead("operator apps list; SQLite and config only; writes nothing"),
 	"route GET /fleet/people/{address}":     claimRead("operator person page; SQLite only, writes nothing"),
 	"route GET /fleet/protection":           claimRead("operator protection page: the edge days of every fleet and the root boxes, read from the bucket; writes nothing"),
 	"route GET /fleet/protection/data":      claimRead("the operator protection page as JSON; writes nothing"),

@@ -430,13 +430,21 @@ func (s *Server) serveAdmitted(w http.ResponseWriter, r *http.Request) {
 // for a pass that writes), skipped when refused or when it needs on and was
 // admitted otherwise, and ended when it returns. It reports whether run ran.
 func (s *Server) lifetimesIteration(ctx context.Context, name string, mutating, onlyOn bool, run func(context.Context)) bool {
+	ran, _ := s.lifetimesIterationWhy(ctx, name, mutating, onlyOn, run)
+	return ran
+}
+
+// lifetimesIterationWhy is lifetimesIteration that also says why it did not
+// run: off is true only when the unit was admitted and the mode is not on.
+// A refused admission (draining, starting) is neither.
+func (s *Server) lifetimesIterationWhy(ctx context.Context, name string, mutating, onlyOn bool, run func(context.Context)) (ran, off bool) {
 	u, ok, _ := s.lifetimesAdmit(ctx, mutating)
 	if !ok {
-		return false
+		return false, false
 	}
 	defer u.done()
 	if onlyOn && u.mode != cutoverOn {
-		return false
+		return false, true
 	}
 	// The unit rides in the context as a request's does, so the work an
 	// iteration reaches dispatches by it (lifetimesUnit).
@@ -445,7 +453,7 @@ func (s *Server) lifetimesIteration(ctx context.Context, name string, mutating, 
 		lifetimesIterationHook(name, rctx, u)
 	}
 	run(rctx)
-	return true
+	return true, false
 }
 
 // lifetimesWorker runs iterate now and then every interval until ctx is done.

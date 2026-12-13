@@ -8,10 +8,12 @@
 {{template "op_billing_sync" .}}
 {{with .OpBilling}}{{$w := .W}}
 {{with .RateLine}}<p co-note>{{.}}</p>{{end}}
+<div co-stats>
 <div rst-stats rst-card co-billstats>
   {{- range .Tiles}}
   {{if eq .Value $w.NotAvailable}}<div co-statna>{{template "op_stat" .}}</div>{{else}}{{template "op_stat" .}}{{end}}
   {{- end}}
+</div>
 </div>
 
 <div rst-box-head><h2>{{$w.ARRChart}}</h2></div>
@@ -136,8 +138,13 @@
      on a console on Stripe's test mode, the line saying so. Its data is a
      billing view (.Header, .TestMode). */}}
 {{define "op_billing_head"}}{{template "op_page_header" .Header}}
-{{if .TestMode}}<div rst-callout rst-tone="info"><span rst-callout-ic aria-hidden="true">{{icon "info"}}</span><div rst-callout-body><p>{{opBillingTestMode}}</p></div></div>
+{{if .TestMode}}{{template "op_bill_testmode"}}
 {{end}}{{end}}
+
+{{/* op_bill_testmode is the line a page with Stripe figures shows on
+     Stripe's test mode: the billing pages, Accounts and the dashboard's
+     Business section. */}}
+{{define "op_bill_testmode"}}<div rst-callout rst-tone="info"><span rst-callout-ic aria-hidden="true">{{icon "info"}}</span><div rst-callout-body><p>{{opBillingTestMode}}</p></div></div>{{end}}
 
 {{/* op_bill_fig is one money cell: the figure (with its amounts in their
      own currencies under it when it converted any), or Not available yet with
@@ -159,7 +166,7 @@
      page and Sync now work as they are. */}}
 {{define "op_billing_sync"}}{{with .BillingSync}}<div co-billsync data-billing-sync data-gen="{{.Gen}}"{{if .Auto}} data-auto{{end}}{{if .Syncing}} data-syncing{{end}}>
   <div co-billsync-run{{if not .Syncing}} hidden{{end}}>
-    <span class="rst-spin" aria-hidden="true"></span>
+    <span rst-spin aria-hidden="true"></span>
     <p co-note role="status" data-billing-sync-label>{{.Label}}</p>
     <progress data-billing-sync-bar max="{{if .Total}}{{.Total}}{{else}}1{{end}}" value="{{.Done}}" aria-label="{{.BarLabel}}"{{if not .Total}} hidden{{end}}></progress>
   </div>
@@ -167,7 +174,7 @@
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     {{with .Back}}<input type="hidden" name="back" value="{{.}}">{{end}}
     <p co-note>{{.Synced}}</p>
-    <button type="submit" class="rst-btn rst-btn--ghost rst-btn--sm" data-busy>{{.Button}}</button>
+    <button rst-btn="ghost sm" type="submit" data-busy>{{.Button}}</button>
   </form>{{end}}
 </div>
 <script>

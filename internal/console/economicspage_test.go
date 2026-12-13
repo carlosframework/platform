@@ -367,7 +367,7 @@ func TestEconomicsAccountsOperatorOnly(t *testing.T) {
 // account row from LoadEconomics, joined with its own meters: seeds the
 // same golden fixture as TestEconomicsPageContent (one box, one route, 2GB
 // egress over 4000 requests for fixtureAcct — DefaultScenario's free tier
-// fully covers that egress, so PriceAccount marks the row "partial", per
+// fully covers that egress, so PriceAccount marks the row "inside" (egress is free; since O1.10 requests earn nothing, so no revenue), per
 // PriceAccount's own clipped rule: any one meter benefiting from the free
 // tier is enough, independent of the others). Asserts the account name, its
 // egress-GB meter cell (2.00, exactly the seeded 2e9 bytes), and the
@@ -399,7 +399,7 @@ func TestEconomicsAccountsPageContent(t *testing.T) {
 	for _, want := range []string{
 		fixtureAcct,
 		">2.00<", // the egress-GB meter cell (2e9 bytes seeded)
-		`<span rst-status rst-tone="neutral">partial</span>`, // the free-tier pill, this fixture's position
+		`<span rst-status rst-tone="warning">inside</span>`, // the free-tier pill, this fixture's position
 		`id="econ-data"`,
 	} {
 		if !strings.Contains(body, want) {
@@ -560,7 +560,11 @@ func TestEconomicsAccountsPageShowsAccountName(t *testing.T) {
 			t.Fatalf("%s unterminated row for %q in:\n%s", path, fixtureAcct, body)
 		}
 		fixtureRow := body[fixtureRowStart : fixtureRowStart+fixtureRowEnd]
-		if !strings.Contains(fixtureRow, "ops <span co-note>"+fixtureAcct+"</span>") {
+		name := "ops"
+		if path == "/fleet/economics/accounts" {
+			name = `<a href="` + opAccountHref(fixtureAcct) + `">ops</a>`
+		}
+		if !strings.Contains(fixtureRow, name+" <span co-note>"+fixtureAcct+"</span>") {
 			t.Fatalf("%s: known-name row missing NAME %q as primary text with the sqid muted+small beside it:\n%s", path, "ops", fixtureRow)
 		}
 
@@ -575,6 +579,9 @@ func TestEconomicsAccountsPageShowsAccountName(t *testing.T) {
 		ghostRow := body[ghostRowStart : ghostRowStart+ghostRowEnd]
 		if !strings.Contains(ghostRow, ">"+ghostAcct+"<") {
 			t.Fatalf("%s: ghost row missing the bare sqid %q:\n%s", path, ghostAcct, ghostRow)
+		}
+		if strings.Contains(ghostRow, "<a ") {
+			t.Fatalf("%s: ghost row (no console name) must stay plain text:\n%s", path, ghostRow)
 		}
 		if strings.Contains(ghostRow, `<span co-note>`) {
 			t.Fatalf("%s: ghost row (no console name) must not render a muted-sqid span:\n%s", path, ghostRow)
@@ -993,9 +1000,16 @@ func TestEconomicsPageShowsBillBasis(t *testing.T) {
 			if status != 200 {
 				t.Fatalf("/fleet/economics = %d, want 200:\n%s", status, body)
 			}
-			heading := "Bill service (" + month + ", " + economics.SourceCostExplorer + ") " + tc.label + "</th>"
+			// The head holds the column's name and, above a phone's width,
+			// what the bill is; a phone reads that on its own line above
+			// the head, whose cells must not be cut.
+			what := "(" + month + ", " + economics.SourceCostExplorer + ") " + tc.label
+			heading := "<th><span co-m-hide>Bill service " + what + "</span><span co-phone>Bill service</span></th>"
 			if !strings.Contains(body, heading) {
 				t.Fatalf("bill heading missing %q in:\n%s", heading, body)
+			}
+			if line := "<p co-note co-phone>" + what + "</p>\n<table"; !strings.Contains(body, line) {
+				t.Fatalf("the phone's line %q is not above the bill table:\n%s", line, body)
 			}
 			if tc.hint != "" {
 				note := "<p co-note>" + tc.hint + "</p>"
@@ -1013,5 +1027,18 @@ func TestEconomicsPageShowsBillBasis(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestEconomicsAccountsLinkNamedAccounts: a named account's name on the
+// Economics accounts page links to its row on Accounts; an unnamed one
+// stays plain.
+func TestEconomicsAccountsLinkNamedAccounts(t *testing.T) {
+	named := econAccountRow{Account: "acct1", Name: "ops"}
+	if got := named.AccountPath(); got != opAccountHref("acct1") {
+		t.Errorf("named AccountPath = %q, want %q", got, opAccountHref("acct1"))
+	}
+	if got := (econAccountRow{Account: "ghost"}).AccountPath(); got != "" {
+		t.Errorf("unnamed AccountPath = %q, want empty", got)
 	}
 }

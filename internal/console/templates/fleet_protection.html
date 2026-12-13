@@ -17,15 +17,15 @@
 {{else}}<p>No protection counts yet. Counting starts once the servers take the release that adds it, and only while protection is on.</p>{{end}}
 {{if .Unread}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>These fleets' counts could not be read and are left out: {{.Unread}}.</p></div></div>{{end}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th scope="col">Account</th><th scope="col">App</th><th scope="col">Caught</th><th scope="col">Blocked</th><th scope="col">Share</th></tr>
+<table co-table co-phone-rows>
+  <tr><th scope="col" co-m-sub>Account</th><th scope="col" co-m-name>App</th><th scope="col" co-m-val>Caught</th><th scope="col" co-m-subval>Blocked</th><th scope="col" co-m-hide>Share</th></tr>
   {{range .Rows}}
   <tr>
-    <td>{{.Account}}</td>
-    <td>{{.App}}</td>
-    <td>{{count .Caught}}</td>
-    <td>{{count .Block}}</td>
-    <td>{{.Share}}</td>
+    <td co-m-sub>{{.Account}}</td>
+    <td co-m-name>{{.App}}</td>
+    <td co-m-val>{{count .Caught}}</td>
+    <td co-m-subval>{{count .Block}}</td>
+    <td co-m-hide>{{.Share}}</td>
   </tr>
   {{end}}
 </table>
@@ -33,24 +33,24 @@
 {{if .Caught}}
 <div rst-box-head><h2 id="pt-days">Day by day</h2></div>
 <div rst-card class="co-table-wrap">
-<table co-table aria-labelledby="pt-days">
-  <tr><th scope="col"></th><th scope="col">blocked</th><th scope="col">recorded</th></tr>
+<table co-table co-phone-rows aria-labelledby="pt-days">
+  <tr><th scope="col"></th><th scope="col" co-m-val>blocked</th><th scope="col" co-m-subval>recorded</th></tr>
   {{range .DayRows}}
   <tr>
     <th scope="row">{{.Date}}</th>
-    <td>{{count .Block}}</td>
-    <td>{{count .Watch}}</td>
+    <td co-m-val>{{count .Block}}</td>
+    <td co-m-subval>{{count .Watch}}</td>
   </tr>
   {{end}}
 </table>
 </div>
 <div rst-box-head><h2 id="pt-groups">What they were after</h2></div>
 <div rst-card class="co-table-wrap">
-<table co-table aria-labelledby="pt-groups">
+<table co-table co-phone-rows aria-labelledby="pt-groups">
   {{range .Groups}}
   <tr>
     <th scope="row">{{.Label}}</th>
-    <td>{{count .Value}}</td>
+    <td co-m-val>{{count .Value}}</td>
   </tr>
   {{end}}
 </table>

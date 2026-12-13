@@ -22,13 +22,13 @@
   <div rst-lrow="head"><span>When</span><span>Who</span><span>Account</span><span>What</span><span>App</span></div>
   {{- range .Entries}}
   {{- if .Folded}}
-  <details co-fold><summary rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span co-clip>{{.FoldText}}<span rst-caret aria-hidden="true">{{icon "chevron-down"}}</span></span>{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</summary>
+  <details co-fold><summary rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{.AccountPath}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span co-clip>{{.FoldText}}<span rst-caret aria-hidden="true">{{icon "chevron-down"}}</span></span>{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</summary>
   {{- range .Rows}}
-  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{.AccountPath}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
   {{- end}}
   </details>
   {{- else}}
-  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{.AccountPath}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
   {{- end}}
   {{- end}}
   {{- else}}

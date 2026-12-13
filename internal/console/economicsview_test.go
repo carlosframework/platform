@@ -256,7 +256,7 @@ func TestLoadEconomicsTierRevenueAndPool(t *testing.T) {
 	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
 		V: 1, Box: "box1", Date: date,
 		Hours: map[string]map[string]usage.EdgeRow{"09": {
-			"a.bab.oncarlos.test": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+			"a.bab.oncarlos.test": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 20e9}, // past the 10 GB free egress: requests earn nothing since O1.10, so egress carries the revenue
 			"b.example.com":       {Account: poolAcct, App: "poolapp", Requests: 1000, BytesOut: 1e9},
 		}},
 	})

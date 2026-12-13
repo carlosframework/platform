@@ -79,7 +79,20 @@ func activityParsePromote(r FeedRow) (build, channel string, ok bool) {
 	if r.Action != "promote" {
 		return "", "", false
 	}
-	rest, ok := strings.CutPrefix(r.Detail, "promoted ")
+	build, channel, ok = parsePromoteDetail(r.Detail)
+	if !ok || r.Detail != "promoted "+build+" to "+channel+" "+activityPromoteSource {
+		return "", "", false
+	}
+	return build, channel, true
+}
+
+// parsePromoteDetail reads a promote's stored detail, "promoted <build> to
+// <channel>", alone or followed by one parenthesised note after a space
+// (the CLI's "(cli)", a proposal's "(proposed by ...)"). The build holds no
+// white space; the channel is up to the first space. ok only for that
+// shape.
+func parsePromoteDetail(detail string) (build, channel string, ok bool) {
+	rest, ok := strings.CutPrefix(detail, "promoted ")
 	if !ok {
 		return "", "", false
 	}
@@ -87,8 +100,8 @@ func activityParsePromote(r FeedRow) (build, channel string, ok bool) {
 	if !ok || build == "" || strings.ContainsAny(build, " \t\n") {
 		return "", "", false
 	}
-	channel, marker, ok := strings.Cut(rest, " ")
-	if !ok || channel == "" || marker != activityPromoteSource {
+	channel, note, hasNote := strings.Cut(rest, " ")
+	if channel == "" || (hasNote && (len(note) < 2 || note[0] != '(' || note[len(note)-1] != ')')) {
 		return "", "", false
 	}
 	return build, channel, true
@@ -203,10 +216,34 @@ type dashActor struct {
 	At      time.Time
 	Actions int
 	Latest  activityRow
-	// Apps is the most recent app's name, with how many other apps they
-	// touched; "" when no row of theirs names an app.
-	Apps string
+	// RecentSqid and RecentApp name the most recent app they touched ("" when
+	// no row of theirs names an app); More is how many others.
+	RecentSqid, RecentApp string
+	More                  int
+	// Open is the recent app's public address, "" when it is not deployed.
+	Open string
 }
+
+// recent is the most recent app they touched.
+func (a dashActor) recent() AppRef { return AppRef{Sqid: a.RecentSqid, App: a.RecentApp} }
+
+// AppHref is the recent app's row on Apps.
+func (a dashActor) AppHref() string { return opAppHref(a.RecentSqid, a.RecentApp) }
+
+// MoreText is the count of other apps, after the app's name: " and 2 more";
+// "" when there are none.
+func (a dashActor) MoreText() string {
+	if a.More == 0 {
+		return ""
+	}
+	return fmt.Sprintf(activityAppsMore, "", a.More)
+}
+
+// OpenLabel is the Open link's accessible name.
+func (a dashActor) OpenLabel() string { return fmt.Sprintf(dashActivityOpenLabel, a.RecentApp) }
+
+// OpenText is the Open link's text.
+func (dashActor) OpenText() string { return dashActivityOpen }
 
 // ActionsText is the Actions cell.
 func (a dashActor) ActionsText() string {
@@ -237,22 +274,17 @@ func dashActors(rows []FeedRow, limit int) []dashActor {
 		a := dashActor{Address: who, At: mine[0].At, Actions: len(mine), Latest: mergeShipPromote(mine)[0]}
 		type appKey struct{ acct, app string }
 		seen := map[appKey]bool{}
-		var recent string
 		for _, r := range mine {
 			if r.App == "" {
 				continue
 			}
-			k := appKey{r.AccountSqid, r.App}
 			if len(seen) == 0 {
-				recent = r.App
+				a.RecentSqid, a.RecentApp = r.AccountSqid, r.App
 			}
-			seen[k] = true
+			seen[appKey{r.AccountSqid, r.App}] = true
 		}
-		switch {
-		case len(seen) == 1:
-			a.Apps = recent
-		case len(seen) > 1:
-			a.Apps = fmt.Sprintf(activityAppsMore, recent, len(seen)-1)
+		if len(seen) > 1 {
+			a.More = len(seen) - 1
 		}
 		out = append(out, a)
 	}

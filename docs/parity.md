@@ -475,6 +475,8 @@ Discussion #1645.
 | push-pause | push | `push pause`<br>`push resume` |  | Operator only: pause and resume need a platform operator. |
 | inference-operator | inference | `inference credit`<br>`inference credit wait`<br>`inference alias set`<br>`inference price set`<br>`inference authority recover` |  | Operator only: a system operator (CARLOS_SYSTEM_OPERATORS) credits accounts, sets aliases and prices, and recovers after a console restore. |
 | op-pages | operator |  | `GET /fleet`<br>`GET /fleet/activity`<br>`GET /fleet/index`<br>`GET /fleet/people`<br>`GET /fleet/people/{address}`<br>`GET /fleet/metrics` | Operator pages with no CLI read. |
+| op-accounts | operator |  | `GET /fleet/accounts` | Every account, its owner, apps and last deploy. |
+| op-apps | operator |  | `GET /fleet/apps` | Every app, its address, state and last deploy. |
 | op-alerts | operator |  | `GET /fleet/alerts`<br>`GET /fleet/alerts/history`<br>`/fleet/alerts/connectors`<br>`/fleet/alerts/connectors/{id}/test`<br>`/fleet/alerts/connectors/{id}/confirm-link`<br>`/fleet/alerts/connectors/{id}/delete`<br>`/fleet/alerts/rules/{rule}`<br>`/fleet/alerts/rules/copy_unhealthy/apps`<br>`/fleet/alerts/rules/copy_unhealthy/apps/delete` | Fleet alert connectors and rules, operator pages only. |
 | op-alert-links | operator |  | `GET /alerts/confirm/{token}`<br>`POST /alerts/confirm/{token}`<br>`GET /alerts/unsubscribe/{token}`<br>`POST /alerts/unsubscribe/{token}`<br>`GET /alerts/snooze/{token}`<br>`POST /alerts/snooze/{token}` | Links in fleet alert emails; the token is the credential. |
 | op-protection | operator |  | `GET /fleet/protection`<br>`GET /fleet/protection/data` | The fleet-wide protection view. |

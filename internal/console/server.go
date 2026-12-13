@@ -2598,21 +2598,9 @@ type page struct {
 	// Jobs is the background jobs table (op_jobs) on Boxes.
 	Jobs []opJobRow
 
-	// Dash is the dashboard's data (/fleet, opdashboard.go).
-	Dash *dashView
-
-	// People is People and accounts' data (/fleet/people, oppeople.go).
-	People *peopleView
-
-	// Legal is the legal page's data (/fleet/legal, oplegal.go).
-	Legal *legalView
-
-	// Feed is Activity's data (/fleet/activity, opactivity.go).
-	Feed *feedView
-
-	// Person is one person's page data (/fleet/people/{address},
-	// opperson.go).
-	Person *personView
+	// The operator pages' views (opshell.go), promoted so templates read
+	// .Dash, .People and the rest.
+	opPageData
 
 	// /fleet, below the published boxes table: the per-host PRIVATE detail
 	// read straight out of status/boxes/ (HostRows, view.go). Raw numbers

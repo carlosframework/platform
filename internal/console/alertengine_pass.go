@@ -47,7 +47,9 @@ const (
 	// alertEngineInterval is the pass cadence.
 	alertEngineInterval = time.Minute
 	// alertHeartbeatEvery is how many passes apart the heartbeat signals are
-	// read: every 5 minutes, as the boxes write them (spec §9).
+	// read: every 5 minutes, as the boxes write them (spec §9). After a run
+	// with a failed read they are read on every pass until all of them read
+	// (alertEngineState.heartbeatOwed).
 	alertHeartbeatEvery = 5
 	// alertUnreachableEvery is how often operators no connector reaches are
 	// named in the job status (Review Focus 4).
@@ -73,6 +75,10 @@ type alertEngineState struct {
 	// done; passes counts passes since, for the heartbeat cadence.
 	started bool
 	passes  int
+	// heartbeatOwed is set when the last heartbeat run had a failed read: the
+	// next pass runs it again, whatever the cadence, so the job stays failed
+	// until every source reads.
+	heartbeatOwed bool
 	// sealErr is why the seal key could not be used, for every pass after.
 	// sealChecked is set once every sealed target has been tried with the
 	// key in use (ruling R-38).
@@ -191,8 +197,8 @@ func (s *Server) alertEngineStep(ctx context.Context, now time.Time) (open []ale
 	if err != nil {
 		return nil, nil, fmt.Errorf("alert connectors: %w", err)
 	}
-	if e.passes%alertHeartbeatEvery == 0 {
-		s.heartbeatSignals(ctx, settings, now, sig)
+	if e.heartbeatOwed || e.passes%alertHeartbeatEvery == 0 {
+		e.heartbeatOwed = jobPart(ctx, func(ctx context.Context) { s.heartbeatSignals(ctx, settings, now, sig) }) != nil
 	}
 	e.passes++
 	// seal_key fires while the key cannot be used or any connector needs
@@ -314,7 +320,9 @@ func openAfterStep(open, changed []alertIncident) []alertIncident {
 		}
 	}
 	var out []alertIncident
+	wasOpen := map[int64]bool{}
 	for _, in := range open {
+		wasOpen[in.ID] = true
 		if c, ok := byID[in.ID]; ok {
 			in = c
 		}
@@ -323,7 +331,8 @@ func openAfterStep(open, changed []alertIncident) []alertIncident {
 		}
 	}
 	for _, in := range changed {
-		if in.ID == 0 && in.ClosedAt.IsZero() {
+		// An incident the step inserted: no ID before the commit, its own after.
+		if !wasOpen[in.ID] && in.ClosedAt.IsZero() {
 			out = append(out, in)
 		}
 	}
@@ -644,15 +653,16 @@ func planAlertCutover(boxes boxAlerts, seen map[[2]string][]string, ops []string
 // ---- after the step ----------------------------------------------------------
 
 // feedAlertsNow rebuilds the dashboard's view (opdashboard.go) from the open
-// box-rule incidents' firing members: a quiet flapping incident shows
-// nothing. Since is the box's FiredAt, else the since it already had, else
+// fleet incidents' firing members, console rules included: a quiet flapping
+// incident shows nothing. Since is the box's FiredAt, else the since it
+// already had, else when the incident opened (kept across a restart), else
 // now.
 func (s *Server) feedAlertsNow(open []alertIncident, sig *alertSignals, now time.Time) {
 	e := &s.alertEngine
 	since := map[alertKey]time.Time{}
 	var firing []FiringAlert
 	for _, in := range open {
-		if in.Scope != alertScopeFleet || alertConsoleRules[alertRuleKind(in.Rule)] {
+		if in.Scope != alertScopeFleet {
 			continue
 		}
 		for _, box := range in.firingMembers() {
@@ -662,10 +672,15 @@ func (s *Server) feedAlertsNow(open []alertIncident, sig *alertSignals, now time
 				at = e.since[k]
 			}
 			if at.IsZero() {
+				at = in.OpenedAt
+			}
+			if at.IsZero() {
 				at = now
 			}
 			since[k] = at
-			firing = append(firing, FiringAlert{Box: box, Rule: in.Rule, Since: at})
+			v, has := sig.value(k)
+			firing = append(firing, FiringAlert{Box: box, Rule: in.Rule, Since: at,
+				IncidentID: in.ID, Level: in.Level, Value: v, HasValue: has})
 		}
 	}
 	e.since = since

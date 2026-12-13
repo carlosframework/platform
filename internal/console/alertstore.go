@@ -419,16 +419,24 @@ func (s *Store) CommitAlertStep(changed []alertIncident, fires []alertFire, outb
 // message it owes are recorded, or none of it is, so a crash can lose no
 // clear, and a copy listing never moves without the step that read it. An
 // incident with ID 0 is inserted; any other is updated, and one that is not
-// there refuses the whole step.
+// there refuses the whole step. A committed insert sets the ID of its entry
+// in changed.
 func (s *Store) CommitAlertStepWith(ctx context.Context, changed []alertIncident, fires []alertFire, outbox []alertOutboxRow, extras alertStepExtras) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, in := range changed {
+	for i, in := range changed {
 		if err := writeAlertIncident(tx, in); err != nil {
 			return err
+		}
+		if in.ID == 0 {
+			// The caller's slice learns the new id: the dashboard's view of
+			// what is firing names the incident (feedAlertsNow).
+			if err := tx.QueryRowContext(ctx, `SELECT last_insert_rowid()`).Scan(&changed[i].ID); err != nil {
+				return err
+			}
 		}
 	}
 	for _, f := range fires {

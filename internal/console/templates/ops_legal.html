@@ -14,10 +14,10 @@
 {{if .Docs}}
 <div rst-box-head id="versions"><h2>Published versions</h2></div>
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Document</th><th>Version</th><th>Published</th><th>Applies from</th><th>Fingerprint</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Document</th><th co-m-val>Version</th><th co-m-hide>Published</th><th co-m-sub>Applies from</th><th co-m-hide>Fingerprint</th></tr>
   {{- range .Docs}}
-  <tr><td>{{.Kind}}</td><td><a href="{{.URL}}">{{.Version}}</a></td><td>{{.Published}}</td><td>{{.Applies}}</td><td><code title="{{.SHA256}}">{{.Short}}</code></td></tr>
+  <tr><td>{{.Kind}}</td><td co-m-val><a href="{{.URL}}">{{.Version}}</a></td><td co-m-hide>{{.Published}}</td><td co-m-sub>{{.Applies}}</td><td co-m-hide><code title="{{.SHA256}}">{{.Short}}</code></td></tr>
   {{- end}}
 </table>
 </div>
@@ -74,10 +74,10 @@
 <div rst-box-head id="accepted"><h2>Accepted agreements</h2></div>
 {{if .Accepted}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Account</th><th>Customer</th><th>Country</th><th>Version accepted</th><th>In force</th><th>Accepted by</th><th>When</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Account</th><th co-m-sub>Customer</th><th co-m-hide>Country</th><th co-m-hide>Version accepted</th><th co-m-val>In force</th><th co-m-hide>Accepted by</th><th co-m-subval>When</th></tr>
   {{- range .Accepted}}
-  <tr><td>{{if .Sqid}}<a href="/fleet/activity?account={{.Sqid}}">{{.Account}}</a>{{else}}{{.Account}}{{end}}</td><td>{{.LegalName}}</td><td>{{.Country}}</td><td>{{.Accepted}}</td><td>{{.InForce}}</td><td>{{template "op_who" .AcceptedBy}}</td><td title="{{fmtTime .When}}">{{ago .When}}</td></tr>
+  <tr><td>{{if .Sqid}}<a href="{{.AccountHref}}">{{.Account}}</a>{{else}}{{.Account}}{{end}}</td><td co-m-sub>{{.LegalName}}</td><td co-m-hide>{{.Country}}</td><td co-m-hide>{{.Accepted}}</td><td co-m-val>{{.InForce}}</td><td co-m-hide>{{template "op_who" .AcceptedBy}}</td><td title="{{fmtTime .When}}" co-m-subval>{{ago .When}}</td></tr>
   {{- end}}
 </table>
 </div>

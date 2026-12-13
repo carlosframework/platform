@@ -102,12 +102,6 @@ func (q feedQuery) href() string {
 	return "/fleet/activity"
 }
 
-// AccountHref is the feed of one account, keeping the kind and the person:
-// where a row's account name links.
-func (q feedQuery) AccountHref(sqid string) string {
-	return feedQuery{Kind: q.Kind, Account: sqid, Who: q.Who}.href()
-}
-
 // ClearAccountHref is the feed without the account filter, keeping the kind
 // and the person.
 func (q feedQuery) ClearAccountHref() string {

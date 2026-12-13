@@ -452,7 +452,7 @@ func (s *Server) incarnationMigrationPass(ctx context.Context) (ran bool, attemp
 	if !s.cfg.LifetimesMigrate {
 		return false, 0
 	}
-	ran = s.lifetimesIteration(ctx, "incarnation migration", true, true, func(ctx context.Context) {
+	ran, off := s.lifetimesIterationWhy(ctx, "incarnation migration", true, true, func(ctx context.Context) {
 		if err := s.jobs.Run(ctx, "StartIncarnationMigrationPass", func(ctx context.Context) error {
 			var err error
 			attempted, err = s.migratePreLifetimeRecords(ctx)
@@ -461,6 +461,9 @@ func (s *Server) incarnationMigrationPass(ctx context.Context) (ran bool, attemp
 			log.Printf("console: incarnation migration pass: %v", err)
 		}
 	})
+	if off {
+		s.jobs.Skipped("StartIncarnationMigrationPass", JobSkipWaiting, jobNoteLifetimesOff)
+	}
 	return ran, attempted
 }
 

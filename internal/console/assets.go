@@ -10,11 +10,12 @@ import (
 	"strconv"
 )
 
-// The console's own static files: the Rastrillo design system (copied
-// unmodified, see static/rastrillo/VERSION) and ops.css. They are embedded in
-// the binary and served at /static/{hash}/{file...}, where {hash} is the first
-// twelve hex digits of the file's SHA-256. A changed file has a new URL, so a
-// browser may keep an old URL for a year.
+// The console's own static files: the Fiesta 2.1.0 release files the operator
+// shell links (copied unmodified, see static/fiesta/2.1.0/VERSION), the older
+// Rastrillo copies (static/rastrillo/VERSION), ops.css and demo_claim.js.
+// They are embedded in the binary and served at /static/{hash}/{file...},
+// where {hash} is the first twelve hex digits of the file's SHA-256. A changed
+// file has a new URL, so a browser may keep an old URL for a year.
 //
 //go:embed static
 var staticFS embed.FS
@@ -25,7 +26,7 @@ type assetFile struct {
 	Hash, Type string
 }
 
-// assets maps a path under static/ ("rastrillo/tokens.css", "ops.css") to its
+// assets maps a path under static/ ("fiesta/2.1.0/core.css", "ops.css") to its
 // file. It is the whole set handleStatic can serve: the request path is only
 // ever a key into this map and never reaches a filesystem call.
 var assets = loadAssets()

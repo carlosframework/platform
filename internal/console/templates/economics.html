@@ -69,6 +69,7 @@
 {{$showProjection := and (eq .Economics.Period "mtd") (gt .Economics.CoveredDays 0)}}
 {{/* The tiles are op_stat's markup written out: the inline script finds
      each figure by its id, and op_stat's data has no place for one. */}}
+<div co-stats>
 <section rst-stats co-econ aria-label="Headline economics">
   <div rst-stat>
     <span rst-stat-label>Would-be revenue</span>
@@ -107,12 +108,13 @@
     <span rst-stat-note>{{.Economics.CoveredDays}}/{{.Economics.PeriodDays}} days metered</span>
   </div>
 </section>
+</div>
 
 <div rst-box-head><h2>Accounts</h2></div>
 {{if .Economics.Accounts}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Account</th><th>Cost</th><th>Revenue</th><th co-m-hide title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th><th co-m-hide>Free tier</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Account</th><th co-m-val>Cost</th><th co-m-hide>Revenue</th><th co-m-hide title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th><th co-m-hide>Free tier</th></tr>
   {{range .Economics.Accounts}}
   {{$name := index $.Economics.Names .Account}}
   <tr data-account="{{.Account}}">
@@ -121,8 +123,8 @@
          has no econAccountRow, so the name is looked up straight from
          EconomicsView.Names by sqid rather than carried on the row. */}}
     <td>{{if $name}}{{$name}} <span co-note>{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
-    <td class="js-acct-cost">{{usd .CostUSD}}</td>
-    <td class="js-acct-revenue">{{usd .RevenueUSD}}</td>
+    <td class="js-acct-cost" co-m-val>{{usd .CostUSD}}</td>
+    <td class="js-acct-revenue" co-m-hide>{{usd .RevenueUSD}}</td>
     <td class="js-acct-margin" co-m-hide>{{marginCell .MarginFrac .FreeTierPos}}</td>
     <td class="js-acct-freetier" co-m-hide>{{.FreeTierPos}}</td>
   </tr>
@@ -139,15 +141,15 @@
 <div rst-box-head><h2>Boxes</h2></div>
 {{if .Economics.Boxes}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Box</th><th co-m-hide>Hours</th><th>Cost</th><th co-m-hide>Idle</th><th>Utilization</th><th co-m-hide>Egress</th><th co-m-hide>Revenue</th><th co-m-hide>Profit</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Box</th><th co-m-hide>Hours</th><th co-m-val>Cost</th><th co-m-hide>Idle</th><th co-m-subval>Utilization</th><th co-m-hide>Egress</th><th co-m-hide>Revenue</th><th co-m-hide>Profit</th></tr>
   {{range .Economics.Boxes}}
   <tr data-box="{{.Box}}">
     <td>{{.Box}}</td>
     <td class="js-hours" co-m-hide>{{printf "%.2f" .Hours}}</td>
-    <td class="js-cost">{{usd .CostUSD}}</td>
+    <td class="js-cost" co-m-val>{{usd .CostUSD}}</td>
     <td class="js-idle" co-m-hide>{{usd .IdleUSD}}</td>
-    <td>{{template "op_meter" (opFracMeter .Utilization (pctf .Utilization) "js-util-pct")}}</td>
+    <td co-m-subval>{{template "op_meter" (opFracMeter .Utilization (pctf .Utilization) "js-util-pct")}}</td>
     <td co-m-hide>{{if .EgressMetered}}<span class="js-egress">metered</span>{{else}}<span class="js-egress">{{template "op_status" (opPill "unmetered" "warning")}}</span>{{end}}</td>
     <td class="js-revenue" co-m-hide>{{usd .RevenueUSD}}</td>
     <td class="js-profit" co-m-hide>{{usd (sub .RevenueUSD .CostUSD)}}</td>
@@ -161,25 +163,26 @@
 {{$ec2 := sumBoxesEC2 .Economics.Boxes .Economics.Scenario.RateCard}}
 {{$ebs := sumBoxesEBS .Economics.Boxes .Economics.Scenario.RateCard}}
 {{$s3storage := mul (sumMeter .Economics.Meters "storage_gb_month") .Economics.Scenario.RateCard.StorageGBMonthUSD}}
-{{$s3requests := mul (sumMeter .Economics.Meters "requests_1k") .Economics.Scenario.RateCard.RequestsPer1kUSD}}
+{{$httpK := sumMeter .Economics.Meters "requests_1k"}}
 {{$egress := mul (sumMeter .Economics.Meters "egress_gb") .Economics.Scenario.RateCard.EgressGBUSD}}
 {{$backhaulGB := sumMeter .Economics.Meters "backhaul_gb"}}
 {{$backhaul := mul $backhaulGB .Economics.Scenario.RateCard.InterRegionGBUSD}}
 {{$overheads := overheadUSD .Economics.Scenario .Economics.PeriodDays}}
-{{$modelTotal := add $ec2 $ebs $s3storage $s3requests $egress $backhaul $overheads}}
-<div rst-box-head><h2>Model vs. bill</h2></div>
-<div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Model component</th><th>USD</th></tr>
-  <tr><td>EC2 (box hours)</td><td id="model-ec2">{{usd $ec2}}</td></tr>
-  <tr><td>EBS</td><td id="model-ebs">{{usd $ebs}}</td></tr>
-  <tr><td>S3 storage</td><td id="model-s3-storage">{{usd $s3storage}}</td></tr>
-  <tr><td>S3 requests</td><td id="model-s3-requests">{{usd $s3requests}}</td></tr>
-  <tr><td>Egress</td><td id="model-egress">{{usd $egress}}</td></tr>
-  <tr><td co-wrap>Backhaul (inter-region leg) <span co-note>{{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}% of egress{{end}}{{end}} · absorbed, in no account's bill{{if and (gt $backhaulGB 0.0) (eq .Economics.Scenario.RateCard.InterRegionGBUSD 0.0)}} · <strong>rate unset</strong> — set "Inter-region $/GB" in the knobs{{end}}</span></td><td id="model-backhaul">{{usd $backhaul}}</td></tr>
-  <tr><td>Overheads</td><td id="model-overheads">{{usd $overheads}}</td></tr>
-  <tr><th>Model total</th><th id="model-total">{{usd $modelTotal}}</th></tr>
-</table>
+{{$modelTotal := add $ec2 $ebs $s3storage $egress $backhaul $overheads}}
+<div rst-box-head><h2 id="model-h">Model vs. bill</h2></div>
+<div rst-card>
+<div role="table" aria-labelledby="model-h" co-list co-cols="model">
+  <div rst-lrow="head" role="row"><span role="columnheader">Model component</span><span role="columnheader" co-num>USD</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">EC2 (box hours)</span></span><span role="cell" co-num id="model-ec2">{{usd $ec2}}</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">EBS</span></span><span role="cell" co-num id="model-ebs">{{usd $ebs}}</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">S3 storage</span></span><span role="cell" co-num id="model-s3-storage">{{usd $s3storage}}</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">S3 requests<small co-phone>Not measured</small></span></span><span class="rst-m-hide" role="cell" co-num id="model-s3-requests">Not measured</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">HTTP requests at the edge<small co-phone>{{printf "%.1f thousand, not priced" $httpK}}</small></span></span><span class="rst-m-hide" role="cell" co-num id="model-http">{{printf "%.1f thousand, not priced" $httpK}}</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">Egress</span></span><span role="cell" co-num id="model-egress">{{usd $egress}}</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">Backhaul (inter-region leg) <small co-wrap>{{printf "%.2f" $backhaulGB}} GB{{with sumMeter .Economics.Meters "egress_gb"}}{{if gt . 0.0}} · {{printf "%.1f" (mul (div $backhaulGB .) 100.0)}}% of egress{{end}}{{end}} · absorbed, in no account's bill{{if and (gt $backhaulGB 0.0) (eq .Economics.Scenario.RateCard.InterRegionGBUSD 0.0)}} · <strong>rate unset</strong> — set "Inter-region $/GB" in the knobs{{end}}</small></span></span><span role="cell" co-num id="model-backhaul">{{usd $backhaul}}</span></div>
+  <div rst-lrow role="row"><span role="rowheader"><span class="rst-nm">Overheads</span></span><span role="cell" co-num id="model-overheads">{{usd $overheads}}</span></div>
+  <div rst-lrow role="row" co-total><span role="rowheader"><span class="rst-nm">Model total</span></span><span role="cell" co-num id="model-total">{{usd $modelTotal}}</span></div>
+</div>
 </div>
 
 {{$curBill := billForMonth .Economics.Bills (periodMonth .Economics.Period)}}
@@ -209,16 +212,19 @@
 {{$billChecked := sumBillServicesChecked $curBill.Services .Economics.Scenario.BillServices}}
 {{$delta := sub $billChecked $modelTotal}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Bill service ({{$curBill.Month}}, {{$curBill.Source}}) {{index .Economics.BillBasisLabels $curBill.Month}}</th><th>USD</th><th>Counts as CARLOS</th></tr>
+{{- /* What the bill is: in the head beside "Bill service" above 800px, on
+       its own muted line above the head below that (ops.css). */}}
+<p co-note co-phone>({{$curBill.Month}}, {{$curBill.Source}}) {{index .Economics.BillBasisLabels $curBill.Month}}</p>
+<table co-table co-phone-rows>
+  <tr><th><span co-m-hide>Bill service ({{$curBill.Month}}, {{$curBill.Source}}) {{index .Economics.BillBasisLabels $curBill.Month}}</span><span co-phone>Bill service</span></th><th co-m-val>USD</th><th co-m-subval>Counts as CARLOS</th></tr>
   {{range $svc, $amt := $curBill.Services}}
   <tr>
     <td>{{$svc}}</td>
-    <td>{{usd $amt}}</td>
-    <td><input type="checkbox" class="bill-service-checkbox" data-service="{{$svc}}" data-amount="{{$amt}}"{{if billServiceChecked $.Economics.Scenario.BillServices $svc}} checked{{end}}></td>
+    <td co-m-val>{{usd $amt}}</td>
+    <td co-m-subval><input type="checkbox" class="bill-service-checkbox" data-service="{{$svc}}" data-amount="{{$amt}}"{{if billServiceChecked $.Economics.Scenario.BillServices $svc}} checked{{end}}></td>
   </tr>
   {{end}}
-  <tr><th>Bill total (counted)</th><th id="bill-total-checked">{{usd $billChecked}}</th><th></th></tr>
+  <tr><th>Bill total (counted)</th><th id="bill-total-checked" co-m-val>{{usd $billChecked}}</th><th co-m-hide></th></tr>
 </table>
 </div>
 {{with index .Economics.BillBasisHints $curBill.Month}}<p co-note>{{.}}</p>{{end}}
@@ -386,14 +392,12 @@
       ebs += spec.ebs_gb * sc.rate_card.ebs_gb_month_usd * (load.hours / HOURS_PER_MONTH);
     });
     var s3storage = sumMeter(payload.meters, "storage_gb_month") * sc.rate_card.storage_gb_month_usd;
-    var s3requests = sumMeter(payload.meters, "requests_1k") * sc.rate_card.requests_per_1k_usd;
     var egress = sumMeter(payload.meters, "egress_gb") * sc.rate_card.egress_gb_usd;
     var backhaul = sumMeter(payload.meters, "backhaul_gb") * (sc.rate_card.inter_region_gb_usd || 0);
-    var modelTotal = ec2 + ebs + s3storage + s3requests + egress + backhaul + overheadTotal;
+    var modelTotal = ec2 + ebs + s3storage + egress + backhaul + overheadTotal;
     setText("model-ec2", usd(ec2));
     setText("model-ebs", usd(ebs));
     setText("model-s3-storage", usd(s3storage));
-    setText("model-s3-requests", usd(s3requests));
     setText("model-egress", usd(egress));
     setText("model-backhaul", usd(backhaul));
     setText("model-overheads", usd(overheadTotal));
@@ -455,7 +459,6 @@
 <h3 co-h3>Rate card &mdash; storage &amp; transfer</h3>
 <div co-knob><label for="knob-ebs-gb-month-usd">EBS $/GB-month</label><input rst-input type="number" step="0.001" min="0" id="knob-ebs-gb-month-usd" value="{{.Economics.Scenario.RateCard.EBSGBMonthUSD}}"></div>
 <div co-knob><label for="knob-storage-gb-month-usd">S3 storage $/GB-month</label><input rst-input type="number" step="0.001" min="0" id="knob-storage-gb-month-usd" value="{{.Economics.Scenario.RateCard.StorageGBMonthUSD}}"></div>
-<div co-knob><label for="knob-requests-per-1k-usd">S3 requests $/1k</label><input rst-input type="number" step="0.001" min="0" id="knob-requests-per-1k-usd" value="{{.Economics.Scenario.RateCard.RequestsPer1kUSD}}"></div>
 <div co-knob><label for="knob-egress-gb-usd">Egress $/GB</label><input rst-input type="number" step="0.001" min="0" id="knob-egress-gb-usd" value="{{.Economics.Scenario.RateCard.EgressGBUSD}}"></div>
 <div co-knob><label for="knob-inter-region-gb-usd">Inter-region $/GB (backhaul leg)</label><input rst-input type="number" step="0.001" min="0" id="knob-inter-region-gb-usd" value="{{.Economics.Scenario.RateCard.InterRegionGBUSD}}"></div>
 
@@ -672,7 +675,6 @@
     var rc = sc.rate_card;
     var cost = allocatedUSD +
       (meters.egress_gb || 0) * rc.egress_gb_usd +
-      (meters.requests_1k || 0) * rc.requests_per_1k_usd +
       (meters.storage_gb_month || 0) * rc.storage_gb_month_usd;
 
     var ft = sc.free_tier;
@@ -697,8 +699,7 @@
     } else { // cost-plus
       var billableCost = allocatedUSD * computeFrac +
         bEgress * rc.egress_gb_usd +
-        (meters.requests_1k || 0) * rc.requests_per_1k_usd +
-        bStorage * rc.storage_gb_month_usd;
+          bStorage * rc.storage_gb_month_usd;
       revenue = billableCost / (1 - sc.margin);
     }
 
@@ -826,7 +827,6 @@
     });
     sc.rate_card.ebs_gb_month_usd = numVal("knob-ebs-gb-month-usd");
     sc.rate_card.storage_gb_month_usd = numVal("knob-storage-gb-month-usd");
-    sc.rate_card.requests_per_1k_usd = numVal("knob-requests-per-1k-usd");
     sc.rate_card.egress_gb_usd = numVal("knob-egress-gb-usd");
     sc.rate_card.inter_region_gb_usd = numVal("knob-inter-region-gb-usd");
     document.querySelectorAll(".knob-overhead").forEach(function (el) {

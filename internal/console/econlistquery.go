@@ -47,6 +47,15 @@ type econAccountRow struct {
 	Econ   economics.AccountEconomics
 }
 
+// AccountPath is the account's row on /fleet/accounts, for a named account;
+// "" for a usage-only ghost with no console row.
+func (r econAccountRow) AccountPath() string {
+	if r.Name == "" {
+		return ""
+	}
+	return opAccountHref(r.Account)
+}
+
 // econAccountQuery is one request's list controls. Zero value = everything,
 // first page.
 type econAccountQuery struct {

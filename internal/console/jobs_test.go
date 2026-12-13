@@ -379,8 +379,9 @@ func TestJobNoteIsTheFirstLineCappedAndEscaped(t *testing.T) {
 	}
 	body := b.String()
 	for _, w := range []string{
-		`<div rst-box-head id="jobs"><h2>Background jobs</h2></div>`,
-		`<div rst-lrow="head"><span>Job</span><span>Status</span><span>Last ran</span><span>S3 requests</span><span>Average S3 requests</span><span>Note</span></div>`,
+		`<div rst-box-head id="jobs"><h2 id="jobs-h">Background jobs</h2></div>`,
+		`<span class="rst-m-hide" role="columnheader">Last ran</span>`,
+		`<span class="rst-m-hide" role="columnheader">Last checked</span>`,
 		"&lt;b&gt;disk&lt;/b&gt; full",
 		`title="2026-10-26 09:30 UTC"`,
 		`<span rst-status rst-tone="negative">Failed</span>`,
@@ -431,6 +432,7 @@ func consoleSourceFiles(t *testing.T) (*token.FileSet, []*ast.File) {
 func TestEveryWorkerReportsItsRuns(t *testing.T) {
 	_, files := consoleSourceFiles(t)
 	reported := map[string]bool{}
+	skipped := map[string]bool{}
 	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
@@ -438,10 +440,23 @@ func TestEveryWorkerReportsItsRuns(t *testing.T) {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "Run" {
+			if !ok || (sel.Sel.Name != "Run" && sel.Sel.Name != "Skipped") {
 				return true
 			}
 			if x, ok := sel.X.(*ast.SelectorExpr); !ok || x.Sel.Name != "jobs" {
+				return true
+			}
+			if sel.Sel.Name == "Skipped" {
+				lit, ok := call.Args[0].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					t.Errorf("a .jobs.Skipped call names its job with %T, want a string literal", call.Args[0])
+					return true
+				}
+				name, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				skipped[name] = true
 				return true
 			}
 			lit, ok := call.Args[1].(*ast.BasicLit)
@@ -478,6 +493,11 @@ func TestEveryWorkerReportsItsRuns(t *testing.T) {
 		jobs = append(jobs, name)
 		if _, ok := jobLabels[name]; !ok {
 			t.Errorf("request job %s has no jobLabels entry", name)
+		}
+	}
+	for name := range skipped {
+		if !reported[name] {
+			t.Errorf("%s is recorded through .jobs.Skipped but never through .jobs.Run", name)
 		}
 	}
 	for name := range reported {
@@ -705,9 +725,19 @@ func TestSwallowedAlertFailureShowsAsFailed(t *testing.T) {
 	if !strings.Contains(strings.Join(dashItems(t, body), "\n"), item) {
 		t.Errorf("the dashboard's callout has no %s:\n%s", item, dashCallout(t, body))
 	}
-	jobs := dashCut(t, body, `id="jobs"`, "</main>")
-	if !strings.Contains(jobs, "<span>"+label+`</span><span><span rst-status rst-tone="negative">Failed</span>`) {
-		t.Errorf("the dashboard's jobs table does not show %s Failed:\n%s", label, jobs)
+	if strings.Contains(body, `id="jobs"`) {
+		t.Error("the dashboard still carries the full jobs table")
+	}
+	line := dashCut(t, body, "<p co-jobsline>", "</p>")
+	if !strings.Contains(line, `<span rst-status rst-tone="negative">1 `+jobWordFailed+`</span>`) || strings.Count(line, `rst-tone=`) != 1 {
+		t.Errorf("the dashboard's jobs line does not show 1 %s:\n%s", jobWordFailed, line)
+	}
+	if !strings.Contains(body, `<a rst-btn="ghost" href="/fleet/boxes#jobs">`+dashJobsLink+`</a>`) {
+		t.Errorf("the dashboard has no %s link to the jobs table", dashJobsLink)
+	}
+	_, _, boxes := get(t, c, fx.ts.URL+"/fleet/boxes")
+	if !strings.Contains(boxes, `id="jobs"`) || !strings.Contains(dashCut(t, boxes, `<span class="rst-nm">`+label, "</div>"), `<span rst-status rst-tone="negative">Failed</span>`) {
+		t.Errorf("/fleet/boxes does not show %s Failed in its jobs table", label)
 	}
 }
 
@@ -772,5 +802,53 @@ func TestJobRegistryNilIsUsable(t *testing.T) {
 	s := &Server{}
 	if !s.reserveSeen("paul@example.com", time.Now()) {
 		t.Fatal("a bare Server refused the first last-seen reservation")
+	}
+}
+
+// A job that looked and did not run is Waiting or Idle with its note and a
+// Last checked time; a later run clears it (O1.4).
+func TestJobRegistrySkipped(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	j := newJobRegistry(func() time.Time { return now })
+	j.Skipped("StartLifetimeRecoveryPass", JobSkipWaiting, "n")
+	st := j.Snapshot()[0]
+	if st.Skip != JobSkipWaiting || st.SkipNote != "n" || !st.LastChecked.Equal(now) || !st.LastRan.IsZero() || st.State != JobNotRun {
+		t.Fatalf("after Skipped: %+v", st)
+	}
+	row := opJobRows(j.Snapshot())[0]
+	if row.Status.Label != jobWordWaiting || row.Status.Tone != "neutral" || row.Note != "n" {
+		t.Fatalf("row = %+v", row)
+	}
+	now = now.Add(time.Minute)
+	if err := j.Run(context.Background(), "StartLifetimeRecoveryPass", func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	st = j.Snapshot()[0]
+	if st.Skip != JobSkipNone || st.SkipNote != "" || !st.LastChecked.Equal(now) || !st.LastRan.Equal(now) {
+		t.Fatalf("after Run: %+v", st)
+	}
+	if row := opJobRows(j.Snapshot())[0]; row.Status.Label != jobWordOK {
+		t.Fatalf("row after Run = %+v", row)
+	}
+	later := now.Add(time.Hour)
+	now = later
+	j.Skipped("StartLifetimeRecoveryPass", JobSkipIdle, "m")
+	row = opJobRows(j.Snapshot())[0]
+	if row.Status.Label != jobWordIdle || row.Note != "m" || row.LastRan.IsZero() || !row.LastChecked.Equal(later) {
+		t.Fatalf("idle row = %+v", row)
+	}
+	var nilReg *jobRegistry
+	nilReg.Skipped("x", JobSkipIdle, "")
+}
+
+func TestJobFailedThenWaitingStaysFailed(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	j := newJobRegistry(func() time.Time { return now })
+	_ = j.Run(context.Background(), "StartEconomicsPass", func(context.Context) error { return errors.New("boom") })
+	now = now.Add(time.Minute)
+	j.Skipped("StartEconomicsPass", JobSkipWaiting, "n")
+	row := opJobRows(j.Snapshot())[0]
+	if row.Status.Label != jobWordFailed || row.Note != "boom" || !row.LastChecked.Equal(now) {
+		t.Fatalf("row = %+v", row)
 	}
 }

@@ -13,22 +13,22 @@
 {{range $i, $r := .Regions}}
 <section aria-labelledby="fb-region-{{$i}}">
 <h2 co-region id="fb-region-{{$i}}">{{.Heading}}</h2>
-{{with .Stats}}<div rst-stats rst-card aria-labelledby="fb-region-{{$i}}">{{range .}}{{template "op_stat" .}}{{end}}</div>{{end}}
+{{with .Stats}}<div co-stats><div rst-stats rst-card aria-labelledby="fb-region-{{$i}}">{{range .}}{{template "op_stat" .}}{{end}}</div></div>{{end}}
 {{with .Boxes}}<h3 co-h3>{{$w.BoxesHeading}}</h3>
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th scope="col">{{$w.BoxesBox}}</th><th scope="col">{{$w.BoxesLast}}</th><th scope="col">{{$w.BoxesProblem}}</th></tr>
+<table co-table co-phone-rows>
+  <tr><th scope="col">{{$w.BoxesBox}}</th><th scope="col" co-m-sub>{{$w.BoxesLast}}</th><th scope="col" co-m-val>{{$w.BoxesProblem}}</th></tr>
   {{- range .}}
-  <tr><td>{{with .Name}}{{.}} {{end}}<code>{{.Box}}</code></td><td>{{if .At}}<time datetime="{{.At}}">{{.Last}}</time>{{else}}{{.Last}}{{end}}</td><td>{{range $j, $c := .Chips}}{{if $j}} {{end}}{{template "op_status" $c}}{{end}}</td></tr>
+  <tr><td>{{with .Name}}{{.}} {{end}}<code>{{.Box}}</code></td><td co-m-sub>{{if .At}}<time datetime="{{.At}}">{{.Last}}</time>{{else}}{{.Last}}{{end}}</td><td co-m-val>{{range $j, $c := .Chips}}{{if $j}} {{end}}{{template "op_status" $c}}{{end}}</td></tr>
   {{- end}}
 </table>
 </div>{{end}}
 <h3 co-h3>{{$w.InstancesHeading}}</h3>
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th scope="col">{{$w.InstancesCopy}}</th><th scope="col">{{$w.InstancesWhy}}</th><th scope="col">{{$w.InstancesCount}}</th></tr>
+<table co-table co-phone-rows>
+  <tr><th scope="col">{{$w.InstancesCopy}}</th><th scope="col" co-m-sub>{{$w.InstancesWhy}}</th><th scope="col" co-m-val>{{$w.InstancesCount}}</th></tr>
   {{- range .Classes}}
-  <tr><td>{{template "op_status" .Chip}}</td><td co-wrap>{{.Why}}</td><td>{{.Count}}</td></tr>
+  <tr><td>{{template "op_status" .Chip}}</td><td co-wrap co-m-sub>{{.Why}}</td><td co-m-val>{{.Count}}</td></tr>
   {{- end}}
 </table>
 </div>
@@ -42,11 +42,11 @@
 </table>
 </div>{{end}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><td co-wrap>{{$w.NotReachedLabel}}</td><td>{{$w.NotReachedValue}}</td></tr>
-  <tr><td co-wrap>{{$w.OffsiteLabel}}</td><td>{{.Offsite}}</td></tr>
+<table co-table co-phone-rows>
+  <tr><td co-wrap>{{$w.NotReachedLabel}}</td><td co-m-val>{{$w.NotReachedValue}}</td></tr>
+  <tr><td co-wrap>{{$w.OffsiteLabel}}</td><td co-m-val>{{.Offsite}}</td></tr>
   {{- if .ShowPrefix}}
-  <tr><td co-wrap>{{$w.PrefixLabel}}</td><td>{{if .PrefixChip}}{{template "op_status" (opPill .Prefix "warning")}}{{else}}{{.Prefix}}{{end}}</td></tr>
+  <tr><td co-wrap>{{$w.PrefixLabel}}</td><td co-m-val>{{if .PrefixChip}}{{template "op_status" (opPill .Prefix "warning")}}{{else}}{{.Prefix}}{{end}}</td></tr>
   {{- end}}
 </table>
 </div>

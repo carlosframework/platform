@@ -138,7 +138,7 @@ func TestPeoplePageListsPeopleAndAccounts(t *testing.T) {
 			planCell = `<span class="rst-cell-mut">none</span>`
 		}
 		for _, want := range []string{
-			`<a class="rst-nm" href="/fleet/activity?account=` + a.acct.Sqid + `">` + a.acct.Name + `</a>`,
+			`<a class="rst-nm" href="` + opAccountHref(a.acct.Sqid) + `">` + a.acct.Name + `</a>`,
 			peopleTitle(a.acct.CreatedAt),
 			// Plan, Apps (one each) and Members, in order: notes has one
 			// member too, so a loose "<span>1</span>" would pass on either.
@@ -349,5 +349,19 @@ func TestPerfTargetsCoverOperatorViews(t *testing.T) {
 	}
 	if !account || !before {
 		t.Errorf("the activity targets lack an account filter (%v) or a deep page (%v)", account, before)
+	}
+}
+
+// TestPeopleAccountsLinkToAccountRow: the People page's accounts view links
+// each account's name to its row on Accounts, never into /a/.
+func TestPeopleAccountsLinkToAccountRow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	w := seedOperatorWorld(t, fx)
+	body := peopleGet(t, fx, w.c, "/fleet/people?show=accounts")
+	if want := `<a class="rst-nm" href="` + opAccountHref(w.shop.Sqid) + `">shop</a>`; !strings.Contains(body, want) {
+		t.Errorf("the accounts view has no %s", want)
+	}
+	if strings.Contains(body, `href="/a/`) || strings.Contains(body, "/fleet/activity?account=") {
+		t.Error("the accounts view links into /a/ or the activity filter")
 	}
 }

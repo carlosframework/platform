@@ -1871,7 +1871,7 @@ func TestBoxesShowsBackgroundJobs(t *testing.T) {
 		t.Fatalf("/fleet/boxes has no jobs table:\n%s", body)
 	}
 	jobs := body[i:]
-	for _, want := range []string{"<span>Economics</span>", ">Failed</span>", "could not read usage for 24 Oct"} {
+	for _, want := range []string{">Economics<", ">Failed</span>", "could not read usage for 24 Oct"} {
 		if !strings.Contains(jobs, want) {
 			t.Fatalf("/fleet/boxes jobs table missing %q in:\n%s", want, jobs)
 		}
@@ -1894,7 +1894,7 @@ func TestBoxesHostMemoryMeter(t *testing.T) {
 		t.Fatalf("/fleet/boxes has no Hosts table:\n%s", body)
 	}
 	hosts := body[i:]
-	for _, want := range []string{"<th>Memory</th>", "<th>Last report</th>"} {
+	for _, want := range []string{"<th co-m-val>Memory</th>", "<th co-m-hide>Last report</th>"} {
 		if !strings.Contains(hosts, want) {
 			t.Fatalf("the Hosts table has no %s:\n%s", want, hosts)
 		}

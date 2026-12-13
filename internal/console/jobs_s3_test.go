@@ -48,18 +48,19 @@ func TestJobRunsChargeTheirS3RequestsToTheJob(t *testing.T) {
 	}
 
 	c := signInPaul(t, fx)
-	for _, page := range []string{"/fleet/boxes", "/fleet"} {
+	for _, page := range []string{"/fleet/boxes"} {
 		status, _, body := get(t, c, fx.ts.URL+page)
 		if status != http.StatusOK {
 			t.Fatalf("%s = %d:\n%s", page, status, body)
 		}
+		// (The dashboard shows a jobs line only, since 2026-12-13.)
 		// The pass fails on the operator-scale accounts' sqids; the row is
 		// there either way, and its status is not what this test is about.
-		row := strings.Index(body, `<div rst-lrow><span>Plan limits</span>`)
+		row := strings.Index(body, `<span class="rst-nm">Plan limits`)
 		if row < 0 {
 			t.Fatalf("%s has no Plan limits row:\n%s", page, body)
 		}
-		cells := fmt.Sprintf("<span>%d</span><span>%d</span>", n, n)
+		cells := fmt.Sprintf(`<span class="rst-m-hide" role="cell" co-num>%d</span><span class="rst-m-hide" role="cell" co-num>%d</span>`, n, n)
 		if end := strings.Index(body[row:], "</div>"); end < 0 || !strings.Contains(body[row:row+end], cells) {
 			t.Errorf("%s: the Plan limits row does not show %d S3 requests and %d per run (%s):\n%s", page, n, n, cells, body[row:])
 		}

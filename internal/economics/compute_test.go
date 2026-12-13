@@ -160,3 +160,19 @@ func TestPriceAccountMemOverage(t *testing.T) {
 	ae := PriceAccount(sc, "bab", meters, 0)
 	approx(t, "overage", ae.RevenueUSD, 3.0) // 300 over * $0.01
 }
+
+// TestPriceAccountIgnoresRequests: HTTP requests at the edge are not priced
+// as S3 requests (O1.10), in either mode.
+func TestPriceAccountIgnoresRequests(t *testing.T) {
+	base := map[string]float64{usage.MeterEgressGB: 40, usage.MeterMemGBHours: 800, usage.MeterAppMonths: 3}
+	with := map[string]float64{usage.MeterEgressGB: 40, usage.MeterMemGBHours: 800, usage.MeterAppMonths: 3, usage.MeterRequests1k: 900}
+	for _, mode := range []string{"cost-plus", "rate-sheet"} {
+		sc := DefaultScenario()
+		sc.Mode = mode
+		a := PriceAccount(sc, "a", base, 12.5)
+		b := PriceAccount(sc, "a", with, 12.5)
+		if a != b {
+			t.Errorf("%s: requests changed the result:\n%+v\n%+v", mode, a, b)
+		}
+	}
+}

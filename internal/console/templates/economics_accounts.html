@@ -61,7 +61,7 @@
 {{template "op_list_bar" .EconBar}}
 {{if .EconAccounts.Rows}}
 <div class="co-table-wrap">
-<table co-table co-dense>
+<table co-table co-dense co-phone-rows>
   <tr>
     <th scope="col">Account</th>
     <th scope="col" co-m-hide>App-months</th>
@@ -71,7 +71,7 @@
     <th scope="col" co-m-hide>Egress GB</th>
     <th scope="col" co-m-hide title="the part of Egress GB that left its home box for a region edge first — the inter-region leg is a platform cost, absorbed, in no account's bill">Backhaul GB</th>
     <th scope="col" co-m-hide>Storage GB-month</th>
-    <th scope="col">Cost</th>
+    <th scope="col" co-m-val>Cost</th>
     <th scope="col" co-m-hide>Would-be revenue</th>
     <th scope="col" co-m-hide title="Pooled rows (free-tier position &quot;pooled&quot;) show an em-dash: their revenue is shared through the fleet pool, not individually priced, so a margin fraction has nothing to divide. Fleet-tier rows can legitimately show 100%: fleet boxes are customer-owned hardware, zero cost to the platform, by design.">Margin</th>
     <th scope="col" co-m-hide>Free tier</th>
@@ -104,7 +104,7 @@
          alone, exactly as before this batch. The row's data-account
          attribute above and every other field on this row (the tier form
          below) still key off .Account, the sqid — display only. */}}
-    <td>{{if .Name}}{{.Name}} <span co-note>{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
+    <td>{{if .Name}}<a href="{{.AccountPath}}">{{.Name}}</a> <span co-note>{{.Account}}</span>{{else}}{{.Account}}{{end}}</td>
     <td co-m-hide>{{printf "%.2f" (index .Meters "app_months")}}</td>
     <td co-m-hide>{{printf "%.2f" (index .Meters "instance_hours")}}</td>
     <td co-m-hide>{{printf "%.2f" (index .Meters "cpu_core_hours")}}</td>
@@ -112,11 +112,11 @@
     <td co-m-hide>{{printf "%.2f" (index .Meters "egress_gb")}}</td>
     <td co-m-hide>{{printf "%.2f" (index .Meters "backhaul_gb")}}</td>
     <td co-m-hide>{{printf "%.2f" (index .Meters "storage_gb_month")}}</td>
-    <td class="js-acct-cost">{{usd .Econ.CostUSD}}</td>
+    <td class="js-acct-cost" co-m-val>{{usd .Econ.CostUSD}}</td>
     <td class="js-acct-revenue" co-m-hide>{{usd .Econ.RevenueUSD}}</td>
     <td class="js-acct-margin" co-m-hide>{{marginCell .Econ.MarginFrac .Econ.FreeTierPos}}</td>
     <td class="js-acct-freetier" co-m-hide>{{template "op_status" (opPill .Econ.FreeTierPos (freeTierTone .Econ.FreeTierPos))}}</td>
-    <td>
+    <td co-m-line>
       {{template "op_status" (opPill (tierWord $tier) (tierTone (tierWord $tier)))}}
       {{if $known}}
       {{/* Progressive: a plain <select> + submit button, no JS required —

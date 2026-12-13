@@ -556,8 +556,8 @@ func TestFleetProtectionListsApps(t *testing.T) {
 		last = i
 	}
 	// Largest first, each with its account; the foreign row is no row.
-	shop := strings.Index(page, "<td>bab</td> <td>shop</td> <td>6</td> <td>0</td> <td>6%</td>")
-	blog := strings.Index(page, "<td>bdk</td> <td>blog</td> <td>4</td> <td>3</td> <td>8%</td>")
+	shop := strings.Index(page, "<td co-m-sub>bab</td> <td co-m-name>shop</td> <td co-m-val>6</td> <td co-m-subval>0</td> <td co-m-hide>6%</td>")
+	blog := strings.Index(page, "<td co-m-sub>bdk</td> <td co-m-name>blog</td> <td co-m-val>4</td> <td co-m-subval>3</td> <td co-m-hide>8%</td>")
 	if shop < 0 || blog < 0 || shop > blog {
 		t.Errorf("rows: shop at %d, blog at %d, want shop then blog:\n%s", shop, blog, page)
 	}
@@ -576,13 +576,13 @@ func TestFleetProtectionNothingCaught(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInOperator(t, fx)
 	page := fpPage(t, fx, c, "")
-	ptRefuse(t, page, ptHeadlineLead, "That's", "<td>")
-	ptWant(t, page, "<th scope=\"col\">Account</th>")
+	ptRefuse(t, page, ptHeadlineLead, "That's", "<td")
+	ptWant(t, page, "<th scope=\"col\" co-m-sub>Account</th>")
 
 	fpGuard(t, fx.rel, "box-a", ptHost, "bab", "shop", 50, 0, 0)
 	page = fpPage(t, fx, c, "")
 	ptWant(t, page, ptCopy(t, "PT-C06", map[string]string{"days": "7"}))
-	ptRefuse(t, page, "That's", "<td>", "0 requests", ptCopy(t, "PT-C56", nil))
+	ptRefuse(t, page, "That's", "<td", "0 requests", ptCopy(t, "PT-C56", nil))
 }
 
 func TestFleetProtectionData(t *testing.T) {
@@ -640,7 +640,7 @@ func TestFleetProtectionNamesUnreadableFleet(t *testing.T) {
 	ptWant(t, page,
 		ptCopy(t, "PT-C43", map[string]string{"fleets": "f2, f3"}),
 		ptCopy(t, "PT-C41", map[string]string{"days": "7", "caught": "10", "apps": "2"}),
-		"<td>shop</td>", "<td>blog</td>")
+		"<td co-m-name>shop</td>", "<td co-m-name>blog</td>")
 	ptRefuse(t, page, ptCopy(t, "PT-C18", nil))
 
 	status, _, body := get(t, c, fx.ts.URL+"/fleet/protection/data")
@@ -656,7 +656,7 @@ func TestFleetProtectionRootErrorSaysSo(t *testing.T) {
 	edPut(t, fx.rel, usage.EdgeDayKey("box-b", usage.DayOf(time.Now())), "{not json")
 	page := fpPage(t, fx, c, "")
 	ptWant(t, page, ptCopy(t, "PT-C18", nil))
-	ptRefuse(t, page, ptHeadlineLead, "That's", "<table", "<td>")
+	ptRefuse(t, page, ptHeadlineLead, "That's", "<table", "<td")
 
 	status, _, body := get(t, c, fx.ts.URL+"/fleet/protection/data")
 	if status != http.StatusBadGateway || strings.Contains(body, `"checked"`) {
@@ -707,12 +707,12 @@ func TestFleetProtectionShowsDaysAndGroups(t *testing.T) {
 		}
 		last = i
 	}
-	ptWant(t, page, "<th scope=\"row\">"+dates[6]+"</th> <td>3</td> <td>7</td>",
-		"<th scope=\"row\">"+dates[0]+"</th> <td>0</td> <td>0</td>")
+	ptWant(t, page, "<th scope=\"row\">"+dates[6]+"</th> <td co-m-val>3</td> <td co-m-subval>7</td>",
+		"<th scope=\"row\">"+dates[0]+"</th> <td co-m-val>0</td> <td co-m-subval>0</td>")
 
 	// Both apps tally under probe/php: 6 + 4 caught there, named as the tab
 	// names it.
-	ptWant(t, page, "<th scope=\"row\">"+protectionGroupName("probe/php")+"</th> <td>10</td>")
+	ptWant(t, page, "<th scope=\"row\">"+protectionGroupName("probe/php")+"</th> <td co-m-val>10</td>")
 }
 
 // The singular headlines: the row that names "1 request" is chosen when the
@@ -861,7 +861,7 @@ func TestFleetProtectionNoCountsYet(t *testing.T) {
 	c := signInOperator(t, fx)
 	page := fpPage(t, fx, c, "")
 	ptWant(t, page, ptCopy(t, "PT-C56", nil))
-	ptRefuse(t, page, ptHeadlineLead, "That's", "<td>")
+	ptRefuse(t, page, ptHeadlineLead, "That's", "<td")
 
 	fpGuard(t, fx.rel, "box-a", ptHost, "bab", "shop", 100, 0, 0)
 	page = fpPage(t, fx, c, "")

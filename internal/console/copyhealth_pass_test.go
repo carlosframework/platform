@@ -964,8 +964,8 @@ func TestCopyDiagOf(t *testing.T) {
 }
 
 // The copy rule is looked up by its kind wherever a rule's name is a
-// copy incident's (copy_unhealthy@<box>): the dashboard's box list leaves
-// it out, the save door refuses it, and the Rules page shows the kind off
+// copy incident's (copy_unhealthy@<box>): the dashboard lists it with
+// the box rules, the save door refuses it, and the Rules page shows the kind off
 // with no settings row.
 func TestCopyUnhealthyByKind(t *testing.T) {
 	af := newAlertsPageFixture(t)
@@ -973,15 +973,16 @@ func TestCopyUnhealthyByKind(t *testing.T) {
 		name  string
 		check func(t *testing.T)
 	}{
-		{"dashboard leaves copy incidents out", func(t *testing.T) {
+		{"dashboard includes copy incidents", func(t *testing.T) {
 			open := []alertIncident{
 				{Scope: alertScopeFleet, Rule: passCopyRule, Members: []string{passMember("shop")}},
 				{Scope: alertScopeFleet, Rule: "disk", Members: []string{"box-1"}},
 			}
 			af.srv.feedAlertsNow(open, newAlertSignals(), af.now)
 			got, _ := af.srv.alertsNow.Firing()
-			if len(got) != 1 || got[0].Rule != "disk" || got[0].Box != "box-1" {
-				t.Fatalf("dashboard = %+v, want box-1's disk alone", got)
+			if len(got) != 2 || got[0].Rule != passCopyRule || got[0].Box != passMember("shop") ||
+				got[1].Rule != "disk" || got[1].Box != "box-1" {
+				t.Fatalf("dashboard = %+v, want box-1's disk and the copy incident", got)
 			}
 		}},
 		{"save door refuses a copy incident's name", func(t *testing.T) {

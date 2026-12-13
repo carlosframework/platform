@@ -39,6 +39,15 @@ const (
 	JobFailed
 )
 
+// JobSkip is why a job's last check did not run its pass.
+type JobSkip int
+
+const (
+	JobSkipNone    JobSkip = iota
+	JobSkipWaiting         // a switch the job needs is off
+	JobSkipIdle            // it looked and had nothing to do
+)
+
 // JobStatus is one job as the registry last saw it. LastRan is when the
 // last run finished; Err is that run's error, "" when it succeeded. Note is
 // what a run that succeeded still had to say (jobNoteOn): a condition the
@@ -49,15 +58,22 @@ const (
 // ("s3", "box"), the run in progress and work a run left behind
 // included; RunCalls is the finished runs' alone, so RunCalls/Runs is
 // the requests per run.
+//
+// LastChecked is the last Run start or Skipped call. Skip is why the
+// last check did not run the pass (cleared by Run), with SkipNote its
+// words; neither touches State, Err or LastRan.
 type JobStatus struct {
-	Name     string
-	State    JobState
-	LastRan  time.Time
-	Err      string
-	Note     string
-	Runs     int64
-	Calls    map[string]int64
-	RunCalls map[string]int64
+	Name        string
+	State       JobState
+	LastRan     time.Time
+	LastChecked time.Time
+	Skip        JobSkip
+	SkipNote    string
+	Err         string
+	Note        string
+	Runs        int64
+	Calls       map[string]int64
+	RunCalls    map[string]int64
 }
 
 // jobEntry is one job's record. configured is false once the worker has
@@ -122,9 +138,25 @@ func (j *jobRegistry) exited(name string) {
 		return
 	}
 	e.running = false
-	if e.status.State == JobNotRun {
+	if e.status.State == JobNotRun && e.status.Skip == JobSkipNone {
 		e.configured = false
 	}
+}
+
+// Skipped records that name looked and did not run its pass: waiting on a
+// switch, or idle with nothing to do. It never touches State, Err or
+// LastRan, so a job that last failed stays Failed. A nil registry ignores it.
+func (j *jobRegistry) Skipped(name string, why JobSkip, note string) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	e := j.entry(name)
+	e.configured = true
+	e.status.LastChecked = j.now()
+	e.status.Skip = why
+	e.status.SkipNote = note
 }
 
 // jobRun is the handle one run carries on its context, where jobFailed
@@ -189,6 +221,7 @@ func (j *jobRegistry) Run(ctx context.Context, name string, pass func(context.Co
 	e.configured = true
 	e.running = true
 	e.started = j.now()
+	e.status.LastChecked = e.started
 	j.mu.Unlock()
 
 	run := &jobRun{reg: j, name: name}
@@ -216,6 +249,7 @@ func (j *jobRegistry) Run(ctx context.Context, name string, pass func(context.Co
 		e.status.RunCalls[k] += n
 	}
 	e.status.LastRan = j.now()
+	e.status.Skip, e.status.SkipNote = JobSkipNone, ""
 	e.status.Note = note
 	if recorded != nil {
 		e.status.State = JobFailed
@@ -255,6 +289,23 @@ func jobFailed(ctx context.Context, err error) {
 		run.err = err
 	}
 	run.mu.Unlock()
+}
+
+// jobPart runs part, one part of a run, and returns the first failure
+// jobFailed recorded in it (nil for none), whether or not ctx carries a
+// run. The failure and any notes are the run's too, as they would be had
+// part been called directly. Requests are charged as before: the counter is
+// carried apart from the run.
+func jobPart(ctx context.Context, part func(context.Context)) error {
+	run := &jobRun{}
+	part(context.WithValue(ctx, jobRunKey{}, run))
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	for _, note := range run.note {
+		jobNoteOn(ctx, note)
+	}
+	jobFailed(ctx, run.err)
+	return run.err
 }
 
 // jobNoteOn adds note to the run ctx carries: shown with a run that
@@ -324,7 +375,7 @@ var jobLabels = map[string]string{
 	"StartLifetimeRecoveryPass":     "Lifetime recovery",
 	"StartIncarnationMigrationPass": "Incarnation migration",
 	"StartInferencePublisher":       inferenceJobLabel,
-	"StartEgressReport":             "Outbound transfer report",
+	"StartEgressReport":             jobsLabelEgress,
 	"FleetRelabel":                  "Fleet box placement",
 	"ManagedFleets":                 "Managed fleet provisioning", // COPY
 	"ManagedOrphanSweep":            "Managed orphan sweep",       // COPY
@@ -355,6 +406,17 @@ const (
 	jobWordOK     = "OK"
 	jobWordFailed = "Failed"
 	jobWordNotRun = "Not run yet"
+	// jobs.word.waiting, jobs.word.idle (copy deck, 2026-12-12).
+	jobWordWaiting = "Waiting"
+	jobWordIdle    = "Idle"
+)
+
+// The notes of a job that did not run (jobs.note.*) and the egress job's
+// label (jobs.label.egress).
+const (
+	jobNoteLifetimesOff = "Waits until lifetimes are switched on."
+	jobNoteEgressIdle   = "No outbound address permissions to check."
+	jobsLabelEgress     = "Outbound address checks"
 )
 
 // jobNoteRunes caps a job's note: the first line of a long error is still
@@ -368,7 +430,9 @@ type opJobRow struct {
 	Label   string
 	Status  opPill
 	LastRan time.Time
-	S3      int64
+	// LastChecked is the last run start or skipped check.
+	LastChecked time.Time
+	S3          int64
 	// S3PerRun is the finished runs' S3 requests over their number, to a
 	// whole number; "" before the first run finishes.
 	S3PerRun string
@@ -385,17 +449,23 @@ func opJobRows(snap []JobStatus) []opJobRow {
 		if !ok {
 			label = st.Name
 		}
-		row := opJobRow{Label: label, LastRan: st.LastRan, S3: st.Calls["s3"]}
+		row := opJobRow{Label: label, LastRan: st.LastRan, LastChecked: st.LastChecked, S3: st.Calls["s3"]}
 		if st.Runs > 0 {
 			row.S3PerRun = strconv.FormatInt(int64(math.Round(float64(st.RunCalls["s3"])/float64(st.Runs))), 10)
 		}
-		switch st.State {
-		case JobOK:
-			row.Status = opPill{Label: jobWordOK, Tone: "positive"}
-			row.Note = jobNote(st.Note)
-		case JobFailed:
+		switch {
+		case st.State == JobFailed:
 			row.Status = opPill{Label: jobWordFailed, Tone: "negative"}
 			row.Note = jobNote(st.Err)
+		case st.Skip == JobSkipWaiting:
+			row.Status = opPill{Label: jobWordWaiting, Tone: "neutral"}
+			row.Note = jobNote(st.SkipNote)
+		case st.Skip == JobSkipIdle:
+			row.Status = opPill{Label: jobWordIdle, Tone: "neutral"}
+			row.Note = jobNote(st.SkipNote)
+		case st.State == JobOK:
+			row.Status = opPill{Label: jobWordOK, Tone: "positive"}
+			row.Note = jobNote(st.Note)
 		default:
 			row.Status = opPill{Label: jobWordNotRun, Tone: "neutral"}
 		}

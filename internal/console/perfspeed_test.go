@@ -214,7 +214,7 @@ func TestFleetMetricsListsWritesUnderChanges(t *testing.T) {
 	if strings.Contains(body, "<td>OPTIONS /fleet/architecture</td>") {
 		t.Errorf("/fleet/metrics lists the OPTIONS, which has no budget:\n%s", body)
 	}
-	if !strings.Contains(pages, "<th co-m-hide>Warm</th><th>Over 150 ms</th><th co-m-hide>Cold</th><th>Over 500 ms</th>") {
+	if !strings.Contains(pages, "<th co-m-hide>Warm</th><th co-m-subval>Over 150 ms</th><th co-m-hide>Cold</th><th co-m-hide>Over 500 ms</th>") {
 		t.Errorf("the pages table lacks the warm and cold columns:\n%s", pages)
 	}
 }

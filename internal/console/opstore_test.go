@@ -63,6 +63,7 @@ func TestMigrateOperatorPagesIsIdempotent(t *testing.T) {
 		"memberships_by_address": "memberships",
 		"apps_by_creator":        "apps",
 		"audit_by_actor":         "audit",
+		"audit_by_deploy":        "audit",
 	}
 	for index, table := range want {
 		rows, err := s.db.Query(`SELECT name FROM pragma_index_list(?)`, table)
@@ -214,6 +215,25 @@ var opQueryPlans = []opPlanCase{
 	{name: "feed other before", sql: opSQLFeedOtherBefore, args: []any{int64(71), `["promote","rollback"]`, 50},
 		want:    []string{"SEARCH audit USING INTEGER PRIMARY KEY (rowid<?)"},
 		notWant: []string{"SCAN audit", "SCAN accounts"}},
+	// The directory reads every live account, owner and app once each, and
+	// each app's newest deploy from audit_by_deploy alone.
+	{name: "directory accounts", sql: opSQLDirAccounts,
+		want: []string{"SCAN accounts", "SEARCH account_plans USING INTEGER PRIMARY KEY (rowid=?)"}},
+	{name: "directory owners", sql: opSQLDirOwners,
+		want: []string{"SCAN memberships"}},
+	{name: "directory apps", sql: opSQLDirApps,
+		want: []string{"SCAN apps"}},
+	{name: "directory deploys", sql: opSQLDirDeploys,
+		want: []string{"SCAN audit USING COVERING INDEX audit_by_deploy",
+			"SEARCH audit USING INTEGER PRIMARY KEY (rowid=?)"},
+		notWant: []string{"USE TEMP B-TREE"}},
+	// The dashboard's activity addresses look up the apps they name.
+	{name: "deployed apps", sql: opSQLDeployedApps, args: []any{`[["abcd","shop"]]`},
+		want: []string{"SEARCH accounts USING INDEX sqlite_autoindex_accounts_1 (sqid=?)",
+			"SEARCH apps USING INDEX sqlite_autoindex_apps_1 (account_id=? AND app=?)",
+			"SEARCH audit USING COVERING INDEX audit_by_deploy (account_id=? AND app=?)",
+			"SEARCH audit USING INTEGER PRIMARY KEY (rowid=?)"},
+		notWant: []string{"SCAN accounts", "SCAN apps", "SCAN audit", "AUTOMATIC"}},
 }
 
 // opSQLByName names every statement constant in opstore.go; the fragments
@@ -231,7 +251,17 @@ var opSQLByName = map[string]string{
 	"opSQLPerson": opSQLPerson, "opSQLPersonMade": opSQLPersonMade, "opSQLPersonHeld": opSQLPersonHeld,
 	"opSQLFeedActor": opSQLFeedActor, "opSQLFeedActorActions": opSQLFeedActorActions,
 	"opSQLFeedActorOther": opSQLFeedActorOther,
-	"opSQLPersonPage":     "", "opSQLPersonLookups": "", "opSQLFeedColumns": "",
+	"opSQLDirAccounts":    opSQLDirAccounts, "opSQLDirOwners": opSQLDirOwners, "opSQLDirApps": opSQLDirApps,
+	"opSQLDirDeploys": opSQLDirDeploys, "opSQLDeployedApps": opSQLDeployedApps,
+	"opSQLPersonPage": "", "opSQLPersonLookups": "", "opSQLFeedColumns": "",
+}
+
+// TestOpDeploysOnlyIsDeployActions: the SQL text audit_by_deploy is built on
+// names the same actions the Go list does.
+func TestOpDeploysOnlyIsDeployActions(t *testing.T) {
+	if want := "action IN ('" + strings.Join(deployActions, "', '") + "')"; opDeploysOnly != want {
+		t.Errorf("opDeploysOnly = %s, want %s", opDeploysOnly, want)
+	}
 }
 
 // opQueryPlan is the EXPLAIN QUERY PLAN detail lines of one statement.
@@ -794,7 +824,7 @@ func opSeedScale(t *testing.T, s *Store, now time.Time) (account int64) {
 // 103 ms there, 48 ms here). Query shape is held by TestOperatorQueryPlans;
 // these tests hold the budget a person feels.
 var dashboardScaleReads = map[string]bool{
-	"OperatorCounts": true, "NewPeoplePerDay": true, "NewestPeople": true, "feed all": true,
+	"OperatorCounts": true, "NewPeoplePerDay": true, "NewestPeople": true, "feed all": true, "deployed apps": true,
 }
 
 // TestOperatorCountsAtScale times every operator read on a production-sized
@@ -810,6 +840,13 @@ func TestOperatorCountsAtScale(t *testing.T) {
 		t.Fatalf("rare kind has %d rows, want 50", rare)
 	}
 	exclude := []string{"promote", "rollback", "signin", "account-deleted", "invite-sent"}
+	// The apps ten people on the dashboard would name: opSeedScale's app i
+	// is on account i%2000, and from about the 140th on was made before its
+	// newest deploy.
+	var recent []AppRef
+	for i := 1000; len(recent) < dashActivityPeople; i++ {
+		recent = append(recent, AppRef{Sqid: fmt.Sprintf("s%04d", i), App: fmt.Sprintf("app%04d", i)})
+	}
 	reads := []struct {
 		name string
 		run  func() (int, error)
@@ -822,6 +859,9 @@ func TestOperatorCountsAtScale(t *testing.T) {
 		{"NewestPeople", func() (int, error) { p, err := s.NewestPeople(10); return len(p), err }},
 		{"PeoplePage", func() (int, error) { p, _, err := s.PeoplePage("", 0, 50); return len(p), err }},
 		{"PeoplePage search", func() (int, error) { p, _, err := s.PeoplePage("p19", 0, 50); return len(p), err }},
+		{"deployed apps", func() (int, error) { a, err := s.DeployedApps(context.Background(), recent); return len(a), err }},
+		{"account directory", func() (int, error) { a, err := s.OperatorAccountDirectory(context.Background()); return len(a), err }},
+		{"app directory", func() (int, error) { a, err := s.OperatorAppDirectory(context.Background()); return len(a), err }},
 		{"AccountsPage", func() (int, error) { p, _, err := s.AccountsPage("", 0, 50); return len(p), err }},
 		{"feed all", func() (int, error) { f, err := s.ActivityFeed(ActivityFilter{}, 0, 50); return len(f), err }},
 		{"feed all, older", func() (int, error) { f, err := s.ActivityFeed(ActivityFilter{}, 100000, 50); return len(f), err }},
@@ -996,16 +1036,18 @@ func TestPeopleAndAccountsWithConcentratedOwnership(t *testing.T) {
 }
 
 // TestMigrateOperatorPagesOnAPopulatedStore runs the migration on a store
-// already holding the scale fixture: the column and the nine indexes are
+// already holding the scale fixture: the column and the ten indexes are
 // taken away, the store is closed, and the next Open puts them back. Both
-// opens are timed and printed (the second is the no-op baseline).
+// opens are timed and printed (the second is the no-op baseline), then a
+// third that builds audit_by_deploy alone, the one index a console already
+// on the operator pages is missing.
 func TestMigrateOperatorPagesOnAPopulatedStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "console.db")
 	s, err := Open(path)
 	opMust(t, err)
 	opSeedScale(t, s, opNow)
 	for _, idx := range []string{"audit_by_time", "audit_by_account", "audit_by_action", "sessions_by_time",
-		"users_by_created", "users_by_last_seen", "memberships_by_address", "apps_by_creator"} {
+		"users_by_created", "users_by_last_seen", "memberships_by_address", "apps_by_creator", "audit_by_actor", "audit_by_deploy"} {
 		_, err := s.db.Exec(`DROP INDEX ` + idx)
 		opMust(t, err)
 	}
@@ -1022,10 +1064,22 @@ func TestMigrateOperatorPagesOnAPopulatedStore(t *testing.T) {
 	s, err = Open(path)
 	again := time.Since(start)
 	opMust(t, err)
+	_, err = s.db.Exec(`DROP INDEX audit_by_deploy`)
+	opMust(t, err)
+	opMust(t, s.Close())
+	start = time.Now()
+	s, err = Open(path)
+	deployIndex := time.Since(start)
+	opMust(t, err)
 	defer s.Close()
-	t.Logf("open with the migration: %v; open again (nothing to do): %v", migrated, again)
-	if perfEnforce() && migrated > 10*time.Second {
-		t.Errorf("the migration took %v on the scale fixture", migrated)
+	t.Logf("open with the migration: %v; open again (nothing to do): %v; open building audit_by_deploy alone: %v", migrated, again, deployIndex)
+	if perfEnforce() && max(migrated, deployIndex) > 10*time.Second {
+		t.Errorf("the migration took %v on the scale fixture, audit_by_deploy alone %v", migrated, deployIndex)
+	}
+	var built int
+	opMust(t, s.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('audit') WHERE name IN ('audit_by_deploy', 'audit_by_actor')`).Scan(&built))
+	if built != 2 {
+		t.Errorf("%d of audit_by_deploy and audit_by_actor after the migration, want both", built)
 	}
 	for table, want := range map[string]int{"users": 20000, "sessions": 60000, "audit": 200000, "apps": 8000} {
 		var n int

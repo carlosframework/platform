@@ -131,6 +131,9 @@ type legalAcceptRow struct {
 	When                                                             time.Time
 }
 
+// AccountHref is the account's row on /fleet/accounts (opAccountHref).
+func (r legalAcceptRow) AccountHref() string { return opAccountHref(r.Sqid) }
+
 // legalLetterheadForm is the letterhead form's values: the current
 // letterhead, or what was typed when a save is refused. HasLogo is whether
 // the current letterhead has a logo, which is when the remove-logo box

@@ -82,7 +82,9 @@ var operatorPeopleDetailCopyBuilt = []string{
 // in that file (a path under internal/console/).
 var operatorPagesCopyBuilt = []string{
 	// Task 3: the shell, its partials, the index, Storage requests.
-	"OPS-1", "OPS-2", "OPS-3", "OPS-4", "OPS-5", "OPS-6", "OPS-7",
+	// OPS-3 ("Menu") left the shell on 2026-12-13: the operator shell is
+	// Fiesta's one header row, with no Menu button (dashboard r1, Task 1b).
+	"OPS-1", "OPS-2", "OPS-4", "OPS-5", "OPS-6", "OPS-7",
 	"OPS-8", "OPS-9", "OPS-10", "OPS-11", "OPS-12", "OPS-13", "OPS-14", "OPS-15",
 	"OPS-16", "OPS-17", "OPS-18", "OPS-19", "OPS-138",
 	// Task 6: the stored Detail text of the account-level audit actions.
@@ -93,17 +95,22 @@ var operatorPagesCopyBuilt = []string{
 	"OPS-83", "OPS-84", "OPS-85", "OPS-86", "OPS-87", "OPS-88", "OPS-89", "OPS-90",
 	"OPS-91", "OPS-92", "OPS-93", "OPS-94", "OPS-95", "OPS-96", "OPS-97", "OPS-98",
 	"OPS-99", "OPS-100", "OPS-101", "OPS-102",
-	"OPS-149", "OPS-150", "OPS-151", "OPS-152", "OPS-153",
+	"OPS-149", "OPS-150", "OPS-151", "OPS-152",
+	// OPS-153 ("Outbound transfer report") became jobs.label.egress,
+	// "Outbound address checks", on 2026-12-13 (dashboard r1, Task 4).
 	// Task 8: Boxes.
 	"OPS-137", "OPS-146", "OPS-147",
 	// Task 9: the dashboard. OPS-8 and OPS-32 are above.
 	"OPS-20", "OPS-21", "OPS-22", "OPS-23", "OPS-24", "OPS-25", "OPS-26", "OPS-27",
-	"OPS-28", "OPS-29", "OPS-30", "OPS-31",
+	// OPS-28 replaced by the r1 deck's dash.alert.* (2026-12-12 plan, Task 2).
+	"OPS-29", "OPS-30", "OPS-31",
 	"OPS-33", "OPS-34", "OPS-35", "OPS-36", "OPS-37", "OPS-38", "OPS-39", "OPS-40",
 	"OPS-41", "OPS-42", "OPS-43", "OPS-44", "OPS-45", "OPS-46", "OPS-47", "OPS-48",
 	"OPS-49", "OPS-50", "OPS-51", "OPS-52", "OPS-53", "OPS-54", "OPS-55", "OPS-56",
 	"OPS-57", "OPS-58", "OPS-59", "OPS-60", "OPS-61", "OPS-62", "OPS-63", "OPS-64",
-	"OPS-65", "OPS-66", "OPS-67", "OPS-68", "OPS-69", "OPS-70", "OPS-71", "OPS-72",
+	"OPS-65", "OPS-66", "OPS-67", "OPS-68", "OPS-70", "OPS-71", "OPS-72",
+	// OPS-69 ("Load") left on 2026-12-13: the Boxes column is now
+	// dash.boxes.col.memory, "Memory used" (dashboard r1, Task 5).
 	"OPS-73", "OPS-74", "OPS-75", "OPS-76",
 	// Task 9 review fix: the box reports could not be read.
 	"OPS-154",

@@ -522,7 +522,7 @@ func (s *Server) readEconomicsUsage(ctx context.Context, from, to time.Time, att
 		if err != nil {
 			return economicsUsage{err: err}
 		}
-		if err := s.foldStorageAndCensus(ctx, rs, from, to, sweep.PerAccount); err != nil {
+		if err := s.foldStorageAndCensus(ctx, rs, from, to, sweep); err != nil {
 			return economicsUsage{err: err}
 		}
 		out := economicsUsage{sweep: sweep, fleetErr: boxesErr}

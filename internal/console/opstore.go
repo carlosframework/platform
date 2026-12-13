@@ -45,6 +45,11 @@ func (s *Store) migrateOperatorPages() error {
 		// One person's rows, newest first: the person page and Activity's
 		// ?who= filter. audit.address is the actor.
 		`CREATE INDEX IF NOT EXISTS audit_by_actor ON audit (address, id);`,
+		// Each app's newest deploy (opSQLDirDeploys): the deploys alone, in
+		// app order, so the directory's read groups them as it goes.
+		// action is last to keep the index covering: SQLite tests the
+		// condition again on each entry and would read the row for it.
+		`CREATE INDEX IF NOT EXISTS audit_by_deploy ON audit (account_id, app, id, action) WHERE ` + opDeploysOnly + `;`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -56,6 +61,10 @@ func (s *Store) migrateOperatorPages() error {
 // deployActions are the audit actions a deploy writes (server.go and
 // apicli.go's promote and rollback doors).
 var deployActions = []string{"promote", "rollback"}
+
+// opDeploysOnly is deployActions as SQL: audit_by_deploy's condition, which
+// a query must repeat, with the same literals, to use that index.
+const opDeploysOnly = `action IN ('promote', 'rollback')`
 
 const opDay = 24 * 60 * 60
 
@@ -193,6 +202,42 @@ FROM audit LEFT JOIN accounts ON accounts.id = audit.account_id
 	opSQLFeedActorOther = opSQLFeedColumns + `WHERE audit.address = ?1 AND audit.id < ?2
   AND (?3 = 0 OR +audit.account_id = ?3)
   AND +audit.action NOT IN (SELECT value FROM json_each(?4)) ORDER BY audit.id DESC LIMIT ?5`
+
+	// The directory (/fleet/accounts and /fleet/apps, opdirectory.go): every
+	// live account with its plan, every owner, every live app and each
+	// app's newest deploy, read whole in one transaction and joined in Go.
+	// No ORDER BY: Go sorts. Each is one pass over its table, so the page
+	// costs one row per account, membership and app.
+	opSQLDirAccounts = `SELECT accounts.id, accounts.sqid, accounts.name, accounts.created_at, COALESCE(account_plans.plan, '')
+FROM accounts LEFT JOIN account_plans ON account_plans.account_id = accounts.id
+WHERE accounts.deleted_at = 0`
+	opSQLDirOwners = `SELECT account_id, address FROM memberships WHERE role = 'owner'`
+	opSQLDirApps   = `SELECT account_id, app, created_at, created_by, demo_id, linked_link_id, expires_at, restoring
+FROM apps WHERE deleted_at = 0`
+	// The newest deploy of each app. The CTE reads
+	// audit_by_deploy only (it is covering), one index entry per deploy
+	// ever made and no table row; the outer join reads one audit row per
+	// app by its primary key. A stored per-app "last deploy" would make it
+	// constant, but that is new stored data, left for a later release.
+	opSQLDirDeploys = `WITH last AS MATERIALIZED (SELECT MAX(id) AS id FROM audit INDEXED BY audit_by_deploy
+  WHERE ` + opDeploysOnly + ` GROUP BY account_id, app)
+SELECT audit.id, audit.account_id, audit.app, audit.address, audit.detail, audit.created_at
+FROM last CROSS JOIN audit ON audit.id = last.id`
+	// The same two facts for a few named apps (?1, a JSON array of
+	// [sqid, app] pairs): what each is, and its newest
+	// deploy when that is no older than the app. Each pair is looked up by
+	// its keys; audit_by_deploy gives its deploys without a table row.
+	opSQLDeployedApps = `WITH asked AS MATERIALIZED (SELECT json_extract(value, '$[0]') AS sqid, json_extract(value, '$[1]') AS app FROM json_each(?1)),
+live AS MATERIALIZED (SELECT accounts.sqid AS sqid, apps.account_id AS account, apps.app AS app, apps.created_at AS created,
+    apps.demo_id AS demo, apps.linked_link_id AS link
+  FROM asked CROSS JOIN accounts ON accounts.sqid = asked.sqid AND accounts.deleted_at = 0
+  CROSS JOIN apps ON apps.account_id = accounts.id AND apps.app = asked.app AND apps.deleted_at = 0),
+last AS MATERIALIZED (SELECT live.sqid AS sqid, live.app AS app, live.created AS created, live.demo AS demo, live.link AS link, MAX(audit.id) AS id
+  FROM live CROSS JOIN audit INDEXED BY audit_by_deploy
+    ON audit.` + opDeploysOnly + ` AND audit.account_id = live.account AND audit.app = live.app
+  GROUP BY live.account, live.app)
+SELECT last.sqid, last.app, last.demo, last.link, audit.created_at
+FROM last CROSS JOIN audit ON audit.id = last.id AND audit.created_at >= last.created`
 )
 
 // OperatorAccount is an account row as an operator page sees it, deleted
@@ -220,6 +265,21 @@ func (s *Store) OperatorAccountBySqid(sqid string) (*OperatorAccount, error) {
 	}
 	a.Deleted = deleted != 0
 	return &a, nil
+}
+
+// Path is the account's row on /fleet/accounts.
+func (a PersonAccount) Path() string { return opAccountHref(a.Sqid) }
+
+// Path is the account's row on /fleet/accounts.
+func (a AccountRow) Path() string { return opAccountHref(a.Sqid) }
+
+// AccountPath is the account's row on /fleet/accounts; "" when the row
+// names no account.
+func (r FeedRow) AccountPath() string {
+	if r.AccountSqid == "" {
+		return ""
+	}
+	return opAccountHref(r.AccountSqid)
 }
 
 // PersonAccount is one live account a person is a member of, on the

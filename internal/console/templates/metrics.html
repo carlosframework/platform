@@ -9,13 +9,13 @@
 {{if .MetricAlerts}}
 <div rst-box-head><h2 co-neg>Alerts</h2></div>
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Box</th><th>Rule</th><th>Value</th><th co-m-hide>Fired</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Box</th><th co-m-sub>Rule</th><th co-m-val>Value</th><th co-m-hide>Fired</th></tr>
   {{range .MetricAlerts}}
   <tr>
     <td>{{.Box}}</td>
-    <td>{{.Rule}}{{if .Detail}} ({{.Detail}}){{end}}</td>
-    <td co-neg>{{alertVal .Rule .Value}}</td>
+    <td co-m-sub>{{.Rule}}{{if .Detail}} ({{.Detail}}){{end}}</td>
+    <td co-neg co-m-val>{{alertVal .Rule .Value}}</td>
     <td co-m-hide>{{fmtTime .FiredAt}}</td>
   </tr>
   {{end}}
@@ -27,21 +27,23 @@
 {{range .Metrics}}
 <div rst-box-head><h2>{{.Box}}</h2></div>
 <p co-note>Latest {{fmtTime .At}}</p>
+<div co-stats>
 <section rst-stats co-spark-stats aria-label="{{.Box}} headline metrics">
   <div rst-stat><span rst-stat-label>CPU</span><span rst-stat-num>{{pct .CPU}}</span><svg co-spark viewBox="0 0 240 40" aria-hidden="true"><polyline fill="none" stroke="currentColor" points="{{.SparkCPU}}"/></svg></div>
   <div rst-stat><span rst-stat-label>Memory</span><span rst-stat-num>{{pct .Mem}}</span><svg co-spark viewBox="0 0 240 40" aria-hidden="true"><polyline fill="none" stroke="currentColor" points="{{.SparkMem}}"/></svg></div>
   <div rst-stat><span rst-stat-label>Disk</span><span rst-stat-num>{{pct .Disk}}</span><svg co-spark viewBox="0 0 240 40" aria-hidden="true"><polyline fill="none" stroke="currentColor" points="{{.SparkDisk}}"/></svg></div>
 </section>
+</div>
 
 {{if .Units}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Unit</th><th>CPU</th><th>Memory</th><th co-m-hide>IO</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Unit</th><th co-m-val>CPU</th><th co-m-subval>Memory</th><th co-m-hide>IO</th></tr>
   {{range .Units}}
   <tr>
     <td>{{.Unit}}</td>
-    <td>{{pct .CPUFrac}}</td>
-    <td>{{bytesOrDash .MemBytes}}</td>
+    <td co-m-val>{{pct .CPUFrac}}</td>
+    <td co-m-subval>{{bytesOrDash .MemBytes}}</td>
     <td co-m-hide>R {{bytesOrDash .ReadBytes}} &middot; W {{bytesOrDash .WriteBytes}}</td>
   </tr>
   {{end}}
@@ -57,17 +59,17 @@
 <p co-note>This page shows the time to first byte for page requests among the last 2,048 measured requests. Warm requests make no S3 or box requests before the first byte. They use memory and the console database and have a 150 ms budget. Cold requests make at least one S3 or box request before the first byte and have a 500 ms budget.</p>
 {{if .ConsoleSpeed}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Route</th><th co-m-hide>Warm</th><th>Over 150 ms</th><th co-m-hide>Cold</th><th>Over 500 ms</th><th co-m-hide>p50</th><th>p95</th><th co-m-hide>S3 requests</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Route</th><th co-m-hide>Warm</th><th co-m-subval>Over 150 ms</th><th co-m-hide>Cold</th><th co-m-hide>Over 500 ms</th><th co-m-hide>p50</th><th co-m-val>p95</th><th co-m-hide>S3 requests</th></tr>
   {{range .ConsoleSpeed}}
   <tr>
     <td>{{.Route}}</td>
     <td co-m-hide>{{.Warm}}</td>
-    <td>{{.WarmOver}}</td>
+    <td co-m-subval>{{.WarmOver}}</td>
     <td co-m-hide>{{.Cold}}</td>
-    <td>{{.ColdOver}}</td>
+    <td co-m-hide>{{.ColdOver}}</td>
     <td co-m-hide>{{.P50}}</td>
-    <td>{{.P95}}</td>
+    <td co-m-val>{{.P95}}</td>
     <td co-m-hide>{{.S3}}</td>
   </tr>
   {{end}}
@@ -78,15 +80,15 @@
 <p co-note>Each change is timed from when the console has read the whole request to its first byte. Upload time does not count. The budget is 500 ms.</p>
 {{if .ConsoleChanges}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Route</th><th co-m-hide>Requests</th><th>Over 500 ms</th><th co-m-hide>p50</th><th>p95</th><th co-m-hide>S3 requests</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Route</th><th co-m-hide>Requests</th><th co-m-subval>Over 500 ms</th><th co-m-hide>p50</th><th co-m-val>p95</th><th co-m-hide>S3 requests</th></tr>
   {{range .ConsoleChanges}}
   <tr>
     <td>{{.Route}}</td>
     <td co-m-hide>{{.Requests}}</td>
-    <td>{{.WriteOver}}</td>
+    <td co-m-subval>{{.WriteOver}}</td>
     <td co-m-hide>{{.P50}}</td>
-    <td>{{.P95}}</td>
+    <td co-m-val>{{.P95}}</td>
     <td co-m-hide>{{.S3}}</td>
   </tr>
   {{end}}

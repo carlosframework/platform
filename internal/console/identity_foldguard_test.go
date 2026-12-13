@@ -478,6 +478,8 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/opbilling_money.go: paymentRowEUR: strings.ToLower(p.SettledCurrency)":                                                                 {1, whyCurrency},
 	"internal/console/opbilling_money.go: settledEUR: strings.ToLower(currency)":                                                                             {1, whyCurrency},
 	"internal/console/opbilling_overview.go: opBillingNatives: strings.ToLower(p.SettledCurrency)":                                                           {1, whyCurrency},
+	"internal/console/opdirectory.go: opSearchMatches: strings.ToLower(h)":                                                                                   {1, whySearch},
+	"internal/console/opdirectory.go: opSearchMatches: strings.ToLower(q)":                                                                                   {1, whySearch},
 	"internal/console/oplegal.go: legalPublishedText: unicode.ToLower(r)":                                                                                    {1, whyDisplay},
 	"internal/console/oplegal.go: svgFuncsOK: strings.ToLower(v)":                                                                                            {1, whySVG},
 	"internal/console/oplegal.go: svgLogoOK: strings.ToLower(a.Name.Local)":                                                                                  {1, whySVG},

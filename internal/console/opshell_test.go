@@ -151,10 +151,13 @@ func assertOpShell(t *testing.T, path, body string, billing bool) {
 			t.Errorf("%s: %s does not load from /static/", path, tag)
 		}
 	}
-	for _, sheet := range []string{"rastrillo/tokens.css", "rastrillo/day.css", "rastrillo/shell.css"} {
+	for _, sheet := range []string{"fiesta/2.1.0/core.css", "fiesta/2.1.0/extras.css", "fiesta/2.1.0/day.css", "fiesta/2.1.0/shell-console.css", "ops.css"} {
 		if !strings.Contains(body, `<link rel="stylesheet" href="`+assetURL(sheet)+`">`) {
 			t.Errorf("%s: does not link %s", path, sheet)
 		}
+	}
+	if strings.Contains(body, "/rastrillo/") {
+		t.Errorf("%s: still links a Rastrillo file", path)
 	}
 }
 
@@ -288,8 +291,8 @@ func TestRailHidesStorageFromOtherOperators(t *testing.T) {
 		t.Fatalf("/fleet/index = %d", status)
 	}
 	links := opNavLinks(t, body)
-	if len(links) != 11 {
-		t.Fatalf("the rail has %d links, want 11: %+v", len(links), links)
+	if len(links) != 13 {
+		t.Fatalf("the rail has %d links, want 13: %+v", len(links), links)
 	}
 	if strings.Contains(body, `href="/fleet/store"`) {
 		t.Fatal("an operator not on StoreOperators is shown /fleet/store")
@@ -336,11 +339,54 @@ func TestOperatorShellAccountMenu(t *testing.T) {
 		t.Errorf("the sign-out form does not carry the session's CSRF and its button:\n%s", form)
 	}
 	_, _, body = get(t, c, fx.ts.URL+"/fleet/store")
-	if !strings.Contains(body, `<a href="/fleet/index#nav-store" rel="up">Back</a>`) {
-		t.Error("/fleet/store's back strip does not link /fleet/index#nav-store")
+	if m := opShellUp.FindStringSubmatch(body); m == nil || m[1] != "/fleet/index#nav-store" {
+		t.Errorf("/fleet/store's up link is %q, want /fleet/index#nav-store", m)
 	}
 	if !strings.Contains(body, `<a id="nav-store" href="/fleet/store" aria-current="page">Storage requests</a>`) {
 		t.Error("/fleet/store's rail link is not nav-store, current")
+	}
+}
+
+var (
+	// opShellUp is the one-row bar's way back: an icon link named "Back".
+	opShellUp = regexp.MustCompile(`<a rst-shell-up href="([^"]*)" rel="up" aria-label="Back">`)
+	// opShellAccount is the bar's account dropdown, opened by its summary.
+	opShellAccount = regexp.MustCompile(`<details rst-dropdown rst-shell-account name="rst-shell-menu">\s*<summary>`)
+	// opOldShell is the Rastrillo console's two-row chrome: the Menu
+	// disclosure, its label and tail, and the back strip. name="rst-shell-
+	// menu" on the account dropdown is a value, not the attribute.
+	opOldShell = regexp.MustCompile(`\srst-shell-(?:menu|menu-label|tail|back)[\s>=]`)
+)
+
+// On a phone the operator shell is Fiesta's one header row: the bar holds
+// the up link (an icon named "Back", to the page's row on the index), the
+// brand and the account dropdown. No Menu button, no back strip.
+func TestOpShellOneHeaderRow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	for path, up := range map[string]string{
+		"/fleet":       "/fleet/index#nav-dashboard",
+		"/fleet/boxes": "/fleet/index#nav-boxes",
+	} {
+		status, _, body := get(t, c, fx.ts.URL+path)
+		if status != http.StatusOK {
+			t.Fatalf("%s = %d", path, status)
+		}
+		if n := strings.Count(body, "<header rst-shell-bar>"); n != 1 || strings.Count(body, "rst-shell-bar") != 1 {
+			t.Errorf("%s: %d <header rst-shell-bar>, want exactly one bar", path, n)
+		}
+		if ups := opShellUp.FindAllStringSubmatch(body, -1); len(ups) != 1 || ups[0][1] != up {
+			t.Errorf("%s: up links %q, want one to %s", path, ups, up)
+		}
+		if !opShellAccount.MatchString(body) {
+			t.Errorf("%s: no <details rst-shell-account> in the bar", path)
+		}
+		if m := opOldShell.FindString(body); m != "" {
+			t.Errorf("%s: carries the two-row shell's %q", path, m)
+		}
+		if strings.Contains(body, "Menu") {
+			t.Errorf("%s: carries the word Menu", path)
+		}
 	}
 }
 

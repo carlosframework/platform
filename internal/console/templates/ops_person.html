@@ -5,10 +5,12 @@
 {{define "ops_person"}}{{template "op_top" .}}
 {{template "op_page_header" (opHeader .Title "Their accounts and latest activity.")}}
 {{with .Person}}
+<div co-stats>
 <div rst-stats rst-card>
   {{- range .Stats}}
   {{template "op_stat" .}}
   {{- end}}
+</div>
 </div>
 
 <div rst-box-head><h2>Accounts</h2></div>
@@ -16,7 +18,7 @@
 <div rst-card co-cols="personaccts">
   <div rst-lrow="head"><span>Account</span><span>Role</span><span>Plan</span><span>Apps</span></div>
   {{- range .Person.Accounts}}
-  <div rst-lrow><a class="rst-nm" href="/fleet/activity?account={{.Sqid}}">{{.Name}}</a><span>{{.Role}}</span>{{if .Plan}}<span>{{.Plan}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span>{{opnum .Apps}}</span></div>
+  <div rst-lrow><a class="rst-nm" href="{{.Path}}">{{.Name}}</a><span>{{.Role}}</span>{{if .Plan}}<span>{{.Plan}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span>{{opnum .Apps}}</span></div>
   {{- end}}
 </div>
 {{else}}{{template "op_empty" (opEmpty "" "Not a member of any account.")}}{{end}}
@@ -26,7 +28,7 @@
 <div rst-card co-cols="personfeed">
   <div rst-lrow="head"><span>When</span><span>Account</span><span>What</span><span>App</span></div>
   {{- range .Feed}}
-  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{if .AccountSqid}}<a href="/fleet/activity?account={{.AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{if .AccountSqid}}<a href="{{.AccountPath}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
   {{- end}}
 </div>
 {{else}}{{template "op_empty" (opEmpty "" "No activity yet.")}}{{end}}

@@ -1,0 +1,99 @@
+{
+  "status": "draft, awaiting copy review (plan 2026-12-12-console-analytics-r1.md, Task 1)",
+  "approved_by": "",
+  "approved_on": "",
+  "source": "",
+  "note": "File is repo-root relative and is where the plan's tasks put each string. Placeholders in braces are filled in by code. On approval, replace each text with Paul's text verbatim, fill approved_by, approved_on and source, and delete status.",
+  "entries": [
+    {
+      "id": "applist.analytics",
+      "file": "internal/console/applistcopy.go",
+      "text": "Analytics",
+      "section": "Apps list",
+      "label": "Analytics link on each app row",
+      "context": "A small link at the end of every app row on the account's Apps page, desktop and phone, including starred and temporary apps. It opens that app's Analytics page in one click, even when analytics is off (that page is where an owner turns it on).",
+      "notes": "One word if possible: it sits beside the status, region and version on a crowded row."
+    },
+    {
+      "id": "applist.analytics.label",
+      "file": "internal/console/applistcopy.go",
+      "text": "Analytics for {app}",
+      "section": "Apps list",
+      "label": "Screen reader name of the Analytics link",
+      "context": "What a screen reader announces for the Analytics link above, so a list of rows does not read as Analytics, Analytics, Analytics. {app} is the app's name, for example shop.",
+      "notes": "Must start with the visible link text, so voice control users can say what they see."
+    },
+    {
+      "id": "applist.star",
+      "file": "internal/console/applistcopy.go",
+      "text": "Star {app}",
+      "section": "Apps list",
+      "label": "Screen reader name of the star button (not starred yet)",
+      "context": "The star button on an app row has only an icon. This is what a screen reader announces for it. Today every row says Star app; naming the app tells rows apart. {app} is the app's name.",
+      "notes": "Was: Star app"
+    },
+    {
+      "id": "applist.unstar",
+      "file": "internal/console/applistcopy.go",
+      "text": "Unstar {app}",
+      "section": "Apps list",
+      "label": "Screen reader name of the star button (already starred)",
+      "context": "The same star button once the app is starred: pressing it takes the star away. {app} is the app's name.",
+      "notes": "Was: Unstar app"
+    },
+    {
+      "id": "app.title",
+      "file": "internal/console/mobilenav.go",
+      "text": "{section} · {app} · {account}",
+      "section": "Browser tab",
+      "label": "Browser tab title on every app page",
+      "context": "The title in the browser tab on an app's pages, for example Analytics · shop · shop. Today it is only the app's name, so several tabs on one app look the same. {section} is the page's tab name (Overview, Analytics, Settings and so on), {app} the app and {account} the account. The console's own name is added at the end by the layout, after another middle dot.",
+      "notes": "The middle dot is the separator the console's titles already use. On an app's section list on a phone there is no section, and the title is {app} · {account}."
+    },
+    {
+      "id": "analytics.chart.day",
+      "file": "internal/console/templates/app_analytics.html",
+      "text": "Page views by day",
+      "section": "Analytics page",
+      "label": "Chart heading, 7 or 30 days",
+      "context": "A visible heading above the bar chart on the Analytics page and on the Overview's traffic card, when each bar is a day. Today the chart has no visible title, and it sits under three numbers (page views, visitors, data served), so it is not clear which one it plots.",
+      "notes": "Names the series and the grain."
+    },
+    {
+      "id": "analytics.chart.hour",
+      "file": "internal/console/templates/app_analytics.html",
+      "text": "Page views by hour",
+      "section": "Analytics page",
+      "label": "Chart heading, one day",
+      "context": "The same heading when the chart shows one day, a bar per hour (Today, or a past day opened from the daily chart).",
+      "notes": "Pairs with the heading above."
+    },
+    {
+      "id": "analytics.chart.hint",
+      "file": "internal/console/templates/app_analytics.html",
+      "text": "Select a day to see its hours.",
+      "section": "Analytics page",
+      "label": "Hint under the chart heading",
+      "context": "A short muted line under the daily chart's heading. Each day's bar opens that day hour by hour, but nothing on the page says so; on a desktop the only clue is the pointer changing. Shown only on daily charts, where the bars are links.",
+      "notes": "Works for mouse, keyboard and touch, so avoid click or tap."
+    },
+    {
+      "id": "analytics.botshare",
+      "file": "internal/console/analyticsdisplay.go",
+      "text": "Bots made {share} of page requests.",
+      "section": "Analytics page",
+      "label": "Bot share line",
+      "context": "A sentence in the small note under the chart, right after the existing one that says how many bot requests were left out of page views. {share} is a percentage such as 17%, <1% or >99%. It is bots out of all requests for HTML pages in the selected period (page views plus bot requests). Images, scripts, API calls and other responses are not counted at all, so it must not read as a share of all traffic. Shown only when at least one bot was seen; with none, the note already says No bots detected.",
+      "notes": "Must not claim to cover all HTTP traffic, or that the rest are verified people."
+    },
+    {
+      "id": "analytics.error",
+      "file": "internal/console/analyticsview.go",
+      "text": "The analytics couldn't be read just now. Try again in a moment.",
+      "section": "Analytics page",
+      "label": "Error when the numbers cannot be read",
+      "context": "A banner at the top of the Analytics page when the console could not read the counts. From this release it stands alone: the page shows the period links and this banner, and no numbers, chart or No page views text, so a failed read never looks like a quiet day.",
+      "notes": "Was: The analytics could not be read just now — try again in a moment. (The em dash breaks the copy rules.)"
+    }
+  ]
+}

@@ -21,6 +21,33 @@ type opShell struct {
 	Billing        bool
 }
 
+// opPageData is the operator pages' views, one per page that has its own
+// view type, embedded in page so templates keep reading .Dash, .People and
+// the rest. A page sets only its own field; the others stay nil.
+type opPageData struct {
+	// Dash is the dashboard's data (/fleet, opdashboard.go).
+	Dash *dashView
+
+	// People is People and accounts' data (/fleet/people, oppeople.go).
+	People *peopleView
+
+	// Legal is the legal page's data (/fleet/legal, oplegal.go).
+	Legal *legalView
+
+	// Feed is Activity's data (/fleet/activity, opactivity.go).
+	Feed *feedView
+
+	// Person is one person's page data (/fleet/people/{address},
+	// opperson.go).
+	Person *personView
+
+	// OpAccounts is Accounts' data (/fleet/accounts, opaccounts.go).
+	OpAccounts *opAccountsView
+
+	// OpApps is Apps' data (/fleet/apps, opapps.go).
+	OpApps *opAppsView
+}
+
 // opRailItem is one link in the rail. StoreOnly items show only to a store
 // operator (Config.StoreOperators), since their page refuses everyone else.
 // BillingOnly items show only on a console with billing on: without it
@@ -35,6 +62,8 @@ type opRailItem struct {
 var opRail = []opRailItem{
 	{Key: "dashboard", Href: "/fleet", Label: "Dashboard"},
 	{Key: "billing", Href: "/fleet/billing", Label: billCopyRail, BillingOnly: true},
+	{Key: "accounts", Href: "/fleet/accounts", Label: "Accounts"},
+	{Key: "apps", Href: "/fleet/apps", Label: "Apps"},
 	{Key: "people", Href: "/fleet/people", Label: "People and accounts"},
 	{Key: "activity", Href: "/fleet/activity", Label: "Activity"},
 	{Key: "boxes", Href: "/fleet/boxes", Label: "Boxes"},

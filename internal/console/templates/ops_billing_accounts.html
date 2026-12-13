@@ -22,6 +22,7 @@
   {{- end}}
 </div>
 <p co-note>{{.MonthNote}}</p>
+<p co-note>{{.CostsNote}}</p>
 {{with .HistoryNote}}<p co-note>{{.}}</p>{{end}}
 {{template "op_bill_whys" .Whys}}
 {{if .PageLine}}<nav rst-pagination aria-label="{{.PageLine}}">

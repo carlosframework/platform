@@ -9,37 +9,39 @@
 {{if .Fleet}}
 <p co-note>Generated {{fmtTime .Fleet.GeneratedAt}}</p>
 
+<div co-stats>
 <section rst-stats aria-label="Fleet summary">
   {{template "op_stat" (opStat "Instances" (intOrDash (mapGet .Fleet.Instances "total")) (printf "static %s · resident %s · hibernating %s · awake %s · asleep %s" (intOrDash (mapGet .Fleet.Instances "static")) (intOrDash (mapGet .Fleet.Instances "resident")) (intOrDash (mapGet .Fleet.Instances "hibernating")) (intOrDash (mapGet .Fleet.Instances "awake")) (intOrDash (mapGet .Fleet.Instances "asleep"))) true)}}
   {{template "op_stat" (opStat "Capacity" (strOrDash .Fleet.Capacity.Level) "" false)}}
   {{template "op_stat" (opStat "Replication" (boolWord .Fleet.Replication.Healthy "healthy" "unhealthy") "" false)}}
   {{template "op_stat" (opStat "Adoption" (boolWord .Fleet.AdoptionRunning "running" "not running") "" false)}}
 </section>
+</div>
 
 <div rst-box-head><h2>Boxes</h2></div>
 {{if .Fleet.Boxes}}
 <div rst-card class="co-table-wrap">
-<table co-table>
+<table co-table co-phone-rows>
   <tr>
-    <th>Label</th><th>{{$.RegionCopy.PickerLabel}}</th><th>Load</th>
-    <th>Static</th><th>Resident</th><th>Hibernating</th><th>Awake</th><th>Asleep</th>
-    <th>Adoption</th>
-    <th>Config sync</th>
-    <th></th>
+    <th>Label</th><th co-m-sub>{{$.RegionCopy.PickerLabel}}</th><th co-m-val>Load</th>
+    <th co-m-hide>Static</th><th co-m-hide>Resident</th><th co-m-hide>Hibernating</th><th co-m-hide>Awake</th><th co-m-hide>Asleep</th>
+    <th co-m-hide>Adoption</th>
+    <th co-m-hide>Config sync</th>
+    <th co-m-hide></th>
   </tr>
   {{range .Fleet.Boxes}}
   <tr id="box-{{.Label}}">
     <td>{{if .Name}}{{.Name}} <span co-note>{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
-    <td>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
-    <td>{{strOrDash .Load}}</td>
-    <td>{{.Routes.Static}}</td>
-    <td>{{.Routes.Resident}}</td>
-    <td>{{.Routes.Hibernating}}</td>
-    <td>{{intOrDash .Routes.Awake}}</td>
-    <td>{{intOrDash .Routes.Asleep}}</td>
-    <td>{{boolWord .AdoptionRunning "running" "not running"}}</td>
-    <td>{{boolWord .ConfigPathRunning "armed" "not armed"}}</td>
-    <td>{{if .Stale}}{{template "op_status" (opPill "stale" "negative")}}{{end}}</td>
+    <td co-m-sub>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
+    <td co-m-val>{{strOrDash .Load}}</td>
+    <td co-m-hide>{{.Routes.Static}}</td>
+    <td co-m-hide>{{.Routes.Resident}}</td>
+    <td co-m-hide>{{.Routes.Hibernating}}</td>
+    <td co-m-hide>{{intOrDash .Routes.Awake}}</td>
+    <td co-m-hide>{{intOrDash .Routes.Asleep}}</td>
+    <td co-m-hide>{{boolWord .AdoptionRunning "running" "not running"}}</td>
+    <td co-m-hide>{{boolWord .ConfigPathRunning "armed" "not armed"}}</td>
+    <td{{if .Stale}} co-m-subval>{{template "op_status" (opPill "stale" "negative")}}{{else}} co-m-hide>{{end}}</td>
   </tr>
   {{end}}
 </table>
@@ -49,16 +51,16 @@
 <div rst-box-head><h2>Apps</h2></div>
 {{if .Fleet.Apps}}
 <div rst-card class="co-table-wrap">
-<table co-table>
-  <tr><th>Name</th><th>{{$.RegionCopy.PickerLabel}}</th><th>Instances</th><th>Healthy</th><th>Channel</th><th>Version</th></tr>
+<table co-table co-phone-rows>
+  <tr><th>Name</th><th co-m-sub>{{$.RegionCopy.PickerLabel}}</th><th co-m-val>Instances</th><th co-m-subval>Healthy</th><th co-m-hide>Channel</th><th co-m-hide>Version</th></tr>
   {{range .Fleet.Apps}}
   <tr>
     <td>{{.Name}}</td>
-    <td>{{with index $.FleetAppRegions .Name}}{{.}}{{else}}—{{end}}</td>
-    <td>{{.Instances}}</td>
-    <td>{{if .Healthy}}healthy{{else}}unhealthy{{end}}</td>
-    <td>{{.Channel}}</td>
-    <td>{{.Version}}</td>
+    <td co-m-sub>{{with index $.FleetAppRegions .Name}}{{.}}{{else}}—{{end}}</td>
+    <td co-m-val>{{.Instances}}</td>
+    <td co-m-subval>{{if .Healthy}}healthy{{else}}unhealthy{{end}}</td>
+    <td co-m-hide>{{.Channel}}</td>
+    <td co-m-hide>{{.Version}}</td>
   </tr>
   {{end}}
 </table>
@@ -86,32 +88,32 @@
 <div rst-box-head><h2>Hosts</h2></div>
 {{if .HostsUnread}}{{template "op_empty" (opEmpty "" .HostsUnread)}}{{end}}
 <div rst-card class="co-table-wrap">
-<table co-table>
+<table co-table co-phone-rows>
   <tr>
-    <th>Host</th><th>Region</th><th>Release</th><th>Tunnel</th>
-    <th>Memory</th><th>Load</th><th>Disk free</th><th>Last report</th>
+    <th>Host</th><th co-m-sub>Region</th><th co-m-hide>Release</th><th co-m-hide>Tunnel</th>
+    <th co-m-val>Memory</th><th co-m-hide>Load</th><th co-m-hide>Disk free</th><th co-m-hide>Last report</th>
   </tr>
   {{range .Hosts}}
   <tr>
     <td>{{if .Name}}{{.Name}} <span co-note>{{.Label}}</span>{{else}}{{.Label}}{{end}}</td>
-    <td>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
+    <td co-m-sub>{{with index $.BoxRegions .Label}}{{.}}{{else}}{{emptyOrDash .Region}}{{end}}</td>
     {{if .Metrics}}
-    <td>{{emptyOrDash .Metrics.Release}}</td>
-    <td>{{emptyOrDash .Metrics.Tunnel}}</td>
+    <td co-m-hide>{{emptyOrDash .Metrics.Release}}</td>
+    <td co-m-hide>{{emptyOrDash .Metrics.Tunnel}}</td>
     {{$mem := printf "%s / %s" (bytesOrDash (memUsed .Metrics)) (bytesOrDash .Metrics.MemTotalBytes)}}{{$used := memUsedPct .Metrics}}
-    <td>{{if ge $used 0}}{{template "op_meter" (opMeter $used $mem)}}{{else}}{{$mem}}{{end}}</td>
-    <td>{{loadOrDash .Metrics.Load1}}</td>
-    <td>{{bytesOrDash .Metrics.DiskFreeBytes}}</td>
-    <td>{{fmtTime .LastSeen}}</td>
+    <td co-m-val>{{if ge $used 0}}{{template "op_meter" (opMeter $used $mem)}}{{else}}{{$mem}}{{end}}</td>
+    <td co-m-hide>{{loadOrDash .Metrics.Load1}}</td>
+    <td co-m-hide>{{bytesOrDash .Metrics.DiskFreeBytes}}</td>
+    <td co-m-hide>{{fmtTime .LastSeen}}</td>
     {{else if .Stale}}
     {{/* An unreachable host says how long it has been dark and nothing else:
          its last readings are history, and a history rendered in a "now"
          column is how an outage gets missed. */}}
-    <td colspan="5">{{template "op_status" (opPill "unreachable" "negative")}} last heartbeat {{.Dark}} ago</td>
-    <td>{{fmtTime .LastSeen}}</td>
+    <td colspan="5" co-m-val>{{template "op_status" (opPill "unreachable" "negative")}} last heartbeat {{.Dark}} ago</td>
+    <td co-m-hide>{{fmtTime .LastSeen}}</td>
     {{else}}
-    <td colspan="5" co-note>no metrics block — this host predates raw metric reporting</td>
-    <td>{{fmtTime .LastSeen}}</td>
+    <td colspan="5" co-note co-m-line>no metrics block — this host predates raw metric reporting</td>
+    <td co-m-hide>{{fmtTime .LastSeen}}</td>
     {{end}}
   </tr>
   {{end}}

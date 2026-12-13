@@ -524,13 +524,42 @@ func (fx *reportFx) tick(t *testing.T) bool {
 	fx.now = fx.now.Add(egressReportTick)
 	now := fx.now
 	fx.mu.Unlock()
-	if !fx.srv.egressReportDue(now) {
+	if due, _ := fx.srv.egressReportDue(now); !due {
 		return false
 	}
 	if err := fx.srv.egressReportPass(context.Background()); err != nil {
 		t.Fatalf("pass: %v", err)
 	}
 	return true
+}
+
+// With no allow, a due tick is Idle and says so; with one live allow it
+// is due and the pass runs (O1.4).
+func TestEgressReportIdleIsRecorded(t *testing.T) {
+	t.Parallel()
+	fx := newReportFx(t, "code-egress-report-idle")
+	fx.srv.jobs = newJobRegistry(nil)
+	now := fx.clock().Add(egressReportTick)
+	if due, idle := fx.srv.egressReportDue(now); due || !idle {
+		t.Fatalf("no allows: due %v idle %v, want false true", due, idle)
+	}
+	if fx.srv.egressReportStep(context.Background(), now) {
+		t.Fatal("a pass ran with no allow")
+	}
+	st, ok := jobStatusOf(fx.srv, "StartEgressReport")
+	if !ok || st.Skip != JobSkipIdle || st.SkipNote != jobNoteEgressIdle || st.LastChecked.IsZero() {
+		t.Fatalf("job = %+v (present %v), want Idle with its note", st, ok)
+	}
+	fx.mustPut(t, "shop", `{"egress_allow":["10.0.5.20"]}`, policyCreate)
+	if due, idle := fx.srv.egressReportDue(now); !due || idle {
+		t.Fatalf("one allow: due %v idle %v, want true false", due, idle)
+	}
+	if !fx.srv.egressReportStep(context.Background(), now) {
+		t.Fatal("the pass did not run with a live allow")
+	}
+	if st, _ := jobStatusOf(fx.srv, "StartEgressReport"); st.Skip != JobSkipNone || st.LastRan.IsZero() {
+		t.Fatalf("after the run: %+v, want Skip cleared and LastRan set", st)
+	}
 }
 
 // ticks runs n ticks and counts the passes.

@@ -250,6 +250,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /fleet/index":              claimPageRead(nil, "/fleet/index", "rst-shell-console=\"index\""),
 	"route GET /fleet/metrics":            claimPageRead(nil, "/fleet/metrics", "<h1>Metrics</h1>"),
 	"route GET /fleet/people":             claimPageRead(nil, "/fleet/people", "<h1>People and accounts</h1>"),
+	"route GET /fleet/accounts":           claimPageRead(nil, "/fleet/accounts", "<h1>Accounts</h1>"),
+	"route GET /fleet/apps":               claimPageRead(nil, "/fleet/apps", "<h1>Apps</h1>"),
 	"route GET /fleet/people/{address}":   claimPageRead(nil, "/fleet/people/paul@keymail.dev", "<h1>paul@keymail.dev</h1>"),
 	"route GET /fleet/protection":         claimPageRead(nil, "/fleet/protection", "<h1>Protection</h1>"),
 	"route GET /fleet/protection/data":    claimPageRead(nil, "/fleet/protection/data", `"unreadable_fleets"`),

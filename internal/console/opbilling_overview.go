@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -220,10 +219,9 @@ var opBillingOverviewWords = opBillingWords{
 // W is the overview's fixed words.
 func (*opBillingView) W() opBillingWords { return opBillingOverviewWords }
 
-// opBillingAccountHref is an account's page on the operator pages: the
-// activity view narrowed to it, as People and accounts links it.
+// opBillingAccountHref is an account's row on the Accounts page.
 func opBillingAccountHref(sqid string) string {
-	return "/fleet/activity?account=" + url.QueryEscape(sqid)
+	return opAccountHref(sqid)
 }
 
 // opBillingDate is a day as the billing lists write it: 7 Nov 2026.
@@ -568,17 +566,8 @@ func opBillingTiles(figs *[]opMoneyFigure, in opBillingInput, thisMonth moneyMon
 	}
 
 	// A converted total's note carries its own amounts and the rate day.
-	withNative := func(note string, f opMoneyFigure) string {
-		if f.Native == "" {
-			return note
-		}
-		return note + " (" + f.Native + "), " + rateNote
-	}
-	mrrNative := nativeAmounts{}
-	for c, annual := range rev.ByCurrency {
-		mrrNative[c] = divRound(annual, 12)
-	}
-	mrr := opBillingMoney(figs, "tile.mrr", in.Gate, arrUse, in.Platform, divRound(rev.EUR, 12), mrrNative)
+	withNative := func(note string, f opMoneyFigure) string { return opBillingWithNative(note, f, in) }
+	mrr := opBillingMRR(figs, in, arrUse)
 	received := opBillingMoney(figs, "tile.received", in.Gate, opBillingUse(inPayments, thisMonth.Currencies, ""), in.Platform,
 		thisMonth.Net, thisNative.Net)
 
@@ -609,6 +598,26 @@ func opBillingTiles(figs *[]opMoneyFigure, in opBillingInput, thisMonth moneyMon
 		payingTile,
 		stat(billCopyTileAttention, attention, billCopyAttentionNote),
 	}
+}
+
+// opBillingWithNative is a tile's note with f's native amounts and the
+// rate day after it when f converted anything; the note alone otherwise.
+func opBillingWithNative(note string, f opMoneyFigure, in opBillingInput) string {
+	if f.Native == "" {
+		return note
+	}
+	return note + " (" + f.Native + "), " + fmt.Sprintf(billCopyRateNote, opBillingRateDay(in.Rates.Day))
+}
+
+// opBillingMRR is the MRR figure: a twelfth of ARR, in euros, with its
+// own amounts in Native when any converted. The Billing overview's tile
+// and the Dashboard's Business row both show it.
+func opBillingMRR(figs *[]opMoneyFigure, in opBillingInput, arrUse moneyUse) opMoneyFigure {
+	mrrNative := nativeAmounts{}
+	for c, annual := range in.Rev.ByCurrency {
+		mrrNative[c] = divRound(annual, 12)
+	}
+	return opBillingMoney(figs, "tile.mrr", in.Gate, arrUse, in.Platform, divRound(in.Rev.EUR, 12), mrrNative)
 }
 
 // opBillingARRChart is ARR by day: one slot per day from the first stored

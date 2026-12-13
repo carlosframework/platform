@@ -23,8 +23,8 @@ import (
 	"github.com/carlosframework/platform/internal/usage"
 )
 
-// opShotPages is every operator page built so far, by its shot name.
-// Task 14 adds the rest.
+// opShotPages is every operator page, by its shot name. The billing pages
+// render because the screenshot console has billing on.
 var opShotPages = []struct{ name, path string }{
 	{"index", "/fleet/index"},
 	{"dashboard", "/fleet"},
@@ -32,6 +32,8 @@ var opShotPages = []struct{ name, path string }{
 	{"store", "/fleet/store"},
 	{"people", "/fleet/people"},
 	{"accounts", "/fleet/people?show=accounts"},
+	{"fleet-accounts", "/fleet/accounts"},
+	{"fleet-apps", "/fleet/apps"},
 	{"activity", "/fleet/activity"},
 	{"metrics", "/fleet/metrics"},
 	{"alerts", "/fleet/alerts"},
@@ -41,6 +43,11 @@ var opShotPages = []struct{ name, path string }{
 	{"architecture", "/fleet/architecture"},
 	{"backups", "/fleet/backups"},
 	{"legal", "/fleet/legal"},
+	{"protection", "/fleet/protection"},
+	{"person", "/fleet/people/ann@example.com"},
+	{"billing", "/fleet/billing"},
+	{"billing-accounts", "/fleet/billing/accounts"},
+	{"billing-payments", "/fleet/billing/payments"},
 }
 
 // opShotsProxy fronts the console for the screenshot browser: every request
@@ -192,9 +199,47 @@ func seedOperatorShotExtras(t *testing.T, fx *consoleFixture) {
 		Regions: []fleetBackupsRegion{fbHealthy(), failing}})
 }
 
+// opShotHeight is the browser window's height for a page shot: tall enough
+// that every operator page stacked at 320 px is whole, but Alerts, whose
+// rule forms run past what Chromium will draw; its connectors and signing
+// key, the parts with rows, are near the top.
+const opShotHeight = 9000
+
+// opShoot renders url width x height px wide into out with headless
+// Chromium, and fails the test when no picture comes back.
+func opShoot(t *testing.T, chromium, dir, out, url string, width, height int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, chromium, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+		"--user-data-dir="+filepath.Join(dir, "profile"), "--window-size="+strconv.Itoa(width)+","+strconv.Itoa(height),
+		"--screenshot="+out, url)
+	if msg, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("chromium %s: %v\n%s", out, err, msg)
+	}
+	if st, err := os.Stat(out); err != nil || st.Size() == 0 {
+		t.Fatalf("no screenshot at %s: %v", out, err)
+	}
+}
+
+// seedOperatorShotRows gives the lists that are empty on the seeded world
+// a row or two: a published DPA accepted for shop (Legal), and protection
+// counts for shop and notes (Protection).
+func seedOperatorShotRows(t *testing.T, fx *consoleFixture, w operatorWorld) {
+	t.Helper()
+	docID, lhID := dpaWorld(t, fx)
+	if _, err := fx.st.AcceptDPA(t.Context(), DPAAcceptance{AccountID: w.shop.ID, DocumentID: docID, LetterheadID: lhID,
+		LegalName: "Example Hosting Limited", Address: "1 Main Street", Country: "IE", SignerName: "Ann Example",
+		SignerRole: "Director", AcceptedBy: "ann@example.com", AcceptedIP: "127.0.0.1", AcceptedAt: w.now.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	fpGuard(t, fx.rel, "box-1", "shop.example.com", w.shop.Sqid, "shop", 400, 18, 6)
+	fpGuard(t, fx.rel, "box-1", "notes.example.com", w.notes.Sqid, "notes", 120, 3, 0)
+}
+
 // TestOperatorScreenshots is a review aid, not acceptance: it renders every
 // operator page on the seeded world at 1280, 1024 (the rail beside a
-// narrow main column) and 390 px wide, light and dark, with headless
+// narrow main column), 390 and 320 px wide, light and dark, with headless
 // Chromium, into $CONSOLE_OPS_SHOTS_DIR as <page>-<width>-<scheme>.png.
 // $CONSOLE_OPS_SHOTS_PAGES, a comma-separated list of shot names, narrows
 // it to those pages. It is skipped unless that directory is set and
@@ -214,8 +259,10 @@ func TestOperatorScreenshots(t *testing.T) {
 		t.Skip("no chromium on the PATH")
 	}
 	fx := newConsoleFixture(t)
+	enableBilling(t, fx.srv)
 	w := seedOperatorWorld(t, fx)
 	seedOperatorShotExtras(t, fx)
+	seedOperatorShotRows(t, fx, w)
 	// A deploy burst of ann's on shop, so Activity shows a fold and the
 	// dashboard her merged ship and promote.
 	for i, r := range []Activity{
@@ -274,23 +321,15 @@ func TestOperatorScreenshots(t *testing.T) {
 		if len(only) > 0 && !only[pg.name] {
 			continue
 		}
-		for _, width := range []int{1280, 1024, 390} {
+		for _, width := range []int{1280, 1024, 390, 320} {
 			for _, sc := range schemes {
 				out := filepath.Join(dir, pg.name+"-"+strconv.Itoa(width)+"-"+sc.name+".png")
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-				cmd := exec.CommandContext(ctx, chromium, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-					"--user-data-dir="+filepath.Join(dir, "profile"), "--window-size="+strconv.Itoa(width)+",2000",
-					"--screenshot="+out, sc.srv.URL+pg.path)
-				msg, err := cmd.CombinedOutput()
-				cancel()
-				if err != nil {
-					t.Fatalf("chromium %s: %v\n%s", out, err, msg)
-				}
-				if st, err := os.Stat(out); err != nil || st.Size() == 0 {
-					t.Fatalf("no screenshot at %s: %v", out, err)
-				}
+				opShoot(t, chromium, dir, out, sc.srv.URL+pg.path, width, opShotHeight)
 			}
 		}
+	}
+	if len(only) > 0 && !only["dashboard"] {
+		return
 	}
 	light, err := os.ReadFile(filepath.Join(dir, "dashboard-1280-light.png"))
 	if err != nil {
@@ -302,5 +341,92 @@ func TestOperatorScreenshots(t *testing.T) {
 	}
 	if bytes.Equal(light, dark) {
 		t.Error("the light and dark dashboard shots are the same image")
+	}
+}
+
+// TestOperatorBusinessShots takes the dashboard with a populated Business
+// row (four paying accounts, costs gathered) at 1280, 390 and 320 wide
+// into CONSOLE_OPS_SHOTS_DIR, as dashboard-business-WIDTH-light.png.
+func TestOperatorBusinessShots(t *testing.T) {
+	dir := os.Getenv("CONSOLE_OPS_SHOTS_DIR")
+	if dir == "" {
+		t.Skip("CONSOLE_OPS_SHOTS_DIR is not set")
+	}
+	chromium, err := exec.LookPath("chromium")
+	if err != nil {
+		t.Skip("no chromium on the PATH")
+	}
+	fx, _ := dashMarginWorld(t, overviewNow.Add(-time.Hour))
+	c := signInOperator(t, fx)
+	target, err := url.Parse(fx.ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(opShotsProxy(target, c.Jar.Cookies(target)))
+	t.Cleanup(srv.Close)
+	for _, width := range []int{1280, 390, 320} {
+		opShoot(t, chromium, dir, filepath.Join(dir, "dashboard-business-"+strconv.Itoa(width)+"-light.png"), srv.URL+"/fleet", width, 2400)
+	}
+}
+
+// TestOperatorBillingShots takes the three Billing pages with a populated
+// world (four paying accounts, a payment, costs gathered) at 1280, 390 and
+// 320 wide into CONSOLE_OPS_SHOTS_DIR, as billing-populated-PAGE-WIDTH-light.png,
+// so their lists can be checked with rows in them.
+func TestOperatorBillingShots(t *testing.T) {
+	dir := os.Getenv("CONSOLE_OPS_SHOTS_DIR")
+	if dir == "" {
+		t.Skip("CONSOLE_OPS_SHOTS_DIR is not set")
+	}
+	chromium, err := exec.LookPath("chromium")
+	if err != nil {
+		t.Skip("no chromium on the PATH")
+	}
+	fx, _ := dashMarginWorld(t, overviewNow.Add(-time.Hour))
+	c := signInOperator(t, fx)
+	target, err := url.Parse(fx.ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(opShotsProxy(target, c.Jar.Cookies(target)))
+	t.Cleanup(srv.Close)
+	for _, pg := range []struct{ name, path string }{
+		{"billing", "/fleet/billing"},
+		{"billing-accounts", "/fleet/billing/accounts"},
+		{"billing-payments", "/fleet/billing/payments"},
+	} {
+		for _, width := range []int{1280, 390, 320} {
+			out := filepath.Join(dir, "billing-populated-"+pg.name+"-"+strconv.Itoa(width)+"-light.png")
+			opShoot(t, chromium, dir, out, srv.URL+pg.path, width, 6000)
+		}
+	}
+}
+
+// TestOperatorBusinessUnreadableShots takes the dashboard with Billing's
+// inputs unreadable (the Business band's four cells all Not available yet)
+// at 390 and 720 wide (just above 44rem) as
+// dashboard-business-unreadable-WIDTH-light.png.
+func TestOperatorBusinessUnreadableShots(t *testing.T) {
+	dir := os.Getenv("CONSOLE_OPS_SHOTS_DIR")
+	if dir == "" {
+		t.Skip("CONSOLE_OPS_SHOTS_DIR is not set")
+	}
+	chromium, err := exec.LookPath("chromium")
+	if err != nil {
+		t.Skip("no chromium on the PATH")
+	}
+	fx, _ := overviewFixture(t)
+	if _, err := fx.st.db.Exec(`DROP TABLE billing_arr_daily`); err != nil {
+		t.Fatal(err)
+	}
+	c := signInOperator(t, fx)
+	target, err := url.Parse(fx.ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(opShotsProxy(target, c.Jar.Cookies(target)))
+	t.Cleanup(srv.Close)
+	for _, width := range []int{390, 720} {
+		opShoot(t, chromium, dir, filepath.Join(dir, "dashboard-business-unreadable-"+strconv.Itoa(width)+"-light.png"), srv.URL+"/fleet", width, 1600)
 	}
 }

@@ -37,6 +37,7 @@ type opBillingAccountsView struct {
 	RateNote  string // BDP-5, when there are rates
 	MonthName string // the last complete month, as the overview names it
 	MonthNote string // BDP-117
+	CostsNote string // costs.note.s3: costs leave out storage requests
 	// HistoryNote is BDP-14 while the stored history is shorter than the
 	// month (opBillingHistoryNote); the handler sets it from the first
 	// stored snapshot day.
@@ -141,6 +142,7 @@ func buildOpBillingAccounts(rows []accountMoney, covered bool, in moneyInputs, r
 		Empty:     opBillingTabLabels[group][1],
 	}
 	v.MonthNote = fmt.Sprintf(billCopyAccountsMonthNote, v.MonthName)
+	v.CostsNote = costsNoteS3
 	if r.Day != "" {
 		v.RateNote = fmt.Sprintf(billCopyRateNoteLine, opBillingRateDay(r.Day))
 	}

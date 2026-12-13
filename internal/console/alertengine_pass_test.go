@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,7 +210,8 @@ func TestEnginePassFiveCycleRequests(t *testing.T) {
 	// Ruling R-41: a failed conditional read is not read again plainly, and
 	// a failed listing with times is not listed again plainly. An alert
 	// object and the status/boxes/ listing fail for five passes: the same
-	// requests, the failed ones once each.
+	// requests, the failed ones once a read. The heartbeat pass is the last
+	// of the five.
 	ef.fiveCycleRequests(t, "5 passes with an alert object and the heartbeat listing failing", 6*time.Minute,
 		func(q s3Req) bool {
 			return q.Key == "alerts/boxes/box-1.json" || (q.Key == "" && q.Prefix == alertStatusBoxesPrefix)
@@ -217,8 +219,14 @@ func TestEnginePassFiveCycleRequests(t *testing.T) {
 		map[string]int{"LIST alerts/boxes/": 5, "LIST status/boxes/": 1, "GET status/fleet.json": 1,
 			"GET alerts/boxes/box-1.json": 5, "GET alerts/boxes/box-2.json": 5, "GET alerts/boxes/box-3.json": 5})
 
-	// A heartbeat object failing costs its one read a heartbeat pass.
+	// A heartbeat run with a failed read is run again on the next pass, until
+	// all of it reads: a heartbeat object failing costs the heartbeat reads on
+	// every pass, once each.
 	want["GET alerts/boxes/box-1.json"] = 5
+	want["LIST status/boxes/"], want["GET status/fleet.json"] = 5, 5
+	for i := 1; i <= heartbeats; i++ {
+		want[fmt.Sprintf("GET status/boxes/box-%d.json", i)] = 5
+	}
 	ef.fiveCycleRequests(t, "5 passes with a heartbeat object failing", 11*time.Minute,
 		func(q s3Req) bool { return q.Key == "status/boxes/box-1.json" }, want)
 }
@@ -667,9 +675,9 @@ func TestEngineRefusesInHostClaim(t *testing.T) {
 	}
 }
 
-// The dashboard's view is the box rules' firing members: unknown before
-// the first pass, the box's FiredAt as since, a console rule left out, and
-// empty once cleared.
+// The dashboard's view is the firing members: unknown before the first
+// pass, the box's FiredAt as since, the console's own box_silent with them,
+// and empty once cleared.
 func TestEnginePassFeedsAlertsNow(t *testing.T) {
 	ef := newEngineFixture(t, nil)
 	if _, known := ef.srv.alertsNow.Firing(); known {
@@ -677,14 +685,16 @@ func TestEnginePassFeedsAlertsNow(t *testing.T) {
 	}
 	firedAt := alertT0.Add(-time.Hour)
 	publishAlert(t, ef.rel, boxAlert("box-1", "disk", metrics.RuleState{Firing: true, Value: 0.95, FiredAt: firedAt}))
-	ef.heartbeat(t, "box-2", alertT0.Add(-time.Hour), nil) // box_silent: a console rule
+	ef.heartbeat(t, "box-2", alertT0.Add(-time.Hour), nil)
 	ef.passAt(t, 0)
 	got, known := ef.srv.alertsNow.Firing()
-	if !known || len(got) != 1 || got[0].Box != "box-1" || got[0].Rule != "disk" || !got[0].Since.Equal(firedAt) {
-		t.Fatalf("firing %+v known %v, want box-1/disk since %v", got, known, firedAt)
+	if !known || len(got) != 2 || got[0].Box != "box-1" || got[0].Rule != "disk" || !got[0].Since.Equal(firedAt) ||
+		got[1].Box != "box-2" || got[1].Rule != "box_silent" {
+		t.Fatalf("firing %+v known %v, want box-1/disk since %v and box-2/box_silent", got, known, firedAt)
 	}
 	publishAlert(t, ef.rel, diskState("box-1", false))
-	ef.passAt(t, time.Minute)
+	ef.heartbeat(t, "box-2", alertT0.Add(5*time.Minute), nil)
+	ef.passesTo(t, time.Minute, 5*time.Minute)
 	if got, known := ef.srv.alertsNow.Firing(); !known || len(got) != 0 {
 		t.Fatalf("firing %+v known %v after the clear, want nothing", got, known)
 	}
@@ -1100,5 +1110,96 @@ func TestEnginePassBoxObjectConsoleKindsIgnored(t *testing.T) {
 	got := ef.mailsTo(opA)
 	if len(got) != 1 || !strings.Contains(got[0], "disk") {
 		t.Fatalf("mails = %v, want box-1's disk fire alone", got)
+	}
+}
+
+// The view carries each incident's ID and level and the signal's value, and
+// the console's own rules (a certificate and a silent box here) reach it.
+func TestAlertsNowCarriesIncidentAndConsoleRules(t *testing.T) {
+	ef := newEngineFixture(t, nil)
+	ef.operator(t, opA)
+	publishAlert(t, ef.rel, boxAlert("box-1", "disk", metrics.RuleState{Firing: true, Value: 0.95, FiredAt: alertT0}))
+	ef.heartbeat(t, "box-2", alertT0.Add(-time.Hour), nil)
+	ef.heartbeat(t, "box-3", alertT0, certReadings("www.example.com"))
+	ef.passAt(t, 0)
+	incidents, err := ef.st.RecentAlertIncidents(alertScopeFleet, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := map[string]alertIncident{}
+	for _, in := range incidents {
+		open[in.Rule] = in
+	}
+	got, _ := ef.srv.alertsNow.Firing()
+	seen := map[string]FiringAlert{}
+	for _, a := range got {
+		seen[a.Rule] = a
+	}
+	disk := seen["disk"]
+	if in := open["disk"]; in.ID == 0 || disk.Box != "box-1" || disk.IncidentID != in.ID || disk.Level != in.Level ||
+		!disk.HasValue || disk.Value != 0.95 {
+		t.Errorf("disk = %+v, incident %+v", disk, in)
+	}
+	if c, ok := seen["cert_expiring"]; !ok || c.Box != "www.example.com" || c.IncidentID != open["cert_expiring"].ID {
+		t.Errorf("cert_expiring = %+v in %+v", c, got)
+	}
+	if s, ok := seen["box_silent"]; !ok || s.Box != "box-2" || s.IncidentID != open["box_silent"].ID {
+		t.Errorf("box_silent = %+v in %+v", s, got)
+	}
+	// A console restart forgets the engine's memory: a console rule's start
+	// is the incident's opening, not the time of the first pass after it.
+	ef.restart()
+	ef.passAt(t, 10*time.Minute)
+	got, _ = ef.srv.alertsNow.Firing()
+	found := false
+	for _, a := range got {
+		if a.Rule == "cert_expiring" {
+			found = true
+			if !a.Since.Equal(open["cert_expiring"].OpenedAt) {
+				t.Errorf("cert_expiring since %v after a restart, want %v", a.Since, open["cert_expiring"].OpenedAt)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("cert_expiring missing after a restart: %+v", got)
+	}
+}
+
+// The callout names the incident in the rule's own words, with a link to it.
+func TestDashboardAlertItemExplainsItself(t *testing.T) {
+	ef := newEngineFixture(t, nil)
+	c := signInOperator(t, ef.consoleFixture)
+	ef.operator(t, opA)
+	publishAlert(t, ef.rel, boxAlert("box-1", "disk", metrics.RuleState{Firing: true, Value: 0.95, FiredAt: alertT0}))
+	ef.passAt(t, 0)
+	incidents, err := ef.st.RecentAlertIncidents(alertScopeFleet, 10)
+	if err != nil || len(incidents) != 1 {
+		t.Fatalf("incidents %+v, %v", incidents, err)
+	}
+	body := dashGet(t, ef.consoleFixture, c)
+	items := dashItems(t, body)
+	if len(items) != 1 {
+		t.Fatalf("items = %q", items)
+	}
+	href := fmt.Sprintf(`href="%s"`, alertIncidentHref(incidents[0].ID))
+	for _, want := range []string{alertRuleTitle("disk"), "box-1", html.EscapeString(alertRuleCopy("disk", "what_to_do")), href} {
+		if !strings.Contains(items[0], want) {
+			t.Errorf("the item lacks %q:\n%s", want, items[0])
+		}
+	}
+	if strings.Contains(body, "is firing on") {
+		t.Errorf("the old wording is still on the page")
+	}
+}
+
+// A console rule reaches the callout: a certificate expiring in 3 days.
+func TestDashboardConsoleRuleReachesCallout(t *testing.T) {
+	ef := newEngineFixture(t, nil)
+	c := signInOperator(t, ef.consoleFixture)
+	ef.operator(t, opA)
+	ef.heartbeat(t, "box-1", alertT0, certReadings("www.example.com"))
+	ef.passAt(t, 0)
+	if callout := dashCallout(t, dashGet(t, ef.consoleFixture, c)); !strings.Contains(callout, alertRuleTitle("cert_expiring")) {
+		t.Errorf("the callout lacks the certificate rule:\n%s", callout)
 	}
 }

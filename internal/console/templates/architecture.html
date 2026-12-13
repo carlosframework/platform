@@ -154,7 +154,7 @@ to any of them from a box it runs or the bucket it deploys from.</p>
 
 {{/* One resource table, rendered identically in both banks — the two halves
      of this page differ in what they contain and in nothing else. */}}
-{{define "archtable"}}<div rst-card class="co-table-wrap"><table co-table>
-  <tr><th>Name</th><th co-m-hide>Type</th><th co-m-hide>Region</th><th>Detail</th></tr>
-  {{range .Rows}}<tr><td>{{.Name}}</td><td co-m-hide><code>{{.NativeType}}</code></td><td co-m-hide>{{.Region}}</td><td co-note>{{.Detail}}</td></tr>{{end}}
+{{define "archtable"}}<div rst-card class="co-table-wrap"><table co-table co-phone-rows>
+  <tr><th>Name</th><th co-m-hide>Type</th><th co-m-hide>Region</th><th co-m-sub>Detail</th></tr>
+  {{range .Rows}}<tr><td>{{.Name}}</td><td co-m-hide><code>{{.NativeType}}</code></td><td co-m-hide>{{.Region}}</td><td co-note co-m-sub>{{.Detail}}</td></tr>{{end}}
 </table></div>{{end}}

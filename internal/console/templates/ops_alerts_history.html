@@ -7,18 +7,18 @@
 {{with .AlertHistory}}
 {{if .Rows}}
 <div rst-card class="co-table-wrap">
-<table co-table>
+<table co-table co-phone-rows>
   <tr>
-    <th>{{alertText "hist.col.rule"}}</th><th>{{alertText "hist.col.affected"}}</th><th>{{alertText "hist.col.level"}}</th>
-    <th>{{alertText "hist.col.opened"}}</th><th>{{alertText "hist.col.state"}}</th>
+    <th>{{alertText "hist.col.rule"}}</th><th co-m-sub>{{alertText "hist.col.affected"}}</th><th co-m-val>{{alertText "hist.col.level"}}</th>
+    <th co-m-hide>{{alertText "hist.col.opened"}}</th><th co-m-subval>{{alertText "hist.col.state"}}</th>
   </tr>
   {{range .Rows}}
   <tr id="incident-{{.ID}}">
     <td>{{.Rule}}</td>
-    <td>{{emptyOrDash .Affected}}</td>
-    <td>{{.Level}}</td>
-    <td>{{.Opened}}</td>
-    <td>{{.State}}</td>
+    <td co-m-sub>{{emptyOrDash .Affected}}</td>
+    <td co-m-val>{{.Level}}</td>
+    <td co-m-hide>{{.Opened}}</td>
+    <td co-m-subval>{{.State}}</td>
   </tr>
   {{end}}
 </table>

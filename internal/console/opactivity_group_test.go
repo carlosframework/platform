@@ -23,7 +23,7 @@ type dashActorCells struct{ Who, Actions, Latest, Apps string }
 
 var dashActorRow = regexp.MustCompile(`^><span class="rst-cell-mut" title="[^"]*">[^<]*</span>` +
 	`(?:<a href="[^"]*">([^<]*)</a>|<span>([^<]*)</span>)<span>([^<]*)</span>` +
-	`<span co-clip(?: title="[^"]*")?>([^<]*)</span>(<span>[^<]*</span>|<span class="rst-cell-mut">none</span>)</div>`)
+	`<span co-clip(?: title="[^"]*")?>([^<]*)</span>(<span>.*?</span>|<span class="rst-cell-mut">none</span>)</div>`)
 
 // dashActorRows is the dashboard's Latest activity: its head row and each
 // row parsed to its cells.
@@ -183,8 +183,8 @@ func TestDashboardLatestActivityIsOnePersonPerRow(t *testing.T) {
 	}
 	none := `<span class="rst-cell-mut">none</span>`
 	want := []dashActorCells{
-		{Who: "ann@example.com", Actions: groupActions(t, fx, "ann@example.com"), Latest: "shipped and promoted v7 to canary/eu (cli)", Apps: "<span>shop and 1 more</span>"},
-		{Who: "ben@example.com", Actions: groupActions(t, fx, "ben@example.com"), Latest: "Renamed notes", Apps: "<span>notes</span>"},
+		{Who: "ann@example.com", Actions: groupActions(t, fx, "ann@example.com"), Latest: "shipped and promoted v7 to canary/eu (cli)", Apps: `<span><a href="` + opAppHref(w.shop.Sqid, "shop") + `">shop</a> and 1 more</span>`},
+		{Who: "ben@example.com", Actions: groupActions(t, fx, "ben@example.com"), Latest: "Renamed notes", Apps: `<span><a href="` + opAppHref(w.notes.Sqid, "notes") + `">notes</a></span>`},
 		{Who: "cat@example.com", Actions: "1 action", Latest: "Signed in", Apps: none},
 		{Who: "paul@keymail.dev", Actions: "1 action", Latest: "Signed in for the first time", Apps: none},
 	}
@@ -193,6 +193,11 @@ func TestDashboardLatestActivityIsOnePersonPerRow(t *testing.T) {
 	}
 	if !slices.Equal(rows, want) {
 		t.Errorf("Latest activity =\n%+v\nwant\n%+v", rows, want)
+	}
+	for _, r := range rows {
+		if strings.Contains(r.Apps, `href="/a/"`) {
+			t.Errorf("%s: the Apps cell links to /a/: %s", r.Who, r.Apps)
+		}
 	}
 
 	// Eleven more people, each newer than ann: the ten newest show.
@@ -254,7 +259,7 @@ func TestActivityFoldsBursts(t *testing.T) {
 	if l := lines[0]; l.App != none || l.Account != none || l.Title != groupTitle(t0.Add(31*time.Minute)) {
 		t.Errorf("the sign-ins' fold = %+v, want no app or account, timed at the newest", l)
 	}
-	shopLink := `<a href="/fleet/activity?account=` + w.shop.Sqid + `">shop</a>`
+	shopLink := `<a href="` + opAccountHref(w.shop.Sqid) + `">shop</a>`
 	if l := lines[5]; l.App != "<span>shop</span>" || l.Account != shopLink || l.WhoHref != "/fleet/people/ann@example.com" ||
 		l.Title != groupTitle(t0.Add(26*time.Minute)) {
 		t.Errorf("ann's fold = %+v, want shop's, linking ann, timed at Burst 4", l)

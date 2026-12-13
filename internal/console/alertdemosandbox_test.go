@@ -384,8 +384,8 @@ func demoSandboxSwitchApp(t *testing.T, ef *engineFixture) {
 // reads rather than read them again. A steady heartbeat pass costs one
 // LIST of the fleet and one conditional GET per report, and both rules
 // judge from it: mailer_unarmed fires for the attached unarmed boxes and
-// demo_sandbox is quiet. A GET that fails is read once, and is unknown to
-// both: demo_sandbox fires for the box and mailer_unarmed keeps it.
+// demo_sandbox is quiet. A GET that fails is read once a run, which every
+// pass makes again until it reads, and is unknown to both: demo_sandbox fires for the box and mailer_unarmed keeps it.
 func TestEnginePassDemoSandboxSharedReads(t *testing.T) {
 	ef, wire := demoSandboxEngine(t, "box-1", "box-2")
 	demoSandboxSwitchApp(t, ef)
@@ -436,12 +436,23 @@ func TestEnginePassDemoSandboxSharedReads(t *testing.T) {
 	wire.mu.Unlock()
 	beat(alertT0.Add(9 * time.Minute))
 	wire.reset()
-	ef.passesTo(t, 10*time.Minute, 14*time.Minute)
+	ef.passesTo(t, 10*time.Minute, 10*time.Minute) // the heartbeat pass alone
 	wire.mu.Lock()
-	gets = wire.gets
+	gets = maps.Clone(wire.gets)
 	wire.mu.Unlock()
 	if !maps.Equal(gets, want) {
 		t.Fatalf("heartbeat pass with box-1 failing: GETs %v; want one GET per report", gets)
+	}
+	// The run is owed until every report reads: the next passes make it
+	// again, one GET per report each, for both rules.
+	ef.passesTo(t, 11*time.Minute, 14*time.Minute)
+	wire.mu.Lock()
+	gets = maps.Clone(wire.gets)
+	wire.mu.Unlock()
+	for key, n := range gets {
+		if n != 5 {
+			t.Fatalf("5 passes with box-1 failing: %d GETs of %s; want one a pass", n, key)
+		}
 	}
 	if m := members("demo_sandbox"); !strings.Contains(m, "fleets/demo/box-1") || strings.Contains(m, "box-2") || strings.Contains(m, "box-3") {
 		t.Fatalf("demo_sandbox members %s; want box-1 alone", m)

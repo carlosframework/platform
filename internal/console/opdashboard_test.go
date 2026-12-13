@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -15,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/status"
@@ -47,7 +51,7 @@ func opWorldClock() time.Time {
 // seedOperatorWorld signs Paul in as an operator and a store operator and
 // seeds the world the operator pages show (shared with Tasks 10, 11 and 14),
 // on one fixed clock at midday UTC (opWorldClock), set as the console's
-// opNow, so the seeding and every request read the same "now":
+// opNow and the alert engine's clock, so the seeding and every request read the same "now":
 //
 //   - eight people under example.com, joined over 30 days: two today, the
 //     rest 2, 5, 9, 21, 25 and 29 days ago, none 10 to 20 days ago; three of
@@ -67,6 +71,7 @@ func seedOperatorWorld(t *testing.T, fx *consoleFixture) operatorWorld {
 	c := signInOperator(t, fx)
 	now := opWorldClock()
 	fx.srv.opNow = func() time.Time { return now }
+	fx.srv.alertClock = fx.srv.opNow // the engine judges the boxes at the pages' now
 	if _, err := fx.st.db.Exec(`UPDATE users SET created_at = ? WHERE address = ?`,
 		now.Add(-45*24*time.Hour).Unix(), "paul@keymail.dev"); err != nil {
 		t.Fatal(err)
@@ -119,7 +124,9 @@ func seedOperatorWorld(t *testing.T, fx *consoleFixture) operatorWorld {
 		acct      *Account
 		app, user string
 	}{{shop, "shop", "ann@example.com"}, {notes, "notes", "ben@example.com"}} {
-		if _, err := fx.st.CreateAppIn(a.acct.ID, a.app, a.user, now); err != nil {
+		// A minute old, so the deploys below (5s ago) are the apps' own: a
+		// deploy older than its app is an earlier app's of the same name.
+		if _, err := fx.st.CreateAppIn(a.acct.ID, a.app, a.user, now.Add(-time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -233,6 +240,8 @@ func TestAttentionItemsEachCondition(t *testing.T) {
 		Name string `json:"name"`
 		Up   bool   `json:"up"`
 	}{Name: "edge", Up: true})
+	uncheckedAlerts := attentionItem{Lead: dashUncheckedAlerts, Unchecked: true, Href: "/fleet/alerts", Link: "Alerts"}
+	uncheckedStore := attentionItem{Lead: dashUncheckedStore, Unchecked: true, Href: "/fleet/store", Link: "Storage requests"}
 	for _, tc := range []struct {
 		name  string
 		in    attentionInput
@@ -241,27 +250,35 @@ func TestAttentionItemsEachCondition(t *testing.T) {
 		title string
 	}{
 		{"nothing wrong", attentionInput{Fleet: fresh, Boxes: []dashBox{healthy}, Now: now, AlertsKnown: true}, nil, "positive", "Everything is running."},
-		{"a silent box", attentionInput{Fleet: fresh, Boxes: []dashBox{silent, healthy}, Now: now},
+		{"a silent box", attentionInput{AlertsKnown: true, Fleet: fresh, Boxes: []dashBox{silent, healthy}, Now: now},
 			[]attentionItem{{Lead: "Box ", Code: "box-1", Tail: " has stopped reporting.", Href: "/fleet/boxes#box-box-1", Link: "Boxes"}}, "warning", "1 thing needs attention"},
-		{"fleet.json's stale flag alone", attentionInput{Fleet: staleFleet, Boxes: []dashBox{healthy}, Now: now}, nil, "positive", "Everything is running."},
-		{"an old summary", attentionInput{Fleet: &status.Fleet{GeneratedAt: now.Add(-20 * time.Minute)}, Now: now},
+		{"fleet.json's stale flag alone", attentionInput{AlertsKnown: true, Fleet: staleFleet, Boxes: []dashBox{healthy}, Now: now}, nil, "positive", "Everything is running."},
+		{"an old summary", attentionInput{AlertsKnown: true, Fleet: &status.Fleet{GeneratedAt: now.Add(-20 * time.Minute)}, Now: now},
 			[]attentionItem{{Lead: "The fleet summary is 20m old. Box readings may be out of date.", Href: "/fleet/boxes", Link: "Boxes"}}, "warning", "1 thing needs attention"},
-		{"a read failure", attentionInput{FleetErr: errors.New("403"), Now: now},
-			[]attentionItem{{Lead: "Could not read the fleet summary."}}, "warning", "1 thing needs attention"},
-		{"a down service", attentionInput{Fleet: down, Now: now},
+		{"a read failure", attentionInput{AlertsKnown: true, FleetErr: errors.New("403"), Now: now},
+			[]attentionItem{{Lead: "Could not read the fleet summary.", Unchecked: true}}, "warning", dashUncheckedOne},
+		{"a down service", attentionInput{AlertsKnown: true, Fleet: down, Now: now},
 			[]attentionItem{{Code: "relay", Tail: " is down.", Href: "/fleet/boxes", Link: "Boxes"}}, "negative", "1 thing needs attention"},
-		{"a firing alert", attentionInput{Fleet: fresh, Now: now, AlertsKnown: true, Alerts: []FiringAlert{{Box: "box-1", Rule: "disk"}}},
-			[]attentionItem{{Lead: "Alert ", Code: "disk", Tail: " is firing on box-1.", Href: "/fleet/metrics", Link: "Metrics"}}, "warning", "1 thing needs attention"},
-		{"alerts not known yet", attentionInput{Fleet: fresh, Now: now, Alerts: []FiringAlert{{Box: "box-1", Rule: "disk"}}}, nil, "positive", "Everything is running."},
-		{"one storage request", attentionInput{Fleet: fresh, Now: now, StorePending: &one},
+		{"a firing alert", attentionInput{Fleet: fresh, Now: now, AlertsKnown: true, AlertItems: []attentionItem{{Alert: &attentionAlert{Title: "x"}}}},
+			[]attentionItem{{Alert: &attentionAlert{Title: "x"}}}, "warning", "1 thing needs attention"},
+		{"alerts not known yet", attentionInput{Fleet: fresh, Now: now, AlertItems: []attentionItem{{Alert: &attentionAlert{Title: "x"}}}},
+			[]attentionItem{uncheckedAlerts}, "warning", dashUncheckedOne},
+		{"alerts not known, host claim", attentionInput{Fleet: fresh, Now: now, AlertsOff: true}, nil, "positive", dashAllClear},
+		{"storage queue unread", attentionInput{AlertsKnown: true, Fleet: fresh, Now: now, StoreErr: errors.New("x")},
+			[]attentionItem{uncheckedStore}, "warning", dashUncheckedOne},
+		{"summary unread plus alerts unknown", attentionInput{FleetErr: errors.New("x"), Now: now},
+			[]attentionItem{{Lead: "Could not read the fleet summary.", Unchecked: true}, uncheckedAlerts}, "warning", fmt.Sprintf(dashUncheckedMany, 2)},
+		{"unchecked plus a real problem", attentionInput{Fleet: fresh, Now: now, Jobs: []JobStatus{{Name: "StartEconomicsPass", State: JobFailed, Err: "x"}}},
+			[]attentionItem{uncheckedAlerts, {Code: "Economics", Tail: " failed on its last run.", Href: "/fleet/boxes#jobs", Link: "Background jobs"}}, "warning", fmt.Sprintf(dashThings, 2)},
+		{"one storage request", attentionInput{AlertsKnown: true, Fleet: fresh, Now: now, StorePending: &one},
 			[]attentionItem{{Lead: "1 storage request is waiting for approval.", Href: "/fleet/store", Link: "Storage requests"}}, "warning", "1 thing needs attention"},
-		{"three storage requests", attentionInput{Fleet: fresh, Now: now, StorePending: &three},
+		{"three storage requests", attentionInput{AlertsKnown: true, Fleet: fresh, Now: now, StorePending: &three},
 			[]attentionItem{{Lead: "3 storage requests are waiting for approval.", Href: "/fleet/store", Link: "Storage requests"}}, "warning", "1 thing needs attention"},
-		{"no storage count", attentionInput{Fleet: fresh, Now: now}, nil, "positive", "Everything is running."},
-		{"a failed job", attentionInput{Fleet: fresh, Now: now, Jobs: []JobStatus{{Name: "StartEconomicsPass", State: JobFailed, Err: "x"}, {Name: "StartAlertEngine", State: JobOK}}},
+		{"no storage count", attentionInput{AlertsKnown: true, Fleet: fresh, Now: now}, nil, "positive", "Everything is running."},
+		{"a failed job", attentionInput{AlertsKnown: true, Fleet: fresh, Now: now, Jobs: []JobStatus{{Name: "StartEconomicsPass", State: JobFailed, Err: "x"}, {Name: "StartAlertEngine", State: JobOK}}},
 			[]attentionItem{{Code: "Economics", Tail: " failed on its last run.", Href: "/fleet/boxes#jobs", Link: "Background jobs"}}, "warning", "1 thing needs attention"},
-		{"no fleet.json yet", attentionInput{Now: now}, nil, "positive", "Everything is running."},
-		{"two things", attentionInput{Fleet: down, Boxes: []dashBox{silent}, Now: now},
+		{"no fleet.json yet", attentionInput{AlertsKnown: true, Now: now}, nil, "positive", "Everything is running."},
+		{"two things", attentionInput{AlertsKnown: true, Fleet: down, Boxes: []dashBox{silent}, Now: now},
 			[]attentionItem{
 				{Lead: "Box ", Code: "box-1", Tail: " has stopped reporting.", Href: "/fleet/boxes#box-box-1", Link: "Boxes"},
 				{Code: "relay", Tail: " is down.", Href: "/fleet/boxes", Link: "Boxes"},
@@ -269,7 +286,7 @@ func TestAttentionItemsEachCondition(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			items, tone := attentionItems(tc.in)
-			if fmt.Sprint(items) != fmt.Sprint(tc.want) || tone != tc.tone {
+			if !reflect.DeepEqual(items, tc.want) || tone != tc.tone {
 				t.Fatalf("items %+v tone %q, want %+v tone %q", items, tone, tc.want, tc.tone)
 			}
 			if got := (&dashView{Attention: items}).Title(); got != tc.title {
@@ -294,11 +311,16 @@ func TestDashboardNeedsAttentionFromRealRows(t *testing.T) {
 	}
 	want := []string{
 		`Box <code>grace-kayaking</code> has stopped reporting. <a href="/fleet/boxes#box-grace-kayaking">Boxes</a>`,
-		`Alert <code>disk</code> is firing on box-1. <a href="/fleet/metrics">Metrics</a>`,
+		"", // the disk incident, checked below
 		`1 storage request is waiting for approval. <a href="/fleet/store">Storage requests</a>`,
 		`<code>Economics</code> failed on its last run. <a href="/fleet/boxes#jobs">Background jobs</a>`,
 	}
-	if got := dashItems(t, body); strings.Join(got, "\n") != strings.Join(want, "\n") {
+	got := dashItems(t, body)
+	if len(got) != len(want) || !strings.Contains(got[1], alertRuleTitle("disk")) || !strings.Contains(got[1], "box-1") {
+		t.Fatalf("items:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	got[1] = ""
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("items:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 
@@ -318,7 +340,7 @@ func TestDashboardNeedsAttentionFromRealRows(t *testing.T) {
 // projection, never alert_seen; before the first pass there are none.
 func TestDashboardIgnoresAlertHistory(t *testing.T) {
 	fx := newConsoleFixture(t)
-	w := seedOperatorWorld(t, fx)
+	w := seedOperatorWorld(t, fx) // runs one alert pass
 	for _, it := range dashItems(t, dashGet(t, fx, w.c)) {
 		if strings.Contains(it, "box-2") || strings.Contains(it, "mem") {
 			t.Errorf("an item names the cleared alert: %s", it)
@@ -328,6 +350,10 @@ func TestDashboardIgnoresAlertHistory(t *testing.T) {
 	fresh := newConsoleFixture(t)
 	c := signInOperator(t, fresh)
 	publishAlert(t, fresh.rel, boxAlert("box-1", "disk", metrics.RuleState{Firing: true, FiredAt: alertNowFiredAt}))
+	// Before any pass the callout names the unchecked alerts, not an alert.
+	if got := dashCallout(t, dashGet(t, fresh, c)); !strings.Contains(got, html.EscapeString(dashUncheckedAlerts)) {
+		t.Errorf("no unchecked alerts item before any pass:\n%s", got)
+	}
 	if err := fresh.st.SetAlertSeen("box-1", "disk", "paul@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +368,9 @@ func TestDashboardIgnoresAlertHistory(t *testing.T) {
 func TestDashboardAllClear(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInOperator(t, fx)
+	if err := fx.srv.alertEnginePass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	callout := dashCallout(t, dashGet(t, fx, c))
 	for _, want := range []string{`rst-tone="positive"`, "<strong>Everything is running.</strong>"} {
 		if !strings.Contains(callout, want) {
@@ -350,6 +379,53 @@ func TestDashboardAllClear(t *testing.T) {
 	}
 	if strings.Contains(callout, "<ul") {
 		t.Errorf("an all-clear callout has a list:\n%s", callout)
+	}
+}
+
+// TestDashboardNeverAllClearBeforeTheFirstAlertPass: with the alert view not
+// known yet the callout names the unchecked alerts; one pass clears it.
+func TestDashboardNeverAllClearBeforeTheFirstAlertPass(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	callout := dashCallout(t, dashGet(t, fx, c))
+	if strings.Contains(callout, dashAllClear) || !strings.Contains(callout, html.EscapeString(dashUncheckedAlerts)) || !strings.Contains(callout, "<strong>"+html.EscapeString(dashUncheckedOne)+"</strong>") {
+		t.Errorf("before the first pass:\n%s", callout)
+	}
+	if err := fx.srv.alertEnginePass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	callout = dashCallout(t, dashGet(t, fx, c))
+	if !strings.Contains(callout, dashAllClear) || strings.Contains(callout, html.EscapeString(dashUncheckedAlerts)) {
+		t.Errorf("after one pass:\n%s", callout)
+	}
+}
+
+// TestDashboardHostClaimHasNoAlertItem: a host-claim console has no alert
+// view, so it never waits for one.
+func TestDashboardHostClaimHasNoAlertItem(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	fx.srv.cfg.HostClaim = true
+	callout := dashCallout(t, dashGet(t, fx, c))
+	if !strings.Contains(callout, dashAllClear) || strings.Contains(callout, html.EscapeString(dashUncheckedAlerts)) {
+		t.Errorf("on a host-claim console:\n%s", callout)
+	}
+}
+
+// TestDashboardStorageQueueUnreadIsNamed: a storage queue that cannot be read
+// is a callout item, not an all clear.
+func TestDashboardStorageQueueUnreadIsNamed(t *testing.T) {
+	fx, lat := newPerfFixture(t)
+	w := seedOperatorWorld(t, fx)
+	if err := fx.srv.alertEnginePass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	recordS3(lat, func(q s3Req) bool {
+		return q.Prefix == "store/entitlements/" || strings.HasPrefix(q.Key, "store/entitlements/")
+	})
+	callout := dashCallout(t, dashGet(t, fx, w.c))
+	if !strings.Contains(callout, dashUncheckedStore) || strings.Contains(callout, dashAllClear) {
+		t.Errorf("with the storage queue unreadable:\n%s", callout)
 	}
 }
 
@@ -461,7 +537,7 @@ func TestAttentionAndBoxesAgreeAcrossTheFifteenMinuteLine(t *testing.T) {
 	boxRow := func(body, label string) string {
 		t.Helper()
 		for _, r := range dashRows(dashSection(t, body, "Boxes")) {
-			if strings.Contains(r, ">"+label+"</a>") {
+			if strings.Contains(r, ">"+label+"<small") {
 				return r
 			}
 		}
@@ -535,7 +611,7 @@ func TestDashboardBoxStatuses(t *testing.T) {
 	}{
 		{"box-1", "Healthy", "positive", "eu-west-1", true},
 		{"box-2", "Busy", "warning", "eu-west-1", true},
-		{"box-3", "Busy", "negative", "eu-west-1", false},
+		{"box-3", "Critical", "negative", "eu-west-1", false},
 		{"box-4", "Silent", "negative", "unknown", false},
 		{"box-5", "Healthy", "positive", "eu-west-1", false},
 		{"box-6", "Busy", "warning", "eu-west-1", false},
@@ -604,9 +680,9 @@ func TestDashboardLatestActivityAndNewestPeople(t *testing.T) {
 	}
 	none := `<span class="rst-cell-mut">none</span>`
 	actors := []dashActorCells{
-		{Who: "ann@example.com", Actions: groupActions(t, fx, "ann@example.com"), Latest: "Change 5", Apps: "<span>shop</span>"},
+		{Who: "ann@example.com", Actions: groupActions(t, fx, "ann@example.com"), Latest: "Change 5", Apps: `<span><a href="` + opAppHref(w.shop.Sqid, "shop") + `">shop</a></span>`},
 		{Who: "cat@example.com", Actions: "1 action", Latest: "Signed in", Apps: none},
-		{Who: "ben@example.com", Actions: groupActions(t, fx, "ben@example.com"), Latest: "Made v1 live", Apps: "<span>notes</span>"},
+		{Who: "ben@example.com", Actions: groupActions(t, fx, "ben@example.com"), Latest: "Made v1 live", Apps: `<span><a href="` + opAppHref(w.notes.Sqid, "notes") + `">notes</a></span>`},
 		{Who: "paul@keymail.dev", Actions: "1 action", Latest: "Signed in for the first time", Apps: none},
 	}
 	if actors[0].Actions != "9 actions" {
@@ -710,7 +786,7 @@ func TestDashboardReadFailuresDegrade(t *testing.T) {
 func TestIncompleteBoxReportsAreNeverAllClear(t *testing.T) {
 	const newKey, badKey = "status/boxes/box-new.json", "status/boxes/box-bad.json"
 	want := `Could not read the box reports. <a href="/fleet/boxes">Boxes</a>`
-	if items, tone := attentionItems(attentionInput{HostsIncomplete: true, Now: time.Now()}); len(items) != 1 || items[0].Lead != opHostsUnread || tone != "warning" {
+	if items, tone := attentionItems(attentionInput{HostsIncomplete: true, AlertsKnown: true, Now: time.Now()}); len(items) != 1 || items[0].Lead != opHostsUnread || tone != "warning" {
 		t.Fatalf("an incomplete read alone gives %+v (%s), want the OPS-154 item and warning", items, tone)
 	}
 	for _, tc := range []struct {
@@ -753,7 +829,7 @@ func TestIncompleteBoxReportsAreNeverAllClear(t *testing.T) {
 			if !strings.Contains(boxes, `<p rst-empty-body>Could not read the box reports.</p>`) {
 				t.Errorf("the Boxes section does not say a report is missing:\n%s", boxes)
 			}
-			if !strings.Contains(boxes, ">box-a</a>") || !strings.Contains(boxes, ">box-b</a>") {
+			if !strings.Contains(boxes, ">box-a<small") || !strings.Contains(boxes, ">box-b<small") {
 				t.Errorf("the Boxes section dropped the rows it read:\n%s", boxes)
 			}
 			if strings.Contains(boxes, "No box has published a reading yet.") {
@@ -774,8 +850,8 @@ func TestIncompleteBoxReportsAreNeverAllClear(t *testing.T) {
 	}
 }
 
-// TestDashboardBoxesKeepTheMockupColumns: Box, Status, Region, Load as a
-// meter, Last report, per box.
+// TestDashboardBoxesKeepTheMockupColumns: Box, Status, Region, Memory used
+// as a meter, Last report, per box.
 func TestDashboardBoxesKeepTheMockupColumns(t *testing.T) {
 	fx := newConsoleFixture(t)
 	w := seedOperatorWorld(t, fx)
@@ -788,14 +864,15 @@ func TestDashboardBoxesKeepTheMockupColumns(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("%d Boxes rows, want the head and 2:\n%s", len(rows), section)
 	}
-	if !strings.Contains(rows[0], "<span>Box</span><span>Status</span><span>Region</span><span>Load</span><span>Last report</span>") {
+	if strings.Contains(rows[0], ">Load<") || !strings.Contains(rows[0], `role="columnheader">Memory used</span>`) {
 		t.Errorf("Boxes head: %s", rows[0])
 	}
 	fresh, dark := rows[1], rows[2]
 	for _, want := range []string{
-		`<a class="rst-nm" href="/fleet/boxes#box-ada-stargazing">ada-stargazing</a>`,
+		`<a class="rst-nm" href="/fleet/boxes#box-ada-stargazing">ada-stargazing<small co-phone>`,
 		`<span rst-status rst-tone="positive">Healthy</span>`,
-		"<span>eu-west-1</span>",
+		`<span class="rst-m-hide" role="cell">eu-west-1</span>`,
+		`<small co-phone>eu-west-1</small>`,
 		`<meter rst-meter-bar value="50"`, "<span rst-meter-num>50%</span>",
 		" ago</span>",
 	} {
@@ -804,9 +881,9 @@ func TestDashboardBoxesKeepTheMockupColumns(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		`>grace-kayaking</a>`,
+		`>grace-kayaking<small co-phone>`,
 		`<span rst-status rst-tone="negative">Silent</span>`,
-		`<span class="rst-cell-mut">unknown</span>`,
+		`<span class="rst-m-hide rst-cell-mut" role="cell">unknown</span>`,
 		`title="` + w.now.Add(-time.Hour).UTC().Format("2006-01-02 15:04 UTC") + `">`,
 	} {
 		if !strings.Contains(dark, want) {
@@ -849,6 +926,7 @@ func TestDashboardRemoteReadsAreTheDeclaredOnes(t *testing.T) {
 	seen := map[s3Req]bool{}
 	storage := 0
 	for _, q := range dash {
+		q.At = time.Time{} // or no two would be the same request
 		if !declared(q, true) {
 			t.Errorf("/fleet made an undeclared request %+v", q)
 		}
@@ -986,10 +1064,29 @@ func dashBand(t *testing.T, body string) ([]string, string) {
 	return hrefs, band
 }
 
+// dashBusinessSection is the Business section: from its head to the
+// margins head.
+func dashBusinessSection(t *testing.T, body string) string {
+	t.Helper()
+	return dashSection(t, body, dashBusinessHeading)
+}
+
+// dashStatNum is the figure of the cell labelled label in section.
+func dashStatNum(t *testing.T, section, label string) string {
+	t.Helper()
+	m := regexp.MustCompile(`<span rst-stat-label>` + regexp.QuoteMeta(label) + `</span><span rst-stat-num>([^<]*)</span>`).FindStringSubmatch(section)
+	if m == nil {
+		t.Fatalf("no %q stat in:\n%s", label, section)
+	}
+	return html.UnescapeString(m[1])
+}
+
 // TestDashboardTileOnlyWithBilling: with billing off the band is the five
-// stats it always was and nothing links to Billing; with billing on a
-// sixth, Paying accounts, is one link to /fleet/billing carrying the count,
-// the ARR a year, the link word and, in test mode only, the test-mode word.
+// stats it always was and there is no Business section; with billing on the
+// band is still those five, and the Business section holds MRR, Paying
+// accounts (one link to /fleet/billing carrying the count, the ARR a year,
+// the link word and, in test mode only, the test-mode word), Payment
+// failing and Cancels at renewal.
 func TestDashboardTileOnlyWithBilling(t *testing.T) {
 	t.Run("off", func(t *testing.T) {
 		fx := newConsoleFixture(t)
@@ -1001,20 +1098,36 @@ func TestDashboardTileOnlyWithBilling(t *testing.T) {
 		if strings.Contains(body, `"/fleet/billing`) {
 			t.Error("billing off: the dashboard links to /fleet/billing")
 		}
-		if strings.Contains(body, billCopyDashTile) {
-			t.Errorf("billing off: the dashboard says %q", billCopyDashTile)
+		for _, word := range []string{billCopyDashTile, dashBusinessHeading, billCopyTileMRR} {
+			if strings.Contains(body, ">"+word+"<") {
+				t.Errorf("billing off: the dashboard says %q", word)
+			}
 		}
 	})
 	fx, _ := overviewFixture(t)
 	c := signInOperator(t, fx)
 	for _, live := range []bool{false, true} {
 		fx.srv.billing.cfg.LiveMode = live
-		hrefs, band := dashBand(t, dashGet(t, fx, c))
-		if want := []string{"", "", "", "", "", "/fleet/billing"}; !slices.Equal(hrefs, want) {
-			t.Errorf("live %v: band cells = %q, want the sixth linking to Billing", live, hrefs)
-			continue
+		body := dashGet(t, fx, c)
+		hrefs, band := dashBand(t, body)
+		if want := []string{"", "", "", "", ""}; !slices.Equal(hrefs, want) {
+			t.Errorf("live %v: band cells = %q, want the five plain stats", live, hrefs)
 		}
-		tile := html.UnescapeString(band[strings.Index(band, `<a rst-stat href="/fleet/billing">`):])
+		if strings.Contains(band, billCopyDashTile) {
+			t.Errorf("live %v: the headline band still holds %q", live, billCopyDashTile)
+		}
+		section := dashBusinessSection(t, body)
+		for label, want := range map[string]string{
+			billCopyTileMRR: "€2.00", billCopyDashTile: "1", billCopyStatusFailing: "0", billCopyStatusCancels: "0",
+		} {
+			if got := dashStatNum(t, section, label); got != want {
+				t.Errorf("live %v: %s = %q, want %q", live, label, got, want)
+			}
+		}
+		if !strings.Contains(section, `<span rst-stat-note>`+billCopyMRRNote+`</span>`) {
+			t.Errorf("live %v: MRR has no %q note:\n%s", live, billCopyMRRNote, section)
+		}
+		tile := html.UnescapeString(section[strings.Index(section, `<a rst-stat href="/fleet/billing">`):])
 		tile = tile[:strings.Index(tile, "</a>")]
 		for _, want := range []string{
 			"<span rst-stat-label>" + billCopyDashTile + "</span>",
@@ -1032,6 +1145,274 @@ func TestDashboardTileOnlyWithBilling(t *testing.T) {
 		if strings.Contains(tile, "ECB") {
 			t.Errorf("live %v: an all-eur ARR carries a rate note:\n%s", live, tile)
 		}
+	}
+}
+
+// dashMarginWorld is overviewFixture with three more paying accounts (the
+// four earn 2400, 1200, 3600 and 2400 a year) and every day of October
+// stored complete for all of them. The billing sync's costs are gathered at
+// costsAt: $5.00 on the second, $1.00 on the first and third, none on the
+// fourth, so October's margins are about -3.46, 1.11, 2.00 and 2.11 euros,
+// in the order second, first, fourth, third.
+func dashMarginWorld(t *testing.T, costsAt time.Time) (fx *consoleFixture, accts [4]*Account) {
+	t.Helper()
+	fx = newConsoleFixture(t)
+	return fx, seedDashMargins(t, fx, costsAt)
+}
+
+// seedDashMargins makes fx dashMarginWorld's world and returns its paying
+// accounts.
+func seedDashMargins(t *testing.T, fx *consoleFixture, costsAt time.Time) (accts [4]*Account) {
+	t.Helper()
+	accts[0] = seedOverview(t, fx)
+	accts[1] = acctPaying(t, fx, 602, 1200)
+	accts[2] = acctPaying(t, fx, 603, 3600)
+	accts[3] = acctPaying(t, fx, 604, 2400)
+	annual := [4]int64{2400, 1200, 3600, 2400}
+	for d := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC); !d.After(overviewNow); d = d.AddDate(0, 0, 1) {
+		day := d.Format(snapshotDayFormat)
+		snap := arrSnapshot{Day: day, ARR: map[string]int64{"eur": 9600}, EUR: 9600, RateDay: "2026-11-06", Paying: 4, Complete: true}
+		var rows []accountDay
+		for i, a := range accts {
+			rows = append(rows, accountDay{Day: day, AccountID: a.ID, Annual: annual[i], Currency: "eur", AnnualEUR: annual[i], Paying: true, InARR: true})
+		}
+		if err := fx.st.PutDailySnapshot(snap, rows, day, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	costs := completeCosts(costsAt)
+	costs.Econ.Accounts = []economics.AccountEconomics{
+		{Account: accts[1].Sqid, CostUSD: 5}, {Account: accts[0].Sqid, CostUSD: 1}, {Account: accts[2].Sqid, CostUSD: 1}}
+	fx.srv.billingSync.mu.Lock()
+	fx.srv.billingSync.costs = costs
+	fx.srv.billingSync.mu.Unlock()
+	return accts
+}
+
+// TestMoneyPagesMakeNoBucketRequests: with billing on and margins to show,
+// the Business section costs the dashboard no bucket request and Accounts
+// makes none at all. The costs behind a margin come from the billing sync's
+// last pass, never from the bucket on a page load.
+func TestMoneyPagesMakeNoBucketRequests(t *testing.T) {
+	fx, lat := newPerfFixture(t)
+	c := signInOperator(t, fx)
+	rec := recordS3(lat, nil)
+	view := func(path string) (string, []s3Req) {
+		t.Helper()
+		rec.reset()
+		status, _, body := get(t, c, fx.ts.URL+path)
+		if status != http.StatusOK {
+			t.Fatalf("%s = %d:\n%s", path, status, body)
+		}
+		return body, rec.all()
+	}
+	off, before := view("/fleet")
+	if strings.Contains(off, `<h2 id="dash-margins-h">`) || len(before) == 0 {
+		t.Fatalf("billing off: margins shown, or no request recorded at all (%d)", len(before))
+	}
+
+	a := seedDashMargins(t, fx, overviewNow.Add(-time.Hour))
+	on, after := view("/fleet")
+	if hrefs, _ := dashMargins(t, on); len(hrefs) == 0 {
+		t.Fatal("billing on: the dashboard ranks no margin, so this proves nothing")
+	}
+	count := func(reqs []s3Req) map[s3Req]int {
+		n := map[s3Req]int{}
+		for _, q := range reqs {
+			q.At = time.Time{}
+			n[q]++
+		}
+		return n
+	}
+	if b, a := count(before), count(after); !maps.Equal(a, b) {
+		t.Errorf("/fleet with billing on requested %v, with billing off %v", a, b)
+	}
+
+	for _, path := range []string{"/fleet/accounts", "/fleet/accounts?sort=margin", "/fleet/accounts?show=paying&sort=margin"} {
+		body, reqs := view(path)
+		order, rows := acctRows(body)
+		if len(order) == 0 {
+			t.Errorf("%s lists nothing", path)
+		}
+		// The plain list's first page need not hold the paying accounts.
+		if strings.Contains(path, "sort=margin") && !strings.Contains(rows[a[1].Sqid], "€") {
+			t.Errorf("%s shows no margin, so this proves nothing: %q", path, rows[a[1].Sqid])
+		}
+		if len(reqs) != 0 {
+			t.Errorf("%s made %d bucket requests: %+v", path, len(reqs), reqs)
+		}
+	}
+}
+
+// dashMargins is the margins list of body: each row's href and margin text,
+// in order.
+func dashMargins(t *testing.T, body string) (hrefs, margins []string) {
+	t.Helper()
+	list := dashCut(t, body, `<h2 id="dash-margins-h">`, "</div>\n</div>")
+	for _, m := range regexp.MustCompile(`(?s)<a class="rst-nm" href="([^"]*)">[^<]*</a></span><span role="cell" co-num>([^<]*)</span>`).FindAllStringSubmatch(list, -1) {
+		hrefs = append(hrefs, html.UnescapeString(m[1]))
+		margins = append(margins, html.UnescapeString(m[2]))
+	}
+	return hrefs, margins
+}
+
+// TestDashboardBusinessRowLowestMargins: four paying accounts with costs:
+// the list is the three lowest margins, lowest first, each name linking to
+// its row on Accounts, with Billing's own arithmetic, and All by margin
+// opens Accounts' paying accounts, lowest margin first.
+func TestDashboardBusinessRowLowestMargins(t *testing.T) {
+	fx, a := dashMarginWorld(t, overviewNow.Add(-time.Hour))
+	c := signInOperator(t, fx)
+	body := dashGet(t, fx, c)
+	hrefs, margins := dashMargins(t, body)
+	wantHrefs := []string{opAccountHref(a[1].Sqid), opAccountHref(a[0].Sqid), opAccountHref(a[3].Sqid)}
+	if !slices.Equal(hrefs, wantHrefs) {
+		t.Errorf("rows link %q, want %q (second, first, fourth)", hrefs, wantHrefs)
+	}
+	if want := []string{"−€3.46", "€1.11", "€2.00"}; !slices.Equal(margins, want) {
+		t.Errorf("margins = %q, want %q", margins, want)
+	}
+	for _, want := range []string{
+		fmt.Sprintf(dashBusinessMarginsHeading, "October"),
+		`<a rst-btn="ghost" href="/fleet/accounts?show=paying&amp;sort=margin">` + dashBusinessMarginsLink + `</a>`,
+		`<p co-note>` + html.EscapeString(costsNoteS3) + `</p>`,
+		">" + billCopyColEarns + "</span>",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the dashboard lacks %s", want)
+		}
+	}
+	// The same figures Accounts shows for those rows.
+	page := acctGet(t, fx, c, "/fleet/accounts?show=paying&sort=margin")
+	order, rows := acctRows(page)
+	if len(order) < 3 || order[0] != a[1].Sqid || order[1] != a[0].Sqid || order[2] != a[3].Sqid {
+		t.Fatalf("Accounts' lowest margin order = %q", order)
+	}
+	for i, sqid := range order[:3] {
+		if !strings.Contains(rows[sqid], margins[i]) {
+			t.Errorf("Accounts row %s lacks the dashboard's margin %s:\n%s", sqid, margins[i], rows[sqid])
+		}
+	}
+}
+
+// TestDashboardBusinessRowRefusesStaleMargins: costs gathered before the
+// month closed refuse every margin, and the figure's own reason stands in
+// for the list: no margin number, no link to all by margin.
+func TestDashboardBusinessRowRefusesStaleMargins(t *testing.T) {
+	fx, _ := dashMarginWorld(t, overviewNow.AddDate(0, -1, 0))
+	b, err := fx.srv.dashBusinessRow(context.Background(), overviewNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.MarginsWhy != billCopyWhyEconomics || len(b.Margins) != 0 || b.Note != "" {
+		t.Errorf("MarginsWhy %q, Margins %+v, Note %q; want the economics reason alone", b.MarginsWhy, b.Margins, b.Note)
+	}
+	body := dashGet(t, fx, signInOperator(t, fx))
+	if !strings.Contains(body, html.EscapeString(billCopyWhyEconomics)) {
+		t.Error("the dashboard does not say why there is no list")
+	}
+	if strings.Contains(body, dashBusinessMarginsLink) || strings.Contains(body, "−€3.46") {
+		t.Error("the dashboard shows a margin or the margin link beside a refusal")
+	}
+}
+
+// TestDashboardMarginsNeedTheGate: while Billing cannot say who is paying,
+// its reason stands in for the margins list, whether the stored facts name
+// paying accounts or none: never a ranking, never that no account has a
+// margin.
+func TestDashboardMarginsNeedTheGate(t *testing.T) {
+	fx, _ := dashMarginWorld(t, overviewNow.Add(-time.Hour))
+	c := signInOperator(t, fx)
+	// Only the facts are old: each margin on its own could still be shown.
+	if _, err := fx.st.db.Exec(`UPDATE billing_accounts SET facts_read_at = ?`, overviewNow.Add(-billingFactsMaxAge).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(what, why string) {
+		t.Helper()
+		body := acctGet(t, fx, c, "/fleet")
+		list := dashCut(t, body, `<h2 id="dash-margins-h">`, "<div rst-box-head")
+		if hrefs, _ := dashMargins(t, body); len(hrefs) != 0 {
+			t.Errorf("%s: the list ranks %q", what, hrefs)
+		}
+		if strings.Contains(list, fmt.Sprintf(dashBusinessMarginsEmpty, "October")) {
+			t.Errorf("%s: the list says no account has a margin", what)
+		}
+		if !strings.Contains(list, why) {
+			t.Errorf("%s: no %q in place of the list:\n%s", what, why, list)
+		}
+	}
+	check("old facts", moneyReasonText(moneyWhyFacts, "", nil))
+	if _, err := fx.st.db.Exec(`DELETE FROM billing_accounts`); err != nil {
+		t.Fatal(err)
+	}
+	check("no facts, payments not reconciled", billingUnreconciled(t, fx))
+}
+
+// TestDashboardBusinessCounts: a paying account whose renewal is failing
+// counts under Payment failing only, one that cancels at the period's end
+// under Cancels at renewal only.
+func TestDashboardBusinessCounts(t *testing.T) {
+	fx, a := dashMarginWorld(t, overviewNow.Add(-time.Hour))
+	for id, set := range map[int64]func(*billingAccount){
+		a[1].ID: func(b *billingAccount) { b.RenewalFailing = true },
+		a[2].ID: func(b *billingAccount) { b.CancelAtPeriodEnd = true },
+	} {
+		b, err := fx.st.BillingAccount(id)
+		if err != nil || b == nil {
+			t.Fatalf("billing row: %+v, %v", b, err)
+		}
+		set(b)
+		if err := fx.st.PutBillingState(*b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	section := dashBusinessSection(t, dashGet(t, fx, signInOperator(t, fx)))
+	for label, want := range map[string]string{
+		billCopyStatusFailing: "1", billCopyStatusCancels: "1", billCopyDashTile: "4",
+	} {
+		if got := dashStatNum(t, section, label); got != want {
+			t.Errorf("%s = %q, want %q", label, got, want)
+		}
+	}
+}
+
+// TestDashboardBusinessUnreadable: when Billing's inputs cannot be read
+// (the daily snapshot table is gone) the page still answers 200, the
+// Business section has its four cells reading Not available yet, and there
+// is no margins head or list.
+func TestDashboardBusinessUnreadable(t *testing.T) {
+	fx, _ := overviewFixture(t)
+	if _, err := fx.st.db.Exec(`DROP TABLE billing_arr_daily`); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, signInOperator(t, fx), fx.ts.URL+"/fleet")
+	if status != http.StatusOK {
+		t.Fatalf("/fleet = %d", status)
+	}
+	section := dashBusinessSection(t, body)
+	for _, label := range []string{billCopyTileMRR, billCopyDashTile, billCopyStatusFailing, billCopyStatusCancels} {
+		if got := dashStatNum(t, section, label); got != billCopyNotAvailable {
+			t.Errorf("%s = %q, want %q", label, got, billCopyNotAvailable)
+		}
+	}
+	if n := strings.Count(section, "<span rst-stat-num>"+billCopyNotAvailable+"</span>"); n != 4 {
+		t.Errorf("%d cells read %q, want 4", n, billCopyNotAvailable)
+	}
+	if strings.Contains(body, "dash-margins-h") || strings.Contains(body, "<h2></h2>") {
+		t.Error("the unreadable section has a margins head or an empty heading")
+	}
+}
+
+// TestDashboardBusinessNoPayingAccounts: with nobody paying the list says
+// so, in the approved words, and the counts are zero.
+func TestDashboardBusinessNoPayingAccounts(t *testing.T) {
+	fx, _ := overviewFixture(t)
+	if _, err := fx.st.db.Exec(`DELETE FROM billing_accounts`); err != nil {
+		t.Fatal(err)
+	}
+	body := dashGet(t, fx, signInOperator(t, fx))
+	if want := fmt.Sprintf(dashBusinessMarginsEmpty, "October"); !strings.Contains(body, want) {
+		t.Errorf("the dashboard lacks %q", want)
 	}
 }
 
@@ -1146,5 +1527,208 @@ func TestOpStatLinks(t *testing.T) {
 	}
 	if strings.Count(got, "<a ") != 1 || strings.Count(got, "href=") != 1 {
 		t.Errorf("linked stat is not exactly one link: %s", got)
+	}
+}
+
+// TestAlertAttentionItems: one item per open incident, in the rule's words.
+func TestAlertAttentionItems(t *testing.T) {
+	fx := newConsoleFixture(t)
+	w := seedOperatorWorld(t, fx)
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	now := w.now
+	since := now.Add(-5 * time.Minute)
+	fa := func(id int64, rule string, members ...string) []FiringAlert {
+		var out []FiringAlert
+		for _, m := range members {
+			out = append(out, FiringAlert{Box: m, Rule: rule, Since: since, IncidentID: id})
+		}
+		return out
+	}
+	boxes := func(n int) []string {
+		var out []string
+		for i := 1; i <= n; i++ {
+			out = append(out, fmt.Sprintf("box-%d", i))
+		}
+		return out
+	}
+	incident := func(id int64) string {
+		return fmt.Sprintf("/fleet/alerts/history?incident=%d#incident-%d", id, id)
+	}
+	var rows []dashBox // the Boxes rows: box-1 to box-5
+	for _, label := range boxes(5) {
+		rows = append(rows, dashBox{Label: label})
+	}
+	moving := alerting.VerifyReasonValue("moving")
+	label, _ := alerting.VerifyReasonLabel(moving)
+	verifyRule := "verify_unverified@shop." + w.shop.Sqid + ".oncarlos.test"
+	copyKey := passMember("shop")
+	diskItem := attentionAlert{IncidentID: 7, Title: alertRuleTitle("disk"), Since: fmt.Sprintf(dashAlertSince, "5m ago"),
+		Affected: []attentionRef{{"box-1", "/fleet/boxes#box-box-1"}}, WhatToDo: alertRuleCopy("disk", "what_to_do"), IncidentHref: incident(7)}
+	more := diskItem
+	more.Affected = []attentionRef{{"box-1", "/fleet/boxes#box-box-1"}, {"box-2", "/fleet/boxes#box-box-2"}, {"box-3", "/fleet/boxes#box-box-3"}}
+	more.More = fmt.Sprintf(dashAlertMore, 2)
+	for _, tc := range []struct {
+		name   string
+		alerts []FiringAlert
+		want   []attentionAlert
+	}{
+		{"box rule", fa(7, "disk", "box-1"), []attentionAlert{diskItem}},
+		{"one incident, 5 boxes", fa(7, "disk", boxes(5)...), []attentionAlert{more}},
+		{"two incidents", append(fa(8, "mem", "box-1"), fa(7, "disk", "box-1")...), []attentionAlert{diskItem, {
+			IncidentID: 8, Title: alertRuleTitle("mem"), Since: diskItem.Since, Affected: diskItem.Affected,
+			WhatToDo: alertRuleCopy("mem", "what_to_do"), IncidentHref: incident(8)}}},
+		{"unknown rule", fa(7, "quantum_flux", "box-1"), []attentionAlert{{IncidentID: 7, Title: "quantum_flux", Since: diskItem.Since,
+			Affected: diskItem.Affected, IncidentHref: incident(7)}}},
+		{"restore test", []FiringAlert{{Box: "box-1", Rule: verifyRule, Since: since, IncidentID: 7, Value: moving, HasValue: true}},
+			[]attentionAlert{{IncidentID: 7, Title: alertRuleTitle(verifyRule), Since: diskItem.Since,
+				Affected: []attentionRef{{fmt.Sprintf(dashAlertAccount, "shop"), opAccountHref(w.shop.Sqid)}, {fmt.Sprintf(dashAlertApp, "shop"), opAppHref(w.shop.Sqid, "shop")}},
+				Reason:   fmt.Sprintf(dashAlertReason, label), WhatToDo: alertRuleCopy(verifyRule, "what_to_do"),
+				IncidentHref: incident(7), BackupsHref: "/fleet/backups"}}},
+		{"restore test, no such account", []FiringAlert{{Box: "box-1", Rule: "verify_failed@shop.nobody.oncarlos.test", Since: since, IncidentID: 7}},
+			[]attentionAlert{{IncidentID: 7, Title: alertRuleTitle("verify_failed@shop.nobody.oncarlos.test"), Since: diskItem.Since,
+				Affected: []attentionRef{{fmt.Sprintf(dashAlertApp, "shop"), opAppHref("nobody", "shop")}}, WhatToDo: alertRuleCopy("verify_failed", "what_to_do"),
+				IncidentHref: incident(7), BackupsHref: "/fleet/backups"}}},
+		{"copy rule", fa(7, passCopyRule, copyKey), []attentionAlert{{IncidentID: 7, Title: alertRuleTitle(passCopyRule), Since: diskItem.Since,
+			Affected: []attentionRef{{copyMemberLabels(passCopyRule, []string{copyKey})[0], ""}},
+			WhatToDo: alertRuleCopy(passCopyRule, "what_to_do"), IncidentHref: incident(7)}}},
+		{"cert rule", fa(7, "cert_expiring", "www.example.com"), []attentionAlert{{IncidentID: 7, Title: alertRuleTitle("cert_expiring"),
+			Since: diskItem.Since, Affected: []attentionRef{{"www.example.com", ""}},
+			WhatToDo: alertRuleCopy("cert_expiring", "what_to_do"), IncidentHref: incident(7)}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := fx.srv.alertAttentionItems(tc.alerts, rows, now)
+			if len(items) != len(tc.want) {
+				t.Fatalf("%d items, want %d: %+v", len(items), len(tc.want), items)
+			}
+			for i, it := range items {
+				if it.Alert == nil || fmt.Sprintf("%+v", *it.Alert) != fmt.Sprintf("%+v", tc.want[i]) {
+					t.Errorf("item %d = %+v\nwant     %+v", i, it.Alert, tc.want[i])
+				}
+			}
+		})
+	}
+	t.Run("many members", func(t *testing.T) {
+		var members []string
+		for i := 0; i < 40; i++ {
+			members = append(members, fmt.Sprintf("box-%02d", i))
+		}
+		items := fx.srv.alertAttentionItems(fa(7, "disk", members...), rows, now)
+		if len(items) != 1 || len(items[0].Alert.Affected) != 3 || items[0].Alert.More != fmt.Sprintf(dashAlertMore, 37) {
+			t.Fatalf("items = %+v", items)
+		}
+	})
+}
+
+// TestDashJobsLine: one count per status word, Failed first, none at zero.
+func TestDashJobsLine(t *testing.T) {
+	row := func(word string) opJobRow { return opJobRow{Status: opPill{Label: word}} }
+	rows := []opJobRow{row(jobWordFailed), row(jobWordWaiting), row(jobWordWaiting)}
+	for i := 0; i < 24; i++ {
+		rows = append(rows, row(jobWordOK))
+	}
+	line, tone := dashJobsLine(rows)
+	want := fmt.Sprintf(dashJobsPart, 1, jobWordFailed) + " \u00b7 " + fmt.Sprintf(dashJobsPart, 2, jobWordWaiting) + " \u00b7 " + fmt.Sprintf(dashJobsPart, 24, jobWordOK)
+	if line != want || tone != "negative" || line != "1 Failed \u00b7 2 Waiting \u00b7 24 OK" {
+		t.Errorf("line, tone = %q, %q", line, tone)
+	}
+	line, tone = dashJobsLine(rows[3:])
+	if line != "24 OK" || tone != "neutral" {
+		t.Errorf("all OK: %q, %q", line, tone)
+	}
+	mixed := []opJobRow{row(jobWordNotRun), row(jobWordIdle), row(jobWordOK)}
+	if line, _ := dashJobsLine(mixed); line != "1 Idle \u00b7 1 OK \u00b7 1 Not run yet" {
+		t.Errorf("order: %q", line)
+	}
+	if line, tone := dashJobsLine(nil); line != "" || tone != "neutral" {
+		t.Errorf("no rows: %q, %q", line, tone)
+	}
+}
+
+// TestDashLoadPillCritical: the fleet.json load word maps to the pill.
+func TestDashLoadPillCritical(t *testing.T) {
+	word := func(s string) *string { return &s }
+	if got := dashLoadPill(word("critical")); got != (opPill{Label: dashWordCritical, Tone: "negative"}) {
+		t.Errorf("critical = %+v", got)
+	}
+	if got := dashLoadPill(word("busy")); got != (opPill{Label: dashWordBusy, Tone: "warning"}) {
+		t.Errorf("busy = %+v", got)
+	}
+}
+
+// TestDashboardActivityLinksAppAndAddress: Latest activity links the newest
+// app to its row on Apps and a deployed app's address as Open, in a new tab.
+func TestDashboardActivityLinksAppAndAddress(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.AppsDomain = appsTestDomain
+	w := seedOperatorWorld(t, fx)
+	body := dashGet(t, fx, w.c)
+	_, rows := dashActorRows(t, body)
+	addr := "https://shop." + w.shop.Sqid + "." + appsTestDomain
+	want := `<span><a href="` + opAppHref(w.shop.Sqid, "shop") + `">shop</a> <a href="` + addr + `" target="_blank" rel="noopener" co-ext aria-label="` +
+		fmt.Sprintf(dashActivityOpenLabel, "shop") + `">` + dashActivityOpen + `</a></span>`
+	if len(rows) == 0 || rows[0].Who != "ann@example.com" || rows[0].Apps != want {
+		t.Errorf("ann's Apps cell = %+v, want %s", rows, want)
+	}
+	if strings.Contains(body, `href="/a/`) {
+		t.Error("the dashboard links into /a/")
+	}
+	a := dashActor{RecentSqid: "s1", RecentApp: "x", More: 2}
+	if got := a.MoreText(); got != " and 2 more" || fmt.Sprintf(activityAppsMore, "x", 2) != "x"+got {
+		t.Errorf("MoreText = %q", got)
+	}
+}
+
+// TestDashboardActivityAddressesReadOnlyTheirApps: Latest activity looks up
+// the few apps it names, not the whole directory. An account row the
+// directory cannot read (its created_at is not a number) fails every
+// directory read and costs the dashboard none of its links. An app that is
+// not deployed, or whose only deploy was an earlier app's of its name, has
+// no link.
+func TestDashboardActivityAddressesReadOnlyTheirApps(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.AppsDomain = appsTestDomain
+	w := seedOperatorWorld(t, fx)
+	ctx := context.Background()
+	// cat's newest app was made after the only deploy of its name; dan's has
+	// no deploy at all.
+	for who, app := range map[string]string{"cat@example.com": "again", "dan@example.com": "draft"} {
+		if _, err := fx.st.CreateAppIn(w.shop.ID, app, who, w.now.Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.st.RecordActivity(w.shop.ID, app, who, Activity{Action: "rename", Detail: "Renamed"}, w.now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fx.st.db.Exec(`INSERT INTO audit (account_id, app, address, action, detail, created_at) VALUES (?, 'again', 'eve@example.com', 'promote', 'Made v1 live', ?)`,
+		w.shop.ID, w.now.Add(-time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	other, err := fx.srv.mintAccount(ctx, "drafts", "fay@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.db.Exec(`UPDATE accounts SET created_at = 'not a time' WHERE id = ?`, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.st.OperatorAppDirectory(ctx); err == nil {
+		t.Fatal("the directory read works; the test needs it to fail")
+	}
+	_, rows := dashActorRows(t, dashGet(t, fx, w.c))
+	apps := map[string]string{}
+	for _, r := range rows {
+		apps[r.Who] = r.Apps
+	}
+	for who, host := range map[string]string{
+		"ann@example.com": "https://shop." + w.shop.Sqid + "." + appsTestDomain,
+		"ben@example.com": "https://notes." + w.notes.Sqid + "." + appsTestDomain,
+	} {
+		if !strings.Contains(apps[who], `href="`+host+`"`) {
+			t.Errorf("%s's app has no link to %s: %s", who, host, apps[who])
+		}
+	}
+	for _, who := range []string{"cat@example.com", "dan@example.com"} {
+		if got, ok := apps[who]; !ok || strings.Contains(got, "https://") {
+			t.Errorf("%s's undeployed app: %q (listed %v), want it with no address", who, got, ok)
+		}
 	}
 }

@@ -1,0 +1,16 @@
+# Fiesta release files for the operator pages (opshell.html), copied
+# unmodified from releases/2.1.0 at the tag below. Never edit them by hand:
+# re-copy from a tag and update this file. Licence: MPL-2.0, see LICENSE and
+# NOTICE. ../VERSION is a different pin: the customer console's inline Day
+# theme (templates/fiesta.html), taken from Fiesta 1.1.0.
+tag v2.1.0
+commit e0cd659909c3d4031e852b5311a50c8c4c81b78a
+file core.css releases/2.1.0/core.css 29dd17f36f10b08f4271eded6d0b3d63008c546da6f0ba4a975ca200f2f633c0
+file extras.css releases/2.1.0/extras.css dc587b2345ea8a88e5dd62a96b1e1be87b6ff62378a9d974dad8437e856d2435
+file day.css releases/2.1.0/day.css 8f564a4f9cb5850efd66804710ed00b5dd509b8e927ad12cbc93dbfba01ed821
+file shell-console.css releases/2.1.0/shell-console.css 703c557a62c8575a04317288f40aafc978e176c3f8f90d487bb09c6d8e95853a
+file fiesta.js releases/2.1.0/fiesta.js c7c9351a943f1b5caa8d03ba6573c34ec46f9a28ee44ed33ba118d962b1f48a2
+file anchor.js releases/2.1.0/anchor.js ff46c435a523aea4b71c5ba14d40b31b1753c11c49dde0bd9ccd53d761b2a8ee
+file shell.js releases/2.1.0/shell.js bbeac3879da28bf9bc8307da8bef1e5858d02fa54d603ff07b152055a7dd9558
+file LICENSE releases/2.1.0/LICENSE 3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04
+file NOTICE releases/2.1.0/NOTICE b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57

@@ -174,16 +174,16 @@ func TestAlertNowSetReplaces(t *testing.T) {
 	if _, known := a.Firing(); known {
 		t.Fatal("known before any set")
 	}
-	a.set([]FiringAlert{{"b", "mem", t0.Add(time.Minute)}, {"b", "disk", t0}, {"a", "lag", t0}})
+	a.set([]FiringAlert{{Box: "b", Rule: "mem", Since: t0.Add(time.Minute)}, {Box: "b", Rule: "disk", Since: t0}, {Box: "a", Rule: "lag", Since: t0}})
 	got, known := a.Firing()
-	want := []FiringAlert{{"a", "lag", t0}, {"b", "disk", t0}, {"b", "mem", t0.Add(time.Minute)}}
+	want := []FiringAlert{{Box: "a", Rule: "lag", Since: t0}, {Box: "b", Rule: "disk", Since: t0}, {Box: "b", Rule: "mem", Since: t0.Add(time.Minute)}}
 	if !known || !slices.Equal(got, want) {
 		t.Fatalf("firing = %+v known %v, want %+v", got, known, want)
 	}
 	got[0].Box = "changed"
-	a.set([]FiringAlert{{"b", "mem", t0.Add(time.Minute)}})
+	a.set([]FiringAlert{{Box: "b", Rule: "mem", Since: t0.Add(time.Minute)}})
 	got, _ = a.Firing()
-	if want := []FiringAlert{{"b", "mem", t0.Add(time.Minute)}}; !slices.Equal(got, want) {
+	if want := []FiringAlert{{Box: "b", Rule: "mem", Since: t0.Add(time.Minute)}}; !slices.Equal(got, want) {
 		t.Fatalf("firing = %+v, want %+v (a copy, replaced whole)", got, want)
 	}
 	a.set(nil)

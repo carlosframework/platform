@@ -95,11 +95,12 @@ func billable(meters map[string]float64, meter string, allowance float64) float6
 // mem-overage terms — are mirrored verbatim by the dashboard's inline knob
 // JS (priceAccount, econ_maths_js define, templates/economics.html): change
 // both together, or the page will disagree with the server it loaded from.
+// Requests are not priced: the S3 request cost is not measured (O1.10), so
+// RateCard.RequestsPer1kUSD stays only so saved scenarios still decode.
 func PriceAccount(sc Scenario, account string, meters map[string]float64, allocatedUSD float64) AccountEconomics {
 	rc := sc.RateCard
 	cost := allocatedUSD +
 		meters[usage.MeterEgressGB]*rc.EgressGBUSD +
-		meters[usage.MeterRequests1k]*rc.RequestsPer1kUSD +
 		meters[usage.MeterStorageGBMonth]*rc.StorageGBMonthUSD
 
 	ft := sc.FreeTier
@@ -122,7 +123,6 @@ func PriceAccount(sc Scenario, account string, meters map[string]float64, alloca
 	} else { // cost-plus
 		billableCost := allocatedUSD*computeFrac +
 			bEgress*rc.EgressGBUSD +
-			meters[usage.MeterRequests1k]*rc.RequestsPer1kUSD +
 			bStorage*rc.StorageGBMonthUSD
 		revenue = billableCost / (1 - sc.Margin)
 	}

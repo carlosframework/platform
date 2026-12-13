@@ -721,9 +721,14 @@ func TestOpLegalListsAcceptances(t *testing.T) {
 	}
 
 	_, _, page = get(t, c, fx.ts.URL+"/fleet/legal")
+	// The account's name leads to its row on Accounts, as everywhere else.
+	link := `<td><a href="` + opAccountHref(acct.Sqid) + `">` + acct.Name + `</a></td>`
+	if !strings.Contains(page, link) {
+		t.Errorf("the list lacks %s", link)
+	}
 	text := oplText(page)
 	for _, want := range []string{acct.Name, "Shop Limited", "IE", "kim@example.com",
-		"<td>2026-01</td><td>2026-02</td>", oplDeck(t, "DPA-C85")} {
+		"<td co-m-hide>2026-01</td><td co-m-val>2026-02</td>", oplDeck(t, "DPA-C85")} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the list lacks %q", want)
 		}
