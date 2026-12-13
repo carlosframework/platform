@@ -108,6 +108,7 @@ email status	customer	-	-	-	-	-
 email submission off	customer	-	-	-	-	-
 email submission on	customer	-	-	-	-	-
 email test	customer	-	-	-	-	-
+email undeclare	customer	-	-	-	-	-
 env adopt	customer	-	-	-	-	-
 env digest	customer	-	-	-	-	-
 env effective	customer	-	-	-	-	-

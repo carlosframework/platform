@@ -3084,6 +3084,24 @@ carlos email enable --app hello
 carlos email test --app hello --to you@example.com
 ```
 
+The prefix must end in `_SMTP`, because email submission reads
+`<NAME>_MAIL_FROM` and takes the name from it. Once email is enabled the prefix
+is fixed. To change it, remove the app's email and enable it again:
+
+```sh
+carlos email undeclare --app hello
+carlos email enable --app hello --env-prefix HELLO_SMTP
+```
+
+`undeclare` takes the mail variables out of the app's config and out of every
+team environment's, and deletes the credentials they held. The app can't send
+until you enable email again, and instances pick up the new variables when they
+restart. The app keeps its sending domains, so `enable` doesn't have to verify
+them again. If sending was paused, it stays paused. `undeclare` refuses while
+email submission is on, or while the app has standalone credentials or
+instances with their own senders, and says what to remove first. If it stops
+part-way, run it again.
+
 On a custom domain, `enable` prints the DNS records to publish and then
 keeps polling until SES confirms them, giving up after ten minutes unless
 `--timeout` says otherwise; a wait that gives up exits non-zero and names what

@@ -211,7 +211,8 @@ func TestSwitchOnRefusesBeforeWriting(t *testing.T) {
 	if _, err := SwitchOn(ctx, s, p, "bab", "blog", nil, "o", now); !errors.Is(err, ErrNotDeclared) {
 		t.Fatalf("undeclared = %v, want ErrNotDeclared", err)
 	}
-	if _, err := Declare(ctx, s, "bab", "blog", "BLOG", "noreply@x.com", "o@example.test", now); err != nil {
+	// Declared before Declare refused such a prefix (#1895).
+	if _, err := Put(ctx, s, "bab", "blog", &Record{Declared: &Declared{EnvPrefix: "BLOG", From: "noreply@x.com", At: now, By: "o@example.test"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := SwitchOn(ctx, s, p, "bab", "blog", nil, "o", now); !errors.Is(err, ErrNotProvisioned) {

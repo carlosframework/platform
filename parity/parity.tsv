@@ -146,6 +146,7 @@ store-destroy	storage	console-only		POST /a/{sqid}/apps/{app}/store/destroy			Ne
 # email
 email-enable	email	gap	email enable		wp-email-storage		The Email section prints the CLI command.
 email-status	email	both	email status	GET /a/{sqid}/apps/{app}/settings/{section}			
+email-undeclare	email	gap	email undeclare		wp-email-storage		Removes an app's email: its variables, its credential and its declaration.
 email-domains	email	gap	email domains add ; email domains rm		wp-email-storage		add waits for the domain to verify.
 email-test	email	gap	email test		wp-email-storage		
 email-events	email	gap	email events ; email events push		wp-email-storage		
