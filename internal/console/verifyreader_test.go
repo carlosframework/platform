@@ -997,6 +997,7 @@ func TestSameVerdictComparesAcceptanceFields(t *testing.T) {
 	compared := map[string]bool{
 		"Result": true, "Reason": true, "Identity": true, "Prefix": true,
 		"BracketOpenedAt": true, "VerifiedAt": true, "WrittenAt": true,
+		"Plain": true,
 	}
 	ignored := map[string]bool{
 		"AttemptedAt": true, "TXID": true, "RestoredBytes": true, "Freshness": true,
@@ -1026,11 +1027,50 @@ func TestSameVerdictComparesAcceptanceFields(t *testing.T) {
 			*v++
 		case *dbverify.Identity:
 			v.Incarnation += "-other"
+		case **dbverify.PlainOutcome:
+			*v = &dbverify.PlainOutcome{LastAttempt: "off", LastAttemptAt: vrT0}
 		default:
 			t.Fatalf("field %s of type %s: extend this test", name, fv.Type())
 		}
 		if same := sameVerdict(base, changed); same == compared[name] {
 			t.Errorf("sameVerdict with %s changed = %v", name, same)
 		}
+	}
+}
+
+// TestSameVerdictComparesPlainContents: the plain outcome is compared by
+// what it says, not by pointer. Two different outcomes are two
+// candidates; two equal outcomes decoded into separate pointers are one;
+// an outcome beside none is two.
+func TestSameVerdictComparesPlainContents(t *testing.T) {
+	decode := func(js string) *dbverify.PlainOutcome {
+		t.Helper()
+		var p dbverify.PlainOutcome
+		if err := json.Unmarshal([]byte(js), &p); err != nil {
+			t.Fatal(err)
+		}
+		return &p
+	}
+	const off = `{"last_attempt":"off","last_attempt_at":"2026-11-12T03:00:00Z","failed_days":0}`
+	const copied = `{"last_ok_at":"2026-11-12T03:00:00Z","last_ok_key":"plain/r7/hosts/H/1/0/79798887.sqlite3","last_ok_time_known":true,"last_attempt":"ok","last_attempt_at":"2026-11-12T03:00:00Z","failed_days":0}`
+	a, b := vrPass("H", vrT0), vrPass("H", vrT0)
+	a.Plain, b.Plain = decode(off), decode(off)
+	if a.Plain == b.Plain {
+		t.Fatal("sanity: the two outcomes share a pointer")
+	}
+	if !sameVerdict(a, b) {
+		t.Fatalf("equal outcomes in separate pointers are not the same: %+v, %+v", *a.Plain, *b.Plain)
+	}
+	b.Plain = decode(copied)
+	if sameVerdict(a, b) {
+		t.Fatalf("different outcomes are the same: %+v, %+v", *a.Plain, *b.Plain)
+	}
+	b.Plain = nil
+	if sameVerdict(a, b) || sameVerdict(b, a) {
+		t.Fatal("an outcome beside none is the same")
+	}
+	a.Plain = nil
+	if !sameVerdict(a, b) {
+		t.Fatal("two verdicts with no outcome differ")
 	}
 }

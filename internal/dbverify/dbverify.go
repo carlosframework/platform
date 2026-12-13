@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/boxself"
+	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -59,6 +60,48 @@ func LocalPath(dataDir string) string {
 // the agent refuses to read one (both through boxself's no-follow I/O). A
 // verdict is a few hundred bytes, so it holds a few thousand hosts.
 const LocalMax = 1 << 20
+
+// RecordMax caps a published record's body: the console's restore-test
+// reader skips a bigger one whole. The drill fits what it publishes to
+// it (FitPlain).
+const RecordMax = 4 << 20
+
+// WithoutPlain is a copy of r whose verdicts carry no plain outcome; r is
+// not modified.
+func (r *Record) WithoutPlain() *Record {
+	out := *r
+	out.Hosts = make(map[string]Verdict, len(r.Hosts))
+	for h, v := range r.Hosts {
+		v.Plain = nil
+		out.Hosts[h] = v
+	}
+	return &out
+}
+
+// FitPlain is rec when its JSON body is at most max bytes. Otherwise,
+// when dropping every plain outcome brings it within max, it is that copy
+// and dropped is true: the plain outcome is the record's newest and least
+// urgent field, and a record over a cap is refused whole (LocalMax by the
+// agent's alerts, RecordMax by the console), which would hide every
+// other host's verdict. A record over max even without them is returned
+// as it is, for the caller's own refusal. rec is never modified.
+func FitPlain(rec *Record, max int) (fit *Record, dropped bool, err error) {
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(body) <= max {
+		return rec, false, nil
+	}
+	bare := rec.WithoutPlain()
+	if body, err = json.Marshal(bare); err != nil {
+		return nil, false, err
+	}
+	if len(body) > max {
+		return rec, false, nil
+	}
+	return bare, true, nil
+}
 
 // The three results.
 const (
@@ -155,6 +198,94 @@ type Verdict struct {
 	// LastDecidedAt is the VerifiedAt of the last passed or failed
 	// verdict for this identity; unverified runs leave it where it was.
 	LastDecidedAt time.Time `json:"last_decided_at,omitzero"`
+
+	// Plain is the daily plain copy's standing (plain-backup spec §4.8):
+	// set by the drill on a pass of a host slice 1 covers, and kept by
+	// Merge through MergePlain, so a run that makes no attempt leaves it
+	// as it was. Nil when no attempt was ever made for this identity. It
+	// is additive: a record from before it parses with none.
+	Plain *PlainOutcome `json:"plain,omitempty"`
+}
+
+// PlainOutcome is a host's daily plain copy as the drill's attempts left
+// it (plain-backup spec §4.8).
+//
+// LastOKAt and LastOKKey are the newest copy this identity is known to
+// have: LastOKAt is when it was captured when LastOKTimeKnown, and the
+// key's UTC day start when not (a copy found already there, whose own
+// capture was never published). LastAttempt is what the latest attempt
+// came to, a plaincopy.Reason, at LastAttemptAt. FailedDays is how many
+// UTC days in a row ended put_failed.
+//
+// Prefix and BracketOpenedAt are the replica prefix and bracket-opening
+// time of the drill pass that made the latest attempt. Merge carries an
+// outcome onto later verdicts that made no attempt, whose own prefix or
+// bracket may differ, so a reader binds the outcome by these, never by
+// the verdict it rides on.
+type PlainOutcome struct {
+	LastOKAt        time.Time `json:"last_ok_at,omitzero"`
+	LastOKKey       string    `json:"last_ok_key,omitempty"`
+	LastOKTimeKnown bool      `json:"last_ok_time_known,omitempty"`
+	LastAttemptAt   time.Time `json:"last_attempt_at,omitzero"`
+	LastAttempt     string    `json:"last_attempt,omitempty"`
+	FailedDays      int       `json:"failed_days"`
+	Prefix          string    `json:"prefix,omitempty"`
+	BracketOpenedAt time.Time `json:"bracket_opened_at,omitzero"`
+}
+
+// MergePlain folds this run's attempt cur into the host's previous
+// outcome prev (nil for none, or for a new identity) and returns a new
+// outcome; neither argument is modified.
+//
+//   - A nil cur is no attempt (the run did not reach the upload): prev
+//     stands.
+//   - Any other cur sets LastAttempt and LastAttemptAt, and the Prefix
+//     and BracketOpenedAt of the pass that made it.
+//   - OK takes cur's key and capture time, the time known.
+//   - Exists of the key prev already holds keeps prev's time and whether
+//     it is known; Exists of any other key takes cur's key and time (its
+//     day start, which the caller fills in) with the time unknown: the
+//     copy's own publication was lost.
+//   - Every other reason keeps prev's copy.
+//   - PutFailed adds a failed day, unless prev was put_failed on the same
+//     UTC day; every other reason, Off included, ends the streak.
+func MergePlain(prev, cur *PlainOutcome) *PlainOutcome {
+	if cur == nil {
+		if prev == nil {
+			return nil
+		}
+		kept := *prev
+		return &kept
+	}
+	out := PlainOutcome{LastAttempt: cur.LastAttempt, LastAttemptAt: cur.LastAttemptAt.UTC(),
+		Prefix: cur.Prefix, BracketOpenedAt: cur.BracketOpenedAt.UTC()}
+	if prev != nil {
+		out.LastOKAt, out.LastOKKey, out.LastOKTimeKnown = prev.LastOKAt, prev.LastOKKey, prev.LastOKTimeKnown
+	}
+	switch plaincopy.Reason(cur.LastAttempt) {
+	case plaincopy.OK:
+		out.LastOKKey, out.LastOKAt, out.LastOKTimeKnown = cur.LastOKKey, cur.LastOKAt.UTC(), true
+	case plaincopy.Exists:
+		if prev == nil || prev.LastOKKey == "" || cur.LastOKKey != prev.LastOKKey {
+			out.LastOKKey, out.LastOKAt, out.LastOKTimeKnown = cur.LastOKKey, cur.LastOKAt.UTC(), false
+		}
+	case plaincopy.PutFailed:
+		out.FailedDays = 1
+		if prev != nil {
+			out.FailedDays = prev.FailedDays + 1
+			if plaincopy.Reason(prev.LastAttempt) == plaincopy.PutFailed && sameUTCDay(prev.LastAttemptAt, cur.LastAttemptAt) {
+				out.FailedDays = max(prev.FailedDays, 1)
+			}
+		}
+	}
+	return &out
+}
+
+// sameUTCDay reports whether a and b fall on one UTC calendar day.
+func sameUTCDay(a, b time.Time) bool {
+	ay, am, ad := a.UTC().Date()
+	by, bm, bd := b.UTC().Date()
+	return ay == by && am == bm && ad == bd
 }
 
 // OK reports a pass.
@@ -206,14 +337,15 @@ type LeftOut struct {
 // over, LastDecidedAt advances only on passed or failed, and
 // UnverifiedRuns counts unverified runs in a row: passed or failed resets
 // it, not_reached and no_record hold it, any other reason (no_assignment
-// included) adds one.
+// included) adds one. The plain outcome folds through MergePlain, so a
+// result with none keeps the one the host had.
 //
 // A not_reached result is an attempt, not a verdict: the run started the
 // host and abandoned it. The host keeps the verdict it had (or is added
 // not_reached, first seen now) with the result's AttemptedAt stamped on
 // it, now when the result has none.
 // A result about a different identity than the prior verdict starts all
-// three over. A result with no identity (zero) keeps the prior verdict's
+// three over, and the plain outcome with them. A result with no identity (zero) keeps the prior verdict's
 // last known one; a prior with none is never "different".
 func Merge(prior *Record, ref string, now time.Time, fleet []string, results map[string]Verdict) *Record {
 	return MergeLeftOut(prior, ref, now, fleet, results, nil)
@@ -293,6 +425,7 @@ func mergeOne(p Verdict, had bool, r Verdict, now time.Time) Verdict {
 		r.FirstSeen = now
 	}
 	r.LastDecidedAt = p.LastDecidedAt
+	r.Plain = MergePlain(p.Plain, r.Plain)
 	r.UnverifiedRuns = 0
 	r.AttemptedAt = time.Time{}
 	switch r.Result {
@@ -420,7 +553,9 @@ func Publish(ctx context.Context, s release.Store, rec *Record) error {
 // deleted from rec, so the publish does not put it back, and returned in
 // dropped. Hosts not in known are rec's own news and are kept. A record
 // that is missing or does not parse tells nothing about removals: rec is
-// published as it is, as Publish always did.
+// published as it is, as Publish always did. In each attempt, after the
+// removals, the body is fitted to RecordMax (FitPlain): over it only
+// with its plain outcomes, it is published without them; rec keeps them.
 func PublishOver(ctx context.Context, s release.Store, rec *Record, known map[string]bool) (dropped []string, err error) {
 	key := KeyFor(rec.Box)
 	if key == "" {
@@ -452,7 +587,13 @@ func PublishOver(ctx context.Context, s release.Store, rec *Record, known map[st
 				}
 			}
 		}
-		body, err := json.Marshal(rec)
+		// Fitted here, after this attempt's removals: what a removal
+		// took out decides whether the plain outcomes still fit.
+		fit, _, err := FitPlain(rec, RecordMax)
+		if err != nil {
+			return dropped, err
+		}
+		body, err := json.Marshal(fit)
 		if err != nil {
 			return dropped, err
 		}

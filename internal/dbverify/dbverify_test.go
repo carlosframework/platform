@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -788,4 +789,409 @@ func TestRemoveHostAndPublishOverClearLeftOut(t *testing.T) {
 	if got, err = Load(ctx, s, "box-a"); err != nil || len(got.LeftOut) != 0 || !slices.Equal(sortedKeys(got.Hosts), []string{"a.example.com"}) {
 		t.Fatalf("published %+v, %v; want a alone and nothing left out", got, err)
 	}
+}
+
+// --- the plain outcome (plain-backup slice 1, Task 1; spec §4.8) ---------------
+
+const plainKey = "plain/r7/hosts/a.example.com/1/0/79798787.sqlite3"
+
+func plainAt(reason plaincopy.Reason, when time.Time) *PlainOutcome {
+	return &PlainOutcome{LastAttempt: string(reason), LastAttemptAt: when}
+}
+
+// TestMergePlainFirstOff: the first attempt, refused by the switch, is
+// recorded with its time and no copy.
+func TestMergePlainFirstOff(t *testing.T) {
+	now := at("2026-12-13T03:00:00Z")
+	got := MergePlain(nil, plainAt(plaincopy.Off, now))
+	want := &PlainOutcome{LastAttempt: "off", LastAttemptAt: now}
+	if got == nil || *got != *want {
+		t.Fatalf("MergePlain(nil, off) = %+v, want %+v", got, want)
+	}
+}
+
+// TestMergePlainOffKeepsSuccessResetsStreak: a refusal keeps the last copy
+// and ends a failure streak.
+func TestMergePlainOffKeepsSuccessResetsStreak(t *testing.T) {
+	okAt := at("2026-12-10T03:00:00Z")
+	prev := &PlainOutcome{LastOKAt: okAt, LastOKKey: plainKey, LastOKTimeKnown: true,
+		LastAttempt: "put_failed", LastAttemptAt: at("2026-12-12T03:00:00Z"), FailedDays: 2}
+	now := at("2026-12-13T03:00:00Z")
+	got := MergePlain(prev, plainAt(plaincopy.Off, now))
+	want := PlainOutcome{LastOKAt: okAt, LastOKKey: plainKey, LastOKTimeKnown: true, LastAttempt: "off", LastAttemptAt: now}
+	if *got != want {
+		t.Fatalf("got %+v, want %+v", *got, want)
+	}
+	if prev.LastAttempt != "put_failed" || prev.FailedDays != 2 {
+		t.Fatalf("the merge changed prev: %+v", *prev)
+	}
+}
+
+// TestMergePlainFailedOncePerUTCDay: put_failed counts a day once, however
+// many runs fail that UTC day; the next day adds one, and anything else
+// ends the streak.
+func TestMergePlainFailedOncePerUTCDay(t *testing.T) {
+	var p *PlainOutcome
+	steps := []struct {
+		at     string
+		reason plaincopy.Reason
+		want   int
+	}{
+		{"2026-12-11T03:00:00Z", plaincopy.PutFailed, 1},
+		{"2026-12-11T23:59:59Z", plaincopy.PutFailed, 1},
+		{"2026-12-12T00:00:00Z", plaincopy.PutFailed, 2},
+		{"2026-12-12T18:00:00Z", plaincopy.PutFailed, 2},
+		{"2026-12-13T03:00:00Z", plaincopy.PutFailed, 3},
+		{"2026-12-13T04:00:00Z", plaincopy.Plan, 0},
+		{"2026-12-13T05:00:00Z", plaincopy.PutFailed, 1},
+		{"2026-12-14T03:00:00Z", plaincopy.OK, 0},
+	}
+	for i, s := range steps {
+		cur := plainAt(s.reason, at(s.at))
+		if s.reason == plaincopy.OK {
+			cur.LastOKKey, cur.LastOKAt = plainKey, at(s.at)
+		}
+		p = MergePlain(p, cur)
+		if p.FailedDays != s.want {
+			t.Fatalf("step %d (%s at %s): failed_days %d, want %d", i, s.reason, s.at, p.FailedDays, s.want)
+		}
+	}
+	// A run in another zone is still counted by its UTC day.
+	dub := time.FixedZone("UTC+1", 3600)
+	p = MergePlain(nil, plainAt(plaincopy.PutFailed, time.Date(2026, 12, 15, 23, 30, 0, 0, time.UTC)))
+	p = MergePlain(p, plainAt(plaincopy.PutFailed, time.Date(2026, 12, 16, 0, 15, 0, 0, dub))) // 23:15 UTC on the 15th
+	if p.FailedDays != 1 {
+		t.Fatalf("two failures on one UTC day in two zones: failed_days %d, want 1", p.FailedDays)
+	}
+}
+
+// TestMergePlainNotReachedKeeps: a nil outcome (the drill did not reach the
+// upload) is no attempt: the previous outcome stands, whether the host's
+// verdict this run is not_reached (kept whole) or a failure (merged).
+func TestMergePlainNotReachedKeeps(t *testing.T) {
+	prev := &PlainOutcome{LastOKAt: at("2026-12-10T03:00:00Z"), LastOKKey: plainKey, LastOKTimeKnown: true,
+		LastAttempt: "put_failed", LastAttemptAt: at("2026-12-12T03:00:00Z"), FailedDays: 1}
+	if got := MergePlain(prev, nil); got == nil || *got != *prev {
+		t.Fatalf("MergePlain(prev, nil) = %+v, want %+v", got, *prev)
+	}
+	if got := MergePlain(nil, nil); got != nil {
+		t.Fatalf("MergePlain(nil, nil) = %+v, want nil", got)
+	}
+
+	old := at("2026-12-12T03:00:00Z")
+	now := at("2026-12-13T03:00:00Z")
+	pass := passed(idA, old)
+	pass.Plain = prev
+	prior := &Record{V: 2, Box: "box-a", CheckedAt: old, Hosts: map[string]Verdict{"a.example.com": pass}}
+	for name, r := range map[string]Verdict{
+		"not reached": {Result: ResultUnverified, Reason: ReasonNotReached, AttemptedAt: now},
+		"failed":      failed(idA, now),
+		"unverified":  unverified(idA, "storage_unavailable", now),
+	} {
+		rec := Merge(prior, "box-a", now, []string{"a.example.com"}, map[string]Verdict{"a.example.com": r})
+		got := rec.Hosts["a.example.com"].Plain
+		if got == nil || *got != *prev {
+			t.Fatalf("%s: plain %+v, want the previous %+v", name, got, *prev)
+		}
+	}
+}
+
+// TestMergePlainNewIdentityResets: a new instance under the same host
+// starts the plain outcome over, through mergeOne, as the verdict's own
+// bookkeeping does.
+func TestMergePlainNewIdentityResets(t *testing.T) {
+	old := at("2026-12-12T03:00:00Z")
+	now := at("2026-12-13T03:00:00Z")
+	pass := passed(idA, old)
+	pass.Plain = &PlainOutcome{LastOKAt: old, LastOKKey: plainKey, LastOKTimeKnown: true,
+		LastAttempt: "put_failed", LastAttemptAt: old, FailedDays: 3}
+	prior := &Record{V: 2, Box: "box-a", CheckedAt: old, Hosts: map[string]Verdict{"a.example.com": pass}}
+
+	next := passed(idB, now)
+	next.Plain = plainAt(plaincopy.Off, now)
+	rec := Merge(prior, "box-a", now, []string{"a.example.com"}, map[string]Verdict{"a.example.com": next})
+	want := PlainOutcome{LastAttempt: "off", LastAttemptAt: now}
+	if got := rec.Hosts["a.example.com"].Plain; got == nil || *got != want {
+		t.Fatalf("new identity, off: plain %+v, want %+v", got, want)
+	}
+
+	none := failed(idB, now)
+	rec = Merge(prior, "box-a", now, []string{"a.example.com"}, map[string]Verdict{"a.example.com": none})
+	if got := rec.Hosts["a.example.com"].Plain; got != nil {
+		t.Fatalf("new identity, no attempt: plain %+v, want none", got)
+	}
+}
+
+// TestMergePlainExistsSameKeyKeepsTime: a run at 03:00 copies; a run at
+// 18:00 finds the same key already there (412). The copy's time stays
+// 03:00, still known.
+func TestMergePlainExistsSameKeyKeepsTime(t *testing.T) {
+	three := at("2026-12-13T03:00:00Z")
+	eighteen := at("2026-12-13T18:00:00Z")
+	p := MergePlain(nil, &PlainOutcome{LastAttempt: "ok", LastAttemptAt: three, LastOKKey: plainKey, LastOKAt: three})
+	p = MergePlain(p, &PlainOutcome{LastAttempt: "exists", LastAttemptAt: eighteen, LastOKKey: plainKey,
+		LastOKAt: at("2026-12-13T00:00:00Z")})
+	want := PlainOutcome{LastOKAt: three, LastOKKey: plainKey, LastOKTimeKnown: true, LastAttempt: "exists", LastAttemptAt: eighteen}
+	if *p != want {
+		t.Fatalf("got %+v, want %+v", *p, want)
+	}
+}
+
+// TestMergePlainExistsLostPublication: the 03:00 copy's verdict was never
+// published, and the 18:00 run gets 412. The key is recorded, the time
+// is the key's UTC day start (what the caller fills in), not 18:00, and
+// it is marked unknown.
+func TestMergePlainExistsLostPublication(t *testing.T) {
+	dayStart := at("2026-12-13T00:00:00Z")
+	eighteen := at("2026-12-13T18:00:00Z")
+	prev := &PlainOutcome{LastOKAt: at("2026-12-12T03:00:00Z"), LastOKKey: "plain/r7/hosts/a.example.com/1/0/79798788.sqlite3",
+		LastOKTimeKnown: true, LastAttempt: "ok", LastAttemptAt: at("2026-12-12T03:00:00Z")}
+	for name, p := range map[string]*PlainOutcome{"no earlier outcome": nil, "an earlier day's copy": prev} {
+		got := MergePlain(p, &PlainOutcome{LastAttempt: "exists", LastAttemptAt: eighteen, LastOKKey: plainKey, LastOKAt: dayStart})
+		want := PlainOutcome{LastOKAt: dayStart, LastOKKey: plainKey, LastOKTimeKnown: false, LastAttempt: "exists", LastAttemptAt: eighteen}
+		if *got != want {
+			t.Fatalf("%s: got %+v, want %+v", name, *got, want)
+		}
+	}
+}
+
+// The field is additive: a verdict without one omits it, and a record
+// from before it parses with none.
+func TestPlainOutcomeWire(t *testing.T) {
+	b, err := json.Marshal(passed(idA, at("2026-12-13T03:00:00Z")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["plain"]; ok {
+		t.Fatalf("a verdict with no plain outcome carries one: %s", b)
+	}
+	v := passed(idA, at("2026-12-13T03:00:00Z"))
+	v.Plain = plainAt(plaincopy.Off, at("2026-12-13T03:00:00Z"))
+	b, err = json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back struct {
+		Plain map[string]any `json:"plain"`
+	}
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Plain["last_attempt"] != "off" || back.Plain["last_attempt_at"] != "2026-12-13T03:00:00Z" {
+		t.Fatalf("plain on the wire: %s", b)
+	}
+	if _, ok := back.Plain["failed_days"]; !ok {
+		t.Fatalf("failed_days missing: %s", b)
+	}
+}
+
+// TestFitPlain (astra R1 P2c): a record within the limit is returned as it
+// is; one over it only with its plain outcomes comes back without them,
+// every other field kept, and the caller's record untouched; one over it
+// even without them is returned as it is, for the caller's own refusal.
+func TestFitPlain(t *testing.T) {
+	now := at("2026-12-13T03:00:00Z")
+	pass := passed(idA, now)
+	pass.Plain = plainAt(plaincopy.Off, now)
+	rec := Merge(nil, "box-a", now, []string{"a.example.com", "b.example.com"}, map[string]Verdict{
+		"a.example.com": pass,
+		"b.example.com": failed(Identity{Host: "b.example.com", Incarnation: "1"}, now),
+	})
+	with, _ := json.Marshal(rec)
+	without, _ := json.Marshal(rec.WithoutPlain())
+	if len(without) >= len(with) {
+		t.Fatalf("sanity: without plain %d bytes, with %d", len(without), len(with))
+	}
+
+	got, dropped, err := FitPlain(rec, len(with))
+	if err != nil || dropped || got != rec {
+		t.Fatalf("within the limit: %p dropped %v err %v, want rec as it is", got, dropped, err)
+	}
+	got, dropped, err = FitPlain(rec, len(with)-1)
+	if err != nil || !dropped {
+		t.Fatalf("over the limit: dropped %v err %v", dropped, err)
+	}
+	if b, _ := json.Marshal(got); !bytes.Equal(b, without) {
+		t.Fatalf("fitted record\n%s\nwant\n%s", b, without)
+	}
+	if rec.Hosts["a.example.com"].Plain == nil {
+		t.Fatal("FitPlain changed the caller's record")
+	}
+	if got.Hosts["b.example.com"] != rec.Hosts["b.example.com"] {
+		t.Fatalf("the failure changed: %+v", got.Hosts["b.example.com"])
+	}
+	got, dropped, err = FitPlain(rec, len(without)-1)
+	if err != nil || dropped || got != rec {
+		t.Fatalf("over the limit even without plain: dropped %v err %v, want rec as it is", dropped, err)
+	}
+}
+
+// TestMergePlainBindsTheAttempt (astra R2 P2.1): the outcome carries the
+// replica prefix and bracket-opening time of the attempt that produced
+// its last attempt, so a reader can bind it to that replica and copy; a
+// run with no attempt keeps them with the outcome they belong to.
+func TestMergePlainBindsTheAttempt(t *testing.T) {
+	t1, t2 := at("2026-12-12T03:00:00Z"), at("2026-12-13T03:00:00Z")
+	first := &PlainOutcome{LastAttempt: "off", LastAttemptAt: t1, Prefix: "hib/a", BracketOpenedAt: t1.Add(-time.Minute)}
+	p := MergePlain(nil, first)
+	if p.Prefix != "hib/a" || !p.BracketOpenedAt.Equal(t1.Add(-time.Minute)) {
+		t.Fatalf("first attempt: %+v", *p)
+	}
+	if kept := MergePlain(p, nil); kept.Prefix != "hib/a" || !kept.BracketOpenedAt.Equal(p.BracketOpenedAt) {
+		t.Fatalf("no attempt: %+v", *kept)
+	}
+	next := MergePlain(p, &PlainOutcome{LastAttempt: "plan", LastAttemptAt: t2, Prefix: "hib/b", BracketOpenedAt: t2.Add(-time.Minute)})
+	if next.Prefix != "hib/b" || !next.BracketOpenedAt.Equal(t2.Add(-time.Minute)) {
+		t.Fatalf("next attempt: %+v", *next)
+	}
+}
+
+// bigRecord is box-a's record: n passing hosts with a plain outcome each,
+// and gone.example.com, a failure whose detail is pad bytes long.
+func bigRecord(n, pad int, now time.Time) *Record {
+	vs := map[string]Verdict{}
+	fleet := []string{"gone.example.com"}
+	for i := 0; i < n; i++ {
+		h := strings.Repeat("h", 1) + string(rune('a'+i%26)) + strings.Repeat("x", i/26) + ".example.com"
+		v := passed(Identity{Host: h, Incarnation: "1"}, now)
+		v.Plain = &PlainOutcome{LastAttempt: "off", LastAttemptAt: now, Prefix: "hib/" + h, BracketOpenedAt: now}
+		vs[h], fleet = v, append(fleet, h)
+	}
+	gone := failed(Identity{Host: "gone.example.com", Incarnation: "1"}, now)
+	gone.Detail = strings.Repeat("x", pad)
+	vs["gone.example.com"] = gone
+	return Merge(nil, "box-a", now, fleet, vs)
+}
+
+func jsonLen(t *testing.T, v any) int {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(b)
+}
+
+// TestPublishOverFitsAfterRemovals (astra R2 P2.2): the body is fitted to
+// RecordMax inside each attempt, after the hosts someone else removed
+// are taken out. A removal that brings the record under the limit keeps
+// every plain outcome; one that leaves it over only with them drops them,
+// and the body is within the limit; one over even without them is
+// published as it is.
+func TestPublishOverFitsAfterRemovals(t *testing.T) {
+	ctx := context.Background()
+	now := at("2026-12-13T03:00:00Z")
+	const n = 40
+	probe := bigRecord(n, 0, now)
+	withPlain, bare := jsonLen(t, probe), jsonLen(t, probe.WithoutPlain())
+	delta := withPlain - bare
+	if delta < 200 {
+		t.Fatalf("sanity: the plain outcomes add %d bytes", delta)
+	}
+	known := map[string]bool{"gone.example.com": true}
+	publishOver := func(t *testing.T, rec *Record) *Record {
+		t.Helper()
+		s := release.NewDirStore(t.TempDir())
+		// The bucket's record no longer has gone.example.com: a landing
+		// move removed it since the run read it.
+		cur := rec.WithoutPlain()
+		cur.Hosts = map[string]Verdict{}
+		for h, v := range rec.Hosts {
+			if h != "gone.example.com" {
+				cur.Hosts[h] = v
+			}
+		}
+		if err := Publish(ctx, s, cur); err != nil {
+			t.Fatal(err)
+		}
+		dropped, err := PublishOver(ctx, s, rec, known)
+		if err != nil || !slices.Equal(dropped, []string{"gone.example.com"}) {
+			t.Fatalf("dropped %v, %v", dropped, err)
+		}
+		body, _, err := s.Get(ctx, KeyFor("box-a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Record
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Hosts) != n {
+			t.Fatalf("published %d hosts, want %d", len(got.Hosts), n)
+		}
+		return &got
+	}
+	plains := func(r *Record) int {
+		k := 0
+		for _, v := range r.Hosts {
+			if v.Plain != nil {
+				k++
+			}
+		}
+		return k
+	}
+
+	t.Run("the removal brings it under", func(t *testing.T) {
+		// Over the limit with gone's detail, under without it.
+		rec := bigRecord(n, RecordMax-withPlain+1000, now)
+		if jsonLen(t, rec) <= RecordMax {
+			t.Fatal("sanity: the record is not over the limit")
+		}
+		if got := publishOver(t, rec); plains(got) != n {
+			t.Fatalf("%d plain outcomes kept, want all %d", plains(got), n)
+		}
+	})
+	t.Run("still over only with the outcomes", func(t *testing.T) {
+		// After the removal, the hosts without their outcomes are under
+		// the limit by half the outcomes' size.
+		hostsOnly := bigRecord(n, 0, now)
+		delete(hostsOnly.Hosts, "gone.example.com")
+		base := jsonLen(t, hostsOnly.WithoutPlain())
+		// Make the remaining hosts large by padding one passing host's
+		// detail, so the removal alone is not enough.
+		rec := bigRecord(n, 10, now)
+		var first string
+		for h := range rec.Hosts {
+			if h != "gone.example.com" && (first == "" || h < first) {
+				first = h
+			}
+		}
+		v := rec.Hosts[first]
+		v.Detail = strings.Repeat("y", RecordMax-base-delta/2)
+		rec.Hosts[first] = v
+		bare := rec.WithoutPlain()
+		delete(bare.Hosts, "gone.example.com")
+		if jsonLen(t, bare) > RecordMax {
+			t.Fatal("sanity: over the limit even without the outcomes")
+		}
+		got := publishOver(t, rec)
+		if plains(got) != 0 {
+			t.Fatalf("%d plain outcomes kept over the limit", plains(got))
+		}
+		if jsonLen(t, got) > RecordMax {
+			t.Fatalf("published %d bytes, over %d", jsonLen(t, got), RecordMax)
+		}
+		if rec.Hosts[first].Plain == nil {
+			t.Fatal("PublishOver stripped the caller's outcomes")
+		}
+	})
+	t.Run("over even without them", func(t *testing.T) {
+		rec := bigRecord(n, 10, now)
+		var first string
+		for h := range rec.Hosts {
+			if h != "gone.example.com" && (first == "" || h < first) {
+				first = h
+			}
+		}
+		v := rec.Hosts[first]
+		v.Detail = strings.Repeat("y", RecordMax)
+		rec.Hosts[first] = v
+		if got := publishOver(t, rec); plains(got) != n {
+			t.Fatalf("%d plain outcomes, want the record as it is", plains(got))
+		}
+	})
 }

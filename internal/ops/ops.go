@@ -666,7 +666,9 @@ func newVerifyPublisher(ctx context.Context, store release.Store, ref string, pr
 // is its own, 30 seconds, and survives the run's: a run out of time, or
 // stopped, still publishes what it finished. The local copy is written
 // whether or not the publish succeeded, so the box's own alerts see it.
-// It reports whether the bucket took the record.
+// It reports whether the bucket took the record. PublishOver fits the
+// published body to the console reader's limit (dbverify.FitPlain, after
+// any removal), and writeLocalVerify the local copy to its own.
 //
 // A host the run left out (no database to back up) goes to the record's
 // LeftOut (dbverify.MergeLeftOut), so neither its verdict from the
@@ -730,9 +732,15 @@ func localVerifyPath(dataDir string) string {
 // boxself.WriteFile (no symlink followed, a random staging name, synced,
 // mode 0644, renamed into place, never over anything but a regular file),
 // so the agent reads one version or the other and never half of one. A
-// record over dbverify.LocalMax is refused.
+// record over dbverify.LocalMax is written without its plain outcomes
+// when that fits (dbverify.FitPlain), so the alert fields of every host
+// still reach the agent; one over it even so is refused.
 func writeLocalVerify(dataDir string, rec *dbverify.Record) error {
-	body, err := json.Marshal(rec)
+	fit, _, err := dbverify.FitPlain(rec, dbverify.LocalMax)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(fit)
 	if err != nil {
 		return err
 	}

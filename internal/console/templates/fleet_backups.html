@@ -2,8 +2,9 @@
      found, region by region; member backups 2b, Task 0's layout in the
      operator shell. Every word comes from Go (fbCopy, approved copy);
      every number and age is computed there from the view. Per region:
-     the tiles, the boxes to look at, the instances by class, then the
-     rows the platform cannot fill yet. A page-level state is one callout
+     the tiles, the boxes to look at, the instances by class, the daily
+     plain copies by last attempt (plain-backup slice 1), then the rows
+     the platform cannot fill yet. A page-level state is one callout
      at the top, never a sentence inside a region. */}}
 {{define "fleet_backups"}}{{template "op_top" .}}
 {{with .FleetBackups}}{{$w := .W}}
@@ -31,6 +32,15 @@
   {{- end}}
 </table>
 </div>
+{{with .Daily}}<h3 co-h3>{{$w.DailyHeading}}</h3>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th scope="col">{{$w.DailyResult}}</th><th scope="col">{{$w.DailyCount}}</th></tr>
+  {{- range .}}
+  <tr><td>{{if .Tone}}{{template "op_status" (opPill .Label .Tone)}}{{else if .Code}}<code>{{.Label}}</code>{{else}}{{.Label}}{{end}}</td><td>{{.Count}}</td></tr>
+  {{- end}}
+</table>
+</div>{{end}}
 <div rst-card class="co-table-wrap">
 <table co-table>
   <tr><td co-wrap>{{$w.NotReachedLabel}}</td><td>{{$w.NotReachedValue}}</td></tr>

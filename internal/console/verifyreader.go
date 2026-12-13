@@ -39,8 +39,9 @@ const (
 	// verifyReadMaxAge is the ReadGate's maximum age and the longest relist
 	// period.
 	verifyReadMaxAge = 6 * time.Hour
-	// verifyRecordMax caps one record's body; a bigger one is skipped.
-	verifyRecordMax = 4 << 20
+	// verifyRecordMax caps one record's body; a bigger one is skipped. The
+	// drill fits its record to the same limit (dbverify.RecordMax).
+	verifyRecordMax = dbverify.RecordMax
 	// verifyRosterGone is how long ago a box may have been last seen
 	// before its record is dropped (B-5).
 	verifyRosterGone = 7 * 24 * time.Hour
@@ -572,11 +573,25 @@ func (r *verifyReader) settleLocked(now time.Time) {
 // checks is the same. Anything else stays a separate candidate, so a
 // replacement the rule refuses never hides a remembered one it accepts.
 // Bookkeeping (attempt stamps, streaks, detail text) is not compared.
-// TestSameVerdictComparesAcceptanceFields classifies every field.
+// The plain outcome is compared by its contents (samePlain), since
+// /fleet/backups counts it. TestSameVerdictComparesAcceptanceFields
+// classifies every field.
 func sameVerdict(a, b dbverify.Verdict) bool {
 	return a.Result == b.Result && a.Reason == b.Reason && a.Identity == b.Identity &&
 		a.Prefix == b.Prefix && a.BracketOpenedAt.Equal(b.BracketOpenedAt) &&
-		a.VerifiedAt.Equal(b.VerifiedAt) && a.WrittenAt.Equal(b.WrittenAt)
+		a.VerifiedAt.Equal(b.VerifiedAt) && a.WrittenAt.Equal(b.WrittenAt) &&
+		samePlain(a.Plain, b.Plain)
+}
+
+// samePlain reports whether two plain outcomes say the same, whatever
+// their pointers: both none, or every field equal (times by instant).
+func samePlain(a, b *dbverify.PlainOutcome) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.LastOKAt.Equal(b.LastOKAt) && a.LastOKKey == b.LastOKKey && a.LastOKTimeKnown == b.LastOKTimeKnown &&
+		a.LastAttemptAt.Equal(b.LastAttemptAt) && a.LastAttempt == b.LastAttempt && a.FailedDays == b.FailedDays &&
+		a.Prefix == b.Prefix && a.BracketOpenedAt.Equal(b.BracketOpenedAt)
 }
 
 // verifyRefsOf is the box refs of listed keys: control/verify/<ref>.json

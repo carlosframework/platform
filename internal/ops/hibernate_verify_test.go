@@ -112,8 +112,8 @@ func TestHibernatingHostsCarryTheRecordsAccountAndApp(t *testing.T) {
 	}
 	got := mustHibernating(t, reg)
 	want := []HibernatingRoute{
-		{Host: "a.example.com", DBPath: db, Account: "acme", App: "shop"},
-		{Host: "b.example.com", DBPath: db, Account: registry.EffectiveAccount(""), App: "blog"},
+		{Host: "a.example.com", DBPath: db, Account: "acme", App: "shop", Hibernate: true},
+		{Host: "b.example.com", DBPath: db, Account: registry.EffectiveAccount(""), App: "blog", Hibernate: true},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("HibernatingHosts = %+v, want %+v", got, want)
@@ -1870,5 +1870,272 @@ func TestDrillRefusesRoot(t *testing.T) {
 	r.run(context.Background())
 	if reads != 2 || stores != 1 {
 		t.Fatalf("a non-root run read %d monitor files and opened the store %d times; want 2 and 1", reads, stores)
+	}
+}
+
+// --- the plain outcome (plain-backup slice 1, Task 1) -------------------------
+
+// TestPlainOffPublishedAndCounted (ops half): a slice-1 host (hibernating,
+// not HA, not a sidecar) that passes, with daily copies switched off, carries
+// the plain outcome "off" stamped at its verdict, through the real
+// publisher into a DirStore-backed record and back. The drill prints the
+// approved line under the host's result. An HA host and a host the drill
+// owns that does not hibernate (a resident rootfs row) are outside slice
+// 1 and get no plain outcome; nor does a host that did not pass. The console half,
+// in internal/console, builds /fleet/backups from such a record.
+func TestPlainOffPublishedAndCounted(t *testing.T) {
+	const ha, solo, resident, broken = "ha.example.com", "solo.example.com", "resident.example.com", "broken.example.com"
+	fx := newRunFx(t, ha)
+	for _, h := range []string{solo, resident, broken} {
+		fx.putRecord(fxAccount, h, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), nil)
+	}
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []registry.Route{
+		{Host: solo, DBPath: filepath.Join(fx.dataDir, solo+".db"), Hibernate: true, Account: fxAccount, App: fxApp},
+		{Host: broken, DBPath: filepath.Join(fx.dataDir, broken+".db"), Hibernate: true, Account: fxAccount, App: fxApp},
+		{Host: resident, DBPath: filepath.Join(fx.dataDir, resident+".db"), Kind: "instance", Runtime: registry.RuntimeRootfsV1, Account: fxAccount, App: fxApp},
+	} {
+		if err := reg.Upsert(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg.Close()
+	fx.writeSelf(fxSelf, false)
+	fx.stubVerify(func(_ context.Context, prefix, _ string, _ uint64) (uint32, error) {
+		if strings.Contains(prefix, broken) {
+			return 0, fmt.Errorf("%w: integrity_check: page 4 corrupt", lease.ErrCheckFailed)
+		}
+		return 1, nil
+	})
+
+	var code int
+	out := captureStdout(t, func() { code = fx.runner().run(context.Background()) })
+	if code == 0 {
+		t.Fatalf("a damaged replica exited 0: %s\n%s", fx.logs, out)
+	}
+	rec := fx.published(fxSelf)
+	for _, h := range []string{solo} {
+		v := rec.Hosts[h]
+		if !v.OK() {
+			t.Fatalf("%s: %+v, want a pass", h, v)
+		}
+		want := dbverify.PlainOutcome{LastAttempt: "off", LastAttemptAt: v.VerifiedAt, Prefix: v.Prefix, BracketOpenedAt: v.BracketOpenedAt}
+		if v.Prefix == "" || v.BracketOpenedAt.IsZero() {
+			t.Fatalf("%s: the verdict has no prefix or bracket: %+v", h, v)
+		}
+		if v.Plain == nil || *v.Plain != want {
+			t.Fatalf("%s: plain %+v, want %+v", h, v.Plain, want)
+		}
+		if !strings.Contains(out, "ok         "+h+" ") || !strings.Contains(out, "           plain: not copied: off\n") {
+			t.Fatalf("output lacks %s's pass and its plain line:\n%s", h, out)
+		}
+	}
+	for _, h := range []string{ha, resident} {
+		if v := rec.Hosts[h]; !v.OK() || v.Plain != nil {
+			t.Fatalf("%s, outside slice 1: %+v (plain %+v), want a pass with no plain outcome", h, v, v.Plain)
+		}
+	}
+	if v := rec.Hosts[broken]; v.Result != dbverify.ResultFailed || v.Plain != nil {
+		t.Fatalf("%s, failed: %+v (plain %+v), want no plain outcome", broken, v, v.Plain)
+	}
+	if n := strings.Count(out, "plain: not copied: off"); n != 1 {
+		t.Fatalf("%d plain lines, want 1 (the one slice-1 pass):\n%s", n, out)
+	}
+	local, err := fx.localCopy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := local.Hosts[solo].Plain; p == nil || p.LastAttempt != "off" {
+		t.Fatalf("the local copy's plain outcome for %s: %+v", solo, p)
+	}
+}
+
+// TestPlainSlice1Route: slice 1 covers a hibernating route that is
+// neither HA nor a sidecar (spec §2); with the switch off, every such
+// host reads off.
+func TestPlainSlice1Route(t *testing.T) {
+	for _, c := range []struct {
+		rt   HibernatingRoute
+		want bool
+	}{
+		{HibernatingRoute{Hibernate: true}, true},
+		{HibernatingRoute{Hibernate: true, HA: true}, false},
+		{HibernatingRoute{Hibernate: true, Sidecar: true}, false},
+		{HibernatingRoute{}, false},
+	} {
+		if got := plainSlice1(c.rt); got != c.want {
+			t.Errorf("plainSlice1(%+v) = %v, want %v", c.rt, got, c.want)
+		}
+	}
+}
+
+// TestPrintVerdictPlainLine: the approved plain line under a host's
+// result, one per outcome, and none when the verdict carries no outcome.
+func TestPrintVerdictPlainLine(t *testing.T) {
+	const key = "plain/r7/hosts/a.example.com/1/0/79798787.sqlite3"
+	pass := dbverify.Verdict{Result: dbverify.ResultPassed, TXID: 3, Freshness: dbverify.FreshnessUnknown}
+	for _, c := range []struct {
+		plain *dbverify.PlainOutcome
+		want  string
+	}{
+		{nil, ""},
+		{&dbverify.PlainOutcome{LastAttempt: "off"}, "           plain: not copied: off\n"},
+		{&dbverify.PlainOutcome{LastAttempt: "bucket_unverified"}, "           plain: not copied: bucket_unverified\n"},
+		{&dbverify.PlainOutcome{LastAttempt: "ok", LastOKKey: key}, "           plain: copied " + key + "\n"},
+		{&dbverify.PlainOutcome{LastAttempt: "exists", LastOKKey: key}, "           plain: already copied today (" + key + ")\n"},
+	} {
+		v := pass
+		v.Plain = c.plain
+		out := captureStdout(t, func() { printVerdict("a.example.com", v) })
+		head := "ok         a.example.com (txid 3, freshness unknown)\n"
+		if out != head+c.want {
+			t.Errorf("plain %+v printed\n%q\nwant\n%q", c.plain, out, head+c.want)
+		}
+	}
+}
+
+// plainCapVerdicts is a run's verdicts for n passing slice-1 hosts, each
+// with a plain outcome, and one more host whose detail is pad bytes long:
+// what the record's size is tuned with.
+func plainCapVerdicts(n, pad int, now time.Time) (map[string]dbverify.Verdict, []string) {
+	out := map[string]dbverify.Verdict{}
+	var fleet []string
+	for i := 0; i < n; i++ {
+		h := fmt.Sprintf("h%03d.example.com", i)
+		out[h] = dbverify.Verdict{Result: dbverify.ResultPassed, Identity: dbverify.Identity{Account: fxAccount, App: fxApp, Host: h, Incarnation: "1"},
+			VerifiedAt: now, Plain: &dbverify.PlainOutcome{LastAttempt: "off", LastAttemptAt: now}}
+		fleet = append(fleet, h)
+	}
+	const big = "big.example.com"
+	out[big] = dbverify.Verdict{Result: dbverify.ResultFailed, Reason: ReasonRestoreError, Detail: strings.Repeat("x", pad),
+		Identity: dbverify.Identity{Account: fxAccount, App: fxApp, Host: big, Incarnation: "1"}, VerifiedAt: now}
+	return out, append(fleet, big)
+}
+
+// plainCapPad is the detail length that leaves the merged record, without
+// its plain outcomes, 16 bytes under limit; with them it is over.
+func plainCapPad(t *testing.T, n, limit int, now time.Time) int {
+	t.Helper()
+	vs, fleet := plainCapVerdicts(n, 0, now)
+	rec := dbverify.MergeLeftOut(nil, fxSelf, now, fleet, vs, nil)
+	b, err := json.Marshal(rec.WithoutPlain())
+	if err != nil {
+		t.Fatal(err)
+	}
+	with, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(with)-len(b) < 64 {
+		t.Fatalf("sanity: the plain outcomes add %d bytes", len(with)-len(b))
+	}
+	return limit - 16 - len(b)
+}
+
+// TestVerifyPublisherDropsPlainAtTheLocalCap (astra R1 P2c): a record that
+// fits the local copy's 1 MiB cap only without its plain outcomes is
+// still written locally, with every verdict the alerts read and no plain
+// outcome; the bucket, whose limit is the console reader's 4 MiB, keeps
+// them.
+func TestVerifyPublisherDropsPlainAtTheLocalCap(t *testing.T) {
+	fx := newRunFx(t)
+	now := fx.clock.Now().UTC()
+	pad := plainCapPad(t, 40, dbverify.LocalMax, now)
+	vs, fleet := plainCapVerdicts(40, pad, now)
+	pub := newVerifyPublisher(context.Background(), fx.store, fxSelf, nil, fleet, nil, fx.dataDir, fx.clock.Now, t.Logf)
+	if !pub.publish(RunResults{Verdicts: vs}) {
+		t.Fatal("not published")
+	}
+	local, err := fx.localCopy()
+	if err != nil {
+		t.Fatalf("no local copy at the cap: %v", err)
+	}
+	if len(local.Hosts) != len(fleet) {
+		t.Fatalf("local copy has %d hosts, want %d", len(local.Hosts), len(fleet))
+	}
+	for h, v := range local.Hosts {
+		if v.Plain != nil {
+			t.Fatalf("%s kept its plain outcome in the local copy", h)
+		}
+		if v.Result != vs[h].Result || v.Identity != vs[h].Identity {
+			t.Fatalf("%s: local %+v, want the run's verdict", h, v)
+		}
+	}
+	if v := local.Hosts["big.example.com"]; v.Result != dbverify.ResultFailed || len(v.Detail) != pad {
+		t.Fatalf("the failure the alerts read: %+v", v)
+	}
+	pubRec := fx.published(fxSelf)
+	if p := pubRec.Hosts["h000.example.com"].Plain; p == nil || p.LastAttempt != "off" {
+		t.Fatalf("the bucket's record lost its plain outcomes under its own limit: %+v", p)
+	}
+}
+
+// TestVerifyPublisherDropsPlainAtTheRecordMax (astra R1 P2c): a record
+// that fits the console reader's 4 MiB limit only without its plain
+// outcomes is published without them, so the console still reads every
+// verdict; the body is within dbverify.RecordMax.
+func TestVerifyPublisherDropsPlainAtTheRecordMax(t *testing.T) {
+	fx := newRunFx(t)
+	now := fx.clock.Now().UTC()
+	pad := plainCapPad(t, 40, dbverify.RecordMax, now)
+	vs, fleet := plainCapVerdicts(40, pad, now)
+	pub := newVerifyPublisher(context.Background(), fx.store, fxSelf, nil, fleet, nil, fx.dataDir, fx.clock.Now, t.Logf)
+	if !pub.publish(RunResults{Verdicts: vs}) {
+		t.Fatal("not published")
+	}
+	body, _, err := fx.store.Get(context.Background(), dbverify.KeyFor(fxSelf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) > dbverify.RecordMax {
+		t.Fatalf("published %d bytes, over %d", len(body), dbverify.RecordMax)
+	}
+	rec := fx.published(fxSelf)
+	if len(rec.Hosts) != len(fleet) {
+		t.Fatalf("published %d hosts, want %d", len(rec.Hosts), len(fleet))
+	}
+	for h, v := range rec.Hosts {
+		if v.Plain != nil {
+			t.Fatalf("%s kept its plain outcome over the limit", h)
+		}
+	}
+}
+
+// TestVerifyPublisherFitsAfterRemoval (astra R2 P2.2): the publisher
+// leaves fitting to PublishOver, after the removals. A run whose record
+// is over the console reader's limit only because of a host a landing
+// move removed since keeps every plain outcome in the bucket: the
+// removal brings it under, so nothing is stripped needlessly.
+func TestVerifyPublisherFitsAfterRemoval(t *testing.T) {
+	fx := newRunFx(t)
+	now := fx.clock.Now().UTC()
+	pad := plainCapPad(t, 40, dbverify.RecordMax, now)
+	vs, fleet := plainCapVerdicts(40, pad, now)
+	const big = "big.example.com"
+	prior := &dbverify.Record{V: 2, Box: fxSelf, CheckedAt: now.Add(-24 * time.Hour),
+		Hosts: map[string]dbverify.Verdict{big: vs[big]}}
+	// The bucket's record no longer has big: a move landed and removed it.
+	if err := dbverify.Publish(context.Background(), fx.store, &dbverify.Record{V: 2, Box: fxSelf, CheckedAt: prior.CheckedAt,
+		Hosts: map[string]dbverify.Verdict{}}); err != nil {
+		t.Fatal(err)
+	}
+	pub := newVerifyPublisher(context.Background(), fx.store, fxSelf, prior, fleet, nil, fx.dataDir, fx.clock.Now, t.Logf)
+	if !pub.publish(RunResults{Verdicts: vs}) {
+		t.Fatal("not published")
+	}
+	rec := fx.published(fxSelf)
+	if _, ok := rec.Hosts[big]; ok {
+		t.Fatalf("%s, removed, was published again", big)
+	}
+	if len(rec.Hosts) != len(fleet)-1 {
+		t.Fatalf("published %d hosts, want %d", len(rec.Hosts), len(fleet)-1)
+	}
+	for h, v := range rec.Hosts {
+		if v.Plain == nil {
+			t.Fatalf("%s lost its plain outcome though the record fits after the removal", h)
+		}
 	}
 }

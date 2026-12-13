@@ -111,6 +111,71 @@ func newerTest(bv boxVerdict, curBox string, cur dbverify.Verdict) bool {
 	return bv.Box < curBox
 }
 
+// acceptPlain reports whether bv's plain outcome may be counted as rec's
+// (plain-backup slice 1, astra R1 P2a). It is apart from acceptVerdict:
+// the drill's merge keeps a host's outcome through a later failed or
+// unverified restore, so the result is not checked. Every check that
+// binds the outcome to this instance still is: the identity, no move in
+// progress and no tombstone, and the box seen within the roster. The
+// replica and the copy are checked on the outcome's own Prefix and
+// BracketOpenedAt, the pass that made the attempt, never on the verdict
+// it rides on (astra R2 P2.1): the merge carries an outcome onto later
+// verdicts. Its prefix must be the verdict's (a carried outcome from
+// another replica is refused) and, as acceptVerdict checks, this
+// console's when it can say; its bracket must have opened after the
+// instance's current copy began, and its attempt must not be from the
+// future.
+func acceptPlain(rec provision.Record, ownRegion, ownPrefix string, bv boxVerdict, now time.Time) bool {
+	v := bv.V
+	p := v.Plain
+	if p == nil || p.LastAttempt == "" {
+		return false
+	}
+	id, idOK := verifyIdentityOf(rec)
+	since := copySince(rec)
+	return idOK && v.Identity == id &&
+		rec.Move == nil && !rec.Retired &&
+		!bv.LastSeen.IsZero() && now.Sub(bv.LastSeen) <= verifyRosterGone &&
+		p.Prefix == v.Prefix &&
+		(ownPrefix == "" || rec.Region != ownRegion || p.Prefix == ownPrefix) &&
+		!p.BracketOpenedAt.IsZero() && p.BracketOpenedAt.After(since) &&
+		p.LastAttemptAt.After(since) && p.LastAttemptAt.Sub(now) <= verifyFutureSlack
+}
+
+// pickPlain is rec's plain outcome among cands: the accepted one with the
+// newest attempt (then the lowest box ref), or nil.
+func pickPlain(rec provision.Record, ownRegion, ownPrefix string, cands []boxVerdict, now time.Time) *dbverify.PlainOutcome {
+	var best *dbverify.PlainOutcome
+	bestBox := ""
+	for _, bv := range cands {
+		if !acceptPlain(rec, ownRegion, ownPrefix, bv, now) {
+			continue
+		}
+		p := bv.V.Plain
+		if best == nil || p.LastAttemptAt.After(best.LastAttemptAt) ||
+			(p.LastAttemptAt.Equal(best.LastAttemptAt) && bv.Box < bestBox) {
+			best, bestBox = p, bv.Box
+		}
+	}
+	return best
+}
+
+// acceptedPlain is rec's plain outcome as /fleet/backups counts it:
+// pickPlain over the reader's candidates for the host, with the prefix
+// check acceptedTest applies. Nil when the reader is missing or has not
+// loaded.
+func (s *Server) acceptedPlain(rec provision.Record, now time.Time) *dbverify.PlainOutcome {
+	r := s.verify.Load()
+	if r == nil || !r.Loaded() {
+		return nil
+	}
+	var ownPrefix string
+	if rec.Region == s.cfg.Region && s.cfg.HibernateBucket != "" {
+		ownPrefix = activator.HibernatePrefix(s.cfg.HibernatePrefix, rec.Host)
+	}
+	return pickPlain(rec, s.cfg.Region, ownPrefix, r.For(rec.Host), now)
+}
+
 // verifyPrefixLogged is the box refs whose verdict the prefix check alone
 // has refused, logged once each per process (R3-4).
 var verifyPrefixLogged sync.Map

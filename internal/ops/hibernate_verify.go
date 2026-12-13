@@ -44,6 +44,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -56,14 +57,18 @@ import (
 // Account as the record files it (a route's "" is the ops account).
 // Sidecar says the record is a sidecar's (sidecars/<name>.json), not an
 // instance's. HA says a group box's drill assignment decides who drills
-// it; a non-HA row is drilled by the box that holds it.
+// it; a non-HA row is drilled by the box that holds it. Hibernate is the
+// row's own hibernate flag: the drill also owns resident rootfs rows,
+// which never sleep and, like HA rows, are outside the daily plain
+// copy's slice 1.
 type HibernatingRoute struct {
-	Host    string
-	DBPath  string
-	Account string
-	App     string
-	Sidecar bool
-	HA      bool
+	Host      string
+	DBPath    string
+	Account   string
+	App       string
+	Sidecar   bool
+	HA        bool
+	Hibernate bool
 }
 
 // HibernatingHosts lists the routes whose replication the activator owns —
@@ -86,7 +91,8 @@ func HibernatingHosts(reg *registry.Registry) ([]HibernatingRoute, error) {
 		// rootfs row is drilled here, never by box-wide litestream.
 		if !r.Stateless && r.ActivatorLeased() && r.DBPath != "" {
 			hosts = append(hosts, HibernatingRoute{Host: r.Host, DBPath: r.DBPath,
-				Account: registry.EffectiveAccount(r.Account), App: r.App, Sidecar: r.IsSidecar(), HA: r.HA})
+				Account: registry.EffectiveAccount(r.Account), App: r.App, Sidecar: r.IsSidecar(), HA: r.HA,
+				Hibernate: r.Hibernate})
 		}
 	}
 	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Host < hosts[j].Host })
@@ -404,6 +410,9 @@ func cloneVerdicts(m map[string]dbverify.Verdict) map[string]dbverify.Verdict {
 	return out
 }
 
+// printVerdict prints a host's result, and under it the host's plain
+// line when the verdict carries a plain outcome (plain-backup spec §4.8):
+// the approved words, with the key or the reason code.
 func printVerdict(host string, v dbverify.Verdict) {
 	switch {
 	case v.OK():
@@ -413,6 +422,25 @@ func printVerdict(host string, v dbverify.Verdict) {
 	default:
 		fmt.Printf("FAIL       %s: %s %s\n", host, v.Reason, v.Detail)
 	}
+	if p := v.Plain; p != nil {
+		const indent = "           "
+		switch plaincopy.Reason(p.LastAttempt) {
+		case plaincopy.OK:
+			fmt.Printf("%splain: copied %s\n", indent, p.LastOKKey)
+		case plaincopy.Exists:
+			fmt.Printf("%splain: already copied today (%s)\n", indent, p.LastOKKey)
+		default:
+			fmt.Printf("%splain: not copied: %s\n", indent, p.LastAttempt)
+		}
+	}
+}
+
+// plainSlice1 reports whether rt is a route the daily plain copy's slice
+// 1 covers by its shape (spec §2): it hibernates, and is neither HA nor a
+// sidecar. Its record's eligibility is judged at the final check (Task
+// 9); until uploads are built every such pass records Off.
+func plainSlice1(rt HibernatingRoute) bool {
+	return rt.Hibernate && !rt.HA && !rt.Sidecar
 }
 
 // restoreKind is what the restore of one host came to, before the bracket
@@ -579,6 +607,13 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		return v, drillDecided
 	}
 	v.Result = dbverify.ResultPassed
+	// The daily plain copy is attempted only after a pass (spec §4.1).
+	// Uploads are not built yet, so a slice-1 host records the switch's
+	// refusal; Task 9's plainCopy replaces this.
+	if plainSlice1(rt) {
+		v.Plain = &dbverify.PlainOutcome{LastAttempt: string(plaincopy.Off), LastAttemptAt: v.VerifiedAt,
+			Prefix: v.Prefix, BracketOpenedAt: v.BracketOpenedAt}
+	}
 	return v, drillDecided
 }
 

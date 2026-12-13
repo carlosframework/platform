@@ -21,6 +21,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/boxself"
 	"github.com/carlosframework/platform/internal/dbverify"
+	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/release"
@@ -47,6 +48,9 @@ const (
 	// fleetBackupsOffsiteNoRecord is the off-account row's value while
 	// control/offsite.json has no writer (B-9).
 	fleetBackupsOffsiteNoRecord = "no_record"
+	// fleetBackupsCopiedWithin is the daily copies' "copied in the last 2
+	// days" window (plain-backup spec §4.8).
+	fleetBackupsCopiedWithin = 48 * time.Hour
 )
 
 // fleetBackupsView is /fleet/backups and its JSON. Loaded is false until
@@ -80,6 +84,24 @@ type fleetBackupsRegion struct {
 	UnreadableBoxes []string            `json:"unreadable_boxes"`
 	PrefixRefused   int                 `json:"prefix_refused"`
 	Offsite         string              `json:"offsite"`
+	Daily           *fleetBackupsDaily  `json:"daily,omitempty"`
+}
+
+// fleetBackupsDaily counts the region's replicated instances by their
+// daily plain copy (plain-backup spec §4.8), as acceptedPlain picks it
+// apart from the restore test's acceptance (a later failed or unverified
+// restore keeps the outcome), one count per host: Copied when the last
+// attempt copied (ok, or already there) and the copy is from the last 2
+// days, else Reasons by the attempt's reason code (plaincopy.Reason). A
+// last attempt that copied longer ago is in neither: no row says that,
+// and plain_behind's alert does. No plain outcome, or one acceptedPlain
+// refuses (another incarnation, a gone box, another prefix, an attempt
+// from before the instance's current copy began), is not counted. Nil
+// until the region has an outcome to count, so a fleet with no plain
+// outcome has no key.
+type fleetBackupsDaily struct {
+	Copied  int            `json:"copied"`
+	Reasons map[string]int `json:"reasons"`
 }
 
 // fleetBackupsClasses counts the region's instances by replicaIntrinsic's
@@ -263,6 +285,7 @@ func (s *Server) buildFleetBackups(ctx context.Context, now time.Time) (fleetBac
 		if !v.Loaded {
 			continue
 		}
+		g.countDaily(s.acceptedPlain(rec, now), now)
 		tv, ok, prefixRefused := s.acceptedTest(rec, now)
 		if prefixRefused {
 			g.PrefixRefused++
@@ -297,6 +320,25 @@ func (s *Server) buildFleetBackups(ctx context.Context, now time.Time) (fleetBac
 	// The home first, then by code.
 	sort.Slice(v.Regions, func(i, j int) bool { return v.Regions[i].Region < v.Regions[j].Region })
 	return v, nil
+}
+
+// countDaily counts one instance's daily plain copy (fleetBackupsDaily):
+// p is its outcome as acceptedPlain picks it, nil for none.
+func (g *fleetBackupsRegion) countDaily(p *dbverify.PlainOutcome, now time.Time) {
+	if p == nil {
+		return
+	}
+	if g.Daily == nil {
+		g.Daily = &fleetBackupsDaily{Reasons: map[string]int{}}
+	}
+	switch plaincopy.Reason(p.LastAttempt) {
+	case plaincopy.OK, plaincopy.Exists:
+		if !p.LastOKAt.IsZero() && now.Sub(p.LastOKAt) <= fleetBackupsCopiedWithin {
+			g.Daily.Copied++
+		}
+	default:
+		g.Daily.Reasons[p.LastAttempt]++
+	}
 }
 
 // fleetBackupsBoxes adds the box diagnostics (B-8) to the regions: boxes

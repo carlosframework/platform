@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/backupswords"
+	"github.com/carlosframework/platform/internal/plaincopy"
 )
 
 // fleetBackupsWords is the page's words; fbCopy holds them.
@@ -32,8 +33,11 @@ type fleetBackupsWords struct {
 	BannerPartial, BannerNotLoaded, BannerEmpty            string
 	BannerFailed                                           string
 	ChipCopied, ChipNotCopied, ChipNotShown                string
+	DailyHeading, DailyResult, DailyCount, DailyCopied     string
 	reasons                                                map[string]string
 	noCopyOrder, notShownOrder                             []string
+	dailyReasons                                           map[string]string
+	dailyOrder                                             []string
 }
 
 // fbCopy is the page's words: the approved copy of the slice 2b review
@@ -90,6 +94,32 @@ var fbCopy = fleetBackupsWords{
 	},
 	noCopyOrder:   []string{backupReasonNoSleep, backupReasonOwnAddress, backupReasonNotInstance, backupReasonDemo},
 	notShownOrder: []string{backupReasonPooled, backupReasonFleet},
+	// The Daily copies table: the approved copy of the plain-backup review
+	// (~/amadan.net/carlos/copy-plain-backup/copy-review/result.json, ids
+	// fleetbackups.daily.*), verbatim, in the approved mockup's row order.
+	DailyHeading: "Daily copies",
+	DailyResult:  "Last attempt",
+	DailyCount:   "Hosts",
+	DailyCopied:  "Copied in the last 2 days",
+	dailyReasons: map[string]string{
+		string(plaincopy.Off):              "Switched off on the box",
+		string(plaincopy.Scope):            "Not covered yet",
+		string(plaincopy.HA):               "High availability, not covered yet",
+		string(plaincopy.Claims):           "Box has claims on",
+		string(plaincopy.Trashed):          "App in trash",
+		string(plaincopy.Plan):             "Not in the account's plan",
+		string(plaincopy.BucketUnverified): "Data bucket not verified",
+		string(plaincopy.TooLarge):         "Over 4 GiB",
+		string(plaincopy.RecordChanged):    "Record changed during the test",
+		string(plaincopy.PutFailed):        "Upload failed",
+		string(plaincopy.NotSafe):          "Restored file not safe to upload",
+	},
+	dailyOrder: []string{
+		string(plaincopy.Off), string(plaincopy.Plan), string(plaincopy.Scope), string(plaincopy.HA),
+		string(plaincopy.Trashed), string(plaincopy.TooLarge), string(plaincopy.RecordChanged),
+		string(plaincopy.PutFailed), string(plaincopy.NotSafe), string(plaincopy.Claims),
+		string(plaincopy.BucketUnverified),
+	},
 }
 
 // fleetBackupsPage is the page's data. Banner is the one page-level state
@@ -110,10 +140,20 @@ type fleetBackupsPageRegion struct {
 	Stats      []opStat
 	Boxes      []fleetBackupsPageBox
 	Classes    []fleetBackupsPageClass
+	Daily      []fleetBackupsPageDaily
 	ShowPrefix bool
 	Prefix     string
 	PrefixChip bool
 	Offsite    string
+}
+
+// fleetBackupsPageDaily is a row of the Daily copies table: Label in a
+// status pill of Tone when Tone is set, as plain text otherwise, or as
+// code when Code (a reason the copy has no words for, shown as its code).
+type fleetBackupsPageDaily struct {
+	Label, Tone string
+	Code        bool
+	Count       string
 }
 
 // fleetBackupsPageBox is a box to look at. Last is an age, "never", or ""
@@ -163,6 +203,7 @@ func fleetBackupsPageOf(v fleetBackupsView) *fleetBackupsPage {
 			r.Stats = fleetBackupsStats(g, now)
 			r.Boxes = fleetBackupsBoxRows(g, now)
 			r.ShowPrefix, r.Prefix, r.PrefixChip = true, opNumber(g.PrefixRefused), g.PrefixRefused > 0
+			r.Daily = fleetBackupsDailyRows(g.Daily)
 		}
 		p.Regions = append(p.Regions, r)
 	}
@@ -249,6 +290,44 @@ func fleetBackupsClassRows(c fleetBackupsClasses) []fleetBackupsPageClass {
 	}
 	add(c.NoCopy, fbCopy.noCopyOrder, opPill{Label: fbCopy.ChipNotCopied, Tone: "warning"})
 	add(c.NotShown, fbCopy.notShownOrder, opPill{Label: fbCopy.ChipNotShown, Tone: "neutral"})
+	return out
+}
+
+// fleetBackupsDailyRows is the Daily copies table (plain-backup Task 0's
+// mockup): copied first, in the success tone, then each reason with
+// hosts in the mockup's order, an upload failure in the warning tone and
+// the rest as plain text, then any reason the copy has no words for, by
+// code. Only rows with hosts; none at all (nil d, or nothing counted)
+// leaves the table out.
+func fleetBackupsDailyRows(d *fleetBackupsDaily) []fleetBackupsPageDaily {
+	if d == nil {
+		return nil
+	}
+	var out []fleetBackupsPageDaily
+	if d.Copied > 0 {
+		out = append(out, fleetBackupsPageDaily{Label: fbCopy.DailyCopied, Tone: "success", Count: opNumber(d.Copied)})
+	}
+	seen := map[string]bool{}
+	for _, reason := range fbCopy.dailyOrder {
+		seen[reason] = true
+		if n := d.Reasons[reason]; n > 0 {
+			row := fleetBackupsPageDaily{Label: fbCopy.dailyReasons[reason], Count: opNumber(n)}
+			if reason == string(plaincopy.PutFailed) {
+				row.Tone = "warning"
+			}
+			out = append(out, row)
+		}
+	}
+	var rest []string
+	for reason, n := range d.Reasons {
+		if !seen[reason] && n > 0 {
+			rest = append(rest, reason)
+		}
+	}
+	sort.Strings(rest)
+	for _, reason := range rest {
+		out = append(out, fleetBackupsPageDaily{Label: reason, Code: true, Count: opNumber(d.Reasons[reason])})
+	}
 	return out
 }
 
