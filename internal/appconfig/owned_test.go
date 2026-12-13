@@ -66,7 +66,7 @@ func TestLoadMergedOwnedEnvironmentIsStandalone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rendered, err := RenderEnv(m, priv, Binding{Account: "bab", App: "docs"})
+	rendered, err := RenderEnv(m, testKeys(t, priv, nil), Binding{Account: "bab", App: "docs"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestSyncExecRendersOwnedEnvironmentAlone(t *testing.T) {
 	if err := os.WriteFile(path, []byte("OWNER_CANARY=1\nTEAM_ONLY=old\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(path)
@@ -183,7 +183,7 @@ func TestSyncExecRendersOwnedEnvironmentAlone(t *testing.T) {
 	if err := os.WriteFile(path, []byte("OWNER_CANARY=1\nTEAM_ONLY=old\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "TEAM_ONLY=yes\n" {
@@ -240,7 +240,7 @@ func TestOwnedBundleIsSchema2AndNewerSchemasAreRefused(t *testing.T) {
 	}
 	privB64, _, _ := GenerateKey()
 	pk, _ := ParsePrivateKey(privB64, "test")
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dd, "f.docs.example.config.env")); !errors.Is(err, os.ErrNotExist) {
@@ -394,7 +394,7 @@ func TestForkEnvironmentCopiesOwnKeysVerbatim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rendered, err := RenderEnv(merged, priv, Binding{Account: "bab", App: "docs"})
+	rendered, err := RenderEnv(merged, testKeys(t, priv, nil), Binding{Account: "bab", App: "docs"})
 	if err != nil {
 		t.Fatalf("a forked secret did not render on the box: %v", err)
 	}
@@ -509,11 +509,11 @@ func TestForkStaysInItsOwnAccountAndApp(t *testing.T) {
 			t.Errorf("%s: forked %+v, source %+v", k, m.Vars[k], v)
 		}
 	}
-	if plain, err := Open(priv, Binding{Account: "bab", App: "docs"}, m.Vars["S2"].Envelope); err != nil || string(plain) != "v2-plain" {
+	if plain, err := openP256ForTest(t, priv, Binding{Account: "bab", App: "docs"}, m.Vars["S2"].Envelope); err != nil || string(plain) != "v2-plain" {
 		t.Errorf("the forked bound secret does not open for its own app: %q %v", plain, err)
 	}
 	for _, b := range []Binding{{Account: "cac", App: "docs"}, {Account: "bab", App: "other"}} {
-		if _, err := Open(priv, b, m.Vars["S2"].Envelope); err == nil {
+		if _, err := openP256ForTest(t, priv, b, m.Vars["S2"].Envelope); err == nil {
 			t.Errorf("the forked bound secret opened as %+v", b)
 		}
 	}
@@ -568,7 +568,7 @@ func TestSyncKeepsRootsRefusalForAnOwnedBundle(t *testing.T) {
 	}
 	restarted := map[string]int{}
 	restart := func(host string) error { restarted[host]++; return nil }
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(staged); string(got) != "OWNER_SECRET=keep\nTEAM_ONLY=old\n" {
@@ -597,7 +597,7 @@ func TestSyncKeepsRootsRefusalForAnOwnedBundle(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "docs", map[string]string{"OWNER_CANARY": "1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{staged, garbled, fresh} {

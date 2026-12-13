@@ -18,7 +18,7 @@
     {
       "id": "PMS-C3",
       "file": "internal/console/submissioncopy.go",
-      "text": "This app's mail variables use the prefix %s, which does not end in _SMTP, so the submit transport can't find its From address. Declare it again with a prefix ending in _SMTP.",
+      "text": "This app's mail variables use the prefix %s, which does not end in _SMTP, so the submit transport can't find its From address. Run carlos email undeclare, then enable email again with a prefix ending in _SMTP.",
       "note": "PrefixNotSMTP"
     },
     {

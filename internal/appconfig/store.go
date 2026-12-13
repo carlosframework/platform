@@ -249,13 +249,13 @@ func applyAtExpecting(ctx context.Context, s release.Store, key, app, bundle str
 	return r, newETag, true, nil
 }
 
-// checkUnboundSets refuses a secret set whose envelope Open would read as v1
-// (unbound), unless it is byte for byte the envelope m already holds under
-// that name (hunt H3-M3). m is the bundle as read for this write, so the
-// check and the write rest on the same read. A value that is not base64 at
-// all opens nowhere and is left to the doors' CheckEnvelope, as before.
+// checkUnboundSets refuses a secret set whose envelope OpenKeys would read
+// as v1 (unbound), unless it is byte for byte the envelope m already holds
+// under that name (hunt H3-M3). m is the bundle as read for this write, so
+// the check and the write rest on the same read. A value that is not base64
+// at all opens nowhere and is left to the doors' CheckEnvelope, as before.
 //
-// A v1 envelope opens under any account's config (Open), so the only
+// A v1 envelope opens under any account's config (OpenKeys), so the only
 // evidence of where one belongs is where it already sits. One that sits in
 // this very slot may go on sitting there: rewriting it unchanged reveals
 // nothing it did not already. Anything else is refused: a v1 copied from

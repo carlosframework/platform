@@ -58,7 +58,7 @@ func TestSyncWritesFileAndRestartsOnChange(t *testing.T) {
 
 	var restarted []string
 	restart := func(host string) error { restarted = append(restarted, host); return nil }
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -76,7 +76,7 @@ func TestSyncWritesFileAndRestartsOnChange(t *testing.T) {
 
 	// A second pass with nothing changed must not write or restart again.
 	restarted = nil
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync (second pass): %v", err)
 	}
 	if len(restarted) != 0 {
@@ -104,7 +104,7 @@ func TestSyncSkipsRoutesWithNoConfigEverSet(t *testing.T) {
 	}
 	var restarted []string
 	restart := func(host string) error { restarted = append(restarted, host); return nil }
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(envDir, "bare.example.com.env")); !os.IsNotExist(err) {
@@ -144,7 +144,7 @@ func TestSyncLeavesHandStagedFileAloneWhenNoManifestExists(t *testing.T) {
 	}
 
 	var restarted []string
-	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(h string) error {
 		restarted = append(restarted, h)
 		return nil
 	}, nil); err != nil {
@@ -192,7 +192,7 @@ func TestSyncConvergesToAgentOwnedOnlyAfterEveryVarIsUnset(t *testing.T) {
 	}
 	var restarted []string
 	restart := func(h string) error { restarted = append(restarted, h); return nil }
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	path := filepath.Join(envDir, "keymail.example.com.env")
@@ -204,7 +204,7 @@ func TestSyncConvergesToAgentOwnedOnlyAfterEveryVarIsUnset(t *testing.T) {
 		t.Fatalf("Unset: %v", err)
 	}
 	restarted = nil
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync (after unset): %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -260,7 +260,7 @@ func TestSyncReapsEnvFilesForHostsWithNoRoute(t *testing.T) {
 		}
 	}
 
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -301,7 +301,7 @@ func TestSyncEmptyRegistryLeavesEnvFilesAlone(t *testing.T) {
 		t.Fatalf("stage env file: %v", err)
 	}
 
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -341,7 +341,7 @@ func TestSyncSkipsExecBackedRoutes(t *testing.T) {
 	}
 	var restarted []string
 	out := captureStdout(t, func() {
-		if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+		if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(h string) error {
 			restarted = append(restarted, h)
 			return nil
 		}, nil); err != nil {
@@ -387,7 +387,7 @@ func TestSyncReapsStaleTmpFiles(t *testing.T) {
 		}
 	}
 
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -407,7 +407,7 @@ func TestSyncHostRefusesNonBareHostname(t *testing.T) {
 	}
 	m := &Manifest{Schema: 1, App: "evil", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
 	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
-		syncHost(registry.Route{Host: host}, m, false, nil, envDir, func(string) error { return nil }, "", nil)
+		syncHost(registry.Route{Host: host}, m, false, Keys{}, envDir, func(string) error { return nil }, "", nil)
 	}
 	if _, err := os.Stat(filepath.Join(envDir, "..", "escape.env")); !os.IsNotExist(err) {
 		t.Fatalf("a path-escaping host wrote outside envDir, stat err = %v", err)
@@ -441,7 +441,7 @@ func TestSyncSurvivesAMissingEnvDir(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync with a missing env dir: %v", err)
 	}
 }
@@ -495,7 +495,7 @@ func TestSyncRendersEachRoutesBoundEnvironment(t *testing.T) {
 
 	var restarted []string
 	restart := func(h string) error { restarted = append(restarted, h); return nil }
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
@@ -528,7 +528,7 @@ func TestSyncRendersEachRoutesBoundEnvironment(t *testing.T) {
 		before[host] = fi
 	}
 	restarted = nil
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync (second pass): %v", err)
 	}
 	if len(restarted) != 0 {
@@ -589,7 +589,7 @@ func TestSyncLeavesEnvFileUntouchedWhenBoundEnvironmentIsMissing(t *testing.T) {
 	}
 
 	var restarted []string
-	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(h string) error {
 		restarted = append(restarted, h)
 		return nil
 	}, nil); err != nil {
@@ -656,7 +656,7 @@ func TestSyncDoesNotReapEnvFileWhenEnvironmentIsDeleted(t *testing.T) {
 	if err := os.WriteFile(path, []byte("KEEP=1\n"), 0o600); err != nil {
 		t.Fatalf("stage env file: %v", err)
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -716,7 +716,7 @@ func TestSyncRefusesToReplaceStagedFileWhenAppHasNoDefaultBundle(t *testing.T) {
 	}
 
 	var restarted []string
-	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(h string) error {
 		restarted = append(restarted, h)
 		return nil
 	}, nil); err != nil {
@@ -785,7 +785,7 @@ func TestSyncEnvironmentOnlyAppKeepsConvergingAfterItsOwnFirstWrite(t *testing.T
 	}
 	var restarted []string
 	restart := func(h string) error { restarted = append(restarted, h); return nil }
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync (pass 1): %v", err)
 	}
 	path := filepath.Join(envDir, "fresh.example.com.env")
@@ -801,7 +801,7 @@ func TestSyncEnvironmentOnlyAppKeepsConvergingAfterItsOwnFirstWrite(t *testing.T
 		t.Fatalf("SaveEnvironment (edit): %v", err)
 	}
 	restarted = nil
-	if err := Sync(ctx, reg, s, privKey, envDir, restart, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, restart, nil); err != nil {
 		t.Fatalf("Sync (pass 2): %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -849,7 +849,7 @@ func TestSyncRefusesToReplaceAnUnparseableFileWhenAppHasNoDefaultBundle(t *testi
 		t.Fatalf("stage junk env file: %v", err)
 	}
 	var restarted []string
-	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(h string) error {
 		restarted = append(restarted, h)
 		return nil
 	}, nil); err != nil {
@@ -898,14 +898,14 @@ func TestSyncEnvOnlyKeyRemovalIsRefusedUntilADefaultBundleExists(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync (pass 1): %v", err)
 	}
 	path := filepath.Join(envDir, "shrink.example.com.env")
 	if _, err := UnsetEnvironment(ctx, s, "bab", "keymail", "demo", []string{"GONE"}); err != nil {
 		t.Fatalf("UnsetEnvironment: %v", err)
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync (pass 2): %v", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "GONE=2\nKEEP=1\nCARLOS_PURGE=header\n" {
@@ -917,7 +917,7 @@ func TestSyncEnvOnlyKeyRemovalIsRefusedUntilADefaultBundleExists(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"KEEP": "1"}); err != nil {
 		t.Fatalf("SetEnv: %v", err)
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync (pass 3): %v", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "KEEP=1\nCARLOS_PURGE=header\n" {
@@ -965,7 +965,7 @@ func TestSyncMergedRenderIsAuthoritativeOnceADefaultBundleExists(t *testing.T) {
 	}
 
 	var restarted []string
-	if err := Sync(ctx, reg, s, privKey, envDir, func(h string) error {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(h string) error {
 		restarted = append(restarted, h)
 		return nil
 	}, nil); err != nil {
@@ -1018,7 +1018,7 @@ func TestSyncEnvironmentOnlyAppWithNoDefaultBundle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(envDir, "emptyfile.example.com.env"), nil, 0o600); err != nil {
 		t.Fatalf("stage empty env file: %v", err)
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	for _, host := range []string{"demo.example.com", "emptyfile.example.com"} {
@@ -1061,7 +1061,7 @@ func TestSyncHostConvergesAgentOwnedVarWithoutRewrite(t *testing.T) {
 	var restarted int
 	restart := func(string) error { restarted++; return nil }
 
-	syncHost(rt, m, false, nil, envDir, restart, "", nil)
+	syncHost(rt, m, false, Keys{}, envDir, restart, "", nil)
 	path := filepath.Join(envDir, "steady.example.com.env")
 	got, err := os.ReadFile(path)
 	if err != nil {
@@ -1079,7 +1079,7 @@ func TestSyncHostConvergesAgentOwnedVarWithoutRewrite(t *testing.T) {
 	}
 
 	// Second, identical pass.
-	syncHost(rt, m, false, nil, envDir, restart, "", nil)
+	syncHost(rt, m, false, Keys{}, envDir, restart, "", nil)
 	if restarted != 1 {
 		t.Fatalf("restarted = %d after second identical sync, want still 1 (no re-restart)", restarted)
 	}
@@ -1126,7 +1126,7 @@ func TestSyncMaterializesEveryRouteOfAMultiRouteApp(t *testing.T) {
 			t.Fatalf("Upsert %s: %v", host, err)
 		}
 	}
-	if err := Sync(ctx, reg, s, privKey, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, privKey, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	for _, host := range []string{"stable.keymail.example.com", "canary.keymail.example.com"} {
@@ -1153,14 +1153,14 @@ func TestPrepareAndCommitHostOutcomes(t *testing.T) {
 	rt := registry.Route{Host: "keymail.example.com", Kind: "instance", App: "keymail", Account: "bab", Status: "ready"}
 	m := &Manifest{Vars: map[string]Var{"LOG_LEVEL": {Kind: "env", Value: "debug"}}}
 
-	hr, err := prepareHost(rt, m, false, privKey, envDir)
+	hr, err := prepareHost(rt, m, false, testKeys(t, privKey, nil), envDir)
 	if err != nil || hr == nil || hr.existed || hr.cur != nil || hr.path != filepath.Join(envDir, "keymail.example.com.env") {
 		t.Fatalf("first prepare: %+v, %v", hr, err)
 	}
 	if !commitHost(rt.Host, hr.path, hr.rendered) {
 		t.Fatal("commitHost failed")
 	}
-	hr2, err := prepareHost(rt, m, false, privKey, envDir)
+	hr2, err := prepareHost(rt, m, false, testKeys(t, privKey, nil), envDir)
 	if err != nil || hr2 == nil || !hr2.existed || !bytes.Equal(hr2.cur, hr2.rendered) {
 		t.Fatalf("second prepare: %+v, %v", hr2, err)
 	}
@@ -1169,7 +1169,7 @@ func TestPrepareAndCommitHostOutcomes(t *testing.T) {
 	// written.
 	bad := rt
 	bad.Host = "../x"
-	if hr, err := prepareHost(bad, m, false, privKey, envDir); hr != nil || err != nil {
+	if hr, err := prepareHost(bad, m, false, testKeys(t, privKey, nil), envDir); hr != nil || err != nil {
 		t.Fatalf("prepareHost accepted a non-bare hostname: %+v, %v", hr, err)
 	}
 }

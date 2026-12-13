@@ -16,12 +16,12 @@ func TestPlan9ConfigIdentityRejectsChangedRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rendered, err := RenderEnv(&m, nil, routeBinding(rt))
+	rendered, err := RenderEnv(&m, Keys{}, routeBinding(rt))
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := renderedIdentity(rendered, true, false, false)
-	if err := CheckRenderedIdentity(t.Context(), s, nil, rt, id); err != nil {
+	if err := CheckRenderedIdentity(t.Context(), s, Keys{}, rt, id); err != nil {
 		t.Fatal(err)
 	}
 	m.Vars["VALUE"] = Var{Kind: "env", Value: "two"}
@@ -29,7 +29,7 @@ func TestPlan9ConfigIdentityRejectsChangedRender(t *testing.T) {
 	if _, err = s.Put(t.Context(), Key(rt.Account, rt.App), raw, tag); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckRenderedIdentity(t.Context(), s, nil, rt, id); err == nil {
+	if err := CheckRenderedIdentity(t.Context(), s, Keys{}, rt, id); err == nil {
 		t.Fatal("stale render accepted")
 	}
 }

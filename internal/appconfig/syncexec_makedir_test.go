@@ -37,7 +37,7 @@ func TestSyncExecMakeInstanceDirWritesANestedRowWithNoDirectory(t *testing.T) {
 	ack := func(ConfigAck) { acks++ }
 	waits := WhenInstanceDirAbsent(func(string, string) { absent++ })
 
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", ack, waits); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", ack, waits); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
@@ -49,7 +49,7 @@ func TestSyncExecMakeInstanceDirWritesANestedRowWithNoDirectory(t *testing.T) {
 
 	absent = 0
 	done := map[string]bool{}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", ack, waits, MakeInstanceDir(),
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", ack, waits, MakeInstanceDir(),
 		WithHostOutcome(func(h string, ok bool) { done[h] = ok })); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestSyncExecMakeInstanceDirMakesNothingForAnEmptyBundle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, nil, "", nil, MakeInstanceDir()); err != nil {
+	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, nil, "", nil, MakeInstanceDir()); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Lstat(provision.InstanceDir(dd, host)); !os.IsNotExist(err) {

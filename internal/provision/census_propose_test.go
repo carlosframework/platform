@@ -300,6 +300,10 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 			return rootReadProposal{}, fmt.Errorf("claim for %s: a tab or newline would break the row", key)
 		}
 	}
+	movedFrom, movedTo, err := censusMoves(cs, claims, inv.Frozen)
+	if err != nil {
+		return rootReadProposal{}, err
+	}
 
 	ruling := "census-ruling-" + name
 	var frozen, plain, gone, cover []string
@@ -326,6 +330,17 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 			continue
 		}
 		claim := strings.TrimSpace(claims[c.Key])
+		if src, moved := movedFrom[c.Key]; moved {
+			// A unit moved whole: it keeps the removed unit's disposition
+			// and basis, re-frozen with the claim as a body change is.
+			e := classifiedRootRead{rootReadEntry: c.After, Class: src.Before.Class, Task: src.Before.Task, Basis: src.Before.Basis + ";rev3=" + ruling + ";basis=" + claim}
+			row := strings.Join([]string{e.File, e.Unit, e.Class, e.Task, e.Basis, e.Kinds, e.Digest}, "\t")
+			if e.Class == "legacy" {
+				frozen = append(frozen, "@legacy\t"+rootReadLegacyFingerprint(e)+"\t"+row)
+			}
+			plain = append(plain, row)
+			continue
+		}
 		if c.Class == censusNew {
 			e := classifiedRootRead{rootReadEntry: c.After, Class: "legacy", Task: "accepted-legacy", Basis: "accepted-legacy;rev3=" + ruling + ";basis=" + claim}
 			row := strings.Join([]string{e.File, e.Unit, e.Class, e.Task, e.Basis, e.Kinds, e.Digest}, "\t")
@@ -365,6 +380,9 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 						claim = "left scope: still declared, no longer in the root binary"
 					}
 				}
+				if to := movedTo[c.Key]; claim == "" && to != "" {
+					claim = "moved to " + to + ", not deleted: its disposition and basis go with it (see that unit)"
+				}
 				if claim == "" {
 					claim = "deleted: declaration and sites absent from the tree"
 				}
@@ -392,6 +410,9 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 	if counts[censusLeft] > 0 {
 		header = append(header, fmt.Sprintf("# %d left scope: still in the tree, no longer in the root binary, so its row goes, a frozen declaration is retired while it stays out, and an envelope leaves.", counts[censusLeft]))
 	}
+	if len(movedFrom) > 0 {
+		header = append(header, fmt.Sprintf("# %d moved: each of those new units names the removed unit it moved from, and carries that unit's disposition and basis with the claim appended; the removed unit is retired as absent.", len(movedFrom)))
+	}
 	lines := append(append(append(append(header, frozen...), plain...), gone...), cover...)
 	overlay := strings.Join(lines, "\n") + "\n"
 
@@ -418,6 +439,67 @@ func proposeRootReads(got rootReadScan, inv rootReadInventory, seal, name string
 	return rootReadProposal{Overlay: overlay, Seal: newSeal, Card: rootReadCard(name, cs, claims, seal, newSeal)}, nil
 }
 
+// censusMovedFrom starts the claim of a new unit that is another unit moved
+// whole: "moved from <file>:<unit>; <what changed>". The census keys a unit
+// by file and name, so a rename or a move to another file is a removal and
+// a new unit to it; this claim records them as one transfer, the new unit
+// carrying the removed one's disposition and basis (AGENTS.md, "Getting a
+// change approved").
+const censusMovedFrom = "moved from "
+
+// censusMoveSource is the unit a claim says its unit moved from, "" when
+// it names none.
+func censusMoveSource(claim string) string {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(claim), censusMovedFrom)
+	if !ok {
+		return ""
+	}
+	key, _, _ := strings.Cut(rest, ";")
+	return strings.TrimSpace(key)
+}
+
+// censusMoves pairs each new unit whose claim names a unit it moved from
+// with that unit's change: from maps the new unit's key to the removed
+// unit's change, to the removed unit's key to the new unit's. It refuses a
+// move from anything but a unit this card removes, one unit moved to two,
+// and a move from anything but a frozen legacy unit: an authority unit's
+// disposition comes with obligations keyed to its name (J4's production
+// caller check follows the old key only), so moving one is not this
+// form's to record. frozen is the inventory's frozen declarations; nil
+// (the dry-run card, which only displays) skips that one check, never the
+// class check.
+func censusMoves(cs []censusChange, claims map[string]string, frozen map[string]classifiedRootRead) (from map[string]censusChange, to map[string]string, err error) {
+	removed := map[string]censusChange{}
+	for _, c := range cs {
+		if c.Class == censusRemoved && c.OldHash == "" {
+			removed[c.Key] = c
+		}
+	}
+	from, to = map[string]censusChange{}, map[string]string{}
+	for _, c := range cs {
+		if c.Class != censusNew {
+			continue
+		}
+		src := censusMoveSource(claims[c.Key])
+		if src == "" {
+			continue
+		}
+		r, ok := removed[src]
+		if !ok {
+			return nil, nil, fmt.Errorf("claim for %s: moved from %s, which is not a removed unit on this card", c.Key, src)
+		}
+		_, isFrozen := frozen[src]
+		if r.Before.Class != "legacy" || (frozen != nil && !isFrozen) {
+			return nil, nil, fmt.Errorf("claim for %s: moved from %s (%s, task %s): only a frozen legacy unit can be recorded as moved; any other is a removal and a new unit, decided apart", c.Key, src, r.Before.Class, r.Before.Task)
+		}
+		if prev, dup := to[src]; dup {
+			return nil, nil, fmt.Errorf("%s moved to two units, %s and %s: a move carries one unit's disposition to one unit", src, prev, c.Key)
+		}
+		from[c.Key], to[src] = r, c.Key
+	}
+	return from, to, nil
+}
+
 func censusDiscrepancies(got rootReadScan, inv rootReadInventory, seal string) []string {
 	errs := append(compareRootReads(got, inv), checkRootReadLegacy(inv, seal)...)
 	return append(errs, checkRootReadDeclarations(got, inv)...)
@@ -430,6 +512,12 @@ func censusDiscrepancies(got rootReadScan, inv rootReadInventory, seal string) [
 func rootReadCard(name string, cs []censusChange, claims map[string]string, seal, newSeal string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Census approval: %s\n\n", name)
+	// A dry run may show a card whose claims a proposal would refuse; its
+	// moves are then left out.
+	movedFrom, movedTo, err := censusMoves(cs, claims, nil)
+	if err != nil {
+		movedFrom, movedTo = nil, nil
+	}
 	var decisions []censusChange
 	var envelopes, retired, leftDirs []string
 	var units, removed, left []censusChange
@@ -476,6 +564,13 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 		b.WriteString("Removed units: the scan finds neither the declaration nor any of its sites.\n\n| unit | recorded disposition | basis | what changed |\n|---|---|---|---|\n")
 		for _, c := range removed {
 			claim := strings.TrimSpace(claims[c.Key])
+			if to := movedTo[c.Key]; to != "" && !strings.HasPrefix(claim, "moved to ") {
+				moved := "moved to `" + to + "`, carrying this disposition and basis"
+				if claim != "" {
+					moved += "; " + claim
+				}
+				claim = moved
+			}
 			if claim == "" {
 				claim = "deleted"
 			}
@@ -522,6 +617,11 @@ func rootReadCard(name string, cs []censusChange, claims map[string]string, seal
 			detail := ""
 			switch c.Class {
 			case censusNew:
+				if src, moved := movedFrom[c.Key]; moved {
+					s := src.Before
+					detail = fmt.Sprintf(": moved from `%s`, carrying its disposition: %s, task %s, basis %s; read sites against it: %s", src.Key, s.Class, s.Task, s.Basis, kindDiff(s.Kinds, c.After.Kinds))
+					break
+				}
 				detail = ": reads " + kindDiff("", c.After.Kinds) + "; written legacy, accepted-legacy, frozen"
 			case censusReads:
 				detail = ": " + kindDiff(c.Before.Kinds, c.After.Kinds) + "; keeps " + c.Before.Class + ", task " + c.Before.Task

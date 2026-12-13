@@ -2,7 +2,6 @@ package appconfig
 
 import (
 	"context"
-	"crypto/ecdh"
 	"fmt"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -25,7 +24,7 @@ import (
 type KeyState int
 
 const (
-	// KeyOK: the key parsed. The *ecdh.PrivateKey argument is non-nil.
+	// KeyOK: the key parsed. The Keys argument's P256() is non-nil.
 	KeyOK KeyState = iota
 	// KeyAbsent: CARLOS_SECRETS_KEY is unset or blank.
 	KeyAbsent
@@ -94,7 +93,7 @@ func (r *ConfigRefusal) Unwrap() error { return r.Err }
 // config renders now. The fix for a mixed-key or partly corrupt manifest is
 // to give the box the key or re-seal the config. (Continuing a process that is
 // already running is a different policy and not this function's.)
-func CanProvideConfig(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, ks KeyState, acct, app, envName, host string) error {
+func CanProvideConfig(ctx context.Context, s release.Store, keys Keys, ks KeyState, acct, app, envName, host string) error {
 	var (
 		m   *Manifest
 		err error
@@ -118,14 +117,14 @@ func CanProvideConfig(ctx context.Context, s release.Store, priv *ecdh.PrivateKe
 	if sealed == 0 {
 		return nil
 	}
-	if priv == nil || ks != KeyOK {
+	if keys.P256() == nil || ks != KeyOK {
 		if ks == KeyUnparseable {
 			return &ConfigRefusal{Reason: ReasonKeyUnparseable}
 		}
 		return &ConfigRefusal{Reason: ReasonNoKey}
 	}
 	bind := Binding{Account: acct, App: app}
-	if _, err := RenderEnv(m, priv, bind); err != nil {
+	if _, err := RenderEnv(m, keys, bind); err != nil {
 		return &ConfigRefusal{Reason: ReasonCannotOpen, Err: fmt.Errorf("this box's key cannot render the config: %w", err)}
 	}
 	return nil

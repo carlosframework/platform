@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -58,7 +59,7 @@ func newKey(t *testing.T) *ecdh.PrivateKey {
 
 func newSealer(t *testing.T, priv *ecdh.PrivateKey, b appconfig.Binding, host string) *ItemSealer {
 	t.Helper()
-	s, err := NewItemSealer(priv, b, host)
+	s, err := NewItemSealer(appconfigtest.Keys(t, priv, nil), b, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +259,48 @@ func TestReadSealedRefusesAnotherAppAndAnotherKey(t *testing.T) {
 	}
 }
 
+// A tombstoned or skipped entry names no object (checkEntry admits it
+// without an origin check), so ReadSealed refuses it before any read: the
+// object it names, wherever that is, is never fetched, whichever marker it
+// carries.
+func TestReadSealedRefusesANonLiveEntryWithoutReading(t *testing.T) {
+	ctx := context.Background()
+	st := &countingStore{Store: release.NewDirStore(t.TempDir())}
+	s := newSealer(t, newKey(t), shopBinding, sealHost)
+	p := open(t, st)
+	stageSealed(t, p, envRel(t), "SECRET=1\n", s)
+	commit(t, p)
+	m := loadM(t, st)
+	live := m.Platform[SealedEnvItem]
+	// An object outside every admitted origin, there to be read.
+	const elsewhere = "apps/cab/other/escrow.sealed"
+	if _, err := st.Put(ctx, elsewhere, []byte("not an envelope"), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, mutate := range map[string]func(*Entry){
+		"deleted":         func(e *Entry) { e.Deleted = true },
+		"skipped":         func(e *Entry) { e.Skipped = "too large" },
+		"deleted, moved":  func(e *Entry) { e.Deleted, e.Object = true, elsewhere },
+		"skipped, moved":  func(e *Entry) { e.Skipped, e.Object = "too large", elsewhere },
+		"deleted, v3":     func(e *Entry) { e.Deleted, e.Sealed, e.Object = true, "v3", elsewhere },
+		"skipped, v3":     func(e *Entry) { e.Skipped, e.Sealed, e.Object = "too large", "v3", elsewhere },
+		"deleted, no key": func(e *Entry) { e.Deleted, e.Object = true, "" },
+	} {
+		e := live
+		mutate(&e)
+		mm := m
+		mm.Platform = map[string]Entry{SealedEnvItem: e}
+		st.reset()
+		if got, err := ReadSealed(ctx, st, pfx, mm, SealedEnvItem, nil, s); err == nil {
+			t.Errorf("%s: ReadSealed answered %q", name, got)
+		}
+		if st.gets != 0 {
+			t.Errorf("%s: ReadSealed made %d GETs, want none", name, st.gets)
+		}
+	}
+}
+
 // An acknowledgement compares the keyed digest, with no read.
 func TestSealedAcknowledgedComparesTheMAC(t *testing.T) {
 	ctx := context.Background()
@@ -446,7 +489,7 @@ func TestSealedRefusesBadInput(t *testing.T) {
 		"a slash":     {priv, shopBinding, "shop/test"},
 		"a traversal": {priv, shopBinding, ".."},
 	} {
-		if _, err := NewItemSealer(c.priv, c.b, c.host); err == nil {
+		if _, err := NewItemSealer(appconfigtest.Keys(t, c.priv, nil), c.b, c.host); err == nil {
 			t.Errorf("%s: NewItemSealer accepted it", name)
 		}
 	}

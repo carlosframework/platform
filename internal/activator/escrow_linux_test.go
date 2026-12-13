@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -111,7 +112,7 @@ func TestFallbackIgnoresARefusedTrioPath(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s := escrowService(t, escrowHost)
 			if mode == "no key, no escrow" {
-				s.b.EscrowKey = nil
+				s.b.EscrowKeys = appconfig.Keys{}
 			} else {
 				s.b.FilesStore = nil
 			}

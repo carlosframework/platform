@@ -2,9 +2,8 @@ package maintenance
 
 import (
 	"bytes"
-	"crypto/ecdh"
-	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -24,12 +23,12 @@ func TestInputExactSignedBytes(t *testing.T) {
 	if !reflect.DeepEqual(in, got) {
 		t.Fatal("decoded input aliases frame")
 	}
-	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	priv := newKey(t)
+	fingerprint, err := RecipientFingerprint(priv.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	fingerprint, _ := RecipientFingerprint(priv.PublicKey())
-	binding := Binding{Version: 1, Direction: DirectionInput, Account: "account", App: "home", Host: "test.example", RequestID: "request", AttemptID: "attempt", Recipient: fingerprint}
+	binding := Binding{Version: 2, Direction: DirectionInput, Account: "account", App: "home", Host: "test.example", RequestID: "request", AttemptID: "attempt", Recipient: fingerprint}
 	sealed, err := SealInput(priv.PublicKey(), binding, in)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +40,7 @@ func TestInputExactSignedBytes(t *testing.T) {
 	for _, direction := range []Direction{DirectionResult, DirectionEnvironment} {
 		wrong := binding
 		wrong.Direction = direction
-		if _, err := SealInput(priv.PublicKey(), wrong, in); err != ErrInput {
+		if _, err := SealInput(priv.PublicKey(), wrong, in); !errors.Is(err, ErrInput) {
 			t.Fatal("accepted wrong sealing direction")
 		}
 		// An otherwise valid envelope of the wrong purpose must also be refused.
@@ -50,7 +49,7 @@ func TestInputExactSignedBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := OpenInput(priv, wrong, ciphertext); err != ErrInput {
+		if _, err := OpenInput(priv, wrong, ciphertext); !errors.Is(err, ErrInput) {
 			t.Fatal("accepted wrong opening direction")
 		}
 	}
@@ -80,7 +79,7 @@ func TestInputLimitsAndRefusals(t *testing.T) {
 		{[]string{"ok"}, []byte{'"', 255, '"'}},
 	}
 	for i, in := range bad {
-		if _, err := EncodeInput(in); err != ErrInput {
+		if _, err := EncodeInput(in); !errors.Is(err, ErrInput) {
 			t.Fatalf("case %d encode accepted", i)
 		}
 		// Construct unchecked frames so decoder limits cannot rely on the encoder.
@@ -89,7 +88,7 @@ func TestInputLimitsAndRefusals(t *testing.T) {
 			raw = appendField(raw, []byte(arg))
 		}
 		raw = appendField(raw, in.Stdin)
-		if _, err := DecodeInput(raw); err != ErrInput {
+		if _, err := DecodeInput(raw); !errors.Is(err, ErrInput) {
 			t.Fatalf("case %d decode accepted", i)
 		}
 	}
@@ -98,21 +97,21 @@ func TestInputLimitsAndRefusals(t *testing.T) {
 func TestInputMalformedFrames(t *testing.T) {
 	frame, _ := EncodeInput(Input{[]string{"operator-v1", "argument"}, []byte(`{"ok":true}`)})
 	for n := 0; n < len(frame); n++ {
-		if _, err := DecodeInput(frame[:n]); err != ErrInput {
+		if _, err := DecodeInput(frame[:n]); !errors.Is(err, ErrInput) {
 			t.Fatalf("accepted truncation %d", n)
 		}
 	}
 	for _, offset := range []int{0, 4, 8, 8 + 4 + len("operator-v1"), 8 + 4 + len("operator-v1") + 4 + len("argument")} {
 		broken := bytes.Clone(frame)
 		binary.BigEndian.PutUint32(broken[offset:offset+4], ^uint32(0))
-		if _, err := DecodeInput(broken); err != ErrInput {
+		if _, err := DecodeInput(broken); !errors.Is(err, ErrInput) {
 			t.Fatalf("accepted corrupt frame at %d", offset)
 		}
 	}
-	if _, err := DecodeInput(append(bytes.Clone(frame), 0)); err != ErrInput {
+	if _, err := DecodeInput(append(bytes.Clone(frame), 0)); !errors.Is(err, ErrInput) {
 		t.Fatal("accepted trailing bytes")
 	}
-	if _, err := DecodeInput(make([]byte, maxInputFrame+1)); err != ErrInput {
+	if _, err := DecodeInput(make([]byte, maxInputFrame+1)); !errors.Is(err, ErrInput) {
 		t.Fatal("accepted oversized frame")
 	}
 }

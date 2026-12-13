@@ -62,7 +62,7 @@ import (
 	"github.com/carlosframework/platform/internal/clireg"
 )
 
-const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|submission|instance|addresses|per-instance|rotate|pause|resume> [flags]
+const emailUsage = `usage: carlos email <enable|undeclare|domains|status|test|credentials|submission|instance|addresses|per-instance|rotate|pause|resume> [flags]
 
   enable --app <a> [--env-prefix <PREFIX>] [--from <addr>] [--domain <d>] [--timeout <dur>]
                           declare, ensure a sending domain, wait for it to
@@ -75,6 +75,12 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
                           until SES confirms it or the wait gives up — a
                           gave-up wait exits non-zero naming what SES has
                           not confirmed (DKIM, MAIL FROM, or sending).
+                          --env-prefix must end in _SMTP.
+  undeclare --app <a>      remove the app's email: its variables come out of
+                          its config, its credential is deleted, and it
+                          can't send until you enable email again. Its
+                          sending domains are kept. This is how you change
+                          --env-prefix once email is enabled.
   domains add --app <a> [--timeout <dur>] <domain>
                           the domain half of enable on its own: ensure a
                           sending domain for an app already declared, print
@@ -178,6 +184,7 @@ func emailCommand() *clireg.Node {
 		Audience: cust,
 		Children: []*clireg.Node{
 			raw("enable", cust, runEmailEnable),
+			rawErr("undeclare", cust, runEmailUndeclare),
 			{
 				Name:     "domains",
 				Audience: cust,
@@ -908,7 +915,7 @@ func waitForDomainVerified(ctx context.Context, verify func(context.Context) (ap
 func runEmailEnable(args []string) {
 	fs := flag.NewFlagSet("email enable", flag.ExitOnError)
 	app := appFlag(fs, "app to enable email for")
-	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_SMTP)")
+	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under, ending in _SMTP (default CARLOS_SMTP)")
 	from := fs.String("from", "", "the From address this app sends as (default: noreply@ the domain)")
 	domain := fs.String("domain", "", "sending domain to ensure and verify (default: the domain half of --from)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for domain verification before giving up")
@@ -1009,6 +1016,71 @@ func runEmailEnableFlow(ctx context.Context, w io.Writer, sess *apiSession, acct
 	}
 	printEmailEnabled(w, enabled)
 	return nil
+}
+
+// ---- undeclare --------------------------------------------------------------
+
+type apiEmailUndeclareReply struct {
+	App         string   `json:"app"`
+	RemovedVars []string `json:"removed_vars"`
+}
+
+func (s *apiSession) emailUndeclare(ctx context.Context, a apiAcct, app string) (apiEmailUndeclareReply, error) {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/email"))
+	if err != nil {
+		return apiEmailUndeclareReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiEmailUndeclareReply{}, mailAPIError(status, body)
+	}
+	var out apiEmailUndeclareReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiEmailUndeclareReply{}, fmt.Errorf("email undeclare: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// runEmailUndeclare is `carlos email undeclare`: the way back out of email
+// for an app that stays, and the only way to change a delivered env prefix.
+func runEmailUndeclare(args []string) error {
+	fs := flag.NewFlagSet("email undeclare", flag.ExitOnError)
+	app := appFlag(fs, "app to remove email from")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := consoleOption(fs, "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	name := strings.TrimSpace(*app)
+	usage := "usage: carlos email undeclare --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	if fs.NArg() != 0 {
+		return errors.New(usage)
+	}
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			return err
+		}
+	}
+
+	sess := requireMailAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
+	res, err := sess.emailUndeclare(context.Background(), acct, name)
+	if err != nil {
+		return err
+	}
+	printEmailUndeclared(stdout, res)
+	return nil
+}
+
+func printEmailUndeclared(w io.Writer, res apiEmailUndeclareReply) {
+	c := colorFor(w)
+	fmt.Fprintf(w, "%s %s\n", c.ok("removed email from"), res.App)
+	if len(res.RemovedVars) == 0 {
+		mutedf(w, "  deleted its credential")
+	} else {
+		mutedf(w, "  deleted its credential, and took %s out of its config", strings.Join(res.RemovedVars, ", "))
+	}
+	mutedf(w, "  it can't send until you run carlos email enable --app %s. its sending domains are kept", res.App)
 }
 
 // ---- domains add ------------------------------------------------------------

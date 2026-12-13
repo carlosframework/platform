@@ -36,7 +36,6 @@ package appconfig
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -97,11 +96,11 @@ func ConfigEnvPath(dataDir string, rt registry.Route) string {
 // removal is not one of spec §5's three delivery shapes.
 //
 // opts adjust one pass; see SkipFenced.
-func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck), opts ...SyncOption) error {
-	return SyncExecWithCallbacks(ctx, reg, s, priv, dataDir, appsDomain, Callbacks{Restart: bounce, Ack: ack}, opts...)
+func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, keys Keys, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck), opts ...SyncOption) error {
+	return SyncExecWithCallbacks(ctx, reg, s, keys, dataDir, appsDomain, Callbacks{Restart: bounce, Ack: ack}, opts...)
 }
 
-func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir, appsDomain string, callbacks Callbacks, opts ...SyncOption) error {
+func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s release.Store, keys Keys, dataDir, appsDomain string, callbacks Callbacks, opts ...SyncOption) error {
 	var o syncOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -621,7 +620,7 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 		// A cached overlay answer stops the write path at its first
 		// mutation; the app is confirmed live and the route resolved again.
 		overlays.gate(&hostCallbacks, cached && !confirmed)
-		err := syncExecHostMaking(ctx, o.makeDir && !hostWrites.Enabled, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks)
+		err := syncExecHostMaking(ctx, o.makeDir && !hostWrites.Enabled, selected[rt.Host], rt, m, Key(k.acct, k.app), keys, dataDir, hostBounce, header, instETag, ack, hostCallbacks)
 		if errors.Is(err, errOverlayUnconfirmed) {
 			if confirmed = overlays.confirm(k.acct, k.app, rt.Host); confirmed {
 				goto resolveOverlay
@@ -1291,11 +1290,11 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // (the tcp-exec-file shape: its process belongs to an external supervisor
 // this platform never restarts at all, so that shape's cutover is a
 // member acknowledgement, `carlos relay adopted`, instead).
-func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck)) {
-	_ = syncExecHostClaimed(context.Background(), legacyHostWork{}, rt, m, key, priv, dataDir, bounce, header, instETag, ack)
+func syncExecHost(rt registry.Route, m *Manifest, key string, keys Keys, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck)) {
+	_ = syncExecHostClaimed(context.Background(), legacyHostWork{}, rt, m, key, keys, dataDir, bounce, header, instETag, ack)
 }
 
-func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck), options ...Callbacks) error {
+func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, key string, keys Keys, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck), options ...Callbacks) error {
 	callbacks := configCallbacks(work, bounce, ack, options)
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
@@ -1344,7 +1343,7 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 	}
 	// keepAbsent: no instance overlay. A bundle that renders nothing for a
 	// route whose file is absent leaves it absent (renderExecConfig).
-	r, err := renderExecConfigGated(ctx, work, rt, m, priv, dataDir, header, instETag, nil, callbacks.beforeMutate, instETag == "")
+	r, err := renderExecConfigGated(ctx, work, rt, m, keys, dataDir, header, instETag, nil, callbacks.beforeMutate, instETag == "")
 	if err != nil {
 		return err
 	}
@@ -1371,12 +1370,12 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 	}
 	if ack != nil || callbacks.SelectedAck != nil {
 		a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
-		if suffixes, err := relaySuffixesFromRelayVar(m, priv, routeBinding(rt)); err != nil {
+		if suffixes, err := relaySuffixesFromRelayVar(m, keys, routeBinding(rt)); err != nil {
 			fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
 		} else {
 			a.RelaySuffixes = suffixes
 		}
-		if identity, err := inferenceIdentityFromVar(m, priv, routeBinding(rt)); err != nil {
+		if identity, err := inferenceIdentityFromVar(m, keys, routeBinding(rt)); err != nil {
 			fmt.Printf("  %s: config updated, but CARLOS_INFERENCE could not be read for the config-ack: %v\n", rt.Host, err)
 		} else {
 			a.InferenceIdentity = identity
@@ -1417,8 +1416,8 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 // delivered, restarted or acknowledged, so nothing runs twice. A directory
 // that cannot be made leaves the absent answer standing, and the pass names
 // the row and goes on as it does without the option.
-func syncExecHostMaking(ctx context.Context, makeDir bool, work hostwrite.Work, rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck), callbacks Callbacks) error {
-	err := syncExecHostClaimed(ctx, work, rt, m, key, priv, dataDir, bounce, header, instETag, ack, callbacks)
+func syncExecHostMaking(ctx context.Context, makeDir bool, work hostwrite.Work, rt registry.Route, m *Manifest, key string, keys Keys, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck), callbacks Callbacks) error {
+	err := syncExecHostClaimed(ctx, work, rt, m, key, keys, dataDir, bounce, header, instETag, ack, callbacks)
 	if !makeDir || !errors.Is(err, errInstanceDirAbsent) {
 		return err
 	}
@@ -1427,7 +1426,7 @@ func syncExecHostMaking(ctx context.Context, makeDir bool, work hostwrite.Work, 
 		fmt.Printf("  %s: make instance directory %s: %v\n", rt.Host, dir, mkErr)
 		return err
 	}
-	return syncExecHostClaimed(ctx, work, rt, m, key, priv, dataDir, bounce, header, instETag, ack, callbacks)
+	return syncExecHostClaimed(ctx, work, rt, m, key, keys, dataDir, bounce, header, instETag, ack, callbacks)
 }
 
 // errInstanceDirAbsent is a nested row's write that found no instance
@@ -1462,8 +1461,8 @@ type execRender struct {
 // bundle that only gained settings boxes read from the bucket, such as the
 // swap policy (Astra plan 6 R1 #1, plan Q3). The held render (RenderHeld)
 // passes false: a move's ack hashes the file it wrote.
-func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, keepAbsent bool) (execRender, error) {
-	return renderExecConfigBefore(ctx, work, rt, m, priv, dataDir, header, instETag, nil, keepAbsent)
+func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, keys Keys, dataDir, header, instETag string, keepAbsent bool) (execRender, error) {
+	return renderExecConfigBefore(ctx, work, rt, m, keys, dataDir, header, instETag, nil, keepAbsent)
 }
 
 // errOverlayUnconfirmed is the write path stopping, before it touched
@@ -1484,8 +1483,8 @@ var errOverlayUnconfirmed = errors.New("overlay answer is cached; confirm before
 // config sync passes before=nil and keepAbsent per its overlay. A caller
 // that someday passes both gets before called with the hash of an empty
 // render that was then deliberately not written.
-func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, before func(string) error, keepAbsent bool) (execRender, error) {
-	return renderExecConfigGated(ctx, work, rt, m, priv, dataDir, header, instETag, before, nil, keepAbsent)
+func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, keys Keys, dataDir, header, instETag string, before func(string) error, keepAbsent bool) (execRender, error) {
+	return renderExecConfigGated(ctx, work, rt, m, keys, dataDir, header, instETag, before, nil, keepAbsent)
 }
 
 // renderExecConfigGated is renderExecConfigBefore with beforeWrite, when not
@@ -1493,7 +1492,7 @@ func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registr
 // anything is written: an error from it ends the render with nothing
 // written. Config sync sets it for a route whose overlay answer is cached
 // (errOverlayUnconfirmed), so the decision to write is never the cache's.
-func renderExecConfigGated(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, before func(string) error, beforeWrite func() error, keepAbsent bool) (execRender, error) {
+func renderExecConfigGated(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, keys Keys, dataDir, header, instETag string, before func(string) error, beforeWrite func() error, keepAbsent bool) (execRender, error) {
 	path := ConfigEnvPath(dataDir, rt)
 	// A nested row's current file lives on tenant-owned ground, so its read
 	// goes through instancefs the same way its write below does: a plain
@@ -1538,7 +1537,7 @@ func renderExecConfigGated(ctx context.Context, work hostwrite.Work, rt registry
 	// agent-ownership exists to prevent. The asymmetry with sync.go's
 	// unit path (which does apply it, unconditionally, because cache
 	// construction is unconditional there) is correct; do not "fix" it.
-	rendered, err := RenderEnv(m, priv, routeBinding(rt))
+	rendered, err := RenderEnv(m, keys, routeBinding(rt))
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
 		return execRender{}, err

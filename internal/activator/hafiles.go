@@ -179,13 +179,13 @@ type hostFiles struct {
 var errFilesFinal = errors.New("the host's files were published for the last time")
 
 // sealerFor is the sealer of rt's secrets: bound to the route's account
-// and app, under the box's own key (EscrowKey). No key, or a route the
-// binding refuses, is an error, and nothing of the host publishes.
+// and app, under the box's own keys (EscrowKeys). No P-256 key, or a route
+// the binding refuses, is an error, and nothing of the host publishes.
 func (b *ExecBackend) sealerFor(rt registry.Route) (*hostfiles.ItemSealer, error) {
-	if b.EscrowKey == nil {
+	if b.EscrowKeys.P256() == nil {
 		return nil, errors.New("this box has no CARLOS_SECRETS_KEY to seal the host's secrets with; HA publication refuses")
 	}
-	return hostfiles.NewItemSealer(b.EscrowKey, appconfig.Binding{Account: release.RouteAccount(rt), App: rt.App}, rt.Host)
+	return hostfiles.NewItemSealer(b.EscrowKeys, appconfig.Binding{Account: release.RouteAccount(rt), App: rt.App}, rt.Host)
 }
 
 // newHostFiles is rt's publisher over pub.

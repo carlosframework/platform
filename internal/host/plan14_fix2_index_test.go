@@ -126,7 +126,7 @@ func TestPlan14Fix2OrdinaryAdoptionConfigAndRestartRequests(t *testing.T) {
 	}
 	envDir := t.TempDir()
 	for i := 0; i < 2; i++ {
-		if err := appconfig.Sync(t.Context(), e.root.reg, e.store, nil, envDir, restart, nil); err != nil {
+		if err := appconfig.Sync(t.Context(), e.root.reg, e.store, appconfig.Keys{}, envDir, restart, nil); err != nil {
 			t.Fatal("config sync", err)
 		}
 	}

@@ -503,10 +503,10 @@ func TestClassifySelfMatchesDelivery(t *testing.T) {
 	record := func(h string) error { restarted = append(restarted, h); return nil }
 	pass := func() {
 		t.Helper()
-		if err := Sync(ctx, reg, s, pk, envDir, record, nil); err != nil {
+		if err := Sync(ctx, reg, s, testKeys(t, pk, nil), envDir, record, nil); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
-		if err := SyncExec(ctx, reg, s, pk, dd, record, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, record, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	}
@@ -863,10 +863,10 @@ func TestClassifyOwnedEnvironmentNeedsTheDefaultRead(t *testing.T) {
 	record := func(h string) error { restarted = append(restarted, h); return nil }
 	pass := func(st release.Store) {
 		t.Helper()
-		if err := Sync(ctx, reg, st, pk, envDir, record, nil); err != nil {
+		if err := Sync(ctx, reg, st, testKeys(t, pk, nil), envDir, record, nil); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
-		if err := SyncExec(ctx, reg, st, pk, dd, record, "", nil); err != nil {
+		if err := SyncExec(ctx, reg, st, testKeys(t, pk, nil), dd, record, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	}
@@ -936,7 +936,7 @@ func TestClassifyConfigNameCollision(t *testing.T) {
 		Unmanaged: func(h string) error { bounced = append(bounced, h); return nil },
 		Delivered: func(h, _ string) { delivered = append(delivered, h) },
 	}
-	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+	if err := SyncExecWithCallbacks(ctx, reg, s, testKeys(t, pk, nil), dd, "", cb); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	for _, h := range []string{"x", "y"} {

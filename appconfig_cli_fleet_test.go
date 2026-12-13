@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -194,7 +195,7 @@ func TestDirectSecretsSetPlatformAppStillWorks(t *testing.T) {
 		t.Fatal("direct mode sealed v1")
 	}
 	priv, _ := appconfig.ParsePrivateKey(privB64, "test")
-	if got, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "shop"}, v.Envelope); err != nil || string(got) != "hunter2" {
+	if got, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bab", App: "shop"}, v.Envelope); err != nil || string(got) != "hunter2" {
 		t.Fatalf("open = %q %v", got, err)
 	}
 }

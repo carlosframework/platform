@@ -17,7 +17,7 @@ func TestConfiguredKeyDigestReadsTheBucketNow(t *testing.T) {
 	rt := registry.Route{Host: "shop-au.example.com", Kind: "instance", App: "shop", Account: "acct", Replica: true}
 	check := func(want string) {
 		t.Helper()
-		got, err := ConfiguredKeyDigest(ctx, s, pk, rt)
+		got, err := ConfiguredKeyDigest(ctx, s, testKeys(t, pk, nil), rt)
 		if err != nil || got != want {
 			t.Fatalf("ConfiguredKeyDigest = %q, %v; want %q", got, err, want)
 		}

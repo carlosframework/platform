@@ -398,10 +398,9 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 	// Outside the console and appconfig: the two walks, each with its
 	// disposition under §3a.
 	want := map[string]string{
-		"internal/mail/walk.go":             "ApplyEnvironment", // writeSMTPEnvIn: the SMTP five, per owned environment
-		"internal/mail/walk_environment.go": "ApplyEnvironment", // unsetSMTPEnvIn: the five and <stem>_MAIL_FROM taken back out on reap
-		"internal/mail/submission.go":       "ApplyEnvironment", // DeliverMailFromIn, SwitchOn, SwitchOff: <stem>_MAIL_FROM in place of the five (default bundle and owned environments)
-		"internal/objstore/walk.go":         "ApplyEnvironment", // writeEnv/unsetDelivered: per-environment store coordinates
+		"internal/mail/walk.go":       "ApplyEnvironment", // writeSMTPEnvIn: the SMTP five, per owned environment
+		"internal/mail/submission.go": "ApplyIf",          // DeliverMailFromIn, SwitchOn, SwitchOff: <stem>_MAIL_FROM in place of the five (default bundle and owned environments); applyBundle also serves unsetSMTPEnvIn (walk_environment.go), which only takes mail's own names out, on reap and undeclare
+		"internal/objstore/walk.go":   "ApplyEnvironment", // writeEnv/unsetDelivered: per-environment store coordinates
 	}
 	for file, calls := range callers {
 		if strings.HasPrefix(file, "internal/console/") || strings.HasPrefix(file, "internal/appconfig/") {

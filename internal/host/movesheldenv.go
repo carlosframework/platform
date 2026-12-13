@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"os"
 	"path/filepath"
 
@@ -23,7 +22,7 @@ import (
 // it) and the carried <host>.env, an ExecBackend over it with this box's
 // region and cache, and a synthetic flat route; LaunchEnvironment composes
 // what the next spawn would get.
-func composeHeldEnv(priv *ecdh.PrivateKey, region string, cache bool) func(context.Context, release.Store, provision.Record, []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
+func composeHeldEnv(keys appconfig.Keys, region string, cache bool) func(context.Context, release.Store, provision.Record, []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
 	return func(ctx context.Context, s release.Store, rec provision.Record, carried []byte) (map[string]string, map[string]bool, []string, provision.MoveInputs, error) {
 		m, v, err := appconfig.LoadMergedHostVersions(ctx, s, rec.Account, rec.App, rec.Environment, rec.Host)
 		if err != nil {
@@ -31,7 +30,7 @@ func composeHeldEnv(priv *ecdh.PrivateKey, region string, cache bool) func(conte
 		}
 		var rendered []byte
 		if m != nil {
-			if rendered, err = appconfig.RenderEnv(m, priv, appconfig.Binding{Account: rec.Account, App: rec.App}); err != nil {
+			if rendered, err = appconfig.RenderEnv(m, keys, appconfig.Binding{Account: rec.Account, App: rec.App}); err != nil {
 				return nil, nil, nil, provision.MoveInputs{}, err
 			}
 		}

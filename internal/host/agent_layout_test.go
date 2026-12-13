@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
@@ -576,7 +577,7 @@ func TestSyncExecSerializedSkipsAHostWithALayoutJournal(t *testing.T) {
 	if err := os.WriteFile(journal, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncExecSerialized(ctx, reg, s, priv, dd, nil); err != nil {
+	if err := syncExecSerialized(ctx, reg, s, appconfigtest.Keys(t, priv, nil), dd, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(dd, held+".config.env")); !os.IsNotExist(err) {
@@ -860,13 +861,13 @@ func TestSyncExecSerializedFencedClaimHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	writes := hostwrite.Config{Enabled: true}
-	if err := syncExecSerialized(t.Context(), reg, store, nil, dd, nil, writes); err != nil {
+	if err := syncExecSerialized(t.Context(), reg, store, appconfig.Keys{}, dd, nil, writes); err != nil {
 		t.Fatalf("fenced host required a claim provider: %v", err)
 	}
 	if err := os.Remove(journal); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncExecSerialized(t.Context(), reg, store, nil, dd, nil, writes); !errors.Is(err, hostwrite.ErrUnavailable) {
+	if err := syncExecSerialized(t.Context(), reg, store, appconfig.Keys{}, dd, nil, writes); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("unfenced host lost its host-write option: %v", err)
 	}
 }

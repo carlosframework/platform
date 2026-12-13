@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -201,12 +202,12 @@ func checkBrowserEnvelope(t *testing.T, privB64 string, v sealVector) {
 	if got := appconfig.EnvelopeBound(v.Envelope); got != (v.Version == "2") {
 		t.Errorf("%q v%s: EnvelopeBound = %v", v.Plaintext, v.Version, got)
 	}
-	pt, err := appconfig.Open(priv, sealRight, v.Envelope)
+	pt, err := appconfigtest.Open(t, priv, sealRight, v.Envelope)
 	if err != nil || string(pt) != v.Plaintext {
 		t.Errorf("%q v%s: Open = %q, %v", v.Plaintext, v.Version, pt, err)
 	}
 	for _, b := range sealWrongs {
-		pt, err := appconfig.Open(priv, b, v.Envelope)
+		pt, err := appconfigtest.Open(t, priv, b, v.Envelope)
 		if v.Version == "1" {
 			// v1 carries no binding and opens under any config.
 			if err != nil || string(pt) != v.Plaintext {
@@ -222,7 +223,7 @@ func checkBrowserEnvelope(t *testing.T, privB64 string, v sealVector) {
 		t.Fatal(err)
 	}
 	otherPriv, _ := appconfig.ParsePrivateKey(other, "other")
-	if _, err := appconfig.Open(otherPriv, sealRight, v.Envelope); err == nil {
+	if _, err := appconfigtest.Open(t, otherPriv, sealRight, v.Envelope); err == nil {
 		t.Errorf("%q v%s opened with another key", v.Plaintext, v.Version)
 	}
 }

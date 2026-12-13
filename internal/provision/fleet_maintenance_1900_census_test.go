@@ -1,8 +1,8 @@
 package provision
 
 // Record-write census entry for fleet-maintenance-1900 (#1900: fleet box
-// maintenance), layered on pdfHealth1870WriteCensusInventory (main's newest
-// at 0cbdc9b88). Reviewed by the branch author and the cross-model
+// maintenance), layered on emailUndeclareWriteCensusInventory (main's newest
+// at 3105341e6). Reviewed by the branch author and the cross-model
 // reviewer (Astra) with the branch. Every record write stays in a typed
 // provision writer:
 //   - Server.writeRelabels now delegates to the new
@@ -30,7 +30,7 @@ func fleetMaintenance1900WriteCensusInventory() []censusEntry {
 		{"internal/console/replicaplacement.go", "Server.applyReplicaAction"}:    "a89e615f4a5ac6922d5f9e5d306c5a05c6d34c0b67c3b02eeb48cc3970b5938b",
 		{"internal/console/replicaplacement.go", "Server.reconcileReplicaFleet"}: "123778fe28b837f56adaaeb0209719030dce06eef75ad13c4f51d4e0e0ec222e",
 		{"internal/console/replicaplacement.go", "Server.replicaNext"}:           "655becb2eda22c31a4d29943f07ce5be76f24306016a3eb927b112c8dc049376",
-		{"internal/console/routedecls.go", "var routeDecls"}:                     "25455bec16c8f70368680eea57540bf860ad717f682c353a2398c24cefbcf6dc",
+		{"internal/console/routedecls.go", "var routeDecls"}:                     "f71c78ca775ab9fade093161fab68a4959bbcb46050750dbca763ee937ee0da2",
 	}
 	removed := map[[2]string]bool{
 		{"internal/console/fleetrelabel.go", "Server.writeRelabels"}: true,
@@ -45,7 +45,7 @@ func fleetMaintenance1900WriteCensusInventory() []censusEntry {
 		{"internal/console/fleetmaintenance.go", "Server.settleMaintenanceOwed", "key-site", "key:replicaRecordKey", "4ae347347ebd6a4447c7f306aeeb6d4ca3f932c283ad2f6677891dd728fe63ea"},
 		{"internal/console/fleetmaintenance.go", "Server.startFleetMaintenance", "key-site", "key:replicaRecordKey", "295a884eefe85622aa28e57aa46b53a8a311186ecc587c430a6fd8b2200cae10"},
 	}
-	base := pdfHealth1870WriteCensusInventory()
+	base := emailUndeclareWriteCensusInventory()
 	entries := make([]censusEntry, 0, len(base)+len(added))
 	for _, e := range base {
 		id := [2]string{e.File, e.Unit}

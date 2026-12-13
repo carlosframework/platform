@@ -114,7 +114,7 @@ func TestHunt_H3_M3_LegacyV1EnvelopeCopyIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	envDir := t.TempDir()
-	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	own, _ := os.ReadFile(filepath.Join(envDir, "shop.example.com.env"))
@@ -133,7 +133,7 @@ func huntH3M3RenderBlog(t *testing.T, s release.Store, priv *ecdh.PrivateKey) st
 		t.Fatal(err)
 	}
 	envDir := t.TempDir()
-	if err := Sync(context.Background(), reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+	if err := Sync(context.Background(), reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	got, _ := os.ReadFile(filepath.Join(envDir, "blog.example.com.env"))

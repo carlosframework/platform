@@ -101,9 +101,11 @@ require (
 replace amadan.net/carlos/platform.git/launchctx => ./launchctx
 
 // litestream 0.5.14 and ltx 0.5.1 with two upstream fixes backported
-// (#1443), and one of ours in ltx's decoder (sqlite-integrity-safe): a
-// truncated LTX file fails with io.ErrUnexpectedEOF instead of panicking
-// or passing; see the CARLOS patch comments in third_party. The 0.5.18
+// (#1443), and two of ours in ltx's decoder: a truncated LTX file fails
+// with io.ErrUnexpectedEOF instead of panicking or passing
+// (sqlite-integrity-safe), and a read error that comes with a page's last
+// lz4 bytes fails that DecodePage call instead of passing (#1685); see the
+// CARLOS patch comments in third_party. The 0.5.18
 // upgrade changes the LTX page format and waits for a readers-first
 // rollout (branch litestream-0518-1443).
 replace github.com/benbjohnson/litestream => ./third_party/litestream

@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"log"
 	"sort"
@@ -80,7 +79,7 @@ type guardVerdict struct {
 }
 
 type configGuard struct {
-	priv      *ecdh.PrivateKey
+	keys      appconfig.Keys
 	keyState  appconfig.KeyState
 	openStore func(context.Context) (release.Store, error)
 	now       func() time.Time
@@ -107,20 +106,43 @@ func newConfigGuard(getenv func(string) string, openStore func(context.Context) 
 		refused:   map[string]*guardRefusal{},
 	}
 	g.noSealedConfig = noSealedConfigFlag(getenv)
-	raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY"))
+	keys, err := appconfig.LoadKeys(trimmedEnv(getenv))
 	switch {
-	case raw == "":
+	case err != nil:
+		log.Printf("agent: config guard: %v", err)
+		g.keyState = appconfig.KeyUnparseable
+	case keys.P256() == nil:
 		g.keyState = appconfig.KeyAbsent
 	default:
-		priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
-		if err != nil {
-			log.Printf("agent: config guard: %v", err)
-			g.keyState = appconfig.KeyUnparseable
-		} else {
-			g.priv, g.keyState = priv, appconfig.KeyOK
-		}
+		g.keys, g.keyState = keys, appconfig.KeyOK
+	}
+	if problem := keys.KEMProblem(); problem != nil {
+		log.Printf("agent: config guard: %v", problem)
 	}
 	return g
+}
+
+// trimmedEnv is getenv with surrounding space trimmed from each value, the
+// way the config guard and the moves pass have always read
+// CARLOS_SECRETS_KEY: a value of only spaces is not set.
+func trimmedEnv(getenv func(string) string) func(string) string {
+	return func(name string) string { return strings.TrimSpace(getenv(name)) }
+}
+
+// loadKeysAt is appconfig.LoadKeys with CARLOS_SECRETS_KEY fixed at p256, a
+// value the caller has already read and acted on, and every other variable
+// (CARLOS_SECRETS_KEM_KEY) read through getenv. One operation then works
+// from one P-256 value: a second read of the environment could find it
+// unset (a nil key behind a check that passed) or changed (a parsed key
+// that is not the raw one the caller kept). A nonempty p256 either parses
+// or is an error, so the Keys' P256 is never nil on success.
+func loadKeysAt(p256 string, getenv func(string) string) (appconfig.Keys, error) {
+	return appconfig.LoadKeys(func(name string) string {
+		if name == "CARLOS_SECRETS_KEY" {
+			return p256
+		}
+		return getenv(name)
+	})
 }
 
 // noSealedConfigFlag is the operator's CARLOS_NO_SEALED_CONFIG, read the
@@ -208,7 +230,7 @@ func (g *configGuard) decide(ctx context.Context, rt registry.Route) error {
 	if err != nil {
 		return &appconfig.ConfigRefusal{Reason: appconfig.ReasonStoreError, Err: err}
 	}
-	return appconfig.CanProvideConfig(ctx, s, g.priv, g.keyState, release.RouteAccount(rt), rt.App, rt.Environment, rt.Host)
+	return appconfig.CanProvideConfig(ctx, s, g.keys, g.keyState, release.RouteAccount(rt), rt.App, rt.Environment, rt.Host)
 }
 
 // configGuardBypassStatus is the private status word published while the

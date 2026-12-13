@@ -70,17 +70,17 @@ func TestCanProvideConfigNothingSealedNeedsNothing(t *testing.T) {
 	e := newCanProvideEnv(t)
 	ctx := context.Background()
 	// No manifest anywhere: a dev deployment. No key either.
-	if err := CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "shop", "", "a.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "shop", "", "a.example.com"); err != nil {
 		t.Fatalf("no manifest, no key: %v", err)
 	}
 	// A manifest with plain vars only has no sealed config.
 	e.put(Key("bab", "shop"), Manifest{App: "shop", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}})
-	if err := CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "shop", "", "a.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "shop", "", "a.example.com"); err != nil {
 		t.Fatalf("plain-only manifest, no key: %v", err)
 	}
 	// A manifest that was fully unset exists but is empty.
 	e.put(Key("bab", "other"), Manifest{App: "other", Vars: map[string]Var{}})
-	if err := CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "other", "", "a.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "other", "", "a.example.com"); err != nil {
 		t.Fatalf("empty manifest, no key: %v", err)
 	}
 }
@@ -90,16 +90,16 @@ func TestCanProvideConfigSealedNeedsAKeyThatOpensIt(t *testing.T) {
 	ctx := context.Background()
 	e.put(Key("bab", "shop"), Manifest{App: "shop", Vars: map[string]Var{"DB": e.secret("pw")}})
 
-	if err := CanProvideConfig(ctx, e.s, e.priv, KeyOK, "bab", "shop", "", "a.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, testKeys(t, e.priv, nil), KeyOK, "bab", "shop", "", "a.example.com"); err != nil {
 		t.Fatalf("right key: %v", err)
 	}
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "shop", "", "a.example.com")); got != ReasonNoKey {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "shop", "", "a.example.com")); got != ReasonNoKey {
 		t.Errorf("absent key reason = %q, want %q", got, ReasonNoKey)
 	}
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, nil, KeyUnparseable, "bab", "shop", "", "a.example.com")); got != ReasonKeyUnparseable {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, Keys{}, KeyUnparseable, "bab", "shop", "", "a.example.com")); got != ReasonKeyUnparseable {
 		t.Errorf("unparseable key reason = %q, want %q", got, ReasonKeyUnparseable)
 	}
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, e.other, KeyOK, "bab", "shop", "", "a.example.com")); got != ReasonCannotOpen {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, testKeys(t, e.other, nil), KeyOK, "bab", "shop", "", "a.example.com")); got != ReasonCannotOpen {
 		t.Errorf("wrong key reason = %q, want %q", got, ReasonCannotOpen)
 	}
 }
@@ -114,18 +114,18 @@ func TestCanProvideConfigLooksAtEveryLayerTheBoxRenders(t *testing.T) {
 	e.put(InstanceConfigKey("bab", "shop", "cust.example.com"), Manifest{App: "shop", Vars: map[string]Var{"T": e.secret("y")}})
 
 	// Unbound route, no overlay for this host: nothing sealed.
-	if err := CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "shop", "", "plain.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "shop", "", "plain.example.com"); err != nil {
 		t.Errorf("unbound plain host: %v", err)
 	}
 	// Bound to the environment: sealed.
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "shop", "staging", "plain.example.com")); got != ReasonNoKey {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "shop", "staging", "plain.example.com")); got != ReasonNoKey {
 		t.Errorf("environment secret reason = %q", got)
 	}
 	// The overlay for cust.example.com only.
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "shop", "", "cust.example.com")); got != ReasonNoKey {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "shop", "", "cust.example.com")); got != ReasonNoKey {
 		t.Errorf("overlay secret reason = %q", got)
 	}
-	if err := CanProvideConfig(ctx, e.s, e.priv, KeyOK, "bab", "shop", "", "cust.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, testKeys(t, e.priv, nil), KeyOK, "bab", "shop", "", "cust.example.com"); err != nil {
 		t.Errorf("overlay with the key: %v", err)
 	}
 }
@@ -160,7 +160,7 @@ func TestCanProvideConfigRefusesPartlyOpenableConfigOnFreshAdmission(t *testing.
 			}
 			vars := mk(e, foreign)
 			e.put(Key("bab", "shop"), Manifest{App: "shop", Vars: vars})
-			if got := reasonOf(t, CanProvideConfig(ctx, e.s, e.priv, KeyOK, "bab", "shop", "", "a.example.com")); got != ReasonCannotOpen {
+			if got := reasonOf(t, CanProvideConfig(ctx, e.s, testKeys(t, e.priv, nil), KeyOK, "bab", "shop", "", "a.example.com")); got != ReasonCannotOpen {
 				t.Errorf("reason = %q, want cannot_open", got)
 			}
 		})
@@ -177,12 +177,12 @@ func TestCanProvideConfigOpensBoundEnvelopesUnderTheRoutesBinding(t *testing.T) 
 		t.Fatal(err)
 	}
 	e.put(Key("bab", "shop"), Manifest{App: "shop", Vars: map[string]Var{"DB": {Kind: "secret", Envelope: env}}})
-	if err := CanProvideConfig(ctx, e.s, e.priv, KeyOK, "bab", "shop", "", "a.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, testKeys(t, e.priv, nil), KeyOK, "bab", "shop", "", "a.example.com"); err != nil {
 		t.Fatalf("bound envelope, own app: %v", err)
 	}
 	// The same bytes copied under another app do not open there.
 	e.put(Key("bab", "thief"), Manifest{App: "thief", Vars: map[string]Var{"DB": {Kind: "secret", Envelope: env}}})
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, e.priv, KeyOK, "bab", "thief", "", "a.example.com")); got != ReasonCannotOpen {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, testKeys(t, e.priv, nil), KeyOK, "bab", "thief", "", "a.example.com")); got != ReasonCannotOpen {
 		t.Errorf("copied bound envelope reason = %q", got)
 	}
 }
@@ -218,7 +218,7 @@ func TestCanProvideConfigFailsClosedWhenItCannotRead(t *testing.T) {
 				priv *ecdh.PrivateKey
 				st   KeyState
 			}{{e.priv, KeyOK}, {nil, KeyAbsent}} {
-				err := CanProvideConfig(ctx, fs, k.priv, k.st, "bab", "shop", "staging", "a.example.com")
+				err := CanProvideConfig(ctx, fs, testKeys(t, k.priv, nil), k.st, "bab", "shop", "staging", "a.example.com")
 				if got := reasonOf(t, err); got != ReasonStoreError {
 					t.Errorf("reason = %q, want %q", got, ReasonStoreError)
 				}
@@ -238,11 +238,11 @@ func TestCanProvideConfigFailsClosedOnUnreadableConfig(t *testing.T) {
 	if _, err := e.s.Put(ctx, Key("bab", "garbled"), []byte("{not json"), ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, e.priv, KeyOK, "bab", "garbled", "", "a.example.com")); got != ReasonStoreError {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, testKeys(t, e.priv, nil), KeyOK, "bab", "garbled", "", "a.example.com")); got != ReasonStoreError {
 		t.Errorf("garbled manifest reason = %q", got)
 	}
 	e.put(Key("bab", "bound"), Manifest{App: "bound", Vars: map[string]Var{}})
-	if got := reasonOf(t, CanProvideConfig(ctx, e.s, e.priv, KeyOK, "bab", "bound", "gone", "a.example.com")); got != ReasonStoreError {
+	if got := reasonOf(t, CanProvideConfig(ctx, e.s, testKeys(t, e.priv, nil), KeyOK, "bab", "bound", "gone", "a.example.com")); got != ReasonStoreError {
 		t.Errorf("missing bound environment reason = %q", got)
 	}
 }
@@ -253,7 +253,7 @@ func TestCanProvideConfigHostWithNoPossibleOverlay(t *testing.T) {
 	e := newCanProvideEnv(t)
 	ctx := context.Background()
 	e.put(Key("bab", "shop"), Manifest{App: "shop", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}})
-	if err := CanProvideConfig(ctx, e.s, nil, KeyAbsent, "bab", "shop", "", "Mixed.Case.example.com"); err != nil {
+	if err := CanProvideConfig(ctx, e.s, Keys{}, KeyAbsent, "bab", "shop", "", "Mixed.Case.example.com"); err != nil {
 		t.Fatalf("host without a possible overlay: %v", err)
 	}
 }
@@ -264,7 +264,7 @@ func TestConfigRefusalReasonIsAClosedWord(t *testing.T) {
 	ctx := context.Background()
 	v := e.secret("hunter2")
 	e.put(Key("bab", "shop"), Manifest{App: "shop", Vars: map[string]Var{"DB": v}})
-	err := CanProvideConfig(ctx, e.s, e.other, KeyOK, "bab", "shop", "", "a.example.com")
+	err := CanProvideConfig(ctx, e.s, testKeys(t, e.other, nil), KeyOK, "bab", "shop", "", "a.example.com")
 	var r *ConfigRefusal
 	if !errors.As(err, &r) {
 		t.Fatal(err)

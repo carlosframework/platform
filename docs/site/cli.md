@@ -1447,6 +1447,8 @@ In direct-bucket mode, `carlos secrets set` refuses for any account that owns a 
 
 `carlos secrets fingerprint` prints the fingerprint of the `CARLOS_SECRETS_KEY` in `/etc/carlos/host.env`, or in the file you name with `--file`. It runs on your machine, calls no console and never prints the key.
 
+`carlos secrets status` counts the secrets stored in a deployment's app config by encryption format: the old format (v1), P-256 (CSB2) and post-quantum (CSB3). It is for platform operators and reads the deployment bucket directly, so run it with bucket credentials set. It counts config only, not escrow. If your terminal holds `CARLOS_SECRETS_KEY` or `CARLOS_SECRETS_KEM_KEY`, it also checks that each secret opens with the key you hold. Don't put `CARLOS_SECRETS_KEM_KEY` in a box's host.env yet: boxes take that key only from a later release.
+
 Versions, digests and `--if-version` work as they do for `carlos env`, see
 [Config versions and digests](#config-versions-and-digests). A secret's digest
 is computed from its sealed envelope, so it reveals nothing about the value
@@ -3013,6 +3015,62 @@ Then point an alias at it with `-vendor fake`. The command refuses any
 address that is not a loopback IP, such as `0.0.0.0` or a hostname. Do not
 run it on a production box.
 
+To test an agent that uses tools, give the command a file of scripts:
+
+```sh
+carlos inference fake-vendor -listen 127.0.0.1:9911 -script scripts.json
+```
+
+```json
+{"scripts": [
+  {"name": "edit-one-file", "replies": [
+    {"tool_calls": [{"id": "call_1", "name": "edit",
+                     "arguments": {"path": "greet.txt", "edits": [{"oldText": "teh", "newText": "the"}]}}],
+     "usage": {"prompt_tokens": 1200, "cached_tokens": 1000, "completion_tokens": 30, "reasoning_tokens": 10}},
+    {"tool_calls": [{"id": "call_2", "name": "bash", "arguments": {"command": "cat greet.txt"}}]},
+    {"text": "Fixed the typo in greet.txt."}]},
+  {"name": "busy", "replies": [{"status": 429, "body": {"error": {"message": "Slow down."}}}]},
+  {"name": "cut-off", "replies": [{"text": "This reply stops here.", "fail_after": 1}]},
+  {"name": "silent", "replies": [{"text": "Sorry for the wait.", "first_byte_delay": "90s"}]}
+]}
+```
+
+A request uses a script when its first user message contains the script's
+name in a marker, such as `[fake-script:edit-one-file]`. Without a marker,
+or with a name the file does not have, it gets the usual short reply.
+
+The first request gets the script's first reply. Once the results of that
+reply's tool calls come back, the next request gets the second reply, and so
+on. A new user message starts the script again. The fake provider keeps no
+state: a retried request gets the same reply, and tasks running at the same
+time do not affect each other.
+
+A reply has one of these:
+
+- `text`: the answer. It ends the script.
+- `tool_calls`: one or more calls, each with an `id` that is unique in the
+  script, a `name`, and `arguments` as a JSON object.
+- `status`: an HTTP refusal from 400 to 599, with an optional JSON `body`. It
+  ends the script.
+
+A reply can also have:
+
+- `reasoning`: reasoning text sent before the answer or the calls.
+- `usage`: the token counts to report. Without it, the reply reports the
+  usual ones. `"no_usage": true` reports none.
+- `first_byte_delay`: how long to wait before answering, such as `90s`.
+- `chunk_delay`: how long to wait between chunks. Text, reasoning and
+  arguments are sent in chunks of up to 16 characters, and in at least two.
+- `fail_after`: drop the connection after this many chunks. It ends the
+  script.
+
+For a request that does not stream, the fake writes one JSON body.
+`chunk_delay` does not apply, and `fail_after` writes only that many bytes
+of it before dropping the connection.
+
+The command checks the file when it starts, and stops with the reason if
+anything in it is wrong. To change a script, restart the command.
+
 ### carlos email
 
 Tenant email sending. `carlos email enable` is the whole path in one
@@ -3025,6 +3083,24 @@ another.
 carlos email enable --app hello
 carlos email test --app hello --to you@example.com
 ```
+
+The prefix must end in `_SMTP`, because email submission reads
+`<NAME>_MAIL_FROM` and takes the name from it. Once email is enabled the prefix
+is fixed. To change it, remove the app's email and enable it again:
+
+```sh
+carlos email undeclare --app hello
+carlos email enable --app hello --env-prefix HELLO_SMTP
+```
+
+`undeclare` takes the mail variables out of the app's config and out of every
+team environment's, and deletes the credentials they held. The app can't send
+until you enable email again, and instances pick up the new variables when they
+restart. The app keeps its sending domains, so `enable` doesn't have to verify
+them again. If sending was paused, it stays paused. `undeclare` refuses while
+email submission is on, or while the app has standalone credentials or
+instances with their own senders, and says what to remove first. If it stops
+part-way, run it again.
 
 On a custom domain, `enable` prints the DNS records to publish and then
 keeps polling until SES confirms them, giving up after ten minutes unless

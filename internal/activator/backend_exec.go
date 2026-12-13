@@ -4,7 +4,6 @@ package activator
 
 import (
 	"context"
-	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
@@ -464,10 +464,11 @@ type ExecBackend struct {
 	// host's files are published (<hibernate prefix>/files/0/). Nil: an HA
 	// restore that needs the files fails.
 	FilesStore release.Store
-	// EscrowKey is CARLOS_SECRETS_KEY parsed: what this box seals an
-	// instance's secrets to (its public half) and opens them with. Nil: HA
-	// publication refuses, and escrow is not ready (escrow.go).
-	EscrowKey *ecdh.PrivateKey
+	// EscrowKeys is the box's secrets keys (appconfig.LoadKeys): an
+	// instance's secrets are sealed to the P-256 key's public half and
+	// opened with whichever key the envelope needs. EscrowKeys.P256() nil:
+	// HA publication refuses, and escrow is not ready (escrow.go).
+	EscrowKeys appconfig.Keys
 	// escrow is every other host's sealed escrow on this box (escrow.go):
 	// each host's publisher, sealer and file stamps, and the sweep's
 	// cursor.

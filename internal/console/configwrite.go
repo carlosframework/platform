@@ -52,12 +52,19 @@ const (
 	configRefusalSealedWrongKey  configRefusalCode = "sealed-wrong-key"
 	configRefusalSealedUnchecked configRefusalCode = "sealed-unchecked"
 	configRefusalSealedOld       configRefusalCode = "sealed-old"
+	configRefusalSealedFormat    configRefusalCode = "sealed-format"
 	configRefusalNotFound        configRefusalCode = "not-found"
 	configRefusalConflict        configRefusalCode = "conflict"
 	configRefusalNothingToRemove configRefusalCode = "nothing-to-remove"
 	configRefusalStore           configRefusalCode = "store"
 	configRefusalSealKey         configRefusalCode = "seal-key"
 )
+
+// copyWriteSealedFormatAPI is the JSON door's sentence for
+// configRefusalSealedFormat. {name} is the var.
+//
+// write.sealedformat.api (approved by Paul, review eqi3vvcitroy2gbx5rotjn7nee)
+const copyWriteSealedFormatAPI = "{name} was sealed with the post-quantum format (CSB3), which this deployment doesn't accept yet. Unset CARLOS_SECRETS_PUBKEY in your terminal and set {name} again."
 
 // configRefusal is one refused config write: a code every door can render,
 // and the JSON door's own status and sentence for it.
@@ -330,8 +337,9 @@ func configStoreRefusal(what string, err error) *configRefusal {
 // nil. keys is the sorted var names, so a request with several defects
 // always refuses on the same one. The caller holds the account lock.
 //
+// A CSB3 value is refused for every placement (configRefusalSealedFormat).
 // For an app on a fleet, each value must say it is sealed to the fleet's key
-// (an older CLI says nothing and is told to upgrade) and be v2. For an app
+// (an older CLI says nothing and is told to upgrade) and be CSB2. For an app
 // placed nowhere, an absent sealed_to is today's behaviour and accepted; a
 // present one must be the deployment key. A console without a usable
 // deployment key has nothing to compare, and accepts as it always has.
@@ -340,6 +348,18 @@ func configStoreRefusal(what string, err error) *configRefusal {
 // needs the fleet's name for its refusals. sealKeyFor is chooseSealKey plus
 // the sealer, so the key checked here is the key the GET served.
 func (s *Server) configCheckSealedTo(ctx context.Context, acct *Account, app string, keys []string, sets map[string]appconfig.Var) *configRefusal {
+	// No placement accepts CSB3 yet: nothing writes it before the
+	// deployment activates the format (PQ secrets spec decision 8). First,
+	// so it holds for every placement, ahead of chooseSealKey and its
+	// accept-all for a console with no deployment key; under the account
+	// lock, before anything is stored, so a write mixing formats stores
+	// none of them. Slice 2 replaces this with the activation record's
+	// per-placement rule.
+	for _, k := range keys {
+		if v, ok := sets[k]; ok && v.Kind == "secret" && appconfig.EnvelopeVersionOf(v.Envelope) == appconfig.EnvelopeCSB3 {
+			return badConfig(configRefusalSealedFormat, k, envFill(copyWriteSealedFormatAPI, "name", k))
+		}
+	}
 	c, err := s.chooseSealKey(ctx, acct.Sqid, app)
 	var keyless errFleetNoSecretsKey
 	var unknown errUnknownApp
@@ -369,14 +389,29 @@ func (s *Server) configCheckSealedTo(ctx context.Context, acct *Account, app str
 			}
 			continue
 		}
-		switch {
-		case v.SealedTo == "":
-			return badConfig(configRefusalSealedUnchecked, k, fmt.Sprintf("%s cannot be checked, because the carlos CLI that sealed it did not say which key it used, and %s is placed on %s. upgrade the carlos CLI and set %s again", k, app, c.fleet, k))
-		case v.SealedTo != fp:
-			return badConfig(configRefusalSealedWrongKey, k, fmt.Sprintf("%s was sealed to a key that %s's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, c.fleet, k))
-		case !appconfig.EnvelopeBound(v.Envelope):
-			return badConfig(configRefusalSealedOld, k, fmt.Sprintf("%s was sealed in an older format that %s's boxes do not accept. upgrade the carlos CLI and set %s again", k, c.fleet, k))
+		if ref := configCheckFleetVar(k, app, c.fleet, fp, v); ref != nil {
+			return ref
 		}
+	}
+	return nil
+}
+
+// configCheckFleetVar is configCheckSealedTo's rule for one sealed var k of
+// an app on fleet, whose key's fingerprint is fp: it must say it is sealed
+// to that key (an older CLI says nothing and is told to upgrade), and be
+// exactly CSB2. Named, not EnvelopeBound: that covers CSB3 too (accounts
+// migrate relies on it), and fp is the fleet's P-256 key, which a CSB3
+// envelope is never sealed to, whatever sealed_to it claims (PQ secrets
+// spec decision 8). A CSB3 envelope gets configCheckSealedTo's own
+// refusal first; this is the second lock on the same door.
+func configCheckFleetVar(k, app, fleet, fp string, v appconfig.Var) *configRefusal {
+	switch {
+	case v.SealedTo == "":
+		return badConfig(configRefusalSealedUnchecked, k, fmt.Sprintf("%s cannot be checked, because the carlos CLI that sealed it did not say which key it used, and %s is placed on %s. upgrade the carlos CLI and set %s again", k, app, fleet, k))
+	case v.SealedTo != fp:
+		return badConfig(configRefusalSealedWrongKey, k, fmt.Sprintf("%s was sealed to a key that %s's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, fleet, k))
+	case appconfig.EnvelopeVersionOf(v.Envelope) != appconfig.EnvelopeCSB2:
+		return badConfig(configRefusalSealedOld, k, fmt.Sprintf("%s was sealed in an older format that %s's boxes do not accept. upgrade the carlos CLI and set %s again", k, fleet, k))
 	}
 	return nil
 }

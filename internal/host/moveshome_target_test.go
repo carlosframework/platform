@@ -92,7 +92,7 @@ func TestHomeTargetT3FromTheRealComposition(t *testing.T) {
 
 	tc := h.targetCfg()
 	tc.Region, tc.Box, tc.OwnBucket = "", "home-box", "data-home"
-	tc.ComposeHeldEnv = composeHeldEnv(tc.SecretsPriv, tc.Region, false)
+	tc.ComposeHeldEnv = composeHeldEnv(tc.SecretsKeys, tc.Region, false)
 	h.targetPass(t, tc)
 	r := h.targetReport(t)
 	if r.Box != "home-box" || r.Region != "" {
@@ -121,7 +121,7 @@ func TestHomeTargetT3RefusesABoxThatSetsARegion(t *testing.T) {
 
 	tc := h.targetCfg()
 	tc.Region, tc.Box, tc.OwnBucket = "", "home-box", "data-home"
-	tc.ComposeHeldEnv = composeHeldEnv(tc.SecretsPriv, "uk", false)
+	tc.ComposeHeldEnv = composeHeldEnv(tc.SecretsKeys, "uk", false)
 	h.targetPass(t, tc)
 	t3 := h.targetReport(t).Checks[moves.CheckEnv]
 	if want := t3Differs([]string{moves.RegionVar + " (region-present)"}); t3.OK || t3.Reason != want {

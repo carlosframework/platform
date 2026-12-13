@@ -2,7 +2,6 @@ package appconfig
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -48,11 +47,11 @@ type HeldRender struct {
 //
 // It writes through legacyHostWork, so it refuses outright while
 // CARLOS_HOST_CLAIM is on (ErrHeldClaimWired) and writes nothing.
-func RenderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string) (HeldRender, error) {
+func RenderHeld(ctx context.Context, s release.Store, keys Keys, dataDir string, rt registry.Route, op string, box string) (HeldRender, error) {
 	if hostwrite.Enabled(os.Getenv) {
 		return HeldRender{}, ErrHeldClaimWired
 	}
-	return renderHeld(ctx, s, priv, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil }, nil)
+	return renderHeld(ctx, s, keys, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil }, nil)
 }
 
 // RenderHeldBefore is RenderHeld with before called once the rendered bytes
@@ -61,14 +60,14 @@ func RenderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 // so a caller can make its ownership of the file durable first (moves Plan 5
 // Task 9a, carry (c)). An error from before ends the render: nothing is
 // written and no ack is sent. The write itself is RenderHeld's, unchanged.
-func RenderHeldBefore(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, before func(sha256hex string) error) (HeldRender, error) {
+func RenderHeldBefore(ctx context.Context, s release.Store, keys Keys, dataDir string, rt registry.Route, op string, box string, before func(sha256hex string) error) (HeldRender, error) {
 	if before == nil {
 		return HeldRender{}, hostwrite.ErrUnavailable
 	}
 	if hostwrite.Enabled(os.Getenv) {
 		return HeldRender{}, ErrHeldClaimWired
 	}
-	return renderHeld(ctx, s, priv, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil }, before)
+	return renderHeld(ctx, s, keys, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil }, before)
 }
 
 // RenderHeldUnder is RenderHeld for a held row under the host claim (moves
@@ -80,11 +79,11 @@ func RenderHeldBefore(ctx context.Context, s release.Store, priv *ecdh.PrivateKe
 // work bound to exactly the etags this render writes; nothing is written
 // before it returns. A nil work, or a work that is nil, is refused. It does
 // not consult CARLOS_HOST_CLAIM: the selection is the authority.
-func RenderHeldUnder(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error)) (HeldRender, error) {
+func RenderHeldUnder(ctx context.Context, s release.Store, keys Keys, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error)) (HeldRender, error) {
 	if work == nil {
 		return HeldRender{}, hostwrite.ErrUnavailable
 	}
-	return renderHeld(ctx, s, priv, dataDir, rt, op, box, work, nil)
+	return renderHeld(ctx, s, keys, dataDir, rt, op, box, work, nil)
 }
 
 // RenderHeldUnderBefore is RenderHeldUnder with RenderHeldBefore's before
@@ -99,14 +98,14 @@ func RenderHeldUnder(ctx context.Context, s release.Store, priv *ecdh.PrivateKey
 // written, the selection is never entered and no ack is sent. A nil work or
 // a nil before is refused before anything is read. Like RenderHeldUnder it
 // does not consult CARLOS_HOST_CLAIM: the selection is the authority.
-func RenderHeldUnderBefore(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error), before func(sha256hex string) error) (HeldRender, error) {
+func RenderHeldUnderBefore(ctx context.Context, s release.Store, keys Keys, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error), before func(sha256hex string) error) (HeldRender, error) {
 	if work == nil || before == nil {
 		return HeldRender{}, hostwrite.ErrUnavailable
 	}
-	return renderHeld(ctx, s, priv, dataDir, rt, op, box, work, before)
+	return renderHeld(ctx, s, keys, dataDir, rt, op, box, work, before)
 }
 
-func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error), before func(string) error) (HeldRender, error) {
+func renderHeld(ctx context.Context, s release.Store, keys Keys, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error), before func(string) error) (HeldRender, error) {
 	if err := heldRenderable(rt, op, box); err != nil {
 		return HeldRender{}, err
 	}
@@ -122,7 +121,7 @@ func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 	if w == nil {
 		return HeldRender{}, hostwrite.ErrUnavailable
 	}
-	r, err := renderExecConfigBefore(ctx, w, rt, m, priv, dataDir, "", v.Overlay, before, false)
+	r, err := renderExecConfigBefore(ctx, w, rt, m, keys, dataDir, "", v.Overlay, before, false)
 	if err != nil {
 		return HeldRender{}, err
 	}
@@ -136,12 +135,12 @@ func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 	a := ConfigAck{Schema: ConfigAckSchema, Box: box, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(),
 		InstanceConfigETag: v.Overlay, MoveOp: op, FileSHA256: out.SHA256,
 		BundleETags: map[string]string{"default": v.Default, "environment": v.Environment}}
-	if suffixes, err := relaySuffixesFromRelayVar(m, priv, routeBinding(rt)); err != nil {
+	if suffixes, err := relaySuffixesFromRelayVar(m, keys, routeBinding(rt)); err != nil {
 		fmt.Printf("  %s: held config rendered, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
 	} else {
 		a.RelaySuffixes = suffixes
 	}
-	if identity, err := inferenceIdentityFromVar(m, priv, routeBinding(rt)); err != nil {
+	if identity, err := inferenceIdentityFromVar(m, keys, routeBinding(rt)); err != nil {
 		fmt.Printf("  %s: held config rendered, but CARLOS_INFERENCE could not be read for the config-ack: %v\n", rt.Host, err)
 	} else {
 		a.InferenceIdentity = identity

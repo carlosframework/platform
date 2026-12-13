@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -127,7 +128,7 @@ func TestSealKeyForFleetApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	priv, _ := appconfig.ParsePrivateKey(k.priv, "test")
-	if got, err := appconfig.Open(priv, b, v.Envelope); err != nil || string(got) != "hunter2" {
+	if got, err := appconfigtest.Open(t, priv, b, v.Envelope); err != nil || string(got) != "hunter2" {
 		t.Fatalf("the fleet's private key does not open the value: %q %v", got, err)
 	}
 	if v.SealedTo != k.fp {

@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -34,6 +36,48 @@ var ErrNotOwnedBy = errors.New("config: environment is not owned by this scope")
 // ErrOwnedElsewhere is an adopt or fork whose source is owned by a
 // different scope. Cross-scope transfer is not in this slice (§9).
 var ErrOwnedElsewhere = errors.New("config: environment is owned by another scope")
+
+// ForkFormatError is a fork refused because the new bundle would retain a
+// CSB3 envelope, which nothing may write before the deployment activates
+// the format (PQ secrets spec decision 12). Only names that pass
+// ValidVarName are ever kept, printed or logged: a stored name that fails
+// it (written by hand, or by a binary with looser rules) could carry a
+// line break or a terminal escape, so it is counted instead.
+type ForkFormatError struct {
+	Vars    []string // sorted names of retained CSB3 vars that pass ValidVarName; only these are ever printed
+	Invalid int      // retained CSB3 vars whose stored name fails ValidVarName; counted, never printed
+}
+
+// ForkFormatBadNames follows the list of names in a fork refusal when
+// some retained CSB3 vars have stored names that fail ValidVarName and at
+// least one passes. {count} is ForkFormatError.Invalid. When none passes,
+// the console words the whole refusal itself (fork.sealedformat.allbadnames).
+//
+// fork.sealedformat.badnames (approved by Paul, review
+// eqi3vvcitroy2gbx5rotjn7nee)
+const ForkFormatBadNames = "and {count} more whose stored names aren't valid variable names"
+
+// Names is the refusal's list: the valid names, comma-separated, then
+// ForkFormatBadNames when Invalid > 0. It is "" when no name is valid:
+// there is no list to name, and the caller uses its own sentence.
+func (e *ForkFormatError) Names() string {
+	if len(e.Vars) == 0 {
+		return ""
+	}
+	names := strings.Join(e.Vars, ", ")
+	if e.Invalid == 0 {
+		return names
+	}
+	return names + " " + strings.ReplaceAll(ForkFormatBadNames, "{count}", strconv.Itoa(e.Invalid))
+}
+
+func (e *ForkFormatError) Error() string {
+	const lead = "config: the fork would retain secrets sealed in a format this deployment does not accept yet (CSB3)"
+	if len(e.Vars) == 0 {
+		return fmt.Sprintf("%s: %d, none with a valid stored name", lead, e.Invalid)
+	}
+	return lead + ": " + e.Names()
+}
 
 // standaloneDefault is the default-bundle thunk an owned environment
 // resolves through: there is none. resolveExecDelivery and AwaitingRestart
@@ -245,6 +289,9 @@ func claimRawSetEnvironmentOwner(ctx context.Context, s release.Store, acct, app
 // open for one more environment of it, which the sunset sweep re-seals
 // with the rest.
 //
+// A CSB3 envelope is not copied: a fork that would retain one is refused
+// with *ForkFormatError before the destination exists (forkRefuseCSB3).
+//
 // from must exist (ErrEnvironmentMissing) and must not be owned by another
 // scope (ErrOwnedElsewhere; a source the same scope owns is fine, and so is
 // an unowned one). The write is create-only: a `to` that exists, or that
@@ -287,6 +334,9 @@ func claimRawForkEnvironment(ctx context.Context, s release.Store, acct, app, fr
 			dst.Vars[k] = v
 		}
 	}
+	if fe := forkRefuseCSB3(dst.Vars); fe != nil {
+		return fe
+	}
 	_, _, err = putManifestAt(ctx, s, EnvironmentKey(acct, app, to), app, dst, "")
 	if errors.Is(err, release.ErrCASConflict) {
 		return ErrEnvironmentExists
@@ -296,6 +346,34 @@ func claimRawForkEnvironment(ctx context.Context, s release.Store, acct, app, fr
 	}
 	touchLogged(ctx, s, acct, app)
 	return nil
+}
+
+// forkRefuseCSB3 is a fork's pre-activation rule (PQ secrets spec decision
+// 12): the new bundle may not retain a CSB3 envelope, because nothing
+// writes CSB3 before the deployment activates it. It reads the vars the
+// destination would get, after strip, so a stripped CSB3 var is no
+// obstacle; it runs inside the app mutation that read the source, before
+// the destination is written. Any var carrying a CSB3 envelope counts,
+// whatever its kind: the rule is about what gets written. CSB2 and v1 vars
+// pass, as before. Slice 2 replaces this with the destination placement's
+// write rule.
+func forkRefuseCSB3(vars map[string]Var) *ForkFormatError {
+	var fe ForkFormatError
+	for k, v := range vars {
+		if EnvelopeVersionOf(v.Envelope) != EnvelopeCSB3 {
+			continue
+		}
+		if ValidVarName(k) {
+			fe.Vars = append(fe.Vars, k)
+		} else {
+			fe.Invalid++
+		}
+	}
+	if len(fe.Vars) == 0 && fe.Invalid == 0 {
+		return nil
+	}
+	sort.Strings(fe.Vars)
+	return &fe
 }
 
 // SortedKeys is m's var names, sorted: what a caller that must report or

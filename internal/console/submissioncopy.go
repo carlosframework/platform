@@ -21,7 +21,7 @@ var submissionCopy = struct {
 }{
 	NotDeclared:       "No email is declared for this app. Declare and enable it first.",
 	NotEnabled:        "Email is not enabled for this app. Run carlos email enable --app %s first.",
-	PrefixNotSMTP:     "This app's mail variables use the prefix %s, which does not end in _SMTP, so the submit transport can't find its From address. Declare it again with a prefix ending in _SMTP.",
+	PrefixNotSMTP:     "This app's mail variables use the prefix %s, which does not end in _SMTP, so the submit transport can't find its From address. Run carlos email undeclare, then enable email again with a prefix ending in _SMTP.",
 	NoEventIngest:     "This deployment has no SES event destination, so mail sent through the platform's mailer couldn't be counted or capped. Submission needs event ingest.",
 	DomainNoConfigSet: "Sending domain %s has no configuration set in %s, so its mail couldn't be counted or capped. Submission needs one.",
 

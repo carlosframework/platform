@@ -8,7 +8,6 @@ package appconfig
 
 import (
 	"bytes"
-	"crypto/ecdh"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -363,7 +362,7 @@ type unitWork struct {
 // (spec §3.2 step 1): compare both first, write the pending marker before
 // any mutation, then the env file, then the drop-in. Returns ok as
 // unitWork.ok describes.
-func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, ops *UnitOps, plan stampedPlan) unitWork {
+func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing bool, keys Keys, envDir string, ops *UnitOps, plan stampedPlan) unitWork {
 	w := unitWork{host: rt.Host, rt: rt}
 	// The decider, again, at the write (invariant A): nothing is rendered
 	// for a route the declaration does not bind to this unit.
@@ -374,7 +373,7 @@ func prepareStamped(rt registry.Route, unit string, m *Manifest, defaultMissing 
 		plan.outcomes.refuse(rt.Host, say(rt.Host, "delivery blocked: not declared: %v", err))
 		return w
 	}
-	hr, refusal, _ := prepareHostSaying(rt, m, defaultMissing, priv, envDir)
+	hr, refusal, _ := prepareHostSaying(rt, m, defaultMissing, keys, envDir)
 	if hr == nil {
 		plan.outcomes.refuse(rt.Host, refusal)
 		return w

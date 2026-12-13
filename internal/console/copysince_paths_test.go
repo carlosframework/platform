@@ -25,6 +25,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/sourceguardtest"
 )
 
 const (
@@ -179,7 +180,7 @@ func derefType(t types.Type) types.Type {
 }
 
 func copyLoadConfig(root string, overlay map[string][]byte) *packages.Config {
-	return &packages.Config{Dir: root, Env: sgEnv(), Overlay: overlay,
+	return &packages.Config{Dir: root, Env: sourceguardtest.Env(), Overlay: overlay,
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax |
 			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}
 }

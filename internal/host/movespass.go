@@ -397,15 +397,15 @@ func armOffline(cfg *moveCfg, dataDir string, reg *registry.Registry, svc *activ
 		}
 	}
 	if raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY")); raw != "" {
-		if priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY"); err == nil {
-			cfg.ConfigPriv, cfg.ConfigPub = priv, priv.PublicKey()
+		if keys, err := loadKeysAt(raw, trimmedEnv(getenv)); err == nil {
+			cfg.ConfigKeys, cfg.ConfigPub = keys, keys.P256().PublicKey()
 			if cfg.SecretsKey == "" {
 				cfg.SecretsKey = raw
 			}
 		}
 	}
 	if cfg.RenderHeld == nil {
-		cfg.RenderHeld = heldRenderer(writes, cfg.ConfigPriv, dataDir, cfg.Box)
+		cfg.RenderHeld = heldRenderer(writes, cfg.ConfigKeys, dataDir, cfg.Box)
 	}
 	optDir := cfg.OptDir
 	cfg.LiveVersion = func(host string) (string, error) { return release.LiveVersion(optDir, host) }
@@ -485,14 +485,14 @@ var errHeldRenderUnpinned = errors.New("moves: the held render's inputs are not 
 // grants at configured only when it is the pinned one (or, for a return,
 // the recovery's). before still journals the rendered bytes' sha256 before
 // the selection writes them (carry (c)).
-func heldRenderer(writes hostwrite.Config, priv *ecdh.PrivateKey, dataDir, box string) func(ctx context.Context, s release.Store, rt registry.Route, op string, pin *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
+func heldRenderer(writes hostwrite.Config, keys appconfig.Keys, dataDir, box string) func(ctx context.Context, s release.Store, rt registry.Route, op string, pin *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
 	if !writes.Enabled {
 		return func(ctx context.Context, s release.Store, rt registry.Route, op string, _ *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
-			return appconfig.RenderHeldBefore(ctx, s, priv, dataDir, rt, op, box, before)
+			return appconfig.RenderHeldBefore(ctx, s, keys, dataDir, rt, op, box, before)
 		}
 	}
 	return func(ctx context.Context, s release.Store, rt registry.Route, op string, pin *provision.MoveInputs, before func(string) error) (appconfig.HeldRender, error) {
-		return appconfig.RenderHeldUnderBefore(ctx, s, priv, dataDir, rt, op, box, func(pre appconfig.HeldRender) (hostwrite.Work, error) {
+		return appconfig.RenderHeldUnderBefore(ctx, s, keys, dataDir, rt, op, box, func(pre appconfig.HeldRender) (hostwrite.Work, error) {
 			if pin != nil && (!sameBundle(pre.BundleETags, pin.BundleETags) || pre.OverlayETag != pin.OverlayETag) {
 				return nil, errHeldRenderUnpinned
 			}
@@ -536,10 +536,13 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		return lease.NewVersionedS3(ctx, map[string]string{bucket: region})
 	}
 	if raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY")); raw != "" {
-		if priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY"); err != nil {
+		if keys, err := loadKeysAt(raw, trimmedEnv(getenv)); err != nil {
 			log.Printf("agent: moves: CARLOS_SECRETS_KEY does not parse; Phase 1 rounds refuse: %v", err)
 		} else {
-			cfg.SecretsKey, cfg.SecretsPriv, cfg.SecretsPub = raw, priv, priv.PublicKey()
+			cfg.SecretsKey, cfg.SecretsKeys, cfg.SecretsPub = raw, keys, keys.P256().PublicKey()
+			if problem := keys.KEMProblem(); problem != nil {
+				log.Printf("agent: moves: %v", problem)
+			}
 		}
 	}
 	cfg.FilesDir = movesFilesDirFor(dataDir)
@@ -574,7 +577,7 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 	cfg.Guard = hostguard.Guard{DataDir: dataDir}
 	cfg.Local = park.Local{DataDir: dataDir, Box: cfg.Box}
 	cfg.OwnLease = hostbox.RenewingLeases{Region: hib.Region}.Acquire
-	cfg.RenderHeld = heldRenderer(writes, cfg.SecretsPriv, dataDir, cfg.Box)
+	cfg.RenderHeld = heldRenderer(writes, cfg.SecretsKeys, dataDir, cfg.Box)
 	cfg.RemoveVerifyEntry = func(ctx context.Context, s release.Store, h string) error {
 		return dbverify.RemoveHost(ctx, s, cfg.Box, h)
 	}
@@ -673,7 +676,7 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 	}
 	if eb != nil {
 		cfg.StrictNext = eb.NextSpawnStrict
-		cfg.ComposeHeldEnv = composeHeldEnv(cfg.SecretsPriv, cfg.Region, eb.Cache != nil)
+		cfg.ComposeHeldEnv = composeHeldEnv(cfg.SecretsKeys, cfg.Region, eb.Cache != nil)
 		if reg != nil {
 			cfg.LaunchEnv = func(host string) (map[string]string, map[string]bool, error) {
 				rt, err := reg.Get(host)
@@ -804,11 +807,13 @@ type moveCfg struct {
 	// target's lane.
 	Versioned func(ctx context.Context, bucket, region string) (lease.VersionedStore, error)
 	// SecretsKey is CARLOS_SECRETS_KEY (the launch report's HMAC key is
-	// derived from it); SecretsPub seals the archive and SecretsPriv opens
-	// it on the target.
+	// derived from it); SecretsPub seals the archive and SecretsKeys'
+	// P256 opens it on the target. SecretsKeys also renders the held
+	// config, so it opens every envelope version. Its P256 is nil without
+	// CARLOS_SECRETS_KEY.
 	SecretsKey  string
 	SecretsPub  *ecdh.PublicKey
-	SecretsPriv *ecdh.PrivateKey
+	SecretsKeys appconfig.Keys
 	// LaunchEnv is the source's composed launch environment and the names
 	// the instance's own layers supplied (ExecBackend.LaunchLayers over the
 	// host's row).
@@ -1050,10 +1055,12 @@ type moveCfg struct {
 	// LaunchLayers is the exec backend's composed launch environment for a
 	// row (activator.ExecBackend.LaunchLayers).
 	LaunchLayers func(rt registry.Route) (env map[string]string, instance map[string]bool, shadowed []string, err error)
-	// ConfigPriv and ConfigPub are the deployment's config keypair, parsed
-	// from CARLOS_SECRETS_KEY: ConfigPub seals the files archive, ConfigPriv
-	// opens it and renders the held config. Nil without the key.
-	ConfigPriv *ecdh.PrivateKey
+	// ConfigKeys and ConfigPub are the deployment's config keys, read from
+	// CARLOS_SECRETS_KEY (and CARLOS_SECRETS_KEM_KEY): ConfigPub seals the
+	// files archive, ConfigKeys' P256 opens it, and ConfigKeys renders the
+	// held config. ConfigKeys' P256 and ConfigPub are nil without
+	// CARLOS_SECRETS_KEY.
+	ConfigKeys appconfig.Keys
 	ConfigPub  *ecdh.PublicKey
 	// LiveVersion is the build a row's live link names on this box
 	// (release.LiveVersion over OptDir). ChannelVersion is the build the

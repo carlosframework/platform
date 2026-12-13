@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -127,7 +128,7 @@ func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
 	if env == "" {
 		t.Fatal("PASS has no envelope")
 	}
-	plain, err := appconfig.Open(priv, appconfig.Binding{Account: "bag", App: "harbourmail"}, env)
+	plain, err := appconfigtest.Open(t, priv, appconfig.Binding{Account: "bag", App: "harbourmail"}, env)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

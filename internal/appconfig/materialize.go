@@ -3,7 +3,6 @@
 package appconfig
 
 import (
-	"crypto/ecdh"
 	"fmt"
 	"sort"
 	"strings"
@@ -27,31 +26,33 @@ func ValidVarValue(val string) error {
 	return nil
 }
 
-// RenderEnv decrypts m's secret entries with priv, as the config of bind (the
-// route's account and app — see Binding), and renders the whole
-// manifest as EnvironmentFile-shaped `KEY=value\n` lines, keys sorted so
-// the output is deterministic and diffable against what's already on
-// disk. priv may be nil iff m has no "secret" entries (callers that know
-// they're only rendering plain env vars, e.g. a future env-only path,
-// don't need a key in hand).
-func RenderEnv(m *Manifest, priv *ecdh.PrivateKey, bind Binding) ([]byte, error) {
-	keys := make([]string, 0, len(m.Vars))
+// RenderEnv decrypts m's secret entries with keys (OpenKeys: each envelope
+// with the key its version needs), as the config of bind (the route's
+// account and app — see Binding), and renders the whole manifest as
+// EnvironmentFile-shaped `KEY=value\n` lines, keys sorted so the output is
+// deterministic and diffable against what's already on disk. keys may be
+// the zero Keys iff m has no "secret" entries (callers that know they're
+// only rendering plain env vars, e.g. a future env-only path, don't need a
+// key in hand). A secret whose version's key is not held fails with that
+// version's error (ErrNoSecretsKey, ErrNoKEMKey), naming the var.
+func RenderEnv(m *Manifest, keys Keys, bind Binding) ([]byte, error) {
+	names := make([]string, 0, len(m.Vars))
 	for k := range m.Vars {
-		keys = append(keys, k)
+		names = append(names, k)
 	}
-	sort.Strings(keys)
+	sort.Strings(names)
 	var b strings.Builder
-	for _, k := range keys {
+	for _, k := range names {
 		v := m.Vars[k]
 		var val string
 		switch v.Kind {
 		case "env":
 			val = v.Value
 		case "secret":
-			if priv == nil {
+			if keys.None() {
 				return nil, fmt.Errorf("var %s: secret entry but no decryption key was supplied", k)
 			}
-			plain, err := Open(priv, bind, v.Envelope)
+			plain, err := OpenKeys(keys, bind, v.Envelope, v.SealedTo)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt %s: %w", k, err)
 			}

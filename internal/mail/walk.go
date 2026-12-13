@@ -652,21 +652,53 @@ func claimUnserializedDeclare(ctx context.Context, s release.Store, acct, app, e
 	if rec == nil {
 		rec = &Record{}
 	}
-	// The env prefix is LOCKED once delivery has happened: moving it would
-	// leave the old variables standing in every instance's config, and the
-	// app would keep reading the stale pair.
-	// A switched app counts as delivered too (review P3): its bundles hold
-	// <stem>_MAIL_FROM, named from this prefix, even once the app-level
-	// user is reaped and Provisioned is gone.
-	if rec.Declared != nil && (rec.Provisioned != nil || rec.switched()) && rec.Declared.EnvPrefix != envPrefix {
-		return nil, fmt.Errorf("mail: env prefix is %q and cannot move after delivery",
+	// The env prefix is LOCKED once delivery may have happened: moving it
+	// would leave the old variables standing in every instance's config, and
+	// the app would keep reading the stale pair.
+	locked, err := PrefixLocked(ctx, s, acct, app, rec)
+	if err != nil {
+		return nil, err
+	}
+	if locked && rec.Declared.EnvPrefix != envPrefix {
+		return nil, fmt.Errorf("mail: env prefix is %q and cannot move after delivery; Undeclare first",
 			rec.Declared.EnvPrefix)
+	}
+	// A prefix email submission could never use is refused while choosing
+	// another costs nothing (#1895): once delivered under, only Undeclare
+	// gets out of it. An app already delivered under one keeps it.
+	if _, err := MailFromName(envPrefix); err != nil && !rec.PrefixDelivered() {
+		return nil, err
 	}
 	rec.Declared = &Declared{EnvPrefix: envPrefix, From: from, At: now, By: actor}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
 		return nil, err
 	}
 	return rec, nil
+}
+
+// PrefixDelivered reports whether the record itself says variables were
+// delivered under the declared prefix: Enable finished, or the app is
+// switched (review P3: its bundles hold <stem>_MAIL_FROM, named from this
+// prefix, even once the app-level user is reaped and Provisioned is gone).
+func (r *Record) PrefixDelivered() bool {
+	return r != nil && r.Declared != nil && (r.Provisioned != nil || r.switched())
+}
+
+// PrefixLocked reports whether variables MAY stand under the declared
+// prefix, so that moving it could leave some no later walk knows to take
+// out. Enable writes the bundle before the record, so a first enable that
+// failed between the two delivered without recording it. What it always did
+// first is claim the app's user name in the caller index, which nothing but
+// undeclare and a purge gives back, so the claim alone locks. The bundle is
+// not asked: its owner can edit it. Undeclare is the way out.
+func PrefixLocked(ctx context.Context, s release.Store, acct, app string, rec *Record) (bool, error) {
+	if rec == nil || rec.Declared == nil {
+		return false, nil
+	}
+	if rec.PrefixDelivered() {
+		return true, nil
+	}
+	return callerIsApp(ctx, s, UserName(acct, app), acct, app)
 }
 
 // grantedDomains is every domain in the account whose record names this app
@@ -793,6 +825,12 @@ func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner
 	}
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
+	}
+	// Declare refuses a prefix submission could never use; a declaration
+	// from before it did is refused here (#1895), unless the record says it
+	// was delivered under and this call repairs it.
+	if _, err := MailFromName(rec.Declared.EnvPrefix); err != nil && !rec.PrefixDelivered() {
+		return nil, err
 	}
 	// A switched app (decision 10) is delivered nothing. Once its app-level
 	// user is reaped there is nothing to refresh either, and no provisioner

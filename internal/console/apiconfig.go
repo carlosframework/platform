@@ -53,10 +53,14 @@ const configStoreTimeout = 15 * time.Second
 // 8KiB, because sealed envelopes make config writes legitimately larger than
 // every other CLI JSON body: an envelope runs ~4/3 the size of the plaintext
 // it seals, so one long base64 credential can pass 8KiB alone, and a bulk
-// import of a few dozen is routine. 256KiB keeps three orders of magnitude
-// of headroom over that while staying nothing like an upload — the ship door
-// (256MiB) is where real bytes belong.
-const configPutMaxBytes = 256 << 10
+// import of a few dozen is routine. 1MiB because a CSB3 envelope (HPKE,
+// post-quantum) is about 2.3KB in base64 against about 140 bytes for the
+// old one, so 256KiB would refuse a bulk edit that used to fit; 1MiB holds
+// about 450 CSB3 secrets in one atomic write (spec decision 15) while
+// staying nothing like an upload — the ship door (256MiB) is where real
+// bytes belong. The settings form (envform.go) and the team scope step
+// (teamScopeBodyMax) take the same cap from here.
+const configPutMaxBytes = 1 << 20
 
 // configWriteAllowed is the write budget both MUTATING doors pass, via
 // allowWrite (svcprincipal.go), the same picker every other write door here

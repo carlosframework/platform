@@ -3,12 +3,14 @@ package maintenance
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
+	"encoding/base64"
+	"errors"
 	"os"
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/secretseal"
 )
 
 func resultPipe(t *testing.T) (*os.File, *os.File) {
@@ -144,17 +146,53 @@ func TestCaptureResultRefusesUnboundedOrNonpipeInput(t *testing.T) {
 	}
 }
 
-func TestResultEnvelopePurposeAndLimits(t *testing.T) {
-	key, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+func resultBinding(t *testing.T) (*secretseal.PrivateKey, Binding) {
+	t.Helper()
+	key := newKey(t)
 	fingerprint, err := RecipientFingerprint(key.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding := Binding{Version: 1, Direction: DirectionResult, Account: "account", App: "home", Host: "test.example", RequestID: "request", AttemptID: "attempt", Recipient: fingerprint}
-	for _, n := range []int{0, 1, MaxResultBytes} {
+	return key, Binding{Version: 2, Direction: DirectionResult, Account: "account", App: "home", Host: "test.example", RequestID: "request", AttemptID: "attempt", Recipient: fingerprint}
+}
+
+// TestResultAtAndOverLimit checks the result limit through SealResult and
+// OpenResult, with the overhead OpenResult's encoded ceiling and Open's
+// length rule share.
+func TestResultAtAndOverLimit(t *testing.T) {
+	if envelopeOverhead != 4+1665+16 {
+		t.Fatalf("envelopeOverhead = %d, want 4+1665+16", envelopeOverhead)
+	}
+	key, binding := resultBinding(t)
+	body := bytes.Repeat([]byte{'r'}, MaxResultBytes)
+	sealed, err := SealResult(key.PublicKey(), binding, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := base64.StdEncoding.EncodedLen(envelopeOverhead + MaxResultBytes); len(sealed) != want {
+		t.Fatalf("a maximal result seals to %d characters, want the ceiling %d", len(sealed), want)
+	}
+	got, err := OpenResult(key, binding, sealed)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("a result of exactly MaxResultBytes did not round trip: %v", err)
+	}
+	tooLarge := bytes.Repeat([]byte{'r'}, MaxResultBytes+1)
+	if s, err := SealResult(key.PublicKey(), binding, tooLarge); !errors.Is(err, ErrResult) || s != "" {
+		t.Fatal("SealResult accepted MaxResultBytes+1")
+	}
+	// The generic sealer accepts this size; OpenResult must not.
+	sealed, err = Seal(key.PublicKey(), binding, tooLarge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := OpenResult(key, binding, sealed); b != nil || !errors.Is(err, ErrResult) {
+		t.Fatal("OpenResult accepted MaxResultBytes+1")
+	}
+}
+
+func TestResultEnvelopePurposeAndLimits(t *testing.T) {
+	key, binding := resultBinding(t)
+	for _, n := range []int{0, 1} {
 		body := bytes.Repeat([]byte{'r'}, n)
 		sealed, err := SealResult(key.PublicKey(), binding, body)
 		if err != nil {
@@ -165,30 +203,17 @@ func TestResultEnvelopePurposeAndLimits(t *testing.T) {
 			t.Fatalf("result roundtrip size%d: %v", n, err)
 		}
 	}
-	tooLarge := bytes.Repeat([]byte{'r'}, MaxResultBytes+1)
-	if _, err := SealResult(key.PublicKey(), binding, tooLarge); err != ErrResult {
-		t.Fatal("oversized seal accepted")
-	}
-	// Generic crypto accepts this size. Base64's rounding also fits the result
-	// encoded-length bound, so the separate decoded-length check must reject it.
-	sealed, err := Seal(key.PublicKey(), binding, tooLarge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b, err := OpenResult(key, binding, sealed); b != nil || err != ErrResult {
-		t.Fatal("oversized decoded result accepted")
-	}
 	for _, direction := range []Direction{DirectionInput, DirectionEnvironment} {
 		wrong := binding
 		wrong.Direction = direction
-		if _, err := SealResult(key.PublicKey(), wrong, []byte("ok")); err != ErrResult {
+		if _, err := SealResult(key.PublicKey(), wrong, []byte("ok")); !errors.Is(err, ErrResult) {
 			t.Fatal("wrong seal purpose accepted")
 		}
 		sealed, err := Seal(key.PublicKey(), wrong, []byte("ok"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if b, err := OpenResult(key, wrong, sealed); b != nil || err != ErrResult {
+		if b, err := OpenResult(key, wrong, sealed); b != nil || !errors.Is(err, ErrResult) {
 			t.Fatal("wrong open purpose accepted")
 		}
 	}

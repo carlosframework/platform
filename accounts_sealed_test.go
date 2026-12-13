@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/secretseal"
 )
 
 // sealerFor seals test secrets as v2 envelopes bound to acct/app.
@@ -78,6 +79,19 @@ func TestMigrateRefusesBoundSecretsBeforeAnyWrite(t *testing.T) {
 	ctx := context.Background()
 	inner := release.NewDirStore(t.TempDir())
 	sealedWorld(t, inner)
+	// A CSB3 secret carries its binding as CSB2 does (spec decision 12), so
+	// the preflight refuses it too, beside STRIPE_KEY.
+	kem, err := secretseal.NewPrivateKey(bytes.Repeat([]byte{0x22}, secretseal.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pq, err := secretseal.Seal(kem.PublicKey(), secretseal.Binding{Account: release.OpsAccount, App: "demo"}, []byte("pq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appconfig.SetSecret(ctx, inner, release.OpsAccount, "demo", map[string]appconfig.Var{"PQ_TOKEN": {Kind: "secret", Envelope: pq}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := inner.Put(ctx, "apps/"+release.OpsAccount+"/demo/channels/stable.json", []byte(`{"v":1}`), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +105,7 @@ func TestMigrateRefusesBoundSecretsBeforeAnyWrite(t *testing.T) {
 		"demo holds secrets that open only for the account and app they",
 		"copies under cac would not open there",
 		"Nothing was copied",
-		"default config (STRIPE_KEY): carlos secrets unset --account bab --app demo STRIPE_KEY",
+		"default config (PQ_TOKEN STRIPE_KEY): carlos secrets unset --account bab --app demo PQ_TOKEN STRIPE_KEY",
 		"environment staging (SMTP_PASS): carlos secrets unset --account bab --app demo --environment staging SMTP_PASS",
 		"instance a.demo.example.com (NODE_TOKEN): no carlos command sets or removes an instance's own secrets, so an operator must remove them by hand from apps/bab/demo/instances-config/a.demo.example.com.json and restore them under cac after the migration",
 	} {
@@ -105,7 +119,7 @@ func TestMigrateRefusesBoundSecretsBeforeAnyWrite(t *testing.T) {
 
 	// Without bound secrets the plan passes: plain vars, and a v1 envelope
 	// (which opens under any account) travel as before.
-	if _, err := appconfig.Unset(ctx, inner, release.OpsAccount, "demo", []string{"STRIPE_KEY"}); err != nil {
+	if _, err := appconfig.Unset(ctx, inner, release.OpsAccount, "demo", []string{"PQ_TOKEN", "STRIPE_KEY"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range []string{appconfig.EnvironmentKey(release.OpsAccount, "demo", "staging"), appconfig.InstanceConfigKey(release.OpsAccount, "demo", "a.demo.example.com")} {

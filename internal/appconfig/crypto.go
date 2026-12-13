@@ -1,9 +1,17 @@
 // Envelope format and key handling for per-app secrets: ECDH-P256 ephemeral
 // -> HKDF-SHA256 -> AES-256-GCM, base64-encoded for storage in a Manifest
-// Var's Envelope field. Two wire shapes, told apart by their first bytes:
+// Var's Envelope field. Three wire shapes, told apart by their first bytes
+// (EnvelopeVersionOf):
 //
 //	v1 (unbound): ephPub(65) || nonce(12) || ciphertext
 //	v2 (bound):   "CSB2" || ephPub(65) || nonce(12) || ciphertext
+//	v3 (bound):   "CSB3" || enc(1665) || ciphertext
+//
+// v3 is the post-quantum envelope (HPKE MLKEM1024-P384, sealed to
+// CARLOS_SECRETS_KEM_KEY's public half); its codec is internal/secretseal,
+// and OpenKeys picks the key each version needs. Each version is opened
+// only as itself: a recognised prefix that fails is never retried as
+// another version. The rest of this comment is about v1 and v2.
 //
 // v2 authenticates the (account, app) it was sealed for as GCM associated
 // data, so a box opens it only while rendering that app's config — see
@@ -39,6 +47,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/secretseal"
 )
 
 // randReader is a var so tests can inject determinism for golden vectors.
@@ -203,27 +212,121 @@ func sealWith(eph *ecdh.PrivateKey, nonce []byte, pub *ecdh.PublicKey, prefix, i
 	return base64.StdEncoding.EncodeToString(out), nil
 }
 
-// splitVersion reports whether raw is a v2 envelope and returns it with the
-// prefix removed.
-func splitVersion(raw []byte) (bool, []byte) {
-	if len(raw) >= len(boundPrefix) && string(raw[:len(boundPrefix)]) == boundPrefix {
-		return true, raw[len(boundPrefix):]
+// EnvelopeVersion is an envelope's wire version, read without any key.
+type EnvelopeVersion int
+
+const (
+	EnvelopeInvalid EnvelopeVersion = iota // not base64
+	EnvelopeV1
+	EnvelopeCSB2
+	EnvelopeCSB3
+	EnvelopeUnknown   // starts "CSB" with a version this binary does not know
+	EnvelopeMalformed // ClassifyEnvelope only: a recognised version that fails its structure check
+)
+
+func (v EnvelopeVersion) String() string {
+	switch v {
+	case EnvelopeInvalid:
+		return "invalid"
+	case EnvelopeV1:
+		return "v1"
+	case EnvelopeCSB2:
+		return "CSB2"
+	case EnvelopeCSB3:
+		return "CSB3"
+	case EnvelopeUnknown:
+		return "unknown"
+	case EnvelopeMalformed:
+		return "malformed"
 	}
-	return false, raw
+	return fmt.Sprintf("EnvelopeVersion(%d)", int(v))
 }
 
-// EnvelopeBound reports whether envelopeB64 is a v2 (bound) envelope, read
-// off its prefix without any key. Bad base64 reads as false. The console's
-// config door uses it to refuse a v1 envelope for an app on a fleet, whose
-// envelopes are always v2; the config store refuses one anywhere it is not
-// already stored (checkUnboundSets).
-func EnvelopeBound(envelopeB64 string) bool {
+// versionPrefix is what every versioned envelope starts with. A v1
+// envelope starts with an uncompressed point's 0x04, so it never does.
+const versionPrefix = "CSB"
+
+// errUnknownEnvelopeVersion is OpenKeys' terminal refusal of a "CSB"
+// envelope whose version this binary does not read.
+var errUnknownEnvelopeVersion = errors.New("envelope: unknown envelope version")
+
+// EnvelopeVersionOf reads envelopeB64's version off its prefix alone: what
+// OpenKeys dispatches on. It says nothing about whether the rest is well
+// formed (ClassifyEnvelope does).
+func EnvelopeVersionOf(envelopeB64 string) EnvelopeVersion {
 	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
 	if err != nil {
-		return false
+		return EnvelopeInvalid
 	}
-	bound, _ := splitVersion(raw)
-	return bound
+	return versionOf(raw)
+}
+
+// versionOf is EnvelopeVersionOf on decoded bytes: the exact prefix.
+func versionOf(raw []byte) EnvelopeVersion {
+	s := string(raw[:min(len(raw), len(boundPrefix))])
+	switch {
+	case s == boundPrefix:
+		return EnvelopeCSB2
+	case s == secretseal.Prefix:
+		return EnvelopeCSB3
+	case strings.HasPrefix(s, versionPrefix):
+		return EnvelopeUnknown
+	}
+	return EnvelopeV1
+}
+
+// prefixLen is how many bytes of version prefix v's envelopes carry.
+func prefixLen(v EnvelopeVersion) int {
+	switch v {
+	case EnvelopeCSB2:
+		return len(boundPrefix)
+	case EnvelopeCSB3:
+		return len(secretseal.Prefix)
+	}
+	return 0
+}
+
+// ClassifyEnvelope is EnvelopeVersionOf followed by that version's
+// structure check, for counting what a bucket holds: a v1 or CSB2 envelope
+// needs its length and a valid ephemeral point, a CSB3 one passes
+// secretseal.Check. An envelope that seals an empty value is still well
+// formed and counts as its version; only the write door refuses it
+// (CheckEnvelope). A recognised version that fails is EnvelopeMalformed.
+// Readers never use this: they dispatch on EnvelopeVersionOf, and a
+// malformed envelope fails there on its own.
+func ClassifyEnvelope(envelopeB64 string) EnvelopeVersion {
+	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
+	if err != nil {
+		return EnvelopeInvalid
+	}
+	switch v := versionOf(raw); v {
+	case EnvelopeV1, EnvelopeCSB2:
+		if checkP256Structure(raw[prefixLen(v):]) != nil {
+			return EnvelopeMalformed
+		}
+		return v
+	case EnvelopeCSB3:
+		if err := secretseal.Check(raw); err != nil && !errors.Is(err, secretseal.ErrEmptyValue) {
+			return EnvelopeMalformed
+		}
+		return v
+	default:
+		return v
+	}
+}
+
+// EnvelopeBound reports whether envelopeB64 carries a binding, CSB2 or
+// CSB3, read off its prefix without any key. Bad base64 reads as false. The
+// console's config door uses it to refuse a v1 envelope for an app on a
+// fleet, whose envelopes are always bound; the config store refuses one
+// anywhere it is not already stored (checkUnboundSets); and accounts
+// migrate refuses to copy a bound secret to another account.
+func EnvelopeBound(envelopeB64 string) bool {
+	switch EnvelopeVersionOf(envelopeB64) {
+	case EnvelopeCSB2, EnvelopeCSB3:
+		return true
+	}
+	return false
 }
 
 // UnboundEnvelopeError is the config store's refusal of a v1 envelope that is
@@ -237,23 +340,130 @@ func (e *UnboundEnvelopeError) Error() string {
 	return fmt.Sprintf("config: var %s: sealed in the old unbound format, which is accepted only where it is already stored; seal it again", e.Var)
 }
 
-// envelopeUnbound reports whether Open would read envelopeB64 as a v1
-// envelope: it decodes, with the same decoder Open uses, and carries no v2
-// prefix. Anything that does not decode Open refuses outright, so it opens
-// nowhere and is not this question.
+// envelopeUnbound reports whether OpenKeys would read envelopeB64 as a v1
+// envelope: it decodes, with the same decoder OpenKeys uses, and carries no
+// version prefix. Anything that does not decode, or names a version this
+// binary does not know, OpenKeys refuses outright, so it opens nowhere and
+// is not this question.
 func envelopeUnbound(envelopeB64 string) bool {
-	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
-	if err != nil {
-		return false
-	}
-	bound, _ := splitVersion(raw)
-	return !bound
+	return EnvelopeVersionOf(envelopeB64) == EnvelopeV1
 }
 
-// Open decrypts an envelope with priv, for the config named by b. A v2
-// envelope opens only if it was sealed for b. A v1 envelope opens regardless
-// of b: those were written before the binding existed and are most of every
-// production bucket today.
+// User-facing text of the opener's refusals, one place each. The comment
+// on each is its id in the copy review (approved by Paul, review
+// eqi3vvcitroy2gbx5rotjn7nee).
+const (
+	// err.nokemkey
+	noKEMKeyText = "envelope: sealed with the post-quantum key (CSB3), and no CARLOS_SECRETS_KEM_KEY is set here"
+	// err.nosecretskey
+	noSecretsKeyText = "envelope: sealed with the P-256 key, and no CARLOS_SECRETS_KEY is set here"
+	// err.recipient.mismatch
+	recipientMismatchFormat = "envelope: sealed to %s, but the key here is %s"
+	// err.recipient.malformed
+	recipientMalformedText = "envelope: claims a recipient that isn't a key fingerprint"
+)
+
+var (
+	// ErrNoKEMKey: a CSB3 envelope reached a process with no usable KEM
+	// key. When CARLOS_SECRETS_KEM_KEY was set but did not parse, the
+	// error is a *kemKeyError: it reads as Keys.KEMProblem, not as this
+	// text (which would say the variable is not set), and still matches
+	// ErrNoKEMKey under errors.Is.
+	ErrNoKEMKey = errors.New(noKEMKeyText)
+	// ErrNoSecretsKey: a v1 or CSB2 envelope reached a process with no
+	// CARLOS_SECRETS_KEY.
+	ErrNoSecretsKey = errors.New(noSecretsKeyText)
+)
+
+// RecipientMismatchError: a CSB3 var's sealed_to names a key other than
+// the one held here, reported before opening (spec decision 3). Claimed is
+// "" when the claim is not a well-formed fingerprint, so a malformed claim
+// is never echoed.
+type RecipientMismatchError struct{ Claimed, Held string }
+
+func (e *RecipientMismatchError) Error() string {
+	if e.Claimed == "" {
+		return recipientMalformedText
+	}
+	return fmt.Sprintf(recipientMismatchFormat, e.Claimed, e.Held)
+}
+
+// kemKeyError is a CSB3 envelope met with a CARLOS_SECRETS_KEM_KEY that is
+// set but did not parse. It reads as the parse diagnostic (Keys.KEMProblem)
+// alone, so the message never says the variable is unset, and it unwraps
+// to both ErrNoKEMKey and the diagnostic.
+type kemKeyError struct{ problem error }
+
+func (e *kemKeyError) Error() string   { return e.problem.Error() }
+func (e *kemKeyError) Unwrap() []error { return []error{ErrNoKEMKey, e.problem} }
+
+// OpenKeys is the production opener: it decrypts envelopeB64 for the config
+// named by b with whichever of k's keys the envelope's version needs.
+// claim is the var's sealed_to, "" when the caller has none.
+//
+// It dispatches on the exact prefix (EnvelopeVersionOf) and never falls
+// through: a recognised version that fails its length check or AEAD is a
+// terminal error (spec decision 2). Then it checks that version's key, then
+// the claim, then opens.
+//
+//   - v1 and CSB2 need CARLOS_SECRETS_KEY and open as they always have
+//     (openP256). The claim is not compared for them.
+//   - CSB3 needs CARLOS_SECRETS_KEM_KEY. A claim that names another key is
+//     a *RecipientMismatchError before any decryption. An empty claim is
+//     never a mismatch.
+func OpenKeys(k Keys, b Binding, envelopeB64, claim string) ([]byte, error) {
+	raw, err := decodeEnvelope(envelopeB64)
+	if err != nil {
+		return nil, err
+	}
+	switch v := versionOf(raw); v {
+	case EnvelopeV1, EnvelopeCSB2:
+		if k.p256 == nil {
+			return nil, ErrNoSecretsKey
+		}
+		return openP256(k.p256, b, raw[prefixLen(v):], v == EnvelopeCSB2)
+	case EnvelopeCSB3:
+		if _, err := b.aad(); err != nil {
+			return nil, err
+		}
+		if k.kem == nil {
+			if k.kemErr != nil {
+				return nil, &kemKeyError{problem: k.kemErr}
+			}
+			return nil, ErrNoKEMKey
+		}
+		if held := k.kem.PublicKey().Fingerprint(); claim != "" && claim != held {
+			e := &RecipientMismatchError{Held: held}
+			if secretseal.ValidFingerprint(claim) {
+				e.Claimed = claim
+			}
+			return nil, e
+		}
+		plain, err := secretseal.Open(k.kem, secretseal.Binding{Account: b.Account, App: b.App}, raw)
+		if err != nil {
+			return nil, fmt.Errorf("envelope: %w", err)
+		}
+		return plain, nil
+	default:
+		return nil, errUnknownEnvelopeVersion
+	}
+}
+
+// decodeEnvelope is the base64 decoder every opener uses, with the opener's
+// long-standing error.
+func decodeEnvelope(envelopeB64 string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
+	if err != nil {
+		return nil, fmt.Errorf("envelope: invalid base64: %w", err)
+	}
+	return raw, nil
+}
+
+// openP256 opens a v1 (bound false) or CSB2 (bound true) envelope's body,
+// raw with any version prefix already removed, with priv. Only OpenKeys
+// calls it (TestBoxOpenersUseLoadedKeys). A CSB2 body opens only for b. A
+// v1 body opens regardless of b: those were written before the binding
+// existed and are most of every production bucket today.
 //
 // That v1 path is the residual the binding cannot close by itself: a v1
 // envelope carries nothing that says whose it is. So the write side holds
@@ -266,12 +476,8 @@ func envelopeUnbound(envelopeB64 string) bool {
 // they sit in, and a writer with direct bucket access, who is past every
 // door. Sunset: re-seal those as v2, then refuse v1 here
 // (docs/superpowers/notes/2026-11-29-secret-envelope-v1-sunset.md).
-func Open(priv *ecdh.PrivateKey, b Binding, envelopeB64 string) ([]byte, error) {
-	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
-	if err != nil {
-		return nil, fmt.Errorf("envelope: invalid base64: %w", err)
-	}
-	bound, raw := splitVersion(raw)
+func openP256(priv *ecdh.PrivateKey, b Binding, raw []byte, bound bool) ([]byte, error) {
+	var err error
 	info, aad := hkdfInfo, []byte(nil)
 	if bound {
 		info = boundInfo
@@ -314,9 +520,12 @@ func Open(priv *ecdh.PrivateKey, b Binding, envelopeB64 string) ([]byte, error) 
 // every host, and out of sight of whoever pasted it.
 //
 // It cannot prove decryptability: only the box holding CARLOS_SECRETS_KEY
-// can do that, and by design the console never holds it. What it proves is
-// the shape Open would not reject outright — the cheap half of Open's own
-// preamble, minus the ECDH. Errors name the defect and NEVER echo the
+// (or, for CSB3, CARLOS_SECRETS_KEM_KEY) can do that, and by design the
+// console never holds either. What it proves is the shape OpenKeys would
+// not reject outright — the cheap half of its preamble, minus the key
+// agreement. It dispatches on the version as OpenKeys does: v1 and CSB2
+// are checked here, CSB3 by secretseal.Check, and a version this console
+// does not know is refused. Errors name the defect and NEVER echo the
 // envelope: it is someone's ciphertext, and this function's callers put its
 // error text into HTTP responses and logs.
 func CheckEnvelope(envelopeB64 string) error {
@@ -324,18 +533,55 @@ func CheckEnvelope(envelopeB64 string) error {
 	if err != nil {
 		return errors.New("envelope is not valid base64")
 	}
-	// Both versions carry the same body after v2's prefix, so the checks
-	// below read the body; the binding itself only a box can verify.
-	_, raw = splitVersion(raw)
-	// 16: the GCM tag, which is present even for empty plaintext — so this
-	// is the length of the shortest envelope Seal can produce, not an
-	// arbitrary floor.
-	const minLen = ephLen + nonceLen + 16
-	if len(raw) < minLen {
-		return fmt.Errorf("envelope too short (%d bytes, want at least %d)", len(raw), minLen)
+	switch v := versionOf(raw); v {
+	case EnvelopeV1, EnvelopeCSB2:
+		// Both carry the same body after CSB2's prefix, so the checks read
+		// the body; the binding itself only a box can verify.
+		return checkP256Envelope(raw[prefixLen(v):])
+	case EnvelopeCSB3:
+		switch err := secretseal.Check(raw); {
+		case err == nil:
+			return nil
+		case errors.Is(err, secretseal.ErrEmptyValue):
+			return errors.New(emptyValueRefusal)
+		case errors.Is(err, secretseal.ErrShort):
+			return fmt.Errorf("envelope too short (%d bytes, want at least %d)", len(raw), secretseal.MinLen)
+		case errors.Is(err, secretseal.ErrNoEncapsulatedKey):
+			return errors.New("envelope has no valid encapsulated key")
+		default:
+			return fmt.Errorf("envelope: %w", err)
+		}
+	default:
+		return errors.New("envelope has a version this console does not know")
+	}
+}
+
+// p256MinLen is the shortest v1 or CSB2 body: 16 is the GCM tag, which is
+// present even for empty plaintext — so this is the length of the shortest
+// envelope Seal can produce, not an arbitrary floor.
+const p256MinLen = ephLen + nonceLen + 16
+
+// checkP256Structure is the structural half of CheckEnvelope for a v1 or
+// CSB2 body (version prefix removed): room for a nonce and a tag, and a
+// valid ephemeral point. ClassifyEnvelope uses it alone.
+func checkP256Structure(raw []byte) error {
+	if len(raw) < p256MinLen {
+		return fmt.Errorf("envelope too short (%d bytes, want at least %d)", len(raw), p256MinLen)
 	}
 	if _, err := ecdh.P256().NewPublicKey(raw[:ephLen]); err != nil {
 		return errors.New("envelope has no valid ephemeral key")
+	}
+	return nil
+}
+
+// emptyValueRefusal is CheckEnvelope's refusal of an envelope that seals an
+// empty value, the same sentence for every version.
+const emptyValueRefusal = "envelope seals an empty value. To remove a secret use `carlos secrets unset`. For a deliberately empty value use `carlos env set`"
+
+// checkP256Envelope is CheckEnvelope for a v1 or CSB2 body.
+func checkP256Envelope(raw []byte) error {
+	if err := checkP256Structure(raw); err != nil {
+		return err
 	}
 	// LAST, and deliberately after the structural checks: this one is about
 	// the VALUE inside a well-formed envelope, where every check above is
@@ -365,8 +611,8 @@ func CheckEnvelope(envelopeB64 string) error {
 	// A caller who genuinely wants an empty value wants an env var, not a
 	// secret: `carlos env set KEY=` stores one, and it is not sealed
 	// because there is nothing in it to protect.
-	if len(raw) == minLen {
-		return errors.New("envelope seals an empty value. To remove a secret use `carlos secrets unset`. For a deliberately empty value use `carlos env set`")
+	if len(raw) == p256MinLen {
+		return errors.New(emptyValueRefusal)
 	}
 	return nil
 }

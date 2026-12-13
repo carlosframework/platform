@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/packages"
+
+	"github.com/carlosframework/platform/internal/sourceguardtest"
 )
 
 // Pin every production entry to the record creators, including function
@@ -82,7 +84,7 @@ func TestEveryInstanceRecordCreatorIsUnderTheAccountLock(t *testing.T) {
 	}
 	root := sgRoot(t)
 	fixture := filepath.Join(root, "internal", "console", "zz_record_creators_fixture.go")
-	cfg := &packages.Config{Dir: root, Env: sgEnv(),
+	cfg := &packages.Config{Dir: root, Env: sourceguardtest.Env(),
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax |
 			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports,
 		Overlay: map[string][]byte{fixture: []byte(`package console

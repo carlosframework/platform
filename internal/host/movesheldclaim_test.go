@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
@@ -240,7 +241,7 @@ func TestConfiguredRendersUnderTheHeldConfigSelection(t *testing.T) {
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
 		var log []string
 		sel := &heldSelections{log: &log}
-		render := heldRenderer(claimWrites(sel), k.priv, k.dd, "uk-box")
+		render := heldRenderer(claimWrites(sel), appconfigtest.Keys(t, k.priv, nil), k.dd, "uk-box")
 		path := appconfig.ConfigEnvPath(k.dd, k.rt)
 		var told string
 		hr, err := render(ctx, k.s, k.rt, p1ID, k.pin, func(sha string) error {
@@ -290,7 +291,7 @@ func TestConfiguredRendersUnderTheHeldConfigSelection(t *testing.T) {
 		}
 		sel := &heldSelections{}
 		journalled := false
-		_, err := heldRenderer(claimWrites(sel), k.priv, k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { journalled = true; return nil })
+		_, err := heldRenderer(claimWrites(sel), appconfigtest.Keys(t, k.priv, nil), k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { journalled = true; return nil })
 		if !errors.Is(err, errHeldRenderUnpinned) {
 			t.Fatalf("a changed configuration: %v, want errHeldRenderUnpinned", err)
 		}
@@ -306,7 +307,7 @@ func TestConfiguredRendersUnderTheHeldConfigSelection(t *testing.T) {
 		k := newHeldConfigKit(t)
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
 		sel := &heldSelections{refuse: hostwrite.ErrUnavailable}
-		if _, err := heldRenderer(claimWrites(sel), k.priv, k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { return nil }); !errors.Is(err, hostwrite.ErrUnavailable) {
+		if _, err := heldRenderer(claimWrites(sel), appconfigtest.Keys(t, k.priv, nil), k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { return nil }); !errors.Is(err, hostwrite.ErrUnavailable) {
 			t.Fatalf("a refused selection: %v", err)
 		}
 		if _, err := os.Stat(appconfig.ConfigEnvPath(k.dd, k.rt)); !os.IsNotExist(err) {
@@ -316,12 +317,12 @@ func TestConfiguredRendersUnderTheHeldConfigSelection(t *testing.T) {
 
 	t.Run("claim off", func(t *testing.T) {
 		k := newHeldConfigKit(t)
-		hr, err := heldRenderer(hostwrite.Config{}, k.priv, k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { return nil })
+		hr, err := heldRenderer(hostwrite.Config{}, appconfigtest.Keys(t, k.priv, nil), k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { return nil })
 		if err != nil || hr.SHA256 == "" {
 			t.Fatalf("the claim-off render: %+v, %v", hr, err)
 		}
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
-		if _, err := heldRenderer(hostwrite.Config{}, k.priv, k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { return nil }); !errors.Is(err, appconfig.ErrHeldClaimWired) {
+		if _, err := heldRenderer(hostwrite.Config{}, appconfigtest.Keys(t, k.priv, nil), k.dd, "uk-box")(ctx, k.s, k.rt, p1ID, k.pin, func(string) error { return nil }); !errors.Is(err, appconfig.ErrHeldClaimWired) {
 			t.Fatalf("the legacy render under the flag: %v, want ErrHeldClaimWired as before", err)
 		}
 	})

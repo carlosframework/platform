@@ -815,7 +815,7 @@ func (r *landRun) files(ctx context.Context) {
 		return
 	}
 	cfg := r.cfg()
-	if cfg.ConfigPriv == nil {
+	if cfg.ConfigKeys.P256() == nil {
 		r.landWait("files", "this box holds no CARLOS_SECRETS_KEY to open the archive with")
 		return
 	}
@@ -829,7 +829,7 @@ func (r *landRun) files(ctx context.Context) {
 		return
 	}
 	bind := appconfig.Binding{Account: r.rec.Account, App: r.rec.App}
-	if err := archive.Verify(bytes.NewReader(a.sealed), a.manifest, cfg.ConfigPriv, bind); err != nil {
+	if err := archive.Verify(bytes.NewReader(a.sealed), a.manifest, cfg.ConfigKeys, bind); err != nil {
 		r.landFailErr("files", "the archive does not verify", err)
 		return
 	}
@@ -864,7 +864,7 @@ func extractSealed(a *offlineArchive, cfg moveCfg, bind appconfig.Binding, files
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		err := archive.Open(bytes.NewReader(a.sealed), a.manifest.SealedDataKey, cfg.ConfigPriv, bind, pw)
+		err := archive.Open(bytes.NewReader(a.sealed), a.manifest.SealedDataKey, cfg.ConfigKeys, bind, pw)
 		pw.CloseWithError(err)
 		done <- err
 	}()

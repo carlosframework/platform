@@ -298,7 +298,7 @@ func fencePlaceholder(m hostfiles.Manifest) bool {
 // its own when there is neither (one read), waits for the commit, and
 // checks again: an env file
 // that changed after the capture is committed as other bytes, and fails
-// the launch. A box with no escrow key (EscrowKey) publishes nothing and
+// the launch. A box with no escrow key (EscrowKeys) publishes nothing and
 // fails the launch. Every error fails the launch. The caller has
 // classified rt HA (launchEnvLayer).
 func (b *ExecBackend) haSecretsReady(ctx context.Context, rt registry.Route, env []byte) error {

@@ -1504,6 +1504,7 @@ var routeDecls = []routeDecl{
 	// svcroutes_test.go), so reopening one takes an edit that argues with the
 	// words next to it, not just a line moved in closedDoors.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailDeclare},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailUndeclare},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/email", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailStatus},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/email/events", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailEvents},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/email/events/push", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailPushStatus},

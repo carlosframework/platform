@@ -312,7 +312,7 @@ func (s *haSvc) peer(t *testing.T) *haSvc {
 	b.StartupSwept, b.FilesStore, b.Lifetimes, b.Registry = old.StartupSwept, old.FilesStore, old.Lifetimes, old.Registry
 	// The same deployment's CARLOS_SECRETS_KEY: every box of it seals to
 	// and opens with the one key (plan 3a choice 2).
-	b.EscrowKey = old.EscrowKey
+	b.EscrowKeys = old.EscrowKeys
 	haFixtures.Store(b, haFixOf(old))
 	t.Cleanup(func() { haFixtures.Delete(b) })
 	s2 := &haSvc{t: t, b: b, rt: s.rt, fx: s.fx, ctl: s.ctl, unit: s.unit, owedDir: s.owedDir}

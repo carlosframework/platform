@@ -1,31 +1,43 @@
+// Package maintenance holds the private parts of a maintenance operation:
+// the CMI1 input frame, result capture, and the CME2 envelope that seals
+// private input, output or an environment snapshot for one recipient and
+// one operation binding.
+//
+//	wire = base64(StdEncoding)("CME2" || enc(1665) || ciphertext)
+//
+// CME2 is HPKE base mode with the suite internal/secretseal uses for CSB3:
+// MLKEM1024-P384 (KEM 0x0051), HKDF-SHA384 and AES-256-GCM, through
+// secretseal.SealSuite and secretseal.OpenSuite (PQ secrets envelope spec,
+// decision 5). Its own info and AAD keep it from opening as a secret.
 package maintenance
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/ecdh"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"io"
 
-	"golang.org/x/crypto/hkdf"
+	"github.com/carlosframework/platform/internal/secretseal"
 )
 
 const (
-	EnvelopeVersion uint32 = 1
+	EnvelopeVersion uint32 = 2
 	// MaxEnvelopePlaintext bounds the crypto allocation. Request/result parsers
 	// impose their smaller operation-specific limits before execution.
 	MaxEnvelopePlaintext = 1 << 20
-	envelopePrefix       = "CME1"
-	ephemeralBytes       = 65
-	nonceBytes           = 12
-	tagBytes             = 16
-	envelopeInfo         = "carlos-maintenance-v1"
+	envelopePrefix       = "CME2"
+	// envelopeOverhead is what CME2 adds to a plaintext: the prefix, the
+	// encapsulated key and the AEAD tag (4 + 1665 + 16 = 1685). Open's length
+	// rule and OpenResult's encoded ceiling both use it, and nothing else
+	// states it.
+	envelopeOverhead = len(envelopePrefix) + secretseal.EncSize + secretseal.TagSize
 )
+
+// envelopeInfo is every CME2 envelope's HPKE info: "carlos-maintenance-v2"
+// and MLKEM1024-P384's KEM id, big-endian. It is not CSB3's info, so the two
+// envelopes never derive the same keys.
+var envelopeInfo = append([]byte("carlos-maintenance-v2"), 0x00, 0x51)
 
 type Direction string
 
@@ -50,12 +62,18 @@ type Binding struct {
 	Recipient string
 }
 
-// RecipientFingerprint names the P-256 key that can open the envelope.
-func RecipientFingerprint(pub *ecdh.PublicKey) (string, error) {
-	if pub == nil || pub.Curve() != ecdh.P256() {
+// RecipientFingerprint names the KEM public key that can open the envelope:
+// the lowercase hex of sha256 over the key's 1665 bytes, CME1's rule on the
+// new key. It is not secretseal's labelled Fingerprint.
+func RecipientFingerprint(pub *secretseal.PublicKey) (string, error) {
+	if pub == nil {
 		return "", ErrEnvelope
 	}
-	sum := sha256.Sum256(pub.Bytes())
+	raw := pub.Bytes()
+	if len(raw) != secretseal.PublicKeySize {
+		return "", ErrEnvelope
+	}
+	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
 }
 
@@ -63,7 +81,7 @@ func appendField(dst []byte, field []byte) []byte {
 	dst = binary.BigEndian.AppendUint32(dst, uint32(len(field)))
 	return append(dst, field...)
 }
-func bindingAAD(b Binding, pub *ecdh.PublicKey) ([]byte, error) {
+func bindingAAD(b Binding, pub *secretseal.PublicKey) ([]byte, error) {
 	fingerprint, err := RecipientFingerprint(pub)
 	if err != nil || b.Version != EnvelopeVersion || b.Recipient != fingerprint {
 		return nil, ErrEnvelope
@@ -93,74 +111,30 @@ func bindingAAD(b Binding, pub *ecdh.PublicKey) ([]byte, error) {
 	}
 	return appendField(aad, []byte(b.Recipient)), nil
 }
-func envelopeGCM(shared []byte) (cipher.AEAD, error) {
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, shared, nil, []byte(envelopeInfo)), key); err != nil {
-		return nil, ErrEnvelope
-	}
-	block, err := aes.NewCipher(key)
-	clear(key)
-	if err != nil {
-		return nil, ErrEnvelope
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, ErrEnvelope
-	}
-	return gcm, nil
-}
 
 // Seal encrypts private input, output or an environment snapshot for one
 // recipient and one immutable operation binding.
-func Seal(pub *ecdh.PublicKey, b Binding, plaintext []byte) (string, error) {
+func Seal(pub *secretseal.PublicKey, b Binding, plaintext []byte) (string, error) {
 	if len(plaintext) > MaxEnvelopePlaintext {
-		return "", ErrEnvelope
-	}
-	if _, err := bindingAAD(b, pub); err != nil {
-		return "", ErrEnvelope
-	}
-	eph, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		return "", ErrEnvelope
-	}
-	nonce := make([]byte, nonceBytes)
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", ErrEnvelope
-	}
-	return sealWith(eph, nonce, pub, b, plaintext)
-}
-
-// sealWith permits deterministic vectors without replacing production entropy.
-func sealWith(eph *ecdh.PrivateKey, nonce []byte, pub *ecdh.PublicKey, b Binding, plaintext []byte) (string, error) {
-	if eph == nil || eph.Curve() != ecdh.P256() || len(nonce) != nonceBytes || len(plaintext) > MaxEnvelopePlaintext {
 		return "", ErrEnvelope
 	}
 	aad, err := bindingAAD(b, pub)
 	if err != nil {
 		return "", ErrEnvelope
 	}
-	shared, err := eph.ECDH(pub)
+	enc, ct, err := secretseal.SealSuite(pub, envelopeInfo, aad, plaintext)
 	if err != nil {
 		return "", ErrEnvelope
 	}
-	defer clear(shared)
-	gcm, err := envelopeGCM(shared)
-	if err != nil {
-		return "", ErrEnvelope
-	}
-	raw := make([]byte, 0, len(envelopePrefix)+ephemeralBytes+nonceBytes+len(plaintext)+tagBytes)
-	raw = append(raw, []byte(envelopePrefix)...)
-	raw = append(raw, eph.PublicKey().Bytes()...)
-	raw = append(raw, nonce...)
-	raw = gcm.Seal(raw, nonce, plaintext, aad)
+	raw := make([]byte, 0, len(envelopePrefix)+len(enc)+len(ct))
+	raw = append(append(append(raw, envelopePrefix...), enc...), ct...)
 	return base64.StdEncoding.EncodeToString(raw), nil
 }
 
 // Open refuses changed bindings and noncanonical or oversized envelopes before
 // returning plaintext. No error includes caller input or decrypted material.
-func Open(priv *ecdh.PrivateKey, b Binding, envelope string) ([]byte, error) {
-	const overhead = len(envelopePrefix) + ephemeralBytes + nonceBytes + tagBytes
-	if priv == nil || priv.Curve() != ecdh.P256() || len(envelope) > base64.StdEncoding.EncodedLen(overhead+MaxEnvelopePlaintext) {
+func Open(priv *secretseal.PrivateKey, b Binding, envelope string) ([]byte, error) {
+	if priv == nil || len(envelope) > base64.StdEncoding.EncodedLen(envelopeOverhead+MaxEnvelopePlaintext) {
 		return nil, ErrEnvelope
 	}
 	aad, err := bindingAAD(b, priv.PublicKey())
@@ -168,27 +142,14 @@ func Open(priv *ecdh.PrivateKey, b Binding, envelope string) ([]byte, error) {
 		return nil, ErrEnvelope
 	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(envelope)
-	if err != nil || len(raw) < overhead || len(raw) > overhead+MaxEnvelopePlaintext || base64.StdEncoding.EncodeToString(raw) != envelope {
+	if err != nil || len(raw) < envelopeOverhead || len(raw) > envelopeOverhead+MaxEnvelopePlaintext || base64.StdEncoding.EncodeToString(raw) != envelope {
 		return nil, ErrEnvelope
 	}
 	if string(raw[:len(envelopePrefix)]) != envelopePrefix {
 		return nil, ErrEnvelope
 	}
-	pointEnd := len(envelopePrefix) + ephemeralBytes
-	eph, err := ecdh.P256().NewPublicKey(raw[len(envelopePrefix):pointEnd])
-	if err != nil {
-		return nil, ErrEnvelope
-	}
-	shared, err := priv.ECDH(eph)
-	if err != nil {
-		return nil, ErrEnvelope
-	}
-	defer clear(shared)
-	gcm, err := envelopeGCM(shared)
-	if err != nil {
-		return nil, ErrEnvelope
-	}
-	plaintext, err := gcm.Open(nil, raw[pointEnd:pointEnd+nonceBytes], raw[pointEnd+nonceBytes:], aad)
+	body := raw[len(envelopePrefix):]
+	plaintext, err := secretseal.OpenSuite(priv, envelopeInfo, aad, body[:secretseal.EncSize], body[secretseal.EncSize:])
 	if err != nil {
 		return nil, ErrEnvelope
 	}

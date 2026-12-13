@@ -38,8 +38,13 @@ const SealedEnvItem = "env.sealed"
 const CutoverItem = "sealed.cutover"
 
 // sealedV2 is Entry.Sealed for an item whose object is an appconfig v2
-// envelope.
+// (CSB2) envelope: what StageSealed writes.
 const sealedV2 = "v2"
+
+// sealedV3 is Entry.Sealed for an item whose object is a CSB3 envelope.
+// ReadSealed opens one and StageSealed leaves an unchanged one alone; no
+// box writes one yet (PQ secrets slice 1b).
+const sealedV3 = "v3"
 
 // macInfo is the HKDF info of the digest key: apart from every other use
 // of the sealing key.
@@ -56,16 +61,19 @@ var cutoverBody = []byte(`{"v":1}`)
 // the key may already hold the secret (§5.4).
 type ItemSealer struct {
 	pub     *ecdh.PublicKey
-	priv    *ecdh.PrivateKey
+	keys    appconfig.Keys
 	binding appconfig.Binding
 	host    string
 	macKey  []byte
 }
 
-// NewItemSealer is a sealer for host's items, bound to b, under priv.
-func NewItemSealer(priv *ecdh.PrivateKey, b appconfig.Binding, host string) (*ItemSealer, error) {
+// NewItemSealer is a sealer for host's items, bound to b, under keys. It
+// needs keys.P256(): the digest key is derived from it and items are sealed
+// to it as CSB2. keys.KEM(), when held, opens a CSB3 item too.
+func NewItemSealer(keys appconfig.Keys, b appconfig.Binding, host string) (*ItemSealer, error) {
+	priv := keys.P256()
 	if priv == nil {
-		return nil, errors.New("hostfiles: item sealer: no key")
+		return nil, errors.New("hostfiles: item sealer: no CARLOS_SECRETS_KEY")
 	}
 	if !release.ValidAccount(b.Account) || !release.ValidApp(b.App) {
 		return nil, fmt.Errorf("hostfiles: item sealer: invalid account/app %q/%q", b.Account, b.App)
@@ -77,14 +85,14 @@ func NewItemSealer(priv *ecdh.PrivateKey, b appconfig.Binding, host string) (*It
 	if err != nil {
 		return nil, fmt.Errorf("hostfiles: item sealer: %w", err)
 	}
-	return &ItemSealer{pub: priv.PublicKey(), priv: priv, binding: b, host: host, macKey: key}, nil
+	return &ItemSealer{pub: priv.PublicKey(), keys: keys, binding: b, host: host, macKey: key}, nil
 }
 
 // usable reports whether s came from NewItemSealer: the zero ItemSealer
 // holds no key, seals nothing and acknowledges nothing.
-func (s *ItemSealer) usable() bool { return s != nil && s.priv != nil }
+func (s *ItemSealer) usable() bool { return s != nil && s.keys.P256() != nil }
 
-// MAC is hex HMAC-SHA256 under HKDF(priv bytes, info
+// MAC is hex HMAC-SHA256 under HKDF(P-256 key bytes, info
 // "carlos/hostfiles/sealed-mac/v1") over length-prefixed account, app,
 // host and item, then plain. Only holders of the key can compute it: the
 // same set that can open the envelope. Randomized sealing makes the
@@ -109,11 +117,24 @@ func (s *ItemSealer) seal(plain []byte) ([]byte, error) {
 	return []byte(env), nil
 }
 
-// sealedMatches reports whether e is a sealed item whose plaintext digest
-// is mac.
+// sealedMatches reports whether e is a sealed item, v2 or v3, whose
+// plaintext digest is mac. A v3 item counts, so StageSealed never rewrites
+// an unchanged CSB3 item back to CSB2.
 func sealedMatches(e Entry, mac string) bool {
-	return !e.Deleted && e.Skipped == "" && e.Sealed == sealedV2 &&
+	return !e.Deleted && e.Skipped == "" && (e.Sealed == sealedV2 || e.Sealed == sealedV3) &&
 		hmac.Equal([]byte(e.PlainMAC), []byte(mac))
+}
+
+// sealedEnvelope is the envelope version an Entry.Sealed marker promises:
+// CSB2 for v2, CSB3 for v3, and false for anything else.
+func sealedEnvelope(marker string) (appconfig.EnvelopeVersion, bool) {
+	switch marker {
+	case sealedV2:
+		return appconfig.EnvelopeCSB2, true
+	case sealedV3:
+		return appconfig.EnvelopeCSB3, true
+	}
+	return 0, false
 }
 
 // StageSealed seals plain and stages it as r.Item(); a no-op when the
@@ -212,12 +233,17 @@ func (e *SealedOpenError) Error() string { return e.Err.Error() }
 func (e *SealedOpenError) Unwrap() error { return e.Err }
 
 // ReadSealed returns a sealed item's plaintext: the object fetched and
-// verified as ReadPlatform does, opened as a v2 envelope under s's key and
-// binding, and its digest checked against the entry's PlainMAC, which
-// names the host and the item. A name the manifest does not hold is
-// os.ErrNotExist; an entry not marked sealed, a v1 envelope (it would open
-// under any binding), another key, binding, host or item is refused.
-// prefix and origins are as for ReadPlatform.
+// verified as ReadPlatform does, opened under s's keys and binding
+// (appconfig.OpenKeys), and its digest checked against the entry's
+// PlainMAC, which names the host and the item. The entry's marker names the
+// envelope's version, v2 for CSB2 and v3 for CSB3, and the envelope must
+// be that version. A name the manifest does not hold is os.ErrNotExist; an
+// entry not marked sealed, a tombstoned or skipped entry (refused before
+// any read), a marker the envelope disagrees with, a v1
+// envelope (it would open under any binding), another key, binding, host or
+// item is refused. A CSB3 item on a box with no KEM key is a
+// *SealedOpenError wrapping appconfig.ErrNoKEMKey. prefix and origins are
+// as for ReadPlatform.
 func ReadSealed(ctx context.Context, st release.Store, prefix string, m Manifest, item string, origins []string, s *ItemSealer) ([]byte, error) {
 	if !s.usable() {
 		return nil, errors.New("hostfiles: read sealed: no sealer")
@@ -233,17 +259,24 @@ func ReadSealed(ctx context.Context, st release.Store, prefix string, m Manifest
 	if !ok {
 		return nil, fmt.Errorf("hostfiles: sealed item %q: %w", item, os.ErrNotExist)
 	}
-	if e.Sealed != sealedV2 {
+	want, ok := sealedEnvelope(e.Sealed)
+	if !ok {
 		return nil, fmt.Errorf("hostfiles: platform item %q is not sealed (sealed %q)", item, e.Sealed)
+	}
+	if e.Deleted || e.Skipped != "" {
+		// A tombstone or a skipped entry names no object, so checkEntry
+		// admits it without checking the key's origin: refused here, before
+		// fetch could GET whatever key it carries.
+		return nil, fmt.Errorf("hostfiles: sealed item %q is not live (deleted %v, skipped %q)", item, e.Deleted, e.Skipped)
 	}
 	body, err := fetch(ctx, st, e, origins)
 	if err != nil {
 		return nil, fmt.Errorf("hostfiles: sealed item %q: %w", item, err)
 	}
-	if !appconfig.EnvelopeBound(string(body)) {
-		return nil, fmt.Errorf("hostfiles: sealed item %q is not a v2 envelope", item)
+	if got := appconfig.EnvelopeVersionOf(string(body)); got != want {
+		return nil, fmt.Errorf("hostfiles: sealed item %q: marker and envelope disagree (marked %s, the envelope is %v)", item, e.Sealed, got)
 	}
-	plain, err := appconfig.Open(s.priv, s.binding, string(body))
+	plain, err := appconfig.OpenKeys(s.keys, s.binding, string(body), "")
 	if err != nil {
 		return nil, &SealedOpenError{Err: fmt.Errorf("hostfiles: sealed item %q: %w", item, err)}
 	}

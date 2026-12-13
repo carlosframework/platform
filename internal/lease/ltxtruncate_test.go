@@ -249,10 +249,13 @@ func TestLTXReadErrorIsKept(t *testing.T) {
 // A decode call that stops early never reports success over a read error:
 // DecodeHeader alone (a caller such as genselect.checkRoot reads only the
 // header and closes the stream) returns an error that came in the same read
-// as the header's last bytes, and DecodePage returns one that came with the
-// zero page header's last bytes rather than the page block's end. An input
-// that simply ends with the header (a ranged read of just the header) is
-// still a good header, whichever read says io.EOF.
+// as the header's last bytes; DecodePage returns one that came with the
+// zero page header's last bytes rather than the page block's end, and one
+// that came with the last bytes of a page's lz4 frame (#1685) rather than
+// the page, which is what a caller that stops at the first page it wants
+// (litestream's lastPageMatch) would otherwise take as good. An input that
+// simply ends with the header or the page (a ranged read of just that) is
+// still good, whichever read says io.EOF.
 func TestLTXDecodeStopsOnAHeldReadError(t *testing.T) {
 	_, files := multiPageReplica(t)
 	f := files[len(files)-1]
@@ -285,6 +288,61 @@ func TestLTXDecodeStopsOnAHeldReadError(t *testing.T) {
 			t.Fatalf("page %d, reset with the zero page header: DecodePage = %v, want the reset", i, err)
 		}
 		break
+	}
+
+	// #1685: the reset comes with the last bytes of the first page's lz4
+	// frame, at its indexed Offset+Size. The lz4 reader completes the frame
+	// and says io.EOF; that single DecodePage must still return the reset.
+	whole := ltx.NewDecoder(bytes.NewReader(f.data))
+	if err := whole.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	first := ltx.PageIndexElem{Offset: -1}
+	for _, elem := range whole.PageIndex() {
+		if first.Offset < 0 || elem.Offset < first.Offset {
+			first = elem
+		}
+	}
+	if first.Offset != ltx.HeaderSize {
+		t.Fatalf("fixture: first page at offset %d, want %d", first.Offset, ltx.HeaderSize)
+	}
+	pageEnd := int(first.Offset + first.Size)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"reset", reset}, {"io.EOF", io.EOF}} {
+		dec := ltx.NewDecoder(&failingReader{data: f.data[:pageEnd], err: tc.err, withLast: true})
+		if err := dec.DecodeHeader(); err != nil {
+			t.Fatalf("%s with the first page's last bytes: DecodeHeader = %v", tc.name, err)
+		}
+		err := dec.DecodePage(&hdr, data)
+		if tc.err == reset {
+			if !errors.Is(err, reset) {
+				t.Fatalf("reset with the first page's last bytes (%d): DecodePage = %v, want the reset", pageEnd, err)
+			}
+		} else if err != nil {
+			t.Fatalf("io.EOF with the first page's last bytes (%d): DecodePage = %v, want nil", pageEnd, err)
+		}
+	}
+
+	// A frame the lz4 reader rejects (its last checksum byte flipped) whose
+	// last bytes came with the reset still names the reset: the page fails
+	// either way, but a caller deciding whether to retry needs the cause.
+	bad := append([]byte(nil), f.data[:pageEnd]...)
+	bad[pageEnd-1] ^= 0xff
+	clean := ltx.NewDecoder(bytes.NewReader(bad))
+	if err := clean.DecodeHeader(); err != nil {
+		t.Fatal(err)
+	}
+	if err := clean.DecodePage(&hdr, data); err == nil {
+		t.Fatal("fixture: a flipped lz4 checksum byte decoded clean")
+	}
+	dec = ltx.NewDecoder(&failingReader{data: bad, err: reset, withLast: true})
+	if err := dec.DecodeHeader(); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.DecodePage(&hdr, data); !errors.Is(err, reset) {
+		t.Fatalf("bad checksum with a reset in its last bytes: DecodePage = %v, want the reset", err)
 	}
 }
 

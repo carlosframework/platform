@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -74,7 +75,7 @@ func (w *fcmWorld) open(t *testing.T, priv, app string, v appconfig.Var) (string
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := appconfig.Open(pk, appconfig.Binding{Account: w.fx.sqid, App: app}, v.Envelope)
+	plain, err := appconfigtest.Open(t, pk, appconfig.Binding{Account: w.fx.sqid, App: app}, v.Envelope)
 	return string(plain), err
 }
 

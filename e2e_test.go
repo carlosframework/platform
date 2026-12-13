@@ -36,6 +36,7 @@ import (
 
 	platform "github.com/carlosframework/platform"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
@@ -1785,7 +1786,7 @@ func TestSecretsCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePrivateKey: %v", err)
 	}
-	plain, err := appconfig.Open(privKey, appconfig.Binding{Account: "bab", App: "keymail"}, manifest.Vars["SES_SECRET"].Envelope)
+	plain, err := appconfigtest.Open(t, privKey, appconfig.Binding{Account: "bab", App: "keymail"}, manifest.Vars["SES_SECRET"].Envelope)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

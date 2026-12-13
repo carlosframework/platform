@@ -37,7 +37,7 @@ func TestBoundEnvelopeOpensOnlyForItsBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := Open(priv, Binding{Account: "aaa", App: "blog"}, env)
+	got, err := openP256ForTest(t, priv, Binding{Account: "aaa", App: "blog"}, env)
 	if err != nil || string(got) != "s3kr1t" {
 		t.Fatalf("own binding: %q, %v", got, err)
 	}
@@ -45,7 +45,7 @@ func TestBoundEnvelopeOpensOnlyForItsBinding(t *testing.T) {
 		{Account: "bbb", App: "blog"}, // same app name, another tenant
 		{Account: "aaa", App: "shop"}, // same tenant, another app
 	} {
-		if got, err := Open(priv, b, env); err == nil || got != nil {
+		if got, err := openP256ForTest(t, priv, b, env); err == nil || got != nil {
 			t.Fatalf("envelope for aaa/blog opened as %s/%s", b.Account, b.App)
 		}
 	}
@@ -70,7 +70,7 @@ func TestBoundEnvelopeCannotBeDowngradedToUnbound(t *testing.T) {
 	if err := CheckEnvelope(stripped); err != nil {
 		t.Fatalf("precondition: stripped envelope should look like v1: %v", err)
 	}
-	if got, err := Open(priv, Binding{Account: "bbb", App: "blog"}, stripped); err == nil || got != nil {
+	if got, err := openP256ForTest(t, priv, Binding{Account: "bbb", App: "blog"}, stripped); err == nil || got != nil {
 		t.Fatal("a v2 envelope stripped to v1 opened without its binding")
 	}
 }
@@ -100,7 +100,7 @@ func TestBoundEnvelopeGoldenVector(t *testing.T) {
 	if got != want {
 		t.Fatalf("bound envelope drifted from the pinned wire format:\n got:  %s\n want: %s", got, want)
 	}
-	if plain, err := Open(priv, b, got); err != nil || string(plain) != "s3kr1t-value" {
+	if plain, err := openP256ForTest(t, priv, b, got); err != nil || string(plain) != "s3kr1t-value" {
 		t.Fatalf("Open: %q, %v", plain, err)
 	}
 }
@@ -145,7 +145,7 @@ func TestSyncRefusesAnEnvelopeSealedForAnotherAccount(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+			if err := Sync(ctx, reg, s, testKeys(t, priv, nil), envDir, func(string) error { return nil }, nil); err != nil {
 				t.Fatalf("Sync: %v", err)
 			}
 			got, err := os.ReadFile(filepath.Join(envDir, "blog.example.com.env"))
@@ -179,10 +179,10 @@ func TestSealWritesBoundEnvelopes(t *testing.T) {
 	if !bytes.HasPrefix(raw, []byte(boundPrefix)) {
 		t.Fatalf("Seal did not write v2 (first byte %#x)", raw[0])
 	}
-	if got, err := Open(priv, b, env); err != nil || string(got) != "shh" {
+	if got, err := openP256ForTest(t, priv, b, env); err != nil || string(got) != "shh" {
 		t.Fatalf("Open under its own binding = %q, %v", got, err)
 	}
-	if _, err := Open(priv, Binding{Account: "bbb", App: "blog"}, env); err == nil {
+	if _, err := openP256ForTest(t, priv, Binding{Account: "bbb", App: "blog"}, env); err == nil {
 		t.Fatal("v2 envelope from Seal opened under another account")
 	}
 	if _, err := Seal(pub, Binding{}, []byte("shh")); err == nil {

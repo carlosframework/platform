@@ -157,8 +157,8 @@ func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p 
 // out of env's bundle, and the record drops the entry. The variables are
 // taken out even when the record names no user for env, because a
 // switched app's environments hold the From variable and no user.
-// Idempotent: an environment the record does not name has no IAM user to
-// reap, and a bundle that no longer exists or holds none of the six is
+// Idempotent: an environment the record does not name is reaped by the user
+// the caller index says is this app's, if any, and a bundle that no longer exists or holds none of the six is
 // left alone.
 //
 // keepFrom is SwitchOn's: the environment's From variable stays, so the
@@ -178,11 +178,22 @@ func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Pr
 	ep := rec.Environments[env]
 	if ep == nil {
 		if rec.Declared != nil {
-			if err := unsetSMTPEnvIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, keepFrom); err != nil {
+			if _, err := unsetSMTPEnvIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, keepFrom); err != nil {
 				return nil, err
 			}
 		}
-		return rec, nil
+		// EnableEnvironment delivers before it records, so a failure between
+		// the two leaves a live user this record does not name. The caller
+		// index does, and after the release nothing would look for it.
+		user := EnvironmentUserName(acct, app, env)
+		ours, err := callerIsApp(ctx, s, user, acct, app)
+		if err != nil || !ours {
+			return rec, err
+		}
+		if err := p.DeleteUser(ctx, user); err != nil {
+			return nil, fmt.Errorf("mail: delete user %s: %w", user, err)
+		}
+		return rec, DeleteCallerIndex(ctx, s, user, acct, app, SenderAppID)
 	}
 	// The variables come out of the bundle first, and only then do the
 	// keys and the user go (ruled by Paul, 2026-11-14: switch-on removes
@@ -195,7 +206,7 @@ func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Pr
 	// SMTP from them and had no working channel (Astra, census review of
 	// 76f4f582c).
 	if rec.Declared != nil {
-		if err := unsetSMTPEnvIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, keepFrom); err != nil {
+		if _, err := unsetSMTPEnvIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, keepFrom); err != nil {
 			return nil, err
 		}
 	}
@@ -223,11 +234,21 @@ func claimUnserializedReapEnvironment(ctx context.Context, s release.Store, p Pr
 // keepFrom. It reads
 // first: an unset-only apply against a bundle that does not exist is
 // refused by appconfig (it would mint an empty bundle), and a bundle that
-// holds none of them has nothing of ours to remove.
-func unsetSMTPEnvIn(ctx context.Context, s release.Store, acct, app, env, prefix string, keepFrom bool) error {
-	m, _, found, err := appconfig.GetEnvironment(ctx, s, acct, app, env)
+// holds none of them has nothing of ours to remove. It returns the names the
+// write removed. env "" is the default bundle.
+func unsetSMTPEnvIn(ctx context.Context, s release.Store, acct, app, env, prefix string, keepFrom bool) ([]string, error) {
+	var (
+		m     *appconfig.Manifest
+		found = true
+		err   error
+	)
+	if env == "" {
+		m, err = appconfig.Get(ctx, s, acct, app)
+	} else {
+		m, _, found, err = appconfig.GetEnvironment(ctx, s, acct, app, env)
+	}
 	if err != nil || !found {
-		return err
+		return nil, err
 	}
 	var unsets []string
 	names := mailEnvNames(prefix)
@@ -240,12 +261,13 @@ func unsetSMTPEnvIn(ctx context.Context, s release.Store, acct, app, env, prefix
 		}
 	}
 	if len(unsets) == 0 {
-		return nil
+		return nil, nil
 	}
-	if _, err := appconfig.ApplyEnvironment(ctx, s, acct, app, env, nil, unsets); err != nil {
-		return fmt.Errorf("mail: remove smtp config from %s/%s environment %s: %w", acct, app, env, err)
+	removed, err := applyBundle(ctx, s, acct, app, env, nil, unsets)
+	if err != nil {
+		return nil, fmt.Errorf("mail: remove smtp config from %s/%s%s: %w", acct, app, envLabel(env), err)
 	}
-	return nil
+	return removed, nil
 }
 
 func EnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,

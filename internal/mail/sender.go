@@ -150,14 +150,15 @@ func Switched(sn *Sender) bool {
 }
 
 // CanSend reports whether anything can send as this sender at all: it has
-// an IAM credential (Provisioned), or its app is switched to the submit
+// an IAM credential (Provisioned), or a standalone one (which can be made
+// before the app is ever enabled), or its app is switched to the submit
 // transport. A sender that can send is one a pause means something for.
 //
 // An instance sender can send while it is not being removed: one exists
 // only in an app switched to submission (instance senders decision 1), and
 // it has no switch of its own (decision 10).
 func CanSend(sn *Sender) bool {
-	return sn != nil && (sn.Provisioned != nil || Switched(sn) ||
+	return sn != nil && (sn.Provisioned != nil || Switched(sn) || len(sn.Standalone) > 0 ||
 		(sn.Scope == ScopeInstance && sn.Removing == nil))
 }
 

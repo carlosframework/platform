@@ -33,11 +33,12 @@ no longer exists.
 | `minio-contract` | `checks/minio-contract` | MinIO on loopback, no container |
 | `gofmt` | `10-gate` | repo-wide, via `make test` — see below |
 
-Eight checks have no ancestor; the deleted workflow never ran them. The
+Nine checks have no ancestor; the deleted workflow never ran them. The
 first three were added on 2026-11-16 after a code audit found the gate
 could not see them, the code-health ratchet's two and the race detector
-on 2026-11-17, gitleaks on 2026-11-18, and the OpenTofu module tests on
-2026-11-19.
+on 2026-11-17, gitleaks on 2026-11-18, the OpenTofu module tests on
+2026-11-19, and the `js/wasm` build of `internal/secretseal` on
+2026-12-12.
 
 | added | here | |
 |---|---|---|
@@ -49,6 +50,7 @@ on 2026-11-17, gitleaks on 2026-11-18, and the OpenTofu module tests on
 | race detector | `checks/race` | `make race`: `go test -race` over the edge, activator, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
 | `gitleaks` | `checks/gitleaks` | `make gitleaks`: v8.30.1 over the tracked files, after proving that planted keys are still reported; see below |
 | OpenTofu module tests | `10-gate` | `.amadan/opentofu.sh`: every `*.tftest.hcl` under `infra/` with pinned tofu 1.13.9 and providers from the CI mirror, beside `make test`; see below |
+| `wasm` | `checks/wasm` | `internal/secretseal` built and vetted with `GOOS=js GOARCH=wasm`: the envelope package the console's browser form will build (PQ secrets spec decision 4) |
 
 ## How the steps run
 
@@ -71,7 +73,7 @@ step at the same time. There are two steps:
 | 2-6 | `cross`, one target each (`cross:0` to `cross:4`) |
 | 7 | `minio-contract` |
 | 8 | `gitleaks` |
-| 9 | `code-health-record` |
+| 9 | `code-health-record`, `wasm`, in turn |
 
 What is kept apart is the three whole-module analyzers, from each other.
 Each loads the whole module with type information, and with all three at
@@ -82,6 +84,8 @@ runner gives a shard no memory limit of its own, every shard runs on one
 machine, and the job has one 30-minute limit. Every check of a chain runs
 whatever an earlier one says, and the shard fails if any of them failed.
 The cross builds run with `GOMAXPROCS=6`; they are off the critical path.
+`wasm` takes a few seconds, so it rides after `code-health-record`, the
+shortest check, instead of taking a shard of its own.
 The race shard prints the least `MemAvailable` it saw while `race` ran.
 
 Two fences hold the list. The shard count in the step's name must equal the
@@ -104,7 +108,9 @@ seen while `race` ran was 8,403 MiB. Each run's log has the same numbers.
 
 To add a check, put its script in `checks/` and its name in
 `20-checks@10`'s list, and rename the step to the new count: its fence
-fails a count that does not match the list.
+fails a count that does not match the list. A check of a few seconds can
+instead join an existing entry with `+`, as `wasm` does, and the count
+stays.
 
 ### Some checks run on `main` only
 
@@ -112,8 +118,8 @@ fails a count that does not match the list.
 run on the default branch and are skipped on every other branch (Paul,
 2026-12-12). A skipped check's shard prints a line saying so and passes;
 the rest of its chain still runs. So a branch run is the gate plus
-`cross`, `minio-contract`, `gitleaks`, `code-health` and
-`code-health-record`, and every merge still gets all of them, because
+`cross`, `minio-contract`, `gitleaks`, `code-health`,
+`code-health-record` and `wasm`, and every merge still gets all of them, because
 each merge to `main` is a new commit with a run of its own.
 
 The reason is cost. `race` was the checks step's long pole at about

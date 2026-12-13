@@ -38,6 +38,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/appconfig/appconfigtest"
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
@@ -627,7 +628,7 @@ func (s *dwScene) box(t *testing.T, name, ip string, ha bool) *dwBox {
 	b := &activator.ExecBackend{Cfg: cfg, ServedPools: served, Registry: x.reg,
 		OptDir: filepath.Join(root, "opt"), DataDir: filepath.Join(root, "data"), RunDirOverride: filepath.Join(root, "run"),
 		Control: x.ctl, UnitState: x.ctl.unitState, CgroupEvents: x.ctl.cgroupEvents, ObservePoll: 20 * time.Millisecond,
-		StartupSwept: func() bool { return true }, EscrowKey: s.escrow, Lifetimes: &provision.LifetimeIndex{},
+		StartupSwept: func() bool { return true }, EscrowKeys: appconfigtest.Keys(t, s.escrow, nil), Lifetimes: &provision.LifetimeIndex{},
 		LeaseIdentity: &self,
 	}
 	b.Lifetimes.Merge(records)
