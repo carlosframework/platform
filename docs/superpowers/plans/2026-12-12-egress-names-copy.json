@@ -1,5 +1,5 @@
 {
-  "approved_by": "Paul (copy-review, no edits; EN-27 in a follow-up review, 2026-12-12; EN-28 and EN-29, ruling A3, no edits, 2026-12-13)",
+  "approved_by": "Paul (copy-review, no edits; EN-27 in a follow-up review, 2026-12-12; EN-28 and EN-29, ruling A3, no edits, 2026-12-13, review wz5sw5e7cm4trkduybgftp5bzy)",
   "approved_on": "2026-12-12",
   "source": "#1732 egress names copy review; deck at the review's strings.json, release-note line handed to the release coordinator. The floor release was renumbered v0.58.0 -> v0.59.0 at merge (v0.58.0 shipped without #1732), as the review allowed (\"may be renumbered at release\"); no other word changed",
   "entries": [
