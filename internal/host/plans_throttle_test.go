@@ -80,12 +80,7 @@ func TestThrottleOffWithPlanLimitsOff(t *testing.T) {
 	s, reg := plansWorld(t)
 	putMarker(t, s, true)
 	putThrottledLimits(t, s, "bab", &plans.Throttle{Bandwidth: true, Until: time.Now().Add(time.Hour)})
-	plansPass(context.Background(), s, reg, func(k string) string {
-		if k == "CARLOS_PLAN_LIMITS" {
-			return "off"
-		}
-		return ""
-	})
+	plansPass(context.Background(), s, reg, plansOffEnv)
 	if _, ok := planThrottleFor(throttledRoute); ok {
 		t.Fatal("throttled with CARLOS_PLAN_LIMITS=off")
 	}

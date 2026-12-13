@@ -284,6 +284,12 @@ func WriteFile(path string, body []byte, max int) error {
 	return write(path, body)
 }
 
+// RemoveFile removes the monitor file at path. A missing file (or
+// directory) is an error wrapping os.ErrNotExist. No symlink is followed: a
+// symlink at path itself is what is removed, and one in its directory is
+// refused, as a directory at path is.
+func RemoveFile(path string) error { return remove(path) }
+
 // readStrict decodes the one JSON value at path into v, refusing unknown
 // fields, a wrong type and anything but white space after the value.
 func readStrict(path string, max int, v any) error {

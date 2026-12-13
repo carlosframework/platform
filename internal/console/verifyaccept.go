@@ -36,22 +36,6 @@ func verifyIdentityOf(rec provision.Record) (dbverify.Identity, bool) {
 	return dbverify.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Region: rec.Region, Incarnation: inc}, true
 }
 
-// copySince is when the instance's current copy began (B-1): the later of
-// its last move's close (LastMove.At: done, rolled back or aborted) and its
-// last re-home outside a guarded move (RegionChangedAt: the legacy move's
-// cut and placement's SetRecordRegion), or zero when neither happened.
-// Every other start of a new copy changes the identity instead: a restore
-// or recreate writes a new record with a new CreatedAt, so a new
-// incarnation. TestCopySincePathInventory pins every write of these
-// fields; a new kind of copy change extends this function.
-func copySince(rec provision.Record) time.Time {
-	since := rec.RegionChangedAt
-	if rec.LastMove != nil && rec.LastMove.At.After(since) {
-		since = rec.LastMove.At
-	}
-	return since
-}
-
 // acceptVerdict reports whether bv may be shown as rec's test. ownPrefix is
 // the replica prefix this console's data bucket config gives rec's host,
 // "" for an instance in another region or when there is no data bucket;
@@ -62,7 +46,7 @@ func copySince(rec provision.Record) time.Time {
 func acceptVerdict(rec provision.Record, ownRegion, ownPrefix string, bv boxVerdict, now time.Time) (ok, prefixOnly bool) {
 	v := bv.V
 	id, idOK := verifyIdentityOf(rec)
-	since := copySince(rec)
+	since := provision.CopySince(rec)
 	others := (v.Result == dbverify.ResultPassed || v.Result == dbverify.ResultFailed) &&
 		idOK && v.Identity == id &&
 		!v.BracketOpenedAt.IsZero() && v.BracketOpenedAt.After(since) &&
@@ -132,7 +116,7 @@ func acceptPlain(rec provision.Record, ownRegion, ownPrefix string, bv boxVerdic
 		return false
 	}
 	id, idOK := verifyIdentityOf(rec)
-	since := copySince(rec)
+	since := provision.CopySince(rec)
 	return idOK && v.Identity == id &&
 		rec.Move == nil && !rec.Retired &&
 		!bv.LastSeen.IsZero() && now.Sub(bv.LastSeen) <= verifyRosterGone &&

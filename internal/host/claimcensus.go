@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rollout"
 )
@@ -117,13 +118,15 @@ func claimBoxDataCensus(dataDir string) []string {
 		filepath.Join(dataDir, "carlos", "geoip", "current"),
 		filepath.Join(dataDir, "monitor", "alerts.json"),
 		// The agent's records for the nightly restore drill (boxself) and
-		// the drill's local copy of its record (dbverify.LocalPath). All
-		// three are written through boxself.WriteFile, whose staging
+		// the drill's local copy of its record (dbverify.LocalPath), and the
+		// agent's plan decisions for daily copies (plans_pass.go). All four
+		// are written through boxself.WriteFile, whose staging
 		// directory is removed after the rename; a crash between the two
 		// leaves a .carlos-write-<hex> directory holding the staged file,
 		// which CensusStages below accepts until the next write (or the
 		// agent's start) removes it.
 		boxself.SelfPath(dataDir), boxself.AssignmentPath(dataDir), dbverify.LocalPath(dataDir),
+		plaincopy.PlanPath(dataDir),
 	} {
 		files = append(files, hostbox.CensusFile(rel(path)))
 	}

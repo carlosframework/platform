@@ -3,9 +3,9 @@
 // docs/superpowers/specs/2026-12-12-plain-backup-design.md, slice 1):
 // what one attempt came to, and, in later tasks, the key, the date
 // cursor, eligibility, the plan-file and verdict readers, and the
-// object's metadata. It is a leaf: it imports nothing of the platform,
-// so the drill, the console and the box's alert rules share one
-// vocabulary without importing each other.
+// object's metadata. The drill, the console and the box's alert rules
+// share one vocabulary through it. dbverify imports it, so it must import
+// nothing that reaches dbverify (dbreads, metrics and host all do).
 package plaincopy
 
 // Reason is what one plain-copy attempt came to, as the drill records it

@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/boxself"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/safefile"
 )
 
@@ -44,6 +45,26 @@ func TestBoxSelfFilesInClaimCensus(t *testing.T) {
 	})
 	if err := hostbox.CheckMigrationRoots(t.Context(), roots, shared, nil); !errors.Is(err, hostbox.ErrTypedInventory) {
 		t.Fatalf("census without self.json's entry: %v", err)
+	}
+}
+
+// TestClaimCensusPlanFile: the agent's plan decisions for daily copies are
+// a classified box file, by their own entry.
+func TestClaimCensusPlanFile(t *testing.T) {
+	data, opt, units := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := plaincopy.WritePlanFile(data, plaincopy.PlanFile{State: plaincopy.PlanOff, StateAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	roots := map[string]string{"data": data, "opt": opt, "units": units}
+	shared := map[string][]string{"data": claimDataCensus(data)}
+	if err := hostbox.CheckMigrationRoots(t.Context(), roots, shared, nil); err != nil {
+		t.Fatalf("census over the plan file: %v", err)
+	}
+	shared["data"] = slices.DeleteFunc(slices.Clone(shared["data"]), func(e string) bool {
+		return e == hostbox.CensusFile("monitor/plan-copies.json")
+	})
+	if err := hostbox.CheckMigrationRoots(t.Context(), roots, shared, nil); !errors.Is(err, hostbox.ErrTypedInventory) {
+		t.Fatalf("census without the plan file's entry: %v", err)
 	}
 }
 

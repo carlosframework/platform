@@ -1,15 +1,15 @@
 package console
 
 // The copy_since path inventory (member backups slice 2b, Task 3; spec §3,
-// B-1, R1-6). copySince derives when an instance's current copy began from
+// B-1, R1-6). provision.CopySince derives when an instance's current copy began from
 // its record: LastMove.At, and an identity (Account, App, Host, Region,
 // CreatedAt) that changes whenever a new copy starts elsewhere. That holds
-// only while every way of changing those fields is one copySince already
+// only while every way of changing those fields is one provision.CopySince already
 // covers. TestCopySincePathInventory pins every place in the module's
 // production code that can: a write of one of those fields, a Record
 // literal, a whole-record assignment and a call of a record-writing entry
 // point. A new one fails with its position until its author classifies it,
-// and extends copySince if it starts a new copy.
+// and extends provision.CopySince if it starts a new copy.
 
 import (
 	"fmt"
@@ -33,7 +33,7 @@ const (
 	copyProvision = copyModule + "/internal/provision"
 )
 
-// copyFields are the Record fields copySince and the identity read: a
+// copyFields are the Record fields provision.CopySince and the identity read: a
 // write of any of them can start a new copy.
 var copyFields = map[string]bool{
 	"LastMove": true, "RegionChangedAt": true, "Region": true, "CreatedAt": true,
@@ -333,7 +333,7 @@ func unkeyedRecordLiteral(t *testing.T) (string, string) {
 }
 
 // TestCopySincePathInventory pins every production site that can change a
-// record's copy fields, each with why copySince needs no new source for it.
+// record's copy fields, each with why provision.CopySince needs no new source for it.
 func TestCopySincePathInventory(t *testing.T) {
 	root := sgRoot(t)
 	pkgs, err := packages.Load(copyLoadConfig(root, nil), "./...")
@@ -356,8 +356,8 @@ func TestCopySincePathInventory(t *testing.T) {
 				}
 				t.Errorf("%s site(s) in %s: %d, pinned %d, at\n\t%s\n"+
 					"Classify each: a move close writing LastMove, a move flip of Region, a create giving a new CreatedAt, "+
-					"or not a copy change. If it starts a new copy that none of those covers, extend copySince "+
-					"(verifyaccept.go) first, then pin it here with why.",
+					"or not a copy change. If it starts a new copy that none of those covers, extend provision.CopySince "+
+					"(copysince.go) first, then pin it here with why.",
 					kind, fn, n, want, strings.Join(at, "\n\t"))
 			}
 		}
@@ -372,11 +372,11 @@ func TestCopySincePathInventory(t *testing.T) {
 }
 
 // copyInventory is every production site, by kind and enclosing function,
-// each with why copySince needs no new source for it. The five reasons:
+// each with why provision.CopySince needs no new source for it. The five reasons:
 //
-//   - close: a move close, which writes LastMove.At (copySince).
+//   - close: a move close, which writes LastMove.At (provision.CopySince).
 //   - re-home: a Region change outside a guarded move, which writes
-//     RegionChangedAt (copySince) in the same write.
+//     RegionChangedAt (provision.CopySince) in the same write.
 //   - flip: a Region change while Move is set; the record shows no
 //     verdict until the close, which writes LastMove.At.
 //   - create: a new record with a new CreatedAt, so a new incarnation.

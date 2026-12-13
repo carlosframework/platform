@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
@@ -43,18 +44,18 @@ var planLimits atomic.Pointer[planLimitsSnapshot]
 // (Astra plans-2 finding 2). Readers never take it.
 var plansPassMu sync.Mutex
 
+// planReads is each served account's plan as its last successful limits
+// read gave it, and when, for the plan-copies file. It is kept beside
+// planLimits because a pass whose read fails keeps the account's old
+// limits, which must not make that read look fresh. Only plansPass touches
+// it, under plansPassMu.
+var planReads map[string]plaincopy.PlanAccount
+
+// plansNow is the plans pass's clock; a test sets it.
+var plansNow = time.Now
+
 // planLimitsFailures counts consecutive failing passes for log throttling.
 var planLimitsFailures atomic.Int64
-
-// planLimitsSwitchOn reads CARLOS_PLAN_LIMITS: off, false, 0 or no turn plans
-// off on this box; anything else, including unset, leaves them to the marker.
-func planLimitsSwitchOn(getenv func(string) string) bool {
-	switch strings.ToLower(strings.TrimSpace(getenv("CARLOS_PLAN_LIMITS"))) {
-	case "off", "false", "0", "no":
-		return false
-	}
-	return true
-}
 
 // planLimitsFor is sqid's limits, or false when plans are off or the account
 // has no record.
@@ -73,10 +74,14 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	if !planLimitsSwitchOn(getenv) {
+	if !plans.LimitsSwitchOn(getenv) {
 		planLimits.Store(nil)
+		planReads = nil
+		planCopiesStop(getenv, log.Printf)
 		return
 	}
+	// Each read is dated from before it was asked.
+	stateAt := plansNow()
 	marker, _, err := plans.GetMarker(ctx, s)
 	if err != nil {
 		planLimitsFailed("marker: %v", err)
@@ -85,8 +90,15 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 	if marker == nil || !marker.Enabled {
 		planLimits.Store(nil)
 		planLimitsFailures.Store(0)
+		planReads = nil
+		planCopiesWrite(getenv, plaincopy.PlanFile{State: plaincopy.PlanOff, StateAt: stateAt})
 		return
 	}
+	// The marker was read and says on, so every way out from here writes
+	// the plan-copies file: an earlier off must not outlive it.
+	defer func() {
+		planCopiesWrite(getenv, plaincopy.PlanFile{State: plaincopy.PlanOn, StateAt: stateAt, Accounts: planReads})
+	}()
 	routes, err := reg.List()
 	if err != nil {
 		planLimitsFailed("routes: %v", err)
@@ -96,6 +108,7 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 	next := &planLimitsSnapshot{byAccount: map[string]plans.Limits{}, throttle: map[string]plans.Throttle{},
 		disabled: map[string]map[string]bool{}}
 	seen := map[string]bool{}
+	reads := map[string]plaincopy.PlanAccount{}
 	failed := false
 	for _, rt := range routes {
 		if rt.Kind == "status" {
@@ -106,7 +119,17 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 			continue
 		}
 		seen[sqid] = true
+		readAt := plansNow()
 		rec, _, err := plans.GetLimits(ctx, s, sqid)
+		if last, ok := planReads[sqid]; err != nil && ok {
+			reads[sqid] = last
+		} else if err == nil {
+			read := plaincopy.PlanAccount{ReadAt: readAt}
+			if rec != nil {
+				read.HistoryDays = rec.Limits.HistoryDays
+			}
+			reads[sqid] = read
+		}
 		switch {
 		case err != nil:
 			failed = true
@@ -137,10 +160,46 @@ func plansPass(ctx context.Context, s release.Store, reg *registry.Registry, get
 		}
 	}
 	planLimits.Store(next)
+	planReads = reads
 	if !failed {
 		planLimitsFailures.Store(0)
 	}
 	notifyAwakeThrottled(prev, next)
+}
+
+// writePlanFile and removePlanFile are plaincopy's; a test makes them fail.
+var (
+	writePlanFile  = plaincopy.WritePlanFile
+	removePlanFile = plaincopy.RemovePlanFile
+)
+
+// planCopiesWrite records f, the box's plan decisions for daily copies, for
+// the restore drill (plain-backup spec §4.3). A write that fails is logged
+// and removes the earlier file, as boxself.Write does: f may take back what
+// that one granted. A root-run agent writes nothing under <data>/monitor
+// (ls284).
+func planCopiesWrite(getenv func(string) string, f plaincopy.PlanFile) {
+	if !drillRecordsArmed(agentEuid()) {
+		return
+	}
+	if err := writePlanFile(dataDirFrom(getenv), f); err != nil {
+		log.Printf("agent: plans pass: the plan decisions for daily copies could not be written: %v", err)
+		if err := removePlanFile(dataDirFrom(getenv)); err != nil {
+			log.Printf("agent: plans pass: the earlier plan decisions for daily copies could not be removed either: %v", err)
+		}
+	}
+}
+
+// planCopiesStop removes the plan-copies file when CARLOS_PLAN_LIMITS is
+// off on this box, so what it last granted does not outlive the pass that
+// keeps it true. The agent calls it at start and plansPass on every pass.
+func planCopiesStop(getenv func(string) string, logf func(string, ...any)) {
+	if plans.LimitsSwitchOn(getenv) || !drillRecordsArmed(agentEuid()) {
+		return
+	}
+	if err := removePlanFile(dataDirFrom(getenv)); err != nil {
+		logf("agent: the plan decisions for daily copies could not be removed: %v", err)
+	}
 }
 
 // planAwakeThrottled is told each account that has just become

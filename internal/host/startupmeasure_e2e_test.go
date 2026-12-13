@@ -195,6 +195,7 @@ type measuredLine struct {
 // markdown for this size.
 func measureStartup(t *testing.T, n int, lat time.Duration) string {
 	ctx := context.Background()
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir()) // the plans pass writes its plan-copies file there
 	w := newFleetWorld(t, fleetOpts{})
 	b := w.pi1
 

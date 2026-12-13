@@ -203,15 +203,15 @@ func TestAcceptVerdictTable(t *testing.T) {
 // TestCopySinceEveryMoveOutcome: every move close, done, rolled back or
 // aborted, starts a new copy at LastMove.At.
 func TestCopySinceEveryMoveOutcome(t *testing.T) {
-	if got := copySince(vaRecord("ie")); !got.IsZero() {
-		t.Fatalf("copySince with no move = %v, want zero", got)
+	if got := provision.CopySince(vaRecord("ie")); !got.IsZero() {
+		t.Fatalf("CopySince with no move = %v, want zero", got)
 	}
 	closed := vaNow.Add(-24 * time.Hour)
 	for _, outcome := range []string{"done", "rolled_back", "aborted"} {
 		rec := vaRecord("ie")
 		rec.LastMove = &provision.MoveOutcome{ID: "mv_1", Outcome: outcome, At: closed}
-		if got := copySince(rec); !got.Equal(closed) {
-			t.Fatalf("%s: copySince = %v, want %v", outcome, got, closed)
+		if got := provision.CopySince(rec); !got.Equal(closed) {
+			t.Fatalf("%s: CopySince = %v, want %v", outcome, got, closed)
 		}
 		before := vaBox(t, rec, "box-a", dbverify.ResultPassed, closed.Add(-time.Minute))
 		if ok, _ := acceptVerdict(rec, "ie", vaPrefix, before, vaNow); ok {
@@ -472,33 +472,6 @@ func TestAcceptedTest(t *testing.T) {
 	only.relist(g.ctx, vaNow)
 	if _, ok, refused := srv.acceptedTest(uk, vaNow); !ok || refused {
 		t.Fatalf("another region: ok %v, prefix refused %v; want true, false", ok, refused)
-	}
-}
-
-// TestCopySinceTakesTheLaterBoundary: copySince is the later of the last
-// move's close and the last re-home outside a guarded move; a record with
-// neither field set behaves as before (zero), and one with only LastMove as
-// before (LastMove.At).
-func TestCopySinceTakesTheLaterBoundary(t *testing.T) {
-	early, late := vaNow.Add(-48*time.Hour), vaNow.Add(-24*time.Hour)
-	for name, c := range map[string]struct {
-		lastMove, regionChanged time.Time
-		want                    time.Time
-	}{
-		"neither":                 {want: time.Time{}},
-		"last move only":          {lastMove: late, want: late},
-		"re-home only":            {regionChanged: late, want: late},
-		"last move after re-home": {lastMove: late, regionChanged: early, want: late},
-		"re-home after last move": {lastMove: early, regionChanged: late, want: late},
-	} {
-		rec := vaRecord("ie")
-		if !c.lastMove.IsZero() {
-			rec.LastMove = &provision.MoveOutcome{ID: "mv_1", Outcome: "done", At: c.lastMove}
-		}
-		rec.RegionChangedAt = c.regionChanged
-		if got := copySince(rec); !got.Equal(c.want) {
-			t.Errorf("%s: copySince = %v, want %v", name, got, c.want)
-		}
 	}
 }
 

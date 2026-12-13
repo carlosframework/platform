@@ -44,6 +44,7 @@ type walkWorld struct {
 func newWalkWorld(t *testing.T, n int) *walkWorld {
 	t.Helper()
 	ctx := context.Background()
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir()) // the plans pass writes its plan-copies file there
 	w := newFleetWorld(t, fleetOpts{})
 	b := w.pi1
 	relPub, relPriv, err := ed25519.GenerateKey(nil)

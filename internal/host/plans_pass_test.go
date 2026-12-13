@@ -5,6 +5,7 @@ package host
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -42,7 +43,8 @@ func (c *plansCountingStore) reset() {
 
 func plansWorld(t *testing.T) (*plansCountingStore, *registry.Registry) {
 	t.Helper()
-	t.Cleanup(func() { planLimits.Store(nil) })
+	t.Cleanup(func() { planLimits.Store(nil); planReads = nil })
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir()) // the pass writes its plan-copies file there
 	s := &plansCountingStore{Store: release.NewDirStore(t.TempDir()), fail: map[string]bool{}}
 	reg := edgesTestRegistry(t)
 	for _, rt := range []registry.Route{
@@ -82,14 +84,21 @@ func putAccountLimits(t *testing.T, s release.Store, sqid string, idle int) {
 	}
 }
 
-func plansNoEnv(string) string { return "" }
-
-func TestPlanLimitsSwitch(t *testing.T) {
-	for v, want := range map[string]bool{"": true, "on": true, "off": false, "OFF": false, "false": false, "0": false, "no": false, " off ": false} {
-		if got := planLimitsSwitchOn(func(string) string { return v }); got != want {
-			t.Errorf("CARLOS_PLAN_LIMITS=%q: on = %v, want %v", v, got, want)
-		}
+// plansNoEnv is an environment with nothing in it but the test's data
+// directory.
+func plansNoEnv(k string) string {
+	if k == "CARLOS_DATA_DIR" {
+		return os.Getenv(k)
 	}
+	return ""
+}
+
+// plansOffEnv is plansNoEnv with the box's plan limits switched off.
+func plansOffEnv(k string) string {
+	if k == "CARLOS_PLAN_LIMITS" {
+		return "off"
+	}
+	return plansNoEnv(k)
 }
 
 func TestPlansPassOffReadsOnlyTheMarker(t *testing.T) {
@@ -114,7 +123,7 @@ func TestPlansPassBoxSwitchOffReadsNothing(t *testing.T) {
 		t.Fatal("setup: limits not loaded")
 	}
 	s.reset()
-	plansPass(context.Background(), s, reg, func(string) string { return "off" })
+	plansPass(context.Background(), s, reg, plansOffEnv)
 	if len(s.gets) != 0 {
 		t.Fatalf("switched-off box read %v", s.gets)
 	}

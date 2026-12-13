@@ -159,7 +159,8 @@ type ciWorld struct {
 
 func newCIWorld(t *testing.T) *ciWorld {
 	t.Helper()
-	t.Setenv("CARLOS_HOST_CLAIM", "") // the appconfig and provision guards read the process env
+	t.Setenv("CARLOS_HOST_CLAIM", "")        // the appconfig and provision guards read the process env
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir()) // the plans pass writes its plan-copies file there
 	ctx := context.Background()
 	w := &ciWorld{live: newCICountingStore(t), acct: domains.Sqid(2), now: time.Date(2026, 10, 21, 9, 0, 0, 0, time.UTC)}
 	manifest, err := json.Marshal(map[string]any{"id": 2, "sqid": w.acct, "name": "fixture", "created_at": w.now})

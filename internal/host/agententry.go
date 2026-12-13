@@ -75,6 +75,9 @@ func agentEntry(getenv func(string) string, resolve func() (string, error), back
 	if err := boxself.ReapStaging(dataDirFrom(getenv)); err != nil {
 		logf("agent: clearing crashed writes in the restore drill's records: %v", err)
 	}
+	// Nor does a plan decision outlive the pass that made it: a box whose
+	// plan limits are now switched off starts with none.
+	planCopiesStop(getenv, logf)
 	selfCtx, stopSelf := context.WithCancel(context.Background())
 	publish := func() { publishBoxSelf(dataDirFrom(getenv), groupReferenced(getenv), time.Now(), logf) }
 	publish()
@@ -95,9 +98,9 @@ func agentEntry(getenv func(string) string, resolve func() (string, error), back
 var agentEuid = os.Geteuid
 
 // drillRecordsArmed reports whether an agent running as euid writes the
-// restore drill's records (self.json, verify-assign.json) and reads its
-// local verdicts (verify.json), all under <data>/monitor, which the
-// carlos user owns. A root-run agent does none of it (census ruling
+// restore drill's records (self.json, verify-assign.json,
+// plan-copies.json) and reads its local verdicts (verify.json), all under
+// <data>/monitor, which the carlos user owns. A root-run agent does none of it (census ruling
 // ls284, #280, as restartWatchFile and engineBeatArmed): root takes no
 // input or authority from a file an agent-user process can write. The
 // shipped unit runs the agent as carlos, so this costs nothing there.

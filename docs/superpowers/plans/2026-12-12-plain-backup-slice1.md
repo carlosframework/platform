@@ -293,15 +293,22 @@ reads `off` in the published record and in the fleet row.
   `internal/console/copysince_paths_test.go:334`.
 - Create: `internal/plaincopy/eligible.go`
 - Test: `internal/provision/copysince_test.go`,
-  `internal/plaincopy/eligible_test.go`
+  `internal/plaincopy/eligible_test.go`,
+  `internal/ops/plaincopy_identity_test.go`
 
 **Interfaces:**
 - Produces: `plaincopy.Route{Host string; Hibernate, Sidecar, HA bool}`.
 - Produces: `plaincopy.LocalScope(rt Route, claimsOff bool) Reason`. It
   needs no request. The order is `Claims`, then `Scope` (sidecar or not
   hibernating), then `HA`, otherwise `OK`.
+- Produces: `plaincopy.Identity{Account, App, Host, Region, Incarnation
+  string}`, the fields of `dbreads.Identity` in the same order.
+  `plaincopy` can't import `dbreads`, which reaches `dbverify`, which
+  imports `plaincopy`. Callers convert with `dbreads.Identity(id)`, so a
+  drift between the two fails to compile. A test in `internal/ops` pins
+  the conversion.
 - Produces: `plaincopy.Eligible(obs provision.Observation, boxRegion
-  string) (dbreads.Identity, time.Time, Reason)`. It requires:
+  string) (plaincopy.Identity, time.Time, Reason)`. It requires:
   - `obs.Present`, `obs.Rec != nil`, `obs.Verdict == LifetimeValid`,
     `!obs.Rec.Retired`;
   - `obs.Rec.KindOrDefault() == "instance"` (`provision.go:508`);
@@ -339,8 +346,9 @@ reads `off` in the published record and in the fleet row.
 - Create: `internal/plaincopy/planfile.go`
 - Modify: `internal/host/plans_pass.go:68-130`
 - Modify: `internal/host/claimcensus.go:104-126`
-- Test: `internal/plaincopy/planfile_test.go`,
-  `internal/host/plans_pass_test.go`
+- Test: `internal/plaincopy/planfile_linux_test.go`,
+  `internal/host/plans_copies_linux_test.go` (`boxself` writes only on
+  Linux), `internal/plans/marker_test.go`
 
 **Interfaces:**
 - Produces:
@@ -352,8 +360,12 @@ reads `off` in the published record and in the fleet row.
   - `WritePlanFile(dataDir string, f PlanFile) error`, through
     `boxself.WriteFile`;
   - `RemovePlanFile(dataDir) error`;
-  - `PlanAllows(dataDir, sqid string, now time.Time) Reason`, which
-    returns `OK` or `Plan`.
+  - `PlanAllows(limitsOn bool, dataDir, sqid string, now time.Time)
+    Reason`, which returns `OK` or `Plan`. With `limitsOn` false it
+    returns `Plan` without opening the file (astra code R1 P1.3);
+  - `plans.LimitsSwitchOn(getenv func(string) string) bool`, the one
+    parse of `CARLOS_PLAN_LIMITS`, moved from the host package so the
+    drill calls it too.
 
 **Rules:**
 - The file is written only after a successful marker read. With no
@@ -366,7 +378,12 @@ reads `off` in the published record and in the fleet row.
   `CARLOS_PLAN_LIMITS=off`, the pass stores nil and returns
   (`plans_pass.go:76-79`). Before returning, it now calls
   `RemovePlanFile`. The agent also calls it at startup when the switch is
-  off. A stale grant can't outlive its producer.
+  off. A root-run agent leaves `<data>/monitor` alone, and a group agent
+  may still be waiting for its reference, so the drill passes the switch
+  to `PlanAllows` as well. A stale grant can't outlive its producer.
+- **A failed replacement (astra code R1 P1.2).** When the file can't be
+  written, the earlier one is removed.
+- **An incomplete file** (no `accounts`, or `null`) gives `Plan`.
 
 - [ ] **Step 1: Write the failing tests.**
   - `TestPlanFilePartialPass`. At t0 the marker and accounts A and B
@@ -384,6 +401,10 @@ reads `off` in the published record and in the fleet row.
     3. the file is gone, and `PlanAllows` gives `Plan`.
   - `TestPlanFileRemovedAtStartupWhenLimitsOff`: a permissive file exists
     before agent start with the switch off. After startup it is gone.
+  - `TestPlanFileSwitchOff`: a fresh, permissive file with the switch off
+    gives `Plan`.
+  - `TestPlanFileFailedReplacement`: a permissive file is there and the
+    next write fails; the file is gone and `PlanAllows` gives `Plan`.
   - `TestPlanFileFuture`.
   - `TestPlanFileHistoryDays`: 0 and 6 give `Plan`; 7, 106751 and
     `math.MaxInt` give `OK`.
@@ -592,7 +613,7 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
   - `Drill.drillOne` (`:454`) passes the bracket (`:463`).
 - Modify: `internal/ops/ops.go`:
   - the production `Drill` (`:566`) gains `ClaimsOff`, `Judge`,
-    `DataDir`, `PlainOn`, `BoxRegion` and `Data`;
+    `DataDir`, `PlainOn`, `PlanLimitsOn`, `BoxRegion` and `Data`;
   - **`hibernateRun.run` (`:455`)**, before it returns, prints one line
     with the run's plain-copy totals (astra plan R2 P2):
     - deployment GETs and data PUTs, as SDK attempts, summed from
@@ -621,6 +642,8 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
 - The production `Drill` fields come from:
   - `ClaimsOff`: `!hostwrite.Enabled(os.Getenv)`;
   - `Judge`: `provision.NewLifetimeJudge()` when claims are off;
+  - `PlanLimitsOn`: `plans.LimitsSwitchOn(os.Getenv)`. The drill's unit
+    loads the same `host.env` as the agent;
   - `Data`: a metered S3Store on `CARLOS_HIBERNATE_BUCKET`.
 - `PutFileCreateOnly` returns the HTTP status, so the caller can tell 412
   from 409.
@@ -629,12 +652,13 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
 
 1. **Local, no request.** `PlainOn` (else `Off`), then
    `LocalScope(rt, d.ClaimsOff)`, then `res.plainRefuse`, then
-   `PlanAllows`, then `VerdictAllows(d.DataDir, bucket)`, then size (at
-   most 4 GiB).
+   `PlanAllows(d.PlanLimitsOn, d.DataDir, sqid, now())`, then
+   `VerdictAllows(d.DataDir, bucket, now())`, then size (at most 4 GiB).
 2. **Final check.** `d.Judge.Observe`, then the trash-marker GET. A
    marker GET error is `RecordChanged` (fail closed). Then
-   `Eligible(obs, d.BoxRegion)`. Its identity must equal
-   `bracket.Identity`, and its `since` must equal `bracket.since`.
+   `Eligible(obs, d.BoxRegion)`. Its identity, converted with
+   `dbreads.Identity(id)`, must equal `bracket.Identity`, and its `since`
+   must equal `bracket.since`.
 3. **PUT.** `PutFileCreateOnly` to `Key(host, inc, since, now)`, under
    `min(10m, run deadline)`. 412 is `Exists`; any other failure is
    `PutFailed`.

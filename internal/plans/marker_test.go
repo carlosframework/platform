@@ -56,3 +56,17 @@ func TestPutMarkerIsCAS(t *testing.T) {
 		t.Fatalf("second create-only put: %v", err)
 	}
 }
+
+func TestLimitsSwitchOn(t *testing.T) {
+	for v, want := range map[string]bool{"": true, "on": true, "off": false, "OFF": false, "false": false, "0": false, "no": false, " off ": false} {
+		got := LimitsSwitchOn(func(k string) string {
+			if k != "CARLOS_PLAN_LIMITS" {
+				t.Errorf("asked for %s", k)
+			}
+			return v
+		})
+		if got != want {
+			t.Errorf("CARLOS_PLAN_LIMITS=%q: on = %v, want %v", v, got, want)
+		}
+	}
+}

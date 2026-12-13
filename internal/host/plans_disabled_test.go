@@ -86,12 +86,7 @@ func TestDisabledOffWithPlanLimitsOff(t *testing.T) {
 	s, reg := plansWorld(t)
 	putMarker(t, s, true)
 	putDisabledLimits(t, s, "bab", "a.example")
-	plansPass(context.Background(), s, reg, func(k string) string {
-		if k == "CARLOS_PLAN_LIMITS" {
-			return "off"
-		}
-		return ""
-	})
+	plansPass(context.Background(), s, reg, plansOffEnv)
 	if planDisabledFor(throttledRoute, "a.example") {
 		t.Fatal("disabled with CARLOS_PLAN_LIMITS=off")
 	}
@@ -140,7 +135,8 @@ func TestAssetBlocksWithheldWhileThrottledOrLapsed(t *testing.T) {
 		}, []string{alias}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Cleanup(func() { planLimits.Store(nil) })
+			t.Cleanup(func() { planLimits.Store(nil); planReads = nil })
+			t.Setenv("CARLOS_DATA_DIR", t.TempDir()) // the pass writes its plan-copies file there
 			ctx := context.Background()
 			w := newAssetWorld(t)
 			w.ship("v1", "/assets/")

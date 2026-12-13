@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -57,4 +58,16 @@ func PutMarker(ctx context.Context, s release.Store, m *Marker, ifMatch string) 
 		return "", err
 	}
 	return s.Put(ctx, MarkerKey(), append(body, '\n'), ifMatch)
+}
+
+// LimitsSwitchOn reads CARLOS_PLAN_LIMITS from a box's environment: off,
+// false, 0 or no turns plan limits off on that box; anything else, unset
+// included, leaves them to the marker. The agent's plans pass and the
+// restore drill both ask it, so the two agree.
+func LimitsSwitchOn(getenv func(string) string) bool {
+	switch strings.ToLower(strings.TrimSpace(getenv("CARLOS_PLAN_LIMITS"))) {
+	case "off", "false", "0", "no":
+		return false
+	}
+	return true
 }

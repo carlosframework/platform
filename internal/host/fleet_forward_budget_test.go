@@ -259,6 +259,7 @@ func newBudgetWorld(t *testing.T, c budgetCase) *budgetWorld {
 // tick run it on the hub, with cfg as the instance pass's config.
 func (w *budgetWorld) passSet(t *testing.T, cfg provision.ReconcileConfig) {
 	t.Helper()
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir()) // the plans pass writes its plan-copies file there
 	ctx := provision.WithLifetimes(context.Background(), w.judge)
 	if err := provision.Reconcile(ctx, w.s, w.reg, cfg); err != nil {
 		t.Fatalf("instance pass: %v", err)
