@@ -268,7 +268,7 @@ func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) (uin
 // could not open or read the copy, and a failed restore, keep their own
 // error unmarked.
 func VerifyReplicaAt(ctx context.Context, bucket, prefix, region, dir string, txid uint64) (uint32, error) {
-	return verifyRestored(ctx, prefix, dir, func(out string) (bool, error) {
+	return verifyRestored(ctx, prefix, dir, ChangeCounter, func(out string) (bool, error) {
 		return restoreForVerify(ctx, out, bucket, prefix, region, ltx.TXID(txid))
 	})
 }
@@ -277,7 +277,7 @@ func VerifyReplicaAt(ctx context.Context, bucket, prefix, region, dir string, tx
 // built (prefix names the copy in dir only): the same pinned restore,
 // check, change counter and sweep.
 func VerifyClientAt(ctx context.Context, client litestream.ReplicaClient, prefix, dir string, txid uint64) (uint32, error) {
-	return verifyRestored(ctx, prefix, dir, func(out string) (bool, error) {
+	return verifyRestored(ctx, prefix, dir, ChangeCounter, func(out string) (bool, error) {
 		return restoreRecorded(ctx, client, out, ltx.TXID(txid))
 	})
 }
@@ -298,6 +298,14 @@ type ReplicaReader interface {
 // whatever rd is underneath.
 func VerifyReaderAt(ctx context.Context, rd ReplicaReader, prefix, dir string, txid uint64) (uint32, error) {
 	return VerifyClientAt(ctx, readOnlyClient{rd: rd}, prefix, dir, txid)
+}
+
+// VerifyDrillAt lets the nightly drill inspect its clean scratch copy
+// before the sweep. Other restore callers keep their ChangeCounter contract.
+func VerifyDrillAt(ctx context.Context, rd ReplicaReader, prefix, dir string, txid uint64, inspect func(string) (uint32, error)) (uint32, error) {
+	return verifyRestored(ctx, prefix, dir, inspect, func(out string) (bool, error) {
+		return restoreRecorded(ctx, readOnlyClient{rd: rd}, out, ltx.TXID(txid))
+	})
 }
 
 // ErrReadOnly is every write a verify restore's client is asked for.
@@ -346,7 +354,7 @@ func (e checkError) Unwrap() []error { return []error{ErrCheckFailed, e.err} }
 
 // verifyRestored is VerifyReplicaAt's body: restore writes the copy at the
 // path it is given.
-func verifyRestored(ctx context.Context, prefix, dir string, restore func(out string) (bool, error)) (uint32, error) {
+func verifyRestored(ctx context.Context, prefix, dir string, counter func(string) (uint32, error), restore func(out string) (bool, error)) (uint32, error) {
 	out := filepath.Join(dir, "verify-"+filepath.Base(prefix)+".db")
 	// A retry must not trip over a previous attempt's file: litestream refuses
 	// to restore over an existing output path.
@@ -386,7 +394,7 @@ func verifyRestored(ctx context.Context, prefix, dir string, restore func(out st
 	// The counter is read BEFORE the deferred sweep removes the copy: it is
 	// what lets the caller ask the second question, whether this replica is
 	// still tracking its source (see ops.replicaFreshness).
-	return ChangeCounter(out)
+	return counter(out)
 }
 
 // ChangeCounter reads the SQLite file-change counter: bytes 24-27 of the

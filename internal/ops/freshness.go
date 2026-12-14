@@ -1,58 +1,28 @@
 package ops
 
-// Is the replica CURRENT, not merely restorable?
-//
-// The drill's original question — "does this replica restore clean?" — has a
-// blind spot that only shows up in the failure it is meant to catch. A
-// replicator that dies leaves behind a replica that is valid SQLite, restores
-// perfectly, and passes `integrity_check` forever, while the database it
-// mirrors moves on without it. The drill stays green; the backup quietly
-// becomes a snapshot of the day the replicator died.
-//
-// This is not hypothetical. On 2026-08-11 the flagship's litestream exited
-// with "permission denied" writing its shadow WAL into a DynamicUser tenant's
-// state directory (a root drop-in fixed it the same minute). Had nobody been
-// watching the journal, nothing in the platform would have said a word: the
-// next morning's drill would have restored four frozen replicas and reported
-// them clean.
-//
-// The signal used here is SQLite's own: the file-change counter in the
-// database header, which advances on every write transaction that reaches the
-// main database file. Compare the source's counter with the restored copy's,
-// and a replica that has stopped tracking its source shows up as a number that
-// stopped moving. No S3 layout knowledge, no litestream version dependency,
-// no clock skew between machines — the comparison is between two files this
-// process just read.
+// Both drills compare SQLite main-file change counters. A lower
+// restored counter after the grace period is a failure. Equal counters
+// cannot establish database identity or account for WAL-only commits.
 
 import (
+	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/lease"
 )
 
-// staleGrace is how long a source must have been QUIET before a replica that
-// trails it is called stale. It exists to make false alarms impossible in the
-// ordinary case: a database written seconds before the drill ran is expected
-// to be a transaction or two ahead of its replica, and reporting that as a
-// fault would put the drill permanently red on the busiest — most valuable —
-// databases on the box, which is precisely how a check stops being read.
-//
-// 15 minutes is far longer than any replication lag this fleet has (litestream
-// syncs on change, seconds at most) and far shorter than the gap that matters
-// (a replicator that died).
+// Allow recent writes time to replicate before failing a lower counter.
 const staleGrace = 15 * time.Minute
 
 type freshness int
 
 const (
-	// freshnessCurrent: the replica is level with or ahead of a source in
-	// rollback-journal mode (header bytes 18 and 19 both 1), whose change
-	// counter moves on every commit. The only outcome that counts as current.
-	freshnessCurrent freshness = iota
-	// freshnessStale: the source has been quiet for longer than staleGrace and
-	// the replica is STILL behind it. Replication is not happening.
+	// Only the counter ordering is known, even for rollback journals.
+	freshnessNotBehind freshness = iota
+	// A lower counter after the grace period.
 	freshnessStale
 	// freshnessNoSource: the config names a database that is not on disk. The
 	// replica cannot ever advance again, and nothing is watching the gap.
@@ -67,10 +37,10 @@ const (
 
 func (f freshness) String() string {
 	switch f {
-	case freshnessCurrent:
-		return "current"
+	case freshnessNotBehind:
+		return "not behind"
 	case freshnessStale:
-		return "STALE"
+		return "behind"
 	case freshnessNoSource:
 		return "no-source"
 	default:
@@ -84,43 +54,36 @@ func (f freshness) String() string {
 func ChangeCounter(path string) (uint32, error) { return lease.ChangeCounter(path) }
 
 // replicaFreshness compares a restored replica against the live database it
-// mirrors. srcModTime is the source's last-modified time, passed in so the
-// caller stats once and tests can drive the grace window.
-func replicaFreshness(srcPath, restoredPath string, srcModTime time.Time) (freshness, string) {
-	restoredCounter, err := ChangeCounter(restoredPath)
-	if err != nil {
-		return freshnessUnknown, fmt.Sprintf("restored header unreadable: %v", err)
-	}
-	return replicaFreshnessCounter(srcPath, restoredCounter, srcModTime)
+// mirrors. The source time comes from the same descriptor as its counter.
+func replicaFreshness(srcPath, restoredPath string) (freshness, string) {
+	restored, _, err := drillHeader(restoredPath)
+	return replicaFreshnessCounter(srcPath, restored.Counter, err)
 }
 
-// replicaFreshnessCounter is replicaFreshness for a caller that already holds
-// the restored copy's counter and no longer has the file — which is the
-// hibernation drill, where lease.VerifyReplica reads the counter and then
-// sweeps its throwaway copy in the same call.
-func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime time.Time) (freshness, string) {
-	src, err := lease.ReadHeader(srcPath)
+// Both drills call this only for an expected source. Its absence is
+// a failure even without a restored counter. Otherwise an unavailable
+// counter is unknown and its numeric value must never be compared.
+func replicaFreshnessCounter(srcPath string, restoredCounter uint32, counterErr error) (freshness, string) {
+	src, srcModTime, err := drillHeader(srcPath)
 	srcCounter, mode := src.Counter, src.Mode
 	if os.IsNotExist(err) {
 		return freshnessNoSource, "source database is not on disk — this replica can never advance again"
 	}
+	if counterErr != nil {
+		return freshnessUnknown, fmt.Sprintf("restored header unreadable: %v", counterErr)
+	}
 	if err != nil {
 		return freshnessUnknown, fmt.Sprintf("source header unreadable: %v", err)
 	}
+	if mode != [2]byte{1, 1} && mode != [2]byte{2, 2} {
+		return freshnessUnknown, fmt.Sprintf("journal mode not recognised: header bytes 18 and 19 are %d and %d", mode[0], mode[1])
+	}
 	if restoredCounter >= srcCounter {
-		switch mode {
-		case [2]byte{1, 1}:
-			// Rollback journal: every commit moves the counter.
-			return freshnessCurrent, ""
-		case [2]byte{2, 2}:
-			// In WAL mode a commit does not move the counter; only a
-			// checkpoint does. A copy level with it may still lack every
-			// write since the last checkpoint.
+		if mode == [2]byte{2, 2} {
+			// A level main-file counter can miss every uncheckpointed write.
 			return freshnessUnknown, "WAL mode, where the change counter does not track writes"
-		default:
-			// Only (1,1) is evidence that commits move the counter.
-			return freshnessUnknown, fmt.Sprintf("journal mode not recognised: header bytes 18 and 19 are %d and %d", mode[0], mode[1])
 		}
+		return freshnessNotBehind, ""
 	}
 	if quiet := time.Since(srcModTime); quiet <= staleGrace {
 		// Behind, but the source was written within the grace window. That
@@ -129,16 +92,52 @@ func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime 
 		return freshnessUnknown, fmt.Sprintf("behind a write made in the last %d minutes", int(staleGrace/time.Minute))
 	}
 	return freshnessStale, fmt.Sprintf(
-		"replica is at change %d, the live database at %d, and the database has been quiet since %s — replication has stopped",
+		"backup change counter %d, live file %d, live file unchanged since %s",
 		restoredCounter, srcCounter, srcModTime.UTC().Format(time.RFC3339))
 }
 
-// sourceModTime is the source database's mtime, or the zero time when it
-// cannot be stated (which replicaFreshness will treat through its own paths).
-func sourceModTime(path string) time.Time {
-	fi, err := os.Stat(path)
+// drillHeader checks the fixed SQLite header and file extent before
+// trusting the counter. This is not a page integrity or identity check.
+// Keep the original open error so callers can distinguish a missing file.
+func drillHeader(path string) (lease.Header, time.Time, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return time.Time{}
+		return lease.Header{}, time.Time{}, err
 	}
-	return fi.ModTime()
+	defer f.Close()
+
+	var header [100]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return lease.Header{}, time.Time{}, fmt.Errorf("read header: %w", err)
+	}
+	if string(header[:16]) != "SQLite format 3\x00" {
+		return lease.Header{}, time.Time{}, fmt.Errorf("not a SQLite database")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return lease.Header{}, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() || !validSQLiteHeader(header, info.Size()) {
+		return lease.Header{}, time.Time{}, fmt.Errorf("invalid SQLite database header or file size")
+	}
+	return lease.Header{Counter: binary.BigEndian.Uint32(header[24:28]), Mode: [2]byte{header[18], header[19]}}, info.ModTime(), nil
+}
+
+// The database size in pages is authoritative only when the change
+// counter matches version-valid-for. WAL checkpointing can leave the
+// physical extent larger than the committed image (SQLite format §1.3).
+func validSQLiteHeader(h [100]byte, size int64) bool {
+	page := int64(binary.BigEndian.Uint16(h[16:18]))
+	if page == 1 {
+		page = 65536
+	}
+	if page < 512 || page&(page-1) != 0 || page-int64(h[20]) < 480 || size < page || size%page != 0 {
+		return false
+	}
+	if h[21] != 64 || h[22] != 32 || h[23] != 32 || binary.BigEndian.Uint32(h[44:48]) > 4 ||
+		binary.BigEndian.Uint32(h[56:60]) > 3 || [20]byte(h[72:92]) != [20]byte{} {
+		return false
+	}
+	pages := binary.BigEndian.Uint32(h[28:32])
+	return binary.BigEndian.Uint32(h[24:28]) != binary.BigEndian.Uint32(h[92:96]) || int64(pages) <= size/page
 }

@@ -599,7 +599,7 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		return fmt.Errorf("restore-verify: no databases in %s — regenerate it: carlos ops litestream", cfgPath)
 	}
 
-	failures, stale, current, unknown := 0, 0, 0, 0
+	failures, stale, notBehind, unknown := 0, 0, 0, 0
 	for _, db := range dbs {
 		// Sweep this database's copy however the check ends — a failure must
 		// not leave the wreckage behind for the next restore to be charged for.
@@ -619,7 +619,7 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		var fresh freshness
 		var freshDetail string
 		if err == nil {
-			fresh, freshDetail = replicaFreshness(db, out, sourceModTime(db))
+			fresh, freshDetail = replicaFreshness(db, out)
 		}
 		removeRestored(out) // every path, success included
 		if err != nil {
@@ -630,23 +630,24 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		switch fresh {
 		case freshnessStale:
 			stale++
-			fmt.Printf("STALE %s: %s\n", db, freshDetail)
+			fmt.Printf("BEHIND %s: %s\n", db, freshDetail)
 		case freshnessNoSource:
 			stale++
 			fmt.Printf("STALE %s: %s\n", db, freshDetail)
-		case freshnessCurrent:
-			current++
-			fmt.Printf("ok    %s (restored clean, current)\n", db)
+		case freshnessNotBehind:
+			notBehind++
+			fmt.Printf("NOT BEHIND %s (restored clean, change counter not behind the live file)\n", db)
 		default:
 			// The restore passed; its freshness is neither current nor an
 			// alarm, and is counted apart — see the freshness doc.
 			unknown++
-			fmt.Printf("ok    %s (restored clean, freshness unknown: %s)\n", db, freshDetail)
+			fmt.Printf("UNKNOWN %s (restored clean, freshness unknown: %s)\n", db, freshDetail)
 		}
 	}
+	fmt.Printf("restore-verify: %d not behind, %d restored with unknown freshness, %d behind or missing sources, %d failed restores\n", notBehind, unknown, stale, failures)
 	switch {
 	case failures > 0 && stale > 0:
-		return fmt.Errorf("restore-verify: %d of %d replicas failed to restore clean, and %d more restore but have stopped tracking their source",
+		return fmt.Errorf("restore-verify: %d of %d backups failed to restore, %d more are behind or missing their source",
 			failures, len(dbs), stale)
 	case failures > 0:
 		return fmt.Errorf("restore-verify: %d of %d replicas failed to restore clean", failures, len(dbs))
@@ -655,14 +656,9 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		// failure: what comes back is the database as it was when replication
 		// stopped. It fails the run for the same reason an unrestorable one
 		// does.
-		return fmt.Errorf("restore-verify: %d of %d replicas restore clean but have STOPPED TRACKING their source — replication is broken for them",
+		return fmt.Errorf("restore-verify: %d of %d backups are behind or missing their source",
 			stale, len(dbs))
 	}
-	if unknown > 0 {
-		fmt.Printf("restore-verify: all %d replicas restore clean; %d are current, %d could not be judged\n", len(dbs), current, unknown)
-		return nil
-	}
-	fmt.Printf("restore-verify: all %d replicas restore clean and are current\n", len(dbs))
 	return nil
 }
 

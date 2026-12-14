@@ -274,9 +274,9 @@ func newDrillFx(t *testing.T, hosts ...string) *drillFx {
 		return stagingSpy{fx: fx}, nil
 	})
 	real := localFreshness
-	swap(t, &localFreshness, func(dbPath string, counter uint32) (freshness, string) {
+	swap(t, &localFreshness, func(dbPath string, counter uint32, counterErr error) (freshness, string) {
 		fx.localReads.Add(1)
-		return real(dbPath, counter)
+		return real(dbPath, counter, counterErr)
 	})
 	return fx
 }
@@ -706,7 +706,7 @@ func TestVerifyHibernatingCatchesAStaleReplica(t *testing.T) {
 	if v.Result != dbverify.ResultFailed || v.Reason != ReasonStale || v.Freshness != dbverify.FreshnessStale {
 		t.Fatalf("a replica frozen while its instance kept writing: %+v", v)
 	}
-	if !strings.Contains(v.Detail, "replication has stopped") {
+	if !strings.Contains(v.Detail, "backup change counter") {
 		t.Fatalf("verdict does not say what is wrong: %q", v.Detail)
 	}
 }
@@ -1929,7 +1929,7 @@ func TestPlainOffPublishedAndCounted(t *testing.T) {
 		if v.Plain == nil || *v.Plain != want {
 			t.Fatalf("%s: plain %+v, want %+v", h, v.Plain, want)
 		}
-		if !strings.Contains(out, "ok         "+h+" ") || !strings.Contains(out, "           plain: not copied: off\n") {
+		if !strings.Contains(out, "UNKNOWN    "+h+" ") || !strings.Contains(out, "           plain: not copied: off\n") {
 			t.Fatalf("output lacks %s's pass and its plain line:\n%s", h, out)
 		}
 	}
@@ -1990,7 +1990,7 @@ func TestPrintVerdictPlainLine(t *testing.T) {
 		v := pass
 		v.Plain = c.plain
 		out := captureStdout(t, func() { printVerdict("a.example.com", v) })
-		head := "ok         a.example.com (txid 3, freshness unknown)\n"
+		head := "UNKNOWN    a.example.com (restored clean, freshness unknown, txid 3)\n"
 		if out != head+c.want {
 			t.Errorf("plain %+v printed\n%q\nwant\n%q", c.plain, out, head+c.want)
 		}
@@ -2137,5 +2137,50 @@ func TestVerifyPublisherFitsAfterRemoval(t *testing.T) {
 		if v.Plain == nil {
 			t.Fatalf("%s lost its plain outcome though the record fits after the removal", h)
 		}
+	}
+}
+
+func TestHibernateVerifySeparatesFreshnessFromRestore(t *testing.T) {
+	const held, other = "held.example.com", "other.example.com"
+	fx := newRunFx(t, held, other)
+	fx.writeSelf(fxSelf, false)
+	fx.holdLease(held)
+	for _, fresh := range []freshness{freshnessUnknown, freshnessNotBehind, freshnessStale} {
+		t.Run(fresh.String(), func(t *testing.T) {
+			swap(t, &localFreshness, func(path string, _ uint32, _ error) (freshness, string) {
+				if path != filepath.Join(fx.dataDir, held+".db") {
+					t.Errorf("unexpected source read: %s", path)
+				}
+				return fresh, ""
+			})
+			var code int
+			out := captureStdout(t, func() { code = fx.runner().run(context.Background()) })
+			if (code != 0) != (fresh == freshnessStale) {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+			local, err := fx.localCopy()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rec := range []*dbverify.Record{local, fx.published(fxSelf)} {
+				if v := rec.Hosts[other]; !v.OK() || v.Freshness != dbverify.FreshnessUnknown || v.UnverifiedRuns != 0 {
+					t.Errorf("unknown changed the restore or alert result: %+v", v)
+				}
+				if v := rec.Hosts[held]; (v.Result == dbverify.ResultFailed) != (fresh == freshnessStale) {
+					t.Errorf("unexpected held verdict: %+v", v)
+				}
+			}
+			want := map[freshness]string{
+				freshnessUnknown:   "0 of 2 replicas not behind, 2 restored with unknown freshness",
+				freshnessNotBehind: "1 of 2 replicas not behind, 1 restored with unknown freshness",
+				freshnessStale:     "0 of 2 replicas not behind, 1 restored with unknown freshness",
+			}
+			if !strings.Contains(out, want[fresh]) || !strings.Contains(out, "UNKNOWN    "+other) {
+				t.Errorf("missing unknown row or count: %s", out)
+			}
+			if strings.Contains(out, "BEHIND     "+held) != (fresh == freshnessStale) || strings.Contains(out, "ok         "+other) || strings.Contains(out, "NOT BEHIND "+held) != (fresh == freshnessNotBehind) {
+				t.Errorf("incorrect freshness in journal: %s", out)
+			}
+		})
 	}
 }
