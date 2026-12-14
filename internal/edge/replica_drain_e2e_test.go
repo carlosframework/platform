@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -746,6 +747,7 @@ func TestReplicaGapRequestsServedBySurvivor(t *testing.T) {
 // source it embeds; and it answers StoppedOutside as the test says.
 type replicaGenActivator struct {
 	*fakeGens
+	trace      *httptrace.ClientTrace // optional app connection checkout hook
 	app        *genApp
 	sock       string
 	handler    http.Handler
@@ -776,6 +778,10 @@ func (a *replicaGenActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, 
 		case <-r.Context().Done():
 			return true
 		}
+	}
+	if a.trace != nil {
+		trace := *a.trace
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), &trace))
 	}
 	proxy.ServeHTTP(w, r)
 	return true
