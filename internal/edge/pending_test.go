@@ -41,6 +41,7 @@ func TestPendingHostUnderAPlatformDomainIs503(t *testing.T) {
 	for _, url := range []string{
 		"https://sb-andyet.go.tito.example/dashboard",
 		"https://acct.apps.example/",
+		"https://SB-NEW.GO.TITO.EXAMPLE/",
 		"https://app.acct.apps.example/x?y=1",
 	} {
 		rec := get(e, "GET", url)
@@ -150,19 +151,9 @@ func TestPendingHostOnPlainHTTP(t *testing.T) {
 	}
 }
 
-// TestPendingAnswerNeedsTheRouteTableForm — routing matches r.Host byte for
-// byte, so an uppercase or trailing-dot spelling of a platform host can miss
-// even when the host is served. Those keep the plain unknown-host answer
-// rather than 90 seconds of "still being set up".
-func TestPendingAnswerNeedsTheRouteTableForm(t *testing.T) {
-	e := pendingEdge(t, "")
-	for _, host := range []string{"Acme.go.tito.example", "acme.go.tito.example.", "SB-NEW.GO.TITO.EXAMPLE"} {
-		req := httptest.NewRequest("GET", "https://x/", nil)
-		req.Host = host
-		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, req)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("%s: status %d, want the plain 404", host, rec.Code)
-		}
+func TestPendingAnswerExcludesTrailingDot(t *testing.T) {
+	rec := get(pendingEdge(t, ""), "GET", "https://acme.go.tito.example./")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want the plain 404", rec.Code)
 	}
 }

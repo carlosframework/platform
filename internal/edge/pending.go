@@ -190,11 +190,8 @@ func (e *Edge) setPlatformDomains(domains []string) {
 // platform domains. The domain itself is excluded: an unrouted apex is an
 // operator's configuration, not a host waiting to propagate.
 //
-// Only a host in the form the route table keys on counts: lowercase, no
-// trailing dot. Routing matches r.Host byte for byte (lookupIn), so
-// "Acme.go.tito.io" or "acme.go.tito.io." misses even when acme.go.tito.io
-// is served, and telling that visitor "still being set up" for 90 seconds
-// would be wrong. It keeps the plain unknown-host answer it always had.
+// Ingress folds ASCII case but preserves a trailing dot. A dotted spelling
+// can miss an existing route, so keep the plain unknown-host answer for it.
 func (e *Edge) underPlatformDomain(host string) bool {
 	if host == "" || host != strings.ToLower(host) || strings.HasSuffix(host, ".") {
 		return false

@@ -199,7 +199,7 @@ func TestDemoAPIAliasBoundary(t *testing.T) {
 			}
 			demoAPINoStore(t, w.Header())
 		}
-		for _, host := range []string{"other.example.com", "www.example.com", "example.com.attacker.com", "EXAMPLE.COM"} {
+		for _, host := range []string{"other.example.com", "www.example.com", "example.com.attacker.com", "EXAMPLE.COM.attacker.com"} {
 			before := calls.Load()
 			demoAPIRequest(e, host, "POST", "/api/demo/apps", http.Header{"Host": {demoAPIConsole}, "X-Forwarded-Host": {demoAPIConsole}})
 			if calls.Load() != before {

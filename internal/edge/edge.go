@@ -2427,7 +2427,20 @@ func (e *Edge) serveHub(w http.ResponseWriter, r *http.Request) {
 	e.tunnels.ServeHTTP(w, r)
 }
 
+// lowerRequestHost folds ASCII case at ingress, keeping the port and any
+// trailing dot. Check the entire authority first: Unicode lowercasing could
+// otherwise turn a different name (e.g. the Kelvin sign) into an ASCII route.
+func lowerRequestHost(host string) string {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return host
+		}
+	}
+	return strings.ToLower(host)
+}
+
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r.Host = lowerRequestHost(r.Host)
 	// A linked request (ServeLinked) is pinned to one published app: every
 	// handler below that is the edge's own, rather than a stage on the way
 	// to an app, is skipped for it, and its upstream is the pin's
@@ -4020,6 +4033,7 @@ func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
 // handler, so a challenge request never reaches lookupUpstream at all.
 func (e *Edge) httpFallbackHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Host = lowerRequestHost(r.Host)
 		if e.redirectDemoRequest(w, r) {
 			return
 		}
@@ -5587,7 +5601,7 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 }
 
 // backhaulProxy is the hop itself: an ordinary reverse proxy to the home box,
-// carrying the client's Host through unchanged so the home edge routes on the
+// carrying the normalized Host through unchanged so the home edge routes on the
 // real hostname, and carrying the two hop headers that make it a hop rather
 // than an anonymous request from a stranger with a data-centre IP.
 //

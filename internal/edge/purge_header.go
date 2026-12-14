@@ -666,7 +666,7 @@ func pathRoutesTo(m map[string]upstream, up upstream, target string) bool {
 // byte-exact — folding would honour a spelling the route table never used, and
 // refusing keeps the honoured set identical to the set of LOWERCASE literal
 // route keys. A route key that does carry an uppercase byte is therefore
-// unreachable by override at all: it can never be named here, only served.
+// unreachable by override, even if present in the registry.
 // That is fail-closed and accepted — the failure is a purge that does not
 // happen, not one that lands somewhere unnamed.
 //

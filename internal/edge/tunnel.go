@@ -187,7 +187,7 @@ type TunnelHub struct {
 }
 
 func NewTunnelHub(host string, clients map[string]string) *TunnelHub {
-	return &TunnelHub{host: host, clients: clients, conns: make(map[string]*tunnelConn), upgradeCap: tunnelUpgradeCap}
+	return &TunnelHub{host: lowerRequestHost(host), clients: clients, conns: make(map[string]*tunnelConn), upgradeCap: tunnelUpgradeCap}
 }
 
 func (h *TunnelHub) Host() string { return h.host }

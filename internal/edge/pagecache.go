@@ -474,7 +474,7 @@ func (e *Edge) servePage(w http.ResponseWriter, r *http.Request, host string, up
 		return ps, false
 	}
 	// The key is what the app is sent: the proxy passes the Host header on
-	// as the client wrote it, and host is that header with any port
+	// as normalized at ingress, and host is that header with any port
 	// stripped, so a request that named a port (r.Host != host, above) is
 	// neither read nor stored. Keyed by host, a page rendered for
 	// app.test:444, whose links the app may build from that Host, answered
