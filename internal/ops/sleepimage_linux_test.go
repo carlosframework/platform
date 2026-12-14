@@ -738,22 +738,80 @@ func TestSleeping6400Differences(t *testing.T) {
 	}
 }
 
-func TestSleepingReservesUnvisitedEvidence(t *testing.T) {
-	d := newDrillFx(t).drill()
-	rec := &dbverify.Record{Hosts: map[string]dbverify.Verdict{}}
-	for i := range 512 {
-		rec.Hosts[fmt.Sprint(i)] = dbverify.Verdict{ImageMismatch: "prior"}
-	}
-	d.imageSlots = dbverify.ImageSlots(rec)
-	now := time.Now()
-	v := dbverify.Verdict{Identity: dbverify.Identity{Host: sleepHost}, BracketOpenedAt: now, TXID: 3}
-	r := imageResult{state: imageDiffers, last: now.Add(-time.Hour)}
-	if got := d.imageVerdict(&v, drillIdentity{}, r); got != imageLimit || v.ImageMismatch != "" {
-		t.Fatalf("overflow: %s, %+v", got, v)
-	}
-	v.Identity.Host = "1"
-	if got := d.imageVerdict(&v, drillIdentity{}, r); got != imageDiffers {
-		t.Fatalf("lost reserved slot: %s", got)
+func TestSleepingFullSlots(t *testing.T) {
+	for _, scenario := range []string{"full", "departed", "recovered"} {
+		t.Run(scenario, func(t *testing.T) {
+			fx, path := sleepingFixture(t)
+			reg, err := registry.Open(fx.regPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reg.Close()
+			yesterday := time.Now().UTC().Add(-24 * time.Hour)
+			prior := &dbverify.Record{V: 2, Box: fxSelf, CheckedAt: yesterday, Hosts: map[string]dbverify.Verdict{}}
+			for i := range 512 {
+				h := fmt.Sprintf("prior-%03d.example.com", i)
+				prior.Hosts[h] = dbverify.Verdict{Result: dbverify.ResultPassed, VerifiedAt: yesterday,
+					ImageCheck: imageRecent, ImageMismatch: strings.Repeat("a", 64), MismatchSince: yesterday}
+				if i == 0 && scenario == "departed" {
+					continue
+				}
+				p := provision.NestedDBPath(fx.dataDir, h)
+				if err := reg.Upsert(registry.Route{Host: h, DBPath: p, Account: fxAccount, App: fxApp,
+					Hibernate: true, Kind: "instance", Provisioned: true, Region: fxRegion}); err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 && scenario == "recovered" {
+					fx.putRecord(fxAccount, h, fxCreated, nil)
+					fx.replicaFor[fx.prefix(h)] = fx.replicaFor[fx.prefix(sleepHost)]
+					if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+						t.Fatal(err)
+					}
+					body, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, body, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := dbverify.Publish(t.Context(), fx.store, prior); err != nil {
+				t.Fatal(err)
+			}
+			liveWriter(t, path)("commit")
+			r := fx.runner()
+			r.Max = 1 // The new host is visited before any recovery can free a slot.
+			if scenario == "recovered" {
+				r.Max = 2
+			}
+			now := time.Now().Add(time.Hour)
+			fx.clock.Advance(now.Sub(fx.clock.Now()))
+			fx.writeSelf(fxSelf, false)
+			var code int
+			out := captureStdout(t, func() { code = r.run(t.Context()) })
+			got := fx.published(fxSelf)
+			v := got.Hosts[sleepHost]
+			if code != 1 || v.Result != dbverify.ResultFailed || v.Reason != ReasonStale || v.ImageCheck != imageDiffers {
+				t.Errorf("exit %d, image %q, result %q, reason %q\n%s", code, v.ImageCheck, v.Result, v.Reason, out)
+			}
+			if alerts, err := metrics.ReadVerify(localVerifyPath(fx.dataDir), now); err != nil || alerts == nil || !slices.Contains(alerts.Failed, sleepHost) {
+				t.Errorf("missing local alert for new mismatch: %v", err)
+			}
+			old, present := got.Hosts["prior-000.example.com"]
+			if (scenario == "departed" && present) || (scenario == "recovered" && old.ImageCheck != imageMatches) {
+				t.Errorf("expected %s host, present %t, image %q", scenario, present, old.ImageCheck)
+			}
+			n := 0
+			for _, row := range got.Hosts {
+				if row.ImageMismatch != "" {
+					n++
+				}
+			}
+			if n != 512 || (v.ImageMismatch != "") != (scenario != "full") {
+				t.Errorf("saved %d observations, new host saved %t", n, v.ImageMismatch != "")
+			}
+		})
 	}
 }
 

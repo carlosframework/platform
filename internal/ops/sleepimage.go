@@ -162,12 +162,8 @@ func (d Drill) imageVerdict(v *dbverify.Verdict, id drillIdentity, result imageR
 		}
 		return result.state
 	}
-	if d.imageSlots != nil {
-		if !d.imageSlots[v.Identity.Host] && len(d.imageSlots) >= dbverify.MaxImageEvidence {
-			return imageLimit
-		}
-		d.imageSlots[v.Identity.Host] = true
-	}
+	// MarshalFitted limits saved evidence after departures and recoveries.
+	// A full record must never suppress a failure here.
 	file := sha256.Sum256([]byte(fmt.Sprintf("%d %d", result.device, result.inode)))
 	v.ImageMismatch = prefix + fmt.Sprintf("%x", file[:16])
 	v.MismatchSince = v.BracketOpenedAt

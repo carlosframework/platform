@@ -227,7 +227,6 @@ type Drill struct {
 	stagingErr error
 	fixedDir   string
 	inspect    func(string)
-	imageSlots map[string]bool
 }
 
 // VerifyHibernating restore-drills the given hosts in order and returns a
@@ -305,7 +304,6 @@ func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, n
 		defer func() { publish(res.all()) }()
 	}
 
-	d.imageSlots = dbverify.ImageSlots(d.Prior)
 	visited := 0
 	for _, rt := range hosts {
 		if d.Max > 0 && visited >= d.Max {

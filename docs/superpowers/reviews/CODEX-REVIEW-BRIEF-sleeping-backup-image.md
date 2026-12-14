@@ -1,4 +1,4 @@
-# Sleeping database comparisons, round 3 of 3
+# Sleeping database comparisons, round 4 authorised by Paul
 
 Review carlos/platform branch sleeping-backup-image at the coordinator's
 supplied tip. State the full reviewed commit in the verdict. Review
@@ -56,7 +56,7 @@ acceptance, and the next drill reads its own prior record directly.
 
 NOT READY. Paul approved exactly three rules on 14 December after the
 lease and size findings recurred. Check each invariant and give a
-disposition before any new finding. No fourth round without Paul.
+disposition before any new finding.
 
 1. Lease window. A wake after the first observation still produced a
    sleeping decision. Require explicit absence at both boundaries.
@@ -67,8 +67,17 @@ disposition before any new finding. No fourth round without Paul.
    evidence ceiling, unvisited reservations, byte check and local alerts.
 
 CI also required a record-write census entry for PublishOver. Check
-the unchanged CAS target and classification. This tip is based on
-8f5f60706. The release hold prohibits merging anything for this review.
+the unchanged CAS target and classification.
+
+## Round 3 at c7bb4410c
+
+NOT READY. With 512 observations saved, the drill returned UNKNOWN and
+exit 0 for a proven quiet mismatch. Paul approved round 4 on 14 December.
+Check that only publication limits evidence, that the failure reaches
+the alert, and that departures and recoveries free slots regardless of
+visit order. The branch includes Amadan main at 83624b6c6.
+Stop and ask Paul if the same fault family recurs. No merge to main
+during the v0.61.1 hold.
 
 ## Severity
 
@@ -96,7 +105,7 @@ family). End with exactly one verdict:
   round.
 - **NOT READY**: one or more P1s, listed.
 
-In round 3, a NOT READY also says whether the P1s share one cause, and
+A NOT READY also says whether the P1s share one cause, and
 whether refusing the case up front or cutting the feature would remove
 them.
 
