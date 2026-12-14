@@ -101,7 +101,7 @@ func noRetry(t *testing.T) func(context.Context, time.Duration) bool {
 }
 
 // startExpiresWhenHeld starts the check under work, with a start whose
-// wait ends as soon as h holds a call: main's 20 s running out mid-call. It
+// wait ends as soon as h holds a call: main's 2 s running out mid-call. It
 // returns once StartHostsCheck has returned.
 func startExpiresWhenHeld(t *testing.T, srv *Server, work context.Context, h *holdStore) <-chan struct{} {
 	t.Helper()
@@ -128,7 +128,7 @@ func assertS5(t *testing.T, l lifetimesFx, host, when string) {
 }
 
 // TestStartupCheckSlowListingResumesCreatesAtOnce (#1789): the apps/ listing
-// outlasts the start's budget (main's 20 s) but completes. Creates are
+// outlasts the start's budget (main's 2 s) but completes. Creates are
 // refused (S5) while it runs and admitted the moment it completes, with no
 // retry and no minute's wait.
 func TestStartupCheckSlowListingResumesCreatesAtOnce(t *testing.T) {

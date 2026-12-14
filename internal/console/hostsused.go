@@ -181,7 +181,7 @@ func (s *Server) hostsState(ctx context.Context) (provision.HostsState, error) {
 // with workers.Spawn).
 //
 // It waits for the check's first attempt only until start is done (main
-// gives the start 20 s); an attempt still running then goes on, so a slow
+// gives the start 2 s, #1948); an attempt still running then goes on, so a slow
 // listing costs the time it takes and creates are admitted the moment it
 // finishes (#1789). On that expiry it returns at once, without the
 // history's lock, which the attempt may hold through a request. Until the

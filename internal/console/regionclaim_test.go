@@ -319,15 +319,15 @@ func TestAPICreateAppSwitchOffReportsOneRegionAvailable(t *testing.T) {
 func TestResolveNewAppRegionRejectsAGarbageExplicitCode(t *testing.T) {
 	fx, _ := regionFixture(t)
 	for _, bad := range []string{"Bad/Code", "../x", "UK", "a b"} {
-		if r, src := fx.srv.resolveNewAppRegion(context.Background(), regionReq{explicit: bad, hasExplicit: true}, false); r != "" || src != "default" {
+		if r, src, _ := fx.srv.resolveNewAppRegion(context.Background(), regionReq{explicit: bad, hasExplicit: true}, false); r != "" || src != "default" {
 			t.Errorf("explicit %q resolved to %q %q, want the home as default", bad, r, src)
 		}
 	}
 	// Valid choices still stand: a coded region, and the home's "".
-	if r, src := fx.srv.resolveNewAppRegion(context.Background(), regionReq{explicit: "uk", hasExplicit: true}, false); r != "uk" || src != "chosen" {
+	if r, src, _ := fx.srv.resolveNewAppRegion(context.Background(), regionReq{explicit: "uk", hasExplicit: true}, false); r != "uk" || src != "chosen" {
 		t.Errorf("explicit uk = %q %q", r, src)
 	}
-	if r, src := fx.srv.resolveNewAppRegion(context.Background(), regionReq{explicit: "", hasExplicit: true}, false); r != "" || src != "chosen" {
+	if r, src, _ := fx.srv.resolveNewAppRegion(context.Background(), regionReq{explicit: "", hasExplicit: true}, false); r != "" || src != "chosen" {
 		t.Errorf("explicit home = %q %q", r, src)
 	}
 }

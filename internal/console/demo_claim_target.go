@@ -144,7 +144,10 @@ func (s *Server) reserveDemoClaimWithKept(ctx context.Context, f claimFlow, acct
 		}
 		rq.explicit = region
 	}
-	region, source := s.resolveNewAppRegion(ctx, rq, false)
+	region, source, err := s.resolveNewAppRegion(ctx, rq, false)
+	if err != nil {
+		return claimOp{}, err
+	}
 	// Never silently replace an incompatible normal placement with the home.
 	if region != s.cfg.Region || s.haCreate(region, "") || s.cfg.HostClaim || s.cfg.AppsDomain == "" {
 		return claimOp{}, errDemoClaimPlacement
@@ -303,6 +306,8 @@ func (s *Server) demoClaimAccountError(w http.ResponseWriter, r *http.Request, e
 		demoClaimReply(w, 409, map[string]string{"error": err.Error(), "code": "cap"})
 	case errors.Is(err, errDemoClaimPlacement):
 		jsonError(w, 409, demoClaimPlacement)
+	case errors.Is(err, errAppRegionsPending):
+		jsonError(w, 503, msgAppRegionsPending)
 	case errors.Is(err, ErrDemoBusy):
 		jsonError(w, 409, demoClaimPending)
 	default:

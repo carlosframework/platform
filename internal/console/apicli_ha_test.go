@@ -536,8 +536,8 @@ func TestAPICreateAppHARegionBinding(t *testing.T) {
 	if !fired {
 		t.Fatal("the seam did not run")
 	}
-	if status != http.StatusInternalServerError || errOf(res) != appCreateFailedMsg {
-		t.Errorf("HA create across an invalidation = %d %v, want 500 %q", status, res, appCreateFailedMsg)
+	if status != http.StatusServiceUnavailable || errOf(res) != msgAppRegionsPending {
+		t.Errorf("HA create across an invalidation = %d %v, want 503 %q", status, res, msgAppRegionsPending)
 	}
 	if pool, region, err := w.st.AppHAPool(context.Background(), OpsAccountID, "shop"); err != nil || pool != "" || region != "" {
 		t.Errorf("AppHAPool = %q %q %v, want no live row", pool, region, err)

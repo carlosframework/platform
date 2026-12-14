@@ -86,7 +86,11 @@ func (s *Server) newAppPicker(ctx context.Context, ip net.IP) *regionPickerView 
 func (s *Server) pickedRegion(ctx context.Context, r *http.Request, v string) (regionReq, bool) {
 	rq := regionReq{tz: r.FormValue("tz"), ip: s.personIP(r)}
 	v = strings.TrimSpace(v)
-	if v == "" || v == autoRegion || !s.appRegionsOn() {
+	if v == "" || v == autoRegion {
+		return rq, true
+	}
+	var on bool
+	if on, rq.pending = s.appRegionsNow(ctx); !on {
 		return rq, true
 	}
 	code, ref := s.validateExplicitRegion(ctx, v)

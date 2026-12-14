@@ -2,9 +2,11 @@ package console
 
 import (
 	"context"
+	"errors"
 	"log"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 // appRegionsOn is spec §5.6: the switch AND a named home, and (the
@@ -12,6 +14,37 @@ import (
 // then the switch has no effect, and StartHostsCheck says so once.
 func (s *Server) appRegionsOn() bool {
 	return s.cfg.AppRegions && s.cfg.HomeRegion != "" && s.hostsActive()
+}
+
+// msgAppRegionsPending answers a request that would store an app's region
+// while app regions are pending (appRegionsNow).
+const msgAppRegionsPending = "The console has just restarted and can't choose a region yet. Try again in a minute."
+
+// errAppRegionsPending is msgAppRegionsPending as resolveNewAppRegion's error.
+var errAppRegionsPending = errors.New(msgAppRegionsPending)
+
+// appRegionsNow is whether app regions are in effect, for a door about to
+// store an app's region: one read of the switch and the history under one
+// lock, so the two answers always agree. pending is "not known yet": the
+// history cannot be read, or is active with its start-up check still
+// running. A region stored then would be a guess that later instances
+// follow, so the door refuses instead (#1951). A history that is not active
+// is an answer, off. The read is bounded like the check's own, as it holds
+// the history's lock.
+func (s *Server) appRegionsNow(ctx context.Context) (on, pending bool) {
+	if !s.cfg.AppRegions || s.cfg.HomeRegion == "" {
+		return false, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
+	defer cancel()
+	s.hosts.mu.Lock()
+	defer s.hosts.mu.Unlock()
+	if err := s.loadHostsLocked(ctx); err != nil {
+		log.Printf("console: hosts used: read the mode to place an app: %v", err)
+		return false, true
+	}
+	active := s.hosts.state.Mode == provision.HostsModeActive
+	return active && s.hosts.verified, active && !s.hosts.verified
 }
 
 // expectedSecretsFP is the fingerprint a box must publish to receive

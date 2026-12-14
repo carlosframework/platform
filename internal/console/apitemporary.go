@@ -220,6 +220,9 @@ func (s *Server) handleAPICreateTemporaryApp(w http.ResponseWriter, r *http.Requ
 	case claimPolicyClearFailed:
 		jsonError(w, http.StatusServiceUnavailable, fmt.Sprintf(appCreatePolicyClearMsg, apppolicy.Key(acct.Sqid, name)))
 		return
+	case claimRegionsPending:
+		jsonError(w, http.StatusServiceUnavailable, msgAppRegionsPending)
+		return
 	case claimPolicyWriterRefused:
 		// msg is the lease refusal's message for this outcome.
 		jsonError(w, http.StatusServiceUnavailable, msg)
