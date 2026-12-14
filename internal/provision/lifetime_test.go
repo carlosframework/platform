@@ -230,6 +230,30 @@ func TestTombstoneBodyKeepsTheSequence(t *testing.T) {
 	}
 }
 
+// TestTombstoneBodyKeepsAnExemptKind (#1952): a tombstone is a record still,
+// so it says when it cannot have held data. Of a record that may have, it
+// carries no kind, and reads as one that may.
+func TestTombstoneBodyKeepsAnExemptKind(t *testing.T) {
+	for kind, want := range map[string]string{"static": "static", "service": "service", "instance": "", "odd": "", "": ""} {
+		rec := Record{Schema: 1, Host: "shop.example.com", App: "shop", Account: "bab", Kind: kind, Incarnation: 2}
+		before, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := TombstoneBody(before)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Record
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Kind != want || !got.Retired || got.DataKind() != rec.DataKind() {
+			t.Errorf("tombstone of kind %q = %s, want kind %q", kind, body, want)
+		}
+	}
+}
+
 func TestGetRecordHidesATombstone(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())

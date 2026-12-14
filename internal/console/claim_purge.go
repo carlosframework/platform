@@ -314,8 +314,8 @@ func (p *ClaimPurgeCoordinator) Resume(ctx context.Context, account, app, id, ap
 		return err
 	case "torn-down":
 		if err = p.stage(ctx, h, "retire-hosts", func(ctx context.Context) error {
-			if p.Server != nil {
-				p.Server.noteRecordDeletion(account, app, time.Now()) // the canary-retire guard's evidence, first
+			if err := p.Server.beginRecordDeletion(ctx, account, app); err != nil {
+				return err
 			}
 			return p.Controller.RetirePurgeHosts(ctx, account, app, id, appID)
 		}); err != nil {

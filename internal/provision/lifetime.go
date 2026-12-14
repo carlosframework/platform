@@ -146,8 +146,11 @@ func LifetimeOf(rec *Record, recordETag string, slot *HostIncarnation) LifetimeV
 
 // TombstoneBody turns a record body into its tombstone: schema, host,
 // account, app, incarnation and record_seq (the last two only when present)
-// are kept, retired is set, everything else is dropped. Write it with
-// WriteRecord against before, so record_seq advances by one.
+// are kept, retired is set, everything else is dropped but a kind that
+// cannot hold data (static, service): a tombstone is a record still, and
+// without it the hostname history's check would take the tombstone of an
+// exempt record for one the history should have marked (#1952). Write it
+// with WriteRecord against before, so record_seq advances by one.
 func TombstoneBody(before []byte) ([]byte, error) {
 	fields, _, err := RecordSequence(before)
 	if err != nil {
@@ -158,6 +161,9 @@ func TombstoneBody(before []byte) ([]byte, error) {
 		if v, ok := fields[name]; ok {
 			out[name] = v
 		}
+	}
+	if kind, err := decodeKindFields(before); err == nil && !(Record{Kind: kind.Kind}).DataKind() {
+		out["kind"] = json.RawMessage(strconv.Quote(kind.Kind))
 	}
 	out["retired"] = json.RawMessage(strconv.FormatBool(true))
 	return json.Marshal(out)

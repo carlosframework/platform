@@ -1171,14 +1171,15 @@ func (s *Server) deleteRead(w http.ResponseWriter, r *http.Request, acct *Accoun
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	s.noteRecordDeletion(acct.Sqid, app, time.Now()) // the canary-retire guard's evidence, first
 	var err error
-	if lifetimesUnit(ctx) {
-		// Admitted on: a retirement through the tombstone, bound to this
-		// read (lifetimes_retire.go).
-		err = s.retireRecordWithLifetime(ctx, acct.Sqid, app, host, retireExpectETag(etag))
-	} else {
-		err = release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(acct.Sqid, app, host), etag)
+	if err = s.beginRecordDeletion(ctx, acct.Sqid, app, provision.RecordKey(acct.Sqid, app, host)); err == nil {
+		if lifetimesUnit(ctx) {
+			// Admitted on: a retirement through the tombstone, bound to this
+			// read (lifetimes_retire.go).
+			err = s.retireRecordWithLifetime(ctx, acct.Sqid, app, host, retireExpectETag(etag))
+		} else {
+			err = release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(acct.Sqid, app, host), etag)
+		}
 	}
 	switch {
 	case err == nil:

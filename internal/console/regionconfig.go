@@ -29,22 +29,19 @@ var errAppRegionsPending = errors.New(msgAppRegionsPending)
 // history cannot be read, or is active with its start-up check still
 // running. A region stored then would be a guess that later instances
 // follow, so the door refuses instead (#1951). A history that is not active
-// is an answer, off. The read is bounded like the check's own, as it holds
-// the history's lock.
+// is an answer, off. The read is bounded like the check's own.
 func (s *Server) appRegionsNow(ctx context.Context) (on, pending bool) {
 	if !s.cfg.AppRegions || s.cfg.HomeRegion == "" {
 		return false, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
 	defer cancel()
-	s.hosts.mu.Lock()
-	defer s.hosts.mu.Unlock()
-	if err := s.loadHostsLocked(ctx); err != nil {
+	mode, pending, err := s.hostsStanding(ctx)
+	if err != nil {
 		log.Printf("console: hosts used: read the mode to place an app: %v", err)
 		return false, true
 	}
-	active := s.hosts.state.Mode == provision.HostsModeActive
-	return active && s.hosts.verified, active && !s.hosts.verified
+	return mode == provision.HostsModeActive && !pending, pending
 }
 
 // expectedSecretsFP is the fingerprint a box must publish to receive

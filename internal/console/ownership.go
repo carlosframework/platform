@@ -751,13 +751,12 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 			s.audit(acct, app, addr, "email-teardown", "tore down the email estate (credentials, IAM principal, domain claims) during permanent deletion")
 		}
 	}
-	s.noteRecordDeletion(acct.Sqid, app, time.Now()) // the canary-retire guard's evidence, first
 	var purgeErr error
 	if lifetimesUnit(r.Context()) {
 		// Admitted on: every lifetime of the app is retired first, under
 		// the app lock this door holds (lifetimes_purge.go).
 		purgeErr = s.purgeAppWithLifetimes(r.Context(), acct.Sqid, app, time.Time{}, time.Now())
-	} else {
+	} else if purgeErr = s.beginRecordDeletion(r.Context(), acct.Sqid, app); purgeErr == nil {
 		purgeErr = release.PurgeApp(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now())
 	}
 	if err := purgeErr; err != nil {

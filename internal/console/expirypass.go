@@ -294,12 +294,11 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 			log.Printf("console: expiry pass: %s/%s: %s Not purging it this pass.", r.Sqid, r.App, refusal)
 			return
 		}
-		s.noteRecordDeletion(r.Sqid, r.App, time.Now()) // the canary-retire guard's evidence, first
 		if lifetimesUnit(ctx) {
 			// Every lifetime of the app retired first, under the lock this
 			// pass holds (lifetimes_purge.go).
 			err = s.purgeAppWithLifetimes(ctx, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
-		} else {
+		} else if err = s.beginRecordDeletion(ctx, r.Sqid, r.App); err == nil {
 			err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
 		}
 	}

@@ -396,3 +396,4 @@ plan14-root-reads-backup-freshness-check.tsv	9972c4c0a0fabbe0612a961c86a5a2a8ea6
 plan14-root-reads-restart-drain-1943.tsv	8533c6e96ddfa0a236cfa4e05f3114267a975348d7702eaebc79716d519b7aa0
 plan14-root-reads-plain-backup-1663-t7.tsv	0fcb019a0eb99ddde2a7aa51f51327d1117ba5e628fcfd4cc6d20816107b5fa0
 plan14-root-reads-managed-boot-door-wait.tsv	a9604d438b28d78314477ff78abff8c88f37a8244305ecb70bb23521ed58b0ef
+plan14-root-reads-hosts-check-pending.tsv	a9604d438b28d78314477ff78abff8c88f37a8244305ecb70bb23521ed58b0ef

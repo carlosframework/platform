@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -20,6 +21,10 @@ import (
 // serves a data-kind create. Until the check has passed, data-kind creates
 // are refused (S5) and the region switch stays off; a store error is not a
 // breach, and the check runs again until it finishes.
+//
+// While it has not passed, the console deletes no record before the same
+// rule has been applied to it (checkBeforeDeletion), and starts no move that
+// rests on the history (dataTransferVerdict).
 //
 // Requests per attempt: a GET of the mode (only until it has been read
 // once), a listing of control/hosts-used/ and one of apps/ (a page per
@@ -126,13 +131,11 @@ func (s *Server) hostsTripwire(ctx context.Context, st release.Store) (n hostsCh
 	if mode != provision.HostsModeActive {
 		return n, false, nil
 	}
-	marks, err := s.hostsCheckList(ctx, st, provision.HostsUsedPrefix)
+	marked, err := s.hostsCheckMarks(ctx, st)
 	if err != nil {
 		return n, false, err
 	}
-	marked := map[string]bool{}
-	for _, k := range marks {
-		marked[k] = true
+	for k := range marked {
 		if !strings.HasPrefix(strings.TrimPrefix(k, provision.HostsUsedPrefix), "@") {
 			n.marks++ // a hostname's mark, not @mode or @floor
 		}
@@ -147,14 +150,55 @@ func (s *Server) hostsTripwire(ctx context.Context, st release.Store) (n hostsCh
 		return n, false, err
 	}
 	n.keys = len(keys)
+	uncovered, err := s.hostsUncovered(ctx, st, marked.has, keys, &n)
+	if err != nil {
+		return n, false, err
+	}
+	if uncovered != "" {
+		return n, false, s.invalidateHostsIn(ctx, st, msgHostsPageUncovered(uncovered))
+	}
+	s.hosts.mu.Lock()
+	s.hosts.verified = true
+	s.hosts.mu.Unlock()
+	return n, true, nil
+}
+
+// hostsMarks is a listing of the marks: every key under
+// control/hosts-used/, @mode and @floor among them.
+type hostsMarks map[string]bool
+
+func (m hostsMarks) has(host string) (bool, error) { return m[provision.HostsUsedKey(host)], nil }
+
+// hostsCheckMarks lists the marks st holds.
+func (s *Server) hostsCheckMarks(ctx context.Context, st release.Store) (hostsMarks, error) {
+	keys, err := s.hostsCheckList(ctx, st, provision.HostsUsedPrefix)
+	if err != nil {
+		return nil, err
+	}
+	marked := make(hostsMarks, len(keys))
+	for _, k := range keys {
+		marked[k] = true
+	}
+	return marked, nil
+}
+
+// hostsUncovered is the check's rule: the first of keys that is a record
+// which may hold data and has no mark, or "" when every one is covered.
+// Keys that are not records are passed over. It reads a record only when
+// its key alone does not settle it, and counts what it saw in n.
+func (s *Server) hostsUncovered(ctx context.Context, st release.Store, marked func(host string) (bool, error), keys []string, n *hostsCheckCounts) (string, error) {
 	for _, k := range keys {
 		if !provision.IsRecordKey(k) {
 			continue
 		}
 		n.records++
 		segs := strings.Split(k, "/")
-		if segs[3] == "instances" && marked[provision.HostsUsedKey(strings.TrimSuffix(segs[4], ".json"))] {
-			continue
+		if segs[3] == "instances" {
+			if ok, err := marked(strings.TrimSuffix(segs[4], ".json")); err != nil {
+				return "", err
+			} else if ok {
+				continue
+			}
 		}
 		n.reads++
 		rctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
@@ -164,7 +208,7 @@ func (s *Server) hostsTripwire(ctx context.Context, st release.Store) (n hostsCh
 			continue
 		}
 		if err != nil {
-			return n, false, err
+			return "", err
 		}
 		var body struct {
 			Kind string `json:"kind"`
@@ -172,18 +216,83 @@ func (s *Server) hostsTripwire(ctx context.Context, st release.Store) (n hostsCh
 		}
 		derr := json.Unmarshal(raw, &body)
 		if segs[3] == "sidecars" {
-			if derr == nil && marked[provision.HostsUsedKey(body.Host)] {
-				continue
+			if derr == nil {
+				if ok, err := marked(body.Host); err != nil {
+					return "", err
+				} else if ok {
+					continue
+				}
 			}
 		} else if derr == nil && (body.Kind == "static" || body.Kind == "service") {
 			continue
 		}
-		return n, false, s.invalidateHostsIn(ctx, st, msgHostsPageUncovered(k))
+		return k, nil
+	}
+	return "", nil
+}
+
+// checkBeforeDeletion is the start-up check's rule for records about to be
+// deleted, applied before the console deletes them while the check has not
+// passed (#1952). The check judges the records it finds: a record that lost
+// its mark and was deleted first would leave nothing to find, and the check
+// would pass over a history that has lost marks. So the breach is found
+// here instead, and invalidates the history as the check would have.
+//
+// keys are the records to be deleted, each a GET of its mark and, unmarked,
+// one of the record; with none it is every record of the app, for a sweep
+// of its prefix: the marks' listing, the app's two record listings, and a
+// GET per unmarked record.
+//
+// nil means the deletion may go ahead: the history is not active, has
+// passed its check, covers these records, or is durably invalidated. An
+// error means the deletion must not happen now: something could not be
+// read, or the breach is not written yet, and until it is the record is the
+// only evidence of it. Once the check has passed this requests nothing.
+func (s *Server) checkBeforeDeletion(ctx context.Context, acct, app string, keys ...string) error {
+	_, pending, err := s.hostsStanding(ctx)
+	if err != nil {
+		return fmt.Errorf("console: hosts used: read the mode before deleting a record of %s/%s: %w", acct, app, err)
+	}
+	if pending {
+		st := s.cfg.Releases
+		marked := func(host string) (bool, error) {
+			if provision.HostsUsedKey(host) == "" {
+				return false, nil // no hostname, so no mark
+			}
+			rctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
+			defer cancel()
+			return provision.HostIsUsed(rctx, st, host)
+		}
+		if len(keys) == 0 {
+			marks, err := s.hostsCheckMarks(ctx, st)
+			if err != nil {
+				return fmt.Errorf("console: hosts used: list the marks before deleting the records of %s/%s: %w", acct, app, err)
+			}
+			marked = marks.has
+			for _, prefix := range []string{provision.RecordsPrefix(acct, app), provision.SidecarsPrefix(acct, app)} {
+				ks, err := s.hostsCheckList(ctx, st, prefix)
+				if err != nil {
+					return fmt.Errorf("console: hosts used: list %s before deleting it: %w", prefix, err)
+				}
+				keys = append(keys, ks...)
+			}
+		}
+		uncovered, err := s.hostsUncovered(ctx, st, marked, keys, &hostsCheckCounts{})
+		if err != nil {
+			return fmt.Errorf("console: hosts used: check the records of %s/%s before deleting them: %w", acct, app, err)
+		}
+		if uncovered != "" {
+			if err := s.invalidateHosts(ctx, msgHostsPageUncovered(uncovered)); err != nil && !errors.Is(err, errHostsNotActive) {
+				return err
+			}
+		}
 	}
 	s.hosts.mu.Lock()
-	s.hosts.verified = true
-	s.hosts.mu.Unlock()
-	return n, true, nil
+	defer s.hosts.mu.Unlock()
+	if s.hosts.latched != "" {
+		return fmt.Errorf("console: hosts used: a record of %s/%s is not deleted until the history's invalidation is written: %s", acct, app, s.hosts.latched)
+	}
+	return nil
 }
 
 // runHostsCheck runs the start-up check over st until an attempt finishes

@@ -238,8 +238,8 @@ func WriteHostsFloor(ctx context.Context, s release.Store, f HostsFloor, ifMatch
 // DecodeRecord decodes a record (json.Unmarshal into the field: names match
 // case-insensitively and a later match wins), so the check sees the kind
 // every reader will see, whatever spellings or order the bytes carry. A
-// tombstone body keeps no kind (TombstoneBody) and is no live record, so
-// retiring a record of any kind still lands. Absent and "" read as
+// tombstone is no live record (and names only an exempt kind,
+// TombstoneBody), so retiring a record of any kind still lands. Absent and "" read as
 // instance. A body that does not decode is refused, except an exact rewrite
 // of before's own bytes (exact), which changes nothing.
 func checkKindUnchanged(before, body []byte, exact bool) error {

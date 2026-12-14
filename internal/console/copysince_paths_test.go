@@ -433,6 +433,7 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/hostops.MoveRecoveryGrant).current":      6, // none: zero values on error returns
 		"internal/provision.replicaRecordSnapshot":           1, // none: an in-memory snapshot of a record as read
 		"internal/provision.RunAdmit":                        1, // none: a probe for RunKeyFor
+		"internal/provision.TombstoneBody":                   1, // none: a probe of a kind, for DataKind
 		"internal/moves.DeclaredLost":                        2, // none: probes for TransitionOf
 		"(*internal/host.movesWorker).observeMove":           1, // none: the empty before of a logged transition
 		"(*internal/host.movesWorker).flushLogFile":          1, // none: names the record a log line is about

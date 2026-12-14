@@ -140,7 +140,9 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 			return nil // another finish deleted the record
 		}
 	}
-	s.noteRecordDeletion(sqid, app, time.Now()) // the canary-retire guard's evidence, first
+	if err := s.beginRecordDeletion(ctx, sqid, app, provision.RecordKey(sqid, app, host)); err != nil {
+		return fmt.Errorf("delete the record of %s: %w", host, err)
+	}
 	if lifetimesUnit(ctx) {
 		// Admitted on: the record retires through its tombstone, bound to
 		// the last read that saw this seed (lifetimes_retire.go). A CAS

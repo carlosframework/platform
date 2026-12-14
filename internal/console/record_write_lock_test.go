@@ -43,6 +43,13 @@ func witnessRecordWritesLocked(t *testing.T, srv *Server, rel release.Store) {
 			return
 		}
 		caller, console := consoleCaller()
+		if console && retires(body, prev) && destroysEvidence(ds, key, prev) {
+			mu.Lock()
+			if !done {
+				violations = append(violations, key+" retired by "+caller+" with its mark missing and the history still active (#1952)")
+			}
+			mu.Unlock()
+		}
 		if !console || !followerWrite(body, prev) || (witnessLockHeld(ds, acct+"/"+app) && stackHoldsAppLock(t)) {
 			return
 		}
@@ -58,9 +65,17 @@ func witnessRecordWritesLocked(t *testing.T, srv *Server, rel release.Store) {
 		defer mu.Unlock()
 		done = true
 		for _, v := range violations {
-			t.Errorf("record write lock (#407): %s", v)
+			t.Errorf("record write (#407, #1952): %s", v)
 		}
 	})
+}
+
+// retires reports whether body is a tombstone written over a live record.
+func retires(body, prev []byte) bool {
+	var next, cur struct {
+		Retired bool `json:"retired"`
+	}
+	return prev != nil && json.Unmarshal(body, &next) == nil && next.Retired && (json.Unmarshal(prev, &cur) != nil || !cur.Retired)
 }
 
 // followerWrite reports whether a write that replaced prev (nil: no record

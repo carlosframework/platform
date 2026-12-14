@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -24,6 +25,10 @@ import (
 // makes (a frame in a _test.go file calls the store directly) is a delete
 // behind the console's back and is not checked. A violation fails the test
 // when it ends, naming the key and the console function that deleted it.
+//
+// It checks the hostname history's invariant there too (#1952,
+// destroysEvidence): no record whose mark is missing goes while a history
+// that has not passed its check still reads active.
 func witnessDeletionEvidence(t *testing.T, srv *Server, rel release.Store) {
 	t.Helper()
 	ds, ok := rel.(*deletableStore)
@@ -41,13 +46,20 @@ func witnessDeletionEvidence(t *testing.T, srv *Server, rel release.Store) {
 			return
 		}
 		caller, console := deletingCaller()
-		if !console || witnessNoted(ds, acct, app) {
+		if !console {
 			return
 		}
+		noted, evidence := witnessNoted(ds, acct, app), destroysEvidence(ds, key, nil)
 		mu.Lock()
 		defer mu.Unlock()
-		if !done {
+		if done {
+			return
+		}
+		if !noted {
 			violations = append(violations, key+" deleted by "+caller+" with no deletion evidence for "+acct+"/"+app)
+		}
+		if evidence {
+			violations = append(violations, key+" deleted by "+caller+" with its mark missing and the history still active (#1952)")
 		}
 	}
 	witnessServer(t, ds, srv)
@@ -60,6 +72,50 @@ func witnessDeletionEvidence(t *testing.T, srv *Server, rel release.Store) {
 			t.Errorf("deletion evidence (#415): %s", v)
 		}
 	})
+}
+
+// destroysEvidence reports whether removing key's record, or writing its
+// tombstone over it, would leave nothing to show that the hostname history
+// lost its mark: a console over ds has not passed its start-up check, the
+// stored mode is active, and the record may hold data and has no mark.
+// record is the record's body, nil to read it.
+func destroysEvidence(ds *deletableStore, key string, record []byte) bool {
+	pending := false
+	witnessServersMu.Lock()
+	if v, ok := witnessServers.Load(ds); ok {
+		for _, srv := range *v.(*[]*Server) {
+			srv.hosts.mu.Lock()
+			pending = pending || !srv.hosts.verified
+			srv.hosts.mu.Unlock()
+		}
+	}
+	witnessServersMu.Unlock()
+	if !pending {
+		return false
+	}
+	ctx := context.Background()
+	if st, _, err := provision.ReadHostsState(ctx, ds.Store); err != nil || st.Mode != provision.HostsModeActive {
+		return false
+	}
+	if record == nil {
+		raw, _, err := ds.Store.Get(ctx, key)
+		if err != nil {
+			return false // nothing there to remove
+		}
+		record = raw
+	}
+	// An instance's hostname is its key's, whatever its body says.
+	var body struct{ Host, Kind string }
+	derr := json.Unmarshal(record, &body)
+	parts := strings.Split(key, "/")
+	instance := parts[3] == "instances"
+	if instance {
+		body.Host = strings.TrimSuffix(parts[4], ".json")
+	}
+	if used, err := provision.HostIsUsed(ctx, ds.Store, body.Host); err == nil && used && (instance || derr == nil) {
+		return false
+	}
+	return !instance || derr != nil || body.Kind != "static" && body.Kind != "service"
 }
 
 // recordOwnerOfKey is the account and app of an instance or sidecar record

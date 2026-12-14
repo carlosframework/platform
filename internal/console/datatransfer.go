@@ -88,7 +88,7 @@ const (
 	transferUnchecked                    // 409: out of sight, history not active
 	transferNeverChecked                 // 409: out of sight, claims or Phase 1 on
 	transferUncovered                    // 409: out of sight, not examined or not covered
-	transferUnreadable                   // 503: out of sight, history or roster unreadable
+	transferUnreadable                   // 503: out of sight, history or roster unreadable, or the history's check still running
 )
 
 // transferOutcome is the verdict, the host it is about, and the
@@ -130,9 +130,15 @@ func (s *Server) dataTransferVerdict(ctx context.Context, t dataTransfer) transf
 	if outOfSight == "" {
 		return transferOutcome{}
 	}
-	mode, err := s.hostsMode(ctx)
+	mode, pending, err := s.hostsStanding(ctx)
 	if err != nil {
 		log.Printf("console: %s: read the hostname history's mode: %v", t.logTag, err)
+		return transferOutcome{transferUnreadable, outOfSight, place}
+	}
+	if pending {
+		// Active, but its start-up check has not passed: it may have lost
+		// marks, so it vouches for nothing yet (#1952).
+		log.Printf("console: %s: refused: %s's data would be in %q, out of this console's sight, and the hostname history's start-up check has not passed yet", t.logTag, outOfSight, t.to)
 		return transferOutcome{transferUnreadable, outOfSight, place}
 	}
 	if mode != provision.HostsModeActive {

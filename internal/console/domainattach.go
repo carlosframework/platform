@@ -759,17 +759,20 @@ func (s *Server) bucketRefusal() *doorRefusal {
 // a host the member still legitimately holds. DetachClaim is idempotent and
 // owner-checked, so a no-op costs one read.
 //
-// A rollback that itself fails leaves a claim with no record: inert (nothing
-// materializes from a claim alone), visible to its own owner in the app's
-// domain list, and clearable with detach. That is the failure this ordering
-// was chosen to have.
+// A rollback that itself fails leaves a claim, with no record or with the
+// record it could not remove: visible to its own owner in the app's domain
+// list, and clearable with detach. It never leaves a record without its
+// claim, which is the failure this ordering was chosen to avoid.
 func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host string, dropRecord, dropClaim bool) {
 	if s.cfg.HostClaim {
 		return
 	}
 	if dropRecord {
 		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "attach-rollback", "", retireAny); err != nil {
-			log.Printf("console: attach %s: record rollback: %v", host, err)
+			// The record may stand, so the claim stays with it: a record
+			// behind a released claim is a route for a host anyone may claim.
+			log.Printf("console: attach %s: record rollback: %v (its claim is kept: attach again, or detach)", host, err)
+			return
 		}
 	}
 	if !dropClaim {
