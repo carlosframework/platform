@@ -57,21 +57,20 @@ func ChangeCounter(path string) (uint32, error) { return lease.ChangeCounter(pat
 // mirrors. The source time comes from the same descriptor as its counter.
 func replicaFreshness(srcPath, restoredPath string) (freshness, string) {
 	restored, _, err := drillHeader(restoredPath)
-	if err != nil {
-		return freshnessUnknown, fmt.Sprintf("restored header unreadable: %v", err)
-	}
-	return replicaFreshnessCounter(srcPath, restored.Counter)
+	return replicaFreshnessCounter(srcPath, restored.Counter, err)
 }
 
-// replicaFreshnessCounter is replicaFreshness for a caller that already holds
-// the restored copy's counter and no longer has the file — which is the
-// hibernation drill, where lease.VerifyReplica reads the counter and then
-// sweeps its throwaway copy in the same call.
-func replicaFreshnessCounter(srcPath string, restoredCounter uint32) (freshness, string) {
+// Both drills call this only for an expected source. Its absence is
+// a failure even without a restored counter. Otherwise an unavailable
+// counter is unknown and its numeric value must never be compared.
+func replicaFreshnessCounter(srcPath string, restoredCounter uint32, counterErr error) (freshness, string) {
 	src, srcModTime, err := drillHeader(srcPath)
 	srcCounter, mode := src.Counter, src.Mode
 	if os.IsNotExist(err) {
 		return freshnessNoSource, "source database is not on disk — this replica can never advance again"
+	}
+	if counterErr != nil {
+		return freshnessUnknown, fmt.Sprintf("restored header unreadable: %v", counterErr)
 	}
 	if err != nil {
 		return freshnessUnknown, fmt.Sprintf("source header unreadable: %v", err)

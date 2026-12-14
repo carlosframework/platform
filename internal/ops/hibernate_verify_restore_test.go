@@ -338,6 +338,7 @@ func TestDrillCounterUnavailableAfterCleanRestore(t *testing.T) {
 	const host = "a.example.com"
 	fx := newRunFx(t, host)
 	fx.holdLease(host)
+	writeCounterDB(t, filepath.Join(fx.dataDir, host+".db"), 3)
 	dir := t.TempDir()
 	replicaWithEdit(t, dir, func(raw []byte) { raw[72] = 1 })
 	fx.replicaFor[fx.prefix(host)] = dir
@@ -354,7 +355,7 @@ func TestDrillCounterUnavailableAfterCleanRestore(t *testing.T) {
 		}
 		for _, record := range []*dbverify.Record{local, fx.published(fxSelf)} {
 			v := record.Hosts[host]
-			if !v.OK() || v.Freshness != dbverify.FreshnessUnknown || v.UnverifiedRuns != 0 || v.TXID != 1 || fx.localReads.Load() != 0 {
+			if !v.OK() || v.Freshness != dbverify.FreshnessUnknown || v.UnverifiedRuns != 0 || v.TXID != 1 || fx.localReads.Load() != int32(i+1) {
 				t.Fatalf("night %d: %+v, %d live comparisons", i, v, fx.localReads.Load())
 			}
 		}
@@ -380,4 +381,54 @@ func TestMoveAndGenerationAcceptCleanRestoreWithoutDrillCounter(t *testing.T) {
 	if tx, err := lease.VerifyGeneration(ctx, rsBucket, rsLoc, "us-east-1", gen, t.TempDir()); err != nil || tx != 1 {
 		t.Fatalf("generation: txid %d, %v", tx, err)
 	}
+}
+
+// Lack of a restored counter must never hide an independently missing
+// expected source. The lease guard still decides whether absence counts.
+func TestDrillsMissingSourceWithoutCounter(t *testing.T) {
+	const host = "missing.example.com"
+	t.Run("box", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "missing.db")
+		cfg := filepath.Join(dir, "litestream.yml")
+		if err := os.WriteFile(cfg, []byte(LitestreamConfig([]string{path}, "b", "p", "eu-west-1")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		swap(t, &restoreAndCheckFn, func(_, _, src, tmp string) error {
+			dst := filepath.Join(tmp, filepath.Base(src))
+			writeCounterDB(t, dst, 1)
+			raw, err := os.ReadFile(dst)
+			if err != nil {
+				return err
+			}
+			raw[72] = 1
+			if err = os.WriteFile(dst, raw, 0600); err != nil {
+				return err
+			}
+			return CheckRestoredDB(dst)
+		})
+		var err error
+		tmp := t.TempDir()
+		out := captureStdout(t, func() { err = RestoreVerify("litestream", cfg, tmp) })
+		if err == nil || !strings.Contains(out, "source database is not on disk") {
+			t.Fatalf("missing source hidden: %v, %s", err, out)
+		}
+	})
+	t.Run("agent", func(t *testing.T) {
+		fx := newRunFx(t, host)
+		dir := t.TempDir()
+		replicaWithEdit(t, dir, func(raw []byte) { raw[72] = 1 })
+		fx.replicaFor[fx.prefix(host)] = dir
+		swap(t, &verifyAt, verifyDrillAt)
+		fx.writeSelf(fxSelf, false)
+		if code := fx.runner().run(t.Context()); code != 0 || fx.localReads.Load() != 0 {
+			t.Fatal("absence counted without lease")
+		}
+		fx.holdLease(host)
+		code := fx.runner().run(t.Context())
+		v := fx.published(fxSelf).Hosts[host]
+		if code == 0 || v.Result != dbverify.ResultFailed || v.Reason != ReasonStale || !strings.Contains(v.Detail, "source database is not on disk") {
+			t.Fatalf("missing source hidden: exit %d, %+v", code, v)
+		}
+	})
 }

@@ -1,4 +1,4 @@
-# Review brief for #1935, round 3 of 3
+# Review brief for #1935, round 4 (Paul approved on 14 December)
 
 Review the tip of `backup-freshness-check` on carlos/platform against the
 merge base with Amadan main. Record the full tip supplied by the coordinator
@@ -47,7 +47,16 @@ agent drill. Byte 72 set to one passed integrity but generated repeated
 storage_unavailable verdicts. There was also a caveat about the source
 mtime coming from a different open. First give dispositions on these,
 then any new findings. Check the regenerated census independently.
-No round four without Paul's approval.
+## Round 3
+
+At ebb7ee26c26a5b2dfc2d333524089c0b9facb376 independent Astra closed
+the previous P1 and approved census scope. One new P1 remained. A missing
+expected live source could go unnoticed if the restored counter was
+unavailable. Paul authorised this fourth round and one shared rule.
+Check that expected source absence still fails in both drills, a
+non-holder never reads the source, and unavailable evidence otherwise
+remains unknown. Both new guards failed on the preceding code.
+No further round without Paul.
 
 ## What to check
 

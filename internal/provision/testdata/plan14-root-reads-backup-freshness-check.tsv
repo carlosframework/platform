@@ -11,4 +11,4 @@ internal/ops/freshness.go	drillHeader	legacy	accepted-legacy	accepted-legacy;rev
 @remove	internal/ops/freshness.go	sourceModTime
 @removed	internal/ops/freshness.go	sourceModTime	H3	census-ruling-backup-freshness-check;absent;basis=deleted: declaration and sites absent from the tree
 @coverage	internal/lease	b10f5ce986f8dbd8c58569358f77aa779bf9d55ac55d7106d68a118212da80a6
-@coverage	internal/ops	b5dd3a5520bfaf637da64e2ceb19a1c298b8d0e110668e5d907894d564ee1d22
+@coverage	internal/ops	f1c915811e5b126dcc614a2fe12a1b4c869793e1ec0577bdf0317626935199b2

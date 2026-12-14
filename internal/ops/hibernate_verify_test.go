@@ -274,9 +274,9 @@ func newDrillFx(t *testing.T, hosts ...string) *drillFx {
 		return stagingSpy{fx: fx}, nil
 	})
 	real := localFreshness
-	swap(t, &localFreshness, func(dbPath string, counter uint32) (freshness, string) {
+	swap(t, &localFreshness, func(dbPath string, counter uint32, counterErr error) (freshness, string) {
 		fx.localReads.Add(1)
-		return real(dbPath, counter)
+		return real(dbPath, counter, counterErr)
 	})
 	return fx
 }
@@ -2147,7 +2147,7 @@ func TestHibernateVerifySeparatesFreshnessFromRestore(t *testing.T) {
 	fx.holdLease(held)
 	for _, fresh := range []freshness{freshnessUnknown, freshnessNotBehind, freshnessStale} {
 		t.Run(fresh.String(), func(t *testing.T) {
-			swap(t, &localFreshness, func(path string, _ uint32) (freshness, string) {
+			swap(t, &localFreshness, func(path string, _ uint32, _ error) (freshness, string) {
 				if path != filepath.Join(fx.dataDir, held+".db") {
 					t.Errorf("unexpected source read: %s", path)
 				}
