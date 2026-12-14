@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 	"github.com/carlosframework/platform/internal/unixdial"
 )
@@ -303,9 +304,11 @@ func (d *appDelivery) zeroWritesLocked() bool {
 	return !d.uncertain && (d.conn == nil || d.conn.accepted.Load() == d.before)
 }
 
-// #1943: a request may move to another generation or copy, or be refused
-// as unprocessed, only if every app connection accepted zero bytes and
-// the body is unread. A failed redial cannot clear earlier delivery.
+// #1943: refusing a request as unprocessed always requires zero bytes
+// accepted on every app connection and an unread body. A generation
+// switch requires the same proof, except that a bodyless request may
+// also move if replicas.RetryAllowed permits retry after dispatch and
+// before any response. A failed redial cannot clear earlier delivery.
 func (d *appDelivery) unreached(body *heldBody) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -411,10 +414,8 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		resp, err := gp.tr.RoundTrip(req)
 		var moved *genMovedError
-		if errors.As(err, &moved) && attempt < genRetries && delivery.unreached(hb) {
-			// The generation this request chose stopped being current before
-			// its dial completed. Nothing was sent and nothing of the body
-			// was read: send it again, on the current one.
+		if errors.As(err, &moved) && attempt < genRetries &&
+			(delivery.unreached(hb) || (hb == nil && replicas.RetryAllowed(req.Method, true, false))) {
 			attempt++
 			continue
 		}

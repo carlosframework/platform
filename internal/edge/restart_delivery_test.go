@@ -12,11 +12,32 @@ import (
 	"time"
 )
 
-// #1943: Go can retry a keyed bodyless POST on EOF on a reused connection.
-// A failed redial says nothing about delivery on that first connection.
+// #1943: Go can retry on EOF on a reused connection. The app reads
+// some or all of the request before that redial. Check both the new
+// generation and the peer so a 200 cannot hide the wrong retry.
 func TestRestartDelivery(t *testing.T) {
-	for _, mode := range []string{"outside", "drain", "retire", "switch", "body", "no-key", "early"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		mode, method, body string
+		move               bool
+	}{
+		{"outside", "POST", "", false},
+		{"drain", "POST", "", false},
+		{"retire", "POST", "", false},
+		{"switch", "POST", "", false},
+		{"body", "POST", "order", false},
+		{"no-key", "POST", "", false},
+		{"early", "POST", "", false},
+		{"switch-GET", "GET", "", true},
+		{"switch-HEAD", "HEAD", "", true},
+		{"switch-PUT", "PUT", "", false},
+		{"switch-PATCH", "PATCH", "", false},
+		{"switch-DELETE", "DELETE", "", false},
+		{"switch-GET-body", "GET", "order", false},
+		{"early-GET", "GET", "", false},
+		{"outside-GET", "GET", "", false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			mode := tc.mode
 			const host = "shop.example.com"
 			a := newReplicaGenActivator()
 			rig := newReplicaDrainRig(t, drainRigOpts{drains: true, genAct: a})
@@ -38,7 +59,7 @@ func TestRestartDelivery(t *testing.T) {
 			}))
 
 			// The first GET reaches box-00 and the second advances the hub cursor
-			// back to it. Read the POST on the very same connection as the GET.
+			// back to it. Read the next request on that same connection.
 			warm := make(chan drainResult, 1)
 			go func() { warm <- retireDo(rig.url, host, "GET", "") }()
 			c, err := ln.AcceptUnix()
@@ -64,15 +85,15 @@ func TestRestartDelivery(t *testing.T) {
 			}
 
 			var body io.Reader
-			if mode == "body" {
-				body = strings.NewReader("order")
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
 			}
-			req, err := http.NewRequestWithContext(t.Context(), "POST", rig.url+"/pay", body)
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, rig.url+"/pay", body)
 			if err != nil {
 				t.Fatal(err)
 			}
 			req.Host = host
-			if mode != "no-key" {
+			if mode != "no-key" && tc.method != "GET" && tc.method != "HEAD" {
 				req.Header.Set("Idempotency-Key", "test")
 			}
 			partial := mode == "outside" || mode == "drain" || mode == "retire"
@@ -128,26 +149,37 @@ func TestRestartDelivery(t *testing.T) {
 					a.outside.Store(true)
 				}
 			} else {
-				// A complete request with ordinary headers, followed by a switch
-				// before the old generation sends its final response.
+				// The old app accepts the complete request and exits
+				// without a final response.
 				received, err := http.ReadRequest(rd)
 				if err != nil {
 					t.Fatal(err)
 				}
 				data, err := io.ReadAll(received.Body)
 				received.Body.Close()
-				if err != nil || received.Method != "POST" || received.URL.Path != "/pay" || (mode == "body" && string(data) != "order") {
+				if err != nil || received.Method != tc.method || received.URL.Path != "/pay" || string(data) != tc.body {
 					t.Fatalf("incomplete request: %v", err)
 				}
-				if mode == "early" {
+				if mode == "early" || mode == "early-GET" {
 					io.WriteString(c, "HTTP/1.1 103 Early Hints\r\n\r\n")
 				}
 				ln.Close()
-				a.switchTo(host, GenInfo{Socket: second.sock, N: 2, Build: "v2"})
+				if mode == "outside-GET" {
+					// Even a bodyless GET must not be refused as unprocessed.
+					a.outside.Store(true)
+				} else {
+					a.switchTo(host, GenInfo{Socket: second.sock, N: 2, Build: "v2"})
+				}
 			}
 			c.Close()
-			if status := <-result; status != 502 || next.Load() != 0 || rig.boxes[1].reachedPost.Load() != 0 {
-				t.Fatalf("status %d, next generation deliveries %d, peer attempts %d", status, next.Load(), rig.boxes[1].reachedPost.Load())
+			wantStatus, wantNext := 502, int32(0)
+			if tc.move {
+				wantStatus, wantNext = 200, 1
+			}
+			status := <-result
+			peerAttempts := rig.boxes[1].reached.Load() - 1 // exclude the warm GET
+			if status != wantStatus || next.Load() != wantNext || peerAttempts != 0 {
+				t.Fatalf("status %d, next generation deliveries %d, peer attempts %d", status, next.Load(), peerAttempts)
 			}
 		})
 	}
