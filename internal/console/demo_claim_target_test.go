@@ -203,8 +203,9 @@ func TestDemoClaimReservation(t *testing.T) {
 			if err != nil || life == nil || life.ExpiresAt != 0 || life.DemoID != "" || life.Lifetime != op.Target.Lifetime {
 				t.Fatalf("life: %+v %v", life, err)
 			}
-			if n, err := s.runningThings(t.Context(), a); err != nil || n != 2 {
-				t.Fatalf("things=%d %v", n, err)
+			// The app and its instance: an app counted alone is one place too.
+			if apps, err := s.runningApps(t.Context(), a); err != nil || len(apps) != 1 || !apps[op.Target.App][op.Target.Host] {
+				t.Fatalf("reserved %v %v, want %s at %s", apps, err, op.Target.App, op.Target.Host)
 			}
 			if op.Phase != "reserved" || op.Deadline.After(time.Now().Add(5*time.Minute)) || op.Generation != d.Generation {
 				t.Fatalf("op: %+v", op)
@@ -267,7 +268,7 @@ func TestDemoClaimTargetIsolation(t *testing.T) {
 	if err != nil || again.ID != op.ID || again.Target != op.Target {
 		t.Fatalf("retry: %+v %v", again, err)
 	}
-	if n, err := s.runningThings(t.Context(), a); err != nil || n != 2 {
+	if n, err := s.runningThings(t.Context(), a); err != nil || n != 1 {
 		t.Fatalf("double charged: %d %v", n, err)
 	}
 }
@@ -324,8 +325,8 @@ func TestDemoClaimTargetIsolationPartialReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.runningThings(t.Context(), a); err != nil || n != 2 {
-		t.Fatalf("failed request released reservation: %d %v", n, err)
+	if apps, err := s.runningApps(t.Context(), a); err != nil || len(apps) != 1 || !apps[op.Target.App][op.Target.Host] {
+		t.Fatalf("failed request released reservation: %v %v", apps, err)
 	}
 	if err := s.store.TrashAppRow(a.ID, op.Target.App, time.Now()); err == nil {
 		t.Fatal("SQL lifecycle bypass")
@@ -522,8 +523,14 @@ func TestDemoClaimReservationFlowErasure(t *testing.T) {
 			t.Fatal("erased capability still works")
 		}
 	}
-	if n, err := s.runningThings(t.Context(), a); err != nil || n != 4 {
-		t.Fatalf("erasing credential released reservations: %d %v", n, err)
+	apps, err := s.runningApps(t.Context(), a)
+	if err != nil || len(apps) != 2 {
+		t.Fatalf("erasing credential released reservations: %v %v", apps, err)
+	}
+	for app, hosts := range apps {
+		if len(hosts) != 1 {
+			t.Fatalf("erasing credential released the instance of %s: %v", app, apps)
+		}
 	}
 }
 

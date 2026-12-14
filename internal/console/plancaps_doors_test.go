@@ -177,6 +177,8 @@ func sponsorCustomDomains(t *testing.T, fx *consoleFixture, acct *Account) {
 func TestInstanceCreateRefusedAtTheRunningThingsCap(t *testing.T) {
 	fx, token := instanceFixture(t, "code-cap-instance")
 	enableInstances(t, fx, "titogo", titoManifest())
+	ops, _ := fx.st.AccountBySqid("bab")
+	capsInstance(t, fx, ops, "titogo", "first.go.tito.io") // comes with the app
 	atRunningCap(t, fx, 3)
 	status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), token, `{"host":"acme.go.tito.io","region":"ie"}`)
 	if status != http.StatusConflict || !strings.Contains(out, `"code":"cap"`) {
@@ -187,18 +189,33 @@ func TestInstanceCreateRefusedAtTheRunningThingsCap(t *testing.T) {
 	}
 }
 
-func TestFirstRouteAttachRefusedAtTheRunningThingsCap(t *testing.T) {
+// A first route is the instance that comes with its app, so it is let in at
+// the cap and refused only for an account already past it.
+func TestFirstRouteAttachMeetsTheRunningThingsCap(t *testing.T) {
 	fx, token := domainOwnerFixture(t, "code-cap-firstroute")
 	shipVersion(t, fx, "titogo", "v1")
 	seedChannel(t, fx, "titogo", "canary/live", "v1")
 	acct := atRunningCap(t, fx, 3)
 	sponsorCustomDomains(t, fx, acct)
-	status, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), token, `{"host":"shop.example.com","kind":"static"}`)
-	if status != http.StatusConflict {
-		t.Fatalf("first-route attach at the cap = %d %s, want 409", status, out)
+	attach := func(host string) (int, string) {
+		status, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), token, `{"host":"`+host+`","kind":"static"}`)
+		return status, out
+	}
+	capsApp(t, fx, acct, "onetoomany")
+	if status, out := attach("shop.example.com"); status != http.StatusConflict {
+		t.Fatalf("first-route attach past the cap = %d %s, want 409", status, out)
 	}
 	if _, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "shop.example.com"); err == nil {
 		t.Fatal("a first-route record was written past the cap")
+	}
+	if err := fx.st.TrashAppRow(acct.ID, "onetoomany", planNow); err != nil {
+		t.Fatal(err)
+	}
+	if status, out := attach("shop.example.com"); status != http.StatusCreated && status != http.StatusOK {
+		t.Fatalf("first-route attach at the cap = %d %s, want it attached", status, out)
+	}
+	if _, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "shop.example.com"); err != nil {
+		t.Fatalf("no first-route record at the cap: %v", err)
 	}
 }
 

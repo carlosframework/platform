@@ -224,7 +224,12 @@ cap, what is counted, where it is enforced, and what "refused" means.
 ### 5.1 Running things (the app cap)
 
 **Counted:** apps, temporary apps, and customer instances (including
-seeded and imported). Each counts as one. Sidecar workers do not count
+seeded and imported). An app's first instance comes with the app, so each
+app takes one place, or as many as it has instances when that is more
+(2026-12-13, #1936: every deploy makes an app and an instance, so counting
+each as one left a free account's 3 apps room for one deployed app). Before
+that, each counted as one. An instance whose create is not finished yet
+counts too, because recovery finishes it without asking again. Sidecar workers do not count
 against the running-things cap; they have their own per-app cap (table
 4.2: 1 on free, 5 on Personal), enforced at `handleAPISidecarCreate`
 (`apisidecars.go:216`), and they obey the plan's idle window (5.2). Fleets

@@ -61,7 +61,7 @@ func TestDemoClaimChoiceRendering(t *testing.T) {
 					t.Errorf("sqid visible: %s", a.Sqid)
 				}
 			}
-			if strings.Contains(body, "apps and instances") {
+			if regexp.MustCompile(`\d+ of \d+ apps`).MatchString(body) {
 				t.Error("plans off must omit room")
 			}
 		})
@@ -198,12 +198,12 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 		plans, fail  bool
 		reason, room string
 	}{
-		{"fits exactly", RoleOwner, 0, true, false, "", "Has room"},
-		{"needs two slots", RoleMember, 1, true, false, demoClaimNoRoom, ""},
-		{"full", RoleOwner, 2, true, false, demoClaimFull, ""},
-		{"over limit", RoleOwner, 3, true, false, demoClaimFull, ""},
+		{"room to spare", RoleOwner, 1, true, false, "", "Has room"},
+		{"fits exactly", RoleMember, 2, true, false, "", "Has room"},
+		{"full", RoleOwner, 3, true, false, demoClaimFull, ""},
+		{"over limit", RoleOwner, 4, true, false, demoClaimFull, ""},
 		{"role", "viewer", 0, true, false, demoClaimRoleDenied, ""},
-		{"role at limit", "viewer", 2, true, false, demoClaimRoleDenied, ""},
+		{"role at limit", "viewer", 3, true, false, demoClaimRoleDenied, ""},
 		{"plans off", RoleOwner, 1, false, false, "", ""},
 		{"count failed", RoleOwner, 1, true, true, "", ""},
 	} {
@@ -237,7 +237,7 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 				if !strings.Contains(body, "You are signed in as") || !regexp.MustCompile(`<span class="chip chip-(stale|env)">`+regexp.QuoteMeta(tc.reason)+`</span>`).MatchString(body) {
 					t.Error("no_accounts missing identity or status chip")
 				}
-				note := map[string]string{demoClaimNoRoom: demoClaimNoRoomNote, demoClaimRoleDenied: demoClaimRoleDeniedNote}[tc.reason]
+				note := map[string]string{demoClaimRoleDenied: demoClaimRoleDeniedNote}[tc.reason]
 				if note != "" && !strings.Contains(body, `<span class="claim-row-note">`+note+"</span>") {
 					t.Errorf("ineligible row missing its note %q", note)
 				}
@@ -252,7 +252,7 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 				t.Errorf("single account must show exactly one %q line", tc.room)
 			}
 			counted := tc.plans && !tc.fail && tc.role != "viewer"
-			if usage := fmt.Sprintf(demoClaimUsageOf, tc.instances+1, 3); counted != strings.Contains(body, `<span class="claim-usage">`+usage+"</span>") {
+			if usage := fmt.Sprintf(demoClaimUsageOf, max(1, tc.instances), 3); counted != strings.Contains(body, `<span class="claim-usage">`+usage+"</span>") {
 				t.Errorf("usage %q shown = %v, want %v", usage, !counted, counted)
 			}
 			if !counted && strings.Contains(body, `class="claim-usage"`) {
@@ -268,7 +268,7 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 				if !strings.Contains(body, `<span class="chip chip-env">Free</span>`) {
 					t.Error("missing plan")
 				}
-				if isPlanCap(s.checkRunningThings(t.Context(), a, 2)) != (tc.instances >= 1) {
+				if isPlanCap(s.checkRunningThings(t.Context(), a, addsApp("", ""))) != (tc.instances >= 3) {
 					t.Error("hint differs from reservation")
 				}
 			}

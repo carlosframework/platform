@@ -18,7 +18,7 @@ type stubRT struct {
 func (s *stubRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	s.got = append(s.got, req.Header.Clone())
 	h := http.Header{}
-	h.Add("X-Carlos-Plan-Warning", "this account has used 4 of 5 apps and instances")
+	h.Add("X-Carlos-Plan-Warning", "this account has used 4 of 5 apps")
 	return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
 }
 
@@ -34,7 +34,7 @@ func TestPlanWarningTransportPrintsOnce(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	if got := out.String(); got != "warning: this account has used 4 of 5 apps and instances\n" {
+	if got := out.String(); got != "warning: this account has used 4 of 5 apps\n" {
 		t.Fatalf("printed %q, want the warning once", got)
 	}
 	for _, h := range stub.got {

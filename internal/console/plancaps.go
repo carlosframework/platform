@@ -48,76 +48,109 @@ func capMessage(id string, args ...any) string {
 	return fmt.Sprintf(format, args...)
 }
 
-// runningThings is the account's live apps (temporary and restoring
-// included) plus the instance records of those apps. Trashed apps and their
-// instances do not count. One key-only list of each counted app's records
-// prefix, all at once, readConcurrency at a time (console-slow-writes): the
-// account's whole prefix, which it listed before, holds every release,
-// channel and data object too, and its pages came one after another.
+// runningThings is how many of its plan's places the account uses:
+// placesUsed over runningApps.
 func (s *Server) runningThings(ctx context.Context, acct *Account) (int, error) {
-	apps, err := s.store.LiveAppCount(acct.ID)
+	apps, err := s.runningApps(ctx, acct)
 	if err != nil {
 		return 0, err
 	}
-	live, err := s.store.AppsIn(acct.ID)
+	return placesUsed(apps), nil
+}
+
+// appHosts is the hosts of each app's instances, by app; an app with none is
+// there with an empty set. Hosts and not a number, so an instance that two
+// sources name (its record and its unfinished create) is one instance.
+type appHosts map[string]map[string]bool
+
+// add puts app and these instances of it in the count. What is already
+// counted is not counted again.
+func (a appHosts) add(app string, hosts ...string) {
+	if a[app] == nil {
+		a[app] = map[string]bool{}
+	}
+	for _, h := range hosts {
+		a[app][h] = true
+	}
+}
+
+// placesUsed is how many places apps take under the running-things cap. An
+// app's first instance comes with the app, so a plan of three apps holds
+// three deployed apps; every further instance takes a place of its own
+// (amadan #1936). The cap check, the hourly measure, the lapse turn-off and
+// the keep page all count with it, so they cannot disagree.
+func placesUsed(apps appHosts) int {
+	n := 0
+	for _, hosts := range apps {
+		n += max(1, len(hosts))
+	}
+	return n
+}
+
+// runningApps is the account's live apps (temporary and restoring included)
+// and their instances: those with a record, those whose create is
+// unfinished, and what unfinished demo claims have reserved. Trashed apps
+// and their instances do not count. One key-only list of each counted app's
+// records prefix, all at once, readConcurrency at a time
+// (console-slow-writes): the account's whole prefix, which it listed before,
+// holds every release, channel and data object too, and its pages came one
+// after another.
+func (s *Server) runningApps(ctx context.Context, acct *Account) (appHosts, error) {
+	live, err := s.store.LiveAppsCreated(acct.ID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	restoring, err := s.store.RestoringAppsIn(acct.ID)
-	if err != nil {
-		return 0, err
+	apps := appHosts{}
+	counted := slices.Sorted(maps.Keys(live))
+	for _, app := range counted {
+		apps.add(app)
 	}
-	liveSet := map[string]bool{}
-	for _, a := range append(live, restoring...) {
-		liveSet[a] = true
-	}
-	if s.cfg.Releases == nil {
-		extra, err := s.store.demoClaimReservedThings(ctx, acct.ID, liveSet, nil)
-		return apps + extra, err
-	}
-	counted := slices.Sorted(maps.Keys(liveSet))
 	type listed struct {
-		keys []string
-		err  error
+		hosts []string
+		err   error
 	}
 	lists := make([]listed, len(counted))
 	forEachLimit(len(counted), readConcurrency, func(i int) {
-		keys, err := s.cfg.Releases.List(ctx, provision.RecordsPrefix(acct.Sqid, counted[i]))
-		lists[i] = listed{keys, err}
+		hosts, err := s.instanceHosts(ctx, acct, counted[i])
+		lists[i] = listed{hosts, err}
 	})
-	known := map[string]bool{acct.Sqid: true}
-	instances := 0
-	records := map[string]bool{}
 	for i, app := range counted {
 		if lists[i].err != nil {
-			return 0, lists[i].err
+			return nil, lists[i].err
 		}
-		// The same parse the whole-prefix count made, so a key is counted
-		// exactly when it was: a record of this app, one level down.
-		for _, k := range lists[i].keys {
-			if _, keyApp, host, ok := provision.ParseRecordKey(k, known); ok && keyApp == app {
-				records[app+"/"+host] = true
-				instances++
-			}
-		}
+		apps.add(app, lists[i].hosts...)
 	}
-	extra, err := s.store.demoClaimReservedThings(ctx, acct.ID, liveSet, records)
-	return apps + instances + extra, err
+	return apps, s.store.addDemoClaimReservations(ctx, acct.ID, apps)
 }
 
-// checkRunningThings refuses when adding more running things would pass
-// the account's cap.
-func (s *Server) checkRunningThings(ctx context.Context, acct *Account, adding int) error {
+// addsApp is the change a new, adopted or restored app makes: the app, with
+// the instances it brings. A demo claim's app has no name until room for it
+// is found, so it passes "", which no app can be called.
+func addsApp(app string, hosts ...string) func(appHosts) {
+	return func(apps appHosts) { apps.add(app, hosts...) }
+}
+
+// addsInstance is the change an instance of app at host makes.
+func addsInstance(app, host string) func(appHosts) { return addsApp(app, host) }
+
+// addsNothing asks whether the account is within its cap as it stands.
+func addsNothing(appHosts) {}
+
+// checkRunningThings refuses when the account, changed by adding, would use
+// more places than its plan has. An account already past its cap is refused
+// whatever it adds, an app's first instance included.
+func (s *Server) checkRunningThings(ctx context.Context, acct *Account, adding func(appHosts)) error {
 	l, err := s.EffectiveLimits(acct)
 	if err != nil || l == nil {
 		return err
 	}
-	n, err := s.runningThings(ctx, acct)
+	apps, err := s.runningApps(ctx, acct)
 	if err != nil {
 		return err
 	}
-	if n+adding > l.RunningThings {
-		return &planCapError{capMessage("cli.cap.running_things", l.RunningThings), capMessage("browser.cap.running_things", l.RunningThings)}
+	adding(apps)
+	if placesUsed(apps) > l.RunningThings {
+		return &planCapError{msg: capMessage("cli.cap.running_things", l.RunningThings), browser: capMessage("browser.cap.running_things", l.RunningThings)}
 	}
 	return nil
 }
@@ -125,18 +158,21 @@ func (s *Server) checkRunningThings(ctx context.Context, acct *Account, adding i
 // checkRestore is checkRunningThings for restoring app, with the restore
 // wording.
 func (s *Server) checkRestore(ctx context.Context, acct *Account, app string) error {
+	l, err := s.EffectiveLimits(acct)
+	if err != nil || l == nil {
+		return err
+	}
 	// Restoring brings back the app and its retained instance records
 	// (Astra plans-3a finding 1).
-	n, err := s.appInstanceCount(ctx, acct, app)
+	hosts, err := s.instanceHosts(ctx, acct, app)
 	if err != nil {
 		return err
 	}
-	err = s.checkRunningThings(ctx, acct, 1+n)
+	err = s.checkRunningThings(ctx, acct, addsApp(app, hosts...))
 	if !isPlanCap(err) {
 		return err
 	}
-	l, _ := s.EffectiveLimits(acct)
-	return &planCapError{capMessage("cli.cap.restore", app, l.RunningThings), capMessage("browser.cap.restore", app, l.RunningThings)}
+	return &planCapError{msg: capMessage("cli.cap.restore", app, l.RunningThings), browser: capMessage("browser.cap.restore", app, l.RunningThings)}
 }
 
 // checkSidecars refuses a new worker when app already has as many as the
@@ -211,7 +247,7 @@ func (s *Server) checkNewFreeAccount(addr string) error {
 		}
 	}
 	if free >= cat.FreeAccountsPerPerson {
-		return &planCapError{capMessage("cli.cap.free_account"), capMessage("browser.cap.free_account")}
+		return &planCapError{msg: capMessage("cli.cap.free_account"), browser: capMessage("browser.cap.free_account")}
 	}
 	return nil
 }
@@ -232,7 +268,7 @@ func (s *Server) checkCustomDomains(acct *Account) error {
 	if err != nil || l == nil || l.CustomDomains {
 		return err
 	}
-	return &planCapError{capMessage("cli.cap.custom_domain"), capMessage("browser.cap.custom_domain")}
+	return &planCapError{msg: capMessage("cli.cap.custom_domain"), browser: capMessage("browser.cap.custom_domain")}
 }
 
 func isPlanCap(err error) bool {
@@ -298,31 +334,34 @@ func capOrError(ref *doorRefusal) map[string]any {
 func (s *Server) checkCreateApp(ctx context.Context, acct *Account, app string) error {
 	// Adopting an app whose objects already exist brings its instance records
 	// with it (Astra plans-3a finding 3); a brand-new name has none.
-	n, err := s.appInstanceCount(ctx, acct, app)
+	hosts, err := s.instanceHosts(ctx, acct, app)
 	if err != nil {
 		return err
 	}
-	return s.checkRunningThings(ctx, acct, 1+n)
+	return s.checkRunningThings(ctx, acct, addsApp(app, hosts...))
 }
 
-// appInstanceCount counts app's instance records in the bucket, whether or
-// not the app has a live console row.
-func (s *Server) appInstanceCount(ctx context.Context, acct *Account, app string) (int, error) {
+// instanceHosts is the hosts of app's instances, whether or not the app has
+// a live console row: those whose create is unfinished, and those with a
+// record in the bucket (key-only). Recovery writes an unfinished create's
+// record later and asks no door, so it counts now; it is read first, so one
+// that settles in between is in the listing.
+func (s *Server) instanceHosts(ctx context.Context, acct *Account, app string) ([]string, error) {
 	if s.cfg.Releases == nil {
-		return 0, nil
+		return nil, nil
 	}
-	keys, err := s.cfg.Releases.List(ctx, provision.RecordsPrefix(acct.Sqid, app))
+	pending, err := s.store.PendingLifetimesForApp(acct.Sqid, app)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	known := map[string]bool{acct.Sqid: true}
-	n := 0
-	for _, k := range keys {
-		if _, a, _, ok := provision.ParseRecordKey(k, known); ok && a == app {
-			n++
-		}
+	hosts, err := provision.RecordHosts(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		return nil, err
 	}
-	return n, nil
+	for _, a := range pending {
+		hosts = append(hosts, a.Host)
+	}
+	return hosts, nil
 }
 
 // planPersonLock serialises a person's account creates when plans are on,

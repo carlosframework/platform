@@ -13,9 +13,11 @@ func TestDemoClaimAccountRaceOrdinaryCreate(t *testing.T) {
 	s.cfg.PlanCatalog = examplePlanCatalog(t)
 	f, _ := claimProved(t, s, token, "shop@example.com")
 	a := claimAccount(t, s, 501, f.Person, RoleOwner)
-	// Leave only two slots, so the claim and ordinary create cannot both fit.
-	if _, err := s.store.CreateAppIn(a.ID, "existing", f.Person, time.Now()); err != nil {
-		t.Fatal(err)
+	// Leave only one slot, so the claim and ordinary create cannot both fit.
+	for _, app := range []string{"existing", "another"} {
+		if _, err := s.store.CreateAppIn(a.ID, app, f.Person, time.Now()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -35,10 +37,31 @@ func TestDemoClaimAccountRaceOrdinaryCreate(t *testing.T) {
 		}
 	}()
 	wg.Wait()
-	if n, err := s.runningThings(t.Context(), a); err != nil || n > 3 || n < 2 {
-		t.Fatalf("overbooked %d %v", n, err)
+	if n, err := s.runningThings(t.Context(), a); err != nil || n != 3 {
+		t.Fatalf("overbooked or underfilled %d %v", n, err)
 	}
 }
+
+// A claim brings an app and its instance, which take one place: it fits
+// where one is left, and then none is.
+func TestDemoClaimFitsInTheLastPlace(t *testing.T) {
+	s, _, token := claimTestServer(t)
+	s.cfg.PlanCatalog = examplePlanCatalog(t)
+	f, _ := claimProved(t, s, token, "shop@example.com")
+	a := claimAccount(t, s, 501, f.Person, RoleOwner)
+	for _, app := range []string{"one", "two"} {
+		if _, err := s.store.CreateAppIn(a.ID, app, f.Person, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.reserveDemoClaim(t.Context(), f, a, regionReq{}); err != nil {
+		t.Fatalf("a claim with one place left: %v", err)
+	}
+	if err := s.checkCreateApp(t.Context(), a, "four"); !isPlanCap(err) {
+		t.Fatalf("a fourth app beside the claim: %v, want a plan cap", err)
+	}
+}
+
 func TestDemoClaimReservationCaps(t *testing.T) {
 	for _, on := range []bool{false, true} {
 		t.Run(map[bool]string{true: "plansOn", false: "plansOff"}[on], func(t *testing.T) {
@@ -48,7 +71,7 @@ func TestDemoClaimReservationCaps(t *testing.T) {
 			}
 			f, _ := claimProved(t, s, token, "shop@example.com")
 			a := claimAccount(t, s, 501, f.Person, RoleOwner)
-			for _, app := range []string{"one", "two"} {
+			for _, app := range []string{"one", "two", "three"} {
 				if _, err := s.store.CreateAppIn(a.ID, app, f.Person, time.Now()); err != nil {
 					t.Fatal(err)
 				}

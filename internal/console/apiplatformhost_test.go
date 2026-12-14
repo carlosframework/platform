@@ -242,7 +242,10 @@ func TestPlatformHostDoorRefusalsWriteNothing(t *testing.T) {
 				seedChannel(t, fx, "site", "edge", "v1")
 			}},
 		{name: "running things cap", want: http.StatusConflict, msg: `"code":"cap"`, body: `{"channel":"edge"}`,
-			setup: func(t *testing.T, fx *consoleFixture) { atRunningCap(t, fx, 3) }},
+			setup: func(t *testing.T, fx *consoleFixture) {
+				// The app's first instance comes with it, so this is its second.
+				capsInstance(t, fx, atRunningCap(t, fx, 3), "site", "first.example.com")
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := platformHostFixture(t)

@@ -197,7 +197,7 @@ func TestSettleLaunchSponsorship(t *testing.T) {
 	for i := range 5 {
 		capsApp(t, fx, old, fmt.Sprintf("app%d", i))
 	}
-	if err := fx.srv.checkRunningThings(ctx, old, 1); err != nil {
+	if err := fx.srv.checkRunningThings(ctx, old, addsApp("another")); err != nil {
 		t.Fatalf("running-things check past the free plan's 3: %v", err)
 	}
 	fx.srv.planLimitsPass(ctx, planNow)
@@ -380,7 +380,7 @@ func TestBillingShowsTheSponsorshipAsUnlimited(t *testing.T) {
 	for _, inc := range planIncludes(l, 0) {
 		got = append(got, inc.Text)
 	}
-	want := []string{"Unlimited apps and instances", "Unlimited disk per app", "Unlimited PDFs a month", "Custom domains"}
+	want := []string{"Unlimited apps", "Unlimited disk per app", "Unlimited PDFs a month", "Custom domains"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("includes = %q, want %q", got, want)
 	}

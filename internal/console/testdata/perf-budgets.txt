@@ -91,7 +91,7 @@ GET /a/{sqid}/apps/{app}/releases calls 6: the release and tag listings, at most
 GET /a/{sqid}/apps/{app}/settings calls 3: the one-key app listing for the rename check (a second for the legacy prefix when the first is empty) and the swap policy (2 S3 calls on the fixture, about 55 ms); cold, also the app-tab frame and the account manifest (9 S3 calls, about 160 ms)
 GET /a/{sqid}/fleet calls 3: reads status/fleet.json and lists and reads each customer fleet's box reports (about 90 ms); cold, also the fleets' box report listings (36 S3 calls, about 245 ms)
 GET /a/{sqid}/fleets/{fleet} calls 2: lists and reads the fleet's box reports (2 S3 calls warm and cold, about 55 ms)
-GET /a/{sqid}/plan/keep calls 8: the lapse inventory lists every app's instance records and reads each one, lists every app's sidecar records, and lists the domain claims (8 S3 calls for two apps and three instances, about 210 ms; it grows with the account)
+GET /a/{sqid}/plan/keep calls 9: the lapse inventory lists every app's instance records and reads each one, lists every app's sidecar records, and lists the domain claims (9 S3 calls for two apps and four instances, the fewest over a limit of three places, about 235 ms; it grows with the account)
 GET /a/{sqid}/settings calls 2: the account telemetry settings and the storage entitlement (about 53 ms warm and cold)
 GET /a/{sqid}/trash calls 1: reads each trashed app's deleted.json marker (1 S3 call per trashed app, about 28 ms)
 GET /fleet calls 12: the dashboard reads status/fleet.json, lists and reads every box report once each, and for a store operator lists and reads the storage entitlements, the same reads Boxes makes, all at once; operator pages carry no cache (12 S3 calls warm and cold, about 140 ms)

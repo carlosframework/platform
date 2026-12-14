@@ -1,0 +1,2 @@
+# Plan count (branch plan-count-app-once, discussion 1936). No unit that reads root-owned state changes; one envelope moves.
+# Envelope (for the reviewer): the root package. accounts_plan_copy.go's cliPlanCopyLimitRunning, the label `carlos accounts plan` and `carlos platform customers` print beside the running-things limit, goes from "apps and instances" to "apps". It is a constant that is only printed; it opens, runs, queries and follows nothing, and no check, argument or path uses it.

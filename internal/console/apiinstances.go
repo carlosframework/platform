@@ -2590,7 +2590,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// plans: fleet key replacement checks their records under the same lock.
 	// With plans on, the running-things count and write also share this hold.
 	defer s.lockAccountTimed(ctx, acct.Sqid)()
-	if err := s.checkRunningThings(r.Context(), acct, 1); err != nil {
+	if err := s.checkRunningThings(r.Context(), acct, addsInstance(app, host)); err != nil {
 		if isPlanCap(err) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
 			return

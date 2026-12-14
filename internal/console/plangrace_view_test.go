@@ -173,7 +173,7 @@ func TestBannerSaysLapseGrace(t *testing.T) {
 	_, st := lapsedOps(t, fx)
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/"))
-	if !strings.Contains(body, "plan no longer covers 5 of 3 apps and instances") || !strings.Contains(body, st.GraceEnds.UTC().Format("2 January 2006")) {
+	if !strings.Contains(body, "plan no longer covers 5 of 3 apps") || !strings.Contains(body, st.GraceEnds.UTC().Format("2 January 2006")) {
 		t.Fatalf("no lapse-grace banner with the date:\n%s", body)
 	}
 }
@@ -196,7 +196,7 @@ func TestNonEligibleBannerUnchanged(t *testing.T) {
 	}
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/"))
-	if !strings.Contains(body, "This account is over its plan: 5 of 3 apps and instances") || strings.Contains(body, "no longer covers") {
+	if !strings.Contains(body, "This account is over its plan: 5 of 3 apps") || strings.Contains(body, "no longer covers") {
 		t.Fatalf("never-lapsed account's banner changed:\n%s", body)
 	}
 }
