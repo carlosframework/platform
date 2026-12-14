@@ -390,3 +390,4 @@ plan14-root-reads-plain-backup-1663-t5.tsv	22798b936e9f7b9b641dd415b4a2d7d9d00c8
 plan14-root-reads-litestream-cleanup-1896.tsv	22798b936e9f7b9b641dd415b4a2d7d9d00c87a0e28f14a05c9ccb58c33371f3
 plan14-root-reads-operator-dashboard-r1.tsv	22798b936e9f7b9b641dd415b4a2d7d9d00c87a0e28f14a05c9ccb58c33371f3
 plan14-root-reads-plain-backup-1663-t6.tsv	9387329cc16408fc7006009fb0cde954b0103d9b71343f3bf18d8135568a0b71
+plan14-root-reads-restart-drain-1943.tsv	e4d85160f671d3a1906842c994114219f3970b2df171b5392275c6905e37e2cd

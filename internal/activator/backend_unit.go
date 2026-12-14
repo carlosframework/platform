@@ -314,6 +314,14 @@ type SplitBackend struct {
 
 var _ Backend = (*SplitBackend)(nil)
 
+// StoppedOutside passes the run unit watcher's exit signal through to
+// Service. Only the exec backend owns those units. Without this method
+// the production wrapper hides the signal during resident backoff (#1943).
+func (b *SplitBackend) StoppedOutside(host string) bool {
+	so, ok := b.Exec.(interface{ StoppedOutside(string) bool })
+	return ok && so.StoppedOutside(host)
+}
+
 func (b *SplitBackend) pick(rt registry.Route) Backend {
 	if rt.Backing == registry.BackingUnit {
 		return b.Unit
