@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -688,6 +689,13 @@ type deployFakeConsole struct {
 	// before the field existed answers.
 	shipProbe string
 
+	// shipVersions, shipBodies (the first artifact's bytes) and
+	// promoteVersions are what each ship and promote sent, in order. With repeatIsNoOp a version shipped
+	// before answers 200, as the console does for identical content.
+	shipVersions, promoteVersions []string
+	shipBodies                    []string
+	repeatIsNoOp                  bool
+
 	// promoteProposed, when true, makes POST .../promote answer 202 (a
 	// guarded channel's proposal shape, release pipelines v2 §4) instead of
 	// the normal 200 — the RIDER case, Task 11.
@@ -764,18 +772,33 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 		}
 		var meta struct {
 			Message string `json:"message"`
+			Version string `json:"version"`
 		}
 		if err := json.NewDecoder(part).Decode(&meta); err != nil {
 			t.Error(err)
 			return
 		}
+		part, err = mr.NextPart()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		artifact, err := io.ReadAll(part)
+		if err != nil {
+			t.Error(err)
+			return
+		}
 		fc.mu.Lock()
 		fc.shipMessage = meta.Message
-		fc.mu.Unlock()
-		fc.mu.Lock()
+		status := http.StatusCreated
+		if fc.repeatIsNoOp && slices.Contains(fc.shipVersions, meta.Version) {
+			status = http.StatusOK
+		}
+		fc.shipVersions = append(fc.shipVersions, meta.Version)
+		fc.shipBodies = append(fc.shipBodies, string(artifact))
 		ver, probe := fc.shipVersion, fc.shipProbe
 		fc.mu.Unlock()
-		w.WriteHeader(http.StatusCreated)
+		w.WriteHeader(status)
 		body := map[string]string{"version": ver}
 		if probe != "" {
 			body["build_probe"] = probe
@@ -786,12 +809,14 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 		fc.record(r)
 		var input struct {
 			Message string `json:"message"`
+			Version string `json:"version"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Error(err)
 			return
 		}
 		fc.mu.Lock()
+		fc.promoteVersions = append(fc.promoteVersions, input.Version)
 		fc.promoteMessage = input.Message
 		fc.mu.Unlock()
 		fc.mu.Lock()
