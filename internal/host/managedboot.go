@@ -63,7 +63,23 @@ const (
 	mbScanChunk      = 1 << 20
 	mbFileLimit      = 64 << 10
 	mbRequestTimeout = 60 * time.Second
+	// mbDoorPauseMax keeps the tries far below the edge's probe-burst
+	// limit; mbArtifactPause is what the door asks of a box it has no
+	// artifact slot for (its Retry-After).
+	mbDoorPauseMax  = 15 * time.Second
+	mbArtifactPause = 5 * time.Second
+	// mbReadyMargin is how long before its token expires a box is out of
+	// time: the console gives the token 30 minutes from the launch and the
+	// box 20 to be ready, and reads its console output for the last time
+	// when those are up.
+	mbReadyMargin = 10 * time.Minute
 )
+
+// mbDoorWait bounds the whole installation of the release, waits and
+// downloads together: far past the edge's 2 s registry poll and an edge
+// restart, and well inside the console's 20 minute readiness limit. A
+// variable so a witness can stall a download without a real wait.
+var mbDoorWait = 5 * time.Minute
 
 // mbCleanEnv is the whole environment of every child managed-boot runs.
 var mbCleanEnv = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}
@@ -124,13 +140,19 @@ func (m *managedBoot) step(name string) error {
 }
 
 // Run is one boot of the state machine. A failure emits one breadcrumb,
-// enrol_failed for the trade and bootstrap_failed for everything else.
+// enrol_failed for the trade and bootstrap_failed for everything else, after
+// the step it stopped at: the journal goes with the box, and the console
+// output is all that is left of a boot that failed.
 func (m *managedBoot) Run(ctx context.Context, in managedboot.LaunchInput) (err error) {
-	code := managedboot.CodeBootstrapFailed
+	code, at := managedboot.CodeBootstrapFailed, managedboot.StepPrepare
 	defer func() {
 		// A halt (test power loss) or a stop (SIGTERM, shutdown) is not an
 		// outcome: the next boot carries on, so no breadcrumb.
 		if err != nil && !errors.Is(err, errManagedBootHalted) && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			if errors.Is(err, errManagedBootDoor) {
+				at = managedboot.StepStoreDoor
+			}
+			m.breadcrumb(at)
 			m.breadcrumb(code)
 		}
 	}()
@@ -142,6 +164,7 @@ func (m *managedBoot) Run(ctx context.Context, in managedboot.LaunchInput) (err 
 		return err
 	}
 	if complete {
+		at = managedboot.StepFinish
 		return m.completePath(ctx)
 	}
 	if err = m.clearStaging(); err != nil {
@@ -158,6 +181,7 @@ func (m *managedBoot) Run(ctx context.Context, in managedboot.LaunchInput) (err 
 		return err
 	}
 	if !committed {
+		at = managedboot.StepEnrol
 		if in.Token == "" {
 			code = managedboot.CodeEnrolFailed
 			return errors.New("managed boot: no committed enrolment and no token to trade")
@@ -181,16 +205,19 @@ func (m *managedBoot) Run(ctx context.Context, in managedboot.LaunchInput) (err 
 			return err
 		}
 	}
+	at = managedboot.StepInstall
 	env, err := m.installCommitted(in)
 	if err != nil {
 		return err
 	}
+	at = managedboot.StepScrub
 	if err = m.scrub(in); err != nil {
 		return err
 	}
 	if err = m.step("scrubbed"); err != nil {
 		return err
 	}
+	at = managedboot.StepKey
 	if m.fleetStore != nil {
 		if err = m.establishFleetKey(ctx, in, env); err != nil {
 			return err
@@ -199,11 +226,13 @@ func (m *managedBoot) Run(ctx context.Context, in managedboot.LaunchInput) (err 
 	if err = m.step("key"); err != nil {
 		return err
 	}
+	at = managedboot.StepUnits
 	// Before any workload unit file exists: bootstrap writes them (and the
 	// stable binary's bootstrap gates its own set again before it does).
 	if _, err = m.gateUnits(func() error { return m.systemctl(ctx, "daemon-reload") }); err != nil {
 		return err
 	}
+	at = managedboot.StepRelease
 	sha, err := m.stable(ctx, in, env)
 	if err != nil {
 		return err
@@ -219,12 +248,14 @@ func (m *managedBoot) Run(ctx context.Context, in managedboot.LaunchInput) (err 
 	if got, err := mbHashExec(m.p(mbStableBinary), m.uid, m.gid); err != nil || got != sha {
 		return errors.Join(errors.New("managed boot: the installed release does not match its signed digest"), err)
 	}
+	at = managedboot.StepBootstrap
 	if err = m.run(ctx, []string{m.p(mbStableBinary), "bootstrap"}, mbCleanEnv); err != nil {
 		return fmt.Errorf("managed boot: bootstrap: %w", err)
 	}
 	if err = m.step("bootstrapped"); err != nil {
 		return err
 	}
+	at = managedboot.StepFinish
 	if err = mbWriteRootFile(m.root, mbCompleteMarker, []byte("complete\n"), 0o600, m.uid, -1); err != nil {
 		return err
 	}
@@ -768,7 +799,8 @@ func (m *managedBoot) stable(ctx context.Context, in managedboot.LaunchInput, en
 	if err != nil {
 		return "", err
 	}
-	version, sha, err := installManagedStableAs(ctx, s, ed25519.PublicKey(pub), m.root, m.uid, m.gid)
+	wait := min(mbDoorWait, in.Expires.Add(-mbReadyMargin).Sub(m.now()))
+	version, sha, err := m.installStable(ctx, s, ed25519.PublicKey(pub), wait)
 	if err != nil {
 		return "", err
 	}
@@ -780,6 +812,43 @@ func (m *managedBoot) stable(ctx context.Context, in managedboot.LaunchInput, en
 		return "", err
 	}
 	return sha, nil
+}
+
+// errManagedBootDoor is a boot whose store door never served the release.
+var errManagedBootDoor = errors.New("managed boot: the store door did not serve the release")
+
+// installStable is installManagedStableAs, waiting out a store door that is
+// not ready for this box. The console records the box's credential as it
+// answers the trade, and the edge learns it from its next registry poll;
+// until then the door answers it 404, as it answers every refusal, and a
+// box is here within a second or two of its trade. So a read the store
+// failed is tried again until wait has passed, which also ends a read
+// that stalls. A release the store did serve and the box refused (its
+// signature, channel, artifact or digest) is final at once.
+func (m *managedBoot) installStable(ctx context.Context, s release.Store, pub ed25519.PublicKey, wait time.Duration) (string, string, error) {
+	deadline := m.now().Add(wait)
+	bounded, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for pause := time.Second; ; pause = min(2*pause, mbDoorPauseMax) {
+		reads := &mbStoreReads{Store: s}
+		version, sha, err := installManagedStableAs(bounded, reads, pub, m.root, m.uid, m.gid)
+		if err == nil || ctx.Err() != nil || reads.err == nil {
+			return version, sha, err
+		}
+		if reads.artifact {
+			pause = max(pause, mbArtifactPause)
+		}
+		if bounded.Err() != nil || !m.now().Add(pause).Before(deadline) {
+			return "", "", errors.Join(errManagedBootDoor, err)
+		}
+		m.logf("managed boot: the store door is not serving the release yet, trying again: %v", err)
+		if serr := m.sleep(bounded, pause); serr != nil {
+			if ctx.Err() == nil {
+				serr = errors.Join(errManagedBootDoor, err)
+			}
+			return "", "", serr
+		}
+	}
 }
 
 // mbDoorStore opens the store door with the committed host.env's tunnel.

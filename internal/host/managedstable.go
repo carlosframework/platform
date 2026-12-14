@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,4 +75,49 @@ func installManagedStableAs(ctx context.Context, s release.Store, pub ed25519.Pu
 		return "", "", errors.Join(fmt.Errorf("managed boot: stable %s changed after its fetch", p.Current.Version), err)
 	}
 	return p.Current.Version, art.SHA256, nil
+}
+
+// mbStoreReads notes the first read the store failed, so a caller can tell a
+// store that did not answer from an answer it refused, and whether the
+// install had got as far as the artifact.
+type mbStoreReads struct {
+	release.Store
+	err      error
+	artifact bool
+}
+
+func (r *mbStoreReads) note(err error) {
+	if err != nil && r.err == nil {
+		r.err = err
+	}
+}
+
+func (r *mbStoreReads) Get(ctx context.Context, key string) ([]byte, string, error) {
+	body, etag, err := r.Store.Get(ctx, key)
+	r.note(err)
+	return body, etag, err
+}
+
+// Open keeps the store's own streaming, and notes a body cut off part way.
+func (r *mbStoreReads) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	r.artifact = true
+	body, etag, err := release.OpenObject(ctx, r.Store, key)
+	r.note(err)
+	if err != nil {
+		return nil, "", err
+	}
+	return &mbStoreBody{ReadCloser: body, reads: r}, etag, nil
+}
+
+type mbStoreBody struct {
+	io.ReadCloser
+	reads *mbStoreReads
+}
+
+func (b *mbStoreBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if !errors.Is(err, io.EOF) {
+		b.reads.note(err)
+	}
+	return n, err
 }
