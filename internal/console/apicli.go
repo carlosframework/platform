@@ -2468,7 +2468,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	if refuseBadSwap(w, meta.Swap) {
 		return
 	}
-	if meta.Assets != nil && refuseBadAssets(w, meta.Assets.Paths, meta.Kind) {
+	if meta.Assets != nil && refuseBadAssets(w, meta.Assets, meta.Kind) {
 		return
 	}
 	// What the rest of the body may hold, now that the meta says the kind.

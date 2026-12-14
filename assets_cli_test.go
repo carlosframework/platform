@@ -289,7 +289,8 @@ func TestAssetsStatusTruncatedSaysSo(t *testing.T) {
 // published_unknown (it could not read the edges files) shows EAC-26 in the
 // FOLDERS, PUBLISHED GENERATION and PUBLISHED AT columns, while its own
 // columns (ASSETS, GENERATION) still come from the record; an instance whose
-// home publishes nothing still shows "-". The bound sentence is unchanged.
+// home publishes nothing still shows "-". This console predates the image
+// columns (it sends neither field), so they read unknown too. The bound sentence is unchanged.
 //
 // Not acceptance: the console is a stand-in that returns canned JSON; the real
 // door's unknown state is tested in internal/console
@@ -313,13 +314,40 @@ func TestAssetsStatusPrintsUnknownApartFromNothing(t *testing.T) {
 			rows[f[0]] = f[1:]
 		}
 	}
-	if got, want := rows["a.shop.example.com"], []string{"unknown", "on", "0123456789abcdef", "unknown", "unknown"}; !slices.Equal(got, want) {
+	if got, want := rows["a.shop.example.com"], []string{"unknown", "on", "0123456789abcdef", "unknown", "unknown", "unknown", "unknown"}; !slices.Equal(got, want) {
 		t.Errorf("a.shop.example.com row = %q, want %q\n%s", got, want, out)
 	}
-	if got, want := rows["b.shop.example.com"], []string{"-", "off", "fedcba9876543210", "-", "-"}; !slices.Equal(got, want) {
+	if got, want := rows["b.shop.example.com"], []string{"-", "off", "fedcba9876543210", "-", "-", "unknown", "unknown"}; !slices.Equal(got, want) {
 		t.Errorf("b.shop.example.com row = %q, want %q\n%s", got, want, out)
 	}
 	if !strings.HasSuffix(out, "a server that cannot stops serving the app's saved asset files within an hour.\n") {
 		t.Errorf("status output does not end with the bound sentence:\n%s", out)
+	}
+}
+
+// TestAssetsStatusPrintsSizesAndKeys pins IMG-25: each instance's declared
+// image sizes and the key ids it holds, "-" and "no key" for none, unknown
+// when the console could not tell.
+//
+// Not acceptance: the console is a stand-in that returns canned JSON; the real
+// door is tested in internal/console (TestAssetsStatusShowsSizesAndKeys).
+func TestAssetsStatusPrintsSizesAndKeys(t *testing.T) {
+	const reply = `{"instances":[` +
+		`{"host":"a.shop.example.com","gen":"01","assets":"on","sizes":[48,112],"image_kids":["abcdefgh","ijklmnop"]},` +
+		`{"host":"b.shop.example.com","gen":"02","assets":"on","sizes":[],"image_kids":[]},` +
+		`{"host":"c.shop.example.com","gen":"03","assets":"on","sizes":null,"image_kids":["abcdefgh"]}` +
+		`],"truncated":false}`
+	sess, _ := assetsDoor(t, http.StatusOK, reply)
+	st, err := sess.assetsStatus(context.Background(), apiAcct{Seg: "abc"}, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	printAssetsStatus(&b, "shop", st)
+	lines := strings.Split(b.String(), "\n")
+	for i, want := range []string{"SIZES KEYS", "48,112 abcdefgh,ijklmnop", "- no key", "unknown abcdefgh"} {
+		if got := strings.Join(strings.Fields(lines[i]), " "); !strings.HasSuffix(got, " "+want) {
+			t.Errorf("line %d = %q, want it to end %q", i, got, want)
+		}
 	}
 }

@@ -645,6 +645,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		AssetsOff:   !rec.AssetsOn(),
 		AssetGen:    rec.AssetGen,
 		PagesOff:    !rec.PagesOn(),
+		ImageKeys:   routeImageKeys(rec),
 		Replicas:    replicaSet(rec.Replicas),
 		Replica:     rec.Role == "replica",
 		Gate:        rec.Gate,
@@ -1090,6 +1091,9 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 		} else {
 			log.Printf("provision: converged %s pages off %v -> %v", rec.Host, existing.PagesOff, want)
 		}
+	}
+	if err := convergeImageKeys(reg, rec, existing, dryRun); err != nil {
+		errs = append(errs, err)
 	}
 	// Replicas CONVERGES, where steering merely repoints: the bucket's value
 	// is authoritative in BOTH directions, including down to none — a set

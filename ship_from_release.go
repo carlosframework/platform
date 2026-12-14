@@ -316,15 +316,16 @@ func checkFromReleaseAnswer(m *release.Manifest, body []byte) (fromReleaseAnswer
 		return out, fmt.Errorf("ship: malformed response: %w", err)
 	}
 	var assets []string
+	var sizes []int
 	if m.Assets != nil {
-		assets = m.Assets.Paths
+		assets, sizes = m.Assets.Paths, m.Assets.Sizes
 	}
 	for _, err := range []error{
 		checkCapabilitiesEcho(m.Capabilities, body),
 		checkStatelessEcho(m.Stateless, body),
 		checkMailEcho(m.Mail, body),
 		checkSwapEcho(m.Swap, body),
-		checkAssetsEcho(assets, out.Assets),
+		checkAssetsEcho(assets, sizes, out.Assets),
 		compareShippedArtifacts(m.Artifacts, body),
 	} {
 		if err != nil {

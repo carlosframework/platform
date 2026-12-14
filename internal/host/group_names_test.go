@@ -258,8 +258,8 @@ func TestGroupNameClassCensus(t *testing.T) {
 		value  any
 		fields string
 	}{
-		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt ProcessSizes BuildState Replicas Replica CreatedAt"},
-		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove RegionChangedAt ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
+		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff ImageKeys LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt ProcessSizes BuildState Replicas Replica CreatedAt"},
+		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove RegionChangedAt ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages ImageKeys Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
 		{edgeHost{}, "Role Platform Alias Replica Fleet Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing RouteAccount RouteApp PathFront PathTarget"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances AccountNamespace RetiredAt Revision Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
@@ -416,6 +416,12 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //   - Reload keeps the rows it read for the page reload hook, which resets
 //     pages and opt-in marks by scope; nothing is added to the route table.
 //   - routeScope reads a route's page scope; it produces no name.
+//
+// Edge image resize (plan 1, Task 5) keeps the existing name classes:
+//   - RouteFor sets the route's ImageKeys from the record's image keys
+//     (registry.Route.ImageKeys, provision.Record.ImageKeys); a column of
+//     the same exact-route row, like PagesOff. It mints, renames or
+//     publishes no name.
 //
 // Linked deployments slice 1 keeps the existing name classes:
 //   - edgesFileWriteClaims takes edge.ForwardOwners from fleetArmInputs (the
@@ -633,7 +639,7 @@ var groupNameProducerInventory = map[string]string{
 	// regional fold still sees it as a real route; the refusal log line and
 	// the final refusal pass are main's. No name derived, published or
 	// routed anew; same class.
-	"../edge/edge.go:*Edge.Reload": "9e71fcf92a78faee1d98048d224418564a3167d0f5144faa4262d2c5fa2cded6",
+	"../edge/edge.go:*Edge.Reload": "b41116596bf3a979cecfd6c6d852e2f2d454e97b48b1b2723a0510b86509e9bc",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.
@@ -694,7 +700,7 @@ var groupNameProducerInventory = map[string]string{
 	// appPolicyCols.stamp instead of three assignments; same columns.
 	"../provision/reconcile.go:Reconcile": "d2ff23430d48d71d86bcd64ec1c6b8c3fc99f2ec22506e89aaf0409e768291c6",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
-	"../provision/reconcile.go:RouteFor": "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
+	"../provision/reconcile.go:RouteFor": "daed20c77f420212694e4b86312fb776ceb867bc7b6720b57dcfcda861064bdd",
 	// Process sizes (#1743, Task 7): a held mint also carries the app
 	// policy's process_sizes column; a policy column only, same class.
 	// Then stamped by appPolicyCols.stamp (#1743, code-health); same columns.

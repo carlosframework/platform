@@ -1,6 +1,8 @@
 package host
 
 import (
+	"context"
+
 	"github.com/carlosframework/platform/internal/assetcache"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/pageindex"
@@ -14,11 +16,13 @@ type edgeCacheTarget interface {
 	SetPageCacheOpening(bool)
 	OnServing(func())
 	ArmUnlessStopping(func()) bool
+	EnableImageResize(edge.ImageResizeConfig)
 }
 
-// armEdgeCaches arms the edge asset cache (armEdgeAssetCache) and then the
-// page cache over its store (armEdgePageCache) once the edge serves, and
-// returns at once. The ready hook calls it right after the edge-rules gate,
+// armEdgeCaches arms the edge asset cache (armEdgeAssetCache), then the page
+// cache over its store (armEdgePageCache), then image resizing, which keeps
+// its copies there (armEdgeImageResize), once the edge serves, and returns at
+// once. The ready hook calls it right after the edge-rules gate,
 // before anything hands the edge to a request handler, because nothing listens on :80
 // or :443 until that hook returns: assetcache.Open reads every entry's
 // .meta and pageindex.Open deletes every page object the store holds, and
@@ -47,7 +51,7 @@ type edgeCacheTarget interface {
 // the process exits is abandoned, which is safe on disk because Open only
 // removes what is broken or orphaned and the next Open rebuilds its index
 // from the files. The returned channel closes when arming is over.
-func armEdgeCaches(getenv func(string) string, dataDir string, fs assetcache.FS, policy *assetPolicy, e edgeCacheTarget) <-chan struct{} {
+func armEdgeCaches(ctx context.Context, getenv func(string) string, dataDir string, fs assetcache.FS, policy *assetPolicy, images imageHelper, e edgeCacheTarget) <-chan struct{} {
 	done := make(chan struct{})
 	pages := pageCacheArmed(getenv)
 	if pages {
@@ -64,6 +68,10 @@ func armEdgeCaches(getenv func(string) string, dataDir string, fs assetcache.FS,
 			// No asset cache by configuration: no page cache this
 			// process, as with CARLOS_PAGE_CACHE off.
 			e.ArmUnlessStopping(func() { e.SetPageCacheOpening(false) })
+		}
+		// Last, as it may wait for the image helper.
+		if store != nil {
+			armEdgeImageResize(ctx, getenv, images, e.EnableImageResize, e.ArmUnlessStopping)
 		}
 	})
 	return done

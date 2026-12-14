@@ -116,14 +116,18 @@ func withDBReadCapability(caps []string, capable bool) []string {
 	return append(slices.Clone(caps), dbreads.Capability)
 }
 
-// countDBReadUnits reads `systemctl list-units --plain --no-legend` output:
-// carlos-dbread@ units that are active, activating or deactivating. A
-// stopped unit's scratch is gone; any other state may still hold it.
-func countDBReadUnits(out string) int {
+// countDBReadUnits is countLiveUnits for carlos-dbread@ units. A stopped
+// unit's scratch is gone; any other state may still hold it.
+func countDBReadUnits(out string) int { return countLiveUnits(out, "carlos-dbread@") }
+
+// countLiveUnits reads `systemctl list-units --plain --no-legend` output: the
+// units whose name starts with prefix that are active, activating or
+// deactivating.
+func countLiveUnits(out, prefix string) int {
 	n := 0
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
-		if len(f) < 3 || !strings.HasPrefix(f[0], "carlos-dbread@") {
+		if len(f) < 3 || !strings.HasPrefix(f[0], prefix) {
 			continue
 		}
 		switch f[2] {

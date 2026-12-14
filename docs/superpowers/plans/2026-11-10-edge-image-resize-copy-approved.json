@@ -253,6 +253,123 @@
       "rerolled": false,
       "rerolls": [],
       "done": false
+    },
+    {
+      "id": "IMG-42",
+      "text": "key\t<kid>\tunchanged\nnext\trestart <app> if it has not loaded CARLOS_IMAGE_KEY",
+      "original": "key\t<kid>\tunchanged\nnext\trestart <app> if it has not loaded CARLOS_IMAGE_KEY",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-43",
+      "text": "image keys\tpartly deleted\nnot updated\t<parts>\nfinish with\t<command>",
+      "original": "image keys\tpartly deleted\nnot updated\t<parts>\nfinish with\t<command>",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-44",
+      "text": "instances the console could not list",
+      "original": "instances the console could not list",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-45",
+      "text": "usage: carlos images <key|rotate-key|url> [flags]\n\n  key        --app <a> [--delete] [flags]\n                  create the key the app signs image URLs with, or finish a\n                  key change that stopped part way. --delete removes the keys\n  rotate-key --app <a> [flags]\n                  make a new key. URLs signed with the previous key keep\n                  working until the next rotation\n  url        --app <a> --w <px> [--h <px>] [--fit cover] [--q <n>] [--f <format>] <path>\n                  print the URL of a resized image, signed when\n                  CARLOS_IMAGE_KEY is set\n\n  --account    <a>       account (sqid or name; default: your only account)\n  --account-id <id>      account sqid, matched as a sqid ONLY\n  --console    <origin>  console to act through (default: the only logged-in one)\n\nkey and rotate-key need you to be signed in (carlos auth login).\n",
+      "original": "usage: carlos images <key|rotate-key|url> [flags]\n\n  key        --app <a> [--delete] [flags]\n                  create the key the app signs image URLs with, or finish a\n                  key change that stopped part way. --delete removes the keys\n  rotate-key --app <a> [flags]\n                  make a new key. URLs signed with the previous key keep\n                  working until the next rotation\n  url        --app <a> --w <px> [--h <px>] [--fit cover] [--q <n>] [--f <format>] <path>\n                  print the URL of a resized image, signed when\n                  CARLOS_IMAGE_KEY is set\n\n  --account    <a>       account (sqid or name; default: your only account)\n  --account-id <id>      account sqid, matched as a sqid ONLY\n  --console    <origin>  console to act through (default: the only logged-in one)\n\nkey and rotate-key need you to be signed in (carlos auth login).\n",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-46",
+      "text": "remove the app's image keys, so its signed URLs stop working",
+      "original": "remove the app's image keys, so its signed URLs stop working",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-47",
+      "text": "width in pixels, 1 to 4096",
+      "original": "width in pixels, 1 to 4096",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-48",
+      "text": "height in pixels, 1 to 4096",
+      "original": "height in pixels, 1 to 4096",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-49",
+      "text": "cover fills the box and crops the rest. inside, the default, fits the whole image in the box",
+      "original": "cover fills the box and crops the rest. inside, the default, fits the whole image in the box",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-50",
+      "text": "quality, 1 to 100. needs a signed URL",
+      "original": "quality, 1 to 100. needs a signed URL",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-51",
+      "text": "avif, webp, jpeg or png, instead of the best format the visitor's browser accepts. needs a signed URL",
+      "original": "avif, webp, jpeg or png, instead of the best format the visitor's browser accepts. needs a signed URL",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-52",
+      "text": "app that signs its image URLs with the key",
+      "original": "app that signs its image URLs with the key",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-53",
+      "text": "app that serves the image",
+      "original": "app that serves the image",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-54",
+      "text": "carlos images works through a console, and this shell is in direct bucket mode (CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR is set). unset it and run carlos auth login -console <url>.",
+      "original": "carlos images works through a console, and this shell is in direct bucket mode (CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR is set). unset it and run carlos auth login -console <url>.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
     }
   ],
   "review": "qv7ppftxn6xtbuq4b4yaquubgm",

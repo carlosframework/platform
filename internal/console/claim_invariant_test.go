@@ -130,6 +130,9 @@ var claimUnsupported = map[string]string{
 	claimRefusalText(errClaimAliasDetachUnsupported): "removing an alias-only marker needs its own conditional effect operation; " +
 		"a first-route detach retires its record and is a door",
 	claimRefusalText(errClaimAliasCapabilitiesUnsupported): "wildcard and catch-all claims are written only by the legacy capability path",
+	msgImageKeysClaimUnsupported: "image keys (edge image resize spec §5) are copied onto each new instance record after it is published under the app lock; " +
+		"the claim create and recovery paths publish through the claim mutation boundary, which carries no keys, so the three key doors refuse " +
+		"after the instance gate and before they read or write any key state, config or record",
 	mediaText("media.claims_console"): "media conversion writes media_jobs, which the claim gate refuses outright (Refuse), and reads and tags the app's " +
 		"store bucket; spec §11 A1 leaves host-claim consoles out until the claims cleanup, so both media doors refuse 503 claims_console " +
 		"after apiAccountApp and before they read the store record or write anything",

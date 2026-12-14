@@ -298,7 +298,11 @@ func TestReplicaDeployWritesHoldTheAppLock(t *testing.T) {
 	}
 	key := provision.RecordKey(fx.acct, "shop", ixHost)
 	var writes, unlocked atomic.Int32
-	w := func(k string, _, _ []byte) {
+	prev := ds.putWitness.Load() // the fixture's witnesses, kept running
+	w := func(k string, body, before []byte) {
+		if prev != nil && *prev != nil {
+			(*prev)(k, body, before)
+		}
 		if k != key {
 			return
 		}
@@ -311,7 +315,7 @@ func TestReplicaDeployWritesHoldTheAppLock(t *testing.T) {
 		}
 	}
 	ds.putWitness.Store(&w)
-	defer ds.putWitness.Store(nil)
+	defer ds.putWitness.Store(prev)
 	rec, _ := ixRecord(t, fx, ixHost)
 	code, raw := replicaPost(t, fx, "/api/fleet/replicas/"+fx.acct+"/shop/"+ixHost+"/deploy", "home/b1", b1, map[string]any{"incarnation": inc, "op": "order", "id": "deploy-1", "term": term, "revision": rec.ReplicaDeploy.Revision, "target": replicas.Build{Version: "v1", Digest: "digest"}})
 	if code != 200 {

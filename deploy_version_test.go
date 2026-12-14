@@ -131,6 +131,7 @@ func TestContentNameFollowsWhatTheReleaseIs(t *testing.T) {
 		"two targets":  name(binary, "linux-arm64", arm, amd),
 		"swap":         name(deployBuild{Kind: "binary", Swap: "hold"}, "linux-arm64", one),
 		"mail":         name(deployBuild{Kind: "binary", Mail: "submit"}, "linux-arm64", one),
+		"one size":     name(deployBuild{Kind: "binary", Assets: []string{"/a/"}, ImageSizes: []int{48}}, "linux-arm64", one),
 		"one folder":   name(deployBuild{Kind: "binary", Assets: []string{"/a/"}}, "linux-arm64", one),
 		"capabilities": name(deployBuild{Kind: "binary", Capabilities: &caps.Set{}}, "linux-arm64", one),
 	} {

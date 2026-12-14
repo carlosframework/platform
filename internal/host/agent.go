@@ -1333,7 +1333,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		// fills; unarmed, or when a store will not open, the edge forwards
 		// as today. An open that finishes once the shutdown began arms
 		// nothing.
-		armEdgeCaches(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e)
+		armEdgeCaches(agentCtx, os.Getenv, dataDir(), assetcache.Statfs, boxAssets, boxImageHelper(), e)
 		var counter demo.TrafficCounter
 		if traffic != nil {
 			counter = traffic

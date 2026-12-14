@@ -1856,9 +1856,11 @@ github.com/carlosframework/platform/internal/edge	TestGroupNamesBeforeAdmission	
 github.com/carlosframework/platform/internal/edge	TestWatchRetiresAForwardHostReplacedOnItsRowid	4.33
 github.com/carlosframework/platform/internal/edge	TestHAIngressMetadataCannotGrantLocalAuthority	4.32
 github.com/carlosframework/platform/internal/edge	TestHAIngressRegionalReceiver	4.21
+github.com/carlosframework/platform/internal/edge	TestNoEOFReportsUnproven	4.10
 github.com/carlosframework/platform/internal/edge	TestBackhaulHoldStalledBodyGives503	4.00
 github.com/carlosframework/platform/internal/edge	TestReplicaHeadersDuringFailedPing	4.00
 github.com/carlosframework/platform/internal/edge	TestDemoAPIAliasBoundary	3.59
+github.com/carlosframework/platform/internal/edge	TestJobHandsExitProofToAdmission	3.56
 github.com/carlosframework/platform/internal/edge	TestEarlyAnswerClosesAStalledClient	3.50
 github.com/carlosframework/platform/internal/edge	TestMoveNoneLeavesEvery503Unchanged	3.29
 github.com/carlosframework/platform/internal/edge	TestWarmHoldExpiryNoBodyGzip	3.26
@@ -1873,6 +1875,7 @@ github.com/carlosframework/platform/internal/edge	TestBurstNoticeStalledBodyBoun
 github.com/carlosframework/platform/internal/edge	TestBackhaulHolderViewRefusals	2.68
 github.com/carlosframework/platform/internal/edge	TestPoolGateCannotFallBackLocal	2.60
 github.com/carlosframework/platform/internal/edge	TestBurstNoticeStalledBodyBoundedWithoutAKey	2.59
+github.com/carlosframework/platform/internal/edge	TestBusyIsNoStoreAndNeverTheSource	2.53
 github.com/carlosframework/platform/internal/edge	TestLearnedHolderUnreachableFailsClosed	2.51
 github.com/carlosframework/platform/internal/edge	TestDeadHolderGuardRealWiring	2.48
 github.com/carlosframework/platform/internal/edge	TestBackhaulFallbackAttemptBoundHeld	2.32
@@ -1880,10 +1883,15 @@ github.com/carlosframework/platform/internal/edge	TestFrontPlacementCachedHolder
 github.com/carlosframework/platform/internal/edge	TestFrontPlacementPausedPeerUsesSurvivor	2.29
 github.com/carlosframework/platform/internal/edge	TestFirstFingerprintObservationReloads	2.26
 github.com/carlosframework/platform/internal/edge	TestFrontPlacementCachedHolderStillHeld	2.26
+github.com/carlosframework/platform/internal/edge	TestImageE2EMeteredOnceAsAHop	2.26
 github.com/carlosframework/platform/internal/edge	TestPathAcrossHAPlatformAliasIsItsInstance	2.17
+github.com/carlosframework/platform/internal/edge	TestImageE2EDeclaredSizesNeverEmptyTheSignedBucket	2.17
 github.com/carlosframework/platform/internal/edge	TestFleetBoxConvergesWithoutBucketCredentials	2.10
 github.com/carlosframework/platform/internal/edge	TestTunnelWebSocketMaximumLoad	2.10
 github.com/carlosframework/platform/internal/edge	TestBackhaulHoldDeliversAfterRefusal	2.08
+github.com/carlosframework/platform/internal/edge	TestAnEndSeenLateIsNotProof	2.05
+github.com/carlosframework/platform/internal/edge	TestHelperStallAbortsAtTheDeadline	2.03
+github.com/carlosframework/platform/internal/edge	TestSourceNotCacheableTable	2.02
 github.com/carlosframework/platform/internal/edge	TestBackhaulHoldSamePathRoutes	2.00
 github.com/carlosframework/platform/internal/edge	TestStoreDoorSeedsFloorGrantIsTheOnlyNewControlRead	1.99
 github.com/carlosframework/platform/internal/edge	TestAssetE2EFarDeliveriesFollowBackhaulParity	1.97
@@ -1898,6 +1906,7 @@ github.com/carlosframework/platform/internal/edge	TestReplicaProbeTunnelNoticeAn
 github.com/carlosframework/platform/internal/edge	TestLearnedHolderHandsTheRequestBackHere	1.69
 github.com/carlosframework/platform/internal/edge	TestLearnedHolderGetsTheBodyOnce	1.68
 github.com/carlosframework/platform/internal/edge	TestTunnelForwardsHoldMarkerAndSkipsCache	1.64
+github.com/carlosframework/platform/internal/edge	TestHelperRefusalsStoreNothing	1.60
 github.com/carlosframework/platform/internal/edge	TestHAIngressZeroProjectionPreservesUnmanagedUpstream	1.59
 github.com/carlosframework/platform/internal/edge	TestWarmHoldExpiryNoBody	1.59
 github.com/carlosframework/platform/internal/edge	TestBurstNoticeDepartedPeerStopsAtDispatch	1.51
@@ -1905,6 +1914,7 @@ github.com/carlosframework/platform/internal/edge	TestReplicaWarmExpiryNoBody	1.
 github.com/carlosframework/platform/internal/edge	TestTunnelledForwardedFallback	1.48
 github.com/carlosframework/platform/internal/edge	TestUpgradeOwnershipAgreesWithDispatch	1.43
 github.com/carlosframework/platform/internal/edge	TestForwardServingRefusesEachForbiddenColumn	1.40
+github.com/carlosframework/platform/internal/edge	TestPassthroughForSvgGifAndUnknown	1.33
 github.com/carlosframework/platform/internal/edge	TestBackhaulHolderDropsMemory	1.29
 github.com/carlosframework/platform/internal/edge	TestTakeOnlyToAPeerThatSaysSo	1.29
 github.com/carlosframework/platform/internal/edge	TestReplicaDialHoldEndsAndRefuses	1.25
@@ -1917,9 +1927,12 @@ github.com/carlosframework/platform/internal/edge	TestProbedLocalStillDownPastHo
 github.com/carlosframework/platform/internal/edge	TestTunnelWebSocketHubRestart	1.14
 github.com/carlosframework/platform/internal/edge	TestReplicaEdgeShutdown	1.13
 github.com/carlosframework/platform/internal/edge	TestSigtermDrainGoawayWhileLongResponse	1.10
+github.com/carlosframework/platform/internal/edge	TestImageE2EOneAppCannotSlowAnother	1.09
 github.com/carlosframework/platform/internal/edge	TestOpenDoorServesOnA0660Socket	1.08
+github.com/carlosframework/platform/internal/edge	TestUpstreamMismatchIsBusyWarmAndCold	1.08
 github.com/carlosframework/platform/internal/edge	TestHunt_H5_M11_BackhaulCollapsesLoginBucket	1.07
 github.com/carlosframework/platform/internal/edge	TestStalledTunnelLoginBodyEndsWithinTheBound	1.07
+github.com/carlosframework/platform/internal/edge	TestRefusedHelperAnswersBusyAndStoresNothing	1.07
 github.com/carlosframework/platform/internal/edge	TestReplicaProbeStatusRange	1.06
 github.com/carlosframework/platform/internal/edge	TestReplicaProbeAdmissionAndTimeout	1.05
 github.com/carlosframework/platform/internal/edge	TestHeldHTTP2IdleSurvivesWriteDeadline	1.01

@@ -332,7 +332,13 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 		log.Printf("console: attach %s/%s %s: %v", acct.Sqid, app, host, err)
 		return attachResult{}, &doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"}
 	}
-	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.CreateRecord(ctx, s.cfg.Releases, rec) }); err != nil {
+	if err := s.withRecordLock(rec.Account, rec.App, func() error {
+		if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
+			return err
+		}
+		s.publishedImageKeysLocked(ctx, rec.Account, rec.App, rec.Host) // under the app lock (spec §5)
+		return nil
+	}); err != nil {
 		// A record already at this key is NOT a failure to undo. The key is
 		// account+app scoped, so a create that lost the race lost it to this
 		// app's own record — a retry after a half-failed attach, or a record

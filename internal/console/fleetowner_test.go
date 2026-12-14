@@ -47,6 +47,12 @@ func (s *fleetOwnerSpy) Get(ctx context.Context, key string) ([]byte, string, er
 	return s.Store.Get(ctx, key)
 }
 
+// DeleteIfMatch passes the conditional delete through, as every production
+// store offers it (the image key state's delete, apiimages.go).
+func (s *fleetOwnerSpy) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	return release.DeleteIfMatch(ctx, s.Store, key, etag)
+}
+
 func (s *fleetOwnerSpy) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	if isFleetOwnerKeyShape(key) {
 		s.mu.Lock()

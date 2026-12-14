@@ -25,12 +25,14 @@ const imageResizeCopyRecordPath = "docs/superpowers/plans/2026-11-10-edge-image-
 
 var imageResizeCopyIDPattern = regexp.MustCompile(`^IMG-[0-9]+$`)
 
-// imageResizeCopyIDs is the record's inventory, pinned: IMG-1 to IMG-28.
-// Plan 2 extends it from IMG-29.
+// imageResizeCopyIDs is the record's inventory, pinned: IMG-1 to IMG-28,
+// and IMG-41 to IMG-54, added after plan 2 had taken IMG-29 to IMG-40.
 var imageResizeCopyIDs = func() []string {
-	ids := make([]string, 0, 28)
-	for i := 1; i <= 28; i++ {
-		ids = append(ids, "IMG-"+strconv.Itoa(i))
+	ids := make([]string, 0, 42)
+	for i := 1; i <= 54; i++ {
+		if i <= 28 || i >= 41 {
+			ids = append(ids, "IMG-"+strconv.Itoa(i))
+		}
 	}
 	return ids
 }()
@@ -40,7 +42,16 @@ var imageResizeCopyIDs = func() []string {
 // Paul has approved the row. An entry is "IMG-n", checked in the row's first
 // file, or "IMG-n@<path>", checked in that file (entryBuiltRows): IMG-1 gets
 // one "@" entry per file as each is written.
-var imageResizeCopyBuilt = []string{}
+var imageResizeCopyBuilt = []string{
+	// Task 4: declared sizes on ship, deploy and the console's ship door.
+	"IMG-1", "IMG-2", "IMG-3", "IMG-4", "IMG-5", "IMG-6", "IMG-7", "IMG-8", "IMG-9", "IMG-10", "IMG-11",
+	// Task 6: the console's image key refusals.
+	"IMG-16", "IMG-17", "IMG-28", "IMG-41",
+	// Task 14: carlos images, the status columns and the docs.
+	"IMG-12", "IMG-13", "IMG-14", "IMG-15", "IMG-18", "IMG-19", "IMG-20", "IMG-21", "IMG-22", "IMG-23",
+	"IMG-24", "IMG-25", "IMG-26", "IMG-27", "IMG-42", "IMG-43", "IMG-44", "IMG-45", "IMG-46", "IMG-47",
+	"IMG-48", "IMG-49", "IMG-50", "IMG-51", "IMG-52", "IMG-53", "IMG-54",
+}
 
 // imageResizeCopyParts are the rows whose parts, cut at the record's \n\n,
 // sit apart in their file: IMG-25's column heads and its "no key" cell are

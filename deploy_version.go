@@ -117,6 +117,7 @@ type deployBuild struct {
 	Files        map[string]shippedArtifact `json:"files"` // by the name each ships under
 	Capabilities *caps.Set                  `json:"capabilities,omitempty"`
 	Assets       []string                   `json:"assets,omitempty"`
+	ImageSizes   []int                      `json:"image_sizes,omitempty"`
 	Swap         string                     `json:"swap,omitempty"`
 	Mail         string                     `json:"mail,omitempty"`
 }
@@ -161,9 +162,10 @@ func (b *deployBuild) name(paths []string, target string) (string, error) {
 		}
 		b.Files[name] = artifact
 	}
-	// The order of the folders declares nothing (the console's
-	// shipAssetsMatch).
+	// The order of the folders and of the image sizes declares nothing (the
+	// console's shipAssetsMatch and shipImageSizesMatch).
 	b.Assets = slices.Sorted(slices.Values(b.Assets))
+	b.ImageSizes = slices.Sorted(slices.Values(b.ImageSizes))
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return "", err

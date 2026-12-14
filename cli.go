@@ -20,7 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -2446,6 +2448,43 @@ const (
 	shipAssetsStatic   = "a static site is already served from every region, so it has no asset folders to declare. leave --assets off."
 )
 
+// The --image-sizes flag's help (copy row IMG-1, shared by ship and deploy),
+// approved text verbatim (docs/superpowers/plans/2026-11-10-edge-image-resize-copy.md).
+const shipImageSizesFlagHelp = "pixel sizes a page may resize images in your asset folders to without a signed URL, for example 48,80,112,160. up to 8 sizes, each 16 to 4096"
+
+// imageSizesFlag is --image-sizes: comma-separated whole numbers, and the
+// flag may be repeated. Set refuses what is not a whole number (IMG-6); the
+// grammar (count, range, duplicates, folders) is release.ValidImageSizes',
+// run once over the whole list by checkShipAssets. nil when never given; a
+// flag given as "" is a present but empty list, which the grammar refuses.
+type imageSizesFlag []int
+
+func (f *imageSizesFlag) String() string {
+	parts := make([]string, len(*f))
+	for i, n := range *f {
+		parts[i] = strconv.Itoa(n)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (f *imageSizesFlag) Set(v string) error {
+	if *f == nil {
+		*f = imageSizesFlag{}
+	}
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		n, err := strconv.Atoi(part)
+		if err != nil || strings.TrimLeft(part, "0123456789") != "" {
+			return fmt.Errorf("image size %s is not a whole number. write sizes in pixels with commas between, for example 48,80,112,160.", part)
+		}
+		*f = append(*f, n)
+	}
+	return nil
+}
+
 // assetPathsFlag is --assets: repeatable, kept in the order given. Set does
 // not validate; checkShipAssets runs the grammar once over the whole list, so
 // a nested pair is refused as a pair. nil when the flag was never given.
@@ -2463,24 +2502,55 @@ func (f *assetPathsFlag) Set(v string) error {
 // release.ValidAssetPaths, the grammar the console's ship door and the
 // manifest gate run again. Checked before the mode split, so both doors
 // refuse before a byte is uploaded.
-func checkShipAssets(kind string, paths []string) error {
-	if paths == nil {
+//
+// The declared image sizes (--image-sizes) meet release.ValidImageSizes here
+// too, against the folders: sizes resize images in them, so sizes with no
+// folders are refused (IMG-7).
+func checkShipAssets(kind string, paths []string, sizes []int) error {
+	if paths == nil && sizes == nil {
 		return nil
 	}
-	if kind == "static" {
+	if kind == "static" && paths != nil {
 		return errors.New(shipAssetsStatic)
 	}
-	return release.ValidAssetPaths(paths)
+	if err := release.ValidAssetPaths(paths); err != nil {
+		return err
+	}
+	return release.ValidImageSizes(sizes, paths)
 }
 
-// shipAssetsBlock is the manifest's assets block for the folders given: nil
-// when --assets was not given, so the manifest's bytes are what they were
-// before the flag existed.
-func shipAssetsBlock(paths []string) *release.Assets {
-	if paths == nil {
+// shipAssetsBlock is the manifest's assets block for the folders and image
+// sizes given: nil when neither --assets nor --image-sizes was given, so the
+// manifest's bytes are what they were before the flags existed.
+func shipAssetsBlock(paths []string, sizes []int) *release.Assets {
+	if paths == nil && sizes == nil {
 		return nil
 	}
-	return &release.Assets{Paths: paths}
+	return &release.Assets{Paths: paths, Sizes: sizes}
+}
+
+// sameAssetPaths reports whether two folder lists name the same folders,
+// in any order. The grammar refuses duplicates, so a sorted compare is exact.
+func sameAssetPaths(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
+}
+
+// sameImageSizes reports whether two size lists declare the same sizes, in
+// any order. The grammar refuses duplicates, so a sorted compare is exact.
+func sameImageSizes(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
 }
 
 // validSwapFlag is --swap's client-side gate on ship and deploy (spec §4.2):
@@ -2510,6 +2580,8 @@ func runShip(args []string) {
 	swap := fs.String("swap", "", shipSwapFlagHelp)
 	var assets assetPathsFlag
 	fs.Var(&assets, "assets", shipAssetsFlagHelp)
+	var imageSizes imageSizesFlag
+	fs.Var(&imageSizes, "image-sizes", shipImageSizesFlagHelp)
 	programChange := fs.Bool("program-change", false, "accept that this release's Go main package differs from the app's previous release (recorded in the manifest)")
 	rootfs := fs.String("rootfs", "", "an OCI image (a layout directory, a docker save archive or a local image name) or a directory, shipped as a rootfs release")
 	processes := fs.String("processes", "", "JSON file holding the rootfs release's processes: web, any workers, release and console")
@@ -2548,7 +2620,7 @@ func runShip(args []string) {
 			src: *rootfs, processesFile: *processes,
 			stateless: *stateless, hibernate: *hibernate, jit: *jit, check: *check, checkEnv: checkEnv,
 			app: *app, ver: *ver, label: *label, notes: *notes, notesFile: *notesFile, swap: *swap,
-			assets:  assets,
+			assets: assets, imageSizes: imageSizes,
 			console: *consoleFlag, acctRaw: acctRaw, acctIDRaw: acctIDRaw, acctOf: acctOf,
 			messageFlags: messageFlags,
 		})
@@ -2586,7 +2658,7 @@ func runShip(args []string) {
 	if err := validSwapFlag(*swap); err != nil {
 		log.Fatal(err)
 	}
-	if err := checkShipAssets(*kind, assets); err != nil {
+	if err := checkShipAssets(*kind, assets, imageSizes); err != nil {
 		log.Fatal(err)
 	}
 
@@ -2642,7 +2714,7 @@ func runShip(args []string) {
 		sess.shipStateless = *stateless
 		sess.shipMail = *mail
 		sess.shipSwap = *swap
-		sess.shipAssets = assets
+		sess.shipAssets, sess.shipImageSizes = assets, imageSizes
 		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, *programChange, message); err != nil {
 			log.Fatal(err)
 		}
@@ -2712,7 +2784,7 @@ func runShip(args []string) {
 		// "" when --mail was not given: omitempty keeps the bytes as before.
 		Mail: *mail,
 		// nil when --assets was not given: omitempty keeps the bytes as before.
-		Assets: shipAssetsBlock(assets),
+		Assets: shipAssetsBlock(assets, imageSizes),
 	}
 	// The wrong-program rule, shared with the console's API door: refuse a
 	// release whose Go main package differs from the app's previous release

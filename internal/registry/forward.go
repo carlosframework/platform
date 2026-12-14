@@ -126,7 +126,7 @@ var forwardShape = map[string]string{
 	"Backing": "forbidden", "Unit": "forbidden", "Platform": "forbidden",
 	"Seed": "forbidden", "Args": "forbidden", "IdleSeconds": "forbidden",
 	"MaxRunSeconds": "forbidden", "Steering": "forbidden", "UpdateSettings": "forbidden",
-	"EgressAllow": "forbidden", "Size": "forbidden", "PolicyExpiresAt": "forbidden", "ProcessSizes": "forbidden",
+	"EgressAllow": "forbidden", "Size": "forbidden", "PolicyExpiresAt": "forbidden", "ProcessSizes": "forbidden", "ImageKeys": "forbidden",
 	"BuildState": "forbidden", "Replicas": "forbidden", "Replica": "forbidden",
 	"ClaimIncarnation": "forbidden", "ClaimStamp": "forbidden", "ClaimOwner": "forbidden",
 	"ClaimRowID": "forbidden", "Assigned": "forbidden", "Moved": "forbidden",
@@ -190,6 +190,7 @@ var ForwardForbidden = []ForwardColumn{
 	{"Size", "size", "TEXT"},
 	{"PolicyExpiresAt", "policy_expires_at", "TEXT"},
 	{"ProcessSizes", "process_sizes", "TEXT"},
+	{"ImageKeys", "image_keys", "TEXT"},
 	{"BuildState", "build_state", "TEXT"},
 	{"Replicas", "replicas", "TEXT"},
 	{"Replica", "replica", "INTEGER"},
@@ -218,6 +219,7 @@ func (t Route) InertForward() bool {
 		t.ImportGate == "" &&
 		!t.AssetsOff &&
 		t.AssetGen == "" &&
+		t.ImageKeys == "" &&
 		!t.PagesOff &&
 		t.LastError == "" &&
 		t.DBPath == "" &&

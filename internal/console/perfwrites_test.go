@@ -338,10 +338,12 @@ type perfWriteLimit struct {
 // One object, one GET (the gate reads it as the agent does, never the
 // legacy email.json fallback); every timing budget is unchanged.
 // Instance create 54 -> 55: +1 (#892 S2): create reads the app's published policy so a fleet size in the bucket alone is never missed (Astra final re-review P1); one GET per create, not per box or request.
+// Instance create 55 -> 56: +1 (edge image resize plan 1 Task 6, spec §5): the create reads the app's image key state under the app lock after publishing its record, so no record misses a key change; one GET per create, and nothing more for an app with no key.
+// Ship 32 -> 33: +1 (the same task): a ship retries an image key fan-out that did not finish, so it reads the key state once; with none it does no more.
 func perfWriteLimits() map[string]perfWriteLimit {
 	return map[string]perfWriteLimit{
-		"ship":                   {Calls: 32, Budget: perfWriteBudget},
-		"instance create":        {Calls: 55, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
+		"ship":                   {Calls: 33, Budget: perfWriteBudget},
+		"instance create":        {Calls: 56, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
 		"app create":             {Calls: 50, Budget: perfWriteBudget},
 		"promote":                {Calls: 20, Budget: 600 * time.Millisecond, Over: "the signed promote's own reads and writes, one after another, inside release.PromoteOnLadder: on flagship 470 ms before this branch, one read fewer after it"},
 		"config put":             {Calls: 10, Budget: perfWriteBudget},

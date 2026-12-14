@@ -74,6 +74,7 @@ type remoteRequest struct {
 	AssetsOff         bool
 	AssetGen          string
 	PagesOff          bool
+	ImageKeys         string
 	UpdateSettings    string
 	BuildState        string
 	Replicas          string
@@ -391,6 +392,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetPages(q.Host, q.PagesOff)
 	case "SetAssets":
 		err = r.SetAssets(q.Host, q.AssetsOff, q.AssetGen)
+	case "SetImageKeys":
+		err = r.SetImageKeys(q.Host, q.ImageKeys)
 	case "SetUpdateSettings":
 		err = r.SetUpdateSettings(q.Host, q.UpdateSettings)
 	case "SetPolicy":

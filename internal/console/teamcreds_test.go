@@ -416,12 +416,13 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 		}
 	}
 	// The console's own callers, by name: relay identities, the mail
-	// events key (default bundle only), the scan callback secret (default
+	// events key and the image key (default bundle only), the scan callback secret (default
 	// bundle only), the inference credential (default bundle only), the
 	// config doors, and the ownership doors.
 	consoleWant := []string{
 		"internal/console/apiconfig.go",     // the config doors through ApplyIf, a team's through ApplyEnvironmentOwnedIf
 		"internal/console/apienv.go",        // adopt, release and fork
+		"internal/console/apiimages.go",     // CARLOS_IMAGE_KEY, default bundle only (edge image resize spec §5)
 		"internal/console/apimail.go",       // CARLOS_MAIL_EVENTS_KEY, default bundle only
 		"internal/console/apiscan.go",       // the scan callback secret's removal, default bundle only
 		"internal/console/configwrite.go",   // writeConfig, the config write every config door shares
@@ -445,7 +446,7 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 	// (which take an environment) or ApplyEnvironmentOwnedIf: the scan
 	// secret, the mail-events key and CARLOS_INFERENCE are not delivered to
 	// an owned environment.
-	for _, file := range []string{"internal/console/apimail.go", "internal/console/scankeysync.go", "internal/console/apiscan.go", "internal/console/inference_ops.go"} {
+	for _, file := range []string{"internal/console/apimail.go", "internal/console/scankeysync.go", "internal/console/apiscan.go", "internal/console/inference_ops.go", "internal/console/apiimages.go"} {
 		if callers[file]["ApplyEnvironment"] || callers[file]["ApplyEnvironmentOwned"] || callers[file]["ApplyAtVersion"] ||
 			callers[file]["ApplyIf"] || callers[file]["ApplyEnvironmentOwnedIf"] {
 			t.Errorf("%s writes a named environment; §3a delivers its value to the default bundle only", file)

@@ -426,6 +426,7 @@ func routeWriterCases() []writerCase {
 		errCase("SetSteering", true, nil, func(r *Registry, h string) error { return r.SetSteering(h, "latency") }),
 		errCase("SetAssets", true, nil, func(r *Registry, h string) error { return r.SetAssets(h, true, "g1") }),
 		errCase("SetPages", true, nil, func(r *Registry, h string) error { return r.SetPages(h, true) }),
+		errCase("SetImageKeys", true, nil, func(r *Registry, h string) error { return r.SetImageKeys(h, `[{"kid":"abcdefgh","sealed":"x"}]`) }),
 		errCase("SetUpdateSettings", true, nil, func(r *Registry, h string) error { return r.SetUpdateSettings(h, `{"x":1}`) }),
 		errCase("SetPolicy", true, nil, func(r *Registry, h string) error {
 			return r.SetPolicy(h, "api.example.com", "small", "", "2026-12-01T00:00:00Z")

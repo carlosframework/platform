@@ -68,6 +68,10 @@ type cliConfig struct {
 	// trims each entry and drops empties; the grammar is checked at deploy,
 	// where a bad entry can be refused. Absent means declare nothing.
 	Assets []string `json:"assets,omitempty"`
+	// ImageSizes is the saved image sizes a zero-arg deploy declares (edge
+	// image resize spec §4), the assets key's sibling and paired the same
+	// way. The grammar is checked at deploy. Absent means declare nothing.
+	ImageSizes []int `json:"imageSizes,omitempty"`
 	// UpdateCheck: "off" disables the once-a-day newer-release hint
 	// (update.go). Any other value — including absent — leaves it on.
 	UpdateCheck string `json:"update_check"`
@@ -235,6 +239,15 @@ func configAssets() (assets []string, source, fileConsole string, err error) {
 	return cfg.Assets, src, cfg.Console, nil
 }
 
+// configImageSizes is configAssets' twin for the saved image sizes.
+func configImageSizes() (sizes []int, source, fileConsole string, err error) {
+	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.ImageSizes != nil })
+	if err != nil || src == "" {
+		return nil, "", "", err
+	}
+	return cfg.ImageSizes, src, cfg.Console, nil
+}
+
 // configDeploy resolves the project's deploy block: the nearest file that
 // names an artifact, whole — kind/artifact/target travel together, and
 // mixing halves of two files would ship one project's bytes with
@@ -344,6 +357,9 @@ func overlayDestination(top, block cliConfig) cliConfig {
 	// destination says it declares nothing.
 	if block.Assets != nil {
 		top.Assets = block.Assets
+	}
+	if block.ImageSizes != nil {
+		top.ImageSizes = block.ImageSizes
 	}
 	return top
 }

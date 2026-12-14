@@ -237,6 +237,13 @@ type Record struct {
 	// for the same reason. PagesOn is the accessor. Converged onto the route
 	// row (PagesOff) with no generation of its own.
 	Pages *bool `json:"pages,omitempty"`
+	// ImageKeys is the app's image signing keys as this instance carries
+	// them (edge image resize spec §5): current first, at most two, each
+	// sealed and bound to the app. A record is always CREATED without them;
+	// only the console's applyImageKeysLocked gives a record keys, from the
+	// key state read under the app's lock (SetRecordImageKeys). Converged
+	// onto the route row (Route.ImageKeys, EncodeImageKeys' text).
+	ImageKeys []ImageKey `json:"image_keys,omitempty"`
 
 	// Replica is NOT a separate record field: Role carries the role
 	// vocabulary alone (ValidRole's door), and every reader derives the

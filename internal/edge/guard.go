@@ -244,6 +244,42 @@ func guardDecide(w http.ResponseWriter, r *http.Request, hit edgeguard.Hit) (ser
 	return true
 }
 
+// guardServed is the hard and probe checks, the cool-down included, of a
+// request the guard runs for (st): the URL's own path, then the source's when
+// the URL is an image resize (imageSourcePath). It reports whether it
+// answered r. staticHere is a static site this box serves, whose handler
+// decides the probe tier itself. A source is checked by itself because a rule
+// anchored at the root, such as /wp-admin, cannot see it inside the URL. The
+// box in front of a tunnelled app checks it there, so this does not ask
+// whether this box resizes.
+func guardServed(w http.ResponseWriter, r *http.Request, up upstream, st *guardState, staticHere bool) bool {
+	if guardServedPath(w, r, up, st, staticHere, r.URL.Path) {
+		return true
+	}
+	source, ok := imageSourcePath(r.URL.Path)
+	return ok && guardServedPath(w, r, up, st, staticHere, source)
+}
+
+func guardServedPath(w http.ResponseWriter, r *http.Request, up upstream, st *guardState, staticHere bool, path string) bool {
+	var hit edgeguard.Hit
+	var matched bool
+	if staticHere {
+		hit, matched = edgeguard.CheckTier(path, r.URL.RawQuery, reqrec.TierHard)
+	} else {
+		hit, matched = edgeguard.Check(path, r.URL.RawQuery)
+	}
+	if !matched {
+		return false
+	}
+	if !staticHere {
+		fleet := up.viaTunnel || up.route.IsForward()
+		if until, from, cooling := st.cooling(r); cooling && burstDecide(w, r, until, from, fleet) {
+			return true
+		}
+	}
+	return guardDecide(w, r, hit)
+}
+
 // burstDecide offers the burst rule as r's verdict for a catalogue request
 // from a client cooling until until, from naming where the cool-down started.
 // When it stands and blocks it answers r with the refusal and reports true.

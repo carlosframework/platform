@@ -41,6 +41,10 @@ const (
 	// and neither meter is priced today.
 	MeterScanObjects = "scan_objects"
 	MeterScanBytes   = "scan_bytes"
+	// The image resize jobs an app's boxes ran, and their wall time
+	// (usage.EdgeRow). Data, priced nowhere, like the backhaul meters.
+	MeterImageTransforms  = "image_transforms"
+	MeterImageTransformMS = "image_transform_ms"
 )
 
 // DayOf is the UTC date label used in every usage key.

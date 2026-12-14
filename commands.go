@@ -140,6 +140,7 @@ func buildCommandRoot() *clireg.Node {
 		domainsCommand(),
 		featuresCommand(),
 		assetsCommand(),
+		imagesCommand(),
 		gateCommand(),
 		ratelimitCommand(),
 		raw("ship", cust, runShip),

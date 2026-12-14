@@ -25,8 +25,10 @@ import (
 const (
 	// perfPrivateCreateS3 is the first create's S3 requests (below), and
 	// perfPrivateCreateOther those of them that are not the scan's.
-	perfPrivateCreateS3    = 219
-	perfPrivateCreateOther = 108
+	// 219 and 108 until edge image resize plan 1 Task 6: +1, the image key
+	// state read under the app lock (spec §5).
+	perfPrivateCreateS3    = 220
+	perfPrivateCreateOther = 109
 	perfPrivateAccounts    = 4
 	perfPrivateApps        = 5
 	perfPrivateEnvs        = 2

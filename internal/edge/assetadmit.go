@@ -196,9 +196,9 @@ func assetTrailerVeto(trailer http.Header) bool {
 //     Transfer-Encoding, Upgrade, TE, Trailer, Proxy-*;
 //   - Date (regenerated), Age (recomputed), Content-Length (recomputed per
 //     representation);
-//   - the purge headers, every X-Carlos-* header and the client scrub
-//     vocabulary (Carlos-Cache, Carlos-Page-Cache), which belong to the
-//     platform and are never the app's to store or replay.
+//   - the purge headers, every X-Carlos-* header and the app scrub
+//     vocabulary (Carlos-Cache, Carlos-Page-Cache, Carlos-Image), which belong
+//     to the platform and are never the app's to store or replay.
 func assetStoredHeader(h http.Header) http.Header {
 	out := h.Clone()
 	if out == nil {
@@ -225,7 +225,7 @@ func assetStoredHeader(h http.Header) http.Header {
 			delete(out, k)
 		case lk == "connection", lk == "keep-alive", lk == "transfer-encoding", lk == "upgrade",
 			lk == "te", lk == "trailer", lk == "date", lk == "age", lk == "content-length",
-			lk == "carlos-purge", lk == "carlos-purge-host", isClientScrubVocabulary(k):
+			lk == "carlos-purge", lk == "carlos-purge-host", isAppScrubVocabulary(k):
 			delete(out, k)
 		}
 	}

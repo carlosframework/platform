@@ -507,6 +507,9 @@ func validateManifest(m *Manifest) error {
 		if err := ValidAssetPaths(m.Assets.Paths); err != nil {
 			return err
 		}
+		if err := ValidImageSizes(m.Assets.Sizes, m.Assets.Paths); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -144,13 +144,17 @@ func runAssetsStatus(args []string) {
 	printAssetsStatus(stdout, app2, st)
 }
 
+// assetsStatusImageHeads are the image columns' heads (IMG-25).
+const assetsStatusImageHeads = "SIZES\tKEYS"
+
 // assetsStatusUnknown is the approved copy row EAC-26: what the folders and
 // published columns say when the console could not read what the home
 // publishes. It is not "-", which says the home publishes nothing.
 const assetsStatusUnknown = "unknown"
 
 // printAssetsStatus prints the heads, a row per instance, a blank line and the
-// bound sentence (EAC-14). An empty cell reads "-". When the door could not
+// bound sentence (EAC-14). An empty cell reads "-", and an instance with no
+// image key "no key" (IMG-25). When the door could not
 // read the edges files, the folders and published columns read EAC-26
 // instead. When the door says it stopped listing, EAC-25 takes the bound
 // sentence's place: matching generations in a partial list say nothing about
@@ -164,14 +168,23 @@ func printAssetsStatus(w io.Writer, app string, st apiAssetsStatus) {
 		return s
 	}
 	t := newTable(w)
-	fmt.Fprintln(t, heads)
+	fmt.Fprintln(t, heads+"\t"+assetsStatusImageHeads)
 	for _, in := range st.Instances {
 		folders, pubGen, pubAt := dash(strings.Join(in.Paths, ",")), dash(in.PublishedGen), dash(in.PublishedAt)
 		if in.PublishedUnknown {
 			folders, pubGen, pubAt = assetsStatusUnknown, assetsStatusUnknown, assetsStatusUnknown
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n", in.Host, folders, dash(in.Assets),
-			dash(in.Gen), pubGen, pubAt)
+		sizes, kids := assetsStatusUnknown, assetsStatusUnknown
+		if in.Sizes != nil {
+			sizes = dash(joinSizes(in.Sizes))
+		}
+		if in.ImageKids != nil {
+			if kids = strings.Join(in.ImageKids, ","); kids == "" {
+				kids = "no key"
+			}
+		}
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.Host, folders, dash(in.Assets),
+			dash(in.Gen), pubGen, pubAt, sizes, kids)
 	}
 	t.Flush()
 	fmt.Fprintln(w)

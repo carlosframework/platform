@@ -147,8 +147,10 @@ func PriceAccount(sc Scenario, account string, meters map[string]float64, alloca
 	for k, v := range meters {
 		// The backhaul meters are data, not usage: a subset of egress,
 		// priced nowhere (#288). Skipped so that an account cannot look
-		// "inside the free tier" on their account alone.
-		if k == usage.MeterBackhaulGB || k == usage.MeterBackhaulRequests1k {
+		// "inside the free tier" on their account alone. The image meters
+		// are priced nowhere either.
+		switch k {
+		case usage.MeterBackhaulGB, usage.MeterBackhaulRequests1k, usage.MeterImageTransforms, usage.MeterImageTransformMS:
 			continue
 		}
 		if v > 0 {

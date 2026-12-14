@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,8 +20,11 @@ import (
 )
 
 // The client boundary has one header list, clientScrubVocabulary, and every
-// scrub iterates it (Paul's ruling "One list, every scrub"; plan R2-4, R3-5).
-// This guard holds that two ways:
+// scrub iterates it (Paul's ruling "One list, every scrub"; plan R2-4, R3-5),
+// with one name added, Carlos-Image, wherever the response is or may be an
+// app's (appScrubVocabulary). The final headers of a backhauled response are
+// the one exception: there it is the home edge's. This guard holds that two
+// ways, over the longer list:
 //
 //   - the table below runs every client-boundary scrub against every entry
 //     of the list, set as a header, as a trailer (announced and not) and on
@@ -31,8 +35,8 @@ import (
 //     request-side and fill-side sites counted in vocabularySites.
 //
 // A NEW CLIENT-BOUNDARY SCRUB MUST BE ADDED TO guardScrubs, and must iterate
-// clientScrubVocabulary (with an explicit keep set if it keeps anything)
-// rather than naming headers itself.
+// appScrubVocabulary (with an explicit keep set if it keeps anything) rather
+// than naming headers itself.
 
 type scrubSurface string
 
@@ -46,7 +50,7 @@ const (
 // guardScrub is one client-boundary scrub, in whichever of three shapes it
 // takes: on a header map (headers), on a final *http.Response (final), or as
 // a writer wrapper (writer). covers names the surfaces it is the boundary
-// for; keep the names it may leave on the final header.
+// for; keep the names it leaves on the final header, as they came.
 type guardScrub struct {
 	name    string
 	covers  []scrubSurface
@@ -77,9 +81,10 @@ func guardScrubs(t *testing.T) []guardScrub {
 		{name: "stripAssetTrailers", covers: []scrubSurface{surfAnnounced, surfUnannounced},
 			final: func(_ *testing.T, resp *http.Response) { stripAssetTrailers(resp) }},
 		{name: "scrubBackhaulResponse", covers: []scrubSurface{surfHeader, surfAnnounced, surfUnannounced},
+			keep:  []string{imageHeader},
 			final: func(_ *testing.T, resp *http.Response) { scrubBackhaulResponse(resp, false) }},
 		{name: "scrubBackhaulResponse(assetFill)", covers: []scrubSurface{surfHeader, surfAnnounced, surfUnannounced},
-			keep:  []string{assetAckHeader, assetExpiresHeader},
+			keep:  []string{assetAckHeader, assetExpiresHeader, imageHeader},
 			final: func(_ *testing.T, resp *http.Response) { scrubBackhaulResponse(resp, true) }},
 		{name: "responseModifier", covers: []scrubSurface{surfHeader, surfAnnounced, surfUnannounced},
 			final: func(t *testing.T, resp *http.Response) {
@@ -152,12 +157,15 @@ func TestEveryScrubRemovesEveryVocabularyEntry(t *testing.T) {
 	if len(clientScrubVocabulary) == 0 {
 		t.Fatal("the vocabulary is empty")
 	}
-	if !isClientScrubVocabulary(pageCacheHeader) {
+	if !isAppScrubVocabulary(pageCacheHeader) {
 		t.Fatal("Carlos-Page-Cache is not on the client scrub list")
 	}
-	for _, name := range clientScrubVocabulary {
-		if !isClientScrubVocabulary(name) || !isClientScrubVocabulary(" "+strings.ToLower(name)+" ") {
-			t.Errorf("isClientScrubVocabulary(%q) = false", name)
+	if !slices.Equal(appScrubVocabulary, append(slices.Clone(clientScrubVocabulary), imageHeader)) {
+		t.Fatalf("the app's list is %v, want the client's and Carlos-Image", appScrubVocabulary)
+	}
+	for _, name := range appScrubVocabulary {
+		if !isAppScrubVocabulary(name) || !isAppScrubVocabulary(" "+strings.ToLower(name)+" ") {
+			t.Errorf("isAppScrubVocabulary(%q) = false", name)
 		}
 	}
 	for _, s := range guardScrubs(t) {
@@ -169,12 +177,12 @@ func TestEveryScrubRemovesEveryVocabularyEntry(t *testing.T) {
 			}
 			keep := map[string]bool{}
 			for _, k := range s.keep {
-				if !isClientScrubVocabulary(k) {
+				if !isAppScrubVocabulary(k) {
 					t.Fatalf("keep names %q, which is not on the list", k)
 				}
 				keep[http.CanonicalHeaderKey(k)] = true
 			}
-			for _, name := range clientScrubVocabulary {
+			for _, name := range appScrubVocabulary {
 				canon := http.CanonicalHeaderKey(name)
 				// A final response: the header and both trailer shapes.
 				for _, announced := range []bool{true, false} {
@@ -207,8 +215,12 @@ func TestEveryScrubRemovesEveryVocabularyEntry(t *testing.T) {
 						io.Copy(io.Discard, resp.Body)
 						resp.Body.Close()
 					}
-					if covers[surfHeader] && !keep[canon] {
-						if v := resp.Header.Values(name); len(v) > 0 {
+					if covers[surfHeader] {
+						v := resp.Header.Values(name)
+						if keep[canon] && !slices.Equal(v, []string{"app"}) {
+							t.Errorf("%s: %s on the %s is %q, want it kept", s.name, name, surfHeader, v)
+						}
+						if !keep[canon] && len(v) > 0 {
 							t.Errorf("%s: %s left on the %s: %q", s.name, name, surfHeader, v)
 						}
 					}
@@ -262,12 +274,15 @@ func TestEveryScrubRemovesEveryVocabularyEntry(t *testing.T) {
 //     request, and replaces (ack) or withdraws (unack) the home's own
 //     acknowledgement and expiry on a fill's response, which the app's
 //     response reached already scrubbed;
+//   - serveImageEntry withdraws the Carlos-Image it set itself when the entry
+//     turns out to be gone;
 //   - backhaulFillKeep and fillVocabularyKeep are the explicit keep sets the
 //     scrubs pass to stripVocabularyExcept.
 var vocabularySites = map[string]map[string]int{
 	"ServeHTTP":            {"assetAckHeader": 1, "assetExpiresHeader": 1, "assetFillHeader": 1},
 	"serveDemoTraffic":     {"assetAckHeader": 1, "assetExpiresHeader": 1, "assetFillHeader": 1},
 	"serveAssetFillForHop": {"assetAckHeader": 2, "assetExpiresHeader": 2, "assetFillHeader": 1},
+	"serveImageEntry":      {"imageHeader": 1},
 	"backhaulFillKeep":     {"assetAckHeader": 1, "assetExpiresHeader": 1},
 	"fillVocabularyKeep":   {"assetCacheHeader": 1},
 }
@@ -284,7 +299,7 @@ func checkVocabularySites(t *testing.T) {
 		t.Fatal(err)
 	}
 	values := map[string]bool{}
-	for _, v := range clientScrubVocabulary {
+	for _, v := range appScrubVocabulary {
 		values[strings.ToLower(v)] = true
 	}
 	isVocabLit := func(n ast.Node) bool {
@@ -333,8 +348,8 @@ func checkVocabularySites(t *testing.T) {
 			}
 		}
 	}
-	if len(idents) != len(clientScrubVocabulary) {
-		t.Fatalf("found constants %v for the %d vocabulary entries", idents, len(clientScrubVocabulary))
+	if len(idents) != len(appScrubVocabulary) {
+		t.Fatalf("found constants %v for the %d vocabulary entries", idents, len(appScrubVocabulary))
 	}
 	got := map[string]map[string]int{}
 	note := func(site string, e ast.Expr) {
@@ -369,7 +384,7 @@ func checkVocabularySites(t *testing.T) {
 				switch n := n.(type) {
 				case *ast.BasicLit:
 					if isVocabLit(n) && !declared[n] {
-						t.Errorf("%s: %s spells out a vocabulary name: use the constant, and clientScrubVocabulary to scrub it",
+						t.Errorf("%s: %s spells out a vocabulary name: use the constant, and appScrubVocabulary to scrub it",
 							fset.Position(n.Pos()), n.Value)
 					}
 				case *ast.CallExpr:
@@ -421,7 +436,7 @@ func checkVocabularySites(t *testing.T) {
 	sort.Strings(names)
 	for _, s := range names {
 		if !maps.Equal(got[s], vocabularySites[s]) {
-			t.Errorf("%s names the vocabulary by itself %v, want %v: a client-boundary scrub iterates clientScrubVocabulary "+
+			t.Errorf("%s names the vocabulary by itself %v, want %v: a client-boundary scrub iterates appScrubVocabulary "+
 				"(with an explicit keep set) and goes in guardScrubs; a request-side site is counted in vocabularySites",
 				s, got[s], vocabularySites[s])
 		}

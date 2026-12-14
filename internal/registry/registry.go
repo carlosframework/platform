@@ -133,6 +133,15 @@ type Route struct {
 	// convergeOwned through SetPages. IN Fingerprint and SnapshotFingerprint,
 	// folded in only when set, for AssetsOff's reason.
 	PagesOff bool
+	// ImageKeys is the instance's image signing keys as the record carries
+	// them (edge image resize spec §5): provision.EncodeImageKeys' canonical
+	// JSON of the sealed, bound key entries, current first, "" for none.
+	// Converged from provision.Record.ImageKeys by RouteFor and
+	// convergeOwned through SetImageKeys. The edge verifies a signed image
+	// URL only against the entries on the row it serves the host with. IN
+	// Fingerprint and SnapshotFingerprint, folded in only when set, for
+	// AssetsOff's reason: the edge must reload on a change.
+	ImageKeys string
 
 	LastError string
 	// Stateless projects the serving generation mode; it never authorizes a launch.
@@ -786,6 +795,8 @@ var routeAddedColumns = []addedColumn{
 	// Process sizes (#1743): the app policy's process_sizes
 	// (Route.ProcessSizes).
 	{Name: "process_sizes", Type: "TEXT", Default: "''"},
+	// Edge image resizing: the record's sealed image keys (Route.ImageKeys).
+	{Name: "image_keys", Type: "TEXT", Default: "''"},
 	// Host claims' ownership (migrateClaimOwnership, routes and timers).
 	{Name: "claim_incarnation", Type: "TEXT", Default: "''", Claim: true},
 	{Name: "claim_stamp", Type: "INTEGER", Default: "0", Claim: true},
@@ -1161,10 +1172,10 @@ args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, pages_off, incarnation, serving_seq,
 egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at,
-process_sizes`
+process_sizes, image_keys`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 79
+const routeColCount = 80
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1184,7 +1195,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &pagesOff, &t.Incarnation, &t.ServingSeq,
 		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.FleetBoxes, &t.Copies, &t.ReplicaRevision, &t.ReplicaIncarnation, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt,
-		&t.ProcessSizes)
+		&t.ProcessSizes, &t.ImageKeys)
 	t.Stateless = stateless != 0
 	t.HA = ha != 0
 	t.Moved = moved != 0
@@ -1477,6 +1488,10 @@ func (r *Registry) Delete(host string) error {
 // update_settings below, they are kept only while the row's tenant (account,
 // app) stays the same: a replacement tenant takes the incoming values, empty
 // included, and never inherits the previous tenant's generation or opt-out.
+// `image_keys` follows pages_off: a conflict keeps the row's keys while the
+// tenant stays the same (SetImageKeys is the door that changes them), and a
+// replacement tenant takes the incoming keys, empty included, so it never
+// inherits the previous app's signing keys.
 // `update_settings` and `build_state` keep an existing value only while the
 // row's tenant (effective account, app) stays the same; so do `egress_allow`,
 // `size`, `policy_expires_at` and `process_sizes` (#328, #329, #1743: one
@@ -1677,6 +1692,8 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.asset_gen = '' THEN routes.asset_gen ELSE excluded.asset_gen END,
   pages_off=CASE WHEN `+tenantChangedSQL+` THEN excluded.pages_off
     ELSE routes.pages_off END,
+  image_keys=CASE WHEN `+tenantChangedSQL+` THEN excluded.image_keys
+    ELSE routes.image_keys END,
   incarnation=routes.incarnation, serving_seq=routes.serving_seq,
   egress_allow=CASE WHEN `+tenantChangedSQL+` THEN excluded.egress_allow
     WHEN excluded.egress_allow = '' THEN routes.egress_allow ELSE excluded.egress_allow END,
@@ -1765,7 +1782,7 @@ func routeArgs(t Route) []any {
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, b2iDB(t.PagesOff), t.Incarnation, t.ServingSeq,
 		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless), t.FleetBoxes, t.Copies, t.ReplicaRevision, t.ReplicaIncarnation, t.DemoID, t.DemoHost, t.DemoLifetime, t.DemoExpiresAt,
-		t.ProcessSizes,
+		t.ProcessSizes, t.ImageKeys,
 	}
 }
 
@@ -4170,7 +4187,7 @@ func (r *Registry) Fingerprint() (string, error) {
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
-       assets_off, asset_gen, pages_off, incarnation, serving_seq,
+       assets_off, asset_gen, pages_off, incarnation, serving_seq, image_keys,
        host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
@@ -4187,14 +4204,14 @@ FROM routes ORDER BY rowid`)
 		var replicaRevision uint64
 		var pair Pair
 		var claim ClaimOwnership
-		var assetGen string
+		var assetGen, imageKeys string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
 		var host, kind, account, app, fleetLabel, demoID, demoHost, demoLifetime string
 		var demoExpiresAt int64
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
-			&assetsOff, &assetGen, &pagesOff, &pair.Incarnation, &pair.ServingSeq,
+			&assetsOff, &assetGen, &pagesOff, &pair.Incarnation, &pair.ServingSeq, &imageKeys,
 			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &forwardInert); err != nil {
 			return "", err
 		}
@@ -4266,6 +4283,12 @@ FROM routes ORDER BY rowid`)
 		}
 		if assetGen != "" {
 			fmt.Fprintf(h, "\x1fasset_gen=%q", assetGen)
+		}
+		// image_keys too: the edge verifies signed image URLs against the
+		// row's keys, so a change must reload it; a registry that never set
+		// them digests as before.
+		if imageKeys != "" {
+			fmt.Fprintf(h, "\x1fimage_keys=%q", imageKeys)
 		}
 		// Ownership follows the same rule: the all-default value is omitted,
 		// and each non-default field is tagged and quoted so a partial value
@@ -4589,6 +4612,7 @@ var snapshotWhenSetCols = map[string]bool{
 	"size":                true,
 	"policy_expires_at":   true,
 	"process_sizes":       true,
+	"image_keys":          true,
 	"fleet_assigned":      true,
 	"fleet_label":         true,
 	"fleet_boxes":         true,

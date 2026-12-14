@@ -864,7 +864,8 @@ func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Rec
 	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
 		return nil, err
 	}
-	instanceCreateStage(instanceCreateAfterRecordWrite, rec.Host) // still under both locks
+	s.publishedImageKeysLocked(ctx, rec.Account, rec.App, rec.Host) // under the app lock (spec §5)
+	instanceCreateStage(instanceCreateAfterRecordWrite, rec.Host)   // still under both locks
 	return &rec, nil
 }
 

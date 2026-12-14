@@ -517,6 +517,7 @@ func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked
 			}
 		}
 	}
+	published := s.publishedImageKeysLocked
 	_, seq, err := provision.WriteRecord(provision.WithRecordSequence(ctx), s.cfg.Releases, key, []byte(`{}`), a.Body, "")
 	if err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
@@ -537,7 +538,13 @@ func (s *Server) allocRecordLocked(ctx context.Context, a Allocation, doorMarked
 			return nil, errLifetimePending
 		}
 		seq = landed.RecordSeq // a replay of this allocation landed
+		published = s.convergeLandedImageKeysLocked
 	}
+	// The record is published: it takes the app's image keys now, under the
+	// app lock every caller holds (spec §5), before the commit, so a commit
+	// that fails leaves no keyless record standing until recovery. The door's
+	// create and each recovery replay alike.
+	published(ctx, a.Account, a.App, a.Host)
 	var rec provision.Record
 	if err := json.Unmarshal(a.Body, &rec); err != nil {
 		log.Printf("console: lifetimes: allocation %s of %s: decode its body: %v (pending)", a.OpID, a.Host, err)

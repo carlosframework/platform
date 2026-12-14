@@ -141,9 +141,16 @@ func (e *Edge) rateAdmit(w http.ResponseWriter, r *http.Request, up upstream) (r
 	}
 	eff := ratelimit.Resolve(up.rate, ceiling)
 	observe := e.rateMode == RateObserve
+	// A resize is judged by its source's path, as a request for the source
+	// would be. This is the box in front of a tunnelled app too, whose own box
+	// judges nothing that came through the tunnel.
+	path := r.URL.Path
+	if source, ok := imageSourcePath(path); ok {
+		path = source
+	}
 	// Keyed on the route's host, never the request's: an alias, a wildcard
 	// name and the primary are one instance with one set of buckets.
-	t, d, retryAfter := e.rateLimiter.Admit(up.route.Host, eff, client, r.URL.Path, true, observe)
+	t, d, retryAfter := e.rateLimiter.Admit(up.route.Host, eff, client, path, true, observe)
 	if d != ratelimit.Allow {
 		e.noteRateLimited(up.route, d, client.String(), observe)
 		if !observe {

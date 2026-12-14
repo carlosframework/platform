@@ -663,10 +663,11 @@ func (s *Server) appSealedVars(ctx context.Context, sqid, app string) ([]sealedV
 // the store's key halves and scan callback secret under each of its store
 // prefixes (the app's and each named environment's, and the default), the
 // SMTP password under each sender's prefix (and the default), the relay
-// credential and the inference key (inference_identity.go).
+// credential, the inference key (inference_identity.go) and the image key
+// (apiimages.go).
 func (s *Server) mintedVarNames(ctx context.Context, sqid, app string, envs []string) (map[string]bool, error) {
 	st := s.cfg.Releases
-	names := map[string]bool{relayVar: true, inferenceVar: true}
+	names := map[string]bool{relayVar: true, inferenceVar: true, imageKeyEnv: true}
 	storePrefixes := []string{objstore.DefaultEnvPrefix}
 	for _, env := range append([]string{""}, envs...) {
 		rec, _, err := objstore.GetIn(ctx, st, sqid, app, env)

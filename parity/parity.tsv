@@ -99,6 +99,9 @@ gate	domains	both	gate set ; gate clear ; gate list	POST /a/{sqid}/apps/{app}/ga
 ratelimit	domains	both	ratelimit show ; ratelimit set ; ratelimit clear	POST /a/{sqid}/apps/{app}/ratelimit ; GET /a/{sqid}/apps/{app}/settings/{section}			
 reserved	domains	gap	reserved show ; reserved set ; reserved clear		wp-settings		
 assets	domains	gap	assets status ; assets purge		wp-settings		
+images-key	domains	gap	images key		wp-settings		Creates the app's image signing key, finishes a key change that stopped part way, and with --delete removes the keys.
+images-rotate-key	domains	gap	images rotate-key		wp-settings		
+images-url	domains	cli-only	images url				Signs with the key in this machine's environment.
 
 # observe
 logs	observe	both	logs	GET /a/{sqid}/apps/{app}/logs ; GET /a/{sqid}/apps/{app}/logs/data			

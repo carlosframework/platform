@@ -131,14 +131,14 @@ func TestShipRefusesBadAssetsBeforeUpload(t *testing.T) {
 // them, or with other folders, is EAC-22; the console's order does not matter.
 func TestCheckAssetsEcho(t *testing.T) {
 	sent := []string{"/assets/", "/img/"}
-	if err := checkAssetsEcho(nil, nil); err != nil {
+	if err := checkAssetsEcho(nil, nil, nil); err != nil {
 		t.Errorf("nothing sent: %v", err)
 	}
-	if err := checkAssetsEcho(sent, &release.Assets{Paths: []string{"/img/", "/assets/"}}); err != nil {
+	if err := checkAssetsEcho(sent, nil, &release.Assets{Paths: []string{"/img/", "/assets/"}}); err != nil {
 		t.Errorf("echoed: %v", err)
 	}
 	for _, echoed := range []*release.Assets{nil, {}, {Paths: []string{"/assets/"}}} {
-		if err := checkAssetsEcho(sent, echoed); err == nil || err.Error() != eac22Text {
+		if err := checkAssetsEcho(sent, nil, echoed); err == nil || err.Error() != eac22Text {
 			t.Errorf("echo %+v passed or said %v", echoed, err)
 		}
 	}

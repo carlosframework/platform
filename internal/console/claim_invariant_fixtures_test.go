@@ -1208,6 +1208,41 @@ var claimFixtures = map[string]claimFixture{
 		do: claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/assets/purge", `{}`),
 	}},
 
+	// An app's image keys (edge image resize spec §5) are intentionally
+	// unsupported on a host-claim console (claimUnsupported): its create and
+	// recovery paths cannot carry them yet, so no key is minted, rotated or
+	// deleted there.
+	"route POST /api/cli/apps/{account}/{app}/images/key": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.instanceWorld(t)
+			cx.instance(t, `{"host":"img.go.tito.io","region":"ie"}`)
+		},
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/images/key", `{}`),
+		status: http.StatusConflict,
+		msg:    msgImageKeysClaimUnsupported,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/images/rotate-key": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.instanceWorld(t)
+			cx.instance(t, `{"host":"img.go.tito.io","region":"ie"}`)
+		},
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/images/rotate-key", `{}`),
+		status: http.StatusConflict,
+		msg:    msgImageKeysClaimUnsupported,
+	}},
+	"route DELETE /api/cli/apps/{account}/{app}/images/key": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.instanceWorld(t)
+			cx.instance(t, `{"host":"img.go.tito.io","region":"ie"}`)
+		},
+		do:     claimRefusedAPI(http.MethodDelete, "/api/cli/apps/bab/titogo/images/key", ``),
+		status: http.StatusConflict,
+		msg:    msgImageKeysClaimUnsupported,
+	}},
+
 	// The deploy watch's gate pass (#164): mints a cookie and writes nothing
 	// to the store, but audits every pass as an activity row of the app, an
 	// app-scoped SQL write that needs admission like the db download's.

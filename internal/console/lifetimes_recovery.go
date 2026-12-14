@@ -223,6 +223,9 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
 				return
 			}
+			// The record landed before the door could finish: it may not
+			// have taken the app's image keys yet (spec §5).
+			s.convergeLandedImageKeysLocked(ctx, a.Account, a.App, a.Host)
 			_ = s.settleAllocation(ctx, a, lifetimeCommitted, nil)
 			return
 		case ours && obs.Present:

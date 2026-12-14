@@ -563,6 +563,12 @@ func (s *Server) sweepUsage(ctx context.Context, st release.Store, from, to time
 					// economics backhaul` can show what that costs us (#288).
 					mm[usage.MeterBackhaulGB] += float64(row.HopBytesOut) / 1e9
 					mm[usage.MeterBackhaulRequests1k] += float64(row.HopRequests) / 1000
+					// Image resizing, priced nowhere: there only for an account
+					// that uses it.
+					if row.ImageTransforms > 0 {
+						mm[usage.MeterImageTransforms] += float64(row.ImageTransforms)
+						mm[usage.MeterImageTransformMS] += float64(row.ImageTransformMS)
+					}
 				}
 			}
 		}

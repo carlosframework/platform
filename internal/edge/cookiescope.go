@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/imageurl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -73,7 +74,7 @@ func appsDomainFromEnv() string {
 // responseModifier is the ModifyResponse hook for a tenant route's reverse
 // proxy: the Carlos-Purge channel (purgeModifier), the page cache marker
 // read into the request's holder (takePageMark), the removal of every
-// client scrub vocabulary header or trailer the app set
+// app scrub vocabulary header or trailer the app set
 // (stripAssetResponseHeaders, stripAssetTrailers: the edge's own are set
 // after this, never inherited from the app), the removal of any
 // X-Carlos-Holder the app set, as a header or a trailer (stripAppHolder),
@@ -98,6 +99,32 @@ func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 		stripAssetTrailers(resp)
 		stripAppHolder(resp)
 		e.scopeCookies(rt, resp)
+		return nil
+	}
+}
+
+// boxResponseModifier is responseModifier for a route that a fleet's or a
+// link's box serves over its tunnel. That box resizes the app's images itself,
+// so the Carlos-Image on an image request's response is its own and stays.
+// Anywhere else it can only be the app's, as it can behind a `-tunnel` client,
+// which may be the app itself: that arm keeps responseModifier.
+//
+// A box on a release from before the header passes its app's own value, as
+// such a home does (scrubBackhaulResponse). A linked home does not resize yet
+// (its requests are pinned to the app), so a link's response has none.
+func (e *Edge) boxResponseModifier(rt registry.Route) func(*http.Response) error {
+	modify := e.responseModifier(rt)
+	return func(resp *http.Response) error {
+		var said []string
+		if resp.Request != nil && strings.HasPrefix(resp.Request.URL.Path, imageurl.Prefix) {
+			said = resp.Header.Values(imageHeader)
+		}
+		if err := modify(resp); err != nil {
+			return err
+		}
+		for _, v := range said {
+			resp.Header.Add(imageHeader, v)
+		}
 		return nil
 	}
 }

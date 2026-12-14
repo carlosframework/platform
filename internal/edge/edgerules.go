@@ -236,7 +236,9 @@ func (e *Edge) edgeRulesAdmit(w http.ResponseWriter, r *http.Request, up upstrea
 	if up.rules == nil {
 		return true
 	}
-	if up.rules.PrivatePath(r.URL.Path) {
+	// A resize of a private path is as private.
+	source, _ := imageSourcePath(r.URL.Path)
+	if up.rules.PrivatePath(r.URL.Path) || (source != "" && up.rules.PrivatePath(source)) {
 		w.Header().Set("Cache-Control", "no-store")
 		MarkAnswered(r)
 		http.Error(w, "404 page not found", http.StatusNotFound)

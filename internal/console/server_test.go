@@ -169,6 +169,7 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	}
 	witnessDeletionEvidence(t, srv, relStore)
 	witnessRecordWritesLocked(t, srv, relStore)
+	witnessImageKeys(t, relStore)
 	return &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath,
 		priv: priv, pub: pub, sqid: release.OpsAccount}
 }

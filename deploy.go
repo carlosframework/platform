@@ -64,6 +64,14 @@ const (
 	deployAssetsBoth        = "--assets and --no-assets cannot be used together. pick one."                                                    // EAC-20
 )
 
+// The deploy-only image size sentences (edge image resize copy record). The
+// --image-sizes help (IMG-1) is cli.go's shared constant.
+const (
+	deployNoImageSizesFlagHelp  = "ship with no image sizes, ignoring any saved in .carlos/config"                                               // IMG-2
+	deployImageSizesBoth        = "--image-sizes and --no-image-sizes cannot be used together. pick one."                                        // IMG-8
+	deployImageSizesSavedStatic = "ignoring the image sizes saved in .carlos/config, because a static site has no asset folders to resize from." // IMG-9
+)
+
 // deployAssets resolves the asset folders a deploy declares. flagSet says
 // --assets was given (flag holds its values); noAssets is --no-assets; saved
 // is the project's saved list; kind is the release kind, final by now.
@@ -87,7 +95,7 @@ func deployAssets(flagSet bool, flag []string, noAssets bool, saved []string, ki
 		return nil, "", nil
 	}
 	if flagSet {
-		if err := checkShipAssets(kind, flag); err != nil {
+		if err := checkShipAssets(kind, flag, nil); err != nil {
 			return nil, "", err
 		}
 		return flag, "", nil
@@ -115,6 +123,132 @@ func savedAssetsFor(console string) ([]string, error) {
 	return assets, nil
 }
 
+// deployImageSizes resolves the image sizes a deploy declares, deployAssets'
+// rule for the sibling list. paths is the folder list deployAssets resolved
+// for the same run, since sizes resize images in those folders.
+//
+//   - both flags together are refused (IMG-8);
+//   - --no-image-sizes declares none, and a saved list is not looked at;
+//   - --image-sizes replaces the saved list for the run;
+//   - otherwise the saved list answers, except on a static release, where it
+//     is dropped with a notice (IMG-9).
+//
+// Every list that will be declared meets release.ValidImageSizes against
+// paths. The result is nil when nothing is declared.
+func deployImageSizes(flagSet bool, flag []int, none bool, saved []int, kind string, paths []string) (sizes []int, notice string, err error) {
+	if flagSet && none {
+		return nil, "", errors.New(deployImageSizesBoth)
+	}
+	if none {
+		return nil, "", nil
+	}
+	if flagSet {
+		if err := release.ValidImageSizes(flag, paths); err != nil {
+			return nil, "", err
+		}
+		return flag, "", nil
+	}
+	if len(saved) == 0 {
+		return nil, "", nil
+	}
+	if kind == "static" {
+		return nil, deployImageSizesSavedStatic, nil
+	}
+	if err := release.ValidImageSizes(saved, paths); err != nil {
+		return nil, "", err
+	}
+	return saved, "", nil
+}
+
+// savedImageSizesFor is savedAssetsFor's twin for the saved image sizes.
+func savedImageSizesFor(console string) ([]int, error) {
+	sizes, src, fileConsole, err := configImageSizes()
+	if err != nil || src == "" || fileConsole != console {
+		return nil, err
+	}
+	return sizes, nil
+}
+
+// deployImageSizesToSave is deployAssetsToSave's twin for --image-sizes.
+func deployImageSizesToSave(flagSet bool, sizes, saved []int) ([]int, bool) {
+	if !flagSet || len(sizes) == 0 || slices.Equal(sizes, saved) {
+		return nil, false
+	}
+	return sizes, true
+}
+
+// deployAssetFlags are deploy's asset folder and image size flags, kept
+// together so runDeploy resolves both lists in one place.
+type deployAssetFlags struct {
+	fs       *flag.FlagSet
+	assets   assetPathsFlag
+	noAssets *bool
+	sizes    imageSizesFlag
+	noSizes  *bool
+}
+
+func addDeployAssetFlags(fs *flag.FlagSet) *deployAssetFlags {
+	f := &deployAssetFlags{fs: fs}
+	fs.Var(&f.assets, "assets", shipAssetsFlagHelp)
+	f.noAssets = fs.Bool("no-assets", false, deployNoAssetsFlagHelp)
+	fs.Var(&f.sizes, "image-sizes", shipImageSizesFlagHelp)
+	f.noSizes = fs.Bool("no-image-sizes", false, deployNoImageSizesFlagHelp)
+	return f
+}
+
+// precheck refuses, before the console is asked anything, what no saved
+// list can rescue: the two asset flags together, a bad folder or any folder
+// on a static release, and the two size flags together. The saved lists are
+// only known (and the kind only final) later, in resolve.
+func (f *deployAssetFlags) precheck(kind string) error {
+	if _, _, err := deployAssets(flagWasSet(f.fs, "assets"), f.assets, *f.noAssets, nil, kind); err != nil {
+		return err
+	}
+	if flagWasSet(f.fs, "image-sizes") && *f.noSizes {
+		return errors.New(deployImageSizesBoth)
+	}
+	return nil
+}
+
+// resolve settles both lists for the session once the kind is final: the
+// saved lists answer for every deploy in the project, whether the artifact
+// came from the config, the wizard or the command line, and a static release
+// drops them with a notice (EAC-9, IMG-9). A list given on the command line
+// that differs from the saved one is offered for saving: a later deploy that
+// forgot it would turn the cache, or the unsigned sizes, off for the release.
+func (f *deployAssetFlags) resolve(sess *apiSession, kind string, newly map[string]any) error {
+	savedAssets, err := savedAssetsFor(sess.console)
+	if err != nil {
+		return err
+	}
+	savedSizes, err := savedImageSizesFor(sess.console)
+	if err != nil {
+		return err
+	}
+	flagAssets, flagSizes := flagWasSet(f.fs, "assets"), flagWasSet(f.fs, "image-sizes")
+	paths, notice, err := deployAssets(flagAssets, f.assets, *f.noAssets, savedAssets, kind)
+	if err != nil {
+		return err
+	}
+	sizes, sizesNotice, err := deployImageSizes(flagSizes, f.sizes, *f.noSizes, savedSizes, kind, paths)
+	if err != nil {
+		return err
+	}
+	for _, n := range []string{notice, sizesNotice} {
+		if n != "" {
+			mutedf(stdout, "%s", n)
+		}
+	}
+	sess.shipAssets, sess.shipImageSizes = paths, sizes
+	if list, ok := deployAssetsToSave(flagAssets, paths, savedAssets); ok {
+		newly["assets"] = list
+	}
+	if list, ok := deployImageSizesToSave(flagSizes, sizes, savedSizes); ok {
+		newly["imageSizes"] = list
+	}
+	return nil
+}
+
 // deployAssetsToSave says whether this run's --assets is worth offering to
 // save, and the list to save: the run used --assets, declares something, and
 // it is not what the project already has saved.
@@ -128,7 +262,7 @@ func deployAssetsToSave(flagSet bool, paths, saved []string) ([]string, bool) {
 // deployUsage is runDeploy's usage line (C11.23).
 const deployUsage = "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 	"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
-	"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--mail submit] [--assets <folder>]... [--no-assets] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" +
+	"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--mail submit] [--assets <folder>]... [--no-assets] [--image-sizes <sizes>] [--no-image-sizes] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" +
 	"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
 
 // runDeploy is `carlos deploy`. API-mode only (spec §6): direct-bucket
@@ -164,11 +298,9 @@ func runDeploy(args []string) {
 	regionFlag := fs.String("region", "", flagRegionDeploy)
 	swap := fs.String("swap", "", shipSwapFlagHelp)
 	mail := fs.String("mail", "", shipMailFlagHelp)
-	var assets assetPathsFlag
-	fs.Var(&assets, "assets", shipAssetsFlagHelp)
+	assetFlags := addDeployAssetFlags(fs)
 	var envValues deployEnvFlag
 	fs.Var(&envValues, "env", deployEnvFlagHelp)
-	noAssets := fs.Bool("no-assets", false, deployNoAssetsFlagHelp)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	envSet, envErr := parseDeployEnv(envValues)
@@ -183,12 +315,7 @@ func runDeploy(args []string) {
 	if temp {
 		*kind = "static"
 	}
-	// The two asset flags are refused together, and a bad folder or any
-	// folder on a static release is refused, before the console is asked
-	// anything. The saved list is only known (and the kind only final) in the
-	// zero-arg branch below, which resolves again.
-	flagAssets := flagWasSet(fs, "assets")
-	if _, _, aerr := deployAssets(flagAssets, assets, *noAssets, nil, *kind); aerr != nil {
+	if aerr := assetFlags.precheck(*kind); aerr != nil {
 		log.Fatalf("deploy: %v", aerr)
 	}
 	// The dirty-tree guard in here asks whether the OPERATOR TYPED --version
@@ -344,27 +471,10 @@ func runDeploy(args []string) {
 		// the deploy's shape instead of being shipped (or refused).
 		fs.Parse([]string{"--", artifact})
 	}
-	// The saved list answers for every deploy in the project, whether the
-	// artifact came from the config, the wizard or the command line. The kind
-	// is final here, so this is where a static release drops it (EAC-9).
-	savedAssets, serr := savedAssetsFor(sess.console)
-	if serr != nil {
-		log.Fatalf("deploy: %v", serr)
-	}
-	assetPaths, assetsNotice, aerr := deployAssets(flagAssets, assets, *noAssets, savedAssets, *kind)
-	if aerr != nil {
+	// The kind is final here, so the saved asset folders and image sizes
+	// resolve now (deployAssetFlags.resolve).
+	if aerr := assetFlags.resolve(sess, *kind, newly); aerr != nil {
 		log.Fatalf("deploy: %v", aerr)
-	}
-	if assetsNotice != "" {
-		mutedf(stdout, "%s", assetsNotice)
-	}
-	sess.shipAssets = assetPaths
-	// --assets is a choice made on the command line, but it is the one flag
-	// worth keeping: a later deploy that forgot it would turn the cache off
-	// for the release. Offered on any deploy, when it differs from what is
-	// saved.
-	if list, ok := deployAssetsToSave(flagAssets, assetPaths, savedAssets); ok {
-		newly["assets"] = list
 	}
 
 	if len(newly) > 0 && interactiveTerminal() {
@@ -376,7 +486,7 @@ func runDeploy(args []string) {
 	if merr != nil {
 		log.Fatalf("deploy: %v", merr)
 	}
-	build := deployBuild{Kind: *kind, Capabilities: capsSet, Assets: assetPaths, Swap: *swap, Mail: *mail}
+	build := deployBuild{Kind: *kind, Capabilities: capsSet, Assets: sess.shipAssets, ImageSizes: sess.shipImageSizes, Swap: *swap, Mail: *mail}
 	if *ver, err = sess.prepareDeploy(*ver, build, fs.Args(), *target); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}

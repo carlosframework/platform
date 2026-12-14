@@ -357,29 +357,35 @@ func (p *assetPolicy) decide(ctx context.Context, in assetInputs, clocks assetCl
 		builds = append(builds, b)
 	}
 	var paths []string
+	var sizes []int
 	for _, b := range builds {
-		bp, ok := p.manifests.Load().paths(ctx, acct, app, b)
+		d, ok := p.manifests.Load().declared(ctx, acct, app, b)
 		if !ok {
 			continue // that build publishes no paths until it can be read
 		}
-		paths = append(paths, bp...)
+		paths = append(paths, d.Paths...)
+		sizes = append(sizes, d.Sizes...)
 	}
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	if len(paths) == 0 {
 		return edge.HostAssets{}, false
 	}
+	slices.Sort(sizes)
+	sizes = slices.Compact(sizes)
 	// Pooled last, after the manifests are read: the writer's pass is what
 	// fills the cache For answers from, and a pooled route still catches on
 	// the boxes that serve it.
 	if r.Pool != "" && !pooledOK {
 		return edge.HostAssets{}, false
 	}
-	return edge.HostAssets{Account: acct, App: app, Paths: paths, Gen: r.AssetGen, At: at, Primary: r.Host}, true
+	return edge.HostAssets{Account: acct, App: app, Paths: paths, Sizes: sizes, Gen: r.AssetGen, At: at, Primary: r.Host}, true
 }
 
 // Publish is the edges file's rule for host, over the registry as it is now.
-// The writer applies the same rule to the rows it has already read.
+// The writer applies the same rule to the rows it has already read. Neither
+// publishes the sizes: only a box with the route resizes (edge image resize
+// spec §6), and it reads them from its own policy.
 func (p *assetPolicy) Publish(host string) (edgeAssets, bool) {
 	if p == nil {
 		return edgeAssets{}, false
@@ -418,6 +424,7 @@ func (p *assetPolicy) For(host string) (edge.HostAssets, bool) {
 		return edge.HostAssets{}, false
 	}
 	a.Paths = slices.Clone(a.Paths)
+	a.Sizes = slices.Clone(a.Sizes)
 	return a, true
 }
 

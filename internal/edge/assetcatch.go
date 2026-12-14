@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/assetcache"
 	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/geoip"
+	"github.com/carlosframework/platform/internal/imageurl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -90,22 +91,21 @@ func assetKey(a HostAssets, host string, u *url.URL) assetcache.Key {
 // waiter's wait reports false and the waiter makes its own request.
 //
 // The zero value is ready to use.
-type assetFlight struct {
+type assetFlight = flight[assetcache.Entry]
+
+// flight is assetFlight for any kind of result; the image handler's
+// (imageserve.go) is its outcome for one variant.
+type flight[T any] struct {
 	mu sync.Mutex
-	m  map[string]*assetCall
+	m  map[string]*flightCall[T]
 }
 
-type assetCall struct {
-	waiters int // waiter slots held, guarded by assetFlight.mu
+type flightCall[T any] struct {
+	waiters int // waiter slots held, guarded by flight.mu
 	fin     chan struct{}
-	entry   *assetcache.Entry // set before fin closes
+	result  *T // set before fin closes
 	once    sync.Once
 }
-
-// noEntry is the wait of a leader and of a joiner refused at the cap.
-func noEntry(context.Context) (*assetcache.Entry, bool) { return nil, false }
-
-func noDone(*assetcache.Entry) {}
 
 // join registers interest in id.
 //
@@ -119,34 +119,38 @@ func noDone(*assetcache.Entry) {}
 // assetMaxWaiters slots from join until wait returns. The join over the cap
 // gets a wait that returns false at once and holds no slot; its done does
 // nothing.
-func (f *assetFlight) join(id string) (leader bool, wait func(ctx context.Context) (*assetcache.Entry, bool), done func(*assetcache.Entry)) {
+func (f *flight[T]) join(id string) (leader bool, wait func(ctx context.Context) (*T, bool), done func(*T)) {
+	// The wait of a leader and of a joiner refused at the cap, and the done
+	// of every joiner.
+	noWait := func(context.Context) (*T, bool) { return nil, false }
+	noDone := func(*T) {}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, open := f.m[id]
 	if !open {
 		if f.m == nil {
-			f.m = make(map[string]*assetCall)
+			f.m = make(map[string]*flightCall[T])
 		}
-		c = &assetCall{fin: make(chan struct{})}
+		c = &flightCall[T]{fin: make(chan struct{})}
 		f.m[id] = c
-		return true, noEntry, func(e *assetcache.Entry) {
+		return true, noWait, func(v *T) {
 			c.once.Do(func() {
 				f.mu.Lock()
 				if f.m[id] == c {
 					delete(f.m, id)
 				}
 				f.mu.Unlock()
-				c.entry = e
+				c.result = v
 				close(c.fin)
 			})
 		}
 	}
 	if c.waiters >= assetMaxWaiters {
-		return false, noEntry, noDone
+		return false, noWait, noDone
 	}
 	c.waiters++
 	var left sync.Once
-	return false, func(ctx context.Context) (*assetcache.Entry, bool) {
+	return false, func(ctx context.Context) (*T, bool) {
 		defer left.Do(func() {
 			f.mu.Lock()
 			c.waiters--
@@ -156,7 +160,7 @@ func (f *assetFlight) join(id string) (leader bool, wait func(ctx context.Contex
 		defer t.Stop()
 		select {
 		case <-c.fin:
-			return c.entry, c.entry != nil
+			return c.result, c.result != nil
 		case <-ctx.Done():
 			return nil, false
 		case <-t.C:
@@ -211,6 +215,11 @@ var (
 	// streamed to the initiator, which must then see the break, as an
 	// uncached response's client would.
 	errAssetBrokeOff = errors.New("edge: asset fill's upstream broke off mid-body")
+	// errAssetUnstorable joins one of the above when it is the response that
+	// cannot be stored (its status and headers, its size, a trailer), not the
+	// fill that failed or found no room: asking again gets the same answer. A
+	// status that says "not now" (assetPassingStatus) is a failure.
+	errAssetUnstorable = errors.New("edge: the app's response is not storable")
 )
 
 // assetBuffered reports whether an initiating request waits for the commit
@@ -254,12 +263,28 @@ func assetUpstreamMatches(a HostAssets, up upstream) bool {
 // and a path under a prefix the policy's snapshot holds for host. The
 // canonical-path and upstream checks come later: a request that fails them
 // is still under a prefix, and is answered bypass.
+//
+// A path under the image handler's prefix is never an asset, even for an app
+// that declares "/.carlos/" as a folder: on a box that resizes images it is
+// the image handler's (imageserve.go), and one that does not must not store
+// what another box answers itself.
 func (e *Edge) localAssetCatch(r *http.Request, host string, up upstream) (HostAssets, bool) {
-	st := e.assets.Load()
-	if st == nil || st.store == nil || st.local == nil {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return HostAssets{}, false
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	a, ok := e.localAssetHost(host, up)
+	if !ok || !assetPrefixMatch(a.Paths, r.URL.Path) || strings.HasPrefix(r.URL.Path, imageurl.Prefix) {
+		return HostAssets{}, false
+	}
+	return a, true
+}
+
+// localAssetHost is localAssetCatch's half that does not look at the request:
+// the policy's answer for host on an armed box, when up is a route it could
+// catch for. The image handler asks it too, about a source path.
+func (e *Edge) localAssetHost(host string, up upstream) (HostAssets, bool) {
+	st := e.assets.Load()
+	if st == nil || st.store == nil || st.local == nil {
 		return HostAssets{}, false
 	}
 	// The policy refuses these routes outright; the route snapshot is
@@ -271,11 +296,7 @@ func (e *Edge) localAssetCatch(r *http.Request, host string, up upstream) (HostA
 	if up.route.Kind == "status" || up.route.Gate != "" || up.route.ImportGate != "" || up.route.IsForward() {
 		return HostAssets{}, false
 	}
-	a, ok := st.local.For(host)
-	if !ok || !assetPrefixMatch(a.Paths, r.URL.Path) {
-		return HostAssets{}, false
-	}
-	return a, true
+	return st.local.For(host)
 }
 
 // serveAssetLocal is the local catch (§5.1), called after the upgrade branch
@@ -552,6 +573,28 @@ func (e *Edge) leadAssetFill(w http.ResponseWriter, r *http.Request, release fun
 	if release != nil {
 		defer release()
 	}
+	ent, err := runFlightFill(r, release, done, fill, onHeader)
+	switch {
+	case ent != nil && assetBuffered(r):
+		if (farOwner == nil || e.deferredDeliveryAllowed(*farOwner, true)) && serveAssetEntry(w, r, ent, e.assets.Load().clock(), "miss") == nil {
+			return
+		}
+		forward()
+	case ent == nil && errors.Is(err, errAssetUndelivered):
+		forward()
+	case errors.Is(err, errAssetBrokeOff):
+		// As httputil.ReverseProxy does for a body that breaks off: abort
+		// the client's response so it is not taken for a complete one.
+		if r.Context().Value(http.ServerContextKey) != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+// runFlightFill is leadAssetFill up to the answer: the fill under its
+// deadline, with release and done called as soon as they can be. The caller
+// defers both as well, for a fill that never reached its headers or panicked.
+func runFlightFill(r *http.Request, release func(), done func(*assetcache.Entry), fill assetFillFunc, onHeader func(assetVerdict, http.Header)) (*assetcache.Entry, error) {
 	ctx, cancel := assetFillContext(context.WithoutCancel(r.Context()))
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { done(nil) })
@@ -569,21 +612,7 @@ func (e *Edge) leadAssetFill(w http.ResponseWriter, r *http.Request, release fun
 	})
 	stop()
 	done(ent)
-	switch {
-	case ent != nil && assetBuffered(r):
-		if (farOwner == nil || e.deferredDeliveryAllowed(*farOwner, true)) && serveAssetEntry(w, r, ent, e.assets.Load().clock(), "miss") == nil {
-			return
-		}
-		forward()
-	case ent == nil && errors.Is(err, errAssetUndelivered):
-		forward()
-	case errors.Is(err, errAssetBrokeOff):
-		// As httputil.ReverseProxy does for a body that breaks off: abort
-		// the client's response so it is not taken for a complete one.
-		if r.Context().Value(http.ServerContextKey) != nil {
-			panic(http.ErrAbortHandler)
-		}
-	}
+	return ent, err
 }
 
 // fillFromApp fills k from the app (§5.2, §5.3). It sends the allow-listed
@@ -719,9 +748,12 @@ type assetFillWriter struct {
 	wrote   bool
 	snap    http.Header // hdr as of the final status
 	verdict assetVerdict
-	cl      int64 // the declared Content-Length, -1 when none
-	n       int64 // body bytes received
-	hash    hash.Hash
+	// unstorable: the response itself cannot be stored (errAssetUnstorable).
+	// The handler's goroutine only.
+	unstorable bool
+	cl         int64 // the declared Content-Length, -1 when none
+	n          int64 // body bytes received
+	hash       hash.Hash
 
 	mu         sync.Mutex
 	fill       *assetcache.Fill // nil when not storing (refused, abandoned, done)
@@ -760,6 +792,7 @@ func (fw *assetFillWriter) WriteHeader(code int) {
 	fw.snap = fw.hdr.Clone()
 	v := fw.judge(code, fw.snap, fw.reqTime, respTime)
 	fw.verdict = v
+	fw.unstorable = !v.Store && !assetPassingStatus(code)
 	if s := strings.TrimSpace(fw.snap.Get("Content-Length")); s != "" {
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 0 {
 			fw.cl = n
@@ -805,6 +838,13 @@ func (fw *assetFillWriter) WriteHeader(code int) {
 	fw.mu.Unlock()
 }
 
+// assetPassingStatus reports a status that may be another one next time: the
+// server errors, which are also how the edge's own proxy and the activator
+// answer for an app they could not reach, and 429.
+func assetPassingStatus(code int) bool {
+	return code >= 500 || code == http.StatusTooManyRequests
+}
+
 func (fw *assetFillWriter) Write(p []byte) (int, error) {
 	if !fw.wrote {
 		fw.WriteHeader(http.StatusOK)
@@ -814,6 +854,7 @@ func (fw *assetFillWriter) Write(p []byte) (int, error) {
 	if fw.fill != nil {
 		fw.hash.Write(p)
 		if _, err := fw.fill.Write(p); err != nil {
+			fw.unstorable = errors.Is(err, assetcache.ErrTooLarge)
 			// Past the reservation or the body cap, or a disk error: the
 			// rest is streamed and discarded.
 			fw.fill.Abort()
@@ -904,17 +945,20 @@ func (fw *assetFillWriter) finish(brokeOff bool) (*assetcache.Entry, error) {
 	if teeBody && len(trailers) > 0 {
 		h := fw.w.Header()
 		for k, vs := range trailers {
-			if vs != nil && !isClientScrubVocabulary(strings.TrimPrefix(k, http.TrailerPrefix)) {
+			if vs != nil && !isAppScrubVocabulary(strings.TrimPrefix(k, http.TrailerPrefix)) {
 				h[k] = vs
 			}
 		}
 	}
 	notStored := func(cause error) (*assetcache.Entry, error) {
+		if fw.unstorable {
+			cause = errors.Join(cause, errAssetUnstorable)
+		}
 		switch {
 		case !fw.tee:
-			return nil, errAssetUndelivered
+			return nil, errors.Join(errAssetUndelivered, cause)
 		case brokeOff && !fw.cancelled:
-			return nil, errAssetBrokeOff
+			return nil, errors.Join(errAssetBrokeOff, cause)
 		case cause != nil:
 			return nil, errors.Join(errAssetNotStored, cause)
 		}
@@ -925,7 +969,8 @@ func (fw *assetFillWriter) finish(brokeOff bool) (*assetcache.Entry, error) {
 	if fill == nil {
 		return notStored(nil)
 	}
-	if brokeOff || (fw.cl >= 0 && fw.n != fw.cl) || assetTrailerVeto(trailers) {
+	if vetoed := assetTrailerVeto(trailers); vetoed || brokeOff || (fw.cl >= 0 && fw.n != fw.cl) {
+		fw.unstorable = vetoed
 		fill.Abort()
 		return notStored(nil)
 	}
@@ -935,7 +980,8 @@ func (fw *assetFillWriter) finish(brokeOff bool) (*assetcache.Entry, error) {
 	}
 	cerr := fill.Commit(assetcache.Meta{Header: hdr, Lifetime: fw.verdict.Lifetime, Expires: fw.verdict.Expires}, fw.verdict.Gzip)
 	if cerr != nil {
-		fill.Abort() // a no-op once Commit has settled the fill; never a rollback
+		fw.unstorable = errors.Is(cerr, assetcache.ErrTooLarge) // its headers
+		fill.Abort()                                            // a no-op once Commit has settled the fill; never a rollback
 		fw.e.logThrottled("asset-commit "+fw.origin, fmt.Sprintf(
 			"asset cache: storing %s%s for %s failed: %v", fw.k.Host, fw.k.Path, fw.origin, cerr))
 	}
@@ -972,16 +1018,23 @@ func assetTrailers(snap, final http.Header) http.Header {
 // cache's fill, acknowledgement and expiry headers and Carlos-Cache (§5.3),
 // and the page cache's marker, Carlos-Page-Cache (page cache design §4.1),
 // which this edge reads (takePageMark) and never passes on. Every scrub
-// iterates this list, keeping only what an explicit keep set names
-// (stripVocabularyExcept); none keeps a list of its own. A new entry is
-// scrubbed everywhere at once, and scrub_guard_test.go fails on a scrub
-// that names one by itself.
+// iterates this list or appScrubVocabulary, keeping only what an explicit
+// keep set names (stripVocabularyExcept); none keeps a list of its own. A new
+// entry is scrubbed everywhere at once, and scrub_guard_test.go fails on a
+// scrub that names one by itself.
 var clientScrubVocabulary = []string{assetFillHeader, assetAckHeader, assetExpiresHeader, assetCacheHeader, pageCacheHeader}
 
-// isClientScrubVocabulary reports whether name is one of
-// clientScrubVocabulary.
-func isClientScrubVocabulary(name string) bool {
-	for _, v := range clientScrubVocabulary {
+// appScrubVocabulary is what an app may never say: the list above and
+// Carlos-Image, which a home edge sets on the images it resizes and a far
+// edge passes on (edge image resize spec §6). So the final headers of a
+// backhauled response are the one place that keeps to the shorter list
+// (scrubBackhaulResponse). An edge never says Carlos-Image in a trailer or a
+// 1xx, so it comes off those everywhere.
+var appScrubVocabulary = append(slices.Clone(clientScrubVocabulary), imageHeader)
+
+// isAppScrubVocabulary reports whether name is one of appScrubVocabulary.
+func isAppScrubVocabulary(name string) bool {
+	for _, v := range appScrubVocabulary {
 		if strings.EqualFold(strings.TrimSpace(name), v) {
 			return true
 		}
@@ -989,10 +1042,10 @@ func isClientScrubVocabulary(name string) bool {
 	return false
 }
 
-// stripVocabularyExcept deletes every clientScrubVocabulary entry from h
-// except those keep names.
-func stripVocabularyExcept(h http.Header, keep map[string]bool) {
-	for _, v := range clientScrubVocabulary {
+// stripVocabularyExcept deletes every entry of vocabulary, one of the two
+// lists above, from h except those keep names.
+func stripVocabularyExcept(h http.Header, vocabulary []string, keep map[string]bool) {
+	for _, v := range vocabulary {
 		if !keep[v] {
 			h.Del(v)
 		}
@@ -1007,13 +1060,13 @@ var backhaulFillKeep = map[string]bool{assetAckHeader: true, assetExpiresHeader:
 // which this edge set.
 var fillVocabularyKeep = map[string]bool{assetCacheHeader: true}
 
-// stripAssetResponseHeaders deletes the client scrub vocabulary from an
-// app's response headers.
+// stripAssetResponseHeaders deletes the app scrub vocabulary from an app's
+// response headers, or from any 1xx.
 func stripAssetResponseHeaders(h http.Header) {
-	stripVocabularyExcept(h, nil)
+	stripVocabularyExcept(h, appScrubVocabulary, nil)
 }
 
-// stripAssetTrailers keeps the client scrub vocabulary out of an app's
+// stripAssetTrailers keeps the app scrub vocabulary out of a response's
 // trailers, announced or not. A ModifyResponse hook sees only the announced
 // names (keys of resp.Trailer without values), from which
 // httputil.ReverseProxy builds the Trailer header it sends on; the values,
@@ -1022,12 +1075,12 @@ func stripAssetResponseHeaders(h http.Header) {
 // values when the body closes. A 101 keeps its body untouched: httputil
 // needs it to be the raw connection.
 func stripAssetTrailers(resp *http.Response) {
-	stripVocabularyExcept(resp.Trailer, nil)
+	stripVocabularyExcept(resp.Trailer, appScrubVocabulary, nil)
 	if resp.StatusCode == http.StatusSwitchingProtocols || resp.Body == nil {
 		return
 	}
 	resp.Body = &trailerCookieBody{ReadCloser: resp.Body, close: func() {
-		stripVocabularyExcept(resp.Trailer, nil)
+		stripVocabularyExcept(resp.Trailer, appScrubVocabulary, nil)
 	}}
 }
 
@@ -1059,6 +1112,11 @@ func (e *Edge) farAssetCatch(r *http.Request, host string) (a HostAssets, eip, b
 	// sends geo off) and a stored copy would serve one visitor's country to
 	// the next.
 	if isGeoPath(r.URL.Path) {
+		return HostAssets{}, "", "", nil, false
+	}
+	// Image resizing is the home's too: only it knows whether a request is
+	// allowed, and its refusals must reach the visitor as they are.
+	if strings.HasPrefix(r.URL.Path, imageurl.Prefix) {
 		return HostAssets{}, "", "", nil, false
 	}
 	m := e.homes.Load()
@@ -1405,13 +1463,13 @@ func (e *Edge) farForward(w http.ResponseWriter, r *http.Request, host string) {
 	}
 }
 
-// stripAssetFillVocabulary deletes the client scrub vocabulary from a far
+// stripAssetFillVocabulary deletes the app scrub vocabulary from a far
 // fill's header map about to be written to the client, once fillFromHome
 // has read the acknowledgement and expiry (backhaulProxy keeps them on a
 // fill's response for exactly that). Carlos-Cache, set by this edge, stays
 // (fillVocabularyKeep).
 func stripAssetFillVocabulary(h http.Header) {
-	stripVocabularyExcept(h, fillVocabularyKeep)
+	stripVocabularyExcept(h, appScrubVocabulary, fillVocabularyKeep)
 }
 
 // scrubBackhaulResponse is the client boundary of every backhauled response
@@ -1419,7 +1477,10 @@ func stripAssetFillVocabulary(h http.Header) {
 // its headers and its trailers, announced or not, whatever version the home
 // box runs, so an app's own values never reach a client through a hop
 // (design §5.3), Carlos-Page-Cache from an older home among them.
-// Carlos-Cache goes too: the far edge sets its own on what it catches. A far
+// Carlos-Cache goes too: the far edge sets its own on what it catches.
+// Carlos-Image stays on the headers: the home took its app's own off, so this
+// one is the home's (appScrubVocabulary). A home on a release from before the
+// header does not, and passes its app's claim about its own response. A far
 // edge's own fill (assetFill) keeps the acknowledgement and expiry headers
 // (backhaulFillKeep) for fillFromHome, which verifies and then deletes them.
 func scrubBackhaulResponse(resp *http.Response, assetFill bool) {
@@ -1427,7 +1488,7 @@ func scrubBackhaulResponse(resp *http.Response, assetFill bool) {
 	if assetFill {
 		keep = backhaulFillKeep
 	}
-	stripVocabularyExcept(resp.Header, keep)
+	stripVocabularyExcept(resp.Header, clientScrubVocabulary, keep)
 	stripAssetTrailers(resp)
 }
 

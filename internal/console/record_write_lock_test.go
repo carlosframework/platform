@@ -215,6 +215,7 @@ func consoleCaller() (string, bool) {
 		f, more := frames.Next()
 		switch {
 		case strings.HasSuffix(f.File, "/internal/console/record_write_lock_test.go"),
+			strings.HasSuffix(f.File, "/internal/console/image_keys_witness_test.go"),
 			strings.HasSuffix(f.File, "/internal/console/view_test.go"):
 		case strings.HasSuffix(f.File, "_test.go") && writeStoreMethod(f.Function):
 			// A test's store wrapper passing the console's write on.

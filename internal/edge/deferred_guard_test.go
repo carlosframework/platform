@@ -86,6 +86,7 @@ var deferredSites = map[string]deferredSite{
 	"Edge.serveAssetFillForHop serveHit#1":        {exempt: "a home answering a fill hop for its own route, after this request's edgeRulesAdmit"},
 	"Edge.serveAssetFillForHop serveHit#2":        {exempt: "a home's waiter for its own route, admitted by this request's edgeRulesAdmit"},
 	"Edge.servePage serveAssetEntry#1":            {exempt: "a page cache hit for this box's own route, after this request's edgeRulesAdmit"},
+	"Edge.serveImageEntry serveAssetEntry#1":      {exempt: "an image variant or its source, for this box's own route, after this request's edgeRulesAdmit and the same check of the source path (serveImageLocal)"},
 }
 
 // leadAssetFillCaller is one call of leadAssetFill: far for the far catch,

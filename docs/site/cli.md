@@ -354,6 +354,8 @@ Files under an asset folder are fetched without the visitor's cookies or login, 
 
 Servers keep a copy only when your app answers with status 200, a `Cache-Control` that allows it (for example `public, max-age=31536000, immutable`), a `Content-Type` that is not HTML, and no `Set-Cookie`. Each response says what happened in a `Carlos-Cache` header: `hit` came from a saved copy, `miss` had no saved copy yet, so the server fetched it and tried to keep one, and `bypass` was fetched without keeping a copy.
 
+`--image-sizes 48,80,112,160` lets a page ask for images in your asset folders at those sizes without a signed URL, for example `/.carlos/img/w=80/media/avatar.jpg`. Give 1 to 8 sizes in pixels, each 16 to 4096, with none twice. Unsigned, a page may ask for a width from the list, a square of one of those sizes, or a height from the list on its own, fitted inside or cropped to cover. Any other size, a quality or a format needs a signed URL (see [carlos images](/docs/cli#carlos-images)). The sizes need `--assets`, and they belong to the release as the folders do.
+
 --env KEY=VALUE gives every process in the check a variable, such as a placeholder secret or a store setting. The check never reads the app's real config or secrets. It sets CARLOS_SOCKET, CARLOS_DB, CARLOS_HOST and CARLOS_REGION itself, so --env cannot set those.
 
 `--from-release <dir>` ships a release that
@@ -488,6 +490,8 @@ deploy --region` names another region, deploy stops before shipping
 anything. Deploy never moves an instance to match the app's region.
 
 `carlos deploy` takes the same repeatable `--assets` flag and passes it to the ship. Save the list as `"assets": ["/assets/"]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-assets` ships with none. A release that declares no folders gets no copies, so deploying a build without them turns copying off for that build. `--assets` and `--no-assets` cannot be given together.
+
+`carlos deploy` takes the same `--image-sizes` flag and passes it to the ship. Save the list as `"imageSizes": [48, 80, 112, 160]` in `.carlos/config` and a bare `carlos deploy` declares it on every release. A flag on the command line replaces the saved list for that run, and `--no-image-sizes` ships with none. A static site ignores saved sizes. `--image-sizes` and `--no-image-sizes` cannot be given together.
 
 `--temporary` creates a new app for a static site that cleans up after
 itself. It is named `tmp-` plus six random letters and digits, or
@@ -2175,6 +2179,20 @@ A purge reaches every server that can read the platform's storage within a minut
 ```sh
 carlos assets purge --app shop
 carlos assets status --app shop
+```
+
+### carlos images
+
+Manages the key an app signs image URLs with. Servers resize any image under an app's asset folders when a page asks for `/.carlos/img/` followed by the options and the image's path, for example `/.carlos/img/w=80,h=80,fit=cover/media/avatar.jpg`. The sizes the release declares with `--image-sizes` work unsigned. Any other size, a quality or a format needs a URL signed with the app's key.
+
+`carlos images key --app shop` creates the key. The app reads it from `CARLOS_IMAGE_KEY` after its next restart and signs URLs in its own code. Running the command again never changes the key. It finishes anything a run that stopped part way left undone. `carlos images rotate-key --app shop` makes a new key, and URLs signed with the previous one keep working until the next rotation. `carlos images key --app shop --delete` removes both. Servers that can reach the platform stop accepting the app's signed URLs within about a minute, and a server that cannot within an hour. An app on a fleet with its own secrets key, or with an instance on an environment a team scope owns, cannot have a key yet.
+
+`carlos images url --app shop --w 80 --h 80 --fit cover /media/avatar.jpg` prints the URL, signed when `CARLOS_IMAGE_KEY` is set and unsigned otherwise. It starts with `/.carlos/img/`, so it works on every hostname of the app. `--w` and `--h` take 1 to 4096 pixels. `--fit cover` fills the box and crops the rest, where the default fits the whole image inside it. `--q` sets a quality from 1 to 100, and `--f` asks for `avif`, `webp`, `jpeg` or `png` instead of the best format the visitor's browser accepts. `carlos assets status --app shop` shows the image sizes each instance serves and the key ids it holds.
+
+```sh
+carlos images key --app shop
+carlos images rotate-key --app shop
+carlos images url --app shop --w 80 --h 80 --fit cover /media/avatar.jpg
 ```
 
 ### carlos gate

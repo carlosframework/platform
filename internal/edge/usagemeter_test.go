@@ -234,3 +234,21 @@ func TestCountingWriterSupportsWriteDeadline(t *testing.T) {
 		t.Fatalf("SetWriteDeadline=%v Flush=%v, want nil nil", got[0], got[1])
 	}
 }
+
+// TestRecordImageTransform: a job is counted with its time rounded up to a
+// millisecond, against the route's owner, and is not a request.
+func TestRecordImageTransform(t *testing.T) {
+	t.Parallel()
+	m := NewUsageMeter()
+	rt := registry.Route{Host: "a.example.com", Kind: "instance", Account: "bab", App: "hello"}
+	for _, d := range []time.Duration{time.Microsecond, time.Millisecond, 2*time.Millisecond + 1} {
+		m.RecordImageTransform(rt, d)
+	}
+	f := m.Drain()
+	if got, want := f.Rows[rt.Host], (usage.EdgeRow{Account: "bab", App: "hello", ImageTransforms: 3, ImageTransformMS: 5}); got != want {
+		t.Fatalf("row = %+v, want %+v", got, want)
+	}
+	if len(f.Instances) != 0 {
+		t.Fatalf("the per-instance family has %v, want nothing", f.Instances)
+	}
+}

@@ -106,6 +106,12 @@ func (f *assetFailStore) Put(ctx context.Context, key string, body []byte, ifMat
 	return f.Store.Put(ctx, key, body, ifMatch)
 }
 
+// DeleteIfMatch passes the conditional delete through, as every production
+// store offers it (the image key state's delete, apiimages.go).
+func (f *assetFailStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	return release.DeleteIfMatch(ctx, f.Store, key, etag)
+}
+
 func failRecords(fx *consoleFixture) *assetFailStore {
 	fs := &assetFailStore{Store: fx.rel}
 	fx.srv.cfg.Releases = fs
@@ -604,6 +610,8 @@ type assetStatusReply struct {
 		PublishedGen     string   `json:"published_gen"`
 		PublishedAt      string   `json:"published_at"`
 		PublishedUnknown bool     `json:"published_unknown"`
+		Sizes            []int    `json:"sizes"`
+		ImageKids        []string `json:"image_kids"`
 	} `json:"instances"`
 	Truncated bool `json:"truncated"`
 }

@@ -147,6 +147,42 @@ func TestEdgeDayHourFoldSumsHopFields(t *testing.T) {
 	}
 }
 
+// TestEdgeRowImageFieldsAreAdditive: a day written before the image counters
+// parses, and a row without them writes what it always did.
+func TestEdgeRowImageFieldsAreAdditive(t *testing.T) {
+	const old = `{"account":"bab","app":"hello","requests":10,"bytes_out":1000}`
+	var row EdgeRow
+	if err := json.Unmarshal([]byte(old), &row); err != nil {
+		t.Fatal(err)
+	}
+	if want := (EdgeRow{Account: "bab", App: "hello", Requests: 10, BytesOut: 1000}); row != want {
+		t.Fatalf("row = %+v, want %+v", row, want)
+	}
+	if raw, err := json.Marshal(row); err != nil || string(raw) != old {
+		t.Fatalf("marshals as %s (%v), want %s", raw, err, old)
+	}
+	row.ImageTransforms, row.ImageTransformMS = 2, 350
+	raw, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back EdgeRow
+	if err := json.Unmarshal(raw, &back); err != nil || back != row {
+		t.Fatalf("round trip = %+v (%v), want %+v", back, err, row)
+	}
+}
+
+func TestAddFlushSumsImageMeters(t *testing.T) {
+	var day EdgeDay
+	delta := EdgeFlush{Rows: map[string]EdgeRow{"h": {Account: "bab", App: "hello", Requests: 1, ImageTransforms: 2, ImageTransformMS: 350}}}
+	day.AddFlush("09", delta)
+	day.AddFlush("09", delta)
+	want := EdgeRow{Account: "bab", App: "hello", Requests: 2, ImageTransforms: 4, ImageTransformMS: 700}
+	if got := day.Hours["09"]["h"]; got != want {
+		t.Fatalf("row = %+v, want %+v", got, want)
+	}
+}
+
 func TestUpsertEdgeDayEmptyDeltasIsNoop(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	if err := UpsertEdgeDay(context.Background(), s, "box1", time.Now().UTC(), EdgeFlush{}); err != nil {
@@ -169,6 +205,28 @@ func TestPlanThrottledSumsAndResetsWithOwner(t *testing.T) {
 	if r.PlanThrottled != 0 {
 		t.Fatal("a new owner sees the old owner's plan-throttle count")
 	}
+}
+
+// TestImageJobsStartAgainWithANewOwner: jobs sum for one owner, between
+// flushes of one hour too, and the next owner of the host starts with none.
+func TestImageJobsStartAgainWithANewOwner(t *testing.T) {
+	var d EdgeDay
+	flush := func(account string, jobs, ms int64) {
+		d.AddFlush("10", EdgeFlush{Rows: map[string]EdgeRow{"h": {Account: account, App: "web", Requests: 1, ImageTransforms: jobs, ImageTransformMS: ms}}})
+	}
+	want := func(jobs, ms int64) {
+		t.Helper()
+		if got := d.Hours["10"]["h"]; got.ImageTransforms != jobs || got.ImageTransformMS != ms {
+			t.Fatalf("%d jobs of %d ms, want %d of %d", got.ImageTransforms, got.ImageTransformMS, jobs, ms)
+		}
+	}
+	flush("bdk", 2, 90)
+	flush("bdk", 1, 10)
+	want(3, 100)
+	flush("bdm", 0, 0)
+	want(0, 0)
+	flush("bdm", 1, 7)
+	want(1, 7)
 }
 
 // putFailsStore fails the test on any Put: the empty-flush promise is that

@@ -55,6 +55,7 @@ func (e *Edge) assetSweepLoop(st *assetState, every time.Duration, done <-chan s
 			if n := e.sweepAssets(st.clock()); n > 0 {
 				log.Printf("edge: asset cache sweep dropped %d entries no longer current", n)
 			}
+			e.retainImageKeys()
 			// The page index's records whose objects the store no longer
 			// has (EnablePageCache), on the same tick.
 			if x := e.pages.Load(); x != nil {

@@ -1226,6 +1226,9 @@ func runSimSweep(t *testing.T, part int) {
 			continue
 		}
 		t.Run(fmt.Sprint("seed ", seed), func(t *testing.T) {
+			// The random steps fail store reads, an image key apply's too:
+			// its record stands and the next key change or ship retries.
+			laxImageKeyWitness(t)
 			sim := newChannelSim(t, seed)
 			sim.random(steps)
 			if testing.Verbose() {

@@ -17,11 +17,17 @@ import "time"
 // published as the block's additive "primary" field; a block from an older
 // publisher leaves it empty.
 //
+// Sizes are the image sizes a page may ask for without a signature (edge
+// image resize spec §4): the sorted union over the same builds as Paths.
+// Only the box with the route fills them, from its own policy; they are not
+// in the edges files, so a far edge's are always empty.
+//
 // A far edge builds these from the edges files it folds; the home box builds
 // them from its own registry through LocalAssets.
 type HostAssets struct {
 	Account, App string
 	Paths        []string
+	Sizes        []int
 	Gen          string
 	At           time.Time
 	Primary      string

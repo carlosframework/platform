@@ -142,6 +142,19 @@ func (u *UsageMeter) RecordPlanThrottled(rt registry.Route) {
 	u.mu.Unlock()
 }
 
+// RecordImageTransform counts one image resize job for rt's app and its wall
+// time d, in whole milliseconds rounded up. The job is not a request; what
+// the visitor is sent is counted by Record.
+func (u *UsageMeter) RecordImageTransform(rt registry.Route, d time.Duration) {
+	u.mu.Lock()
+	row := u.m[rt.Host]
+	row.SetOwner(release.RouteAccount(rt), rt.App)
+	row.ImageTransforms++
+	row.ImageTransformMS += int64((d + time.Millisecond - 1) / time.Millisecond)
+	u.m[rt.Host] = row
+	u.mu.Unlock()
+}
+
 // RecordGuard counts one request the hard and probe checks looked at on
 // this box, against rt's host and current owner. rule is the rule that
 // matched it, nil when none did, and blocked says the block page answered

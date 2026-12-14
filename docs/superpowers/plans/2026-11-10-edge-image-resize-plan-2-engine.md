@@ -258,6 +258,7 @@ Infrastructure and production changes need Paul's explicit go for each step belo
 ### R2: Dev roll
 
 - [ ] Ask Paul. Roll dev boxes, then the dev console, by the standing roll recipe. Check: `carlos system status` shows the release on every dev box; `carlos assets status <a dev app>` prints the `SIZES` and `KEYS` columns; no dev box has `carlos-image.socket` listening (none is armed).
+- [ ] No image key is minted (`carlos images key`, `rotate-key`) until every console of the deployment, and every `carlos` that writes its bucket directly, runs the release. An older one drops `image_keys` from each record it updates, and that app's signed URLs get 403 until a ship or `carlos images key` puts them back (plan 1, branch review, Astra P1-1). After a console rollback, run `carlos images key` for each app with keys once the release is back.
 
 ### R3: Arm the dev test app's home
 
@@ -286,7 +287,7 @@ The test app serves, under a declared prefix with an explicit `Cache-Control` li
 
 ### R6: Flagship
 
-- [ ] Ask Paul. Roll flagship boxes, then the flagship console (the flagship consumes the release tag: bump its module refs and read the plan first).
+- [ ] Ask Paul. Roll flagship boxes, then the flagship console (the flagship consumes the release tag: bump its module refs and read the plan first). The rule about image keys in R2 holds here too.
 - [ ] Arm the flagship console box first (it homes most apps); check as in R3.
 - [ ] Then one small box, watching its CPU and disk for a day.
 - [ ] Then the rest, one at a time, on Paul's go for the batch.

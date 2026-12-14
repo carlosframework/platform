@@ -1,6 +1,6 @@
 # Edge image resizing: copy record
 
-Every user-facing string plan 1 of edge image resizing writes (spec `2026-11-10-edge-image-resize-design.md` §3 to §5, §11 and §12): the flag help, the grammar refusals, the console's refusals, the `carlos images` sentences, the status columns and the docs prose. Plan 2 adds IMG-29 onward. The gate is `approved_image_resize_copy_test.go` at the repo root, in the asset copy record's format: one table per heading, columns id, file, text, status.
+Every user-facing string plan 1 of edge image resizing writes (spec `2026-11-10-edge-image-resize-design.md` §3 to §5, §11 and §12): the flag help, the grammar refusals, the console's refusals, the `carlos images` sentences, the status columns and the docs prose. Plan 2 adds IMG-29 to IMG-40. IMG-41 is plan 1's, added later. The gate is `approved_image_resize_copy_test.go` at the repo root, in the asset copy record's format: one table per heading, columns id, file, text, status.
 
 The rules are the asset copy record's (`2026-10-24-edge-asset-cache-copy.md`):
 
@@ -12,7 +12,7 @@ The rules are the asset copy record's (`2026-10-24-edge-asset-cache-copy.md`):
 - No em dashes. A full stop and a new sentence instead, continuing in lower case. Docs prose keeps the CLI page's sentence case.
 - No tenant names. Examples use `shop`, `/media/` and the sizes 48, 80, 112 and 160.
 
-Placeholders: `<app>` an app name; `<size>` an image size as the person typed it; `<version>` a release version; `<kid>` and `<previous kid>` image key ids; `<parts>` what a key change did not reach, `the app's config` and the hostnames left unchanged, comma-separated; `<command>` the command that finishes a key change, `carlos images key --app <app>` after a mint or rotation and the same with `--delete` after a delete; `<hosts>` a comma-separated list of hostnames; `<flag>` a flag name such as `--w`; `<max>` that flag's upper bound (4096 for `--w` and `--h`, 100 for `--q`); `<path>` a source path as the person typed it.
+Placeholders: `<app>` an app name; `<size>` an image size as the person typed it; `<version>` a release version; `<kid>` and `<previous kid>` image key ids; `<parts>` what a key change did not reach, `config` and the hostnames left unchanged, comma-separated; `<command>` the command that finishes a key change, `carlos images key --app <app>` after a mint or rotation and the same with `--delete` after a delete; `<hosts>` a comma-separated list of hostnames; `<flag>` a flag name such as `--w`; `<max>` that flag's upper bound (4096 for `--w` and `--h`, 100 for `--q`); `<path>` a source path as the person typed it.
 
 ## Flags (task 4)
 
@@ -42,16 +42,19 @@ Placeholders: `<app>` an app name; `<size>` an image size as the person typed it
 | IMG-16 | internal/console/apiimages.go | <app> has no image key to rotate. run carlos images key --app <app> to create one. | approved |
 | IMG-17 | internal/console/apiimages.go | <app> runs on a fleet with its own secrets key, so it cannot have an image key yet. nothing was changed. unsigned URLs at the sizes it declares still work. | approved |
 | IMG-28 | internal/console/apiimages.go | these instances of <app> use an environment a team scope owns, which the image key cannot reach yet: <hosts>. nothing was changed. unsigned URLs at the sizes it declares still work. | approved |
+| IMG-41 | internal/console/apiimages.go | image keys are not available on this console yet. | approved |
 
 ## CLI: carlos images key and rotate-key (task 14)
 
+Paul approved these four as labelled lines on 2026-12-14, after the UX pass; they replace the sentences approved on 2026-11-10. `\t` is a column, aligned as printed.
+
 | id | file | text | status |
 |---|---|---|---|
-| IMG-12 | images_cli.go | <app> has image key <kid>. the app reads it from CARLOS_IMAGE_KEY after its next restart. | approved |
-| IMG-13 | images_cli.go | <app> has a new image key <kid>. URLs signed with <previous kid> keep working until the next rotation. the app reads the new key from CARLOS_IMAGE_KEY after its next restart. | approved |
-| IMG-14 | images_cli.go | deleted the image keys of <app>. servers that can reach the platform stop accepting its signed URLs within about a minute. a server that cannot stops within an hour. unsigned URLs at its declared sizes keep working. | approved |
-| IMG-15 | images_cli.go | the image key change for <app> did not reach <parts>. run <command> to finish it. | approved |
-| IMG-24 | apimode.go | this console predates `carlos images` (deploy a console built from current main) | approved |
+| IMG-12 | images_cli.go | key\t<kid>\tnew\nnext\trestart <app> to load CARLOS_IMAGE_KEY | approved |
+| IMG-13 | images_cli.go | key\t<kid>\tnew\nprevious\t<previous kid>\taccepted until the next rotation\nnext\trestart <app> to load CARLOS_IMAGE_KEY | approved |
+| IMG-14 | images_cli.go | image keys\tdeleted\nsigned URLs\tstop within about a minute (an hour on a server that can't reach the platform)\nunsigned URLs\tkeep working at declared sizes | approved |
+| IMG-15 | images_cli.go | key\t<kid>\tincomplete\nnot updated\t<parts>\nfinish with\t<command> | approved |
+| IMG-24 | apimode_images.go | this console predates `carlos images` (deploy a console built from current main) | approved |
 
 ## CLI: carlos images url (task 14)
 
@@ -63,6 +66,26 @@ Placeholders: `<app>` an app name; `<size>` an image size as the person typed it
 | IMG-21 | images_cli.go | --fit cover needs both --w and --h, because it fills that exact box and crops the rest. | approved |
 | IMG-22 | images_cli.go | <flag> must be <allowed>. | approved |
 | IMG-23 | images_cli.go | the source path <path> must start with / and be clean, with no doubled slashes and no . or .. parts, for example /media/avatar.jpg. | approved |
+
+## CLI: carlos images, the rest (task 14)
+
+Approved unedited on 2026-12-14.
+
+| id | file | text | status |
+|---|---|---|---|
+| IMG-42 | images_cli.go | key\t<kid>\tunchanged\nnext\trestart <app> if it has not loaded CARLOS_IMAGE_KEY | approved |
+| IMG-43 | images_cli.go | image keys\tpartly deleted\nnot updated\t<parts>\nfinish with\t<command> | approved |
+| IMG-44 | images_cli.go | instances the console could not list | approved |
+| IMG-45 | images_cli.go | usage: carlos images <key\|rotate-key\|url> [flags]\n\n  key        --app <a> [--delete] [flags]\n                  create the key the app signs image URLs with, or finish a\n                  key change that stopped part way. --delete removes the keys\n  rotate-key --app <a> [flags]\n                  make a new key. URLs signed with the previous key keep\n                  working until the next rotation\n  url        --app <a> --w <px> [--h <px>] [--fit cover] [--q <n>] [--f <format>] <path>\n                  print the URL of a resized image, signed when\n                  CARLOS_IMAGE_KEY is set\n\n  --account    <a>       account (sqid or name; default: your only account)\n  --account-id <id>      account sqid, matched as a sqid ONLY\n  --console    <origin>  console to act through (default: the only logged-in one)\n\nkey and rotate-key need you to be signed in (carlos auth login).\n | approved |
+| IMG-46 | images_cli.go | remove the app's image keys, so its signed URLs stop working | approved |
+| IMG-47 | images_cli.go | width in pixels, 1 to 4096 | approved |
+| IMG-48 | images_cli.go | height in pixels, 1 to 4096 | approved |
+| IMG-49 | images_cli.go | cover fills the box and crops the rest. inside, the default, fits the whole image in the box | approved |
+| IMG-50 | images_cli.go | quality, 1 to 100. needs a signed URL | approved |
+| IMG-51 | images_cli.go | avif, webp, jpeg or png, instead of the best format the visitor's browser accepts. needs a signed URL | approved |
+| IMG-52 | images_cli.go | app that signs its image URLs with the key | approved |
+| IMG-53 | images_cli.go | app that serves the image | approved |
+| IMG-54 | images_cli.go | carlos images works through a console, and this shell is in direct bucket mode (CARLOS_DEPLOYMENT_BUCKET or CARLOS_DEPLOYMENT_DIR is set). unset it and run carlos auth login -console <url>. | approved |
 
 ## CLI: carlos assets status (task 14)
 

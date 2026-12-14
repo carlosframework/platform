@@ -143,6 +143,9 @@ gate list	customer	-	-	-	-	-
 gate set	customer	-	-	-	-	-
 geo	customer	-	-	-	-	-
 help	customer	-	-	-	-	-
+images key	customer	-	-	-	-	-
+images rotate-key	customer	-	-	-	-	-
+images url	customer	-	-	-	-	-
 inference alias set	operator	-	-	-	-	-
 inference authority recover	operator	-	-	-	-	-
 inference credit	operator	-	-	-	-	-

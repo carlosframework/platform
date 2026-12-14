@@ -45,6 +45,14 @@ type EdgeRow struct {
 	// down by its plan (plans 4c), apart from the per-instance rate limit's
 	// two reasons. Inside Requests; additive and omitempty.
 	PlanThrottled int64 `json:"plan_throttled,omitempty"`
+	// ImageTransforms counts the image resize jobs this box ran for the app,
+	// and ImageTransformMS their wall time in milliseconds (edge image resize
+	// spec §10). A job is one worker given one image, whatever came of it; a
+	// request answered from a stored copy has none. Not a part of Requests:
+	// one job may serve many, and its visitor may have left. Data, priced
+	// nowhere. Additive and omitempty.
+	ImageTransforms  int64 `json:"image_transforms,omitempty"`
+	ImageTransformMS int64 `json:"image_transform_ms,omitempty"`
 }
 
 // GuardHour is one hour's edge-protection counts for one host and owner:
@@ -125,12 +133,15 @@ type EdgeFlush struct {
 // that changes who owns a row, the rate-limit refusal counters start again
 // from zero first: the owner reads them back (the console's rate-limit GET
 // filters rows by account and app), and the previous owner's refusals are
-// not the new owner's to see. Requests, BytesOut and the hop subset carry on
+// not the new owner's to see. So do the image job counters: a new owner that
+// resizes nothing has no jobs, and the old owner's few in that hour, priced
+// nowhere, are let go. Requests, BytesOut and the hop subset carry on
 // summing under the new label as they always have (modelling grade, see
 // AddFlush).
 func (r *EdgeRow) SetOwner(account, app string) {
 	if r.Account != account || r.App != app {
 		r.RateShed, r.RateCeiling, r.PlanThrottled = 0, 0, 0
+		r.ImageTransforms, r.ImageTransformMS = 0, 0
 	}
 	r.Account, r.App = account, app
 }
@@ -165,7 +176,8 @@ const EdgeBoxesPrefix = "usage/edge/"
 // AddFlush folds a drained flush into the day's hour bucket. Rows sum
 // counters and refresh the route identity (a host re-pointed to a new app
 // mid-hour lands on the later identity — modelling grade); the rate-limit
-// counters are the exception: a new identity starts them afresh (SetOwner).
+// and image job counters are the exception: a new identity starts them afresh
+// (SetOwner).
 // Each guard delta sums into the tally for its host-owner, whose key carries
 // the owner, so a host that changes hands keeps both owners' counts apart.
 func (d *EdgeDay) AddFlush(hour string, f EdgeFlush) {
@@ -188,6 +200,8 @@ func (d *EdgeDay) AddFlush(hour string, f EdgeFlush) {
 		row.RateShed += delta.RateShed
 		row.RateCeiling += delta.RateCeiling
 		row.PlanThrottled += delta.PlanThrottled
+		row.ImageTransforms += delta.ImageTransforms
+		row.ImageTransformMS += delta.ImageTransformMS
 		rows[host] = row
 	}
 }

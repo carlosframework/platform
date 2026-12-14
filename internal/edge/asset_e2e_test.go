@@ -89,6 +89,7 @@ func e2eGoldenView(t *testing.T, now time.Time) edgesHostView {
 type e2ePolicy struct {
 	route   func() (registry.Route, bool) // nil: the box routes no asset host
 	serving func(host string) (string, bool)
+	sizes   []int // the app's declared image sizes
 
 	mu        sync.Mutex
 	manifests map[string][]string // build → the prefixes its manifest declares
@@ -141,7 +142,7 @@ func (p *e2ePolicy) decide(now time.Time) (HostAssets, bool) {
 	if len(paths) == 0 {
 		return HostAssets{}, false
 	}
-	return HostAssets{Account: r.Account, App: r.App, Paths: paths, Gen: r.AssetGen, At: now, Primary: r.Host}, true
+	return HostAssets{Account: r.Account, App: r.App, Paths: paths, Gen: r.AssetGen, At: now, Primary: r.Host, Sizes: p.sizes}, true
 }
 
 // pass is the edges-file writer's settled pass: it stores the snapshot For

@@ -163,7 +163,7 @@ func slowOpenChildMain(t *testing.T, mode string) {
 	var done <-chan struct{}
 	edge.RunWithActivatorReady(args, nil, nil, func(e *edge.Edge) {
 		fs.e = e
-		done = armEdgeCaches(bothCachesEnv, dd, fs, p, liveEdgeLogger{e})
+		done = armEdgeCaches(t.Context(), bothCachesEnv, dd, fs, p, imageHelper{}, liveEdgeLogger{e})
 	})
 	// After the shutdown: wait for an arming still under way, then say
 	// what the policy publishes.
@@ -486,7 +486,7 @@ func TestOpeningPageCacheKeepsAMarkedInstanceOffTheLRU(t *testing.T) {
 	gate, entered := make(chan struct{}), make(chan struct{})
 	assetIn, assetOut := make(chan struct{}), make(chan struct{})
 	target := &heldServingEdge{Edge: e, assetIn: assetIn, assetOut: assetOut}
-	done := armEdgeCaches(bothCachesEnv, data, gatedFS{entered: entered, gate: gate, fs: roomyFS}, p, target)
+	done := armEdgeCaches(t.Context(), bothCachesEnv, data, gatedFS{entered: entered, gate: gate, fs: roomyFS}, p, imageHelper{}, target)
 
 	var want int64
 	twice := func(when string) {
@@ -586,7 +586,7 @@ func TestTunnelRequestWhileThePageCacheOpensSkipsTheLRU(t *testing.T) {
 			p := armAssetPolicy(armedAssetEnv, w.reg, w.auth, w.cache, w.servingBuild)
 			// The hook's first two statements (TestReadyHookArmsTheCachesBeforeAnyHandler);
 			// the edge does not serve, so the opens never start.
-			armEdgeCaches(bothCachesEnv, data, roomyFS, p, &heldServingEdge{Edge: e})
+			armEdgeCaches(t.Context(), bothCachesEnv, data, roomyFS, p, imageHelper{}, &heldServingEdge{Edge: e})
 			handler := fleetChannelHandler(channel, e)
 			for i := range 2 {
 				rec := httptest.NewRecorder()
@@ -642,7 +642,7 @@ func TestAssetStoreFailureKeepsAMarkedInstanceOffTheLRU(t *testing.T) {
 			w := catchingWorld(t)
 			p := armAssetPolicy(armedAssetEnv, w.reg, w.auth, w.cache, w.servingBuild)
 			target := &heldServingEdge{Edge: e}
-			done := armEdgeCaches(bothCachesEnv, data, tc.fs, p, target)
+			done := armEdgeCaches(t.Context(), bothCachesEnv, data, tc.fs, p, imageHelper{}, target)
 			target.serve()
 			<-done // the cache work has finished: the store did not open
 			if p.active() != nil {

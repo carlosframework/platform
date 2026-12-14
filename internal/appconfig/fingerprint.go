@@ -4,6 +4,7 @@ import (
 	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 )
 
 // KeyFingerprint names a secrets keypair without revealing either half:
@@ -25,4 +26,14 @@ func PublicFingerprint(b64 string) (string, error) {
 		return "", err
 	}
 	return KeyFingerprint(pub), nil
+}
+
+// IsKeyFingerprint reports whether s has the shape KeyFingerprint renders:
+// "sha256:" and 64 lowercase hex digits. It does not say whose key it is.
+func IsKeyFingerprint(s string) bool {
+	digest, ok := strings.CutPrefix(s, "sha256:")
+	if !ok || len(digest) != hex.EncodedLen(sha256.Size) {
+		return false
+	}
+	return strings.Trim(digest, "0123456789abcdef") == ""
 }

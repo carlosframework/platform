@@ -16,6 +16,50 @@ import (
 type Assets struct {
 	// Paths are URL path prefixes such as "/assets/".
 	Paths []string `json:"paths"`
+	// Sizes are the pixel sizes a page may ask the edge to resize an image
+	// under Paths to without a signed URL (edge image resize spec §4,
+	// `carlos ship --image-sizes`). ADDITIVE: absent on every manifest
+	// written before it, and omitted when nil, so those bytes are unchanged.
+	Sizes []int `json:"sizes,omitempty"`
+}
+
+// Image size grammar (edge image resize spec §4): 1 to 8 sizes, each 16 to
+// 4096 pixels, none twice.
+const (
+	maxImageSizes = 8
+	minImageSize  = 16
+	maxImageSize  = 4096
+)
+
+// ValidImageSizes is the one gate for a release's declared image sizes, the
+// twin of ValidAssetPaths: ship, deploy, the console's ship door and
+// validateManifest all call it. nil declares nothing and is valid; a present
+// but empty list is refused, since it can only come from a flag that named
+// nothing. Sizes resize images in the asset folders, so they need paths.
+//
+// The errors are the approved copy rows IMG-3, IMG-4, IMG-5 and IMG-7
+// (docs/superpowers/plans/2026-11-10-edge-image-resize-copy.md), verbatim.
+func ValidImageSizes(sizes []int, paths []string) error {
+	if sizes == nil {
+		return nil
+	}
+	if len(sizes) == 0 || len(sizes) > maxImageSizes {
+		return errors.New("declare 1 to 8 image sizes, for example 48,80,112,160.")
+	}
+	seen := make(map[int]bool, len(sizes))
+	for _, n := range sizes {
+		if n < minImageSize || n > maxImageSize {
+			return fmt.Errorf("image size %d must be from 16 to 4096 pixels.", n)
+		}
+		if seen[n] {
+			return fmt.Errorf("image size %d is listed twice. list each size once.", n)
+		}
+		seen[n] = true
+	}
+	if len(paths) == 0 {
+		return errors.New("image sizes need an asset folder to resize from. declare the folder your images are in with --assets, for example /media/.")
+	}
+	return nil
 }
 
 // maxAssetPaths and maxAssetPathBytes are the grammar's two size limits.

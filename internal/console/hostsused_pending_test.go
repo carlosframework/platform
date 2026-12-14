@@ -532,6 +532,7 @@ var recordsKept = map[string]string{
 	"deleteSeedReplica: s.cfg.SeedData.Delete(ctx, key)":                                             "the seed's replica, in the data bucket",
 	"seedsPass: o.store.Delete(ctx, o.key)":                                                          "seed snapshots",
 	"clearAppPolicy: apppolicy.Delete(ctx, s.cfg.Releases, acct.Sqid, app)":                          "the app's policy",
+	"writeImageKeyState: release.DeleteIfMatch(ctx, s, key, etag)":                                   "the app's image key state",
 }
 
 // recordsKeptTimes are the calls written more than once in a function.

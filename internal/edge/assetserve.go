@@ -26,6 +26,10 @@ import (
 // header is dropped from the request ServeContent sees (the caller's request
 // is not changed).
 //
+// What the platform alone says (appScrubVocabulary) is never taken from the
+// entry: one stored by a release that did not know a name still has the
+// app's. An image's Carlos-Image is on w already (serveImageEntry).
+//
 // The response never carries X-Carlos-Version: an entry can outlive many
 // deploys, so a version on it would be a false "verified" for the deploy
 // watch.
@@ -47,6 +51,9 @@ func serveAssetEntry(w http.ResponseWriter, r *http.Request, e *assetcache.Entry
 
 	h := w.Header()
 	for k, vs := range e.Meta.Header {
+		if isAppScrubVocabulary(k) {
+			continue
+		}
 		h[k] = append([]string(nil), vs...)
 	}
 	h.Del("X-Carlos-Version")

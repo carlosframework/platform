@@ -29,7 +29,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -84,6 +83,8 @@ type apiSession struct {
 	// chooser): set by zero-arg deploy, whose ONE combined offer at the end
 	// of first-run resolution covers everything (spec: one save offer).
 	deferSaves bool
+	// noPrompt refuses several accounts or apps rather than asking which.
+	noPrompt bool
 	// shipSwap is the release's own swap demand for ship ("hold" or ""),
 	// set from --swap by runShip and runDeploy. A field for deferSaves'
 	// reason: ship has many callers and only those two take the flag.
@@ -96,6 +97,9 @@ type apiSession struct {
 	// shipAssets is the release's asset folders for ship (--assets), set by
 	// runShip, carried exactly as shipSwap is. nil sends no assets key.
 	shipAssets []string
+	// shipImageSizes is the release's declared image sizes (--image-sizes),
+	// sent inside the assets block. nil sends no sizes key.
+	shipImageSizes []int
 	// shipNamed is the bytes ship's version was made from, set by
 	// prepareDeploy: ship sends exactly these or nothing. nil checks nothing.
 	shipNamed map[string]shippedArtifact
@@ -553,7 +557,7 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 		mutedf(stdout, "account: %s (%s)", accts[0].Name, accts[0].Sqid)
 		return apiAcct{Seg: accts[0].Sqid, Exact: true}, nil
 	}
-	if !interactiveTerminal() {
+	if s.noPrompt || !interactiveTerminal() {
 		return apiAcct{}, severalAccountsErr(accts)
 	}
 	// ./.carlos/config in the working directory — the same "run it where
@@ -648,7 +652,7 @@ func (s *apiSession) defaultApp(ctx context.Context, acct apiAcct, offerSave boo
 		s.defApp = entry.Apps[0]
 		return entry.Apps[0], nil
 	}
-	if !interactiveTerminal() {
+	if s.noPrompt || !interactiveTerminal() {
 		return "", severalAppsErr(entry.Name, entry.Apps)
 	}
 	picked, err := chooseOne(chooserIn, stdout,
@@ -5151,7 +5155,7 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			Stateless     bool            `json:"stateless,omitempty"`
 			Assets        *release.Assets `json:"assets,omitempty"`
 			Mail          string          `json:"mail,omitempty"`
-		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, s.shipStateless, shipAssetsBlock(s.shipAssets), s.shipMail})
+		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, s.shipStateless, shipAssetsBlock(s.shipAssets, s.shipImageSizes), s.shipMail})
 		if err != nil {
 			return err
 		}
@@ -5204,7 +5208,7 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 		if err := json.Unmarshal(body, &out); err != nil {
 			return apiShipResult{}, fmt.Errorf("ship: malformed response: %w", err)
 		}
-		if err := checkAssetsEcho(s.shipAssets, out.Assets); err != nil {
+		if err := checkAssetsEcho(s.shipAssets, s.shipImageSizes, out.Assets); err != nil {
 			return apiShipResult{}, err
 		}
 		return apiShipResult{NoOp: status == http.StatusOK, Version: out.Version, BuildProbe: out.BuildProbe}, nil
@@ -5289,26 +5293,20 @@ func checkSwapEcho(sent string, body []byte) error {
 // only when folders were sent; dropping an empty list loses nothing. The
 // echo is the stored block, so the folders are compared as a set: a re-ship
 // that named them in another order is answered with the first ship's order.
-func checkAssetsEcho(sent []string, echoed *release.Assets) error {
+// The declared image sizes ride in the same block and get the same check
+// (IMG-11): a console from before them stores the folders and drops the
+// sizes, so pages could not ask for resized images unsigned.
+func checkAssetsEcho(sent []string, sizes []int, echoed *release.Assets) error {
 	if len(sent) == 0 {
 		return nil
 	}
 	if echoed == nil || !sameAssetPaths(sent, echoed.Paths) {
 		return errors.New("this console is older than --assets and stored the release without your asset folders, so nothing would be kept near your visitors. nothing was promoted. update the console, then ship again under a new version.")
 	}
-	return nil
-}
-
-// sameAssetPaths reports whether two folder lists name the same folders,
-// in any order. The grammar refuses duplicates, so a sorted compare is exact.
-func sameAssetPaths(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
+	if len(sizes) > 0 && !sameImageSizes(sizes, echoed.Sizes) {
+		return errors.New("this console is older than --image-sizes and stored the release without your image sizes, so pages could not ask for resized images without a signed URL. nothing was promoted. update the console, then ship again under a new version.")
 	}
-	x, y := slices.Clone(a), slices.Clone(b)
-	slices.Sort(x)
-	slices.Sort(y)
-	return slices.Equal(x, y)
+	return nil
 }
 
 // writeFilePart streams one local file into a multipart part named name, so
@@ -5913,6 +5911,10 @@ type apiAssetsStatus struct {
 		// the published columns are unknown, not empty. Absent from a
 		// console that predates it.
 		PublishedUnknown bool `json:"published_unknown"`
+		// Sizes and ImageKids are nil when the console could not tell, or
+		// predates them, and empty when there are none.
+		Sizes     []int    `json:"sizes"`
+		ImageKids []string `json:"image_kids"`
 	} `json:"instances"`
 	Truncated bool `json:"truncated"`
 }

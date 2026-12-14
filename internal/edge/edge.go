@@ -53,7 +53,6 @@ import (
 	"github.com/carlosframework/platform/internal/consolefleet"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/democlaim"
-	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/edgeproof"
 	"github.com/carlosframework/platform/internal/edgerules"
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -365,6 +364,11 @@ type Edge struct {
 	// which runs while the tunnel loop may already be serving, hence the
 	// atomic. Once armed it is never set back to nil.
 	assets atomic.Pointer[assetState]
+	// images, when non-nil, is armed image resizing (imagearm.go): nil keeps
+	// every request under /.carlos/img/ on today's path. Set once, by
+	// EnableImageResize, and never changed after.
+	images     atomic.Pointer[imageState]
+	imagesOnce sync.Once
 	// edgeRules, when non-nil, arms app edge rules (edgerules.go, #1689):
 	// Reload loads app_edge_rules into each upstream, and ServeHTTP enforces
 	// them and holds a route whose app has no row. Stored by EnableEdgeRules
@@ -1313,7 +1317,7 @@ func (e *Edge) Reload() (err error) {
 			p := replicaProxy(t.Host, served.Fleet, prober, e.tunnels)
 			p.Transport.(*replicaTransport).handoff = handoff
 			p.Transport.(*replicaTransport).warm = e.warm
-			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
+			p.ModifyResponse = classifyMoveStreams(e.boxResponseModifier(t))
 			proxy, viaTunnel, replicaP = p, true, p
 			ten = tenancy{Arm: ArmReplica, Account: served.Account, App: served.App, Fleet: served.Fleet}
 			replicaRoutes = append(replicaRoutes, t)
@@ -1331,7 +1335,7 @@ func (e *Edge) Reload() (err error) {
 		case ArmForward:
 			box, authoritative := fleetBoxOf(t)
 			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels, e.warm)
-			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
+			p.ModifyResponse = classifyMoveStreams(e.boxResponseModifier(t))
 			proxy = p
 			viaTunnel = true
 			ten = tenancy{Arm: ArmForward, Account: served.Account, App: served.App, Fleet: served.Fleet}
@@ -1345,7 +1349,7 @@ func (e *Edge) Reload() (err error) {
 		// verdict's answer, and nothing else reaches a link's channel.
 		case ArmLink:
 			p := linkProxy(served.Link, served.App, e.tunnels)
-			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
+			p.ModifyResponse = classifyMoveStreams(e.boxResponseModifier(t))
 			proxy = p
 			viaTunnel = true
 			ten = tenancy{Arm: ArmLink, Account: served.Account, App: served.App, Link: served.Link}
@@ -1418,7 +1422,7 @@ func (e *Edge) Reload() (err error) {
 			}
 			box, authoritative := fleetBoxOf(t)
 			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels, e.warm)
-			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
+			p.ModifyResponse = classifyMoveStreams(e.boxResponseModifier(t))
 			proxy = p
 			viaTunnel = true
 			ten = tenancy{Arm: ArmFleet, Account: served.Account, App: served.App, Fleet: served.Fleet}
@@ -2993,24 +2997,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the tree has said whether the path exists: the cool-down never refuses
 	// a file the site has.
 	if out != nil && out.guard != nil {
-		var hit edgeguard.Hit
-		var matched bool
-		staticHere := up.route.Kind == "static" && !up.viaTunnel
-		if staticHere {
-			hit, matched = edgeguard.CheckTier(r.URL.Path, r.URL.RawQuery, reqrec.TierHard)
-		} else {
-			hit, matched = edgeguard.Check(r.URL.Path, r.URL.RawQuery)
-		}
-		if matched {
-			if !staticHere {
-				fleet := up.viaTunnel || up.route.IsForward()
-				if until, from, cooling := out.guard.cooling(r); cooling && burstDecide(w, r, until, from, fleet) {
-					return
-				}
-			}
-			if guardDecide(w, r, hit) {
-				return
-			}
+		if guardServed(w, r, up, out.guard, up.route.Kind == "static" && !up.viaTunnel) {
+			return
 		}
 	}
 
@@ -3046,6 +3034,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !e.admitGate(w, r, up, sel) {
+		return
+	}
+
+	// Image resizing (imageserve.go): on an armed box every request under its
+	// prefix for a route this box serves is answered there, and never reaches
+	// the app. So before the hold and upgrade branches, which would pass one
+	// on whatever its path; after the password gate, like the asset catch.
+	if !pinned && e.serveImageLocal(w, r, host, up) {
 		return
 	}
 

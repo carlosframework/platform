@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/registry"
@@ -813,5 +815,54 @@ func TestSweepUsageCountsReadFailures(t *testing.T) {
 	last.Period = "last"
 	if econComplete(&last, nil, lastCompleteMonth(last.GeneratedAt)) {
 		t.Error("econComplete = true for a view with a read failure")
+	}
+}
+
+// TestEconomicsCarriesImageMetersUnpriced: an account's image jobs reach its
+// meters, and change neither its price nor what it looks to have used.
+func TestEconomicsCarriesImageMetersUnpriced(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", "2026-08-10"), usage.EdgeDay{
+		V: 1, Box: "box1", Date: "2026-08-10",
+		Hours: map[string]map[string]usage.EdgeRow{
+			"09": {"a.example.com": {Account: fixtureAcct, App: fixtureApp, ImageTransforms: 3, ImageTransformMS: 900},
+				"b.example.com": {Account: "bdk", App: "web", Requests: 1000}},
+			"10": {"a.example.com": {Account: fixtureAcct, App: fixtureApp, ImageTransforms: 1, ImageTransformMS: 100}},
+		},
+	})
+	if err := fx.srv.statementsPass(ctx, time.Date(2026, 8, 11, 6, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	statement := func(acct string) map[string]float64 {
+		t.Helper()
+		raw, _, err := fx.rel.Get(ctx, usage.StatementKey(acct, "2026-08"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st usage.Statement
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Meters
+	}
+	meters := statement(fixtureAcct)
+	if meters[usage.MeterImageTransforms] != 4 || meters[usage.MeterImageTransformMS] != 1000 {
+		t.Fatalf("meters = %v, want 4 jobs and 1000 ms", meters)
+	}
+	if _, ok := statement("bdk")[usage.MeterImageTransforms]; ok {
+		t.Error("an account that resizes nothing has an image meter")
+	}
+
+	sc := economics.DefaultScenario()
+	images := map[string]float64{usage.MeterImageTransforms: 4, usage.MeterImageTransformMS: 1000}
+	if none, only := economics.PriceAccount(sc, "bab", nil, 0), economics.PriceAccount(sc, "bab", images, 0); none != only {
+		t.Errorf("image meters changed an idle account:\n%+v\n%+v", none, only)
+	}
+	busy := map[string]float64{usage.MeterEgressGB: 40, usage.MeterAppMonths: 3}
+	with := maps.Clone(busy)
+	maps.Copy(with, images)
+	if a, b := economics.PriceAccount(sc, "bab", busy, 12.5), economics.PriceAccount(sc, "bab", with, 12.5); a != b {
+		t.Errorf("image meters changed a price:\n%+v\n%+v", a, b)
 	}
 }

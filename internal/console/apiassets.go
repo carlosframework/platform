@@ -6,11 +6,13 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // The edge asset cache's console doors (design §3.2, §6): the PATCH door's
@@ -154,6 +156,13 @@ type assetStatusView struct {
 	PublishedGen     string   `json:"published_gen,omitempty"`
 	PublishedAt      string   `json:"published_at,omitempty"`
 	PublishedUnknown bool     `json:"published_unknown,omitempty"`
+
+	// Sizes is what the instance's builds declare as image sizes
+	// (instanceImageSizes), null when the console cannot tell; ImageKids are
+	// the key ids its record holds, current first. A console that predates
+	// image resizing leaves both out, and the CLI reads that as unknown.
+	Sizes     []int    `json:"sizes"`
+	ImageKids []string `json:"image_kids"`
 }
 
 // handleAPIAssetsStatus answers per instance what `carlos assets status`
@@ -193,10 +202,14 @@ func (s *Server) handleAPIAssetsStatus(w http.ResponseWriter, r *http.Request) {
 		truncated = true
 	}
 	published, split, known := s.homeAssets(ctx, acct.Sqid, app)
+	sizes := s.instanceImageSizes(ctx, acct.Sqid, app, recs)
 	out := make([]assetStatusView, 0, len(recs))
 	for _, rec := range recs {
 		v := assetStatusView{Host: rec.Host, Paths: []string{}, Assets: "on", Gen: rec.AssetGen,
-			PublishedUnknown: !known || split[rec.Host]}
+			PublishedUnknown: !known || split[rec.Host], Sizes: sizes[rec.Host], ImageKids: []string{}}
+		for _, k := range rec.ImageKeys {
+			v.ImageKids = append(v.ImageKids, k.Kid)
+		}
 		if !rec.AssetsOn() {
 			v.Assets = "off"
 		}
@@ -210,6 +223,61 @@ func (s *Server) handleAPIAssetsStatus(w http.ResponseWriter, r *http.Request) {
 		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"instances": out, "truncated": truncated})
+}
+
+// reportedBuilds is every build the boxes report for host, installed and
+// serving, or none when no box reports one. A platform box reports them for
+// each route it has; a customer's fleet box only in its rollout report.
+func (j boxJoin) reportedBuilds(host, acct, app string) []string {
+	if v := j.versions[host]; v != "" {
+		return []string{v, j.serving[host]}
+	}
+	if ro := j.rollout(host, acct, app); ro != nil && ro.Installed != "" {
+		return []string{ro.Installed, ro.Serving}
+	}
+	return nil
+}
+
+// instanceImageSizes answers host -> the image sizes a page may ask the
+// instance for unsigned: the sorted union over its reported builds, as the
+// box's own policy takes it (assetPolicy.decide). No edges file holds the
+// sizes, so this reads the box reports and the builds' manifests. A host no
+// box reports, or with a build whose manifest cannot be read, is left out:
+// unknown, never "none".
+func (s *Server) instanceImageSizes(ctx context.Context, acct, app string, recs []provision.Record) map[string][]int {
+	out := map[string][]int{}
+	if len(recs) == 0 {
+		return out
+	}
+	join, _ := s.loadRolloutJoin(ctx, acct, time.Now(), recordFleets(recs))
+	type declaration struct {
+		sizes []int
+		known bool
+	}
+	read := map[string]declaration{"": {known: true}} // build -> what it declares
+	for _, rec := range recs {
+		builds := join.reportedBuilds(rec.Host, acct, app)
+		known, union := len(builds) > 0, []int{}
+		for _, build := range builds {
+			d, ok := read[build]
+			if !ok {
+				m, err := release.GetManifest(ctx, s.cfg.Releases, acct, app, build)
+				if err != nil {
+					log.Printf("console: api assets status %s/%s: build %s: %v, so its image sizes are unknown", acct, app, build, err)
+				} else if d.known = true; m.Assets != nil {
+					d.sizes = m.Assets.Sizes
+				}
+				read[build] = d
+			}
+			known = known && d.known
+			union = append(union, d.sizes...)
+		}
+		if known {
+			slices.Sort(union)
+			out[rec.Host] = slices.Compact(union)
+		}
+	}
+	return out
 }
 
 // homeAssets reads the edges files and answers host -> the assets block of

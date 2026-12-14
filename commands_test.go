@@ -97,6 +97,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"inference",
 		// App edge rules (carlos reserved, #1689 Task 7).
 		"reserved",
+		// Image resizing at the edge (edge image resize plan 1, Task 14).
+		"images",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {

@@ -484,6 +484,10 @@ func TestAttachAmbiguousRecordFailureUnwindsBoth(t *testing.T) {
 // write reported failure, and the rollback's delete fails too. The claim
 // stays with the record, and a detach clears both.
 func TestAttachKeepsItsClaimWhenTheRecordRollbackFails(t *testing.T) {
+	// The record stands without the app's image keys: its create reported
+	// failure. It is a static site's, which resizes no images, and the app's
+	// next key change or ship gives it the keys.
+	laxImageKeyWitness(t)
 	fx, acct := attachFixture(t)
 	shipVersion(t, fx, "story", "v1")
 	seedChannel(t, fx, "story", "canary/live", "v1")

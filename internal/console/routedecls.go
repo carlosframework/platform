@@ -798,6 +798,13 @@ var routeDecls = []routeDecl{
 	// it shows the app's own records and what their homes published.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/assets/purge", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy), Handler: (*Server).handleAPIAssetsPurge},
 	{Pattern: "GET /api/cli/apps/{account}/{app}/assets", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish, svcrole.Deploy, svcrole.Instance, svcrole.Operate), Handler: (*Server).handleAPIAssetsStatus},
+	// An app's image keys (edge image resize spec §5, apiimages.go): ensure
+	// (mint if none, else converge), rotate and delete. Operate, as the
+	// app's other config secrets; a plain cliRoute, so no team credential
+	// reaches them.
+	{Pattern: "POST /api/cli/apps/{account}/{app}/images/key", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPIImagesKey},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/images/key", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPIImagesKeyDelete},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/images/rotate-key", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Operate), Handler: (*Server).handleAPIImagesRotateKey},
 	// The deploy watch's gate pass (discussion #164). Instance, because an
 	// Instance credential can already clear the gate through the PATCH
 	// above, so a pass gives it nothing new. Deploy, because CI runs

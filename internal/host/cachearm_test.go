@@ -37,6 +37,7 @@ type fakeCacheEdge struct {
 	publishes int
 	reloads   int
 	opening   []bool
+	images    []edge.ImageResizeConfig
 }
 
 func newFakeCacheEdge() *fakeCacheEdge { return &fakeCacheEdge{assets: &enableRecorder{}} }
@@ -57,6 +58,8 @@ func (f *fakeCacheEdge) PublishPageIndex(x *pageindex.Index) {
 func (f *fakeCacheEdge) ReloadAfterPageArm() { f.reloads++ }
 
 func (f *fakeCacheEdge) SetPageCacheOpening(on bool) { f.opening = append(f.opening, on) }
+
+func (f *fakeCacheEdge) EnableImageResize(c edge.ImageResizeConfig) { f.images = append(f.images, c) }
 
 func (f *fakeCacheEdge) OnServing(fn func()) { f.onServing = append(f.onServing, fn) }
 
@@ -102,7 +105,7 @@ func TestArmEdgeCachesWaitsForServing(t *testing.T) {
 	asked := make(chan struct{}, 1)
 	fs := askedFS{asked: asked, fs: roomyFS}
 	f := newFakeCacheEdge()
-	done := armEdgeCaches(bothCachesEnv, t.TempDir(), fs, p, f)
+	done := armEdgeCaches(t.Context(), bothCachesEnv, t.TempDir(), fs, p, imageHelper{}, f)
 	if fmt.Sprint(f.opening) != "[true]" {
 		t.Fatalf("opening state %v before serving, want [true]", f.opening)
 	}
@@ -150,14 +153,14 @@ func TestArmEdgeCachesOpeningEndsWhenThePageCacheWillNotArm(t *testing.T) {
 		return ""
 	}
 	f := newFakeCacheEdge()
-	done := armEdgeCaches(pagesOnly, t.TempDir(), roomyFS, nil, f)
+	done := armEdgeCaches(t.Context(), pagesOnly, t.TempDir(), roomyFS, nil, imageHelper{}, f)
 	f.serve()
 	<-done
 	if fmt.Sprint(f.opening) != "[true false]" || f.publishes != 0 {
 		t.Fatalf("opening state %v, %d publication(s); want set then ended, none published", f.opening, f.publishes)
 	}
 	f = newFakeCacheEdge()
-	done = armEdgeCaches(func(string) string { return "" }, t.TempDir(), roomyFS, nil, f)
+	done = armEdgeCaches(t.Context(), func(string) string { return "" }, t.TempDir(), roomyFS, nil, imageHelper{}, f)
 	f.serve()
 	<-done
 	if len(f.opening) != 0 {
@@ -195,7 +198,7 @@ func TestArmEdgeCachesHandoffAcrossShutdown(t *testing.T) {
 	p := armAssetPolicy(armedAssetEnv, w.reg, w.auth, w.cache, w.servingBuild)
 	gate, entered := make(chan struct{}), make(chan struct{})
 	f := newFakeCacheEdge()
-	done := armEdgeCaches(bothCachesEnv, t.TempDir(), gatedFS{entered: entered, gate: gate, fs: roomyFS}, p, f)
+	done := armEdgeCaches(t.Context(), bothCachesEnv, t.TempDir(), gatedFS{entered: entered, gate: gate, fs: roomyFS}, p, imageHelper{}, f)
 	f.serve()
 	<-entered // the open is under way
 	f.stop()
@@ -216,7 +219,7 @@ func TestArmEdgeCachesHandoffAcrossShutdown(t *testing.T) {
 	f = newFakeCacheEdge()
 	f.onAsset = f.stopInside
 	p = armAssetPolicy(armedAssetEnv, w.reg, w.auth, w.cache, w.servingBuild)
-	done = armEdgeCaches(bothCachesEnv, t.TempDir(), roomyFS, p, f)
+	done = armEdgeCaches(t.Context(), bothCachesEnv, t.TempDir(), roomyFS, p, imageHelper{}, f)
 	f.serve()
 	<-done
 	if f.assets.calls != 1 || p.active() == nil {
@@ -241,6 +244,7 @@ var readyHookOnPath = map[string]string{
 	"armEdgeRules":             "stays before the bind on purpose: the fail-closed edge-rules gate must be armed before any request; one Reload of the local registry, as New's own, timed as \"edge rules\" on the listeners line (EnableEdgeRules, H4); fetches run on goroutines",
 	"armedGroupReaders.Store":  "atomic store",
 	"backhaulShedSource.Store": "atomic store",
+	"boxImageHelper":           "struct literal",
 	"dataDir":                  "environment",
 	"demoEdge.Store":           "atomic store",
 	"drainSocketServed":        "environment",
@@ -415,7 +419,7 @@ func TestArmEdgeCachesOpeningStaysOnAPageIndexError(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newFakeCacheEdge()
-	done := armEdgeCaches(bothCachesEnv, data, roomyFS, p, f)
+	done := armEdgeCaches(t.Context(), bothCachesEnv, data, roomyFS, p, imageHelper{}, f)
 	f.serve()
 	<-done
 	if f.assets.calls != 1 || f.publishes != 0 {

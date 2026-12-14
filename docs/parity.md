@@ -12,10 +12,10 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---:|
 | both | 49 |
 | partial | 10 |
-| gap | 80 |
-| cli-only | 21 |
+| gap | 82 |
+| cli-only | 22 |
 | console-only | 19 |
-| Total | 179 |
+| Total | 182 |
 
 ## account
 
@@ -119,6 +119,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | ratelimit | both | `ratelimit show`<br>`ratelimit set`<br>`ratelimit clear` | `POST /a/{sqid}/apps/{app}/ratelimit`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | reserved | gap | `reserved show`<br>`reserved set`<br>`reserved clear` |  | [wp-settings](#wp-settings) |  |
 | assets | gap | `assets status`<br>`assets purge` |  | [wp-settings](#wp-settings) |  |
+| images-key | gap | `images key` |  | [wp-settings](#wp-settings) | Creates the app's image signing key, finishes a key change that stopped part way, and with --delete removes the keys. |
+| images-rotate-key | gap | `images rotate-key` |  | [wp-settings](#wp-settings) |  |
+| images-url | cli-only | `images url` |  |  | Signs with the key in this machine's environment. |
 
 ## email
 
@@ -336,6 +339,8 @@ Discussion #735.
 - `domains-placements` (domains), CLI has `domains placements`
 - `reserved` (domains), CLI has `reserved show`, `reserved set`, `reserved clear`
 - `assets` (domains), CLI has `assets status`, `assets purge`
+- `images-key` (domains), CLI has `images key`
+- `images-rotate-key` (domains), CLI has `images rotate-key`
 - `geo` (observe), CLI has `geo`
 - `explain` (observe), CLI has `explain`
 - `ledger-read` (data), CLI has `ledger list`, `ledger head`

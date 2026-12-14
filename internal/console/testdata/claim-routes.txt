@@ -23,6 +23,7 @@ route DELETE /api/cli/apps/{account}/{app}/email
 route DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}
 route DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}
 route DELETE /api/cli/apps/{account}/{app}/email/events/push
+route DELETE /api/cli/apps/{account}/{app}/images/key
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}
@@ -313,6 +314,8 @@ route POST /api/cli/apps/{account}/{app}/environments/fork
 route POST /api/cli/apps/{account}/{app}/environments/{name}/adopt
 route POST /api/cli/apps/{account}/{app}/environments/{name}/release
 route POST /api/cli/apps/{account}/{app}/features
+route POST /api/cli/apps/{account}/{app}/images/key
+route POST /api/cli/apps/{account}/{app}/images/rotate-key
 route POST /api/cli/apps/{account}/{app}/instance-token
 route POST /api/cli/apps/{account}/{app}/instances
 route POST /api/cli/apps/{account}/{app}/instances/{host}/channel

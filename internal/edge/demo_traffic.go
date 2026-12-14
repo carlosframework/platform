@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
-	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -272,15 +271,8 @@ func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up ups
 		serveGeoAnswer(policy, r)
 		return
 	}
-	if out.guard != nil {
-		if hit, matched := edgeguard.Check(r.URL.Path, r.URL.RawQuery); matched {
-			if until, from, cooling := out.guard.cooling(r); cooling && burstDecide(refusal, r, until, from, up.viaTunnel || up.route.IsForward()) {
-				return
-			}
-			if guardDecide(refusal, r, hit) {
-				return
-			}
-		}
+	if out.guard != nil && guardServed(refusal, r, up, out.guard, false) {
+		return
 	}
 	if !e.planThrottleAdmit(refusal, r, up) {
 		return
