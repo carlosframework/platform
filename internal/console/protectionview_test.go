@@ -110,6 +110,8 @@ func TestProtectionTabRendersHeadline(t *testing.T) {
 		ptCopy(t, "PT-C11", nil), ptCopy(t, "PT-C12", nil), ptCopy(t, "PT-C13", nil),
 		ptCopy(t, "PT-C14", nil), ptCopy(t, "PT-C15", nil),
 		ptCopy(t, "PT-C16", nil), ptCopy(t, "PT-C17", nil),
+		// Seven days break their labels on a phone, as Analytics does.
+		`class="an-chart an-chart-day an-chart-week"`,
 		protectionGroupName("probe/wordpress"), protectionGroupName("hard/secrets"),
 		"/apps/shop/logs?stream=edge&protection=1&since=",
 	)

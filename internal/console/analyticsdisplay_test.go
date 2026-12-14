@@ -261,7 +261,7 @@ func TestOverviewTrafficCard(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("overview = %d", status)
 	}
-	for _, want := range []string{"Traffic, last 7 days", "Analytics is off for this app. These are the numbers counted while it was on.", "<dd>5</dd>", `class="an-chart an-chart-day"`} {
+	for _, want := range []string{"Traffic, last 7 days", "Analytics is off for this app. These are the numbers counted while it was on.", "<dd>5</dd>", `class="an-chart an-chart-day an-chart-week"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("overview (off, counted) missing %q", want)
 		}

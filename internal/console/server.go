@@ -4253,13 +4253,13 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 		return page{}, nil, false
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
-	p.Title = app
 	p.AppName = app
 	p.LinkedApp = s.linkedAppPage(r.Context(), acct, app)
 	if role == RoleOwner || role == RoleMember {
 		p.HasClaimedSource, _ = s.store.hasClaimedSource(r.Context(), acct.ID, app)
 	}
 	p.ActiveTab = tab
+	p.Title = appDocTitle(p.appLinkLabel(tab), app, acct.Name)
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
 	p.StoredRegion = s.regionFactsFor(r.Context(), acct, app, views[0].routeFleet, true)

@@ -173,7 +173,7 @@ func TestAnalyticsTabOffStateKeepsCountedData(t *testing.T) {
 	c := newBrowser(t)
 	signUp(t, fx, c, "code-onramp-tab-data-browser")
 	_, _, body := get(t, c, fx.u("/apps/titogo/analytics"))
-	for _, want := range []string{onrampOffLead, onrampTurnOn, "<dt>Page views</dt>", "/pricing", `aria-label="Page views per hour"`} {
+	for _, want := range []string{onrampOffLead, onrampTurnOn, "<dt>Page views</dt>", "/pricing", `aria-label="Page views per hour, UTC"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("off with counted data: missing %q", want)
 		}

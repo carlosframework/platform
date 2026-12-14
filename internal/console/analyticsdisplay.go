@@ -32,6 +32,17 @@ type trafficChart struct {
 	Unit string
 }
 
+// Opens reports whether any column links to a day, which is when the chart
+// says so.
+func (c *trafficChart) Opens() bool {
+	for _, col := range c.Cols {
+		if col.Href != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // N is the column count, for the grid template.
 func (c *trafficChart) N() int { return len(c.Cols) }
 
@@ -291,6 +302,26 @@ func sharePct(v, total int64) string {
 		return "<1%"
 	}
 	return strconv.Itoa(int(math.Round(p))) + "%"
+}
+
+// botShareText is the sentence after the bot count (deck analytics.botshare).
+const botShareText = "That is {share} of all page requests."
+
+// botShare says what share of the HTML page requests were bots: page views
+// plus bot requests. "" when none were seen, which "No bots detected." covers.
+// A share that rounds to 0 or 100 is worded so it never claims all or none.
+func botShare(pv, bots int64) string {
+	if bots <= 0 || pv+bots <= 0 {
+		return ""
+	}
+	share := sharePct(bots, pv+bots)
+	if share == "<1%" {
+		share = "under 1%"
+	}
+	if share == "100%" && pv > 0 {
+		share = "over 99%"
+	}
+	return strings.ReplaceAll(botShareText, "{share}", share)
 }
 
 // pageLabel words the overflow row of a pages or events table.

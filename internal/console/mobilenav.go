@@ -3,6 +3,7 @@ package console
 import (
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // The console on a phone (at 800px and narrower) follows Fiesta's console
@@ -80,12 +81,12 @@ func (p page) AppLinks() []navLink {
 	}
 	links := []navLink{
 		{Key: "overview", Label: "Overview", Href: base},
+		{Key: "analytics", Label: "Analytics", Href: base + "/analytics"},
 		{Key: "instances", Label: "Running", Href: base + "/instances"},
 		{Key: "releases", Label: deploymentsCopy.Title, Href: base + "/releases"},
 		{Key: "logs", Label: "Logs", Href: base + "/logs"},
 		{Key: "errors", Label: "Errors", Href: base + "/errors"},
 		{Key: "availability", Label: "Availability", Href: base + "/availability"},
-		{Key: "analytics", Label: "Analytics", Href: base + "/analytics"},
 		{Key: "protection", Label: "Protection", Href: base + "/protection"},
 		{Key: "activity", Label: "Activity", Href: base + "/activity"},
 		{Key: "settings", Label: "Settings", Href: base + "/settings"},
@@ -204,6 +205,20 @@ func (p page) MobileTitle() string {
 	return p.appLinkLabel(p.ActiveTab)
 }
 
+// appTitleFormat is the browser tab title on an app's pages (deck app.title);
+// the layout adds the console's name after it.
+const appTitleFormat = "{section} · {app} · {account}"
+
+// appTitleSep is the separator the format puts after the section, so an
+// empty section can be trimmed without repeating it.
+var appTitleSep = strings.TrimPrefix(appTitleFormat[:strings.Index(appTitleFormat, "{app}")], "{section}")
+
+// appDocTitle fills appTitleFormat. An app's section list has no section,
+// and its title is the app and account.
+func appDocTitle(section, app, account string) string {
+	return strings.TrimPrefix(strings.NewReplacer("{section}", section, "{app}", app, "{account}", account).Replace(appTitleFormat), appTitleSep)
+}
+
 func (p page) appLinkLabel(key string) string {
 	for _, l := range p.AppLinks() {
 		if l.Key == key {
@@ -234,7 +249,7 @@ func (s *Server) handleAppIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
-	p.Title = app
+	p.Title = appDocTitle("", app, acct.Name)
 	p.AppName = app
 	p.LinkedApp = s.linkedAppPage(r.Context(), acct, app)
 	p.ActiveNav = "apps"
@@ -249,8 +264,8 @@ func (s *Server) handleAppSettingsIndex(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
-	p.Title = app
 	p.AppName = app
+	p.Title = appDocTitle(p.appLinkLabel("settings"), app, acct.Name)
 	p.ActiveNav = "apps"
 	p.ActiveTab = "settings"
 	setAppSettingsSection(&p, "")

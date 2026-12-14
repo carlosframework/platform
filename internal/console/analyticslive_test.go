@@ -55,14 +55,19 @@ func TestLinkChartDays(t *testing.T) {
 	now := time.Date(2026, 10, 29, 10, 0, 0, 0, time.UTC)
 	days := []analytics.DaySummary{{Date: "2026-10-28", PV: 3}, {Date: "2026-10-29", PV: 1}}
 	c := buildTrafficChart(range7d, analytics.Summary{Days: days}, now)
-	linkChartDays(c, "/a/shop/apps/site/analytics", now)
+	linkChartDays(c, "/a/shop/apps/site/analytics", "", now)
 	if c.Cols[0].Href != "/a/shop/apps/site/analytics?date=2026-10-28" || c.Cols[1].Href != "/a/shop/apps/site/analytics?range=today" {
 		t.Fatalf("hrefs = %q %q", c.Cols[0].Href, c.Cols[1].Href)
+	}
+	p := buildTrafficChart(range7d, analytics.Summary{Days: days}, now)
+	linkChartDays(p, "/a/shop/apps/site/analytics", showPages, now)
+	if p.Cols[0].Href != "/a/shop/apps/site/analytics?date=2026-10-28&show=pages" || p.Cols[1].Href != "/a/shop/apps/site/analytics?range=today&show=pages" {
+		t.Fatalf("pages hrefs = %q %q", p.Cols[0].Href, p.Cols[1].Href)
 	}
 	var d analytics.DaySummary
 	d.Date, d.Hours[9] = "2026-10-29", 2
 	h := buildTrafficChart(rangeToday, analytics.Summary{Days: []analytics.DaySummary{d}}, now)
-	linkChartDays(h, "/a/shop/apps/site/analytics", now)
+	linkChartDays(h, "/a/shop/apps/site/analytics", "", now)
 	for _, col := range h.Cols {
 		if col.Href != "" {
 			t.Fatalf("an hourly column links to %q", col.Href)
@@ -95,7 +100,7 @@ func TestAnalyticsLiveDoor(t *testing.T) {
 	if res.StatusCode != http.StatusOK || res.Header.Get("X-Carlos-Live") != "1" || res.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("live tab = %d live=%q cache=%q", res.StatusCode, res.Header.Get("X-Carlos-Live"), res.Header.Get("Cache-Control"))
 	}
-	for _, want := range []string{"<dt>Page views</dt>", "<dd>5</dd>", "Updated ", `class="an-chart an-chart-day"`} {
+	for _, want := range []string{"<dt>Page views</dt>", "<dd>5</dd>", "Updated ", `class="an-chart an-chart-day an-chart-week"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("live tab missing %q", want)
 		}
@@ -120,7 +125,7 @@ func TestAnalyticsLiveDoor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if body := readBody(t, res); res.StatusCode != 200 || !strings.Contains(body, `class="an-chart an-chart-day"`) || strings.Contains(body, "Top pages") {
+	if body := readBody(t, res); res.StatusCode != 200 || !strings.Contains(body, `class="an-chart an-chart-day an-chart-week"`) || strings.Contains(body, "Top pages") {
 		t.Errorf("live card = %d, want the card body only", res.StatusCode)
 	}
 

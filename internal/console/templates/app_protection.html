@@ -28,7 +28,7 @@
 <h3 id="pt-days">Day by day</h3>
 {{/* The Analytics chart's markup: a column per day, its bar what was
      caught that day, the blocked part at its foot. */}}
-<figure class="an-chart an-chart-day" style="--an-cols: {{.N}}">
+<figure class="an-chart an-chart-day{{if eq .N 7}} an-chart-week{{end}}" style="--an-cols: {{.N}}">
   <div class="an-plot">
     <div class="an-grid" aria-hidden="true">{{range .Ticks}}<span style="bottom: {{.Pct}}%"><i>{{.Label}}</i></span>{{end}}</div>
     <div class="an-cols" role="group" aria-labelledby="pt-days">

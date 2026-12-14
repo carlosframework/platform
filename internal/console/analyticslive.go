@@ -118,20 +118,25 @@ func dayNeighbours(date string, now time.Time) (prev, next string) {
 
 // linkChartDays makes each column of a daily chart a link to that day on the
 // Analytics tab at base ("/a/<seg>/apps/<app>/analytics"). Today's column
-// opens the today range. An hourly chart has nothing to open.
-func linkChartDays(c *trafficChart, base string, now time.Time) {
+// opens the today range. An hourly chart has nothing to open. With show the
+// pages view, the links keep it, as the period and day links do.
+func linkChartDays(c *trafficChart, base, show string, now time.Time) {
 	if c == nil || c.Unit != "day" {
 		return
 	}
 	today := now.UTC().Format("2006-01-02")
+	keep := ""
+	if show == showPages {
+		keep = "&show=" + showPages
+	}
 	for i := range c.Cols {
 		col := &c.Cols[i]
 		switch {
 		case col.Date == "":
 		case col.Date == today:
-			col.Href = base + "?range=today"
+			col.Href = base + "?range=today" + keep
 		default:
-			col.Href = base + "?date=" + col.Date
+			col.Href = base + "?date=" + col.Date + keep
 		}
 	}
 }
@@ -161,7 +166,7 @@ func newAnalyticsLive(win *analyticsWindow, card bool, app, nav string, q analyt
 	l := &analyticsLive{Win: win, Card: card, AppName: app, Nav: nav, Query: q,
 		Src: base + "/live?" + v.Encode(), Updated: now.UTC().Format("15:04") + " UTC"}
 	if win != nil {
-		linkChartDays(win.Chart, base, now)
+		linkChartDays(win.Chart, base, q.Show, now)
 	}
 	return l
 }

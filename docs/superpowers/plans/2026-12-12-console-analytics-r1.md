@@ -159,7 +159,7 @@ period." and a live refresher appear under the error banner.
     `/analytics/` add one to `touched` and return
     `errors.New("test: analytics read refused")`; everything else passes
     through.
-- Produces (code): `const analyticsReadErr = "The analytics couldn't be read just now. Try again in a moment."` (deck `analytics.error`).
+- Produces (code): `const analyticsReadErr = "Analytics couldn't be read just now. Try again in a moment."` (deck `analytics.error`).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -323,15 +323,37 @@ stacking, like the star and the host link. That CSS lives in a page-local
   methods `func (c appListCopy) AnalyticsFor(app string) string`,
   `StarFor(app string) string`, `UnstarFor(app string) string`, each the
   field with `{app}` replaced.
-- Row markup, appended as the last child of `.app-facts`:
+- Row markup, appended as the last child of `.app-row`, after `.app-facts` and the star:
   `<a class="app-analytics" href="{{$p.Nav}}/apps/{{.App}}/analytics" aria-label="{{$p.AppListCopy.AnalyticsFor .App}}">{{$p.AppListCopy.Analytics}}</a>`.
   The star button's `aria-label` becomes
   `{{if .Starred}}{{$p.AppListCopy.UnstarFor .App}}{{else}}{{$p.AppListCopy.StarFor .App}}{{end}}`.
-- CSS (in the moved block): `.app-facts` grid gains a fourth column,
-  `grid-template-columns: 10.5rem 9rem 13.5rem auto`;
-  `.app-facts .app-analytics { position: relative; z-index: 2; white-space: nowrap; }`;
-  inside the moved `@media (max-width: 800px)` block,
-  `.app-row .app-analytics { display: inline-flex; align-items: center; min-height: 44px; }`.
+- CSS (in the moved block). Desktop: `.app-row` gains a fourth column for
+  the link; `.app-facts` keeps its three;
+  `.app-row > .app-analytics { position: relative; z-index: 2; white-space: nowrap; }`.
+  Phone (Paul, 2026-12-13, from a screenshot): the star sits top-right
+  beside the name, Analytics bottom-right on the versions line, the facts
+  on two even lines under the name. These rules replace what the moved
+  `@media (max-width: 800px)` block says for the same selectors:
+
+  ```css
+  /* Phone balance (Paul, 2026-12-13): star top-right beside the name, Analytics
+     bottom-right on the versions line; facts on two even lines under the name. */
+  @media (max-width: 800px) {
+    .app-row { align-items: start; row-gap: .15rem; padding: .75rem .25rem .75rem 1rem; }
+    .app-row .app-star { align-self: start; margin-top: -.35rem; }
+    .app-row > .app-analytics { position: absolute; right: .25rem; bottom: .55rem; display: inline-flex; align-items: center; min-height: 32px; padding: 0 .75rem; font-size: .85rem; }
+    .app-row .app-facts { grid-column: 1 / -1; }
+    .app-who { align-items: center; }
+    .app-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: .2rem .75rem; padding: .2rem 0 0 3.5rem; font-size: .85rem; line-height: 1.5; }
+    .app-facts .app-health, .app-facts .app-region { display: flex; align-items: center; min-height: 1.5rem; }
+    .app-facts .app-health .chip, .app-facts .app-region { font-size: .85rem; line-height: 1.5; }
+    .app-facts .app-region { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .app-facts .app-observed { grid-column: 1 / -1; flex-wrap: wrap; gap: .3rem .4rem; min-width: 0; padding-right: 5.5rem; }
+    .app-facts .app-observed code { white-space: nowrap; }
+    .app-facts .app-observed code { font-size: .75rem; padding: .1rem .35rem; }
+    .app-facts .chip-canary { font: 500 .75rem/1.4 var(--sans); padding: .05rem .5rem; white-space: nowrap; }
+  }
+  ```
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -368,8 +390,8 @@ stacking, like the star and the host link. That CSS lives in a page-local
   // TestAppListStylesAreShared: the list's CSS is in the shared sheet.
   func TestAppListStylesAreShared(t *testing.T) {
   	// templates/apps.html (os.ReadFile) contains no "<style"
-  	// on the account home: cssBlock(t, body, ".app-facts .app-analytics") contains "z-index: 2"
-  	// cssBlock(t, body, ".app-row .app-analytics") contains "min-height: 44px"
+  	// on the account home: cssBlock(t, body, ".app-row > .app-analytics") contains "z-index: 2"
+  	// the phone block places the link: body contains "position: absolute; right: .25rem; bottom: .55rem"
   }
   ```
 
@@ -417,12 +439,13 @@ hint.
 - Consumes: `newShopFixture`, `seedAppAnalytics`, `analyticsOn` (Task 2).
 - Produces:
   - `func (c *trafficChart) Opens() bool`: any column has a non-empty `Href`.
-  - `const botShareText = "Bots made {share} of page requests."` (deck `analytics.botshare`).
+  - `const botShareText = "That is {share} of all page requests."` (deck `analytics.botshare`).
   - `func botShare(pv, bots int64) string`:
     ```go
     if bots <= 0 || pv+bots <= 0 { return "" } // none seen: "No bots detected." already says so
     share := sharePct(bots, pv+bots)
-    if share == "100%" && pv > 0 { share = ">99%" }
+    if share == "<1%" { share = "under 1%" }
+    if share == "100%" && pv > 0 { share = "over 99%" }
     return strings.ReplaceAll(botShareText, "{share}", share)
     ```
   - `analyticsWindow.BotShare string`, `= botShare(sum.PV, sum.Bots)` after a successful read.
@@ -444,7 +467,7 @@ hint.
   func TestBotShare(t *testing.T) {
   	for _, c := range []struct{ pv, bots int64; share string }{
   		{0, 0, ""}, {5, 0, ""}, {5, 1, "17%"}, {1, 1, "50%"},
-  		{0, 3, "100%"}, {999, 1, "<1%"}, {1, 999, ">99%"},
+  		{0, 3, "100%"}, {999, 1, "under 1%"}, {1, 999, "over 99%"},
   	} {
   		want := ""
   		if c.share != "" { want = strings.ReplaceAll(botShareText, "{share}", c.share) }

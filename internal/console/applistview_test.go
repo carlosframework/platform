@@ -111,6 +111,25 @@ func TestAppListGroupsRenderExpiryAndOwnerControls(t *testing.T) {
 		if !strings.Contains(body, `aria-pressed="true"`) || !strings.Contains(body, `name="csrf" value="test-csrf"`) {
 			t.Fatal("star state or CSRF absent")
 		}
+		// Every row of the Starred, Deployed and Temporary lists links to its
+		// Analytics page; the compact Not deployed list does not.
+		if got := strings.Count(body, `class="app-analytics"`); got != 5 {
+			t.Fatalf("owner=%v: %d analytics links, want 5", owner, got)
+		}
+		if !strings.Contains(body, `href="/a/example/apps/broken/analytics" aria-label="`+c.AnalyticsFor("broken")+`"`) {
+			t.Fatal("a row's analytics link lacks its address or its named label")
+		}
+		if strings.Contains(body, `/apps/draft/analytics"`) {
+			t.Fatal("the Not deployed list links to analytics")
+		}
+		for _, want := range []string{
+			`aria-label="` + c.UnstarFor("tmp-favourite") + `"`,
+			`aria-label="` + c.StarFor("permanent") + `"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("star button lacks %s", want)
+			}
+		}
 	}
 }
 

@@ -250,6 +250,8 @@ type analyticsWindow struct {
 	Countries []shareRow
 	// Restarts is restartNote's sentence, "" when no edge restarted.
 	Restarts string
+	// BotShare is botShare's sentence, "" when no bot was seen.
+	BotShare string
 	// Date is the day a day view shows (Range "day"), with the days either
 	// side that can be opened (dayNeighbours).
 	Date, Prev, Next string
@@ -521,6 +523,7 @@ func (s *Server) readAnalyticsFor(ctx context.Context, sqid, app string, q analy
 	out.Devices = shareRows(sum.Devices, nil)
 	out.Bots = shareRows(sum.BotNames, botLabel)
 	out.Restarts = restartNote(sum.Days, now)
+	out.BotShare = botShare(sum.PV, sum.Bots)
 	return out, nil
 }
 
@@ -576,6 +579,9 @@ func sortedKV(m map[string]int64) []kv {
 	return out
 }
 
+// analyticsReadErr is what the tab says when the day files cannot be read.
+const analyticsReadErr = "Analytics couldn't be read just now. Try again in a moment."
+
 // handleAppAnalytics renders the Analytics tab: the same read the API
 // answers, with the window as a GET param so a view is a URL.
 func (s *Server) handleAppAnalytics(w http.ResponseWriter, r *http.Request) {
@@ -594,7 +600,7 @@ func (s *Server) handleAppAnalytics(w http.ResponseWriter, r *http.Request) {
 	win, err := s.readAnalyticsFor(ctx, acct.Sqid, p.AppName, q, now, nil)
 	if err != nil {
 		log.Printf("console: app analytics %s/%s: %v", acct.Sqid, p.AppName, err)
-		p.AnalyticsErr = "The analytics could not be read just now — try again in a moment."
+		p.AnalyticsErr = analyticsReadErr
 		// A failed read leaves no resolved setting, and the page must not
 		// then say counting is off "from the " with nothing after it. The
 		// defaults are what a nil store resolves to, so ask for them rather
@@ -602,7 +608,13 @@ func (s *Server) handleAppAnalytics(w http.ResponseWriter, r *http.Request) {
 		win.Setting = resolveDefaults(ctx, acct.Sqid, p.AppName)
 	}
 	p.AnalyticsWin = win
-	p.AnalyticsLive = newAnalyticsLive(&p.AnalyticsWin, false, p.AppName, p.Nav, q, now)
+	// A nil window is the live part's "the read failed": the template then
+	// draws the period links alone, with nothing to refresh into the page.
+	live := &p.AnalyticsWin
+	if err != nil {
+		live = nil
+	}
+	p.AnalyticsLive = newAnalyticsLive(live, false, p.AppName, p.Nav, q, now)
 	s.render(w, http.StatusOK, "app_analytics", p)
 }
 

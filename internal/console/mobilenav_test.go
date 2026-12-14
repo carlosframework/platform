@@ -154,10 +154,11 @@ func TestAppIndex(t *testing.T) {
 	}
 	base := navPath("/apps/kass")
 	want := []indexRow{
-		{"overview", base, "Overview"}, {"instances", base + "/instances", "Running"},
+		{"overview", base, "Overview"}, {"analytics", base + "/analytics", "Analytics"},
+		{"instances", base + "/instances", "Running"},
 		{"releases", base + "/releases", deploymentsCopy.Title}, {"logs", base + "/logs", "Logs"},
 		{"errors", base + "/errors", "Errors"}, {"availability", base + "/availability", "Availability"},
-		{"analytics", base + "/analytics", "Analytics"}, {"protection", base + "/protection", "Protection"},
+		{"protection", base + "/protection", "Protection"},
 		{"activity", base + "/activity", "Activity"}, {"settings", base + "/settings/index", "Settings"},
 	}
 	if got := indexRows(t, body); !equalRows(got, want) {

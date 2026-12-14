@@ -37,6 +37,7 @@
   {{end}}
 </section>
 {{end}}
+{{template "overviewtraffic" .}}
 {{template "flow" .}}
 {{with .Overview}}
 <section class="tiles stat-tiles" aria-label="Vital statistics">
@@ -85,7 +86,6 @@
   </a>
 </section>
 {{end}}
-{{template "overviewtraffic" .}}
 {{/* The legacy safety-delay flag: legacy-path-only, exactly as ladder.html
      skips this same block in pipeline mode. A pipelined app's bake story is
      its own per-channel windows (spec §3) — this global on/off line would

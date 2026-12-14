@@ -13,19 +13,19 @@ import (
 
 // The digests are the claim page with no footer, retaken when the page itself,
 // its script or the console chrome's CSS changes (the script tag carries the
-// asset hash; last: the mobile Accounts page's find box). With neither item
-// configured (or both invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-vz/lKqfh6XcnpYL8RcJdjPCsYtCjuSsbQcSJ9te6YlY='"
+// asset hash; last: the Apps rows and the week chart on narrow screens). With
+// neither item configured (or both invalid) the page is these exact bytes.
+const demoClaimFooterBaseStyleHash = "'sha256-04AGnFJpYSTmBDpwMeFucZ0+Jf2D/UNELsd+ZF1ehU4='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "93ac871f7e654b16ab8746b13245814ccf9b21450daff86c354fe01c8aef8a7c",
-	"template-missing": "cf773f49174470649c6dba4c811ea536a8bbeaeafc44ef6744073cbc94a73ce5",
-	"template-error":   "0c1310f78b00e2374c3b006647e1506f890c2711c21173fddf1bb98fad7588b8",
-	"template-claimed": "5acc4eb1c1730a3498aed524b62aade99a71c550bd527604eeec5f33d2cf195d",
-	"template-proof":   "eceea545b72125e30264a3f39a0ad6885e5afbe08bceef7cad0f95e36b1eb79e",
-	"error-page":       "a3e586439cc08213f2584d56c5e88aa1557afd24d0add810062c1835c5cf800b",
-	"get-claim":        "ae9a09fac04d210b86c2b0b32647cf36935e1c288ca87c231d2948c6ba99c2b9",
-	"get-kept":         "a5672389d881125ca0fd6b95d4daecf661047a42421dc311d8cf9c9c363181f7",
+	"template-zero":    "1fff996b934ede4be5320e5934f7ae19028c72289da25c3d2e30c45f3a59cf95",
+	"template-missing": "dd917d6608debfefa211a3dc85c82d5013f7792adb452d240e255d72e121bb23",
+	"template-error":   "e5ce970df047036569fafdb8e6c55e747164758087ffed50d1a03db6661be4a2",
+	"template-claimed": "d950d4cba91b0a5bb4a6954a0911bae8014e5069139606c263bf0bca0edd7688",
+	"template-proof":   "a2c8b0a78ddf8ca97b8fce9bff570742c6b2e414b7460cdd0b63c96f2c8f4ad3",
+	"error-page":       "5b1024f771685499835ba732217bc3ce7c0edb7fcddfa3fca3cc08c0fc912e20",
+	"get-claim":        "d0d78f2e58db0c2f9e334bc477c86b38a76427fa542e1a06eebf211f5f90bd41",
+	"get-kept":         "8a4221694a1d64c8ff7026636a1fa607ce47ceb522d6e23efbbb6fa5b40fa867",
 }
 
 const (

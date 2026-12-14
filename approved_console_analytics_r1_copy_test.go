@@ -1,0 +1,24 @@
+// approved_console_analytics_r1_copy_test.go
+package main
+
+import (
+	"os"
+	"testing"
+)
+
+const consoleAnalyticsR1CopyRecordPath = "docs/superpowers/plans/2026-12-12-console-analytics-r1-copy.json"
+
+// consoleAnalyticsR1CopyIDs is the deck's inventory after Task 1, pinned.
+var consoleAnalyticsR1CopyIDs = []string{
+	"applist.analytics", "applist.analytics.label", "applist.star", "applist.unstar",
+	"app.title", "analytics.chart.day", "analytics.chart.hour", "analytics.chart.hint",
+	"analytics.botshare", "analytics.error",
+}
+
+func TestApprovedConsoleAnalyticsR1Copy(t *testing.T) {
+	raw, err := os.ReadFile(consoleAnalyticsR1CopyRecordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkApprovedCopy(t, raw, ".", consoleAnalyticsR1CopyIDs, nil)
+}

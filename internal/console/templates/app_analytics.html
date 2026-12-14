@@ -166,7 +166,7 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
      edge dropped, days an edge restarted before it flushed. Said once. */}}
 {{define "trafficquality"}}
 <p class="an-quality small">
-  {{if .Sum.Bots}}{{count .Sum.Bots}} bot request{{if ne .Sum.Bots 1}}s are{{else}} is{{end}} not included in page views or visitors.{{else}}No bots detected.{{end}}
+  {{if .Sum.Bots}}{{count .Sum.Bots}} bot request{{if ne .Sum.Bots 1}}s are{{else}} is{{end}} not included in page views or visitors.{{with .BotShare}} {{.}}{{end}}{{else}}No bots detected.{{end}}
   {{if .Sum.Dropped.Flush}} Some counts could not be saved and are missing.{{end}}
   {{with .Restarts}} {{.}}{{end}}
 </p>
@@ -177,11 +177,11 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
      reading; the visible tooltip says it in lines. Without the script every
      column is still a focusable button with its reading. */}}
 {{define "trafficchart"}}
-<figure class="an-chart an-chart-{{.Unit}}" style="--an-cols: {{.N}}">
-  <figcaption class="visually-hidden">Page views per {{.Unit}}, UTC</figcaption>
+<figure class="an-chart an-chart-{{.Unit}}{{if eq .N 7}} an-chart-week{{end}}" style="--an-cols: {{.N}}">
+  <figcaption><h3 class="an-chart-head">{{if eq .Unit "day"}}Page views by day{{else}}Page views by hour{{end}}</h3>{{if .Opens}}<p class="small an-chart-hint">Select a day to see its hours.</p>{{end}}</figcaption>
   <div class="an-plot">
     <div class="an-grid" aria-hidden="true">{{range .Ticks}}<span style="bottom: {{.Pct}}%"><i>{{.Label}}</i></span>{{end}}</div>
-    <div class="an-cols" role="group" aria-label="Page views per {{.Unit}}">
+    <div class="an-cols" role="group" aria-label="Page views per {{.Unit}}, UTC">
       {{range .Cols}}{{if .Future}}<span class="an-col an-future" aria-hidden="true"></span>{{else if .Href}}<a class="an-col{{if .Partial}} an-partial{{end}}{{if .Gap}} an-gap{{end}}{{if .Edge}} an-edge-{{.Edge}}{{end}}" href="{{.Href}}" aria-label="{{.Label}}">{{template "chartbar" .}}</a>{{else}}<button type="button" class="an-col{{if .Partial}} an-partial{{end}}{{if .Gap}} an-gap{{end}}{{if .Edge}} an-edge-{{.Edge}}{{end}}" aria-label="{{.Label}}">{{template "chartbar" .}}</button>{{end}}{{end}}
     </div>
   </div>

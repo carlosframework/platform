@@ -1,9 +1,8 @@
 {
-  "status": "draft, awaiting copy review (plan 2026-12-12-console-analytics-r1.md, Task 1)",
-  "approved_by": "",
-  "approved_on": "",
-  "source": "",
-  "note": "File is repo-root relative and is where the plan's tasks put each string. Placeholders in braces are filled in by code. On approval, replace each text with Paul's text verbatim, fill approved_by, approved_on and source, and delete status.",
+  "approved_by": "Paul",
+  "approved_on": "2026-12-13",
+  "source": "copy review ygv6hxjuy5kum3wdloqtlfheuy (generation 2), approved unedited",
+  "note": "File is repo-root relative and is where the plan's tasks put each string. Placeholders in braces are filled in by code.",
   "entries": [
     {
       "id": "applist.analytics",
@@ -80,7 +79,7 @@
     {
       "id": "analytics.botshare",
       "file": "internal/console/analyticsdisplay.go",
-      "text": "Bots made {share} of page requests.",
+      "text": "That is {share} of all page requests.",
       "section": "Analytics page",
       "label": "Bot share line",
       "context": "A sentence in the small note under the chart, right after the existing one that says how many bot requests were left out of page views. {share} is a percentage such as 17%, <1% or >99%. It is bots out of all requests for HTML pages in the selected period (page views plus bot requests). Images, scripts, API calls and other responses are not counted at all, so it must not read as a share of all traffic. Shown only when at least one bot was seen; with none, the note already says No bots detected.",
@@ -89,7 +88,7 @@
     {
       "id": "analytics.error",
       "file": "internal/console/analyticsview.go",
-      "text": "The analytics couldn't be read just now. Try again in a moment.",
+      "text": "Analytics couldn't be read just now. Try again in a moment.",
       "section": "Analytics page",
       "label": "Error when the numbers cannot be read",
       "context": "A banner at the top of the Analytics page when the console could not read the counts. From this release it stands alone: the page shows the period links and this banner, and no numbers, chart or No page views text, so a failed read never looks like a quiet day.",
