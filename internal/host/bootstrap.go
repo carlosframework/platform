@@ -157,7 +157,24 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// And one in the host's /dev/shm, which an isolated instance must NOT
 	// see: its own /dev/shm is a private tmpfs (#126). Without a file
 	// here, an empty listing inside the probe would prove nothing.
-	"f /dev/shm/carlos-probe 0644 root root - probe\n"
+	"f /dev/shm/carlos-probe 0644 root root - probe\n" +
+	// Rootfs images are read through the page cache (discussion #1965).
+	// systemd sets RootImage='s loop device up with direct I/O unless PID
+	// 1's own environment says otherwise, and every start gets a new loop
+	// device, so each one read its image from the disk again: a Rails boot
+	// in carlos run took 62 s on a gp3 volume, and 21 s with this. The
+	// executor that makes the loop device inherits PID 1's environment; a
+	// unit's Environment= does not reach it. A daemon-reload applies the
+	// file, and it changes only the mounts made after that.
+	//
+	// A tmpfiles line and not a file of its own in the staged etc/ tree,
+	// because the build already on the box runs an apply: it runs the new
+	// build's tmpfiles.d/carlos.conf just before its daemon-reload, and
+	// would not copy a file it has no name for until the update after.
+	"d /etc/systemd/system.conf.d 0755 root root -\n" +
+	`f+ /etc/systemd/system.conf.d/50-carlos-loop.conf 0644 root root - ` +
+	`# Written by carlos (tmpfiles.d/carlos.conf). Do not edit by hand.` +
+	`\n[Manager]\nManagerEnvironment=SYSTEMD_LOOP_DIRECT_IO=0\n` + "\n"
 
 // sysusersConf is etc/sysusers.d/carlos.conf. The mailer's and the
 // pusher's users come first: tmpfiles' /etc/carlos-mailer and
