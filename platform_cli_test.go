@@ -186,7 +186,7 @@ func TestPlatformCustomersListTable(t *testing.T) {
 ACCOUNT  NAME     REF   PLAN      CLAIMED  USAGE
 bdf      shop     4812  free      no       ok
 bdg      bakery   4813  personal  no       near: object storage
-bdh      florist  -     free      no       over: apps and instances
+bdh      florist  -     free      no       over: apps
 `
 	if got != want {
 		t.Errorf("list:\n%s\nwant the Task 1 mock:\n%s", got, want)
@@ -269,16 +269,16 @@ func TestPlatformCustomersShowHeadings(t *testing.T) {
   claimed  no
   created  19 November 2026
 usage
-  object storage      8.2 GB of 10 GB  near the limit
-  apps and instances  2 of 10
+  object storage  8.2 GB of 10 GB  near the limit
+  apps            2 of 10
 `},
 		{"bdh", `florist (bdh) is over a limit
   plan     free
   claimed  no
   created  19 November 2026
 usage
-  apps and instances  3 of 2          over, grace until 30 September 2026
-  object storage      120 MB of 1 GB
+  apps            3 of 2          over, grace until 30 September 2026
+  object storage  120 MB of 1 GB
 `},
 		{"bdf", `shop (bdf) is within its limits
   plan     free
@@ -286,8 +286,8 @@ usage
   claimed  no
   created  19 November 2026
 usage
-  apps and instances  1 of 2
-  object storage      40 MB of 1 GB
+  apps            1 of 2
+  object storage  40 MB of 1 GB
 `},
 	} {
 		got := pc.mustRun(t, runPlatformCustomersShowWithSession, "--platform", "bcd", "--customer", tc.customer)

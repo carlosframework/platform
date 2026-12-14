@@ -190,38 +190,72 @@ func lapseOrder(things []lapseThing) []lapseThing {
 	return out
 }
 
+// lapseApps is things as placesUsed counts them. An instance stands for its
+// app too.
+func lapseApps(things []lapseThing) appHosts {
+	apps := appHosts{}
+	for _, x := range things {
+		apps.add(x.App)
+		if x.Kind == lapseInstance {
+			apps.add(x.App, x.Ref)
+		}
+	}
+	return apps
+}
+
 // chooseOff is the running things beyond limit: walking lapseOrder, a thing
-// stays while the staying count plus its cost fits, where an instance whose
-// app is not yet staying costs 2 (keeping an instance keeps its app). The
-// rest are off, newest first in effect; an off app takes its instances
-// with it. At or under the limit, or with no limit, nothing is off.
+// stays while what stays, counted as the cap counts (placesUsed), still
+// fits. Keeping an instance keeps its app, and an app's first instance
+// comes with it. The rest are off, newest first in effect; an off app takes
+// its instances with it. At or under the limit, or with no limit, nothing
+// is off.
+//
+// The first walk is the one from before #1936, an app and its instance
+// taking a place each; the others fill what is left as the cap counts, the
+// owner's choice first. So whatever the old count left on stays on: a lapse
+// past its grace turns things off with no further warning. One walk would
+// differ only for an instance sorted ahead of its app (an adopted app, or
+// an instance kept without it).
 func chooseOff(things []lapseThing, limit int) []lapseThing {
-	if limit <= 0 || len(things) <= limit {
+	if limit <= 0 || placesUsed(lapseApps(things)) <= limit {
 		return nil
 	}
-	appStays := map[string]bool{}
+	ordered := lapseOrder(things)
+	staying := appHosts{}
 	stays := map[string]bool{}
-	n := 0
-	for _, x := range lapseOrder(things) {
-		key := x.Kind + "\x00" + x.Ref
-		if x.Kind == lapseApp && appStays[x.App] {
-			stays[key] = true
-			continue
+	places, each := 0, 0 // what stays: as the cap counts, and a place each
+	walk := func(keptOnly, aPlaceEach bool) {
+		for _, x := range ordered {
+			if stays[lapseKey(x.Kind, x.Ref)] || (keptOnly && !x.Keep) {
+				continue
+			}
+			hosts, appStays := staying[x.App]
+			cost, eachCost := 1, 1
+			if appStays && (x.Kind == lapseApp || len(hosts) == 0) {
+				cost = 0
+			}
+			if x.Kind == lapseInstance && !appStays {
+				eachCost = 2
+			} else if x.Kind == lapseApp && appStays {
+				eachCost = 0
+			}
+			if places+cost > limit || (aPlaceEach && each+eachCost > limit) {
+				continue
+			}
+			places, each = places+cost, each+eachCost
+			stays[lapseKey(x.Kind, x.Ref)] = true
+			staying.add(x.App)
+			if x.Kind == lapseInstance {
+				staying.add(x.App, x.Ref)
+			}
 		}
-		cost := 1
-		if x.Kind == lapseInstance && !appStays[x.App] {
-			cost++
-		}
-		if n+cost > limit {
-			continue
-		}
-		n += cost
-		stays[key] = true
-		appStays[x.App] = true
 	}
+	walk(false, true)
+	walk(true, false)
+	walk(false, false)
 	var off []lapseThing
-	for _, x := range lapseOrder(things) {
-		if !stays[x.Kind+"\x00"+x.Ref] {
+	for _, x := range ordered {
+		if !stays[lapseKey(x.Kind, x.Ref)] {
 			off = append(off, x)
 		}
 	}

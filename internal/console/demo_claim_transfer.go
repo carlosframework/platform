@@ -654,7 +654,7 @@ func (s *Server) commitDemoClaim(ctx context.Context, op claimOp) error {
 	if acct == nil || acct.Sqid != op.Target.Sqid {
 		return ErrDemoToken
 	}
-	if err = s.checkRunningThings(ctx, acct, 0); err != nil {
+	if err = s.checkRunningThings(ctx, acct, addsNothing); err != nil {
 		return err
 	}
 	life, err := s.store.AppLife(d.AccountID, d.App)

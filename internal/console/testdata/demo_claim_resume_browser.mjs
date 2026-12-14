@@ -114,7 +114,7 @@ try {
   assert.equal(await evaluate('document.querySelectorAll("#claim input[type=radio]").length'),0);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'),'Keep in shop');
   assert.equal(await evaluate('document.querySelector(".claim-single").innerText.includes("Has room")'),true);
-  assert.equal(await evaluate('document.querySelector(".claim-single").innerText.includes("apps and instances")'),false);
+  assert.equal(await evaluate('/\\d+ of \\d+ apps/.test(document.querySelector(".claim-single").innerText)'),false);
   await capture('one');
   await navigate(single.target+'/demo/claim?long=1');
   await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 2');
@@ -131,7 +131,7 @@ try {
   const capacityCards = await evaluate('Array.from(document.querySelectorAll(".claim-card"), card => ({text:card.innerText,disabled:card.querySelector("input").disabled}))');
   assert(capacityCards.every(card=>card.disabled));
   assert(capacityCards.some(card=>card.text.includes('Full') && card.text.includes('3 of 3 running')));
-  assert(capacityCards.some(card=>card.text.includes('No room') && card.text.includes('2 of 3 running') && card.text.includes('Needs room for an app and its instance.')));
+  assert(capacityCards.some(card=>card.text.includes('Full') && card.text.includes('4 of 3 running')));
   await capture('capacity');
   // The thirty-account picker: one line per account, no sentinel, no meter,
   // the accounts that can take it first, and a search box that filters.

@@ -1,6 +1,6 @@
 # Plans
 
-A deployment can give each account a plan. A plan sets limits: how many apps and instances an account runs, how soon its apps sleep, how much disk, storage, email and bandwidth it gets, and whether it can use custom domains or its own boxes. Packs raise some of those limits.
+A deployment can give each account a plan. A plan sets limits: how many apps an account runs, how soon they sleep, how much disk, storage, email and bandwidth it gets, and whether it can use custom domains or its own boxes. Packs raise some of those limits.
 
 Plans are off unless you turn them on. A deployment with no plan catalog has no limits, which is how every deployment has run until now.
 
@@ -32,7 +32,9 @@ The console reads the file when it starts. If the file is missing or wrong, the 
 }
 ```
 
-Every account without a plan of its own is on `default_plan`. Packs may only raise counts and sizes: apps and instances, disk, storage, email, bandwidth and media minutes. A ceiling is the most any plan with packs can reach.
+Every account without a plan of its own is on `default_plan`. Packs may only raise counts and sizes: apps, disk, storage, email, bandwidth and media minutes. A ceiling is the most any plan with packs can reach.
+
+An app and its first instance count as one app. Each extra instance counts as one more, so an app with three instances counts as three. A temporary app counts like any other. Workers have their own limit for each app.
 
 Set `pdf_renders_month` in a plan's limits to give your account a monthly PDF allowance shared by its apps. A value of 0 means no monthly limit. The PDF service's fair-use limits still apply.
 
@@ -78,7 +80,7 @@ A plan can cap how far an account may raise an instance's rate limits, with `rat
 
 Once an hour the console compares each account's usage with its limits, for seven caps:
 
-- apps and instances running;
+- apps running;
 - object storage;
 - emails sent today;
 - bandwidth this month;
@@ -91,7 +93,7 @@ The figures come from what the console already records: its own app list, the mo
 At 80% of a limit, the account's owners get an email, and a banner appears on every account page. A `carlos` command run against the account prints a line starting `warning:`, from a CLI new enough to print it.
 
 Going over the limit starts a grace period:
-- 7 days for apps and instances, and for storage;
+- 7 days for apps, and for storage;
 - the rest of the UTC day for email;
 - the rest of the UTC month for bandwidth, awake hours, PDFs and media minutes.
 
@@ -124,7 +126,7 @@ Editing the catalog so a plan gets smaller does not start a lapse either. Change
 
 Each fall starts 7 days of grace, with the same notice rule as above: nothing is turned off until grace has ended and an owner received notice at least 3 days earlier. During grace everything keeps working. After it, these are turned off:
 
-- apps and instances beyond the plan's count, newest first, unless an owner chose which stay. Turning an app off turns off all its instances and workers;
+- apps and extra instances beyond the plan's count, newest first, unless an owner chose which stay. Turning an app off turns off all its instances and workers;
 - workers beyond the per-app count, newest first within each app;
 - every custom domain, on a plan without custom domains. The platform address of an instance that is still covered keeps working.
 

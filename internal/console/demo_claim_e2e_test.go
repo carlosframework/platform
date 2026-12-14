@@ -397,7 +397,7 @@ func TestDemoClaimFailureKeepsDemo(t *testing.T) {
 				a := claimAccount(t, s, 501, f.Person, RoleOwner)
 				if failure == "cap" {
 					s.cfg.PlanCatalog = examplePlanCatalog(t)
-					for _, name := range []string{"one", "two"} {
+					for _, name := range []string{"one", "two", "three"} {
 						if _, err = s.store.CreateAppIn(a.ID, name, f.Person, time.Now()); err != nil {
 							t.Fatal(err)
 						}

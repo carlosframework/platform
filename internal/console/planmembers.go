@@ -101,7 +101,7 @@ func (s *Server) checkMemberCap(acct *Account, adding int) error {
 		return err
 	}
 	if n+adding > p.MaxMembers {
-		return &planCapError{capMessage("cli.cap.members", p.MaxMembers), capMessage("browser.cap.members", p.MaxMembers)}
+		return &planCapError{msg: capMessage("cli.cap.members", p.MaxMembers), browser: capMessage("browser.cap.members", p.MaxMembers)}
 	}
 	return nil
 }

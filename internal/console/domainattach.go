@@ -268,7 +268,7 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 	// Plans 3a: a first route starts a running thing, so it meets the cap,
 	// above heldElsewhere per the ordering rule.
 	defer s.planLock(acct)()
-	if err := s.checkRunningThings(ctx, acct, 1); err != nil {
+	if err := s.checkRunningThings(ctx, acct, addsInstance(app, host)); err != nil {
 		if isPlanCap(err) {
 			return attachResult{}, &doorRefusal{Status: http.StatusConflict, Msg: err.Error()}
 		}

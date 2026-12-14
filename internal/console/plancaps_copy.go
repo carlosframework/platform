@@ -6,12 +6,12 @@ package console
 
 // capCopy holds the creation-cap refusals by copy-review id.
 var capCopy = map[string]string{
-	"browser.cap.running_things": "This account is running %d apps and instances, the most its plan allows. Delete one to make room, or move to a plan that allows more.",
-	"browser.cap.restore":        "Restoring %s would take this account past the %d apps and instances its plan allows. Delete one first, or move to a plan that allows more.",
+	"browser.cap.running_things": "This account has %d apps, the most its plan allows. An extra instance of an app counts as another app. Delete one to make room, or move to a plan that allows more.",
+	"browser.cap.restore":        "Restoring %s would take this account past the %d apps its plan allows. Delete one first, or move to a plan that allows more.",
 	"browser.cap.free_account":   "You already own a free account, and each person can own one. Upgrade that account to create another, or ask an operator.",
 	"browser.cap.custom_domain":  "Custom domains need a paid plan. On this plan the app keeps its platform address.",
-	"cli.cap.running_things":     "this account is running %d apps and instances, the most its plan allows. delete one to make room, or move to a plan that allows more",
-	"cli.cap.restore":            "restoring %s would take this account past the %d apps and instances its plan allows. delete one first, or move to a plan that allows more",
+	"cli.cap.running_things":     "this account has %d apps, the most its plan allows. an extra instance of an app counts as another app. delete one to make room, or move to a plan that allows more",
+	"cli.cap.restore":            "restoring %s would take this account past the %d apps its plan allows. delete one first, or move to a plan that allows more",
 	"cli.cap.sidecars":           "%s already has %d workers, the most its plan allows. remove one first, or move to a plan that allows more",
 	"cli.cap.free_account":       "you already own a free account, and each person can own one. upgrade that account to create another, or ask an operator",
 	"cli.cap.fleets":             "this account's plan does not include its own boxes (fleets). move to a plan that does to add one",
@@ -45,7 +45,7 @@ var planNoticeCopy = map[string]string{
 	"banner.pdf_over":      "This account is over its PDF allowance: %s. At twice the allowance, new PDFs are refused until %s. Move to a larger plan for more.",
 	"cli.media_over":       "this account is over its media allowance: %s. at twice the allowance, new conversions are refused until %s. buy a media pack or move to a larger plan for more",  // the media conversion copy deck, approved 2026-11-17
 	"banner.media_over":    "This account is over its media allowance: %s. At twice the allowance, new conversions are refused until %s. Buy a media pack or move to a larger plan for more.", // the media conversion copy deck, approved 2026-11-17
-	"usage.running_things": "%d of %d apps and instances",
+	"usage.running_things": "%d of %d apps",
 	"usage.storage":        "%s of %s object storage",
 	"usage.email":          "%d of %d emails today",
 	"usage.pdf":            "%d of %d PDFs this month",
@@ -84,7 +84,7 @@ var planNoticeCopy = map[string]string{
 	// plans 4d strings below and planKeepCopy.
 	"audit.turned_off":            "plan: %s turned off because %s",
 	"audit.turned_on":             "plan: %s turned back on",
-	"audit.reason.running_things": "the plan covers %d apps and instances",
+	"audit.reason.running_things": "the plan covers %d apps",
 	"audit.reason.sidecars":       "the plan covers %d workers per app",
 	"audit.reason.custom_domains": "the plan does not include custom domains",
 	// Plans 4d: a lapse in grace, and what it turned off.
@@ -114,7 +114,7 @@ var planNoticeCopy = map[string]string{
 // (Luna, docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4D1.md).
 var planKeepCopy = map[string]string{
 	"keep.title":    "Choose what stays",
-	"keep.intro":    "This account's plan covers %d apps and instances, with a per-app limit of %d workers. Choose what stays. Anything else is turned off. For apps, instances and workers, the newest go first. Custom domains are all turned off when the plan does not include them. Settings and data are kept either way.",
+	"keep.intro":    "This account's plan covers %d apps, with a per-app limit of %d workers. An app comes with its first instance, and each extra instance counts as another app. Choose what stays. Anything else is turned off. For apps, instances and workers, the newest go first. Custom domains are all turned off when the plan does not include them. Settings and data are kept either way.",
 	"keep.save":     "Save",
 	"keep.too_many": "You chose %d, but the plan covers %d. Choose fewer and save again.",
 	"keep.stale":    "Something you chose is no longer there. Look at the list again and save.",

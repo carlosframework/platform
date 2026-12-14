@@ -426,12 +426,13 @@ func perfSeedLapsed(t *testing.T, fx *consoleFixture, seeds *perfSeeds) {
 	lapseApp_(t, fx, acct, "shop", base.Add(-100*time.Hour))
 	lapseInstanceRec(t, fx, acct, "shop", "shop-1.example.com", base.Add(-99*time.Hour))
 	lapseApp_(t, fx, acct, "blog", base.Add(-98*time.Hour))
-	lapseInstanceRec(t, fx, acct, "blog", "blog-1.example.com", base.Add(-97*time.Hour))
-	lapseInstanceRec(t, fx, acct, "shop", "shop-2.example.com", base.Add(-96*time.Hour))
+	lapseInstanceRec(t, fx, acct, "blog", "blog-1.example.com", base.Add(-97*time.Hour-time.Minute))
+	lapseInstanceRec(t, fx, acct, "shop", "shop-2.example.com", base.Add(-97*time.Hour))
+	lapseInstanceRec(t, fx, acct, "shop", "shop-3.example.com", base.Add(-96*time.Hour))
 	applyPlan(t, fx, acct, "personal", nil, nil, base.Add(-time.Hour))
 	applyPlan(t, fx, acct, "free", nil, nil, base)
 	fx.srv.planGracePass(context.Background(), time.Now())
-	if got, want := disabledOf(t, fx, acct), []string{"blog-1.example.com", "shop-2.example.com"}; !slices.Equal(got, want) {
+	if got, want := disabledOf(t, fx, acct), []string{"shop-3.example.com"}; !slices.Equal(got, want) {
 		t.Fatalf("perf fixture: the lapsed account's disabled = %v, want %v", got, want)
 	}
 	seeds.lapsed = acct.Sqid

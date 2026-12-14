@@ -23,7 +23,7 @@ const (
 	cliPlanCopySourcePlatform  = "set by its platform account: %s"
 	cliPlanCopyUnpublished     = "the boxes do not have this change yet. it is retried every minute"
 	cliPlanCopyLimitsHeading   = "limits"
-	cliPlanCopyLimitRunning    = "apps and instances"
+	cliPlanCopyLimitRunning    = "apps"
 	cliPlanCopyLimitSidecars   = "workers per app"
 	cliPlanCopyLimitIdle       = "sleeps after"
 	cliPlanCopyLimitMemory     = "memory per app"

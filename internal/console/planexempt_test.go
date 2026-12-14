@@ -144,7 +144,7 @@ func TestPlanExemptHasNoLimitsOrCaps(t *testing.T) {
 	}
 	ctx := context.Background()
 	for name, err := range map[string]error{
-		"running things": fx.srv.checkRunningThings(ctx, ops, 1),
+		"running things": fx.srv.checkRunningThings(ctx, ops, addsApp("another")),
 		"restore":        fx.srv.checkRestore(ctx, ops, "appa"),
 		"sidecars":       fx.srv.checkSidecars(ctx, ops, "appa"),
 		"fleets":         fx.srv.checkFleets(ops),

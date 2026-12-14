@@ -113,7 +113,7 @@ func TestDemoClaimFreshSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count, err := s.runningThings(t.Context(), acct); err != nil || count != 2 {
+	if count, err := s.runningThings(t.Context(), acct); err != nil || count != 1 {
 		t.Fatalf("count after reserved record: %d %v", count, err)
 	}
 	if rec.Host != op.Target.Host || rec.Demo != nil || rec.DemoClaim != nil || rec.Region != op.Target.Region || rec.Seed.ClaimID != op.ID {

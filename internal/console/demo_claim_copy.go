@@ -121,10 +121,6 @@ const (
 	demoClaimHasRoom = "Has room"
 	// CLAIM-ROOM-FULL: status chip; current use is at or above the catalog cap.
 	demoClaimFull = "Full"
-	// CLAIM-ROOM-INSUFFICIENT: status chip; one slot remains, but the claim needs two.
-	demoClaimNoRoom = "No room"
-	// CLAIM-ROOM-INSUFFICIENT-NOTE: muted line under a no-room row.
-	demoClaimNoRoomNote = "Needs room for an app and its instance."
 	// CLAIM-ROLE-DENIED: status chip; membership cannot create apps.
 	demoClaimRoleDenied = "View only"
 	// CLAIM-ROLE-DENIED-NOTE: muted line under a view-only row.

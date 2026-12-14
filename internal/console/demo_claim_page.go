@@ -801,8 +801,6 @@ func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool
 		// The plan does not matter to someone who cannot add apps.
 		c.Plan = ""
 		c.Status, c.StatusClass, c.Note = c.Reason, "chip-env", demoClaimRoleDeniedNote
-	case c.Reason == demoClaimNoRoom:
-		c.Status, c.StatusClass, c.Note = c.Reason, "chip-stale", demoClaimNoRoomNote
 	case c.Reason != "":
 		c.Status, c.StatusClass = c.Reason, "chip-stale"
 	case c.Room != "":
@@ -838,12 +836,10 @@ func (s *Server) demoClaimAccountCount(ctx context.Context, a Account, count boo
 		return c
 	}
 	c.Used, c.Limit = n, limits.RunningThings
-	switch {
-	case n >= limits.RunningThings:
+	// A claim brings one app and its instance: one place (placesUsed).
+	if n >= limits.RunningThings {
 		c.Reason = demoClaimFull
-	case n+2 > limits.RunningThings:
-		c.Reason = demoClaimNoRoom
-	default:
+	} else {
 		c.Room = demoClaimHasRoom
 	}
 	return c

@@ -1908,7 +1908,7 @@ func TestMintPlatformHostOnAnOlderConsole(t *testing.T) {
 // deployment has no platform host": the deploy must stop on the cap's own
 // sentence, not fall back to the no-static-host refusal (Fable r1 on Task 12).
 func TestMintPlatformHostCapRefusalIsNotUnavailable(t *testing.T) {
-	const capMsg = "this account has 3 apps and instances running, the most its plan allows"
+	const capMsg = "this account has 3 apps, the most its plan allows"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/instances-manifest"):

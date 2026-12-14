@@ -174,7 +174,7 @@ func (s *Server) handleAPICreateTemporaryApp(w http.ResponseWriter, r *http.Requ
 	}
 	// A temporary app is a running thing too (plans 3a); the account lock is
 	// already held.
-	if err := s.checkRunningThings(r.Context(), acct, 1); err != nil {
+	if err := s.checkRunningThings(r.Context(), acct, addsApp(name)); err != nil {
 		if isPlanCap(err) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
 			return
