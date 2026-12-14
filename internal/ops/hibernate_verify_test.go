@@ -729,7 +729,7 @@ func TestVerifyHibernatingBindsIdentity(t *testing.T) {
 		Result: dbverify.ResultPassed, Identity: fx.identity("shop.example.com"), Prefix: fx.prefix("shop.example.com"),
 		BracketOpenedAt: opened, VerifiedAt: opened.Add(3 * time.Minute),
 		TXID: plan.TXID, WrittenAt: plan.At, RestoredBytes: plan.RestoredBytes,
-		Freshness: dbverify.FreshnessUnknown,
+		Freshness: dbverify.FreshnessUnknown, ImageCheck: imagePlacement,
 	}
 	v.Detail = ""
 	if v != want {
@@ -2171,9 +2171,9 @@ func TestHibernateVerifySeparatesFreshnessFromRestore(t *testing.T) {
 				}
 			}
 			want := map[freshness]string{
-				freshnessUnknown:   "0 of 2 replicas not behind, 2 restored with unknown freshness",
-				freshnessNotBehind: "1 of 2 replicas not behind, 1 restored with unknown freshness",
-				freshnessStale:     "0 of 2 replicas not behind, 1 restored with unknown freshness",
+				freshnessUnknown:   "0 matched, 0 differed, 0 not behind by counter, 2 restored with unknown freshness",
+				freshnessNotBehind: "0 matched, 0 differed, 1 not behind by counter, 1 restored with unknown freshness",
+				freshnessStale:     "0 matched, 0 differed, 0 not behind by counter, 1 restored with unknown freshness",
 			}
 			if !strings.Contains(out, want[fresh]) || !strings.Contains(out, "UNKNOWN    "+other) {
 				t.Errorf("missing unknown row or count: %s", out)

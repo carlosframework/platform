@@ -43,6 +43,7 @@ type drillRecord struct {
 	// stamp is the record object's stamp from the same read (ETag, and
 	// on the versioned deployment bucket its version id and time).
 	stamp release.ObjectStamp
+	fixed bool
 }
 
 // drillIdentity is what the bracket captures at its open and confirms at
@@ -59,6 +60,7 @@ type drillIdentity struct {
 	dbreads.Identity
 	lastMove string
 	record   release.ObjectStamp
+	fixed    bool
 }
 
 // moveStamp is the record's latest closed move, every field of it ("" when
@@ -96,7 +98,7 @@ func captureDrillIdentity(ctx context.Context, s release.Store, region string, r
 		return drillIdentity{}, "", "", fmt.Errorf("the record's identity: %w", err)
 	}
 	id = drillIdentity{Identity: dbreads.Identity{Account: rec.account, App: rec.app, Host: rec.host, Region: region, Incarnation: inc},
-		lastMove: rec.lastMove, record: rec.stamp}
+		lastMove: rec.lastMove, record: rec.stamp, fixed: rec.fixed}
 	if rec.moving {
 		return id, dbreads.CodeMoving, "", nil
 	}
@@ -121,7 +123,7 @@ func confirmDrillIdentity(ctx context.Context, s release.Store, rt HibernatingRo
 		return dbreads.CodeRecordChanged, nil
 	case code == dbreads.CodeMoving, got.lastMove != want.lastMove:
 		return dbreads.CodeMoving, nil
-	case !got.record.Same(want.record):
+	case got.fixed != want.fixed || !got.record.Same(want.record):
 		return dbreads.CodeRecordChanged, nil
 	}
 	return "", nil
@@ -139,6 +141,9 @@ func readDrillRecord(ctx context.Context, s release.Store, rt HibernatingRoute) 
 			return drillRecord{}, "", err
 		}
 		return drillRecord{account: rec.Account, app: rec.App, host: rec.Host, region: rec.Region,
+			fixed: rec.Host == rt.Host && rec.Account == rt.Account && rec.App == rt.App && rec.DerivesPaths() && rec.HibernateOrDefault() &&
+				!rec.HA && rec.Role == "" && rec.Pool == "" && rec.FleetBox == "" && !rec.FleetBoxMoved && rec.DemoClaim == nil &&
+				rec.IncarnationMigrating == "" && rec.Incarnation == rt.image.incarnation && rec.MoveSeq == rt.image.move,
 			created: rec.CreatedAt, moving: rec.Move != nil, lastMove: moveStamp(rec.LastMove), stamp: st}, "", nil
 	}
 	name, ok := sidecarName(rt.Host)

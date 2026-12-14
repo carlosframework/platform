@@ -181,6 +181,11 @@ type Verdict struct {
 	RestoredBytes int64     `json:"restored_bytes,omitempty"`
 	// Freshness is stale, unknown or not_stale.
 	Freshness string `json:"freshness,omitempty"`
+	// ImageCheck records the sleeping comparison or the reason it was
+	// inconclusive. Only stable differences carry a cross-run binding.
+	ImageCheck    string    `json:"image_check,omitempty"`
+	ImageMismatch string    `json:"image_mismatch,omitempty"`
+	MismatchSince time.Time `json:"mismatch_since,omitzero"`
 	// Detail is free text for an operator reading the record: the error a
 	// failure or an unverified verdict came from. Not copy; Reason is
 	// what readers key on.
