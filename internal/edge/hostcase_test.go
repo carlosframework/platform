@@ -90,8 +90,9 @@ func TestLowerRequestHost(t *testing.T) {
 	if got := lowerRequestHost("KEY.EXAMPLE.:443"); got != "key.example.:443" {
 		t.Errorf("got %q", got)
 	}
-	if n := testing.AllocsPerRun(100, func() { lowerRequestHost("key.example:443") }); n != 0 {
-		t.Errorf("lowercase host allocated %v times", n)
+	var got string
+	if n := testing.AllocsPerRun(100, func() { got = lowerRequestHost("key.example:443") }); n != 0 || got != "key.example:443" {
+		t.Errorf("a lowercase host became %q with %v allocations", got, n)
 	}
 }
 

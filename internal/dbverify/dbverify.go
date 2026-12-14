@@ -224,7 +224,9 @@ func MarshalFitted(rec *Record, max int) ([]byte, error) {
 			v.ImageMismatch, v.MismatchSince = "", time.Time{}
 			bare.Hosts[h] = v
 		}
-		body, err = json.Marshal(bare)
+		if body, err = json.Marshal(bare); err != nil {
+			return nil, err
+		}
 		remaining := max - len(body)
 		for _, h := range sortedHosts(slots) {
 			v := bare.Hosts[h]
