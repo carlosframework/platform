@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -109,6 +110,49 @@ const (
 	ResultFailed     = "failed"
 	ResultUnverified = "unverified"
 )
+
+// MarshalFitted applies the existing plain-outcome policy first. If
+// even the bare record was too large, discard journal detail before
+// losing a host. Only the bucket is used for next night's evidence.
+// Never replace a readable record with one over the reader's limit.
+func MarshalFitted(rec *Record, max int) ([]byte, error) {
+	fit, _, err := FitPlain(rec, max)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(fit)
+	if err != nil || len(body) <= max {
+		return body, err
+	}
+
+	compact := *rec
+	compact.Hosts = make(map[string]Verdict, len(rec.Hosts))
+	for h, v := range rec.Hosts {
+		v.ImageCheck = ""
+		if max == LocalMax {
+			v.ImageMismatch = ""
+			v.MismatchSince = time.Time{}
+		}
+		compact.Hosts[h] = v
+	}
+	for pass := 0; pass < 2; pass++ {
+		if pass == 1 {
+			for h, v := range compact.Hosts {
+				v.Detail = ""
+				compact.Hosts[h] = v
+			}
+		}
+		fit, _, err = FitPlain(&compact, max)
+		if err != nil {
+			return nil, err
+		}
+		body, err = json.Marshal(fit)
+		if err != nil || len(body) <= max {
+			return body, err
+		}
+	}
+	return nil, io.ErrShortBuffer
+}
 
 // The freshness a restore found. Never "current": stale only when proved,
 // not_stale only when the comparison ran and found the copy keeping up,
@@ -431,6 +475,11 @@ func mergeOne(p Verdict, had bool, r Verdict, now time.Time) Verdict {
 	}
 	r.LastDecidedAt = p.LastDecidedAt
 	r.Plain = MergePlain(p.Plain, r.Plain)
+	// Carry the observation, never its old verdict. A later comparison
+	// recomputes the full binding before it can count the first night.
+	if r.ImageCheck != "matches" && r.ImageMismatch == "" && p.ImageMismatch != "" {
+		r.ImageMismatch, r.MismatchSince = p.ImageMismatch, p.MismatchSince
+	}
 	r.UnverifiedRuns = 0
 	r.AttemptedAt = time.Time{}
 	switch r.Result {
@@ -594,11 +643,7 @@ func PublishOver(ctx context.Context, s release.Store, rec *Record, known map[st
 		}
 		// Fitted here, after this attempt's removals: what a removal
 		// took out decides whether the plain outcomes still fit.
-		fit, _, err := FitPlain(rec, RecordMax)
-		if err != nil {
-			return dropped, err
-		}
-		body, err := json.Marshal(fit)
+		body, err := MarshalFitted(rec, RecordMax)
 		if err != nil {
 			return dropped, err
 		}

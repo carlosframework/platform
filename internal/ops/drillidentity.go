@@ -42,8 +42,9 @@ type drillRecord struct {
 	lastMove                   string // moveStamp of the record's LastMove
 	// stamp is the record object's stamp from the same read (ETag, and
 	// on the versioned deployment bucket its version id and time).
-	stamp release.ObjectStamp
-	fixed bool
+	stamp    release.ObjectStamp
+	fixed    bool
+	instance *provision.Record
 }
 
 // drillIdentity is what the bracket captures at its open and confirms at
@@ -61,6 +62,7 @@ type drillIdentity struct {
 	lastMove string
 	record   release.ObjectStamp
 	fixed    bool
+	instance *provision.Record
 }
 
 // moveStamp is the record's latest closed move, every field of it ("" when
@@ -98,7 +100,7 @@ func captureDrillIdentity(ctx context.Context, s release.Store, region string, r
 		return drillIdentity{}, "", "", fmt.Errorf("the record's identity: %w", err)
 	}
 	id = drillIdentity{Identity: dbreads.Identity{Account: rec.account, App: rec.app, Host: rec.host, Region: region, Incarnation: inc},
-		lastMove: rec.lastMove, record: rec.stamp, fixed: rec.fixed}
+		lastMove: rec.lastMove, record: rec.stamp, fixed: rec.fixed, instance: rec.instance}
 	if rec.moving {
 		return id, dbreads.CodeMoving, "", nil
 	}
@@ -140,7 +142,7 @@ func readDrillRecord(ctx context.Context, s release.Store, rt HibernatingRoute) 
 		if err != nil {
 			return drillRecord{}, "", err
 		}
-		return drillRecord{account: rec.Account, app: rec.App, host: rec.Host, region: rec.Region,
+		return drillRecord{instance: rec, account: rec.Account, app: rec.App, host: rec.Host, region: rec.Region,
 			fixed: rec.Host == rt.Host && rec.Account == rt.Account && rec.App == rt.App && rec.DerivesPaths() && rec.HibernateOrDefault() &&
 				!rec.HA && rec.Role == "" && rec.Pool == "" && rec.FleetBox == "" && !rec.FleetBoxMoved && rec.DemoClaim == nil &&
 				rec.IncarnationMigrating == "" && rec.Incarnation == rt.image.incarnation && rec.MoveSeq == rt.image.move,

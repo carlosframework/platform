@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -69,39 +70,58 @@ func (d Drill) imageExclusion(rt HibernatingRoute, id drillIdentity) string {
 	return ""
 }
 
-// inspect runs before the existing sweep, after integrity. This single
-// lease read also feeds the usual counter check when the instance is awake.
+// A clean final upload precedes lease release. Observe absence BEFORE
+// resolving or listing the generation, so even a last-moment release
+// cannot make the previous transaction look like the sleeping copy.
 type imageCheck struct {
-	result            imageResult
-	checked, heldHere bool
+	result     imageResult
+	checked    bool
+	localOwner string
 }
 
-func (d Drill) inspectImage(ctx context.Context, rt HibernatingRoute, prefix, path string, start time.Time) imageCheck {
+func (d Drill) beginImage(ctx context.Context, rt HibernatingRoute, id drillIdentity, prefix string) imageCheck {
+	if why := d.imageExclusion(rt, id); why != "" {
+		return imageCheck{result: imageResult{state: why}}
+	}
 	held, owner, expiry, err := lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
 	c := imageCheck{checked: true, result: imageResult{state: imageLease}}
 	if err != nil {
 		return c
 	}
 	if held {
-		o, ok := hafresh.ParseOwner(owner)
-		c.heldHere = ok && o.Ref == d.SelfRef
+		if o, ok := hafresh.ParseOwner(owner); ok && o.Ref == d.SelfRef {
+			c.localOwner = owner
+		}
 		c.result.state = imageAwake
 		return c
 	}
 	if owner != "" || !expiry.IsZero() {
 		return c
 	}
-	if LayoutJournalPresent(d.fixedDir)(rt.Host) {
+	// The opening record precedes this one slot read. A conflict or
+	// uncertain observation cannot authorise an image comparison. Leave
+	// the ordinary restore and both closing checks in place.
+	slot, _, err := provision.ReadHostIncarnation(ctx, d.Store, rt.Host)
+	if err != nil || id.instance == nil || id.instance.MoveSeq > math.MaxInt64 || id.instance.Incarnation > math.MaxInt64 ||
+		provision.LifetimeOf(id.instance, id.record.ETag, slot) != provision.LifetimeValid {
 		c.result.state = imageHome
 		return c
 	}
+	c.result.state = ""
+	return c
+}
+
+func (d Drill) inspectImage(ctx context.Context, rt HibernatingRoute, path string, start time.Time) imageResult {
+	if LayoutJournalPresent(d.fixedDir)(rt.Host) {
+		return imageResult{state: imageHome}
+	}
 	imageCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	c.result = compareSleeping(imageCtx, rt.DBPath, path, start)
+	result := compareSleeping(imageCtx, rt.DBPath, path, start)
 	if imageCtx.Err() != nil {
-		c.result = imageResult{state: imageLimit}
+		return imageResult{state: imageLimit}
 	}
-	return c
+	return result
 }
 
 // Keep evidence only across stable differences for the same database
@@ -114,14 +134,17 @@ func (d Drill) imageVerdict(v *dbverify.Verdict, id drillIdentity, result imageR
 	if result.state != imageDiffers {
 		return result.state
 	}
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q %q %q %d %d %q %q", d.SelfRef, d.Cfg.Bucket, d.Cfg.Region, result.device, result.inode, id.lastMove, result.generation))))
-	v.ImageMismatch = key
+	// Bind the entire observation in the token. Intervening inconclusive
+	// verdicts have their own position fields and need not describe the
+	// earlier mismatch. Recompute before consuming the saved timestamp.
+	binding := fmt.Sprintf("%q %q %q %d %d %q %q %q %d %d %d", d.SelfRef, d.Cfg.Bucket, d.Cfg.Region,
+		result.device, result.inode, id.lastMove, result.generation, v.Prefix, v.TXID, v.WrittenAt.UnixNano(), v.RestoredBytes)
+	v.ImageMismatch = fmt.Sprintf("%x", sha256.Sum256([]byte(binding)))
 	v.MismatchSince = v.BracketOpenedAt
 	if d.Prior != nil {
 		prev := d.Prior.Hosts[v.Identity.Host]
-		if (prev.ImageCheck == imageRecent || prev.ImageCheck == imageDiffers) && prev.ImageMismatch == key && prev.Identity == v.Identity && prev.Prefix == v.Prefix &&
-			prev.TXID == v.TXID && v.TXID != 0 && prev.WrittenAt.Equal(v.WrittenAt) && prev.RestoredBytes == v.RestoredBytes &&
-			!prev.MismatchSince.IsZero() && !prev.MismatchSince.After(prev.BracketOpenedAt) && prev.BracketOpenedAt.Before(v.BracketOpenedAt) {
+		if prev.ImageMismatch == v.ImageMismatch && prev.Identity == v.Identity && v.TXID != 0 &&
+			!prev.MismatchSince.IsZero() && prev.MismatchSince.Before(v.BracketOpenedAt) {
 			v.MismatchSince = prev.MismatchSince
 		}
 	}

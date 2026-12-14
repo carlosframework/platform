@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -13,12 +14,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/benbjohnson/litestream"
 	lsfile "github.com/benbjohnson/litestream/file"
 	"github.com/carlosframework/platform/internal/dbdoor"
-	"time"
-
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/metrics"
@@ -103,26 +103,93 @@ func TestSleepingOutsideCommit(t *testing.T) {
 	}
 }
 
-func TestSleepingRepeatedRecentDifference(t *testing.T) {
-	fx, path := sleepingFixture(t)
-	db, err := sql.Open("sqlite", path)
+// F_GETLK reports conflicts with other processes only. Keep the WAL
+// writer in a child, including the test that leaves a transaction open.
+// The child owns all SQLite connections and the drill never takes a lock.
+func TestSleepingWriterChild(t *testing.T) {
+	if os.Getenv("CARLOS_SLEEP_WRITER") != "1" {
+		t.Skip("child only")
+	}
+	db, err := sql.Open("sqlite", "file:"+sleepHost+".db?mode=rw")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err = db.Exec("PRAGMA wal_autocheckpoint=0; INSERT INTO t(body) VALUES ('import')"); err != nil {
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
 		t.Fatal(err)
 	}
+	input := bufio.NewScanner(os.Stdin)
+	for input.Scan() {
+		q := "INSERT INTO t(body) VALUES ('import')"
+		switch input.Text() {
+		case "commit":
+		case "begin":
+			q = "BEGIN IMMEDIATE; " + q
+		case "rollback":
+			q = "ROLLBACK"
+		default:
+			t.Fatal("unexpected writer command")
+		}
+		if _, err = db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println("ready")
+	}
+	if err = input.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func liveWriter(t *testing.T, path string) func(string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSleepingWriterChild$")
+	cmd.Dir = filepath.Dir(path)
+	cmd.Env = []string{"CARLOS_SLEEP_WRITER=1"}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	ready := bufio.NewScanner(out)
+	return func(action string) {
+		t.Helper()
+		if _, err := fmt.Fprintln(in, action); err != nil {
+			t.Fatal(err)
+		}
+		if !ready.Scan() || ready.Text() != "ready" {
+			t.Fatalf("writer: %q, %v", ready.Text(), ready.Err())
+		}
+	}
+}
+
+func TestSleepingRepeatedRecentDifference(t *testing.T) {
+	fx, path := sleepingFixture(t)
+	write := liveWriter(t, path)
+	write("commit")
 	now := time.Now().Add(time.Minute)
 	first := sleepNight(t, fx, now, imageRecent)
 	if first.ImageMismatch == "" || !first.OK() {
 		t.Fatalf("missing evidence: %+v", first)
 	}
-	if _, err = db.Exec("INSERT INTO t(body) VALUES ('second import')"); err != nil {
-		t.Fatal(err)
-	}
+	write("commit")
 	tomorrow := now.Add(24 * time.Hour)
-	if err = os.Chtimes(path+"-wal", tomorrow.Add(-time.Minute), tomorrow.Add(-time.Minute)); err != nil {
+	if err := os.Chtimes(path+"-wal", tomorrow.Add(-time.Minute), tomorrow.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	second := sleepNight(t, fx, tomorrow, imageDiffers)
@@ -133,14 +200,11 @@ func TestSleepingRepeatedRecentDifference(t *testing.T) {
 
 func TestSleepingWALObservation(t *testing.T) {
 	fx, path := sleepingFixture(t)
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err = db.Exec("PRAGMA wal_autocheckpoint=0; INSERT INTO t(body) VALUES ('new')"); err != nil {
-		t.Fatal(err)
-	}
+	write := liveWriter(t, path)
+	write("commit")
+	write("begin")
+	sleepNight(t, fx, time.Now().Add(30*time.Minute), imageChanged)
+	write("rollback")
 	read := func() [][]byte {
 		var files [][]byte
 		for _, s := range []string{"", "-wal", "-shm"} {
@@ -430,7 +494,7 @@ func TestSleepingFourGroups(t *testing.T) {
 	var code int
 	out := captureStdout(t, func() { code = fx.runner().run(t.Context()) })
 	record := fx.published(fxSelf)
-	if code != 0 || calls != len(want) || len(record.Hosts) != len(want) {
+	if code != 0 || calls != len(want)+14 || len(record.Hosts) != len(want) {
 		t.Fatalf("exit %d, lease reads %d, recorded %d", code, calls, len(record.Hosts))
 	}
 	for _, line := range []string{
@@ -453,5 +517,115 @@ func TestSleepingFourGroups(t *testing.T) {
 		if state != imageMatches && (v.Freshness != dbverify.FreshnessUnknown || !strings.Contains(out, "UNKNOWN    "+host+" ")) {
 			t.Fatalf("%s missing unknown row", host)
 		}
+	}
+}
+
+// The planner has already picked the old image when the final upload
+// releases its lease. It must not be judged against the now sleeping DB.
+func TestSleepingLeaseInterleaving(t *testing.T) {
+	for _, handoff := range []bool{false, true} {
+		t.Run(fmt.Sprint("handoff=", handoff), func(t *testing.T) {
+			fx, path := sleepingFixture(t)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if !handoff {
+				writeCounterDB(t, path, 10)
+			}
+			listed := false
+			fx.onList[fx.prefix(sleepHost)] = func() { listed = true }
+			calls := 0
+			swap(t, &lockState, func(context.Context, string, string, string) (bool, string, time.Time, error) {
+				calls++
+				if !listed {
+					return true, selfOwner(fxSelf), time.Now().Add(time.Hour), nil
+				}
+				if handoff {
+					return true, selfOwner("box-b"), time.Now().Add(time.Hour), nil
+				}
+				return false, "", time.Time{}, nil
+			})
+			v := sleepNight(t, fx, time.Now().Add(time.Hour), imageLease)
+			if !listed || calls != 2 || fx.localReads.Load() != 0 || v.Freshness != dbverify.FreshnessUnknown {
+				t.Fatalf("listed %t, %d locks, %d counter reads: %+v", listed, calls, fx.localReads.Load(), v)
+			}
+		})
+	}
+}
+
+func TestSleepingStaleLifetime(t *testing.T) {
+	fx, path := sleepingFixture(t)
+	_, err := provision.WriteHostIncarnation(t.Context(), fx.store, sleepHost, provision.HostIncarnation{
+		Incarnation: 2, State: provision.SlotLive, Account: fxAccount, App: fxApp}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sleepNight(t, fx, time.Now().Add(time.Hour), imageHome)
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	writeCounterDB(t, path, 5)
+	sleepNight(t, fx, time.Now().Add(25*time.Hour), imageHome)
+}
+
+func TestSleepingTimeoutPreservesFirstNight(t *testing.T) {
+	now := time.Now().UTC()
+	d := newDrillFx(t).drill()
+	first := dbverify.Verdict{Identity: dbverify.Identity{Host: sleepHost, Incarnation: "first"}, TXID: 3, Prefix: "hib/sleep", BracketOpenedAt: now, Result: dbverify.ResultPassed}
+	r := imageResult{state: imageDiffers, last: now.Add(-time.Minute), inode: 2}
+	first.ImageCheck = d.imageVerdict(&first, drillIdentity{}, r)
+	d.Prior = &dbverify.Record{Hosts: map[string]dbverify.Verdict{sleepHost: first}}
+	timeout := first
+	timeout.BracketOpenedAt = now.Add(24 * time.Hour)
+	timeout.ImageCheck = imageLimit
+	timeout.ImageMismatch = ""
+	timeout.MismatchSince = time.Time{}
+	d.Prior = dbverify.Merge(d.Prior, fxSelf, timeout.BracketOpenedAt, []string{sleepHost}, map[string]dbverify.Verdict{sleepHost: timeout})
+	for _, tx := range []uint64{3, 4} {
+		next := timeout
+		next.BracketOpenedAt = now.Add(48 * time.Hour)
+		next.TXID = tx
+		r.last = next.BracketOpenedAt.Add(-time.Minute)
+		got := d.imageVerdict(&next, drillIdentity{}, r)
+		if (tx == 3 && got != imageDiffers) || (tx == 4 && got != imageRecent) {
+			t.Errorf("position %d after timeout: %s", tx, got)
+		}
+	}
+}
+
+func TestSleepingAlertAndRecordCaps(t *testing.T) {
+	for _, limit := range []int{dbverify.LocalMax, dbverify.RecordMax} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			fx := newRunFx(t)
+			now := fx.clock.Now().UTC()
+			vs, fleet := plainCapVerdicts(40, plainCapPad(t, 40, limit, now), now)
+			for host, v := range vs {
+				if v.OK() {
+					v.ImageCheck = imageRecent
+					v.ImageMismatch = strings.Repeat("a", 64)
+					v.MismatchSince = now
+				}
+				vs[host] = v
+			}
+			pub := newVerifyPublisher(t.Context(), fx.store, fxSelf, nil, fleet, nil, fx.dataDir, fx.clock.Now, t.Logf)
+			if !pub.publish(RunResults{Verdicts: vs}) {
+				t.Fatal("publish failed")
+			}
+			read, err := metrics.ReadVerify(localVerifyPath(fx.dataDir), now)
+			if err != nil || read == nil || !slices.Equal(read.Failed, []string{"big.example.com"}) {
+				t.Errorf("missing failure in alerts: %+v %v", read, err)
+			}
+			body, _, err := fx.store.Get(t.Context(), dbverify.KeyFor(fxSelf))
+			if err != nil || len(body) > dbverify.RecordMax {
+				t.Errorf("published %d bytes: %v", len(body), err)
+			}
+			rec := fx.published(fxSelf)
+			for h, v := range vs {
+				got := rec.Hosts[h]
+				if got.Result != v.Result || got.ImageMismatch != v.ImageMismatch || !got.MismatchSince.Equal(v.MismatchSince) {
+					t.Fatalf("lost verdict or evidence for %s", h)
+				}
+			}
+		})
 	}
 }

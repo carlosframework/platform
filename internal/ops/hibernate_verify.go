@@ -552,11 +552,10 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	}
 	defer os.RemoveAll(scratch)
 
-	var check imageCheck
-	check.result.state = d.imageExclusion(rt, id)
+	check := d.beginImage(ctx, rt, id, prefix)
 	if check.result.state == "" {
 		check.result.state = imageInvalid
-		d.inspect = func(path string) { check = d.inspectImage(ctx, rt, prefix, path, v.BracketOpenedAt) }
+		d.inspect = func(path string) { check.result = d.inspectImage(ctx, rt, path, v.BracketOpenedAt) }
 	}
 	res := d.restore(ctx, prefix, scratch)
 	if res.err != nil && ctx.Err() != nil {
@@ -568,7 +567,7 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	var stale bool
 	var staleDetail string
 	if res.kind == restoreClean {
-		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter, res.counterErr, check)
+		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter, res.counterErr, &check)
 		if ctx.Err() != nil {
 			return dbverify.Verdict{}, drillAbandoned
 		}
@@ -867,8 +866,18 @@ func (d Drill) plan(ctx context.Context, rd dbdoor.ReplicaReader) (dbdoor.Restor
 // see, so the answer is unknown and the local file is not opened. A group
 // box's sleeping host carries a release marker, which ParseOwner refuses:
 // unknown, as the plan expects.
-func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string, counter uint32, counterErr error, check imageCheck) (fresh string, stale bool, detail string) {
-	if (check.checked && !check.heldHere) || (!check.checked && !d.holdsLease(ctx, prefix)) {
+func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string, counter uint32, counterErr error, check *imageCheck) (fresh string, stale bool, detail string) {
+	if check.checked {
+		if check.localOwner == "" {
+			return dbverify.FreshnessUnknown, false, ""
+		}
+		// Early ownership cannot stand in for the post-restore check.
+		held, owner, _, err := lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
+		if err != nil || !held || owner != check.localOwner {
+			check.result.state = imageLease
+			return dbverify.FreshnessUnknown, false, ""
+		}
+	} else if !d.holdsLease(ctx, prefix) {
 		return dbverify.FreshnessUnknown, false, ""
 	}
 	switch f, detail := localFreshness(rt.DBPath, counter, counterErr); f {

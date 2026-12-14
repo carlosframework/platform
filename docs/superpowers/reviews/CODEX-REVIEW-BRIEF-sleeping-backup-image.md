@@ -1,14 +1,15 @@
-# Sleeping database comparisons, round 1 of 3
+# Sleeping database comparisons, round 2 of 3
 
 Review carlos/platform branch sleeping-backup-image at the coordinator's
-supplied tip. State the full reviewed commit in the verdict. The branch
-starts on #1935. Review against Amadan main once that prerequisite lands.
+supplied tip. State the full reviewed commit in the verdict. Review
+against Amadan main including #1935, landed as 0aecba152.
 Do not authorise a merge against an unmerged dependency.
 
 Paul chose the nonroot approach on 14 December. No new privileged reader,
-permissions, instance wake, writes beside the live file or extra storage
-requests. The root helper is dropped. This is the first review of this
-implementation. Earlier #290 reviews rejected two position-based monitors.
+permissions, instance wake or writes beside the live file. The coordinator
+authorised one lifetime GET for absent leases and a second check of an
+initially held local lease for the counter path. No new replica listings
+or downloads. The root helper is dropped. Earlier #290 reviews rejected two position-based monitors.
 The journal prerequisite #1935 has its own round history in its brief.
 Neither an equal TXID nor an absent lease proves a local image match.
 
@@ -29,6 +30,26 @@ Check the following invariants.
 4. Review the census proposal and every changed envelope against the
    independent-review criteria in AGENTS.md. Give a disposition with
    file and line evidence for every unit and envelope.
+
+## Previous findings
+
+Round 1 at 6c07ab2a9 was NOT READY. Authority scope was approved. Give a
+disposition for each item before new findings and review the new census.
+
+1. P1 ordering. Lease release after selection could make a healthy final
+   upload look stale. Observe absence before generation resolution and
+   listing. A held local owner must still own the lease after restore.
+2. P1 lifetime. A stale record could agree with itself. Require the
+   authoritative slot to vouch for the record before image comparison.
+3. P1 delivery. A 1 MiB local overflow hid failures and a published body
+   could exceed 4 MiB. Check the fitting paths and first-night evidence.
+4. P2 evidence. Preserve evidence through an inconclusive observation.
+   Validate the full binding against the next stable comparison.
+5. Follow-up. Exercise real cross-process locks with a separate writer.
+
+CI also required classifying the new verdict fields. The console guard
+test now identifies all three as bookkeeping. They remain outside console
+acceptance, and the next drill reads its own prior record directly.
 
 ## Severity
 

@@ -74,6 +74,8 @@ func (s *imageSource) open(path string) string {
 	}
 	if s.shm.f != nil {
 		// Query, never acquire, the writer, checkpoint and recovery locks.
+		// F_GETLK cannot see this process's own locks. The nightly
+		// service runs apart from the app and any external importer.
 		lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart, Start: 120, Len: 3}
 		if unix.FcntlFlock(s.shm.f.Fd(), unix.F_GETLK, &lk) != nil || lk.Type != unix.F_UNLCK {
 			return imageChanged
