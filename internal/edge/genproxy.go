@@ -263,6 +263,15 @@ func (c *appWriteConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// On an upgrade the proxy forwards client EOF while it keeps reading
+// the app's reply. Closing the write half sends no request bytes.
+func (c *appWriteConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return http.ErrNotSupported
+}
+
 // appDelivery belongs to one request across all Transport attempts.
 // HTTP/1 assigns a connection before writing and finishes a failed
 // attempt's writer before redialling (persistConn.mapRoundTripError).

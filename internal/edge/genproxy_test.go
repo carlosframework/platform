@@ -567,3 +567,51 @@ func TestDialGenKeepsUnrelatedErrorAtDeadline(t *testing.T) {
 		t.Fatalf("err = %v, an unrelated error is not a hold timeout", err)
 	}
 }
+
+// An upgraded client can finish sending before the app answers. The
+// generation proxy must pass EOF to the app and keep copying its reply.
+func TestGenUpgradeHalfClose(t *testing.T) {
+	const host = "shop.example.com"
+	done := make(chan error, 1)
+	app := startGenApp(t, filepath.Join(genSockDir(t), "app.sock"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		done <- func() error {
+			conn, rw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+				return err
+			}
+			payload, err := io.ReadAll(rw.Reader)
+			if err != nil {
+				return err
+			}
+			_, err = io.WriteString(conn, "after EOF: "+string(payload))
+			return err
+		}()
+	}))
+	src := newFakeGens(true)
+	src.switchTo(host, GenInfo{Socket: app.sock, N: 1})
+	proxy := httptest.NewServer(appSocketProxy(host, src, NewGenPools()))
+	defer proxy.Close()
+	c, br, resp, _, err := rawUpgrade(proxy.URL, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %d", resp.StatusCode)
+	}
+	if _, err := io.WriteString(c, "last data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(br)
+	if appErr := <-done; appErr != nil || err != nil || string(reply) != "after EOF: last data" {
+		t.Fatalf("reply %q, client error %v, app error %v", reply, err, appErr)
+	}
+}
