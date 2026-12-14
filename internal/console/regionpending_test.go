@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -298,13 +299,17 @@ func TestEveryAppRowWriterIsKnown(t *testing.T) {
 	writers := map[string]bool{"insertAppRow": true, "CreateApp": true, "CreateAppIn": true, "CreateAppInRegion": true, "CreateTemporaryAppIn": true,
 		"CreateTemporaryAppInRegion": true, "CreateHAAppInRegion": true, "CreateLinkedApp": true, "SetAppRegion": true}
 	got := map[string]bool{}
-	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", nil, 0)
+	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, f := range pkgs["console"].Files {
+	for _, name := range names {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
