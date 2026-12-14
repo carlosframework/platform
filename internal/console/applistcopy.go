@@ -7,9 +7,10 @@ type appListCopy struct {
 	NotDeployedHelp                           string
 	Filter, FilterPlaceholder, NoMatches      string
 	Star, Unstar, Expires, Extend             string
-	// Analytics is the link on each row; AnalyticsLabel is its screen
-	// reader name. {app} in it, Star and Unstar is the app's name.
-	Analytics, AnalyticsLabel                    string
+	// AnalyticsLabel is the screen reader name of each row's graph, the
+	// link to its Analytics page. {app} in it, Star and Unstar is the
+	// app's name.
+	AnalyticsLabel                               string
 	OneDay, SevenDays, ThirtyDays, ExtensionHelp string
 	// The count line above the lists. {n} is the count; CountAttentionOne
 	// is the singular, with its number written in.
@@ -43,7 +44,6 @@ var approvedAppListCopy = appListCopy{
 	NoMatches:          "No apps match your filter.",
 	Star:               "Star {app}",
 	Unstar:             "Unstar {app}",
-	Analytics:          "Analytics",
 	AnalyticsLabel:     "Analytics for {app}",
 	Expires:            "Expires",
 	Extend:             "Extend expiry",

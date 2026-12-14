@@ -152,25 +152,30 @@ func summarizeApps(rows []appRow, c appListCopy) []appSummaryItem {
 // app's expiry, then fills the page's four lists from the rows q keeps
 // and the count line from all of them.
 // p.Apps stays every live app, so the page can tell "no apps" from "no
-// matches".
-func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) error {
+// matches". It returns the apps due a traffic read; the handler queues
+// them once the page has done all its own queries.
+func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) (map[string]bool, error) {
 	lives, err := s.store.AppLivesIn(ctx, acct.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stars, err := s.store.StarredLifetimes(ctx, acct.ID, addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	lifeOf := make(map[string]AppLife, len(lives))
 	for _, l := range lives {
 		lifeOf[l.App] = l
 	}
+	now := s.now()
+	_, to := appTrafficWindow(now)
+	due := map[string]bool{}
 	for i := range p.Apps {
 		l, ok := lifeOf[p.Apps[i].App]
 		if !ok {
 			continue
 		}
+		s.setTraffic(acct, &p.Apps[i], l, to.Format(appTrafficDay), now, due)
 		p.Apps[i].Starred = l.Lifetime != "" && stars[l.Lifetime]
 		if l.Temporary() {
 			p.Apps[i].ExpiresAt = time.Unix(l.ExpiresAt, 0).UTC()
@@ -179,7 +184,7 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 	p.AppFilter = appFilter(q)
 	p.StarredApps, p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(filterApps(p.Apps, p.AppFilter))
 	p.AppSummary = summarizeApps(p.Apps, approvedAppListCopy)
-	return nil
+	return due, nil
 }
 
 // appFilter reads the q filter: trimmed, lower-cased, bounded.
