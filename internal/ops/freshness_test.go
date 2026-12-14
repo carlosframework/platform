@@ -123,7 +123,10 @@ func TestFreshnessOutcomes(t *testing.T) {
 		{"source unreadable", junk, behind, long, freshnessUnknown, ""},
 		{"copy unreadable", journal, junk, long, freshnessUnknown, ""},
 	} {
-		got, detail := replicaFreshness(c.src, c.restored, c.modTime)
+		if err := os.Chtimes(c.src, c.modTime, c.modTime); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		got, detail := replicaFreshness(c.src, c.restored)
 		if got != c.want || (c.detail != "" && detail != c.detail) {
 			t.Errorf("%s: %v (%q), want %v (%q)", c.name, got, detail, c.want, c.detail)
 		}
@@ -413,7 +416,40 @@ func TestBusyWALMainFileCannotEstablishFreshness(t *testing.T) {
 	if fi, err := os.Stat(path + "-wal"); err != nil || fi.Size() <= 32 {
 		t.Fatalf("missing committed WAL frames: %v", err)
 	}
-	if f, why := replicaFreshness(path, copyPath, time.Now().Add(-2*staleGrace)); f != freshnessUnknown {
+	if f, why := replicaFreshness(path, copyPath); f != freshnessUnknown {
 		t.Fatalf("busy WAL: %v (%s)", f, why)
+	}
+}
+
+func TestDrillHeaderRequiresCompleteSQLitePages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "header.db")
+	writeCounterDB(t, path, 1)
+	clean, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, damage := range map[string]func([]byte) []byte{
+		"only counter":          func(b []byte) []byte { return b[:28] },
+		"only header":           func(b []byte) []byte { return b[:100] },
+		"partial last page":     func(b []byte) []byte { return b[:len(b)-1] },
+		"page size":             func(b []byte) []byte { b[16], b[17] = 3, 0; return b },
+		"payload fractions":     func(b []byte) []byte { b[21] = 0; return b },
+		"invalid schema format": func(b []byte) []byte { b[47] = 5; return b },
+		"invalid encoding":      func(b []byte) []byte { b[59] = 4; return b },
+		"reserved bytes":        func(b []byte) []byte { b[72] = 1; return b },
+		"declared pages missing": func(b []byte) []byte {
+			copy(b[92:96], b[24:28])
+			b[28] = 0x7f
+			return b
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, damage(append([]byte(nil), clean...)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := drillHeader(path); err == nil {
+				t.Fatal("malformed file accepted as counter evidence")
+			}
+		})
 	}
 }

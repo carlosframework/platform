@@ -788,36 +788,3 @@ func TestVerifyReaderAtMissingObject(t *testing.T) {
 	}
 	assertEmptyDir(t, dir)
 }
-
-func TestReadHeaderRequiresCompleteSQLitePages(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "header.db")
-	seedDB(t, path)
-	clean, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, damage := range map[string]func([]byte) []byte{
-		"only counter":          func(b []byte) []byte { return b[:28] },
-		"only header":           func(b []byte) []byte { return b[:100] },
-		"partial last page":     func(b []byte) []byte { return b[:len(b)-1] },
-		"page size":             func(b []byte) []byte { b[16], b[17] = 3, 0; return b },
-		"payload fractions":     func(b []byte) []byte { b[21] = 0; return b },
-		"invalid schema format": func(b []byte) []byte { b[47] = 5; return b },
-		"invalid encoding":      func(b []byte) []byte { b[59] = 4; return b },
-		"reserved bytes":        func(b []byte) []byte { b[72] = 1; return b },
-		"declared pages missing": func(b []byte) []byte {
-			copy(b[92:96], b[24:28])
-			b[28] = 0x7f
-			return b
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if err := os.WriteFile(path, damage(append([]byte(nil), clean...)), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := ReadHeader(path); err == nil {
-				t.Fatal("malformed file accepted as counter evidence")
-			}
-		})
-	}
-}

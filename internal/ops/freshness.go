@@ -5,7 +5,9 @@ package ops
 // cannot establish database identity or account for WAL-only commits.
 
 import (
+	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -52,22 +54,21 @@ func (f freshness) String() string {
 func ChangeCounter(path string) (uint32, error) { return lease.ChangeCounter(path) }
 
 // replicaFreshness compares a restored replica against the live database it
-// mirrors. srcModTime is the source's last-modified time, passed in so the
-// caller stats once and tests can drive the grace window.
-func replicaFreshness(srcPath, restoredPath string, srcModTime time.Time) (freshness, string) {
-	restoredCounter, err := ChangeCounter(restoredPath)
+// mirrors. The source time comes from the same descriptor as its counter.
+func replicaFreshness(srcPath, restoredPath string) (freshness, string) {
+	restored, _, err := drillHeader(restoredPath)
 	if err != nil {
 		return freshnessUnknown, fmt.Sprintf("restored header unreadable: %v", err)
 	}
-	return replicaFreshnessCounter(srcPath, restoredCounter, srcModTime)
+	return replicaFreshnessCounter(srcPath, restored.Counter)
 }
 
 // replicaFreshnessCounter is replicaFreshness for a caller that already holds
 // the restored copy's counter and no longer has the file — which is the
 // hibernation drill, where lease.VerifyReplica reads the counter and then
 // sweeps its throwaway copy in the same call.
-func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime time.Time) (freshness, string) {
-	src, err := lease.ReadHeader(srcPath)
+func replicaFreshnessCounter(srcPath string, restoredCounter uint32) (freshness, string) {
+	src, srcModTime, err := drillHeader(srcPath)
 	srcCounter, mode := src.Counter, src.Mode
 	if os.IsNotExist(err) {
 		return freshnessNoSource, "source database is not on disk — this replica can never advance again"
@@ -96,12 +97,48 @@ func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime 
 		restoredCounter, srcCounter, srcModTime.UTC().Format(time.RFC3339))
 }
 
-// sourceModTime is the source database's mtime, or the zero time when it
-// cannot be stated (which replicaFreshness will treat through its own paths).
-func sourceModTime(path string) time.Time {
-	fi, err := os.Stat(path)
+// drillHeader checks the fixed SQLite header and file extent before
+// trusting the counter. This is not a page integrity or identity check.
+// Keep the original open error so callers can distinguish a missing file.
+func drillHeader(path string) (lease.Header, time.Time, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return time.Time{}
+		return lease.Header{}, time.Time{}, err
 	}
-	return fi.ModTime()
+	defer f.Close()
+
+	var header [100]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
+		return lease.Header{}, time.Time{}, fmt.Errorf("read header: %w", err)
+	}
+	if string(header[:16]) != "SQLite format 3\x00" {
+		return lease.Header{}, time.Time{}, fmt.Errorf("not a SQLite database")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return lease.Header{}, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() || !validSQLiteHeader(header, info.Size()) {
+		return lease.Header{}, time.Time{}, fmt.Errorf("invalid SQLite database header or file size")
+	}
+	return lease.Header{Counter: binary.BigEndian.Uint32(header[24:28]), Mode: [2]byte{header[18], header[19]}}, info.ModTime(), nil
+}
+
+// The database size in pages is authoritative only when the change
+// counter matches version-valid-for. WAL checkpointing can leave the
+// physical extent larger than the committed image (SQLite format §1.3).
+func validSQLiteHeader(h [100]byte, size int64) bool {
+	page := int64(binary.BigEndian.Uint16(h[16:18]))
+	if page == 1 {
+		page = 65536
+	}
+	if page < 512 || page&(page-1) != 0 || page-int64(h[20]) < 480 || size < page || size%page != 0 {
+		return false
+	}
+	if h[21] != 64 || h[22] != 32 || h[23] != 32 || binary.BigEndian.Uint32(h[44:48]) > 4 ||
+		binary.BigEndian.Uint32(h[56:60]) > 3 || [20]byte(h[72:92]) != [20]byte{} {
+		return false
+	}
+	pages := binary.BigEndian.Uint32(h[28:32])
+	return binary.BigEndian.Uint32(h[24:28]) != binary.BigEndian.Uint32(h[92:96]) || int64(pages) <= size/page
 }

@@ -619,7 +619,7 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		var fresh freshness
 		var freshDetail string
 		if err == nil {
-			fresh, freshDetail = replicaFreshness(db, out, sourceModTime(db))
+			fresh, freshDetail = replicaFreshness(db, out)
 		}
 		removeRestored(out) // every path, success included
 		if err != nil {

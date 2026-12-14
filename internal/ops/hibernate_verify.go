@@ -156,7 +156,7 @@ var (
 	// verifyAt restores the planned position through the planner's own
 	// listing (member backups 2a, R2): it holds a reader that can only list
 	// and open, and lists nothing the plan did not.
-	verifyAt  = lease.VerifyReaderAt
+	verifyAt  = verifyDrillAt
 	lockState = lease.LockState
 	// openStaging opens this box's data bucket for the staged-copy check
 	// (stagedCopy): the bucket a move stages into and the activator's
@@ -460,10 +460,11 @@ const (
 )
 
 type restoreResult struct {
-	kind    restoreKind
-	plan    dbdoor.RestorePlan
-	counter uint32
-	err     error
+	kind      restoreKind
+	plan      dbdoor.RestorePlan
+	counter   uint32
+	noCounter bool
+	err       error
 }
 
 // drillOutcome is what drillOne came to for one host.
@@ -543,7 +544,10 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	var stale bool
 	var staleDetail string
 	if res.kind == restoreClean {
-		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter)
+		fresh = dbverify.FreshnessUnknown
+		if !res.noCounter {
+			fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter)
+		}
 		if ctx.Err() != nil {
 			return dbverify.Verdict{}, drillAbandoned
 		}
@@ -696,6 +700,19 @@ func bracketReason(code string) string {
 	return ReasonRecordChanged
 }
 
+// Only the post-integrity callback can produce this internal signal.
+var errNoDrillCounter = errors.New("drill counter unavailable")
+
+func verifyDrillAt(ctx context.Context, rd lease.ReplicaReader, prefix, dir string, txid uint64) (uint32, error) {
+	return lease.VerifyDrillAt(ctx, rd, prefix, dir, txid, func(path string) (uint32, error) {
+		h, _, err := drillHeader(path)
+		if err != nil {
+			return 0, errNoDrillCounter
+		}
+		return h.Counter, nil
+	})
+}
+
 // restore plans the newest copy and restores exactly the planned position,
 // through the plan's own listing (R2), so the restore lists nothing again.
 // Compaction between the two can make that position unrestorable, or
@@ -734,6 +751,8 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 		}
 		counter, err := verifyAt(ctx, listed, prefix, dir, plan.TXID)
 		switch {
+		case errors.Is(err, errNoDrillCounter):
+			return restoreResult{kind: restoreClean, plan: plan, noCounter: true}
 		case err == nil:
 			return restoreResult{kind: restoreClean, plan: plan, counter: counter}
 		case ctx.Err() != nil:
@@ -945,5 +964,5 @@ func hibernateFreshness(dbPath string, restoredCounter uint32) (freshness, strin
 	if dbPath == "" {
 		return freshnessUnknown, ""
 	}
-	return replicaFreshnessCounter(dbPath, restoredCounter, sourceModTime(dbPath))
+	return replicaFreshnessCounter(dbPath, restoredCounter)
 }

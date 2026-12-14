@@ -4,12 +4,20 @@ Ruling `census-ruling-backup-freshness-check`. The independent reviewer approves
 
 | unit | change | read sites | what changed |
 |---|---|---|---|
-| `internal/ops/litestream.go` `RestoreVerify` | body | unchanged (1) | Report counter ordering, unknown freshness and failures separately. Same config and per-database operations. Header validation uses the existing descriptor in lease.ReadHeader. No new path. |
+| `internal/ops/litestream.go` `RestoreVerify` | body | unchanged (1) | Report counter ordering, unknown freshness and failures separately. Same config and per-database operations. Header validation uses drillHeader in the drill only. No new path. |
 | `internal/ops/ops.go` `hibernateRun.run` | body | unchanged (1) | Report counts of passed restores with counters not behind and unknown freshness before any failure exit. Same gates, reads, publication and exit conditions. |
 
 Envelopes re-pinned: `internal/lease`, `internal/ops`.
 
+Removed units: the scan finds neither the declaration nor any of its sites.
+
+| unit | recorded disposition | basis | what changed |
+|---|---|---|---|
+| `internal/ops/freshness.go` `sourceModTime` | legacy, task accepted-legacy | accepted-legacy;rev3=J4;basis=root-input | deleted |
+
 Review: a model from the other family than the author reads the branch's diff against main on the amadan.net remote (`origin` or `amadan`, whichever points at amadan.net) and gives a verdict for every unit and every re-pinned envelope above. For a unit, compare the change with its recorded disposition and basis below; for an envelope, read every changed function in the package and what it reaches. Reject if the change lets root open, run, query or follow anything it did not before from a path or input a tenant, an app or a box agent can create, write or name; if it weakens a check, refusal, validation, argument or environment the basis relies on; or if the diff cannot settle either. Otherwise approve. Record each verdict on #280 with the tip. A rejected unit goes back to the author to correct; nothing escalates to the census owner.
+
+A removed unit's recorded disposition and basis are in its table above. For a removed unit or a retired envelope, confirm from the diff that the code is deleted and not moved: a read that moved shows on this card as a change to the unit that took it, and a unit moved whole shows as a new unit, a decision. Reject if a check, refusal or validation that root relies on goes with the deleted code and its callers' changes on this card do not account for that.
 
 Recorded dispositions, which each change must still satisfy:
 
@@ -18,8 +26,8 @@ Recorded dispositions, which each change must still satisfy:
 
 New dispositions, which census-propose wrote and the reviewer checks against the unit's reads and the diff:
 
-- reads `internal/lease/check.go:ReadHeader`: +file:Stat; keeps legacy, task accepted-legacy
+- new `internal/ops/freshness.go:drillHeader`: reads +file:Open, +file:Stat; written legacy, accepted-legacy, frozen
 
-Seal: `f1a3aa9501b75c3a602630cfb6d828dac21ad7238f0c42dcfc9739bb0d1f82da` → `040750c00ab82d8daa83d4242712da65e32be2660b0b505d817882e743598dab`.
+Seal: `f1a3aa9501b75c3a602630cfb6d828dac21ad7238f0c42dcfc9739bb0d1f82da` → `9972c4c0a0fabbe0612a961c86a5a2a8ea618ba9eb13193e0ff57ca5b52f68f8`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-backup-freshness-check.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

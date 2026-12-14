@@ -1,4 +1,4 @@
-# Review brief for #1935, round 2 of 3
+# Review brief for #1935, round 3 of 3
 
 Review the tip of `backup-freshness-check` on carlos/platform against the
 merge base with Amadan main. Record the full tip supplied by the coordinator
@@ -27,8 +27,7 @@ Independent Astra at 1747bda750d4fc804d77df00c9ee700d6591ec4a found
 one P1 and approved the census for that tip. The invariant is that a
 journal result must never imply more than a change-counter comparison.
 A different one-insert source and a copy truncated to 28 bytes both
-elicited success and a claim of currency. First give a disposition on
-that P1, then any new findings. Check the refreshed census independently.
+elicited success and a claim of currency. Round 2 closed this finding.
 
 The coordinator ruled that a valid rollback-journal source with a counter
 no higher than the restored counter must be reported as not behind.
@@ -37,6 +36,18 @@ can be proved. Reject malformed or incomplete header evidence and keep
 inconclusive WAL comparisons unknown. No extra path or sidecar access.
 The counter and mode now come from the full fixed header with a size
 check on the already open descriptor.
+
+## Round 2
+
+At 18be79ae51d2adec3e56721f2a98a849b51fe1a8 independent Astra approved
+read scope and found one new P1. The invariant is that inconclusive
+freshness evidence must never invalidate a successful restore. The strict
+header reader affected offline landing, generation verification and the
+agent drill. Byte 72 set to one passed integrity but generated repeated
+storage_unavailable verdicts. There was also a caveat about the source
+mtime coming from a different open. First give dispositions on these,
+then any new findings. Check the regenerated census independently.
+No round four without Paul's approval.
 
 ## What to check
 
