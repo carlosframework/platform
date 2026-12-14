@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -111,11 +112,72 @@ const (
 	ResultUnverified = "unverified"
 )
 
+// MaxImageEvidence includes carried observations on unvisited hosts.
+const MaxImageEvidence = 512
+
+func ImageSlots(rec *Record) map[string]bool {
+	slots := map[string]bool{}
+	if rec == nil {
+		return slots
+	}
+	for h, v := range rec.Hosts {
+		if v.ImageMismatch != "" {
+			slots[h] = true
+		}
+	}
+	if len(slots) > MaxImageEvidence {
+		names := sortedHosts(slots)
+		sort.SliceStable(names, func(i, j int) bool {
+			return rec.Hosts[names[i]].MismatchSince.Before(rec.Hosts[names[j]].MismatchSince)
+		})
+		for _, h := range names[MaxImageEvidence:] {
+			delete(slots, h)
+		}
+	}
+	return slots
+}
+
+// The local metrics reader needs only the alert fields and one coverage
+// timestamp. Keep the v2 field names so older readers see the same rules.
+func alertBody(rec *Record) ([]byte, error) {
+	type alert struct {
+		Result string    `json:"result"`
+		Reason string    `json:"reason,omitempty"`
+		Runs   int       `json:"unverified_runs,omitempty"`
+		Since  time.Time `json:"last_decided_at,omitzero"`
+	}
+	rows := make(map[string]alert, len(rec.Hosts))
+	for h, v := range rec.Hosts {
+		a := alert{Result: v.Result, Since: v.LastDecidedAt}
+		if v.Unverified() {
+			a.Reason, a.Runs = v.Reason, v.UnverifiedRuns
+		}
+		if a.Since.IsZero() {
+			a.Since = v.FirstSeen
+		}
+		rows[h] = a
+	}
+	return json.Marshal(map[string]any{"v": rec.V, "box": rec.Box, "checked_at": rec.CheckedAt, "hosts": rows})
+}
+
 // MarshalFitted applies the existing plain-outcome policy first. If
 // even the bare record was too large, discard journal detail before
 // losing a host. Only the bucket is used for next night's evidence.
 // Never replace a readable record with one over the reader's limit.
 func MarshalFitted(rec *Record, max int) ([]byte, error) {
+	// Apply the same cap to carried and legacy records at every publish.
+	slots := ImageSlots(rec)
+	if len(slots) == MaxImageEvidence {
+		copyRec := *rec
+		copyRec.Hosts = maps.Clone(rec.Hosts)
+		for h, v := range copyRec.Hosts {
+			if !slots[h] && v.ImageMismatch != "" {
+				v.ImageMismatch, v.MismatchSince = "", time.Time{}
+				copyRec.Hosts[h] = v
+			}
+		}
+		rec = &copyRec
+	}
 	fit, _, err := FitPlain(rec, max)
 	if err != nil {
 		return nil, err
@@ -151,7 +213,35 @@ func MarshalFitted(rec *Record, max int) ([]byte, error) {
 			return body, err
 		}
 	}
-	return nil, io.ErrShortBuffer
+	if max == LocalMax {
+		body, err = alertBody(rec)
+	} else {
+		// After shedding optional text, reserve the measured bytes for
+		// all verdicts before spending any on cross-night observations.
+		bare := compact.WithoutPlain()
+		for h, v := range bare.Hosts {
+			v.Freshness, v.RestoredBytes = "", 0
+			v.ImageMismatch, v.MismatchSince = "", time.Time{}
+			bare.Hosts[h] = v
+		}
+		body, err = json.Marshal(bare)
+		remaining := max - len(body)
+		for _, h := range sortedHosts(slots) {
+			v := bare.Hosts[h]
+			before, _ := json.Marshal(v)
+			v.ImageMismatch, v.MismatchSince = rec.Hosts[h].ImageMismatch, rec.Hosts[h].MismatchSince
+			after, _ := json.Marshal(v)
+			if cost := len(after) - len(before); cost <= remaining {
+				remaining -= cost
+				bare.Hosts[h] = v
+			}
+		}
+		body, err = json.Marshal(bare)
+	}
+	if len(body) > max {
+		return nil, io.ErrShortBuffer
+	}
+	return body, err
 }
 
 // The freshness a restore found. Never "current": stale only when proved,
@@ -477,7 +567,7 @@ func mergeOne(p Verdict, had bool, r Verdict, now time.Time) Verdict {
 	r.Plain = MergePlain(p.Plain, r.Plain)
 	// Carry the observation, never its old verdict. A later comparison
 	// recomputes the full binding before it can count the first night.
-	if r.ImageCheck != "matches" && r.ImageMismatch == "" && p.ImageMismatch != "" {
+	if r.ImageCheck == "" && r.TXID == 0 && (r.Prefix == "" || r.Prefix == p.Prefix) && r.ImageMismatch == "" && p.ImageMismatch != "" {
 		r.ImageMismatch, r.MismatchSince = p.ImageMismatch, p.MismatchSince
 	}
 	r.UnverifiedRuns = 0

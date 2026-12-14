@@ -1,4 +1,4 @@
-# Sleeping database comparisons, round 2 of 3
+# Sleeping database comparisons, round 3 of 3
 
 Review carlos/platform branch sleeping-backup-image at the coordinator's
 supplied tip. State the full reviewed commit in the verdict. Review
@@ -8,7 +8,8 @@ Do not authorise a merge against an unmerged dependency.
 Paul chose the nonroot approach on 14 December. No new privileged reader,
 permissions, instance wake or writes beside the live file. The coordinator
 authorised one lifetime GET for absent leases and a second check of an
-initially held local lease for the counter path. No new replica listings
+initially held local lease for the counter path. Paul also approved
+checking explicit absence again after comparing sleeping images. No new replica listings
 or downloads. The root helper is dropped. Earlier #290 reviews rejected two position-based monitors.
 The journal prerequisite #1935 has its own round history in its brief.
 Neither an equal TXID nor an absent lease proves a local image match.
@@ -50,6 +51,24 @@ disposition for each item before new findings and review the new census.
 CI also required classifying the new verdict fields. The console guard
 test now identifies all three as bookkeeping. They remain outside console
 acceptance, and the next drill reads its own prior record directly.
+
+## Round 2 at 8f5f60706
+
+NOT READY. Paul approved exactly three rules on 14 December after the
+lease and size findings recurred. Check each invariant and give a
+disposition before any new finding. No fourth round without Paul.
+
+1. Lease window. A wake after the first observation still produced a
+   sleeping decision. Require explicit absence at both boundaries.
+2. Copy boundary. Re-homing reused a previous first-night observation.
+   Enforce CopySince and discard evidence on a different generation,
+   prefix or transaction, including during inconclusive comparisons.
+3. Size. 6,400 mismatches exceeded the published limit. Check the 512
+   evidence ceiling, unvisited reservations, byte check and local alerts.
+
+CI also required a record-write census entry for PublishOver. Check
+the unchanged CAS target and classification. This tip is based on
+8f5f60706. The release hold prohibits merging anything for this review.
 
 ## Severity
 

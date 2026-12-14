@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/dbverify"
@@ -79,6 +80,11 @@ type imageCheck struct {
 	localOwner string
 }
 
+// Only LockState's explicit absence qualifies at either boundary.
+func imageLeaseAbsent(held bool, owner string, expiry time.Time, err error) bool {
+	return err == nil && !held && owner == "" && expiry.IsZero()
+}
+
 func (d Drill) beginImage(ctx context.Context, rt HibernatingRoute, id drillIdentity, prefix string) imageCheck {
 	if why := d.imageExclusion(rt, id); why != "" {
 		return imageCheck{result: imageResult{state: why}}
@@ -95,7 +101,7 @@ func (d Drill) beginImage(ctx context.Context, rt HibernatingRoute, id drillIden
 		c.result.state = imageAwake
 		return c
 	}
-	if owner != "" || !expiry.IsZero() {
+	if !imageLeaseAbsent(held, owner, expiry, err) {
 		return c
 	}
 	// The opening record precedes this one slot read. A conflict or
@@ -129,24 +135,44 @@ func (d Drill) inspectImage(ctx context.Context, rt HibernatingRoute, path strin
 // A fresh write cannot keep postponing the decision across nights.
 func (d Drill) imageVerdict(v *dbverify.Verdict, id drillIdentity, result imageResult) string {
 	if result.unchanged != nil && !result.unchanged() {
-		return imageChanged
+		result.state = imageChanged
 	}
+	var since time.Time
+	if id.instance != nil {
+		since = provision.CopySince(*id.instance)
+	}
+	if !v.BracketOpenedAt.After(since) {
+		return imageHome
+	}
+	// The first half binds the copy even if a timeout lost the local
+	// observation. The second half also requires the same file.
+	binding := fmt.Sprintf("%q %q %q %q %q %q %d %d %d %d", d.SelfRef, d.Cfg.Bucket, d.Cfg.Region, id.lastMove,
+		result.generation, v.Prefix, v.TXID, v.WrittenAt.UnixNano(), v.RestoredBytes, since.UnixNano())
+	target := sha256.Sum256([]byte(binding))
+	prefix := fmt.Sprintf("%x", target[:16])
+	var prev dbverify.Verdict
+	if d.Prior != nil {
+		prev = d.Prior.Hosts[v.Identity.Host]
+	}
+	valid := prev.Identity == v.Identity && v.TXID != 0 && strings.HasPrefix(prev.ImageMismatch, prefix) &&
+		prev.MismatchSince.After(since) && prev.MismatchSince.Before(v.BracketOpenedAt)
 	if result.state != imageDiffers {
+		if valid && result.state != imageMatches {
+			v.ImageMismatch, v.MismatchSince = prev.ImageMismatch, prev.MismatchSince
+		}
 		return result.state
 	}
-	// Bind the entire observation in the token. Intervening inconclusive
-	// verdicts have their own position fields and need not describe the
-	// earlier mismatch. Recompute before consuming the saved timestamp.
-	binding := fmt.Sprintf("%q %q %q %d %d %q %q %q %d %d %d", d.SelfRef, d.Cfg.Bucket, d.Cfg.Region,
-		result.device, result.inode, id.lastMove, result.generation, v.Prefix, v.TXID, v.WrittenAt.UnixNano(), v.RestoredBytes)
-	v.ImageMismatch = fmt.Sprintf("%x", sha256.Sum256([]byte(binding)))
-	v.MismatchSince = v.BracketOpenedAt
-	if d.Prior != nil {
-		prev := d.Prior.Hosts[v.Identity.Host]
-		if prev.ImageMismatch == v.ImageMismatch && prev.Identity == v.Identity && v.TXID != 0 &&
-			!prev.MismatchSince.IsZero() && prev.MismatchSince.Before(v.BracketOpenedAt) {
-			v.MismatchSince = prev.MismatchSince
+	if d.imageSlots != nil {
+		if !d.imageSlots[v.Identity.Host] && len(d.imageSlots) >= dbverify.MaxImageEvidence {
+			return imageLimit
 		}
+		d.imageSlots[v.Identity.Host] = true
+	}
+	file := sha256.Sum256([]byte(fmt.Sprintf("%d %d", result.device, result.inode)))
+	v.ImageMismatch = prefix + fmt.Sprintf("%x", file[:16])
+	v.MismatchSince = v.BracketOpenedAt
+	if valid && prev.ImageMismatch == v.ImageMismatch {
+		v.MismatchSince = prev.MismatchSince
 	}
 	// Do not count a same-night retry as another observation.
 	repeated := v.BracketOpenedAt.UTC().Truncate(24*time.Hour).After(v.MismatchSince.UTC().Truncate(24*time.Hour)) && v.BracketOpenedAt.Sub(v.MismatchSince) >= 12*time.Hour

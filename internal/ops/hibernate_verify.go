@@ -227,6 +227,7 @@ type Drill struct {
 	stagingErr error
 	fixedDir   string
 	inspect    func(string)
+	imageSlots map[string]bool
 }
 
 // VerifyHibernating restore-drills the given hosts in order and returns a
@@ -304,6 +305,7 @@ func VerifyHibernating(ctx context.Context, d Drill, hosts []HibernatingRoute, n
 		defer func() { publish(res.all()) }()
 	}
 
+	d.imageSlots = dbverify.ImageSlots(d.Prior)
 	visited := 0
 	for _, rt := range hosts {
 		if d.Max > 0 && visited >= d.Max {
@@ -629,6 +631,14 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		return v, drillDecided
 	}
 	v.TXID, v.WrittenAt, v.RestoredBytes = res.plan.TXID, res.plan.At, res.plan.RestoredBytes
+	if check.result.state == imageMatches || check.result.state == imageDiffers {
+		if !imageLeaseAbsent(lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)) {
+			check.result = imageResult{state: imageLease}
+		}
+		if ctx.Err() != nil {
+			return dbverify.Verdict{}, drillAbandoned
+		}
+	}
 	check.result.generation = res.generation
 	v.ImageCheck = d.imageVerdict(&v, id, check.result)
 	switch v.ImageCheck {
@@ -795,11 +805,9 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 			counter, err = verifyAt(ctx, listed, prefix, dir, plan.TXID)
 		}
 		switch {
-		case errors.Is(err, errNoDrillCounter):
-			return restoreResult{kind: restoreClean, plan: plan, counterErr: err}
-		case err == nil:
+		case err == nil || errors.Is(err, errNoDrillCounter):
 			resolved, _ := rd.(generationReader)
-			return restoreResult{kind: restoreClean, plan: plan, counter: counter, generation: resolved.generation}
+			return restoreResult{kind: restoreClean, plan: plan, counter: counter, counterErr: err, generation: resolved.generation}
 		case ctx.Err() != nil:
 			return restoreResult{kind: restoreUnavailable, plan: plan, err: err}
 		case errors.Is(err, lease.ErrCheckFailed):

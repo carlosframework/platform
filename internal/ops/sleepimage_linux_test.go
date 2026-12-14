@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -321,7 +322,7 @@ func TestSleepingMismatchBinding(t *testing.T) {
 	}
 }
 
-func TestSleepingUsesOneListingAndLeaseRead(t *testing.T) {
+func TestSleepingUsesOneListingAndTwoLeaseReads(t *testing.T) {
 	fx, _ := sleepingFixture(t)
 	var mu sync.Mutex
 	lists := map[string]map[int]int{}
@@ -335,7 +336,7 @@ func TestSleepingUsesOneListingAndLeaseRead(t *testing.T) {
 		return false, "", time.Time{}, nil
 	})
 	sleepNight(t, fx, time.Now().Add(time.Hour), imageMatches)
-	if opens != 1 || locks != 1 {
+	if opens != 1 || locks != 2 {
 		t.Fatalf("%d resolutions, %d locks", opens, locks)
 	}
 	for level := 0; level <= litestream.SnapshotLevel; level++ {
@@ -434,7 +435,7 @@ func TestSleepingChangeInsideClosingBracket(t *testing.T) {
 	if err := os.Truncate(path, 28); err != nil {
 		t.Fatal(err)
 	}
-	if got := fx.drill().imageVerdict(&dbverify.Verdict{}, drillIdentity{}, result); got != imageChanged {
+	if got := fx.drill().imageVerdict(&dbverify.Verdict{BracketOpenedAt: time.Now()}, drillIdentity{}, result); got != imageChanged {
 		t.Fatalf("used a changed image: %s", got)
 	}
 }
@@ -494,7 +495,7 @@ func TestSleepingFourGroups(t *testing.T) {
 	var code int
 	out := captureStdout(t, func() { code = fx.runner().run(t.Context()) })
 	record := fx.published(fxSelf)
-	if code != 0 || calls != len(want)+14 || len(record.Hosts) != len(want) {
+	if code != 0 || calls != len(want)+14+61 || len(record.Hosts) != len(want) {
 		t.Fatalf("exit %d, lease reads %d, recorded %d", code, calls, len(record.Hosts))
 	}
 	for _, line := range []string{
@@ -577,9 +578,9 @@ func TestSleepingTimeoutPreservesFirstNight(t *testing.T) {
 	d.Prior = &dbverify.Record{Hosts: map[string]dbverify.Verdict{sleepHost: first}}
 	timeout := first
 	timeout.BracketOpenedAt = now.Add(24 * time.Hour)
-	timeout.ImageCheck = imageLimit
 	timeout.ImageMismatch = ""
 	timeout.MismatchSince = time.Time{}
+	timeout.ImageCheck = d.imageVerdict(&timeout, drillIdentity{}, imageResult{state: imageLimit})
 	d.Prior = dbverify.Merge(d.Prior, fxSelf, timeout.BracketOpenedAt, []string{sleepHost}, map[string]dbverify.Verdict{sleepHost: timeout})
 	for _, tx := range []uint64{3, 4} {
 		next := timeout
@@ -627,5 +628,159 @@ func TestSleepingAlertAndRecordCaps(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSleepingLateLease(t *testing.T) {
+	for _, different := range []bool{false, true} {
+		t.Run(fmt.Sprint("different=", different), func(t *testing.T) {
+			fx, path := sleepingFixture(t)
+			if different {
+				db, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = db.Exec("INSERT INTO t(body) VALUES ('outside')"); err != nil {
+					t.Fatal(err)
+				}
+				if err = db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			listed := false
+			fx.onList[fx.prefix(sleepHost)] = func() { listed = true }
+			calls := 0
+			swap(t, &lockState, func(context.Context, string, string, string) (bool, string, time.Time, error) {
+				calls++
+				if listed {
+					return true, selfOwner(fxSelf), time.Now().Add(time.Hour), nil
+				}
+				return false, "", time.Time{}, nil
+			})
+			v := sleepNight(t, fx, time.Now().Add(time.Hour), imageLease)
+			if calls != 2 || v.Freshness != dbverify.FreshnessUnknown || v.ImageMismatch != "" {
+				t.Fatalf("calls %d, verdict %+v", calls, v)
+			}
+		})
+	}
+}
+
+func TestSleepingCopyBoundary(t *testing.T) {
+	now := time.Now().UTC()
+	d := newDrillFx(t).drill()
+	id := drillIdentity{instance: &provision.Record{}}
+	v := dbverify.Verdict{Identity: dbverify.Identity{Host: sleepHost, Incarnation: "one"}, Result: dbverify.ResultPassed, TXID: 3, Prefix: "hib/sleep", BracketOpenedAt: now}
+	r := imageResult{state: imageDiffers, generation: "g1", last: now.Add(-time.Minute), inode: 2}
+	v.ImageCheck = d.imageVerdict(&v, id, r)
+	d.Prior = &dbverify.Record{Hosts: map[string]dbverify.Verdict{sleepHost: v}}
+	for _, change := range []string{"rehome", "generation", "prefix", "txid"} {
+		t.Run(change, func(t *testing.T) {
+			next, obs := v, r
+			next.BracketOpenedAt = now.Add(24 * time.Hour)
+			next.ImageMismatch, next.MismatchSince = "", time.Time{}
+			obs.last = next.BracketOpenedAt.Add(-time.Minute)
+			copyID := drillIdentity{instance: &provision.Record{}}
+			switch change {
+			case "rehome":
+				copyID.instance.RegionChangedAt = now
+			case "generation":
+				obs.generation = "g2"
+			case "prefix":
+				next.Prefix = "elsewhere"
+			case "txid":
+				next.TXID++
+			}
+			unknown := next
+			obs.state = imageLimit
+			unknown.ImageCheck = d.imageVerdict(&unknown, copyID, obs)
+			merged := dbverify.Merge(d.Prior, fxSelf, next.BracketOpenedAt, []string{sleepHost}, map[string]dbverify.Verdict{sleepHost: unknown})
+			if merged.Hosts[sleepHost].ImageMismatch != "" {
+				t.Error("old evidence survived copy change")
+			}
+			obs.state = imageDiffers
+			if got := d.imageVerdict(&next, copyID, obs); got != imageRecent || !next.MismatchSince.Equal(next.BracketOpenedAt) {
+				t.Errorf("reused old date: %s", got)
+			}
+		})
+	}
+}
+
+func TestSleeping6400Differences(t *testing.T) {
+	now := time.Now().UTC()
+	rec := &dbverify.Record{V: 2, Box: fxSelf, CheckedAt: now, Hosts: map[string]dbverify.Verdict{}}
+	for i := range 6400 {
+		host := fmt.Sprintf("sleeping-%04d.example.org", i)
+		rec.Hosts[host] = dbverify.Verdict{Result: dbverify.ResultFailed, Reason: ReasonStale,
+			Identity: dbverify.Identity{Account: fxAccount, App: fxApp, Region: fxRegion, Host: host, Incarnation: strings.Repeat("a", 64)},
+			Prefix:   "instances/" + host, TXID: 12345, RestoredBytes: 268435456, Freshness: dbverify.FreshnessStale,
+			FirstSeen: now, VerifiedAt: now, WrittenAt: now, LastDecidedAt: now, BracketOpenedAt: now,
+			ImageCheck: imageDiffers, ImageMismatch: strings.Repeat("b", 64), MismatchSince: now}
+	}
+	fx := newRunFx(t)
+	if err := dbverify.Publish(t.Context(), fx.store, rec); err != nil {
+		t.Error(err)
+	} else {
+		count := 0
+		got := fx.published(fxSelf)
+		for _, v := range got.Hosts {
+			if v.ImageMismatch != "" {
+				count++
+			}
+		}
+		if got.Failures() != 6400 || count != 512 {
+			t.Errorf("failures %d, bindings %d", got.Failures(), count)
+		}
+	}
+	if err := writeLocalVerify(fx.dataDir, rec); err != nil {
+		t.Error(err)
+	} else if r, err := metrics.ReadVerify(localVerifyPath(fx.dataDir), now); err != nil || len(r.Failed) != 6400 {
+		t.Fatal("lost alerts")
+	}
+}
+
+func TestSleepingReservesUnvisitedEvidence(t *testing.T) {
+	d := newDrillFx(t).drill()
+	rec := &dbverify.Record{Hosts: map[string]dbverify.Verdict{}}
+	for i := range 512 {
+		rec.Hosts[fmt.Sprint(i)] = dbverify.Verdict{ImageMismatch: "prior"}
+	}
+	d.imageSlots = dbverify.ImageSlots(rec)
+	now := time.Now()
+	v := dbverify.Verdict{Identity: dbverify.Identity{Host: sleepHost}, BracketOpenedAt: now, TXID: 3}
+	r := imageResult{state: imageDiffers, last: now.Add(-time.Hour)}
+	if got := d.imageVerdict(&v, drillIdentity{}, r); got != imageLimit || v.ImageMismatch != "" {
+		t.Fatalf("overflow: %s, %+v", got, v)
+	}
+	v.Identity.Host = "1"
+	if got := d.imageVerdict(&v, drillIdentity{}, r); got != imageDiffers {
+		t.Fatalf("lost reserved slot: %s", got)
+	}
+}
+
+func TestSleepingEvidenceLimitedByBytes(t *testing.T) {
+	now := time.Now().UTC()
+	rec := &dbverify.Record{V: 2, Box: fxSelf, CheckedAt: now, Hosts: map[string]dbverify.Verdict{}}
+	for i := range 10 {
+		rec.Hosts[fmt.Sprint(i)] = dbverify.Verdict{Result: dbverify.ResultFailed, Reason: ReasonStale, FirstSeen: now}
+	}
+	base, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for h, v := range rec.Hosts {
+		v.ImageMismatch, v.MismatchSince = strings.Repeat("a", 64), now
+		rec.Hosts[h] = v
+	}
+	limit := len(base) + 150
+	raw, err := dbverify.MarshalFitted(rec, limit)
+	if err != nil || len(raw) > limit {
+		t.Fatalf("fitting: %d bytes, %v", len(raw), err)
+	}
+	var fit dbverify.Record
+	if err = json.Unmarshal(raw, &fit); err != nil {
+		t.Fatal(err)
+	}
+	if fit.Failures() != 10 || len(dbverify.ImageSlots(&fit)) != 1 || len(dbverify.ImageSlots(rec)) != 10 {
+		t.Fatal("lost failures, exceeded budget or mutated source")
 	}
 }
