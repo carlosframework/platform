@@ -438,6 +438,8 @@ A host behind a password gate ([carlos gate](/docs/cli#carlos-gate)) is watched 
 carlos deploy --app hello ./hello
 ```
 
+Without `--version`, deploy names the release after your latest git commit, and refuses if you have changes you haven't committed. If there is no commit, or no git repository at all, it makes a name from the build itself, like `build-3f9a1c2b7d4e`. The same build always gets the same name, and any change gets a new one.
+
 `carlos deploy --app hello --env PORT=8080 ./hello` creates the app and its first instance if they are missing, then deploys your built binary and waits for it to serve. Existing instances stay unchanged. Use `--region` to choose a new app’s region; for an existing app, it checks the region.
 
 Repeat `--env KEY=value` to set ordinary variables before shipping. They go into the environment bundle shared by the selected instances. If those instances use different bundles, select one with `--host`. Values are not printed, but remain in shell history; use `carlos secrets set` for secrets.

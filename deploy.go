@@ -143,7 +143,7 @@ func runDeploy(args []string) {
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to deploy through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
-	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
+	ver := versionFlag(fs, "version (default: the short git commit, or a name made from the build's contents when there is no commit)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
 	capsFile := fs.String("capabilities", "", "path to a JSON capability block (internal/caps) to embed in the manifest")
 	channelFlag := channelFlag(fs, "channel to promote to (default: resolved from the app's instances, or its one channel if it has no instances; error if ambiguous)")
@@ -191,14 +191,12 @@ func runDeploy(args []string) {
 	if _, _, aerr := deployAssets(flagAssets, assets, *noAssets, nil, *kind); aerr != nil {
 		log.Fatalf("deploy: %v", aerr)
 	}
-	if *ver == "" {
-		*ver = gitShortHead()
-	}
-	// The dirty-tree guard asks whether the OPERATOR TYPED --version (or its
-	// -v alias), not whether *ver holds a value — by the line above it always
-	// does. flagWasSet reads fs.Visit, so it is alias-aware and indifferent
-	// to where it is called relative to the default-fill.
-	if err := deployPreflight(".", flagWasSet(fs, "version")); err != nil {
+	// The dirty-tree guard in here asks whether the OPERATOR TYPED --version
+	// (or its -v alias), not whether *ver holds a value. flagWasSet reads
+	// fs.Visit, so it is alias-aware. With no commit to name the build
+	// after, *ver stays "" until prepareDeploy below.
+	var err error
+	if *ver, err = deployVersion(*ver, flagWasSet(fs, "version")); err != nil {
 		log.Fatal(err)
 	}
 	// --swap and --mail are ship's declarations, refused here as ship
@@ -210,7 +208,6 @@ func runDeploy(args []string) {
 	// app name may be left to resolution now, so with an omitted --app the
 	// read happens again once the name is known (ship's rule).
 	var capsSet *caps.Set
-	var err error
 	if *app != "" {
 		if capsSet, err = readCapabilities(*capsFile, *app); err != nil {
 			log.Fatal(err)
@@ -379,7 +376,8 @@ func runDeploy(args []string) {
 	if merr != nil {
 		log.Fatalf("deploy: %v", merr)
 	}
-	if err := deployArtifactPreflight(fs.Args(), *kind, *target); err != nil {
+	build := deployBuild{Kind: *kind, Capabilities: capsSet, Assets: assetPaths, Swap: *swap, Mail: *mail}
+	if *ver, err = sess.prepareDeploy(*ver, build, fs.Args(), *target); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
 	recs, truncated, total, err := sess.instanceList(ctx, acct, *app, "", "")
@@ -1489,16 +1487,16 @@ func deployPreflight(dir string, versionWasSet bool) error {
 		"which would name a commit this build does not match — commit, or pass --version explicitly", named)
 }
 
-// gitShortHead resolves --version's default: the working directory's short
-// git SHA. Fatal here (rather than a returned error) matches every other
-// "this environment is wrong" refusal in this binary — there is no sane
-// fallback value, only the operator's own --version.
+// gitShortHead is carlos canary's --version default: the working directory's
+// short git SHA. Fatal here (rather than a returned error) matches every
+// other "this environment is wrong" refusal in this binary: a canary is
+// named after its branch, so it has no use outside a repository.
 func gitShortHead() string {
-	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
-	if err != nil {
+	sha, err := gitCommit()
+	if err != nil || sha == "" {
 		log.Fatal("not in a git repository — pass --version")
 	}
-	return strings.TrimSpace(string(out))
+	return sha
 }
 
 // resolveDeployChannel picks the channel `carlos deploy` promotes to, and the
