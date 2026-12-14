@@ -78,33 +78,46 @@ func sampleThings() []lapseThing {
 	}
 }
 
+// sampleThings takes three places: a with two instances, b with one.
 func TestChooseOffNewestFirst(t *testing.T) {
-	got := refsOf(chooseOff(sampleThings(), 3))
-	if want := []string{"a2.example.com", "b1.example.com"}; !reflect.DeepEqual(got, want) {
+	got := refsOf(chooseOff(sampleThings(), 2))
+	if want := []string{"a2.example.com"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("off = %v, want %v", got, want)
 	}
 }
 
+// The keep page saves an instance with its app.
 func TestChooseOffKeepWins(t *testing.T) {
 	things := sampleThings()
-	things[3].Keep = true // b1
-	got := refsOf(chooseOff(things, 3))
-	if want := []string{"a1.example.com", "a2.example.com"}; !reflect.DeepEqual(got, want) {
+	things[2].Keep, things[3].Keep = true, true // b, b1
+	got := refsOf(chooseOff(things, 1))
+	if want := []string{"a", "a1.example.com", "a2.example.com"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("off = %v, want %v", got, want)
 	}
 }
 
-func TestChooseOffKeepImpliesTheApp(t *testing.T) {
+func TestChooseOffKeepWinsBetweenInstances(t *testing.T) {
 	things := sampleThings()
-	things[4].Keep = true // a2
-	got := refsOf(chooseOff(things, 2))
+	things[0].Keep, things[4].Keep = true, true // a, a2
+	got := refsOf(chooseOff(things, 1))
 	if want := []string{"a1.example.com", "b", "b1.example.com"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("off = %v, want %v (stays a, a2)", got, want)
 	}
 }
 
+// An instance kept without its app (saved before the two went together)
+// still keeps it.
+func TestChooseOffKeepImpliesTheApp(t *testing.T) {
+	things := sampleThings()
+	things[4].Keep = true // a2
+	got := refsOf(chooseOff(things, 2))
+	if slices.Contains(got, "a") || slices.Contains(got, "a2.example.com") {
+		t.Fatalf("off = %v, want a and a2 on", got)
+	}
+}
+
 func TestChooseOffUnderTheCapIsNothing(t *testing.T) {
-	if got := chooseOff(sampleThings(), 5); got != nil {
+	if got := chooseOff(sampleThings(), 3); got != nil {
 		t.Fatalf("at the cap: %v", got)
 	}
 	if got := chooseOff(sampleThings(), 9); got != nil {

@@ -134,7 +134,7 @@ func (s *Server) reserveDemoClaimWithKept(ctx context.Context, f claimFlow, acct
 	if d.ActiveJobID != "" {
 		return claimOp{}, ErrDemoBusy
 	}
-	if err = s.checkRunningThings(ctx, acct, 2); err != nil {
+	if err = s.checkRunningThings(ctx, acct, addsApp("", "")); err != nil {
 		return claimOp{}, err
 	}
 	if rq.hasExplicit {

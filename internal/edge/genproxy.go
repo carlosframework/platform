@@ -56,8 +56,8 @@ func dialUnixUntil(ctx context.Context, deadline time.Time, d *net.Dialer, resol
 }
 
 // genMovedError is a generation pool's dial giving up: its own socket is
-// gone and another generation is current. Nothing was sent, so the request
-// can go again on the current generation's pool.
+// gone and another generation is current. Only the caller knows whether
+// an earlier connection may already have carried the request.
 type genMovedError struct{ to GenInfo }
 
 func (e *genMovedError) Error() string {
@@ -302,13 +302,20 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		hb = &heldBody{rc: req.Body}
 		req.Body = hb
 	}
-	// wrote: some attempt's request headers went into a connection's
-	// write buffer (net/http fires WroteHeaders right after writing them),
-	// across every connection the transport tried, a reused one included.
-	var wrote atomic.Bool
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{WroteHeaders: func() { wrote.Store(true) }}))
+	// Remember every connection across net/http's internal attempts. A
+	// reused socket can carry a partial request before WroteHeaders, or
+	// the entire request before EOF triggers a redial. A failed redial
+	// proves nothing about that first attempt (#1943). Only a request
+	// that never got a connection may move to another generation or box.
+	var connected atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}))
+	unreached := func() bool {
+		return !connected.Load() && (hb == nil || !hb.wasRead())
+	}
 	notReached := func(err error) error {
-		if !wrote.Load() && (hb == nil || !hb.wasRead()) {
+		if unreached() {
 			return &appNotReachedError{err}
 		}
 		return err
@@ -344,7 +351,7 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		resp, err := gp.tr.RoundTrip(req)
 		var moved *genMovedError
-		if errors.As(err, &moved) && attempt < genRetries && (hb == nil || !hb.wasRead()) {
+		if errors.As(err, &moved) && attempt < genRetries && unreached() {
 			// The generation this request chose stopped being current before
 			// its dial completed. Nothing was sent and nothing of the body
 			// was read: send it again, on the current one.
@@ -358,8 +365,7 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			var dialErr *appDialError
 			if errors.As(err, &dialErr) {
 				// The last connection was never made; notReached also
-				// requires that no earlier one (a reused idle connection
-				// net/http tried first) had the request written to it.
+				// rules out an earlier connection on the same request.
 				return nil, notReached(err)
 			}
 			return nil, err
@@ -414,8 +420,8 @@ func waitServingGen(ctx context.Context, src GenSource, host string) (GenInfo, b
 //     request that chose the route before Reload dropped it dials after
 //     RetireExcept stopped its app, and the app will not come back.
 //
-// The request then fails with nothing written to the app, and
-// refuseUnreachedApp refuses it unprocessed: drill 3's box exited about
+// If the request never got an app connection, refuseUnreachedApp
+// refuses it unprocessed: drill 3's box exited about
 // 1.15 s after its SIGTERM, well inside the 13 s hold. Any other request
 // holds as before.
 func holdEnded(ctx context.Context, src GenSource, host string) bool {
@@ -514,9 +520,8 @@ func (e *appDialError) Unwrap() error { return e.error }
 
 // appNotReachedError is a generation round trip that failed before any of
 // the request reached the app (#511 R27): no current generation, a
-// generation that moved, or a dial that failed, with no request headers
-// written to any connection (net/http's WroteHeaders never fired, on any
-// attempt) and no byte of the body read.
+// generation that moved, or a dial that failed, with no app connection
+// obtained on any attempt and no byte of the body read.
 type appNotReachedError struct{ error }
 
 func (e *appNotReachedError) Unwrap() error { return e.error }

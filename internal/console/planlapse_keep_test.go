@@ -43,7 +43,7 @@ func TestKeepPageListsRunningThings(t *testing.T) {
 		t.Fatalf("GET = %d", status)
 	}
 	for _, want := range []string{planKeepCopy["keep.title"], "shop", "blog", "shop-1.example.com", "blog-1.example.com",
-		"shop-2.example.com", `value="` + keepValue(lapseInstance, "blog-1.example.com", at(-97)) + `"`, `value="` + keepValue(lapseApp, "shop", at(-100)) + `"`, "3 apps and instances"} {
+		"shop-2.example.com", `value="` + keepValue(lapseInstance, "blog-1.example.com", at(-97)) + `"`, `value="` + keepValue(lapseApp, "shop", at(-100)) + `"`, "covers 3 apps, "} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("keep page lacks %q:\n%s", want, body)
 		}
@@ -87,7 +87,7 @@ func keptRefs(t *testing.T, fx *consoleFixture, acct *Account) []string {
 
 func TestKeepSaveRefusesMoreThanTheCap(t *testing.T) {
 	fx, acct, c, csrf := keepFixture(t, false)
-	form := url.Values{"csrf": {csrf}, "keep": {keepValue(lapseApp, "shop", at(-100)), keepValue(lapseApp, "blog", at(-98)), keepValue(lapseInstance, "shop-1.example.com", at(-99)), keepValue(lapseInstance, "blog-1.example.com", at(-97))}}
+	form := url.Values{"csrf": {csrf}, "keep": {keepValue(lapseApp, "shop", at(-100)), keepValue(lapseApp, "blog", at(-98)), keepValue(lapseInstance, "shop-1.example.com", at(-99)), keepValue(lapseInstance, "shop-2.example.com", at(-96)), keepValue(lapseInstance, "blog-0.example.com", at(-98).Add(time.Minute)), keepValue(lapseInstance, "blog-1.example.com", at(-97))}}
 	if status, _, _ := postForm(t, c, keepURL(fx, acct), form); status != http.StatusSeeOther {
 		t.Fatalf("POST = %d, want a redirect", status)
 	}
@@ -101,16 +101,21 @@ func TestKeepSaveRefusesMoreThanTheCap(t *testing.T) {
 
 func TestKeepSaveImpliesTheApp(t *testing.T) {
 	fx, acct, c, csrf := keepFixture(t, false)
-	// Two instances of two unticked apps are four running things.
-	form := url.Values{"csrf": {csrf}, "keep": {keepValue(lapseInstance, "shop-1.example.com", at(-99)), keepValue(lapseInstance, "blog-1.example.com", at(-97))}}
+	// Two instances of each of two unticked apps take four places.
+	form := url.Values{"csrf": {csrf}, "keep": {keepValue(lapseInstance, "shop-1.example.com", at(-99)), keepValue(lapseInstance, "shop-2.example.com", at(-96)), keepValue(lapseInstance, "blog-0.example.com", at(-98).Add(time.Minute)), keepValue(lapseInstance, "blog-1.example.com", at(-97))}}
 	postForm(t, c, keepURL(fx, acct), form)
 	if got := keptRefs(t, fx, acct); got != nil {
 		t.Fatalf("over the cap through implied apps, kept %v", got)
 	}
-	form = url.Values{"csrf": {csrf}, "keep": {keepValue(lapseInstance, "blog-1.example.com", at(-97))}}
+	// Three of them fill the three places, and their apps come with them.
+	form = url.Values{"csrf": {csrf}, "keep": {keepValue(lapseInstance, "shop-1.example.com", at(-99)), keepValue(lapseInstance, "shop-2.example.com", at(-96)), keepValue(lapseInstance, "blog-1.example.com", at(-97))}}
 	postForm(t, c, keepURL(fx, acct), form)
-	if got, want := keptRefs(t, fx, acct), []string{"blog-1.example.com"}; !slices.Equal(got, want) {
-		t.Fatalf("kept %v, want %v", got, want)
+	if got, want := keptRefs(t, fx, acct), []string{"blog", "blog-1.example.com", "shop", "shop-1.example.com", "shop-2.example.com"}; !slices.Equal(got, want) {
+		t.Fatalf("kept %v, want %v: an instance is saved with its app", got, want)
+	}
+	fx.srv.planGracePass(context.Background(), time.Now())
+	if got, want := disabledOf(t, fx, acct), []string{"blog-0.example.com", "shop-0.example.com"}; !slices.Equal(got, want) {
+		t.Fatalf("disabled = %v, want %v: the apps of what is kept stay on", got, want)
 	}
 }
 
@@ -121,10 +126,10 @@ func TestKeepSaveSwapsWhatIsOffAtOnce(t *testing.T) {
 	if status != http.StatusSeeOther {
 		t.Fatalf("POST = %d", status)
 	}
-	if got, want := disabledOf(t, fx, acct), []string{"shop-1.example.com", "shop-2.example.com"}; !slices.Equal(got, want) {
+	if got, want := disabledOf(t, fx, acct), []string{"blog-0.example.com", "shop-2.example.com"}; !slices.Equal(got, want) {
 		t.Fatalf("after keeping blog-1: disabled = %v, want %v", got, want)
 	}
-	if got, want := publishedDisabled(t, fx, acct), []string{"shop-1.example.com", "shop-2.example.com"}; !slices.Equal(got, want) {
+	if got, want := publishedDisabled(t, fx, acct), []string{"blog-0.example.com", "shop-2.example.com"}; !slices.Equal(got, want) {
 		t.Fatalf("record not republished in the same request: %v", got)
 	}
 }

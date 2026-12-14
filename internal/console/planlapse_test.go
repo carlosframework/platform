@@ -191,9 +191,10 @@ func TestApplyAccountPlanWithoutACatalogWritesOnlyThePlan(t *testing.T) {
 	}
 }
 
-// lapseFixture is an account on personal with five running things (apps
-// shop and blog, instances shop-1, blog-1 and shop-2, oldest first) and
-// owners reachable by a fake mailer. Moving it to free (cap 3) is a lapse.
+// lapseFixture is an account on personal using five places (apps shop and
+// blog, each with the first instance that comes with it, shop-0 and blog-0,
+// then instances shop-1, blog-1 and shop-2, oldest first) and owners
+// reachable by a fake mailer. Moving it to free (cap 3) is a lapse.
 func lapseFixture(t *testing.T) (*consoleFixture, *Account, *fakeConsoleMail) {
 	t.Helper()
 	fx := newConsoleFixture(t)
@@ -203,8 +204,10 @@ func lapseFixture(t *testing.T) (*consoleFixture, *Account, *fakeConsoleMail) {
 	fx.srv.sendFederated = nil
 	acct := planAccount(t, fx, 501)
 	lapseApp_(t, fx, acct, "shop", at(-100))
+	lapseInstanceRec(t, fx, acct, "shop", "shop-0.example.com", at(-100).Add(time.Minute))
 	lapseInstanceRec(t, fx, acct, "shop", "shop-1.example.com", at(-99))
 	lapseApp_(t, fx, acct, "blog", at(-98))
+	lapseInstanceRec(t, fx, acct, "blog", "blog-0.example.com", at(-98).Add(time.Minute))
 	lapseInstanceRec(t, fx, acct, "blog", "blog-1.example.com", at(-97))
 	lapseInstanceRec(t, fx, acct, "shop", "shop-2.example.com", at(-96))
 	applyPlan(t, fx, acct, "personal", nil, nil, planNow.Add(-time.Hour))

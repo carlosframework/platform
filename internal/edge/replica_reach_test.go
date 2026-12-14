@@ -35,6 +35,8 @@ const (
 	framerHangUp       = "hang-up"        // close the wire once the handshake is done
 	framerDiesOnPick   = "dies-on-pick"   // like hang-up, but only once the hub has picked the copy
 	// R26: the box answers a stream's HEADERS with
+	framerRefusesData   = "refuses-data"
+	framerResetData     = "reset-data"
 	framerRefuses       = "refuses"        // RST_STREAM REFUSED_STREAM
 	framerResetInternal = "reset-internal" // RST_STREAM INTERNAL_ERROR
 	framerGoAwayBelow   = "goaway-below"   // a graceful GOAWAY whose last stream is below it
@@ -73,6 +75,7 @@ func replicaFramerBox(t *testing.T, hub *TunnelHub, p *replicaProber, host, box,
 		}()
 		write := func(f func() error) { writes <- f }
 		write(func() error { return fr.WriteSettings() })
+		reset := false
 		for {
 			f, err := fr.ReadFrame()
 			if err != nil {
@@ -87,6 +90,15 @@ func replicaFramerBox(t *testing.T, hub *TunnelHub, p *replicaProber, host, box,
 				write(func() error { return fr.WriteSettingsAck() })
 				if mode == framerGoAway {
 					write(func() error { return fr.WriteGoAway(0, http2.ErrCodeNo, nil) })
+				}
+			case *http2.DataFrame:
+				if !reset && (mode == framerRefusesData || mode == framerResetData) {
+					reset = true
+					id, code := f.StreamID, http2.ErrCodeRefusedStream
+					if mode == framerResetData {
+						code = http2.ErrCodeInternal
+					}
+					write(func() error { return fr.WriteRSTStream(id, code) })
 				}
 			case *http2.HeadersFrame:
 				fb.headers.Add(1)
@@ -405,5 +417,33 @@ func TestReplicaRefusedPostServedBySurvivor(t *testing.T) {
 				t.Fatalf("%s: the refusing copy stayed live: %+v", c.mode, live)
 			}
 		})
+	}
+}
+
+// A spent stream cannot be sent again. Only an explicit refusal tells
+// the uploader that retrying is safe (#1943).
+func TestReplicaSpentUpload(t *testing.T) {
+	for _, mode := range []string{framerRefusesData, framerResetData} {
+		for _, size := range []string{"over-limit", "unknown"} {
+			t.Run(mode+"/"+size, func(t *testing.T) {
+				var peer atomic.Int32
+				hub, p, rt := replicaProxyFixture(t, func(http.ResponseWriter, *http.Request) {}, func(http.ResponseWriter, *http.Request) { peer.Add(1) })
+				fb := replicaFramerBox(t, hub, p, rt.Host, "box-00", mode)
+				req := httptest.NewRequest("POST", "https://shop.example.com/upload", strings.NewReader(strings.Repeat("x", replayBodyLimit+1)))
+				if size == "unknown" {
+					req.ContentLength = -1
+				}
+				w := httptest.NewRecorder()
+				rp := replicaProxy(rt.Host, "pi", p, hub)
+				newReplicaBodyProxy(&Edge{}, rp, rp).ServeHTTP(w, req)
+				want, retry := 502, ""
+				if mode == framerRefusesData {
+					want, retry = 503, "2"
+				}
+				if w.Code != want || w.Header().Get("Retry-After") != retry || peer.Load() != 0 || fb.headers.Load() != 1 {
+					t.Fatalf("got %d Retry-After %q, attempts %d/%d", w.Code, w.Header().Get("Retry-After"), fb.headers.Load(), peer.Load())
+				}
+			})
+		}
 	}
 }

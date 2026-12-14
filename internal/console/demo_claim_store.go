@@ -234,29 +234,23 @@ func (s *Store) reserveDemoClaimRows(ctx context.Context, f claimFlow, op claimO
 	return op, nil
 }
 
-// Only subtract things the caller's ordinary count actually included. A
-// missing/trashed app still reserves both slots until cleanup is confirmed.
-func (s *Store) demoClaimReservedThings(ctx context.Context, accountID int64, live map[string]bool, records map[string]bool) (int, error) {
+// addDemoClaimReservations adds to apps what unfinished demo claims hold:
+// each claim's app and that app's instance. A missing or trashed app still
+// reserves its app and instance until cleanup is confirmed.
+func (s *Store) addDemoClaimReservations(ctx context.Context, accountID int64, apps appHosts) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT app,host FROM demo_claim_ops WHERE account_id=? AND phase NOT IN ('done','aborted')`, accountID)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer rows.Close()
-	extra := 0
 	for rows.Next() {
 		var app, host string
 		if err := rows.Scan(&app, &host); err != nil {
-			return 0, err
+			return err
 		}
-		extra += 2
-		if live[app] {
-			extra--
-			if records[app+"/"+host] {
-				extra--
-			}
-		}
+		apps.add(app, host)
 	}
-	return extra, rows.Err()
+	return rows.Err()
 }
 
 func (s *Store) demoClaimStatusFlow(ctx context.Context, raw string, now time.Time) (claimFlow, error) {

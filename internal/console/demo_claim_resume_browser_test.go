@@ -178,7 +178,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 	capacity.cfg.PlanCatalog = examplePlanCatalog(t)
 	room := newClaimBrowser(t, capacity, capacityToken)
 	room.login("shop@example.com", MethodEmail, true)
-	for i, name := range []string{"Full account", "Almost full account"} {
+	for i, name := range []string{"Full account", "Over-full account"} {
 		a := claimAccount(t, capacity, int64(701+i), "shop@example.com", RoleOwner)
 		if _, err := capacity.store.db.Exec(`UPDATE accounts SET name=? WHERE id=?`, name, a.ID); err != nil {
 			t.Fatal(err)
@@ -186,14 +186,14 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 		if _, err := capacity.store.CreateAppIn(a.ID, "shop", "shop@example.com", time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		for j := 0; j < 2-i; j++ {
+		for j := 0; j < 3+i; j++ {
 			if _, err := capacity.cfg.Releases.Put(t.Context(), provision.RecordKey(a.Sqid, "shop", fmt.Sprintf("shop%d.example.com", j)), []byte(`{}`), ""); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	// Thirty accounts, as one person had on production: sponsored (no cap),
-	// capped with room, full, short of room and view-only rows.
+	// capped with room, full and view-only rows.
 	picker, _, pickerToken := claimTestServer(t)
 	picker.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, picker.handleStatic)
 	pickerServer := httptest.NewServer(picker.mux)
@@ -220,7 +220,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 			}
 			apps = 17
 		case 3, 10:
-			apps, instances = 1, 2
+			apps, instances = 1, 3
 		case 6:
 			apps, instances = 1, 1
 		}

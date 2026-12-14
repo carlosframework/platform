@@ -320,6 +320,12 @@ func (t *replicaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		if !replicas.RetryAllowed(req.Method, dispatched, responseStarted) {
 			return nil, &replicaUnrepeatedError{last}
 		}
+		// A refused stream can spend an upload the hub cannot rewind.
+		// No app received it, so let the client retry (503), even with
+		// a healthy peer. Never give that advice after uncertain delivery.
+		if !anyDispatched && consumed && body != nil && getBody == nil {
+			return nil, errReplicaUnavailable
+		}
 	}
 	if !anyDispatched && len(t.p.Live(t.host)) == 0 {
 		return nil, errReplicaUnavailable

@@ -96,6 +96,9 @@ type apiSession struct {
 	// shipAssets is the release's asset folders for ship (--assets), set by
 	// runShip, carried exactly as shipSwap is. nil sends no assets key.
 	shipAssets []string
+	// shipNamed is the bytes ship's version was made from, set by
+	// prepareDeploy: ship sends exactly these or nothing. nil checks nothing.
+	shipNamed map[string]shippedArtifact
 }
 
 // resolveMode decides which mode the CLI is in. (nil, nil) means direct mode
@@ -5160,12 +5163,15 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			return err
 		}
 		for _, name := range names {
-			if err := writeFilePart(mw, name, files[name]); err != nil {
+			if err := s.shipPart(mw, name, files[name]); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if errors.Is(err, errDeployBuildChanged) {
+		err = errDeployBuildChanged // without the request it stopped
+	}
 	if err != nil {
 		return apiShipResult{}, err
 	}

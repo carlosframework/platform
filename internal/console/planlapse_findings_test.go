@@ -178,8 +178,8 @@ func TestKeepSaveRefusesAReplacedIncarnation(t *testing.T) {
 func TestKeepPageShowsAnOffAppsWorkerOff(t *testing.T) {
 	fx, acct, c, _ := keepFixture(t, false)
 	worker := lapseSidecarRec(t, fx, acct, "blog", "mailer", at(-95))
-	// Free covers 3: shop, shop-1 and blog stay; keep shop-2 and blog-1 so
-	// that the blog app itself goes off with its worker.
+	// Free covers 3: keeping shop-1 and shop-2 leaves one place, which
+	// shop-0 takes, so the blog app itself goes off with its worker.
 	for _, ref := range []string{"shop-2.example.com", "shop-1.example.com"} {
 		if err := fx.st.PutLapseItem(context.Background(), lapseItem{AccountID: acct.ID, App: "shop", Kind: lapseInstance, Ref: ref,
 			ThingCreated: thingCreated(ref), Keep: true, UpdatedAt: time.Now()}); err != nil {

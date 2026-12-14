@@ -45,7 +45,7 @@ func TestPlanChecksPassWithoutACatalog(t *testing.T) {
 	capsSidecar(t, fx, acct, "appa", "w2")
 	ctx := context.Background()
 	for name, err := range map[string]error{
-		"running things": fx.srv.checkRunningThings(ctx, acct, 1),
+		"running things": fx.srv.checkRunningThings(ctx, acct, addsApp("another")),
 		"sidecars":       fx.srv.checkSidecars(ctx, acct, "appa"),
 		"free account":   fx.srv.checkNewFreeAccount("owner" + acct.Sqid + "@example.com"),
 		"fleets":         fx.srv.checkFleets(acct),
@@ -57,7 +57,7 @@ func TestPlanChecksPassWithoutACatalog(t *testing.T) {
 	}
 }
 
-func TestLiveAppCountCountsRestoringNotTrashed(t *testing.T) {
+func TestRunningThingsCountsRestoringNotTrashed(t *testing.T) {
 	fx := newConsoleFixture(t)
 	acct := planAccount(t, fx, 501)
 	for _, app := range []string{"live", "gone", "coming-back"} {
@@ -69,8 +69,8 @@ func TestLiveAppCountCountsRestoringNotTrashed(t *testing.T) {
 	if _, err := fx.st.db.Exec(`UPDATE apps SET restoring = 1 WHERE account_id = ? AND app = 'coming-back'`, acct.ID); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := fx.st.LiveAppCount(acct.ID); err != nil || n != 2 {
-		t.Fatalf("LiveAppCount = %d, %v; want 2 (live + restoring)", n, err)
+	if n, err := fx.srv.runningThings(context.Background(), acct); err != nil || n != 2 {
+		t.Fatalf("runningThings = %d, %v; want 2 (live + restoring)", n, err)
 	}
 }
 
@@ -87,8 +87,8 @@ func TestRunningThingsCountsAppsAndInstances(t *testing.T) {
 	if err := fx.st.TrashAppRow(acct.ID, "old", planNow); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := fx.srv.runningThings(context.Background(), acct); err != nil || n != 5 {
-		t.Fatalf("runningThings = %d, %v; want 5 (2 apps + 3 instances; the trashed app and its instance do not count)", n, err)
+	if n, err := fx.srv.runningThings(context.Background(), acct); err != nil || n != 3 {
+		t.Fatalf("runningThings = %d, %v; want 3 (shop with two instances, blog with one; the trashed app and its instance do not count)", n, err)
 	}
 }
 
@@ -98,11 +98,11 @@ func TestRunningThingsCapAtAndBelow(t *testing.T) {
 	acct := planAccount(t, fx, 501)
 	capsApp(t, fx, acct, "one")
 	capsApp(t, fx, acct, "two")
-	if err := fx.srv.checkRunningThings(context.Background(), acct, 1); err != nil {
+	if err := fx.srv.checkRunningThings(context.Background(), acct, addsApp("another")); err != nil {
 		t.Fatalf("at 2 of 3: %v", err)
 	}
 	capsApp(t, fx, acct, "three")
-	if err := fx.srv.checkRunningThings(context.Background(), acct, 1); !isCap(err) {
+	if err := fx.srv.checkRunningThings(context.Background(), acct, addsApp("another")); !isCap(err) {
 		t.Fatalf("at 3 of 3: %v, want a plan cap", err)
 	}
 }
@@ -117,7 +117,7 @@ func TestRunningThingsCapUsesEffectiveLimits(t *testing.T) {
 	for i := range 4 {
 		capsApp(t, fx, acct, "app"+string(rune('a'+i)))
 	}
-	if err := fx.srv.checkRunningThings(context.Background(), acct, 1); err != nil {
+	if err := fx.srv.checkRunningThings(context.Background(), acct, addsApp("another")); err != nil {
 		t.Fatalf("sponsored 300, running 4: %v", err)
 	}
 }
@@ -195,15 +195,16 @@ func TestRestoreCountsTheAppsInstances(t *testing.T) {
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	acct := planAccount(t, fx, 501)
 	capsApp(t, fx, acct, "live")
+	capsApp(t, fx, acct, "two")
 	capsApp(t, fx, acct, "old")
 	capsInstance(t, fx, acct, "old", "a.old.example.com")
 	capsInstance(t, fx, acct, "old", "b.old.example.com")
 	if err := fx.st.TrashAppRow(acct.ID, "old", planNow); err != nil {
 		t.Fatal(err)
 	}
-	// One running thing of three: restoring "old" would make four.
+	// Two places of three: restoring "old" would make four.
 	if err := fx.srv.checkRestore(context.Background(), acct, "old"); !isCap(err) {
-		t.Fatalf("restore bringing back an app and two instances at 1 of 3: %v, want a plan cap", err)
+		t.Fatalf("restore bringing back an app with two instances at 2 of 3: %v, want a plan cap", err)
 	}
 }
 
@@ -214,12 +215,13 @@ func TestCreateCountsAnAdoptedAppsInstances(t *testing.T) {
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
 	acct := planAccount(t, fx, 501)
 	capsApp(t, fx, acct, "live")
+	capsApp(t, fx, acct, "two")
 	capsInstance(t, fx, acct, "legacy", "a.legacy.example.com")
 	capsInstance(t, fx, acct, "legacy", "b.legacy.example.com")
 	if err := fx.srv.checkCreateApp(context.Background(), acct, "legacy"); !isCap(err) {
-		t.Fatalf("adopting an app with two instances at 1 of 3: %v, want a plan cap", err)
+		t.Fatalf("adopting an app with two instances at 2 of 3: %v, want a plan cap", err)
 	}
 	if err := fx.srv.checkCreateApp(context.Background(), acct, "fresh"); err != nil {
-		t.Fatalf("a new app at 1 of 3: %v", err)
+		t.Fatalf("a new app at 2 of 3: %v", err)
 	}
 }

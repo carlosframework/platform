@@ -217,21 +217,19 @@ func (s *Server) handlePlanKeepSave(w http.ResponseWriter, r *http.Request) {
 		}
 		keep[lapseKey(x.Kind, x.Ref)] = true
 	}
-	// Count what stays: a kept instance keeps its app.
-	apps, things, perApp := map[string]bool{}, 0, map[string]int{}
+	// Count what stays as the cap does: a kept instance keeps its app.
+	var staying []lapseThing
+	perApp := map[string]int{}
 	for key := range keep {
 		x := byKey[key]
 		switch x.Kind {
 		case lapseApp, lapseInstance:
-			if x.Kind == lapseInstance {
-				things++
-			}
-			apps[x.App] = true
+			staying = append(staying, x)
 		case lapseSidecar:
 			perApp[x.App]++
 		}
 	}
-	things += len(apps)
+	things := placesUsed(lapseApps(staying))
 	if l.RunningThings > 0 && things > l.RunningThings {
 		fail(fmt.Sprintf(planKeepCopy["keep.too_many"], things, l.RunningThings))
 		return
@@ -241,6 +239,11 @@ func (s *Server) handlePlanKeepSave(w http.ResponseWriter, r *http.Request) {
 			fail(fmt.Sprintf(planKeepCopy["keep.too_many"], n, l.SidecarsPerApp))
 			return
 		}
+	}
+	chosen := len(keep)
+	for _, x := range staying {
+		// An instance is saved with its app, so chooseOff ranks the app too.
+		keep[lapseKey(lapseApp, x.App)] = true
 	}
 	items, err := s.store.LapseItems(acct.ID)
 	if err != nil {
@@ -277,7 +280,7 @@ func (s *Server) handlePlanKeepSave(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.audit(acct, accountAuditSubject, addr, "plan.keep", fmt.Sprintf("chose %d things to keep", len(keep)))
+	s.audit(acct, accountAuditSubject, addr, "plan.keep", fmt.Sprintf("chose %d things to keep", chosen))
 	// Take effect at once: re-converge, then publish.
 	if err := s.planGraceAccountLocked(r.Context(), acct, now); err != nil {
 		log.Printf("console: plan keep %s: grace: %v", acct.Sqid, err)
