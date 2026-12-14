@@ -1,28 +1,8 @@
 package ops
 
-// Is the replica CURRENT, not merely restorable?
-//
-// The drill's original question — "does this replica restore clean?" — has a
-// blind spot that only shows up in the failure it is meant to catch. A
-// replicator that dies leaves behind a replica that is valid SQLite, restores
-// perfectly, and passes `integrity_check` forever, while the database it
-// mirrors moves on without it. The drill stays green; the backup quietly
-// becomes a snapshot of the day the replicator died.
-//
-// This is not hypothetical. On 2026-08-11 the flagship's litestream exited
-// with "permission denied" writing its shadow WAL into a DynamicUser tenant's
-// state directory (a root drop-in fixed it the same minute). Had nobody been
-// watching the journal, nothing in the platform would have said a word: the
-// next morning's drill would have restored four frozen replicas and reported
-// them clean.
-//
-// The signal used here is SQLite's own: the file-change counter in the
-// database header, which advances on every write transaction that reaches the
-// main database file. Compare the source's counter with the restored copy's,
-// and a replica that has stopped tracking its source shows up as a number that
-// stopped moving. No S3 layout knowledge, no litestream version dependency,
-// no clock skew between machines — the comparison is between two files this
-// process just read.
+// Both drills compare SQLite main-file change counters. A lower
+// restored counter after the grace period is a failure. Equal counters
+// cannot establish database identity or account for WAL-only commits.
 
 import (
 	"fmt"
@@ -32,27 +12,15 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 )
 
-// staleGrace is how long a source must have been QUIET before a replica that
-// trails it is called stale. It exists to make false alarms impossible in the
-// ordinary case: a database written seconds before the drill ran is expected
-// to be a transaction or two ahead of its replica, and reporting that as a
-// fault would put the drill permanently red on the busiest — most valuable —
-// databases on the box, which is precisely how a check stops being read.
-//
-// 15 minutes is far longer than any replication lag this fleet has (litestream
-// syncs on change, seconds at most) and far shorter than the gap that matters
-// (a replicator that died).
+// Allow recent writes time to replicate before failing a lower counter.
 const staleGrace = 15 * time.Minute
 
 type freshness int
 
 const (
-	// freshnessCurrent: the replica is level with or ahead of a source in
-	// rollback-journal mode (header bytes 18 and 19 both 1), whose change
-	// counter moves on every commit. The only outcome that counts as current.
-	freshnessCurrent freshness = iota
-	// freshnessStale: the source has been quiet for longer than staleGrace and
-	// the replica is STILL behind it. Replication is not happening.
+	// Only the counter ordering is known, even for rollback journals.
+	freshnessNotBehind freshness = iota
+	// A lower counter after the grace period.
 	freshnessStale
 	// freshnessNoSource: the config names a database that is not on disk. The
 	// replica cannot ever advance again, and nothing is watching the gap.
@@ -67,10 +35,10 @@ const (
 
 func (f freshness) String() string {
 	switch f {
-	case freshnessCurrent:
-		return "current"
+	case freshnessNotBehind:
+		return "not behind"
 	case freshnessStale:
-		return "STALE"
+		return "behind"
 	case freshnessNoSource:
 		return "no-source"
 	default:
@@ -107,20 +75,15 @@ func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime 
 	if err != nil {
 		return freshnessUnknown, fmt.Sprintf("source header unreadable: %v", err)
 	}
+	if mode != [2]byte{1, 1} && mode != [2]byte{2, 2} {
+		return freshnessUnknown, fmt.Sprintf("journal mode not recognised: header bytes 18 and 19 are %d and %d", mode[0], mode[1])
+	}
 	if restoredCounter >= srcCounter {
-		switch mode {
-		case [2]byte{1, 1}:
-			// Rollback journal: every commit moves the counter.
-			return freshnessCurrent, ""
-		case [2]byte{2, 2}:
-			// In WAL mode a commit does not move the counter; only a
-			// checkpoint does. A copy level with it may still lack every
-			// write since the last checkpoint.
+		if mode == [2]byte{2, 2} {
+			// A level main-file counter can miss every uncheckpointed write.
 			return freshnessUnknown, "WAL mode, where the change counter does not track writes"
-		default:
-			// Only (1,1) is evidence that commits move the counter.
-			return freshnessUnknown, fmt.Sprintf("journal mode not recognised: header bytes 18 and 19 are %d and %d", mode[0], mode[1])
 		}
+		return freshnessNotBehind, ""
 	}
 	if quiet := time.Since(srcModTime); quiet <= staleGrace {
 		// Behind, but the source was written within the grace window. That
@@ -129,7 +92,7 @@ func replicaFreshnessCounter(srcPath string, restoredCounter uint32, srcModTime 
 		return freshnessUnknown, fmt.Sprintf("behind a write made in the last %d minutes", int(staleGrace/time.Minute))
 	}
 	return freshnessStale, fmt.Sprintf(
-		"replica is at change %d, the live database at %d, and the database has been quiet since %s — replication has stopped",
+		"backup change counter %d, live file %d, live file unchanged since %s",
 		restoredCounter, srcCounter, srcModTime.UTC().Format(time.RFC3339))
 }
 

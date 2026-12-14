@@ -389,20 +389,8 @@ func verifyRestored(ctx context.Context, prefix, dir string, restore func(out st
 	return ChangeCounter(out)
 }
 
-// ChangeCounter reads the SQLite file-change counter: bytes 24-27 of the
-// database header, big-endian. SQLite increments it on every write transaction
-// that modifies the main database file, which makes it the cheapest honest
-// answer to "is this replica still tracking its source?" — compare the number
-// on the live database with the number on a restored copy.
-//
-// It lives here, beside CheckDB and Restore, because both drills need it: the
-// box-wide one (internal/ops) and the hibernation one, which restores through
-// VerifyReplica.
-//
-// In WAL mode the counter in the main file only advances at a checkpoint, so a
-// source with a hot WAL reads LOWER than reality. That skew is deliberately
-// harmless: it can only make a stale replica look current (a missed alarm),
-// never a current replica look stale (a false one).
+// ChangeCounter reads the big-endian change counter at bytes 24-27.
+// It cannot identify a database or account for uncheckpointed WAL writes.
 func ChangeCounter(path string) (uint32, error) {
 	h, err := ReadHeader(path)
 	return h.Counter, err
@@ -420,10 +408,9 @@ type Header struct {
 // sqliteSignature is the 16 bytes every SQLite database begins with.
 const sqliteSignature = "SQLite format 3\x00"
 
-// ReadHeader reads path's SQLite header in one read. Nothing in it is
-// evidence unless the file carries SQLite's whole 16-byte signature, which
-// SQLite itself requires. An error opening the file is returned as it is,
-// so os.IsNotExist sees it.
+// ReadHeader checks the fixed SQLite header and file extent before
+// trusting the counter. This is not a page integrity or identity check.
+// Keep the original open error so callers can distinguish a missing file.
 func ReadHeader(path string) (Header, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -431,14 +418,40 @@ func ReadHeader(path string) (Header, error) {
 	}
 	defer f.Close()
 
-	var header [28]byte
+	var header [100]byte
 	if _, err := io.ReadFull(f, header[:]); err != nil {
 		return Header{}, fmt.Errorf("read header: %w", err)
 	}
 	if string(header[:len(sqliteSignature)]) != sqliteSignature {
 		return Header{}, fmt.Errorf("not a SQLite database")
 	}
+	info, err := f.Stat()
+	if err != nil {
+		return Header{}, err
+	}
+	if !info.Mode().IsRegular() || !validSQLiteHeader(header, info.Size()) {
+		return Header{}, fmt.Errorf("invalid SQLite database header or file size")
+	}
 	return Header{Counter: binary.BigEndian.Uint32(header[24:28]), Mode: [2]byte{header[18], header[19]}}, nil
+}
+
+// The database size in pages is authoritative only when the change
+// counter matches version-valid-for. WAL checkpointing can leave the
+// physical extent larger than the committed image (SQLite format §1.3).
+func validSQLiteHeader(h [100]byte, size int64) bool {
+	page := int64(binary.BigEndian.Uint16(h[16:18]))
+	if page == 1 {
+		page = 65536
+	}
+	if page < 512 || page&(page-1) != 0 || page-int64(h[20]) < 480 || size < page || size%page != 0 {
+		return false
+	}
+	if h[21] != 64 || h[22] != 32 || h[23] != 32 || binary.BigEndian.Uint32(h[44:48]) > 4 ||
+		binary.BigEndian.Uint32(h[56:60]) > 3 || [20]byte(h[72:92]) != [20]byte{} {
+		return false
+	}
+	pages := binary.BigEndian.Uint32(h[28:32])
+	return binary.BigEndian.Uint32(h[24:28]) != binary.BigEndian.Uint32(h[92:96]) || int64(pages) <= size/page
 }
 
 // HasReplica reports whether the host at s3://bucket/prefix has a replica

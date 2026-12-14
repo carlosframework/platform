@@ -1,8 +1,8 @@
-# Review brief for #1935, round 1 of 3
+# Review brief for #1935, round 2 of 3
 
 Review the tip of `backup-freshness-check` on carlos/platform against the
 merge base with Amadan main. Record the full tip supplied by the coordinator
-in the verdict. This is the first review of the journal change. The two
+in the verdict. The two
 earlier #290 designs concerned detection and have no implementation here.
 
 Use the merged durability design §5.2, member backups design §5 and plain
@@ -20,6 +20,23 @@ The coordinator narrowed the task to reporting unknown freshness in both
 nightly journals. Unknown alone must leave the unit successful and must
 not page. Detecting stalled replication behind a permission boundary needs
 a separate ruling. No new reader, access grant or replication change.
+
+## Round 1
+
+Independent Astra at 1747bda750d4fc804d77df00c9ee700d6591ec4a found
+one P1 and approved the census for that tip. The invariant is that a
+journal result must never imply more than a change-counter comparison.
+A different one-insert source and a copy truncated to 28 bytes both
+elicited success and a claim of currency. First give a disposition on
+that P1, then any new findings. Check the refreshed census independently.
+
+The coordinator ruled that a valid rollback-journal source with a counter
+no higher than the restored counter must be reported as not behind.
+Do not collapse that case into unknown. Neither identity nor latest writes
+can be proved. Reject malformed or incomplete header evidence and keep
+inconclusive WAL comparisons unknown. No extra path or sidecar access.
+The counter and mode now come from the full fixed header with a size
+check on the already open descriptor.
 
 ## What to check
 

@@ -524,7 +524,7 @@ func TestReplicaFreshness(t *testing.T) {
 		t.Fatalf("a replica behind a just-written source = %v, want unknown (behind a recent write)", v)
 	}
 	// Caught up.
-	if v, _ := replicaFreshness(local, local, long); v != freshnessCurrent {
+	if v, _ := replicaFreshness(local, local, long); v != freshnessNotBehind {
 		t.Fatalf("an up-to-date replica = %v, want current", v)
 	}
 	// The source is gone: a config naming a database that no longer exists is
@@ -578,7 +578,7 @@ func TestRestoreVerifyFailsOnAStaleReplica(t *testing.T) {
 	if err == nil {
 		t.Fatal("a replica frozen at the moment its replicator died passed the drill")
 	}
-	if !strings.Contains(err.Error(), "STOPPED TRACKING") {
+	if !strings.Contains(err.Error(), "behind or missing their source") {
 		t.Fatalf("error does not name the failure: %v", err)
 	}
 }

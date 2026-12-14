@@ -418,7 +418,9 @@ func printVerdict(host string, v dbverify.Verdict) {
 	case v.OK() && v.Freshness != dbverify.FreshnessNotStale:
 		fmt.Printf("UNKNOWN    %s (restored clean, freshness unknown, txid %d)\n", host, v.TXID)
 	case v.OK():
-		fmt.Printf("ok         %s (txid %d, freshness %s)\n", host, v.TXID, v.Freshness)
+		fmt.Printf("NOT BEHIND %s (restored clean, change counter not behind the live file, txid %d)\n", host, v.TXID)
+	case v.Result == dbverify.ResultFailed && v.Freshness == dbverify.FreshnessStale:
+		fmt.Printf("BEHIND     %s: %s\n", host, v.Detail)
 	case v.Unverified():
 		fmt.Printf("unverified %s: %s %s\n", host, v.Reason, v.Detail)
 	default:
@@ -813,7 +815,7 @@ func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string
 		// replica can never advance again. A failure, though staleness
 		// itself was not measured.
 		return dbverify.FreshnessUnknown, true, detail
-	case freshnessCurrent:
+	case freshnessNotBehind:
 		if rt.DBPath == "" {
 			return dbverify.FreshnessUnknown, false, "" // nothing was compared
 		}
