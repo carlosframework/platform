@@ -3,6 +3,217 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.61.0",
+      "date": "2026-12-14",
+      "sha": "2a9063a20b3a810f1aafa125e858ca3506f0003b",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.61.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Fixed a brief burst of 503 errors during fleet updates.** A healthy copy can now take a request that a stopped copy never received. We also fixed a case where a request could reach two versions of an app during a deploy.\n- **Deploy without a git commit.** `carlos deploy` no longer needs a commit, or a git repository at all. If there's no commit to name the release after, it makes a name from the build, like `build-3f9a1c2b7d4e`. The same build always gets the same name, and any change gets a new one. Run `carlos update` to get this.\n- **An app and its first instance count as one.** On a plan, they used to count as two. A plan with 3 apps now has room for three deployed apps. Each extra instance still counts as one more.\n- **See each app's traffic in the app list.** A small graph of the last seven full days' page views replaces the Analytics link, and opens the same page. A dashed line means there are no figures yet. A flat line along the bottom means no page views. On a phone, region and version are no longer in the list.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes.\n- **Update one fleet box at a time.** Check that its copies are running and healthy before updating the next box. The fix takes effect once the new agent starts, so the restart that installs it can still return 503s. Requests already running when the app stops can still be interrupted.\n- **Shorter console restarts.** On a large deployment, the console and its API used to be out for more than 20 seconds at each restart, because the new console waited up to 20 seconds for a start-up check. It now waits 2 seconds at most, and the check finishes in the background. The restart that installs this release already has the shorter wait. An older console still has the longer one. As before, new instances that store data are refused until the check passes, which can take most of a minute.\n- **Apps no longer land in the wrong region after a console restart.** Where app regions are on (`CONSOLE_APP_REGIONS=on`), an app created in the first minute or so after a restart was put in the home region, whatever region was chosen. Its new instances and their data went there too, unless a region was given. The console now asks people to try again in a minute instead. To check an app, run `carlos apps region --app <name>`. Adding `--set <region>` changes where new instances start. Existing ones stay where they are.\n- **The previous hub and console work with updated boxes.** Update the hub so clients know when they can safely retry an interrupted upload.\n- **Nightly backup checks say when they can't tell.** In the journals of `carlos-restore-verify` and `carlos-hibernate-verify`, a backup that restores now reads `NOT BEHIND` or `UNKNOWN` instead of `ok`. `UNKNOWN` means the check couldn't tell whether the backup has the latest writes. It's common, and it doesn't fail the check or send an alert. A backup that has fallen behind reads `BEHIND` and, as before, fails the check. If a script reads these journals, update it for the new words.\n- **Check your plan limits.** If you use plans, the same number now allows more. `running_things: 3` had room for one deployed app and part of a second, and now has room for three.\n- **Rolling back.** You can roll back to v0.60.0 or v0.59.0. Restore the previous release one box at a time and check each copy again. The older agent can return 503s again when its copy stops. If you use plans, an older console counts an app and its first instance as two again, so an account whose paid plan has lapsed can have more apps turned off.\n- **Skipped v0.60.0?** Read its operator notes before you roll. They include a check to make before you apply the `deployment-buckets` module."
+      },
+      "changes": [
+        {
+          "sha": "2a9063a20b3a810f1aafa125e858ca3506f0003b",
+          "date": "2026-12-14",
+          "subject": "tests: fix main's staticcheck finding and the burst notice race",
+          "branch": "regionpending-staticcheck",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/regionpending-staticcheck",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 1953,
+              "title": "Flaky: TestBurstNoticeRotation: betty saw 0 notices over the wire",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "19eaf6ea3188a901b0d9c51d5bcc8d800ea6d1a9",
+          "date": "2026-12-14",
+          "subject": "console: listen after 2 s; refuse to guess a region (#1948, #1951)",
+          "branch": "console-start-wait-1948",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-start-wait-1948",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 1948,
+              "title": "Console restart is 24 s of 502s on the flagship: the start waits 20 s for a 49 s listing",
+              "state": "closed"
+            },
+            {
+              "id": 1951,
+              "title": "A new app's chosen region is silently ignored until the console's start-up check passes",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "faebae5ad8dbacdcc436f5d783b59087ea69ff68",
+          "date": "2026-12-14",
+          "subject": "changelog: add v0.60.0 (release step 11b)",
+          "branch": "changelog-v0.60.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.60.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "92c627e1228ade2b0e40ecd10f1e855d72f9ee04",
+          "date": "2026-12-14",
+          "subject": "Restarts no longer drop requests a healthy copy can take (#1943)",
+          "branch": "restart-drain-1943",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/restart-drain-1943",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1943,
+              "title": "Planned fleet box restart: ~1 s of 503s as its copy stops, with other copies healthy",
+              "state": "open"
+            },
+            {
+              "id": 1944,
+              "title": "Decide whether the app transport should retry keyed bodyless writes on the same generation",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0aecba15243236f66e55f58abafbdbdfba6824e7",
+          "date": "2026-12-14",
+          "subject": "Nightly backup check fails stale or missing databases (#1935)",
+          "branch": "backup-freshness-check",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/backup-freshness-check",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1935,
+              "title": "Nightly restore checks label unknown freshness as ok",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a92a9ffb845323b1f51dc3a224c6e932734419fd",
+          "date": "2026-12-14",
+          "subject": "console: tidier app rows, with a traffic graph for the Analytics link",
+          "branch": "apps-traffic-sparkline",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/apps-traffic-sparkline",
+          "commits": 8,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "78ecdb92c049b8c745f77453449431350c132d96",
+          "date": "2026-12-14",
+          "subject": "deploy: name the build itself when git has no commit (#1937)",
+          "branch": "deploy-version-without-git",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/deploy-version-without-git",
+          "commits": 7,
+          "discussions": [
+            {
+              "id": 1937,
+              "title": "carlos deploy outside a git repository should pick a version itself",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-deploy"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a872eccba282d399a0ab64e7b8a84e9d21341104",
+          "date": "2026-12-14",
+          "subject": "plans: an app and its first instance take one place (#1936)",
+          "branch": "plan-count-app-once",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/plan-count-app-once",
+          "commits": 8,
+          "discussions": [
+            {
+              "id": 1936,
+              "title": "An app and its first instance use two places under the plan's app limit",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/plans#the-catalog",
+            "/docs/plans#warnings-and-grace",
+            "/docs/plans#when-a-plan-lapses"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.60.0",
       "date": "2026-12-14",
       "sha": "d8400f61a3e2655794208662c8f9403db36db1e9",
