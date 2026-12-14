@@ -2,7 +2,8 @@
 // file trees served at the edge. A static route names an app + release
 // channel; the release for that channel carries ONE artifact, site.tar.gz
 // (a gzipped tar of the site tree, produced by PackDir). The handler
-// resolves the signed channel pointer (cached, re-checked every 60s),
+// resolves the signed channel pointer (cached; re-read when the change index
+// says the app moved, and at least every 60s while it is asked for anything),
 // extracts the sha256-verified tar into <cacheDir>/<app>/<version>/, and
 // serves it with http.FileServer semantics — index.html for directories,
 // clean 404s. A pointer advance atomically swaps the served version (and the
@@ -141,10 +142,24 @@ type staticSite struct {
 	cacheDir     string
 	// recheck is how long a resolved pointer is trusted; 0 = every request.
 	recheck time.Duration
+	// patience is how long a request waits for a due refresh before it is
+	// answered from the release already here (staticPatience).
+	patience time.Duration
+	// watch resolves the process's change-index watch (Edge.staticWatch);
+	// nil, or answering nil, leaves the recheck window alone to notice moves.
+	watch func() *release.ChangeWatch
 
+	// mu guards what is served and how the last refresh ended. It is never
+	// held across a store read or an extraction (static_refresh.go).
 	mu        sync.Mutex
+	refresh   *staticRefresh // the one running; nil when none is
+	again     bool           // recheckNow since that one started: what it finds may be old
+	failed    error          // how the last refresh failed; nil after a good one
+	retry     time.Duration  // the wait after a failed refresh; 0 after a good one
+	gen       uint64         // the app's change-index generation as the last refresh began
+	genKnown  bool           // whether a watch vouched for gen
 	version   string         // currently served version; "" until first resolve
-	checkedAt time.Time      // when the pointer was last read
+	checkedAt time.Time      // when the pointer was last read, or a refresh last failed
 	digest    string         // the served tree's manifest digest
 	name      string         // the served tree's directory: siteDirName(version, digest)
 	redirects *redirectRules // the served tree's _redirects; nil when it has none
@@ -165,7 +180,7 @@ type staticSite struct {
 	// immutable under its digest, so a retry would refuse again, after
 	// downloading the artifact and writing up to the budget a second time:
 	// a site that never served would otherwise pay that on every request.
-	// Under mu.
+	// Only the running refresh touches them.
 	oversized    string
 	oversizedErr error
 }
@@ -185,6 +200,7 @@ func newStaticHandler(rt registry.Route, store release.Store, pub ed25519.Public
 		pub:      pub,
 		cacheDir: cacheDir,
 		recheck:  staticRecheck,
+		patience: staticPatience,
 	}
 }
 
@@ -263,91 +279,6 @@ func (s *staticSite) appDir() string {
 	return filepath.Join(s.cacheDir, s.acct, s.app)
 }
 
-// currentDir returns the directory to serve this request from AND the version
-// that directory holds, re-resolving the channel pointer when the cache window
-// has lapsed. A resolution or staging failure NEVER takes down a site that was
-// already serving: the cached version keeps answering and the pointer is
-// retried next window. Only a handler that has never resolved (nothing safe to
-// serve) errors out.
-//
-// The version comes back with the dir rather than being read off s.version
-// afterwards so ServeHTTP can stamp X-Carlos-Version without re-taking mu (and
-// without the window in between, where a concurrent resolve could swap
-// s.version and make the header describe a different tree than the one served).
-// The tree's redirect rules come back with it for the same reason.
-//
-// The tree comes back pinned against the sweep, taken while mu is held so
-// it is one this handler still names; the caller releases it when done.
-func (s *staticSite) currentDir(ctx context.Context) (servedTree, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tree, err := s.resolveLocked(ctx)
-	if err == nil {
-		tree.unpin = s.trees.pin(tree.dir)
-	}
-	return tree, err
-}
-
-// resolveLocked is currentDir's work. The caller holds mu.
-func (s *staticSite) resolveLocked(ctx context.Context) (servedTree, error) {
-	if s.version != "" && s.recheck > 0 && time.Since(s.checkedAt) < s.recheck {
-		// Inside the trust window: this request is answered from the cached
-		// version, and stamping that version is honest by construction — the
-		// header names what the bytes are, not what the pointer may have
-		// advanced to since the last check.
-		return s.served(), nil
-	}
-	cp, err := release.Channel(ctx, s.store, s.pub, s.acct, s.app, s.channel)
-	if err != nil {
-		return s.stale(fmt.Errorf("resolve channel: %w", err))
-	}
-	if err := s.ratchet.Admit(s.acct, cp); err != nil {
-		return s.stale(err)
-	}
-	if want := cp.Digest; cp.Version != s.version || (want != "" && want != s.digest) {
-		// A pointer that signs no digest (the account's marker off, the
-		// default) binds nothing by itself: the bytes under the version are
-		// whatever the bucket holds. So the build is bound to its signed
-		// promotion record instead, as adoption binds a digestless head
-		// (stagePointerHead), before anything is fetched: without a record,
-		// or with a manifest that does not hash to it, nothing is extracted
-		// and the cached tree, if any, keeps being served (hunt H3-M1 class,
-		// fix round 1).
-		if want == "" {
-			bound, err := release.RecordedManifestDigest(ctx, s.store, s.pub, s.acct, s.app, cp.Version)
-			if err != nil {
-				return s.stale(fmt.Errorf("stage %s: %w", cp.Version, err))
-			}
-			want = bound
-		}
-		// From the check of what is on disk to the record of what is served,
-		// no sweep touches this app's directory.
-		done := s.trees.begin(s.appDir())
-		name, digest, err := s.ensureExtracted(ctx, cp.Version, want)
-		if err != nil {
-			done()
-			return s.stale(fmt.Errorf("stage %s: %w", cp.Version, err))
-		}
-		if err := s.pointCurrent(name); err != nil {
-			done()
-			return s.stale(fmt.Errorf("swap current -> %s: %w", name, err))
-		}
-		s.version, s.digest, s.name = cp.Version, digest, name
-		s.serving.Store(&name)
-		done()
-		s.trees.swapped()
-		s.redirects = s.loadRedirects(s.dir(name), cp.Version)
-		s.headers = s.loadHeaders(s.dir(name), cp.Version)
-	}
-	s.checkedAt = time.Now()
-	return s.served(), nil
-}
-
-// served is the tree currently being served. The caller holds mu.
-func (s *staticSite) served() servedTree {
-	return servedTree{dir: s.dir(s.name), version: s.version, redirects: s.redirects, headers: s.headers}
-}
-
 // readRuleFile reads a _headers or _redirects file, never more than its
 // parser's limit plus one byte, so an oversized file costs a bounded read
 // whatever its size on disk (a devbox folder link comes straight from a
@@ -423,19 +354,6 @@ func (s *staticSite) loadHeaders(dir, version string) *headerRules {
 	return rules
 }
 
-// stale is the degraded path: keep serving the version we already verified
-// and extracted — and name it, so the response header describes the CACHED
-// tree rather than the head this handler could not reach — or fail if there
-// has never been one.
-func (s *staticSite) stale(err error) (servedTree, error) {
-	if s.version == "" {
-		return servedTree{}, err
-	}
-	log.Printf("edge: static %s/%s: %v — still serving cached %s", s.app, s.channel, err, s.version)
-	s.checkedAt = time.Now() // back off: retry next recheck window, not next request
-	return s.served(), nil
-}
-
 // ensureExtracted makes the version's verified tree exist and returns its
 // directory name and manifest digest. want is the pointer entry's signed
 // digest: when set, the manifest must hash to it before anything is
@@ -445,11 +363,27 @@ func (s *staticSite) stale(err error) (servedTree, error) {
 // into place, so a directory's existence means "complete and verified". app
 // and version are path-safe by construction: both came out of a
 // signature-verified pointer whose fields passed ValidApp/ValidVersion.
+//
+// A store that stops answering for staticStall ends it.
 func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) (string, string, error) {
+	ctx, guard := withStallGuard(ctx, staticStall)
+	defer guard.stop()
+	name, digest, err := s.extractRelease(ctx, guard, version, want)
+	if err != nil && errors.Is(context.Cause(ctx), errStaticStall) {
+		err = fmt.Errorf("%w for %s: %w", errStaticStall, staticStall, err)
+	}
+	return name, digest, err
+}
+
+// extractRelease is ensureExtracted's work. guard hears of every answer from
+// the store, and stops once the artifact is on disk: extraction reads nothing
+// from it.
+func (s *staticSite) extractRelease(ctx context.Context, guard *stallGuard, version, want string) (string, string, error) {
 	m, raw, err := release.CheckManifestDigest(ctx, s.store, s.acct, s.app, version, want)
 	if err != nil {
 		return "", "", err
 	}
+	guard.heard()
 	digest := release.ManifestDigest(raw)
 	name := siteDirName(version, digest)
 	dst := s.dir(name)
@@ -511,7 +445,7 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) 
 		named = false
 	}
 	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(artifact, hash), io.LimitReader(body, art.Size+1))
+	n, err := io.Copy(io.MultiWriter(artifact, hash), io.LimitReader(guardedReader{body, guard}, art.Size+1))
 	if err != nil {
 		return "", "", err
 	}
@@ -525,6 +459,7 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) 
 		return "", "", fmt.Errorf("%s sha256 mismatch (manifest %s, stored %s): refusing to extract",
 			siteArtifactFile, art.SHA256, sum)
 	}
+	guard.stop()
 	if _, err := artifact.Seek(0, io.SeekStart); err != nil {
 		return "", "", err
 	}

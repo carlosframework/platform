@@ -45,6 +45,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"weak"
 
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/clientip"
@@ -252,6 +253,12 @@ type Edge struct {
 	staticLock    *os.File
 	staticTrees   *staticTrees
 	staticRecheck time.Duration
+	// staticLive is each static channel's handler (its account, app and
+	// channel), which a reload reuses: a rebuilt one would serve nothing
+	// until it had read the bucket again, and drop a download in progress.
+	// Weak, so a channel with no route left lets its handler go. Guarded by
+	// reloadMu; EnableStatic and SetStaticRecheck, before Reload, clear it.
+	staticLive map[[3]string]weak.Pointer[staticSite]
 	// staticRatchet is #253's ratchet for static pointer reads: marks under
 	// <dataDir>/pointer-digests, root's under /opt read too.
 	staticRatchet *release.DigestRatchet
@@ -814,6 +821,7 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 	e.staticPub = pub
 	e.staticCacheDir = cacheDir
 	e.staticRecheck = staticRecheck
+	e.staticLive = nil
 	// Before any static handler exists: the cache's lock, held shared for
 	// the process's life, and whether this is the only edge using it
 	// (static_sweep_unix.go). The startup sweep's enumeration and set-aside
@@ -824,6 +832,8 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 		e.staticLock = e.staticTrees.lock
 		trees := e.staticTrees
 		e.OnServing(func() { trees.run(staticSweepEvery, staticSweepSettle) })
+		// Like the sweep, for the life of the process.
+		e.OnServing(func() { e.followStaticMoves(context.Background(), staticFollowEvery, staticPollAge) })
 	}
 	e.armStoreDoor()
 }
@@ -1018,7 +1028,7 @@ func (e *Edge) fleetAccount(fleet string) (string, bool) {
 // SetStaticRecheck tunes how long a static route trusts a resolved channel
 // pointer before re-reading it (default 60s; 0 = every request). Call after
 // EnableStatic and before Reload; handlers built on the next reload use it.
-func (e *Edge) SetStaticRecheck(d time.Duration) { e.staticRecheck = d }
+func (e *Edge) SetStaticRecheck(d time.Duration) { e.staticRecheck, e.staticLive = d, nil }
 
 // LargestStaticTree is the byte count of the largest extracted static tree
 // this edge keeps on disk, 0 when it serves none. The disk alert leaves
@@ -1040,13 +1050,28 @@ func (e *Edge) staticHandlerFor(rt registry.Route) http.Handler {
 		})
 	}
 	h := newStaticHandler(rt, e.staticStore, e.staticPub, e.staticCacheDir)
-	if ss, ok := h.(*staticSite); ok {
-		ss.recheck = e.staticRecheck
-		ss.ratchet = e.staticRatchet
-		ss.trees = e.staticTrees
-		e.staticTrees.register(ss)
+	ss, ok := h.(*staticSite)
+	if !ok {
+		return h
 	}
-	return h
+	key := [3]string{ss.acct, ss.app, ss.channel}
+	if live := e.staticLive[key].Value(); live != nil {
+		live.recheckNow()
+		return live
+	}
+	ss.recheck = e.staticRecheck
+	ss.ratchet = e.staticRatchet
+	ss.trees = e.staticTrees
+	ss.watch = e.staticWatch
+	e.staticTrees.register(ss)
+	if e.staticLive == nil {
+		e.staticLive = map[[3]string]weak.Pointer[staticSite]{}
+	}
+	if len(e.staticLive)%64 == 63 {
+		maps.DeleteFunc(e.staticLive, func(_ [3]string, w weak.Pointer[staticSite]) bool { return w.Value() == nil })
+	}
+	e.staticLive[key] = weak.Make(ss)
+	return ss
 }
 
 // statusHandlerFor builds the handler for one status route: the real
