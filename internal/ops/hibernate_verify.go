@@ -69,6 +69,7 @@ type HibernatingRoute struct {
 	Sidecar   bool
 	HA        bool
 	Hibernate bool
+	image     imageRoute
 }
 
 // HibernatingHosts lists the routes whose replication the activator owns —
@@ -92,7 +93,7 @@ func HibernatingHosts(reg *registry.Registry) ([]HibernatingRoute, error) {
 		if !r.Stateless && r.ActivatorLeased() && r.DBPath != "" {
 			hosts = append(hosts, HibernatingRoute{Host: r.Host, DBPath: r.DBPath,
 				Account: registry.EffectiveAccount(r.Account), App: r.App, Sidecar: r.IsSidecar(), HA: r.HA,
-				Hibernate: r.Hibernate})
+				Hibernate: r.Hibernate, image: localImageRoute(r)})
 		}
 	}
 	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Host < hosts[j].Host })
@@ -129,8 +130,8 @@ const (
 	// an error the drill does not recognise. It says nothing certain about
 	// the copy.
 	ReasonStorageUnavailable = "storage_unavailable"
-	// ReasonStale: on the box holding the lease, the replica restores but
-	// has stopped tracking the live database (a failed verdict).
+	// ReasonStale covers a trailing counter on the lease holder or a
+	// stable image mismatch on a fixed sleeping home.
 	ReasonStale = "stale"
 )
 
@@ -138,6 +139,13 @@ const (
 // the run reads it: the agent rewrites it every five minutes, so an older
 // one comes from an agent that has stopped.
 const assignmentMaxAge = 15 * time.Minute
+
+// Bind repeat observations to the generation already selected by the
+// resolver. No second head read is needed.
+type generationReader struct {
+	dbdoor.ReplicaReader
+	generation string
+}
 
 // The seams the tests drive; production points them at the hibernate
 // bucket and the box's own disk.
@@ -151,7 +159,7 @@ var (
 		if err != nil {
 			return nil, err
 		}
-		return r.Client, nil
+		return generationReader{r.Client, r.Generation}, nil
 	}
 	// verifyAt restores the planned position through the planner's own
 	// listing (member backups 2a, R2): it holds a reader that can only list
@@ -217,6 +225,8 @@ type Drill struct {
 	// by VerifyHibernating; stagingErr is why it could not be.
 	staging    release.PageLister
 	stagingErr error
+	fixedDir   string
+	inspect    func(string)
 }
 
 // VerifyHibernating restore-drills the given hosts in order and returns a
@@ -246,8 +256,8 @@ type Drill struct {
 // Each host is bracketed (P-11): its record is read before planning and
 // again after the last replica byte, and any difference discards what the
 // restore found. So is its move staging (R1): a staged copy waiting for
-// the first wake's promotion at either end is unverified, moving. Freshness is judged only on the box that provably holds
-// the live lease (P-14).
+// the first wake's promotion at either end is unverified, moving. The counter comparison requires a proven local lease.
+// Only a fixed sleeping home can compare images with an explicitly absent lease.
 //
 // A host whose bracket closed clean with nothing replicated, and whose
 // live database is proven absent (noDatabase, and for an HA host this box
@@ -415,6 +425,10 @@ func cloneVerdicts(m map[string]dbverify.Verdict) map[string]dbverify.Verdict {
 // the approved words, with the key or the reason code.
 func printVerdict(host string, v dbverify.Verdict) {
 	switch {
+	case v.ImageCheck == imageMatches:
+		fmt.Printf("MATCHES    %s (restored copy matched the sleeping database at the check, txid %d)\n", host, v.TXID)
+	case v.ImageCheck == imageDiffers:
+		fmt.Printf("DIFFERS    %s: %s\n", host, v.Detail)
 	case v.OK() && v.Freshness != dbverify.FreshnessNotStale:
 		fmt.Printf("UNKNOWN    %s (restored clean, freshness unknown, txid %d)\n", host, v.TXID)
 	case v.OK():
@@ -425,6 +439,9 @@ func printVerdict(host string, v dbverify.Verdict) {
 		fmt.Printf("unverified %s: %s %s\n", host, v.Reason, v.Detail)
 	default:
 		fmt.Printf("FAIL       %s: %s %s\n", host, v.Reason, v.Detail)
+	}
+	if why := imageSkipReason(v.ImageCheck); why != "" {
+		fmt.Printf("           image comparison unknown: %s\n", why)
 	}
 	if p := v.Plain; p != nil {
 		const indent = "           "
@@ -464,6 +481,7 @@ type restoreResult struct {
 	plan       dbdoor.RestorePlan
 	counter    uint32
 	counterErr error
+	generation string
 	err        error
 }
 
@@ -534,6 +552,11 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	}
 	defer os.RemoveAll(scratch)
 
+	check := d.beginImage(ctx, rt, id, prefix)
+	if check.result.state == "" {
+		check.result.state = imageInvalid
+		d.inspect = func(path string) { check.result = d.inspectImage(ctx, rt, path, v.BracketOpenedAt) }
+	}
 	res := d.restore(ctx, prefix, scratch)
 	if res.err != nil && ctx.Err() != nil {
 		return dbverify.Verdict{}, drillAbandoned
@@ -544,7 +567,7 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	var stale bool
 	var staleDetail string
 	if res.kind == restoreClean {
-		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter, res.counterErr)
+		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter, res.counterErr, &check)
 		if ctx.Err() != nil {
 			return dbverify.Verdict{}, drillAbandoned
 		}
@@ -606,6 +629,26 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		return v, drillDecided
 	}
 	v.TXID, v.WrittenAt, v.RestoredBytes = res.plan.TXID, res.plan.At, res.plan.RestoredBytes
+	if check.result.state == imageMatches || check.result.state == imageDiffers {
+		if !imageLeaseAbsent(lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)) {
+			check.result = imageResult{state: imageLease}
+		}
+		if ctx.Err() != nil {
+			return dbverify.Verdict{}, drillAbandoned
+		}
+	}
+	check.result.generation = res.generation
+	v.ImageCheck = d.imageVerdict(&v, id, check.result)
+	switch v.ImageCheck {
+	case imageMatches:
+		fresh = dbverify.FreshnessNotStale
+	case imageDiffers:
+		fresh, stale = dbverify.FreshnessStale, true
+		staleDetail = "the restored copy differs from the sleeping database after 15 minutes without a local write"
+		if v.BracketOpenedAt.Sub(check.result.last) <= staleGrace {
+			staleDetail = "the sleeping database differed from the same backup on two nights"
+		}
+	}
 	v.Freshness = fresh
 	if stale {
 		v.Result, v.Reason, v.Detail = dbverify.ResultFailed, ReasonStale, staleDetail
@@ -701,10 +744,17 @@ func bracketReason(code string) string {
 var errNoDrillCounter = errors.New("drill counter unavailable")
 
 func verifyDrillAt(ctx context.Context, rd lease.ReplicaReader, prefix, dir string, txid uint64) (uint32, error) {
+	return inspectDrillAt(ctx, rd, prefix, dir, txid, nil)
+}
+
+func inspectDrillAt(ctx context.Context, rd lease.ReplicaReader, prefix, dir string, txid uint64, inspect func(string)) (uint32, error) {
 	return lease.VerifyDrillAt(ctx, rd, prefix, dir, txid, func(path string) (uint32, error) {
 		h, _, err := drillHeader(path)
 		if err != nil {
 			return 0, errNoDrillCounter
+		}
+		if inspect != nil {
+			inspect(path)
 		}
 		return h.Counter, nil
 	})
@@ -746,12 +796,16 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 		case err != nil:
 			return restoreResult{kind: restoreUnavailable, err: fmt.Errorf("plan: %w", err)}
 		}
-		counter, err := verifyAt(ctx, listed, prefix, dir, plan.TXID)
+		var counter uint32
+		if d.inspect != nil {
+			counter, err = inspectDrillAt(ctx, listed, prefix, dir, plan.TXID, d.inspect)
+		} else {
+			counter, err = verifyAt(ctx, listed, prefix, dir, plan.TXID)
+		}
 		switch {
-		case errors.Is(err, errNoDrillCounter):
-			return restoreResult{kind: restoreClean, plan: plan, counterErr: err}
-		case err == nil:
-			return restoreResult{kind: restoreClean, plan: plan, counter: counter}
+		case err == nil || errors.Is(err, errNoDrillCounter):
+			resolved, _ := rd.(generationReader)
+			return restoreResult{kind: restoreClean, plan: plan, counter: counter, counterErr: err, generation: resolved.generation}
 		case ctx.Err() != nil:
 			return restoreResult{kind: restoreUnavailable, plan: plan, err: err}
 		case errors.Is(err, lease.ErrCheckFailed):
@@ -812,15 +866,24 @@ func (d Drill) plan(ctx context.Context, rd dbdoor.ReplicaReader) (dbdoor.Restor
 	return dbdoor.PlanListed(ctx, rd)
 }
 
-// freshness judges whether a clean replica is still tracking its source,
-// and only where that can be told (P-14): this box must provably hold the
+// freshness is the counter check (P-14): this box must provably hold the
 // live lease, the lock read without error, held, and owned by this box's
 // reference. Anywhere else the live database is somewhere this box cannot
 // see, so the answer is unknown and the local file is not opened. A group
 // box's sleeping host carries a release marker, which ParseOwner refuses:
 // unknown, as the plan expects.
-func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string, counter uint32, counterErr error) (fresh string, stale bool, detail string) {
-	if !d.holdsLease(ctx, prefix) {
+func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string, counter uint32, counterErr error, check *imageCheck) (fresh string, stale bool, detail string) {
+	if check.checked {
+		if check.localOwner == "" {
+			return dbverify.FreshnessUnknown, false, ""
+		}
+		// Early ownership cannot stand in for the post-restore check.
+		held, owner, _, err := lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)
+		if err != nil || !held || owner != check.localOwner {
+			check.result.state = imageLease
+			return dbverify.FreshnessUnknown, false, ""
+		}
+	} else if !d.holdsLease(ctx, prefix) {
 		return dbverify.FreshnessUnknown, false, ""
 	}
 	switch f, detail := localFreshness(rt.DBPath, counter, counterErr); f {

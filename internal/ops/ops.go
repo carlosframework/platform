@@ -10,16 +10,17 @@ import (
 	"github.com/carlosframework/platform/internal/systemd"
 
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -574,27 +575,36 @@ func (r hibernateRun) run(ctx context.Context) int {
 
 	d := Drill{Cfg: r.Cfg, Store: store, Region: r.Region, SelfRef: ref, TmpDir: tmp,
 		Budget: r.Budget, Max: r.Max, PublishEvery: r.PublishEvery, Prior: prior}
-	results := VerifyHibernating(ctx, d, OldestFirst(set.Drill, prior), r.Now, pub.publish)
-	rec := pub.last
-	left := len(results.LeftOut)
-
-	// OK records the restore outcome for publication and alerts. Only a
-	// successful counter comparison counts towards the journal’s first total.
-	notBehind, unknown := 0, 0
-	for _, v := range results.Verdicts {
-		if !v.OK() {
-			continue
-		}
-		if v.Freshness == dbverify.FreshnessNotStale {
-			notBehind++
-		} else {
-			unknown++
+	if !self.Group && r.Fleet == "" {
+		if _, fleet := registry.FleetPlacement(r.Region); !fleet {
+			d.fixedDir = r.DataDir
 		}
 	}
-	// A host left out has no database, so no replica to prove: it is
-	// counted apart, not as one this box drills.
-	fmt.Printf("hibernate-verify: %d of %d replicas not behind, %d restored with unknown freshness (%d visited, %d in the record%s)\n",
-		notBehind, len(set.Drill)-left, unknown, len(results.Verdicts)+left, len(rec.Hosts), leftOutNote(left))
+	results := VerifyHibernating(ctx, d, OldestFirst(set.Drill, prior), r.Now, pub.publish)
+	rec := pub.last
+	matched, differed, notBehind, unknown := 0, 0, 0, 0
+	skipped := map[string]int{}
+	for _, v := range results.Verdicts {
+		switch {
+		case v.ImageCheck == imageMatches:
+			matched++
+		case v.ImageCheck == imageDiffers:
+			differed++
+		case v.OK() && v.Freshness == dbverify.FreshnessNotStale:
+			notBehind++
+		case v.OK():
+			unknown++
+		}
+		if why := imageSkipReason(v.ImageCheck); why != "" {
+			skipped[why]++
+		}
+	}
+	left := len(results.LeftOut)
+	fmt.Printf("hibernate-verify: %d matched, %d differed, %d not behind by counter, %d restored with unknown freshness (%d visited, %d in the record%s)\n",
+		matched, differed, notBehind, unknown, len(results.Verdicts)+left, len(rec.Hosts), leftOutNote(left))
+	for _, why := range slices.Sorted(maps.Keys(skipped)) {
+		fmt.Printf("hibernate-verify: image comparison unknown for %d (%s)\n", skipped[why], why)
+	}
 	if n := rec.Failures(); n > 0 {
 		r.Logf("hibernate-verify: %d replicas failed the restore or freshness check", n)
 		return 1
@@ -680,7 +690,7 @@ func newVerifyPublisher(ctx context.Context, store release.Store, ref string, pr
 // stopped, still publishes what it finished. The local copy is written
 // whether or not the publish succeeded, so the box's own alerts see it.
 // It reports whether the bucket took the record. PublishOver fits the
-// published body to the console reader's limit (dbverify.FitPlain, after
+// published body to the console reader's limit (dbverify.MarshalFitted, after
 // any removal), and writeLocalVerify the local copy to its own.
 //
 // A host the run left out (no database to back up) goes to the record's
@@ -746,14 +756,10 @@ func localVerifyPath(dataDir string) string {
 // mode 0644, renamed into place, never over anything but a regular file),
 // so the agent reads one version or the other and never half of one. A
 // record over dbverify.LocalMax is written without its plain outcomes
-// when that fits (dbverify.FitPlain), so the alert fields of every host
+// when that fits (dbverify.MarshalFitted), so the alert fields of every host
 // still reach the agent; one over it even so is refused.
 func writeLocalVerify(dataDir string, rec *dbverify.Record) error {
-	fit, _, err := dbverify.FitPlain(rec, dbverify.LocalMax)
-	if err != nil {
-		return err
-	}
-	body, err := json.Marshal(fit)
+	body, err := dbverify.MarshalFitted(rec, dbverify.LocalMax)
 	if err != nil {
 		return err
 	}

@@ -1002,6 +1002,11 @@ func TestSameVerdictComparesAcceptanceFields(t *testing.T) {
 	ignored := map[string]bool{
 		"AttemptedAt": true, "TXID": true, "RestoredBytes": true, "Freshness": true,
 		"Detail": true, "UnverifiedRuns": true, "FirstSeen": true, "LastDecidedAt": true,
+		// ImageCheck explains the journal result. Console surfaces use
+		// Result and Reason, both compared above. ImageMismatch binds the
+		// previous observation and MismatchSince dates it. The next drill
+		// reads both directly from the box record, never this candidate set.
+		"ImageCheck": true, "ImageMismatch": true, "MismatchSince": true,
 	}
 	base := vrPass("H", vrT0)
 	base.Prefix = "p"
