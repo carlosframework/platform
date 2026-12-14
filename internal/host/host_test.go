@@ -1804,6 +1804,37 @@ func TestBootstrapWritesJournaldCap(t *testing.T) {
 	}
 }
 
+// A rootfs image's loop device reads through the page cache (discussion
+// #1965): PID 1 hands SYSTEMD_LOOP_DIRECT_IO=0 to the executor that sets
+// RootImage= up. The line is in tmpfilesConf, not a file of its own in the
+// staged etc/ tree, because the build already on the box runs the apply: it
+// copies the new build's tmpfiles.d/carlos.conf and runs it just before its
+// daemon-reload, and would not know the name of a new file.
+func TestTmpfilesTurnsLoopDirectIOOff(t *testing.T) {
+	root := t.TempDir()
+	if err := bootstrap(root, nil); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := string(b)
+	dir := "d /etc/systemd/system.conf.d 0755 root root -\n"
+	// f+ and not f: a file that is already there is rewritten, so a later
+	// build can change the setting. tmpfiles turns \n into a newline.
+	file := `f+ /etc/systemd/system.conf.d/50-carlos-loop.conf 0644 root root - ` +
+		`# Written by carlos (tmpfiles.d/carlos.conf). Do not edit by hand.` +
+		`\n[Manager]\nManagerEnvironment=SYSTEMD_LOOP_DIRECT_IO=0\n` + "\n"
+	d, f := strings.Index(conf, dir), strings.Index(conf, file)
+	if d < 0 || f < 0 {
+		t.Fatalf("tmpfiles.d/carlos.conf does not write the loop drop-in:\n%s", conf)
+	}
+	if d > f {
+		t.Error("the drop-in's line is above its directory's")
+	}
+}
+
 // TestTmpfilesCarriesRelayStateDir is discussion #118 as a test. The relay's
 // unit declares ReadWritePaths=/data/relay, and systemd refuses to start a
 // unit whose ReadWritePaths names a directory that is not there — "Failed to

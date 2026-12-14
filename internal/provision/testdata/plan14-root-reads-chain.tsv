@@ -398,4 +398,5 @@ plan14-root-reads-plain-backup-1663-t7.tsv	0fcb019a0eb99ddde2a7aa51f51327d1117ba
 plan14-root-reads-managed-boot-door-wait.tsv	a9604d438b28d78314477ff78abff8c88f37a8244305ecb70bb23521ed58b0ef
 plan14-root-reads-hosts-check-pending.tsv	a9604d438b28d78314477ff78abff8c88f37a8244305ecb70bb23521ed58b0ef
 plan14-root-reads-static-live-in-seconds.tsv	016422c649b2d1f88c76aca589d11593ed55314a12b1909b9571c84eb36a8904
+plan14-root-reads-rootfs-image-cache.tsv	016422c649b2d1f88c76aca589d11593ed55314a12b1909b9571c84eb36a8904
 plan14-root-reads-sleeping-backup-image.tsv	2edfe4b0002e477e447b8266f4fc40d89057d0e32e6b23e4f22dc40cf007ed13

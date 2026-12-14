@@ -4,7 +4,7 @@ package provision
 // the reference and dropping concurrent removals. Only the body fitting
 // changed. Same three attempts, no instance record or additional write.
 func sleepingImageWriteCensusInventory() []censusEntry {
-	entries := append([]censusEntry(nil), hostsCheckPending1952WriteCensusInventory()...)
+	entries := append([]censusEntry(nil), rootfsImageCache1965WriteCensusInventory()...)
 	for i, e := range entries {
 		if e.File == "internal/dbverify/dbverify.go" && e.Unit == "PublishOver" {
 			if e.Class != "nonrecord" || e.Kinds != "sel:Put" {
