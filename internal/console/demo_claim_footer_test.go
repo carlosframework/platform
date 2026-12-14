@@ -15,17 +15,17 @@ import (
 // its script or the console chrome's CSS changes (the script tag carries the
 // asset hash; last: the Apps rows and the week chart on narrow screens). With
 // neither item configured (or both invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-04AGnFJpYSTmBDpwMeFucZ0+Jf2D/UNELsd+ZF1ehU4='"
+const demoClaimFooterBaseStyleHash = "'sha256-F85mpXyR0/imHSsoSzzjlvoXJXD4L5W9dkaQ2m5yEqY='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "1fff996b934ede4be5320e5934f7ae19028c72289da25c3d2e30c45f3a59cf95",
-	"template-missing": "dd917d6608debfefa211a3dc85c82d5013f7792adb452d240e255d72e121bb23",
-	"template-error":   "e5ce970df047036569fafdb8e6c55e747164758087ffed50d1a03db6661be4a2",
-	"template-claimed": "d950d4cba91b0a5bb4a6954a0911bae8014e5069139606c263bf0bca0edd7688",
-	"template-proof":   "a2c8b0a78ddf8ca97b8fce9bff570742c6b2e414b7460cdd0b63c96f2c8f4ad3",
-	"error-page":       "5b1024f771685499835ba732217bc3ce7c0edb7fcddfa3fca3cc08c0fc912e20",
-	"get-claim":        "d0d78f2e58db0c2f9e334bc477c86b38a76427fa542e1a06eebf211f5f90bd41",
-	"get-kept":         "8a4221694a1d64c8ff7026636a1fa607ce47ceb522d6e23efbbb6fa5b40fa867",
+	"template-zero":    "d6fb696cea12889a927fd05c2170c2a8ec241fc143b339c932c1e996d7d007df",
+	"template-missing": "c58643b24c532c66ecc3df76a62f79ecdfdb9ddf4a12162addc026fde185b1f8",
+	"template-error":   "c737697f4f5e0c50cc7b2dabcbd0e50867bec3bf06073cc705a5b6cc5cbdcd75",
+	"template-claimed": "3293beed76cde0140449acde6ce210614e760648b651c081398fb44a37759038",
+	"template-proof":   "bb8b0cb9f70c78022417f70dbe3879c7507b02869147ea122d4fdd9849db9600",
+	"error-page":       "72de140c9077091882d8ae148b9ca192cf4a245f11346f7fa0353fde7a2e5eff",
+	"get-claim":        "f3453372513f5689e2910bdc89b12c186180e8f006c86afd7677290e6a307409",
+	"get-kept":         "6c1e2ac960f5c77edbf20eeb8e93ec6f3dbd1c1f5f5b1d69f677bd6a047f5457",
 }
 
 const (

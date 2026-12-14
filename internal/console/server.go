@@ -1766,6 +1766,8 @@ type Server struct {
 	// opNow is the operator pages' clock seam (Server.now, opboxes.go):
 	// nil means time.Now. Tests set it; nothing in production does.
 	opNow func() time.Time
+	// appTraffic is the Apps list's page views by app (apptraffic.go).
+	appTraffic appTrafficCache
 
 	// recordView is the record view the run and seed sweeps read through
 	// (recordview.go), set by SetRecordView when CARLOS_CHANGE_INDEX=read
@@ -2917,6 +2919,8 @@ type appRow struct {
 	// temporary app's expiry, zero for a permanent app.
 	Starred   bool
 	ExpiresAt time.Time
+	// Traffic is the app's page views on the last seven full days (apptraffic.go).
+	Traffic *appTraffic
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
@@ -4078,7 +4082,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// live is the apps appIsLive calls live, over every app.
-	live := map[string]bool{}
+	live, trafficDue := map[string]bool{}, map[string]bool(nil)
 	if len(apps) > 0 {
 		views, err := s.assembleAppsNamed(r.Context(), acct.Sqid, acct.Name, apps)
 		if err != nil {
@@ -4107,7 +4111,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// The viewer's stars, the expiries and the q filter (applist.go).
-		if err := s.fillAppLists(r.Context(), &p, acct, addr, r.URL.Query().Get("q")); err != nil {
+		if trafficDue, err = s.fillAppLists(r.Context(), &p, acct, addr, r.URL.Query().Get("q")); err != nil {
 			log.Printf("console: app list %s: %v", acct.Sqid, err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 			return
@@ -4121,6 +4125,8 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		p.TrashN = len(trashed)
 	}
 	s.fillGettingStarted(r.Context(), &p, acct, addr, role, live)
+	// Last, after the page's own queries: the worker shares the database.
+	s.queueTraffic(acct, trafficDue)
 	s.render(w, http.StatusOK, "apps", p)
 }
 
