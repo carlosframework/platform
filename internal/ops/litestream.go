@@ -641,8 +641,11 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 			// The restore passed; its freshness is neither current nor an
 			// alarm, and is counted apart — see the freshness doc.
 			unknown++
-			fmt.Printf("ok    %s (restored clean, freshness unknown: %s)\n", db, freshDetail)
+			fmt.Printf("UNKNOWN %s (restored clean, freshness unknown: %s)\n", db, freshDetail)
 		}
+	}
+	if unknown > 0 {
+		fmt.Printf("restore-verify: %d current, %d restored with unknown freshness, %d stale or missing sources, %d failed restores\n", current, unknown, stale, failures)
 	}
 	switch {
 	case failures > 0 && stale > 0:
@@ -658,11 +661,9 @@ func RestoreVerify(litestreamBin, cfgPath, tmpDir string) error {
 		return fmt.Errorf("restore-verify: %d of %d replicas restore clean but have STOPPED TRACKING their source — replication is broken for them",
 			stale, len(dbs))
 	}
-	if unknown > 0 {
-		fmt.Printf("restore-verify: all %d replicas restore clean; %d are current, %d could not be judged\n", len(dbs), current, unknown)
-		return nil
+	if unknown == 0 {
+		fmt.Printf("restore-verify: all %d replicas restore clean and are current\n", len(dbs))
 	}
-	fmt.Printf("restore-verify: all %d replicas restore clean and are current\n", len(dbs))
 	return nil
 }
 

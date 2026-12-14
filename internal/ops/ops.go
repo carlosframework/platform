@@ -569,23 +569,27 @@ func (r hibernateRun) run(ctx context.Context) int {
 	rec := pub.last
 	left := len(results.LeftOut)
 
-	if n := rec.Failures(); n > 0 {
-		r.Logf("hibernate-verify: %d replica(s) did not restore clean", n)
-		return 1
-	}
-	// Count what was PROVEN, not what was visited: an unverified host is not
-	// coverage, and a summary that said otherwise would be the same comfortable
-	// lie this verb exists to remove.
-	proven := 0
+	// OK records the restore outcome for publication and alerts. Count it
+	// as current in the journal only with positive freshness evidence.
+	current, unknown := 0, 0
 	for _, v := range results.Verdicts {
-		if v.OK() {
-			proven++
+		if !v.OK() {
+			continue
+		}
+		if v.Freshness == dbverify.FreshnessNotStale {
+			current++
+		} else {
+			unknown++
 		}
 	}
 	// A host left out has no database, so no replica to prove: it is
 	// counted apart, not as one this box drills.
-	fmt.Printf("hibernate-verify: %d of %d replicas this box drills proven this run (%d visited, %d in its record%s)\n",
-		proven, len(set.Drill)-left, len(results.Verdicts)+left, len(rec.Hosts), leftOutNote(left))
+	fmt.Printf("hibernate-verify: %d of %d replicas confirmed up to date, %d restored with unknown freshness (%d visited, %d in the record%s)\n",
+		current, len(set.Drill)-left, unknown, len(results.Verdicts)+left, len(rec.Hosts), leftOutNote(left))
+	if n := rec.Failures(); n > 0 {
+		r.Logf("hibernate-verify: %d replicas failed the restore or freshness check", n)
+		return 1
+	}
 	return 0
 }
 

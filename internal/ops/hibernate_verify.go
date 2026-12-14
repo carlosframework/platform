@@ -415,6 +415,8 @@ func cloneVerdicts(m map[string]dbverify.Verdict) map[string]dbverify.Verdict {
 // the approved words, with the key or the reason code.
 func printVerdict(host string, v dbverify.Verdict) {
 	switch {
+	case v.OK() && v.Freshness != dbverify.FreshnessNotStale:
+		fmt.Printf("UNKNOWN    %s (restored clean, freshness unknown, txid %d)\n", host, v.TXID)
 	case v.OK():
 		fmt.Printf("ok         %s (txid %d, freshness %s)\n", host, v.TXID, v.Freshness)
 	case v.Unverified():

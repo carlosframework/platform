@@ -2,6 +2,7 @@ package ops
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -190,9 +191,9 @@ func TestRestoreVerifyUnknownIsNotCurrent(t *testing.T) {
 	}
 	for _, line := range []string{
 		"ok    " + journal + " (restored clean, current)",
-		"ok    " + wal + " (restored clean, freshness unknown: WAL mode, where the change counter does not track writes)",
-		"ok    " + busy + " (restored clean, freshness unknown: behind a write made in the last 15 minutes)",
-		"restore-verify: all 3 replicas restore clean; 1 are current, 2 could not be judged",
+		"UNKNOWN " + wal + " (restored clean, freshness unknown: WAL mode, where the change counter does not track writes)",
+		"UNKNOWN " + busy + " (restored clean, freshness unknown: behind a write made in the last 15 minutes)",
+		"restore-verify: 1 current, 2 restored with unknown freshness, 0 stale or missing sources, 0 failed restores",
 	} {
 		if !strings.Contains(out, line+"\n") {
 			t.Errorf("output lacks %q:\n%s", line, out)
@@ -214,8 +215,8 @@ func TestRestoreVerifyUnknownIsNotCurrent(t *testing.T) {
 		t.Fatalf("RestoreVerify with a mixed-version source = %v, want nil", err)
 	}
 	for _, line := range []string{
-		"ok    " + mixed + " (restored clean, freshness unknown: journal mode not recognised: header bytes 18 and 19 are 1 and 2)",
-		"restore-verify: all 2 replicas restore clean; 1 are current, 1 could not be judged",
+		"UNKNOWN " + mixed + " (restored clean, freshness unknown: journal mode not recognised: header bytes 18 and 19 are 1 and 2)",
+		"restore-verify: 1 current, 1 restored with unknown freshness, 0 stale or missing sources, 0 failed restores",
 	} {
 		if !strings.Contains(out, line+"\n") {
 			t.Errorf("output lacks %q:\n%s", line, out)
@@ -227,8 +228,8 @@ func TestRestoreVerifyUnknownIsNotCurrent(t *testing.T) {
 		t.Fatalf("RestoreVerify with a damaged source signature = %v, want nil", err)
 	}
 	for _, line := range []string{
-		"ok    " + damaged + " (restored clean, freshness unknown: source header unreadable: not a SQLite database)",
-		"restore-verify: all 2 replicas restore clean; 1 are current, 1 could not be judged",
+		"UNKNOWN " + damaged + " (restored clean, freshness unknown: source header unreadable: not a SQLite database)",
+		"restore-verify: 1 current, 1 restored with unknown freshness, 0 stale or missing sources, 0 failed restores",
 	} {
 		if !strings.Contains(out, line+"\n") {
 			t.Errorf("output lacks %q:\n%s", line, out)
@@ -241,5 +242,69 @@ func TestRestoreVerifyUnknownIsNotCurrent(t *testing.T) {
 	}
 	if want := "restore-verify: all 1 replicas restore clean and are current\n"; !strings.Contains(out, want) {
 		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+}
+
+// A frozen copy and a source that advanced after replication stopped.
+// Without access to the source we cannot prove staleness, even after the
+// grace period. A clean restore must not be reported as current.
+func TestRestoreVerifyFrozenUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, "live.db")
+	writeCounterDB(t, live, 2)
+	frozen, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCounterDB(t, live, 20)
+	old := time.Now().Add(-2 * staleGrace)
+	if err := os.Chtimes(live, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(live, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ChangeCounter(live); err == nil {
+		t.Skip("test process can read mode 000 files")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(dir, "broken.db")
+	stale := filepath.Join(dir, "stale.db")
+	writeCounterDB(t, stale, 20)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	swap(t, &retryDelay, 0)
+	swap(t, &restoreAndCheckFn, func(_, _, path, tmp string) error {
+		if path == broken {
+			return os.ErrInvalid
+		}
+		dst := filepath.Join(tmp, filepath.Base(path))
+		if err := os.WriteFile(dst, frozen, 0o600); err != nil {
+			return err
+		}
+		return CheckRestoredDB(dst)
+	})
+	for _, paths := range [][]string{{live}, {live, broken, stale}} {
+		cfg := filepath.Join(dir, "litestream.yml")
+		if err := os.WriteFile(cfg, []byte(LitestreamConfig(paths, "b", "p", "eu-west-1")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmp := t.TempDir()
+		out := captureStdout(t, func() { err = RestoreVerify("litestream", cfg, tmp) })
+		if (err != nil) != (len(paths) > 1) || strings.Contains(out, "ok    "+live) || !strings.Contains(out, "source header unreadable") {
+			t.Errorf("unexpected verdict: %v\n%s", err, out)
+		}
+		summary := "restore-verify: 0 current, 1 restored with unknown freshness, 0 stale or missing sources, 0 failed restores"
+		if len(paths) > 1 {
+			summary = "restore-verify: 0 current, 1 restored with unknown freshness, 1 stale or missing sources, 1 failed restores"
+		}
+		if !strings.Contains(out, "UNKNOWN "+live) || !strings.Contains(out, summary+"\n") {
+			t.Errorf("missing unknown row or count: %s", out)
+		}
+		if len(paths) > 1 && (!strings.Contains(out, "STALE "+stale) || !strings.Contains(out, "FAIL  "+broken)) {
+			t.Errorf("missing failure: %s", out)
+		}
 	}
 }
