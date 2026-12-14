@@ -10,6 +10,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 
 - new `internal/activator/backend_unit.go:SplitBackend.StoppedOutside`: reads +file:Exec; written legacy, accepted-legacy, frozen
 
-Seal: `f1a3aa9501b75c3a602630cfb6d828dac21ad7238f0c42dcfc9739bb0d1f82da` → `f97b6b2fc51d4ef62f396588ad16186d118ddbda927a33867f5f532531cec2e9`.
+Seal: `9972c4c0a0fabbe0612a961c86a5a2a8ea618ba9eb13193e0ff57ca5b52f68f8` → `8533c6e96ddfa0a236cfa4e05f3114267a975348d7702eaebc79716d519b7aa0`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-restart-drain-1943.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

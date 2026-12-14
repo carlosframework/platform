@@ -156,7 +156,7 @@ var (
 	// verifyAt restores the planned position through the planner's own
 	// listing (member backups 2a, R2): it holds a reader that can only list
 	// and open, and lists nothing the plan did not.
-	verifyAt  = lease.VerifyReaderAt
+	verifyAt  = verifyDrillAt
 	lockState = lease.LockState
 	// openStaging opens this box's data bucket for the staged-copy check
 	// (stagedCopy): the bucket a move stages into and the activator's
@@ -415,8 +415,12 @@ func cloneVerdicts(m map[string]dbverify.Verdict) map[string]dbverify.Verdict {
 // the approved words, with the key or the reason code.
 func printVerdict(host string, v dbverify.Verdict) {
 	switch {
+	case v.OK() && v.Freshness != dbverify.FreshnessNotStale:
+		fmt.Printf("UNKNOWN    %s (restored clean, freshness unknown, txid %d)\n", host, v.TXID)
 	case v.OK():
-		fmt.Printf("ok         %s (txid %d, freshness %s)\n", host, v.TXID, v.Freshness)
+		fmt.Printf("NOT BEHIND %s (restored clean, change counter not behind the live file, txid %d)\n", host, v.TXID)
+	case v.Result == dbverify.ResultFailed && v.Freshness == dbverify.FreshnessStale:
+		fmt.Printf("BEHIND     %s: %s\n", host, v.Detail)
 	case v.Unverified():
 		fmt.Printf("unverified %s: %s %s\n", host, v.Reason, v.Detail)
 	default:
@@ -456,10 +460,11 @@ const (
 )
 
 type restoreResult struct {
-	kind    restoreKind
-	plan    dbdoor.RestorePlan
-	counter uint32
-	err     error
+	kind       restoreKind
+	plan       dbdoor.RestorePlan
+	counter    uint32
+	counterErr error
+	err        error
 }
 
 // drillOutcome is what drillOne came to for one host.
@@ -539,7 +544,7 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 	var stale bool
 	var staleDetail string
 	if res.kind == restoreClean {
-		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter)
+		fresh, stale, staleDetail = d.freshness(ctx, rt, prefix, res.counter, res.counterErr)
 		if ctx.Err() != nil {
 			return dbverify.Verdict{}, drillAbandoned
 		}
@@ -692,6 +697,19 @@ func bracketReason(code string) string {
 	return ReasonRecordChanged
 }
 
+// Only the post-integrity callback can produce this internal signal.
+var errNoDrillCounter = errors.New("drill counter unavailable")
+
+func verifyDrillAt(ctx context.Context, rd lease.ReplicaReader, prefix, dir string, txid uint64) (uint32, error) {
+	return lease.VerifyDrillAt(ctx, rd, prefix, dir, txid, func(path string) (uint32, error) {
+		h, _, err := drillHeader(path)
+		if err != nil {
+			return 0, errNoDrillCounter
+		}
+		return h.Counter, nil
+	})
+}
+
 // restore plans the newest copy and restores exactly the planned position,
 // through the plan's own listing (R2), so the restore lists nothing again.
 // Compaction between the two can make that position unrestorable, or
@@ -730,6 +748,8 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 		}
 		counter, err := verifyAt(ctx, listed, prefix, dir, plan.TXID)
 		switch {
+		case errors.Is(err, errNoDrillCounter):
+			return restoreResult{kind: restoreClean, plan: plan, counterErr: err}
 		case err == nil:
 			return restoreResult{kind: restoreClean, plan: plan, counter: counter}
 		case ctx.Err() != nil:
@@ -799,11 +819,11 @@ func (d Drill) plan(ctx context.Context, rd dbdoor.ReplicaReader) (dbdoor.Restor
 // see, so the answer is unknown and the local file is not opened. A group
 // box's sleeping host carries a release marker, which ParseOwner refuses:
 // unknown, as the plan expects.
-func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string, counter uint32) (fresh string, stale bool, detail string) {
+func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string, counter uint32, counterErr error) (fresh string, stale bool, detail string) {
 	if !d.holdsLease(ctx, prefix) {
 		return dbverify.FreshnessUnknown, false, ""
 	}
-	switch f, detail := localFreshness(rt.DBPath, counter); f {
+	switch f, detail := localFreshness(rt.DBPath, counter, counterErr); f {
 	case freshnessStale:
 		return dbverify.FreshnessStale, true, detail
 	case freshnessNoSource:
@@ -811,7 +831,7 @@ func (d Drill) freshness(ctx context.Context, rt HibernatingRoute, prefix string
 		// replica can never advance again. A failure, though staleness
 		// itself was not measured.
 		return dbverify.FreshnessUnknown, true, detail
-	case freshnessCurrent:
+	case freshnessNotBehind:
 		if rt.DBPath == "" {
 			return dbverify.FreshnessUnknown, false, "" // nothing was compared
 		}
@@ -937,9 +957,9 @@ func OldestFirst(hosts []HibernatingRoute, prior *dbverify.Record) []Hibernating
 // source lives" for "the source is gone" would raise a false alarm on a
 // healthy instance. HibernatingHosts only yields routes with a DBPath, so
 // this is a guard rather than a path production takes.
-func hibernateFreshness(dbPath string, restoredCounter uint32) (freshness, string) {
+func hibernateFreshness(dbPath string, restoredCounter uint32, counterErr error) (freshness, string) {
 	if dbPath == "" {
 		return freshnessUnknown, ""
 	}
-	return replicaFreshnessCounter(dbPath, restoredCounter, sourceModTime(dbPath))
+	return replicaFreshnessCounter(dbPath, restoredCounter, counterErr)
 }

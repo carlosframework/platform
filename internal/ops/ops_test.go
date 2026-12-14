@@ -509,27 +509,33 @@ func TestReplicaFreshness(t *testing.T) {
 
 	long := time.Now().Add(-2 * time.Hour)
 	recent := time.Now()
+	if err := os.Chtimes(local, long, long); err != nil {
+		t.Fatal(err)
+	}
 
 	// Quiet since well before the drill, replica still behind: the replicator
 	// has had every chance to catch up and has not. That is the alarm.
-	if v, detail := replicaFreshness(local, behind, long); v != freshnessStale {
+	if v, detail := replicaFreshness(local, behind); v != freshnessStale {
 		t.Fatalf("a replica behind a long-quiet source = %v (%s), want stale", v, detail)
+	}
+	if err := os.Chtimes(local, recent, recent); err != nil {
+		t.Fatal(err)
 	}
 	// Written moments ago: the replica being a transaction or two behind may
 	// be ordinary lag, so it is not a fault — never cry wolf here, a drill
 	// that goes red on healthy churn is a drill people stop reading. Nor is
 	// it current: it is behind, and only a later pass can say whether it
 	// catches up.
-	if v, _ := replicaFreshness(local, behind, recent); v != freshnessUnknown {
+	if v, _ := replicaFreshness(local, behind); v != freshnessUnknown {
 		t.Fatalf("a replica behind a just-written source = %v, want unknown (behind a recent write)", v)
 	}
 	// Caught up.
-	if v, _ := replicaFreshness(local, local, long); v != freshnessCurrent {
+	if v, _ := replicaFreshness(local, local); v != freshnessNotBehind {
 		t.Fatalf("an up-to-date replica = %v, want current", v)
 	}
 	// The source is gone: a config naming a database that no longer exists is
 	// its own finding — the replica can never advance again.
-	if v, _ := replicaFreshness(filepath.Join(dir, "absent.db"), behind, long); v != freshnessNoSource {
+	if v, _ := replicaFreshness(filepath.Join(dir, "absent.db"), behind); v != freshnessNoSource {
 		t.Fatalf("a missing source = %v, want no-source", v)
 	}
 	// Unreadable header: say nothing rather than invent a verdict.
@@ -537,7 +543,7 @@ func TestReplicaFreshness(t *testing.T) {
 	if err := os.WriteFile(junk, []byte("nope"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := replicaFreshness(junk, behind, long); v != freshnessUnknown {
+	if v, _ := replicaFreshness(junk, behind); v != freshnessUnknown {
 		t.Fatalf("an unreadable source = %v, want unknown", v)
 	}
 }
@@ -578,7 +584,7 @@ func TestRestoreVerifyFailsOnAStaleReplica(t *testing.T) {
 	if err == nil {
 		t.Fatal("a replica frozen at the moment its replicator died passed the drill")
 	}
-	if !strings.Contains(err.Error(), "STOPPED TRACKING") {
+	if !strings.Contains(err.Error(), "behind or missing their source") {
 		t.Fatalf("error does not name the failure: %v", err)
 	}
 }
