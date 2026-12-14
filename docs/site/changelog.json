@@ -3,6 +3,255 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.61.1",
+      "date": "2026-12-14",
+      "sha": "d61f492217b7f0bfc8bc8f3d783f2aef8b4c0494",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.61.1",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **New boxes in a managed fleet no longer give up too soon.** A new box could ask the platform for CARLOS a moment before the platform knew about it. It took the refusal as final, and the console removed the box. It now keeps trying for up to five minutes. Managed fleets stay off unless an operator switches them on.\n- **`carlos fleets show` is clearer about lost boxes.** If the console has no record of when a box last reported, it now says when the box was found missing. While a box is being removed, the command stops following once the only thing left is the final check that its machine is terminated.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes.\n- **If you use managed fleets, finish the roll before you add a box.** A new box installs the release your stable channel points to, so it only gets this fix once that is v0.61.1 or later.\n- **Deletes are more careful just after a console restart.** While the console's start-up check is still running, it checks the hostname history before deleting an instance or app, and deletes nothing if it can't complete that check. Moving an app or instance to a region or fleet whose data the console can't see may ask you to try again until the start-up check has finished.\n- **Two new commands for daily copies.** `carlos ops plain-probe` runs on a box and checks that its data bucket accepts daily copies and won't let anyone change or delete them. `carlos ops plain-verify` runs from your own shell, checks the bucket's settings and the latest probe, and approves the bucket for 35 days. It is still groundwork: nothing is copied yet.\n- **Rolling back.** You can roll back to v0.61.0 or v0.60.0. If you use managed fleets, new boxes can give up too soon again.\n- **Skipped v0.61.0?** Read its operator notes before you roll."
+      },
+      "changes": [
+        {
+          "sha": "d61f492217b7f0bfc8bc8f3d783f2aef8b4c0494",
+          "date": "2026-12-14",
+          "subject": "tests: send the halves of L1's body in order",
+          "branch": "flight-body-order",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/flight-body-order",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "3d566c874578a1b987264fafa9fb16e478990517",
+          "date": "2026-12-14",
+          "subject": "console: respect a start-up check still running (#1952)",
+          "branch": "hosts-check-pending",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/hosts-check-pending",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 1952,
+              "title": "While the hosts-used check is pending: deletes, offline moves and a lock wait",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "99b4211d5295fac6184042ded4165d272d5698f2",
+          "date": "2026-12-14",
+          "subject": "managed boot: wait for the store door to know the box",
+          "branch": "managed-boot-door-wait",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-boot-door-wait",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "706a13f596f7d5bb102939114af1ff6ed42b1427",
+          "date": "2026-12-14",
+          "subject": "managed fleets 2c-lite: apply the approved copy",
+          "branch": "managed-fleets-2c-copy",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-fleets-2c-copy",
+          "commits": 1,
+          "docs": [
+            "/docs/cli#carlos-fleets-show"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "80c1d38469fb324816da493a59106cad3dc27434",
+          "date": "2026-12-14",
+          "subject": "plain-backup: ops plain-probe and plain-verify (#1663 Task 7)",
+          "branch": "plain-backup-1663",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/plain-backup-1663",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 1663,
+              "title": "Independent plain-SQLite backup copy, outside litestream",
+              "state": "open"
+            },
+            {
+              "id": 1906,
+              "title": "Spec drafted (Opus)",
+              "state": "closed"
+            },
+            {
+              "id": 1907,
+              "title": "Paul's decisions",
+              "state": "closed"
+            },
+            {
+              "id": 1908,
+              "title": "Astra spec review (max 3 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1909,
+              "title": "Plan written + reviewed (Astra, 2 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1912,
+              "title": "Task 0: UX pass + copy review (approved unedited)",
+              "state": "closed"
+            },
+            {
+              "id": 1913,
+              "title": "Task 1: plain outcome end to end, fleet/backups",
+              "state": "closed"
+            },
+            {
+              "id": 1914,
+              "title": "Task 2: key, date cursor, day parser",
+              "state": "closed"
+            },
+            {
+              "id": 1915,
+              "title": "Task 3: CopySince in provision; eligibility",
+              "state": "closed"
+            },
+            {
+              "id": 1916,
+              "title": "Task 4: plan decision file",
+              "state": "closed"
+            },
+            {
+              "id": 1917,
+              "title": "Task 5: infra rule, denies, verdict prefix",
+              "state": "closed"
+            },
+            {
+              "id": 1918,
+              "title": "Task 6: verdict on the box",
+              "state": "closed"
+            },
+            {
+              "id": 1919,
+              "title": "Task 7: ops plain-probe + plain-verify",
+              "state": "closed"
+            },
+            {
+              "id": 1920,
+              "title": "Task 9: the drill uploads",
+              "state": "open"
+            },
+            {
+              "id": 1921,
+              "title": "Task 10: alerts, Backups row, instances backups",
+              "state": "open"
+            },
+            {
+              "id": 1922,
+              "title": "Task 11: shared admission for db doors",
+              "state": "open"
+            },
+            {
+              "id": 1923,
+              "title": "Task 12: plain restore route + db pull --plain",
+              "state": "open"
+            },
+            {
+              "id": 1924,
+              "title": "Task 13: deletion check + runbook",
+              "state": "open"
+            },
+            {
+              "id": 1925,
+              "title": "Task 14: gate + switch-on per deployment",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-ops"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "7a7313203f6f59af123d04d6438246b5eeea0bee",
+          "date": "2026-12-14",
+          "subject": "changelog: add v0.61.0 (release step 11b)",
+          "branch": "changelog-v0.61.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.61.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "1c38e953f33f0f30faee806129cfa970e9eef2b5",
+          "date": "2026-12-14",
+          "subject": "tests: media MinIO transfers each use their own connection",
+          "branch": "media-minio-flake",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/media-minio-flake",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 1939,
+              "title": "Flaky: TestMediaTransfersMinio: the request did not complete",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.61.0",
       "date": "2026-12-14",
       "sha": "2a9063a20b3a810f1aafa125e858ca3506f0003b",
