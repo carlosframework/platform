@@ -48,7 +48,7 @@ It does not protect against:
 ## 2. Scope and up-front refusals
 
 A slice-1 copy is made only for a host that meets all of these. Each
-miss is recorded as a reason and costs no request.
+miss is recorded as a reason. §5 has what each costs.
 
 | Condition | Why |
 |---|---|
@@ -81,7 +81,6 @@ free pages.
 | Box roles may put and delete anything in the data bucket, and have no `GetLifecycleConfiguration` | `infra/modules/region-host/main.tf:189-195`; `group_iam.tf:12-25` |
 | The remote module's data bucket rule expires noncurrent versions only | `infra/modules/region-remote-host/main.tf:44-55` |
 | Operator-only writes by bucket policy (`operator_role_arns`) | `infra/modules/deployment-buckets/main.tf:313-324` |
-| An exact control key can be its own change-index scope, read by the agent on change | `internal/release/changeindex.go:56-58`; `internal/host/demo_moved.go:17-58` |
 | A plans pass that fails one account keeps that account's old limits; a failed marker read keeps the last cache | `internal/host/plans_pass.go:76-122` |
 | Box files under `<data>/monitor` are listed one by one in the claim census | `internal/host/claimcensus.go:119-126` |
 | Drill verdicts merge per host, resetting on a new identity | `internal/dbverify/dbverify.go:249-290` |
@@ -99,8 +98,9 @@ After `drillOne` reaches a pass, and only then:
    the checked file in the host's scratch directory, which `drillOne`
    already removes on return. If a `-wal` is left with content, the file
    is not uploaded.
-2. **Local refusals** (§2): the switch (§6), route, box mode, plan decision, verdict, size.
-   No requests.
+2. **Local refusals** (§2): the switch (§6), route, box mode, plan decision, size.
+   No requests. Then the bucket verdict (§4.4): one GET for the whole
+   run, made by the first host to get here.
 3. **Final check, immediately before the PUT** (§4.2): one judged
    observation of the record and its slot, plus one GET of the app's trash
    marker. That is 3 GETs.
@@ -175,15 +175,18 @@ Uploads go only to a bucket that has been verified by name:
    It then writes `control/plain-verdicts/<bucket>.json`: bucket, region,
    what it checked, the evidence, the verifier's ARN, `verified_at` and
    `expires_at` (35 days on). A bucket policy lets only
-   `operator_role_arns` write or delete that prefix. It bumps the key's
-   change scope.
-3. **Box.** The agent reads the verdict for its own
-   `CARLOS_HIBERNATE_BUCKET` at start and when that key's generation
-   moves, and writes it to `<data>/monitor/plain-verdict.json` (census
-   registered). The drill uploads only when the verdict names exactly its
-   bucket and hasn't expired.
+   `operator_role_arns` write or delete that prefix.
+3. **Box (redesigned, Paul, 2026-12-13).** The drill reads the verdict on
+   its own `CARLOS_HIBERNATE_BUCKET` from the deployment bucket, with one
+   GET a run, when the first host has passed every local check. It uploads
+   only when the verdict names exactly its bucket and hasn't expired. A
+   read that fails means no copies that run. No box keeps a copy, so a
+   verdict taken back counts from the next run, and within 45 minutes of
+   the read in a longer one. Only the S3 deployment bucket's verdict
+   counts, never a directory-backed store's.
 
-No box polls for it. A box switched on against an unverified bucket, a
+No box polls for it: the cost is one GET a day for each switched-on box.
+A box switched on against an unverified bucket, a
 remote bucket whose rule only expires noncurrent versions, or an expired
 verdict uploads nothing and reports `bucket_unverified`. Verdicts are
 renewed by re-running step 2 at least monthly; the release recipe gains
@@ -192,10 +195,9 @@ that line.
 **Before any switch-on (Paul, 2026-12-13).** The reader trusts the verdict
 it finds, and until the prefix's deny is in force any box role can write
 one. So each switch-on passes a gate first: a box's write to the prefix is
-seen refused, the verdicts are then written afresh, every version under
-the prefix is matched to an operator's run, and each box's local file is
-matched to it. The plan's Task 14 has the steps. Nothing in the reader
-checks who wrote a verdict.
+seen refused, the verdicts are then written afresh, and every version
+under the prefix is matched to an operator's run. The plan's Task 14 has
+the steps. Nothing in the reader checks who wrote a verdict.
 
 ### 4.5 Deletion, measured from the request (astra R3 P1.4)
 
@@ -341,7 +343,10 @@ Counted with `s3meter`, per attempt, by bucket and key class:
 | Final check refuses | 3 GETs | 0 |
 | Same day again (412) | 3 GETs | 1 PUT |
 
-At 300 passing hosts that is 900 GETs and 300 PUTs a day: $0.0019 a
+Each box's run adds one GET of the bucket verdict (§4.4), if any host gets
+that far.
+
+At 300 passing hosts that is 900 GETs, one more per box, and 300 PUTs a day: $0.0019 a
 day, about $0.06 for a 30-day month at $0.005 per 1,000 PUTs and $0.0004
 per 1,000 GETs, before retries.
 

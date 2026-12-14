@@ -15,10 +15,10 @@ uploads the checked file as a plain SQLite copy. The copy can be restored
 with `carlos db pull --plain --out` without reading the replica.
 
 **Architecture:** a new leaf package, `internal/plaincopy`, holds the pure
-rules: key, date cursor, eligibility, the plan-file and verdict readers,
-and object metadata. The drill (`internal/ops`) calls it after a pass,
-with the bracket it captured. The agent (`internal/host`) writes two local
-files the drill reads. The console gains one route behind an admission
+rules: key, date cursor, eligibility, the plan-file reader, the bucket
+verdict, and object metadata. The drill (`internal/ops`) calls it after a pass,
+with the bracket it captured. The agent (`internal/host`) writes the plan
+file the drill reads. The console gains one route behind an admission
 step shared with `dbGate`. Infra adds an unconditional lifecycle rule and
 denies.
 
@@ -71,10 +71,11 @@ The gate wins over the dates.
 - **Plan observations:** fresh for 1 hour, and a future timestamp is
   refused.
 - **The bucket verdict:** checked only against its bucket name and its
-  `expires_at` (`verified_at` + 35 days) (astra plan R1 P1.3).
+  `expires_at` (`verified_at` + 35 days) (astra plan R1 P1.3). The drill
+  reads it from the deployment bucket, at most once a run. No box keeps a
+  copy (Paul, 2026-12-13).
 - **A local grant exists only while its producer runs.** If the plans pass
-  is switched off, the plan file is removed. If the change watch is
-  unarmed, the verdict file is removed (astra plan R2 P1.5).
+  is switched off, the plan file is removed (astra plan R2 P1.5).
 - **PUT deadline:** the earlier of 10 minutes and the run's remaining
   budget.
 - **Host switch:** `CARLOS_PLAIN_COPIES=on` in host.env, and nothing else,
@@ -122,11 +123,10 @@ The gate wins over the dates.
    `TestPlainCopyWitnessMinio`.
 4. **A partial plans pass, and a producer switched off over an existing
    grant.** Task 4, `TestPlanFilePartialPass` and
-   `TestPlanFileRemovedWhenLimitsOff`. Task 6,
-   `TestPlainVerdictRemovedWhenWatchUnarmed`.
+   `TestPlanFileRemovedWhenLimitsOff`.
 5. **A switched-on box against an unverified, other or expired bucket
    verdict, and against an unchanged two-day-old verdict.**
-   - Task 6: `TestPlainVerdictWrongBucket`.
+   - Task 6: `TestPlainVerdictAllows` and `TestPlainVerdictWithdrawn`.
    - Task 9: `TestPlainDrillUnverifiedBucketZeroPuts` and
      `TestPlainDrillTwoDayOldVerdictUploads`.
 
@@ -459,74 +459,58 @@ reads `off` in the published record and in the fleet row.
   and the new `plain_copies.tftest.hcl`. Commit:
   `infra: plain/r7 rule, plain denies, verdict prefix, unconditional`.
 
-### Task 6: The verdict on the box (astra plan R1 P1.3, R2 P1.5)
+### Task 6: The bucket verdict, read by the drill (astra plan R1 P1.3)
+
+**Redesigned (Paul, 2026-12-13).** The first build had the agent keep a
+local copy of the verdict, renewed through the change index. Two astra
+code rounds found ways a verdict taken back could still be trusted through
+that copy, so under AGENTS.md's stopping rule 2 the copy is cut. The drill
+runs once a day with the deployment bucket already open, and reads the
+verdict itself. There is no local file, no agent reader and no change
+scope.
+
+**Cost:** one GET per box per day, and only on a box whose switch is on
+and that has a host which passed every local check.
 
 **Files:**
 - Create: `internal/plaincopy/verdict.go`
-- Modify: `internal/release/changeindex.go:56-99`. `ChangeScope` maps
-  `control/plain-verdicts/<name>.json` to itself.
-- Create: `internal/host/plain_verdict.go`, a reader in the
-  `demo_moved.go:17-58` pattern.
-- Modify: `internal/host/agent.go`:
-  - `fastConvergeLoop` (`:3477`) builds the reader beside the moved
-    reader (`:3609-3612`).
-  - **Armed watch:** the reader does one startup read before the first
-    tick (spec §4.4). That read writes the local file, or removes it when
-    the object is absent.
-  - **Unarmed watch:** startup calls `RemoveVerdictFile`, because no
-    producer runs (astra plan R2 P1.5).
-  - `fastTick` (`:3111`) runs the reader's `pass` beside
-    `d.movedReader.pass` (`:3126`).
-- Modify: `internal/host/claimcensus.go`
-- Test: `internal/plaincopy/verdict_test.go`,
-  `internal/host/plain_verdict_test.go`,
-  `internal/release/changeindex_test.go`
+- Test: `internal/plaincopy/verdict_test.go`
 
 **Interfaces:**
 - Produces:
   - `plaincopy.Verdict{V int; Bucket, Region, Verifier, OffsiteEvidence,
     ProbeKey string; Checks []string; VerifiedAt, ExpiresAt time.Time}`;
   - `VerdictKey(bucket) string`;
-  - `VerdictPath(dataDir) string`, which is
-    `<data>/monitor/plain-verdict.json`;
-  - `RemoveVerdictFile(dataDir) error`;
-  - `VerdictAllows(dataDir, bucket string, now time.Time) Reason`, where
-    the file must name `bucket` and `now` must be before `ExpiresAt`.
-    There is no other freshness rule.
+  - `OpenFunc`, which opens one key of the deployment bucket, so
+    `plaincopy` does not import `release` (the code-health ratchet caps
+    its importers);
+  - `NewRunVerdict(open OpenFunc, bucket string) *RunVerdict`;
+  - `(*RunVerdict).Allows(ctx, clock func() time.Time) (Reason, error)`.
+    The first call does the one GET, and a failure is kept for the run too.
+    The clock is asked after the read. It gives `OK` when the verdict is
+    whole, names `bucket`, hasn't reached `ExpiresAt`, and was read no more
+    than 45 minutes ago, whatever the run's `--budget` (astra code R3
+    P1.2, P1.3). Anything else is `BucketUnverified`, with the error that
+    says why when the verdict could not be had. There is no other
+    freshness rule.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `TestChangeScopePlainVerdict`, `TestPlainVerdictWrongBucket`,
-    `TestPlainVerdictExpired` and `TestPlainVerdictTwoDaysOldAllowed`.
-  - `TestPlainVerdictReadAtStartup`: with an armed watch and a remote
-    verdict, the local file exists after startup, before the first tick,
-    from exactly one GET.
-  - `TestPlainVerdictRemovedWhenWatchUnarmed`: a fresh, permissive local
-    file exists. Restart without an armed change watch, then delete the
-    remote verdict. The local file is gone after startup, and
-    `VerdictAllows` gives `BucketUnverified`.
-  - `TestPlainVerdictStartupAbsentRemoves`: with an armed watch, a
-    permissive local file, and no remote object, the file is gone after
-    the startup read.
-  - `TestPlainVerdictThroughTick`: drive the agent tick with a change
-    watch. After the startup read, expect:
-    - zero GETs over 100 ticks with an unchanged generation;
-    - one GET after a bump, with the local file renewed;
-    - the local file removed when the object is deleted.
-
-    Counts come from metered clients against the double, reconciled with
-    the double's log.
-  - `TestClaimCensusPlainVerdict`.
-- [ ] **Step 2:** Run `go test ./internal/plaincopy/ ./internal/host/ ./internal/release/ -run 'PlainVerdict|ChangeScopePlainVerdict|ClaimCensusPlainVerdict'`. Expect FAIL.
+  - `TestPlainVerdictAllows`: the right, wrong and expired bucket and the
+    two-day-old verdict.
+  - `TestPlainVerdictOneGetPerRun`: 20 hosts give one GET, for a verdict,
+    none, a malformed one and S3 down; none before the first host asks;
+    expiry is still checked for each host.
+  - `TestPlainVerdictWithdrawn`: a deleted verdict grants nothing in the
+    next run.
+  - `TestPlainVerdictMalformed`, `TestPlainVerdictExpiresDuringRead` and
+    `TestPlainVerdictBodyCutShort`.
+- [ ] **Step 2:** Run `go test ./internal/plaincopy/ -run PlainVerdict`. Expect FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run the command again. Expect PASS.
-- [ ] **Step 5:** Census (astra plan R2 P2):
-  - read units changed: `fastConvergeLoop`, `fastTick`, `ChangeScope`,
-    the verdict reader's `pass` and startup read, `claimBoxDataCensus`;
-  - local-file writes: the verdict writer and remover;
-  - envelope only: `VerdictAllows`.
+- [ ] **Step 5:** Census: the new read unit `readVerdict`, and the
+  `plaincopy` envelope.
 
-  Commit:
-  `plain-backup: verdict reader, startup read, removed when unarmed`.
+  Commit: `plain-backup: the drill reads the bucket verdict itself`.
 
 ### Task 7: `carlos ops plain-probe` and `carlos ops plain-verify` (astra plan R1 P1.4, P1.7, P2.3, R2 P1.4)
 
@@ -577,9 +561,9 @@ reads `off` in the published record and in the fleet row.
 
     Each gives an error naming the check, and no write.
   - `TestPlainVerifyWrites`: one write of `VerdictKey(bucket)` with
-    `ExpiresAt = now+35d`, plus the change-index bump. The command prints
-    the written object's key and version id, which Task 14's verdict gate
-    compares.
+    `ExpiresAt = now+35d`, and `RunVerdict.Allows` accepts what was
+    written. The command prints the written object's key and version id,
+    which Task 14's verdict gate compares.
   - `TestPlainVerifyWriteRefusedIsError`: the double answers 403 on the
     verdict PUT. The command fails, saying the identity isn't an
     operator.
@@ -615,7 +599,8 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
   - `Drill.drillOne` (`:454`) passes the bracket (`:463`).
 - Modify: `internal/ops/ops.go`:
   - the production `Drill` (`:566`) gains `ClaimsOff`, `Judge`,
-    `DataDir`, `PlainOn`, `PlanLimitsOn`, `BoxRegion` and `Data`;
+    `DataDir`, `PlainOn`, `PlanLimitsOn`, `BoxRegion`
+    and `Data`;
   - **`hibernateRun.run` (`:455`)**, before it returns, prints one line
     with the run's plain-copy totals (astra plan R2 P2):
     - deployment GETs and data PUTs, as SDK attempts, summed from
@@ -646,6 +631,12 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
   - `Judge`: `provision.NewLifetimeJudge()` when claims are off;
   - `PlanLimitsOn`: `plans.LimitsSwitchOn(os.Getenv)`. The drill's unit
     loads the same `host.env` as the agent;
+  - `Verdict`: `plaincopy.NewRunVerdict`, one per run, opening through
+    `release.OpenObject` on the run's already open deployment store. Only
+    a store on the S3 deployment bucket counts: with
+    `CARLOS_DEPLOYMENT_DIR` the verdict would be a local file outside the
+    bucket policy, so every host gets `BucketUnverified` without a read
+    (astra code R3 P1.1);
   - `Data`: a metered S3Store on `CARLOS_HIBERNATE_BUCKET`.
 - `PutFileCreateOnly` returns the HTTP status, so the caller can tell 412
   from 409.
@@ -654,14 +645,17 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
 
 1. **Local, no request.** `PlainOn` (else `Off`), then
    `LocalScope(rt, d.ClaimsOff)`, then `res.plainRefuse`, then
-   `PlanAllows(d.PlanLimitsOn, d.DataDir, sqid, now())`, then
-   `VerdictAllows(d.DataDir, bucket, now())`, then size (at most 4 GiB).
-2. **Final check.** `d.Judge.Observe`, then the trash-marker GET. A
+   `PlanAllows(d.PlanLimitsOn, d.DataDir, sqid, now())`, then size (at
+   most 4 GiB).
+2. **The bucket verdict.** `d.Verdict.Allows(ctx, now)`: one GET for
+   the whole run, made by the first host to get here. Its error is logged
+   once a run.
+3. **Final check.** `d.Judge.Observe`, then the trash-marker GET. A
    marker GET error is `RecordChanged` (fail closed). Then
    `Eligible(obs, d.BoxRegion)`. Its identity, converted with
    `dbreads.Identity(id)`, must equal `bracket.Identity`, and its `since`
    must equal `bracket.since`.
-3. **PUT.** `PutFileCreateOnly` to `Key(host, inc, since, now)`, under
+4. **PUT.** `PutFileCreateOnly` to `Key(host, inc, since, now)`, under
    `min(10m, run deadline)`. 412 is `Exists`; any other failure is
    `PutFailed`.
 
@@ -673,12 +667,16 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
     failed, 2 not reached, 1 `plan`, 1 HA (refused locally) and 1
     trashed. The plain increments:
     - deployment bucket: 13 final checks x (record GET + slot GET +
-      marker GET) = 39 GETs, assuming a settled slot;
+      marker GET) = 39 GETs, assuming a settled slot, plus one verdict
+      GET for the run;
     - data bucket: 12 PUTs;
     - zero LIST, COPY, DELETE and multipart.
   - `TestPlainDrillJudgeRetryCounted`: a slot changing under the first
     read adds exactly one more record GET and slot GET.
-  - `TestPlainDrillFailureDayNoRetry`: the double returns 500 every time.
+  - `TestPlainDrillDirStoreZeroPuts`: a directory-backed deployment store
+    holding a valid verdict gives `bucket_unverified` and zero PUTs.
+  - `TestPlainDrillFailureDayNoRetry`: the double returns 500 to every
+    data PUT, and every GET works.
     Expect SDK attempts = 1 + the configured retries, all logged, and the
     outcome `put_failed`.
   - `TestPlainDrillLostResponseRetry412`: the double stores the first PUT
@@ -730,7 +728,7 @@ upload half is Task 9's own red/green tests. Its recovery half opens Task
   - read units changed: `readDrillRecord`, `captureDrillIdentity`,
     `hibernateRun.run`, `Drill.restore`, `Drill.drillOne`, the production
     `Drill` construction, `VerifyReaderAtKeep` and its sweep, the judged
-    observation and trash read, the plan and verdict file reads;
+    observation and trash read, the plan file read, the verdict read;
   - writes: `PutFileCreateOnly`;
   - envelope only: `plaincopy.Meta`.
 
@@ -1012,11 +1010,13 @@ nothing on its own. Run this gate right before **every**
    `plain-verify` run printed, for a bucket on Step 1's list. Anything else
    blocks switch-on until an operator knows who wrote it and has deleted
    every version of it. Then run this gate again from 1.
-4. On each box being switched on, `<data>/monitor/plain-verdict.json`
-   equals the record from 2. A box that differs gets its agent restarted
-   through the normal roll, not bare, and is checked again.
 
 Any miss leaves the switch off. The monthly renewal (Step 10) repeats 3.
+
+**To stop copies, switch `CARLOS_PLAIN_COPIES` off.** Deleting a bucket's
+verdict as an operator stops them for every box on that bucket from each
+box's next run. A run that has already read it carries on for 45
+minutes after that read at most.
 
 **What this does not prove (astra Task 5 R3 P1).** AWS gives no time by
 which a bucket policy is in force everywhere, so no check can show that
