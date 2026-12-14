@@ -219,6 +219,8 @@ ops ha-generations verify	box-local	-	-	-	-	-
 ops hibernate-verify	box-local	-	-	-	-	-
 ops host resolve	operator	-	-	-	-	-
 ops litestream	box-local	-	-	-	-	-
+ops plain-probe	box-local	-	-	-	-	-
+ops plain-verify	box-local	-	-	-	-	-
 ops restore-verify	box-local	-	-	-	-	-
 pipeline add	customer	-	-	-	-	-
 pipeline init	customer	-	-	-	-	-

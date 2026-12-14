@@ -48,6 +48,10 @@ var boundedClientAllowlist = []allowedConstruction{
 	// NewStagingMirrorAt: the test constructor against a local S3
 	// (leasetest); production uses NewStagingMirror over rootaws.
 	{"internal/lease/staging.go", "NewStagingMirrorAt", "s3.Options literal without rootaws.BoundedHTTPClient()", 1, "test-only constructor NewStagingMirrorAt"},
+	// The instance's own metadata address and nothing else, over a client
+	// that takes no proxy from the environment, as BoundedHTTPClient would.
+	// 5 s bounds each whole exchange, body read included (noProxy).
+	{"internal/ops/plainprobe.go", "boxRole", "imds.Options literal sets HTTPClient", 1, "own bound: 5 s for the whole exchange"},
 	// litestream's own S3 client, vendored unchanged from v0.5.14 for the
 	// #1443 backports. The root binary linked these same lines from the
 	// module cache before; its transport has its own bounds (30 s dial,

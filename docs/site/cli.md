@@ -4909,6 +4909,12 @@ again, then point again.
 carlos ops ha-generations point shop.example.com --gen g-00000000000000000005 --accept-loss-after 120
 ```
 
+- `plain-probe`: check, from this box, that its data bucket takes daily copies
+  and refuses to change or delete them. Saves the result in the bucket for
+  plain-verify to read.
+- `plain-verify`: check a data bucket's settings and its latest probe, then
+  approve it for daily copies for 35 days. Run it from an operator shell.
+
 ## Everything else
 
 `carlos help` belongs to all three roles above.

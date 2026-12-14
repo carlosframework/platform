@@ -525,7 +525,7 @@ Discussion #1645.
 | box-routes | box | `add`<br>`remove`<br>`route`<br>`instances` |  | This box's own registry routes. |
 | box-daemons | box | `edge`<br>`agent`<br>`adopt` |  | Run under systemd on a box. |
 | box-instance | box | `instance-control`<br>`instance-exec`<br>`instance-exit`<br>`instance-stop`<br>`instance-probe` |  | Instance plumbing run under systemd. |
-| box-ops | box | `ops litestream`<br>`ops restore-verify`<br>`ops hibernate-verify`<br>`ops ha-generations list`<br>`ops ha-generations verify`<br>`ops ha-generations point` |  | Checks run on a box. |
+| box-ops | box | `ops litestream`<br>`ops restore-verify`<br>`ops hibernate-verify`<br>`ops ha-generations list`<br>`ops ha-generations verify`<br>`ops ha-generations point`<br>`ops plain-probe`<br>`ops plain-verify` |  | Checks run on a box. |
 | release-keygen | box | `release-keygen` |  | Mints signing keys; the private key stays local. |
 | proof | box | `proof keygen`<br>`proof get`<br>`proof put`<br>`proof history` |  | Dev proofs a box needs to adopt. |
 | relay-box | box | `relay serve`<br>`relay keygen` |  | Runs the relay, or mints a region master key. |

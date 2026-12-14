@@ -57,6 +57,9 @@ var otherBucketOpeners = map[string]openerEntry{
 	"internal/lease/endpoint.go:NewStaticFilesStore":                  {"a managed box's own fleet bucket for the readiness probe's challenge object (_carlos/probes/), signed with the delivered key pair; not the deployment bucket", 1},
 	"internal/status/dryrun.go:DryRun":                                {"status dry run: a throwaway scratch directory, not a deployment", 1},
 	"internal/mailer/ses.go:AWSClients":                               {"the box-local mailer's read-only deployment store over its own key: GetObject on sender, domain and instance records only, never a write, so no change-index bump is needed", 1},
+	"internal/ops/plainprobe.go:store":                                {"plain-probe: the box's own data bucket, over the box's role", 1},
+	"internal/ops/plainverify.go:VerifyBucket":                        {"plain-verify: the operator's named data bucket, read only, opened once to find its region and once in it", 2},
+	"internal/ops/plainverify.go:run":                                 {"plain-verify: the deployment bucket, for its versioning and policy and one PUT under control/plain-verdicts/, which no box polls for, so no change-index bump is needed", 1},
 	"internal/grouprollaws/objects.go:read":                           {"carlos system group's read-only operator store (edges files, locks, router pointers in the deployment and data buckets) over each bucket's own region endpoint, never a configured one; its Put and Delete refuse, so no change-index bump is needed", 1},
 }
 

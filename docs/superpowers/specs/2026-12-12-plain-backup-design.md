@@ -158,17 +158,23 @@ Uploads go only to a bucket that has been verified by name:
      batch get AccessDenied;
    - a GET returns the original bytes.
 
-   It writes its result, create-only, to `plain/r7/_probes/<ref>-<unix>.json`,
-   which expires like every copy.
+   It asks the instance's own metadata address for the box's role and signs
+   everything with that, whatever the shell holds (Paul, 2026-12-14). It
+   writes its result, create-only, to
+   `plain/r7/_probes/<ref>-<unix>.json`, which expires like every copy.
 2. **Verify, deployment identity.** `carlos ops plain-verify --bucket <name>
    --offsite-excluded "<evidence>"` runs in an operator shell. It reads
    the bucket's lifecycle configuration, versioning, policy and Object
    Lock configuration, and passes only when:
    - current objects under `plain/r7/` expire after exactly 7 days, with
      no overlapping rule shorter;
+   - no overlapping rule moves them to `GLACIER` or `DEEP_ARCHIVE`, where a
+     restore can't read them straight away;
    - noncurrent versions under `plain/` expire in 7 days or fewer;
    - versioning is on and there is no default Object Lock retention;
    - both `plain/*` denies are present as written (§4.7);
+   - the deployment bucket's versioning is on, so the verdict gets a version
+     id;
    - a passing probe for this bucket is under 24 hours old;
    - the offsite exclusion is attested.
 
