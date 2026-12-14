@@ -861,35 +861,61 @@
   .app-summary .chip-health-attention::before, .app-list .app-health .chip-health-attention::before { background: var(--warn, #a6790f); }
 
   .app-list > ul { list-style: none; margin: 0; padding: 0; }
-  .app-row { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 0 .75rem; padding: .6rem 1rem .6rem .25rem; border-top: 1px solid var(--rule); }
-  .app-row:first-child { border-top: 0; }
+
+  .app-row {
+    position: relative; display: grid; align-items: center;
+    grid-template-columns: 2rem minmax(0, 1fr) 10rem 9rem 9rem 5rem 44px;
+    grid-template-areas:
+      "mark name health region version traffic star"
+      "mark sub  health region version traffic star";
+    gap: 0 1rem; padding: .75rem .5rem .75rem 1rem; line-height: 1.5rem;
+    border-top: 1px solid var(--rule);
+  }
+  .app-row:first-child { border-top-color: transparent; }
   .app-row-attention { background: color-mix(in srgb, var(--warn, #a6790f) 9%, transparent); }
   @media (hover: hover) { .app-row:has(.app-name:hover) { background: var(--accent-soft); } }
-  .app-star { margin: 0; position: relative; z-index: 2; }
-  .app-star button { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0; background: none; border: 0; color: var(--accent); }
+  .app-row > .app-mark { grid-area: mark; }
+  .app-star { grid-area: star; margin: 0; position: relative; z-index: 2; align-self: center; justify-self: end; }
+  .app-star button { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0; background: none; border: 0; color: var(--accent); font-size: 1.125rem; }
+  .app-star button[aria-pressed="false"] { color: var(--muted); }
   .app-star button[aria-pressed="true"] svg { fill: currentColor; }
   .app-star button:focus-visible { outline: 2px solid var(--accent); }
-  .app-who { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 .75rem; min-width: 0; }
-  .app-who .app-mark { grid-row: span 2; }
-  .app-name { font-weight: 600; font-size: 1.05rem; text-decoration: none; overflow-wrap: anywhere; }
+  .app-name { grid-area: name; min-width: 0; font-weight: 600; font-size: 1.05rem; text-decoration: none; overflow-wrap: anywhere; }
+
   .app-name::after { content: ""; position: absolute; inset: 0; z-index: 1; }
   .app-name:focus-visible { outline: none; }
   .app-name:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
-  .app-sub { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
-  .app-sub:empty { display: none; }
-  .app-sub a { position: relative; z-index: 2; color: var(--muted); }
-  .app-sub time { white-space: nowrap; }
-  .app-facts { display: grid; grid-template-columns: 10.5rem 9rem 13.5rem; align-items: center; gap: 1rem; font-size: .85rem; color: var(--muted); }
-  .app-facts > * { min-width: 0; }
-  .app-facts .app-region { overflow-wrap: anywhere; }
-  .app-facts .app-observed { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: .3rem; }
 
-  .app-facts .app-observed code { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8rem; }
+  .app-sub { grid-area: sub; display: flex; gap: 0 .35em; min-width: 0; min-height: 1.5rem; font-size: .85rem; color: var(--muted); }
+  .app-sub a { position: relative; z-index: 2; flex: 0 1 auto; width: fit-content; max-width: 100%; min-width: 0; min-height: 24px; line-height: max(24px, 1.5rem); color: var(--muted); text-decoration-color: var(--wire); }
+  .app-sub a:focus-visible { outline-offset: 1px; }
 
-  @media (hover: hover) { .app-facts .app-observed code { position: relative; z-index: 2; } }
-  .app-facts .chip-canary { margin: 0; }
-  .app-facts .small { display: block; }
-  .app-row > .app-analytics { position: relative; z-index: 2; white-space: nowrap; }
+  .app-expiry { flex: none; white-space: nowrap; }
+
+  .app-row .app-label, .app-row .app-sub a, .app-row .app-region, .app-row .app-observed, .app-row .app-observed code, .app-row .app-test { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .app-row .app-health { grid-area: health; display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+  .app-row .app-health .chip::before { box-shadow: none; }
+  .app-row :is(.app-region, .app-test, .app-observed) { color: var(--muted); font-size: .85rem; min-width: 0; }
+  .app-row .app-region { grid-area: region; }
+
+  .app-row .app-region .small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-row .app-observed { grid-area: version; }
+
+  .app-row .app-observed code { width: fit-content; max-width: 100%; font-size: .8125rem; line-height: 1.25rem; }
+
+  @media (hover: hover) { .app-row .app-observed code { position: relative; z-index: 2; } }
+  @media (hover: hover) { .app-row .app-region .small { position: relative; z-index: 2; } }
+
+  @media (min-width: 1041px) { .app-name { align-self: end; } .app-sub { align-self: start; } }
+
+  .app-traffic { grid-area: traffic; position: relative; z-index: 2; display: flex; justify-content: center; align-items: center; min-width: 44px; min-height: 44px; }
+  .app-traffic svg { display: block; width: 100%; max-width: 72px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .app-traffic path { stroke: var(--rst-line-strong); stroke-dasharray: 2 4; }
+  @media (hover: hover) {
+    .app-row .app-sub a:hover, .app-row .app-star button:hover { color: var(--accent); }
+    .app-traffic:hover { background: var(--accent-soft); }
+    .app-traffic:hover path { stroke: currentColor; }
+  }
 
   .app-undeployed { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0; padding: 0; list-style: none; }
   .app-undeployed li { display: flex; align-items: center; gap: .4rem; max-width: 100%; min-width: 0; }
@@ -902,23 +928,37 @@
   @media (max-width: 800px) { .app-group { margin: 20px 0; } }
 
   @media (max-width: 1040px) {
-    .app-row { grid-template-columns: minmax(0, 1fr) auto; align-items: start; row-gap: .15rem; padding: .75rem .25rem .75rem 1rem; }
-    .app-row .app-star { grid-column: 2; grid-row: 1; align-self: start; margin-top: -.35rem; }
-    .app-row > .app-analytics { position: absolute; right: .25rem; bottom: .55rem; display: inline-flex; align-items: center; min-height: 32px; padding: 0 .75rem; font-size: .85rem; }
-    .app-row .app-facts { grid-column: 1 / -1; }
-    .app-who { grid-column: 1; grid-row: 1; align-items: center; }
-    .app-who .app-mark { width: 2.75rem; height: 2.75rem; font-size: 1.25rem; }
-    .app-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: .2rem .75rem; padding: .2rem 0 0 3.5rem; font-size: .85rem; line-height: 1.5; }
-    .app-facts .app-health { display: flex; align-items: center; min-height: 1.5rem; }
-    .app-facts .app-health .chip { font-size: .85rem; line-height: 1.5; }
-    .app-facts .app-region { display: block; font-size: .85rem; line-height: 1.5rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .app-facts .app-observed { grid-column: 1 / -1; justify-content: flex-start; flex-wrap: wrap; gap: .3rem .4rem; min-width: 0; padding-right: 6rem; }
+    .app-row {
+      --line: max(22px, 1.375rem);
+      grid-template-columns: 2rem minmax(0, 1fr) 10rem 4rem;
+      grid-template-rows: repeat(3, var(--line));
+      grid-template-areas:
+        "mark name   region  star"
+        "mark sub    version ."
+        "mark health .       traffic";
+      padding: calc(var(--line) / 2) .5rem calc(var(--line) / 2) 1rem;
+      line-height: var(--line);
+    }
+    .app-sub { min-height: var(--line); }
+    .app-row .app-region .small { display: none; }
+    .app-row .app-health { flex-direction: row; align-items: center; gap: .75rem; }
+    .app-star button { justify-items: end; padding-right: .5rem; }
+    .app-traffic { padding-inline: .5rem; }
+  }
+  @media (max-width: 639px) {
+    .app-row {
+      grid-template-columns: minmax(0, 1fr) 4rem;
+      grid-template-areas: "name star" "sub ." "health traffic";
+      column-gap: .5rem;
+    }
+    .app-row :is(.app-mark, .app-region, .app-observed) { display: none; }
 
-    .app-facts:has(> .app-observed:empty) .app-region { grid-column: 1 / -1; padding-right: 6rem; }
-    .app-facts .app-observed code { font-size: .75rem; padding: .1rem .35rem; }
-    .app-facts .chip-canary { font: 500 .75rem/1.4 var(--sans); padding: .05rem .5rem; white-space: nowrap; }
-    .app-sub a { display: inline-flex; align-items: center; min-height: 44px; }
-    .app-facts > :empty { display: none; }
+    .app-row .app-sub-expiring a, .app-row .app-dot { display: none; }
+  }
+  @media (max-width: 359px) {
+    .app-row { padding-inline: .75rem .25rem; grid-template-columns: minmax(0, 1fr) 3.75rem; }
+    .app-row .app-sub, .app-row .app-test { font-size: .8125rem; }
+    .app-row .app-sub-expiring { font-size: max(12px, .75rem); }
   }
 
   .billing-now {

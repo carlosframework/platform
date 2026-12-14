@@ -232,8 +232,8 @@ func TestAppRowsLinkToAnalytics(t *testing.T) {
 	}
 	c := approvedAppListCopy
 	for _, want := range []string{
-		`/apps/web/analytics" aria-label="` + c.AnalyticsFor("web") + `">` + c.Analytics + `</a>`,
-		`/apps/preview/analytics" aria-label="` + c.AnalyticsFor("preview") + `">`,
+		`/apps/web/analytics" aria-label="` + c.AnalyticsFor("web") + `"><svg`,
+		`/apps/preview/analytics" aria-label="` + c.AnalyticsFor("preview") + `"><svg`,
 		`aria-label="` + c.UnstarFor("web") + `"`,
 		`aria-label="` + c.StarFor("preview") + `"`,
 	} {
@@ -263,16 +263,16 @@ func TestAppListStylesAreShared(t *testing.T) {
 	}
 	s := newShopFixture(t)
 	_, _, body := get(t, s.c, s.u("/"))
-	if !strings.Contains(cssBlock(t, body, ".app-row > .app-analytics"), "z-index: 2") {
-		t.Fatal("the analytics link does not stack above the row's name link")
+	if !strings.Contains(cssBlock(t, body, ".app-traffic path"), "var(--rst-line-strong)") {
+		t.Fatal("the dashed line is not drawn in the strong line colour")
 	}
-	if !strings.Contains(body, "position: absolute; right: .25rem; bottom: .55rem") {
-		t.Fatal("the phone block does not place the analytics link")
+	if !strings.Contains(cssBlock(t, body, ".app-traffic"), "z-index: 2") {
+		t.Fatal("the graph link does not stack above the row's name link")
 	}
-	// With no observed row the region takes a line of its own, clear of the
-	// analytics link.
-	if !strings.Contains(body, ".app-facts:has(> .app-observed:empty) .app-region { grid-column: 1 / -1; padding-right: 6rem; }") {
-		t.Fatal("the phone block does not give the region its own line when .app-observed is empty")
+	for _, old := range []string{".app-analytics", ".app-facts", ".app-who"} {
+		if strings.Contains(body, old) {
+			t.Fatalf("the stylesheet still has rules for %s", old)
+		}
 	}
 }
 
@@ -295,14 +295,18 @@ func TestAppRowVersionIsCutWithItsFullTitle(t *testing.T) {
 	if want := `<code title="` + version + `">` + version + `</code>`; !strings.Contains(body, want) {
 		t.Errorf("Apps page lacks %s", want)
 	}
-	block := cssBlock(t, body, ".app-facts .app-observed code")
-	for _, want := range []string{"min-width: 0", "max-width: 100%", "overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap"} {
-		if !strings.Contains(block, want) {
-			t.Errorf("the version's rule lacks %q", want)
+	block := cssBlock(t, body, ".app-row .app-observed code")
+	if !strings.Contains(block, "max-width: 100%") {
+		t.Error("the version's rule lacks max-width: 100%")
+	}
+	cut := cssBlock(t, body, ".app-row .app-label, .app-row .app-sub a, .app-row .app-region, .app-row .app-observed, .app-row .app-observed code, .app-row .app-test")
+	for _, want := range []string{"overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap"} {
+		if !strings.Contains(cut, want) {
+			t.Errorf("the rule that cuts the row's lines lacks %q", want)
 		}
 	}
 	// The row's link covers the row at z-index 1; a title under it never shows.
-	if !strings.Contains(spacesRE.ReplaceAllString(body, " "), "@media (hover: hover) { .app-facts .app-observed code { position: relative; z-index: 2; } }") {
+	if !strings.Contains(spacesRE.ReplaceAllString(body, " "), "@media (hover: hover) { .app-row .app-observed code { position: relative; z-index: 2; } }") {
 		t.Error("the version sits under the row's link, so its title cannot show")
 	}
 }
@@ -316,7 +320,7 @@ func TestAppRowsStayCompactUntilTheGridFits(t *testing.T) {
 	css := spacesRE.ReplaceAllString(body, " ")
 	for _, want := range []string{
 		"@media (max-width: 800px) { .app-group { margin: 20px 0; } }",
-		"@media (max-width: 1040px) { .app-row { grid-template-columns: minmax(0, 1fr) auto;",
+		"@media (max-width: 1040px) { .app-row { --line: max(22px, 1.375rem); grid-template-columns: 2rem minmax(0, 1fr) 10rem 4rem;",
 	} {
 		if !strings.Contains(css, want) {
 			t.Errorf("the stylesheet lacks %q", want)
