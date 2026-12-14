@@ -3,6 +3,592 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.60.0",
+      "date": "2026-12-14",
+      "sha": "d8400f61a3e2655794208662c8f9403db36db1e9",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.60.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Analytics is easier to reach.** In the console, Analytics is now the second tab on an app, and the app list links straight to it. An app's Overview shows its traffic for the last seven days. If analytics can't be read, the page says so instead of showing zeros.\n- **A tidier app list on phones.** Each app's status, region and version now line up. A long version is cut to one line; with a mouse, hover over it to see the rest.\n- **Accounts listed by name.** The account list is now in alphabetical order. On a phone, you can search it once you have more than seven accounts.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes.\n- **See every account and app in one place.** `/fleet/accounts` and `/fleet/apps` are new read-only lists you can search and sort. The operator dashboard also shows monthly revenue, accounts with failing or cancelled payments, the lowest margins and every alert that is firing, and says when a check couldn't run.\n- **Margins will change.** S3 request costs are no longer estimated from web traffic. They read \"Not measured\" and are left out of margins. If a day of storage can't be read, no margin is shown for it.\n- **Daily copies read \"off\".** `/fleet/backups` has a new Daily copies table. It is groundwork: nothing is copied yet.\n- **Check your data bucket before applying the `deployment-buckets` module.** The module now sets that bucket's policy and replaces any policy already there. Run `aws s3api get-bucket-policy --bucket <data-bucket>` first, and keep a copy of what it returns. `data_noncurrent_days` must now be between 1 and 7.\n- **Rolling back.** You can roll back to v0.59.0."
+      },
+      "changes": [
+        {
+          "sha": "d8400f61a3e2655794208662c8f9403db36db1e9",
+          "date": "2026-12-14",
+          "subject": "console: analytics release 1",
+          "branch": "console-analytics-r1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-analytics-r1",
+          "commits": 15,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "60ea15b543532e0677d974e5afa55268b4fef50e",
+          "date": "2026-12-14",
+          "subject": "plain-backup: the drill reads the bucket verdict itself (#1663 Task 6)",
+          "branch": "plain-backup-1663",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/plain-backup-1663",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 1663,
+              "title": "Independent plain-SQLite backup copy, outside litestream",
+              "state": "open"
+            },
+            {
+              "id": 1906,
+              "title": "Spec drafted (Opus)",
+              "state": "closed"
+            },
+            {
+              "id": 1907,
+              "title": "Paul's decisions",
+              "state": "closed"
+            },
+            {
+              "id": 1908,
+              "title": "Astra spec review (max 3 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1909,
+              "title": "Plan written + reviewed (Astra, 2 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1912,
+              "title": "Task 0: UX pass + copy review (approved unedited)",
+              "state": "closed"
+            },
+            {
+              "id": 1913,
+              "title": "Task 1: plain outcome end to end, fleet/backups",
+              "state": "closed"
+            },
+            {
+              "id": 1914,
+              "title": "Task 2: key, date cursor, day parser",
+              "state": "closed"
+            },
+            {
+              "id": 1915,
+              "title": "Task 3: CopySince in provision; eligibility",
+              "state": "closed"
+            },
+            {
+              "id": 1916,
+              "title": "Task 4: plan decision file",
+              "state": "closed"
+            },
+            {
+              "id": 1917,
+              "title": "Task 5: infra rule, denies, verdict prefix",
+              "state": "closed"
+            },
+            {
+              "id": 1918,
+              "title": "Task 6: verdict on the box",
+              "state": "closed"
+            },
+            {
+              "id": 1919,
+              "title": "Task 7: ops plain-probe + plain-verify",
+              "state": "open"
+            },
+            {
+              "id": 1920,
+              "title": "Task 9: the drill uploads",
+              "state": "open"
+            },
+            {
+              "id": 1921,
+              "title": "Task 10: alerts, Backups row, instances backups",
+              "state": "open"
+            },
+            {
+              "id": 1922,
+              "title": "Task 11: shared admission for db doors",
+              "state": "open"
+            },
+            {
+              "id": 1923,
+              "title": "Task 12: plain restore route + db pull --plain",
+              "state": "open"
+            },
+            {
+              "id": 1924,
+              "title": "Task 13: deletion check + runbook",
+              "state": "open"
+            },
+            {
+              "id": 1925,
+              "title": "Task 14: gate + switch-on per deployment",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "fcfbd0a032caff457352e6848c85218a1c8aaa0a",
+          "date": "2026-12-13",
+          "subject": "console: accounts listed by name, with search on mobile",
+          "branch": "account-list-sort-search",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/account-list-sort-search",
+          "commits": 6,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "756f6ced793073004f3568650e7bf09334fca2e7",
+          "date": "2026-12-13",
+          "subject": "console: operator dashboard release 1",
+          "branch": "operator-dashboard-r1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/operator-dashboard-r1",
+          "commits": 38,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e18eff9b8d3d4bc0e33ec5371c7cb03e6fc06708",
+          "date": "2026-12-13",
+          "subject": "changelog: add v0.59.0 (release step 11b)",
+          "branch": "changelog-v0.59.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.59.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "702d2ce3200d9baac765ee1d28712029fb0cb7a0",
+          "date": "2026-12-13",
+          "subject": "Check Litestream L0 retention hourly on generated configs (#1896)",
+          "branch": "litestream-cleanup-1896",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/litestream-cleanup-1896",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1896,
+              "title": "S3 request costs: idle instances and litestream make ~3.1M PUT/LIST a day",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "f7da7583cd9c570017435b07ce7838d89a8c0037",
+          "date": "2026-12-13",
+          "subject": "infra: plain copies expire after 7 days, create-only, no deletes (#1663)",
+          "branch": "plain-backup-1663",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/plain-backup-1663",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1663,
+              "title": "Independent plain-SQLite backup copy, outside litestream",
+              "state": "open"
+            },
+            {
+              "id": 1906,
+              "title": "Spec drafted (Opus)",
+              "state": "closed"
+            },
+            {
+              "id": 1907,
+              "title": "Paul's decisions",
+              "state": "closed"
+            },
+            {
+              "id": 1908,
+              "title": "Astra spec review (max 3 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1909,
+              "title": "Plan written + reviewed (Astra, 2 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1912,
+              "title": "Task 0: UX pass + copy review (approved unedited)",
+              "state": "closed"
+            },
+            {
+              "id": 1913,
+              "title": "Task 1: plain outcome end to end, fleet/backups",
+              "state": "closed"
+            },
+            {
+              "id": 1914,
+              "title": "Task 2: key, date cursor, day parser",
+              "state": "closed"
+            },
+            {
+              "id": 1915,
+              "title": "Task 3: CopySince in provision; eligibility",
+              "state": "closed"
+            },
+            {
+              "id": 1916,
+              "title": "Task 4: plan decision file",
+              "state": "closed"
+            },
+            {
+              "id": 1917,
+              "title": "Task 5: infra rule, denies, verdict prefix",
+              "state": "closed"
+            },
+            {
+              "id": 1918,
+              "title": "Task 6: verdict on the box",
+              "state": "closed"
+            },
+            {
+              "id": 1919,
+              "title": "Task 7: ops plain-probe + plain-verify",
+              "state": "open"
+            },
+            {
+              "id": 1920,
+              "title": "Task 9: the drill uploads",
+              "state": "open"
+            },
+            {
+              "id": 1921,
+              "title": "Task 10: alerts, Backups row, instances backups",
+              "state": "open"
+            },
+            {
+              "id": 1922,
+              "title": "Task 11: shared admission for db doors",
+              "state": "open"
+            },
+            {
+              "id": 1923,
+              "title": "Task 12: plain restore route + db pull --plain",
+              "state": "open"
+            },
+            {
+              "id": 1924,
+              "title": "Task 13: deletion check + runbook",
+              "state": "open"
+            },
+            {
+              "id": 1925,
+              "title": "Task 14: gate + switch-on per deployment",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "ddbde894979ef5e30e98336a76e328202ddf0ed5",
+          "date": "2026-12-13",
+          "subject": "plain backup: copy key, eligibility and plan decision file (#1663)",
+          "branch": "plain-backup-1663",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/plain-backup-1663",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1663,
+              "title": "Independent plain-SQLite backup copy, outside litestream",
+              "state": "open"
+            },
+            {
+              "id": 1906,
+              "title": "Spec drafted (Opus)",
+              "state": "closed"
+            },
+            {
+              "id": 1907,
+              "title": "Paul's decisions",
+              "state": "closed"
+            },
+            {
+              "id": 1908,
+              "title": "Astra spec review (max 3 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1909,
+              "title": "Plan written + reviewed (Astra, 2 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1912,
+              "title": "Task 0: UX pass + copy review (approved unedited)",
+              "state": "closed"
+            },
+            {
+              "id": 1913,
+              "title": "Task 1: plain outcome end to end, fleet/backups",
+              "state": "closed"
+            },
+            {
+              "id": 1914,
+              "title": "Task 2: key, date cursor, day parser",
+              "state": "closed"
+            },
+            {
+              "id": 1915,
+              "title": "Task 3: CopySince in provision; eligibility",
+              "state": "closed"
+            },
+            {
+              "id": 1916,
+              "title": "Task 4: plan decision file",
+              "state": "closed"
+            },
+            {
+              "id": 1917,
+              "title": "Task 5: infra rule, denies, verdict prefix",
+              "state": "closed"
+            },
+            {
+              "id": 1918,
+              "title": "Task 6: verdict on the box",
+              "state": "closed"
+            },
+            {
+              "id": 1919,
+              "title": "Task 7: ops plain-probe + plain-verify",
+              "state": "open"
+            },
+            {
+              "id": 1920,
+              "title": "Task 9: the drill uploads",
+              "state": "open"
+            },
+            {
+              "id": 1921,
+              "title": "Task 10: alerts, Backups row, instances backups",
+              "state": "open"
+            },
+            {
+              "id": 1922,
+              "title": "Task 11: shared admission for db doors",
+              "state": "open"
+            },
+            {
+              "id": 1923,
+              "title": "Task 12: plain restore route + db pull --plain",
+              "state": "open"
+            },
+            {
+              "id": 1924,
+              "title": "Task 13: deletion check + runbook",
+              "state": "open"
+            },
+            {
+              "id": 1925,
+              "title": "Task 14: gate + switch-on per deployment",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e4992261db2525f368355ebe60a396a66b5831c2",
+          "date": "2026-12-13",
+          "subject": "plain backup: record and show daily copy status, uploads off (#1663)",
+          "branch": "plain-backup-1663",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/plain-backup-1663",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1663,
+              "title": "Independent plain-SQLite backup copy, outside litestream",
+              "state": "open"
+            },
+            {
+              "id": 1906,
+              "title": "Spec drafted (Opus)",
+              "state": "closed"
+            },
+            {
+              "id": 1907,
+              "title": "Paul's decisions",
+              "state": "closed"
+            },
+            {
+              "id": 1908,
+              "title": "Astra spec review (max 3 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1909,
+              "title": "Plan written + reviewed (Astra, 2 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1912,
+              "title": "Task 0: UX pass + copy review (approved unedited)",
+              "state": "closed"
+            },
+            {
+              "id": 1913,
+              "title": "Task 1: plain outcome end to end, fleet/backups",
+              "state": "closed"
+            },
+            {
+              "id": 1914,
+              "title": "Task 2: key, date cursor, day parser",
+              "state": "closed"
+            },
+            {
+              "id": 1915,
+              "title": "Task 3: CopySince in provision; eligibility",
+              "state": "closed"
+            },
+            {
+              "id": 1916,
+              "title": "Task 4: plan decision file",
+              "state": "closed"
+            },
+            {
+              "id": 1917,
+              "title": "Task 5: infra rule, denies, verdict prefix",
+              "state": "closed"
+            },
+            {
+              "id": 1918,
+              "title": "Task 6: verdict on the box",
+              "state": "closed"
+            },
+            {
+              "id": 1919,
+              "title": "Task 7: ops plain-probe + plain-verify",
+              "state": "open"
+            },
+            {
+              "id": 1920,
+              "title": "Task 9: the drill uploads",
+              "state": "open"
+            },
+            {
+              "id": 1921,
+              "title": "Task 10: alerts, Backups row, instances backups",
+              "state": "open"
+            },
+            {
+              "id": 1922,
+              "title": "Task 11: shared admission for db doors",
+              "state": "open"
+            },
+            {
+              "id": 1923,
+              "title": "Task 12: plain restore route + db pull --plain",
+              "state": "open"
+            },
+            {
+              "id": 1924,
+              "title": "Task 13: deletion check + runbook",
+              "state": "open"
+            },
+            {
+              "id": 1925,
+              "title": "Task 14: gate + switch-on per deployment",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.59.0",
       "date": "2026-12-13",
       "sha": "badda62ee6745ac3f2871a8fa4d5d656da6e03cc",
