@@ -375,9 +375,11 @@ func TestManagedLostEvidence(t *testing.T) {
 			if b.State != "ready" || b.Lost.Evidence != c.evidence || !b.NextCleanupAt.Equal(T.Add(30*time.Minute)) || g.beatGets(label) != 1 || b.Removal != nil || b.TerminationConfirmed {
 				t.Fatalf("%s: %+v next %s, %d beat reads", c.state, b.Lost, b.NextCleanupAt, g.beatGets(label))
 			}
-			wantNote := managedNoteLostRunning
+			// The sweep, not a silent heartbeat, noticed the box: no
+			// heartbeat time, so the note opens "found missing at".
+			wantNote := "found missing at %s UTC. its machine is still running. its instances move to the fleet's other boxes. the box is kept"
 			if c.state == compute.StateStopped {
-				wantNote = managedNoteLostStopped
+				wantNote = "found missing at %s UTC. its machine is stopped. its instances move to the fleet's other boxes. the box is kept"
 			}
 			if g.note(label) != fmt.Sprintf(wantNote, T.UTC().Format("2006-01-02 15:04")) {
 				t.Fatal("show:", g.note(label))
@@ -434,7 +436,7 @@ func TestManagedLostEvidence(t *testing.T) {
 			}
 			at = b.NextCleanupAt
 		}
-		if g.note("box-1") != fmt.Sprintf(managedNoteLostChecking, T.UTC().Format("2006-01-02 15:04")) {
+		if g.note("box-1") != fmt.Sprintf("found missing at %s UTC. the console is checking its machine", T.UTC().Format("2006-01-02 15:04")) {
 			t.Fatal("show:", g.note("box-1"))
 		}
 	})
@@ -822,14 +824,15 @@ func TestManagedLostOperatorConfirm(t *testing.T) {
 		})
 	}
 	// A heartbeat fresh now: the box is alive whatever the Lookup said (a
-	// wrong NotFound). The door clears the stamp under the lock, refuses,
-	// and show stops saying C38.
+	// wrong NotFound). The door clears the stamp under the lock, refuses
+	// with C47b (not C47: the clear changed something), and show stops
+	// saying C38.
 	t.Run("alive box with a wrong NotFound", func(t *testing.T) {
 		g, _ := notFound(t)
 		g.beat("box-2", g.now.Add(-time.Minute))
 		lookups, beats := g.lookups(), g.beatGets("box-2")
 		w := g.confirmGone("box-2")
-		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), notWaiting) || g.lookups() != lookups+1 || g.beatGets("box-2") != beats+1 {
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "shop/box-2 is reporting again, so it is not waiting for an operator. it is no longer marked lost") || strings.Contains(w.Body.String(), "nothing changed") || g.lookups() != lookups+1 || g.beatGets("box-2") != beats+1 {
 			t.Fatal(w.Code, w.Body)
 		}
 		if b := g.box("box-2"); b.Lost != nil || b.TerminationConfirmed || g.note("box-2") != "" || len(operatorEvents(t, g.s)) != 0 {
@@ -1140,7 +1143,12 @@ func TestManagedLostShow(t *testing.T) {
 		want    string
 	}{
 		{managedLost{Since: at, LastSeen: seen}, nil, fmt.Sprintf(managedNoteLostChecking, "2026-11-29 13:37")},
-		{managedLost{Since: at}, nil, fmt.Sprintf(managedNoteLostChecking, "2026-11-29 14:02")},
+		// No heartbeat time (the sweep noticed it): the opening says when
+		// the console found it missing; C38 keeps its own opening.
+		{managedLost{Since: at}, nil, "found missing at 2026-11-29 14:02 UTC. the console is checking its machine"},
+		{managedLost{Since: at, Evidence: managedLostRunning}, nil, "found missing at 2026-11-29 14:02 UTC. its machine is still running. its instances move to the fleet's other boxes. the box is kept"},
+		{managedLost{Since: at, Evidence: managedLostStopped}, nil, "found missing at 2026-11-29 14:02 UTC. its machine is stopped. its instances move to the fleet's other boxes. the box is kept"},
+		{managedLost{Since: at, Evidence: managedLostNotFound}, nil, fmt.Sprintf(managedNoteLostNotFound, "2026-11-29 14:02")},
 		{managedLost{Since: at, LastSeen: seen, Evidence: managedLostShuttingDown}, nil, fmt.Sprintf(managedNoteLostChecking, "2026-11-29 13:37")},
 		{managedLost{Since: at, LastSeen: seen, Evidence: managedLostLookupFailed}, nil, fmt.Sprintf(managedNoteLostChecking, "2026-11-29 13:37")},
 		{managedLost{Since: at, LastSeen: seen, Evidence: managedLostIdentityMismatch}, nil, fmt.Sprintf(managedNoteLostChecking, "2026-11-29 13:37")},

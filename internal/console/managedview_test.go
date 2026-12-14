@@ -194,7 +194,7 @@ func TestManagedPartialSummary(t *testing.T) {
 		w := managedAPICall(s, "show", "abc", "shop", "")
 		out := managedAPIReply(t, w)
 		if op := out.Operation; op == nil || op.State != "failed" || op.Error != "managed_provisioning_failed" ||
-			op.Summary != "no box became ready. failed: box-1, box-2, box-3. each box's reason is below" {
+			op.Summary != "no box is ready now. failed: box-1, box-2, box-3. each box's reason is below" {
 			t.Fatalf("operation: %s", w.Body)
 		}
 		notes := []string{
@@ -265,7 +265,7 @@ func TestManagedPartialSummary(t *testing.T) {
 		}
 		out := managedAPIReply(t, managedAPICall(s, "show", "abc", "shop", ""))
 		if op := out.Operation; op == nil || op.State != "failed" || op.Error != "managed_provisioning_failed" ||
-			op.Summary != "no box became ready. failed: box-1, box-2. each box's reason is below" {
+			op.Summary != "no box is ready now. failed: box-1, box-2. each box's reason is below" {
 			t.Fatalf("while uncertain: %+v", out.Operation)
 		}
 		st.getErr = nil
@@ -317,7 +317,7 @@ func TestManagedPartialSummary(t *testing.T) {
 			{OpID: "op", Label: "box-2", State: "publishing"},
 			{OpID: "op", Label: "box-3", State: "terminated"},
 		}
-		if got, want := managedOperationSummary(op, boxes), "no box became ready. failed: box-2, box-3. each box's reason is below"; got != want {
+		if got, want := managedOperationSummary(op, boxes), "no box is ready now. failed: box-2, box-3. each box's reason is below"; got != want {
 			t.Fatalf("uncertain summary %q", got)
 		}
 		boxes[1].State = "ready"
@@ -632,8 +632,18 @@ func TestManagedRemovalNotes(t *testing.T) {
 		t.Fatal("before ready", managedBoxNote(early))
 	}
 	early.State = "terminated"
-	if managedBoxNote(early) != "removed. its machine is terminated and the box is detached" || managedRemovalShow(early) != "done" {
-		t.Fatal("terminated", managedBoxNote(early))
+	if managedBoxNote(early) != "removed before its machine launched. the box is detached" || managedRemovalShow(early) != "done" {
+		t.Fatal("terminated before launch", managedBoxNote(early))
+	}
+	launched := early
+	launched.LaunchStartedAt = time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+	if managedBoxNote(launched) != "removed. its machine is terminated and the box is detached" {
+		t.Fatal("terminated after launch", managedBoxNote(launched))
+	}
+	launched = early
+	launched.CloudID = "i-0123456789abcdef0"
+	if managedBoxNote(launched) != "removed. its machine is terminated and the box is detached" {
+		t.Fatal("terminated with a machine", managedBoxNote(launched))
 	}
 	// Past the short confirm schedule the removal is confirming, so a
 	// follow ends; up to it, active.
