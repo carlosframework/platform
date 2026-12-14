@@ -220,14 +220,22 @@ func TestWriteRecordRefusesKindChange(t *testing.T) {
 	if _, _, err := WriteRecord(ctx, s, key2, body("-"), body("instance"), tag2); err != nil {
 		t.Fatalf("absent kind to instance: %v", err)
 	}
-	// A tombstone keeps no kind (TombstoneBody), and retiring a static
-	// record must still land.
+	// Retiring a static record lands, and so does a tombstone that keeps
+	// no kind, as they were written before #1952.
 	tomb, err := TombstoneBody(body("static"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := WriteRecord(ctx, s, key, body("static"), tomb, tag); err != nil {
 		t.Fatalf("tombstoning a static record: %v", err)
+	}
+	key3 := RecordKey("bab", "shop", "three.example.com")
+	tag3, _, err := WriteRecord(ctx, s, key3, []byte(`{}`), body("static"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := WriteRecord(ctx, s, key3, body("static"), bytes.Replace(tomb, []byte(`"kind":"static",`), nil, 1), tag3); err != nil {
+		t.Fatalf("tombstoning a static record with no kind: %v", err)
 	}
 }
 

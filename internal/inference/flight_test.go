@@ -247,7 +247,11 @@ func TestFlightLifecycle(t *testing.T) {
 		pr, pw := io.Pipe()
 		ch := make(chan response, 1)
 		go func() { ch <- newClient().send(t.Context(), rs.url, rs.key, pr, nil) }()
-		go func() { _, _ = pw.Write([]byte(body[:len(body)/2])) }()
+		// Taken by the client before the rest is offered: two writers racing
+		// into the pipe could send the halves in either order.
+		if _, err := pw.Write([]byte(body[:len(body)/2])); err != nil {
+			t.Fatal(err)
+		}
 		p.reached(t)
 		rs.auth.RemoveApp("acme", "shop")
 		if n := rs.s.CutWhere("app_removed", isShop); n != 0 {

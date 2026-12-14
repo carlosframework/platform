@@ -85,7 +85,9 @@ func (s *Server) retireRecordWithLifetime(ctx context.Context, acct, app, host s
 	if expect.Set() > 1 {
 		return errRetireExpectation
 	}
-	s.noteRecordDeletion(acct, app, time.Now()) // the canary-retire guard's evidence, first
+	// The canary-retire guard's evidence, first. The steps below begin the
+	// deletion itself, for the record as they find it.
+	s.noteRecordDeletion(acct, app, time.Now())
 	return s.withAppHost(acct, app, host, func() error {
 		return s.retireRecordWithLifetimeLocked(ctx, acct, app, host, expect)
 	})
@@ -250,10 +252,6 @@ func (s *Server) retireStaleLocked(ctx context.Context, acct, app, host string, 
 // exactly that body (provenTombstone). A failed mark is pending, so the
 // tombstone stays for the next pass to prove.
 func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error {
-	// The canary-retire guard's evidence, first: N1 turns the record into
-	// its tombstone, which every reader takes as gone, and recovery enters
-	// here with no wrapper of its own (#415).
-	s.noteRecordDeletion(r.Account, r.App, time.Now())
 	key := provision.RecordKey(r.Account, r.App, r.Host)
 	logf := func(format string, args ...any) {
 		log.Printf("console: lifetimes: retirement %s (%s) of %s: "+format, append([]any{r.OpID, r.Kind, r.Host}, args...)...)
@@ -270,6 +268,12 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 			jobFailed(ctx, fmt.Errorf("lifetimes: retirement %s of %s: %s: %w", r.OpID, r.Host, step, err))
 		}
 		return errLifetimePending
+	}
+	// Before anything is deleted: N1 turns the record into its tombstone,
+	// which every reader takes as gone, and recovery enters here with no
+	// wrapper of its own (#415).
+	if err := s.beginRecordDeletion(ctx, r.Account, r.App, key); err != nil {
+		return pending("begin the deletion", err)
 	}
 	ctx = provision.WithLifetimes(ctx, s.judge)
 	marked := false

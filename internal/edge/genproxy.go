@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 	"github.com/carlosframework/platform/internal/unixdial"
 )
@@ -56,8 +57,8 @@ func dialUnixUntil(ctx context.Context, deadline time.Time, d *net.Dialer, resol
 }
 
 // genMovedError is a generation pool's dial giving up: its own socket is
-// gone and another generation is current. Nothing was sent, so the request
-// can go again on the current generation's pool.
+// gone and another generation is current. Only the caller knows whether
+// an earlier connection may already have carried the request.
 type genMovedError struct{ to GenInfo }
 
 func (e *genMovedError) Error() string {
@@ -234,14 +235,84 @@ func genTransportFor(host string, src GenSource, own *GenInfo) *http.Transport {
 		if err != nil {
 			return nil, &appDialError{err}
 		}
-		return conn, nil
+		return &appWriteConn{Conn: conn}, nil
 	}
+	// A byte count can only be attributed to an exclusive borrower.
+	// Keep the app hop HTTP/1 even when the incoming tunnel uses HTTP/2.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
 	return &http.Transport{
+		Protocols:         protocols,
 		DialContext:       dial,
 		MaxIdleConns:      32,
 		IdleConnTimeout:   90 * time.Second,
 		DisableKeepAlives: own == nil,
 	}
+}
+
+// Embed only net.Conn so no optional fast path can bypass Write.
+type appWriteConn struct {
+	net.Conn
+	accepted atomic.Uint64
+}
+
+func (c *appWriteConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.accepted.Add(uint64(n)) // includes a short write with an error
+	}
+	return n, err
+}
+
+// On an upgrade the proxy forwards client EOF while it keeps reading
+// the app's reply. Closing the write half sends no request bytes.
+func (c *appWriteConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return http.ErrNotSupported
+}
+
+// appDelivery belongs to one request across all Transport attempts.
+// HTTP/1 assigns a connection before writing and finishes a failed
+// attempt's writer before redialling (persistConn.mapRoundTripError).
+// Keep the counter on the socket and the baseline on the borrower.
+type appDelivery struct {
+	mu        sync.Mutex
+	conn      *appWriteConn
+	before    uint64
+	uncertain bool
+}
+
+func (d *appDelivery) gotConn(info httptrace.GotConnInfo) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Settle the previous connection before replacing its snapshot.
+	if !d.zeroWritesLocked() {
+		d.uncertain = true
+		return
+	}
+	c, ok := info.Conn.(*appWriteConn)
+	if !ok || c == nil {
+		d.uncertain = true
+		return
+	}
+	d.conn, d.before = c, c.accepted.Load()
+}
+
+func (d *appDelivery) zeroWritesLocked() bool {
+	return !d.uncertain && (d.conn == nil || d.conn.accepted.Load() == d.before)
+}
+
+// #1943: refusing a request as unprocessed always requires zero bytes
+// accepted on every app connection and an unread body. A generation
+// switch requires the same proof, except that a bodyless request may
+// also move if replicas.RetryAllowed permits retry after dispatch and
+// before any response. A failed redial cannot clear earlier delivery.
+func (d *appDelivery) unreached(body *heldBody) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.zeroWritesLocked() && (body == nil || !body.wasRead())
 }
 
 // genRoundTripper picks the pool of host's current generation for each
@@ -302,13 +373,12 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		hb = &heldBody{rc: req.Body}
 		req.Body = hb
 	}
-	// wrote: some attempt's request headers went into a connection's
-	// write buffer (net/http fires WroteHeaders right after writing them),
-	// across every connection the transport tried, a reused one included.
-	var wrote atomic.Bool
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{WroteHeaders: func() { wrote.Store(true) }}))
+	var delivery appDelivery
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: delivery.gotConn,
+	}))
 	notReached := func(err error) error {
-		if !wrote.Load() && (hb == nil || !hb.wasRead()) {
+		if delivery.unreached(hb) {
 			return &appNotReachedError{err}
 		}
 		return err
@@ -344,10 +414,8 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		resp, err := gp.tr.RoundTrip(req)
 		var moved *genMovedError
-		if errors.As(err, &moved) && attempt < genRetries && (hb == nil || !hb.wasRead()) {
-			// The generation this request chose stopped being current before
-			// its dial completed. Nothing was sent and nothing of the body
-			// was read: send it again, on the current one.
+		if errors.As(err, &moved) && attempt < genRetries &&
+			(delivery.unreached(hb) || (hb == nil && replicas.RetryAllowed(req.Method, true, false))) {
 			attempt++
 			continue
 		}
@@ -357,9 +425,6 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			var dialErr *appDialError
 			if errors.As(err, &dialErr) {
-				// The last connection was never made; notReached also
-				// requires that no earlier one (a reused idle connection
-				// net/http tried first) had the request written to it.
 				return nil, notReached(err)
 			}
 			return nil, err
@@ -414,8 +479,8 @@ func waitServingGen(ctx context.Context, src GenSource, host string) (GenInfo, b
 //     request that chose the route before Reload dropped it dials after
 //     RetireExcept stopped its app, and the app will not come back.
 //
-// The request then fails with nothing written to the app, and
-// refuseUnreachedApp refuses it unprocessed: drill 3's box exited about
+// If appDelivery proves non-delivery, refuseUnreachedApp refuses the
+// request unprocessed: drill 3's box exited about
 // 1.15 s after its SIGTERM, well inside the 13 s hold. Any other request
 // holds as before.
 func holdEnded(ctx context.Context, src GenSource, host string) bool {
@@ -514,9 +579,8 @@ func (e *appDialError) Unwrap() error { return e.error }
 
 // appNotReachedError is a generation round trip that failed before any of
 // the request reached the app (#511 R27): no current generation, a
-// generation that moved, or a dial that failed, with no request headers
-// written to any connection (net/http's WroteHeaders never fired, on any
-// attempt) and no byte of the body read.
+// generation that moved, or a dial that failed, with non-delivery
+// established by appDelivery.
 type appNotReachedError struct{ error }
 
 func (e *appNotReachedError) Unwrap() error { return e.error }

@@ -271,7 +271,7 @@ bootstrap	box	box-local	bootstrap				Prepares a host, as root.
 box-routes	box	box-local	add ; remove ; route ; instances				This box's own registry routes.
 box-daemons	box	box-local	edge ; agent ; adopt				Run under systemd on a box.
 box-instance	box	box-local	instance-control ; instance-exec ; instance-exit ; instance-stop ; instance-probe				Instance plumbing run under systemd.
-box-ops	box	box-local	ops litestream ; ops restore-verify ; ops hibernate-verify ; ops ha-generations list ; ops ha-generations verify ; ops ha-generations point				Checks run on a box.
+box-ops	box	box-local	ops litestream ; ops restore-verify ; ops hibernate-verify ; ops ha-generations list ; ops ha-generations verify ; ops ha-generations point ; ops plain-probe ; ops plain-verify				Checks run on a box.
 release-keygen	box	box-local	release-keygen				Mints signing keys; the private key stays local.
 proof	box	box-local	proof keygen ; proof get ; proof put ; proof history				Dev proofs a box needs to adopt.
 relay-box	box	box-local	relay serve ; relay keygen				Runs the relay, or mints a region master key.

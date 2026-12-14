@@ -41,7 +41,9 @@ func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, wa
 	if err := s.demoClaimAppMutationError(ctx, sqid, app); err != nil {
 		return err
 	}
-	s.noteRecordDeletion(sqid, app, time.Now()) // the canary-retire guard's evidence, first
+	if err := s.beginRecordDeletion(ctx, sqid, app); err != nil {
+		return err
+	}
 	if err := release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, want, now); err != nil {
 		return err
 	}
@@ -278,8 +280,9 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 		if lifetimesUnit(ctx) {
 			err = s.purgeAppWithLifetimes(ctx, a.Account, a.App, tomb.DeletedAt, now)
 		} else {
-			s.noteRecordDeletion(a.Account, a.App, time.Now()) // the canary-retire guard's evidence, first (#415)
-			err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Account, a.App, tomb.DeletedAt, now)
+			if err = s.beginRecordDeletion(ctx, a.Account, a.App); err == nil {
+				err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Account, a.App, tomb.DeletedAt, now)
+			}
 		}
 	}
 	if err != nil {

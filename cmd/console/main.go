@@ -2336,16 +2336,23 @@ func startPostClaimWork(work *workers, cfg console.Config, srv *console.Server) 
 	work.Go("RunAppTraffic", srv.RunAppTraffic)
 }
 
+// hostsCheckStartWait is the most a start holds the listener for the
+// hostname history's check. The console answers nothing until it listens,
+// so on a deployment whose check takes longer it is added to every
+// restart's outage (the flagship's took 49 s on 2026-12-14, when this was
+// 20 s: #1948). A check that finishes sooner, as a small deployment's
+// usually does, has settled creates before the first request.
+const hostsCheckStartWait = 2 * time.Second
+
 // startHostsCheck reads the hostname history's mode and, when it is
-// active, starts its start-up check before the console serves (nearest-
-// region never-reuse spec §3a, §4). It runs under the workers' context, so
-// a stop cancels and joins it, and after ConfigureClaimRuntime, so the
-// store it reads and writes is the final one (#1789). The start waits 20 s
-// for the check's first attempt, not longer: an attempt still running goes
-// on, and data-kind creates are refused until it passes.
+// active, starts its start-up check (nearest-region never-reuse spec §3a,
+// §4). It runs under the workers' context, so a stop cancels and joins it, and after ConfigureClaimRuntime, so the
+// store it reads and writes is the final one (#1789). The start waits
+// hostsCheckStartWait for the check's first attempt, not longer: an attempt
+// still running goes on, and data-kind creates are refused until it passes.
 func startHostsCheck(work *workers, srv *console.Server) {
 	work.Spawn("hostsCheck", func(ctx context.Context) <-chan struct{} {
-		start, cancel := context.WithTimeout(ctx, 20*time.Second)
+		start, cancel := context.WithTimeout(ctx, hostsCheckStartWait)
 		defer cancel()
 		return srv.StartHostsCheck(ctx, start)
 	})

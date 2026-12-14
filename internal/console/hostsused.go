@@ -83,6 +83,10 @@ type hostsHistory struct {
 	mu    sync.Mutex
 	state provision.HostsState // Mode "" until read
 	etag  string
+	// forgets counts the writes of the mode whose outcome is unknown, and
+	// the restarts tests make: a first read begun before one is never
+	// installed after it (lockHosts).
+	forgets uint64
 	// verified is the start-up check's result (hostsTripwire): until it
 	// has passed, an active history admits no data-kind create and keeps
 	// the region switch off.
@@ -107,39 +111,69 @@ type hostsHistory struct {
 // console start, as far as the history goes (tests use it to restart).
 func (h *hostsHistory) reset() {
 	h.mu.Lock()
-	h.state, h.etag, h.verified = provision.HostsState{}, "", false
+	h.forgetLocked()
+	h.verified = false
 	h.mu.Unlock()
 }
 
-// loadHostsLocked reads the state if it has not been read. A failed read is
-// not held: the next caller reads again, and refuses meanwhile. A console
-// with no control store writes no records and reads incomplete. The caller
-// holds s.hosts.mu.
-func (s *Server) loadHostsLocked(ctx context.Context) error {
-	return s.loadHostsFromLocked(ctx, s.cfg.Releases)
+// forgetLocked drops the held state, so the next caller reads the store
+// again. The caller holds h.mu.
+func (h *hostsHistory) forgetLocked() {
+	h.state, h.etag = provision.HostsState{}, ""
+	h.forgets++
 }
 
-// loadHostsFromLocked is loadHostsLocked over store, for the start-up
-// check, which holds the store it started with (StartHostsCheck).
-func (s *Server) loadHostsFromLocked(ctx context.Context, store release.Store) error {
-	if s.hosts.state.Mode != "" {
-		return nil
+// lockHosts takes s.hosts.mu with the state read. On an error the lock is
+// not held. A failed read is not held either: the next caller reads again,
+// and refuses meanwhile. A console with no control store writes no records
+// and reads incomplete.
+//
+// This first read is made without the lock (#1952): a bucket that does not
+// answer it costs each caller its own deadline, and nobody waits on
+// another's. Callers that arrive before the state is held may each read it.
+// (The writers that must read and write under one hold, admitManagedHistory
+// and persistInvalidation, still do.)
+func (s *Server) lockHosts(ctx context.Context) error {
+	return s.lockHostsFrom(ctx, s.cfg.Releases)
+}
+
+// lockHostsFrom is lockHosts over store, for the start-up check, which
+// holds the store it started with (StartHostsCheck).
+func (s *Server) lockHostsFrom(ctx context.Context, store release.Store) error {
+	for {
+		s.hosts.mu.Lock()
+		if s.hosts.state.Mode != "" {
+			return nil
+		}
+		if store == nil {
+			s.hosts.state = provision.HostsState{Mode: provision.HostsModeIncomplete}
+			return nil
+		}
+		forgets := s.hosts.forgets
+		s.hosts.mu.Unlock()
+		st, etag, err := provision.ReadHostsState(ctx, store)
+		if err != nil {
+			return err
+		}
+		s.hosts.mu.Lock()
+		if s.hosts.state.Mode == "" && s.hosts.forgets == forgets {
+			s.holdHostsLocked(st, etag)
+		}
+		if s.hosts.state.Mode != "" {
+			return nil
+		}
+		s.hosts.mu.Unlock() // dropped while this read was out: read again
 	}
-	if store == nil {
-		s.hosts.state = provision.HostsState{Mode: provision.HostsModeIncomplete}
-		return nil
-	}
-	st, etag, err := provision.ReadHostsState(ctx, store)
-	if err != nil {
-		return err
-	}
+}
+
+// holdHostsLocked holds a state just read. The caller holds s.hosts.mu.
+func (s *Server) holdHostsLocked(st provision.HostsState, etag string) {
 	if s.hosts.latched != "" && st.Mode == provision.HostsModeActive {
 		// A breach this process found and has not yet written: the
 		// store's active is stale.
 		st = provision.HostsState{Mode: provision.HostsModeInvalidated, Reason: s.hosts.latched, Closed: st.Closed}
 	}
 	s.hosts.state, s.hosts.etag = st, etag
-	return nil
 }
 
 // hostsMode is the history mode, read the first time it is needed.
@@ -151,27 +185,33 @@ func (s *Server) hostsMode(ctx context.Context) (string, error) {
 // hostsModeFrom is hostsMode over store, the read under the check's
 // request deadline.
 func (s *Server) hostsModeFrom(ctx context.Context, store release.Store) (string, error) {
-	s.hosts.mu.Lock()
-	defer s.hosts.mu.Unlock()
-	if s.hosts.state.Mode != "" {
-		return s.hosts.state.Mode, nil
-	}
 	rctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
 	defer cancel()
-	if err := s.loadHostsFromLocked(rctx, store); err != nil {
+	if err := s.lockHostsFrom(rctx, store); err != nil {
 		return "", err
 	}
+	defer s.hosts.mu.Unlock()
 	return s.hosts.state.Mode, nil
 }
 
 // hostsState is a copy of the whole state, read the first time it is needed.
 func (s *Server) hostsState(ctx context.Context) (provision.HostsState, error) {
-	s.hosts.mu.Lock()
-	defer s.hosts.mu.Unlock()
-	if err := s.loadHostsLocked(ctx); err != nil {
+	if err := s.lockHosts(ctx); err != nil {
 		return provision.HostsState{}, err
 	}
+	defer s.hosts.mu.Unlock()
 	return s.hosts.state, nil
+}
+
+// hostsStanding is the mode and whether it can be relied on yet, from one
+// hold of the lock. pending is an active history whose start-up check has
+// not passed: its marks may not cover what they claim to.
+func (s *Server) hostsStanding(ctx context.Context) (mode string, pending bool, err error) {
+	if err := s.lockHosts(ctx); err != nil {
+		return "", false, err
+	}
+	defer s.hosts.mu.Unlock()
+	return s.hosts.state.Mode, s.hosts.state.Mode == provision.HostsModeActive && !s.hosts.verified, nil
 }
 
 // StartHostsCheck reads the history's state at console start and, when it
@@ -181,7 +221,7 @@ func (s *Server) hostsState(ctx context.Context) (provision.HostsState, error) {
 // with workers.Spawn).
 //
 // It waits for the check's first attempt only until start is done (main
-// gives the start 20 s); an attempt still running then goes on, so a slow
+// gives the start 2 s, #1948); an attempt still running then goes on, so a slow
 // listing costs the time it takes and creates are admitted the moment it
 // finishes (#1789). On that expiry it returns at once, without the
 // history's lock, which the attempt may hold through a request. Until the
@@ -433,12 +473,11 @@ const msgFleetBoxNotAdded = "could not add the box — try again"
 // box's label stays completable after a detach, on the same terms. A
 // registry restored to a snapshot from before activation is outside it.
 func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, fl registry.Fleet, box registry.FleetBox) (*doorRefusal, error) {
-	s.hosts.mu.Lock()
-	defer s.hosts.mu.Unlock()
-	if err := s.loadHostsLocked(ctx); err != nil {
+	if err := s.lockHosts(ctx); err != nil {
 		log.Printf("console: hosts used: read the mode to add a box to fleet %s: %v", fl.Name, err)
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetBoxNotAdded}, nil
 	}
+	defer s.hosts.mu.Unlock()
 	st, key := s.hosts.state, "fleet:"+fl.Name
 	if st.Mode != provision.HostsModeActive {
 		return nil, reg.AddFleetBox(box)
@@ -485,7 +524,7 @@ func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, f
 	if err != nil {
 		// It may land yet: read the store next time, never this guess.
 		log.Printf("console: hosts used: record new fleet %s: write the mode: %v (no box added; the next caller reads the mode again)", fl.Name, err)
-		s.hosts.state, s.hosts.etag = provision.HostsState{}, ""
+		s.hosts.forgetLocked()
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetBoxNotAdded}, nil
 	}
 	s.hosts.state, s.hosts.etag = next, etag
@@ -497,12 +536,11 @@ func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, f
 // invalidated, and S5 while an active history's start-up check has not
 // passed. An unreadable mode refuses with S2 for host, as the mark would.
 func (s *Server) admitDataCreate(ctx context.Context, host string) *doorRefusal {
-	s.hosts.mu.Lock()
-	defer s.hosts.mu.Unlock()
-	if err := s.loadHostsLocked(ctx); err != nil {
+	if err := s.lockHosts(ctx); err != nil {
 		log.Printf("console: hosts used: read the mode to admit a create of %s: %v", host, err)
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(host)}
 	}
+	defer s.hosts.mu.Unlock()
 	switch {
 	case s.hosts.state.Mode == provision.HostsModeInvalidated,
 		s.hosts.state.Mode == provision.HostsModeActive && !s.hosts.verified:
@@ -534,23 +572,19 @@ func (s *Server) invalidateHosts(ctx context.Context, reason string) error {
 // that has stopped answering; a write that times out is latched like any
 // other failure.
 func (s *Server) invalidateHostsIn(ctx context.Context, store release.Store, reason string) error {
-	s.hosts.mu.Lock()
 	rctx, cancel := context.WithTimeout(ctx, s.hostsCheckTimeout())
-	err := s.loadHostsFromLocked(rctx, store)
+	err := s.lockHostsFrom(rctx, store)
 	cancel()
-	if err != nil || s.hosts.state.Mode != provision.HostsModeActive {
-		if err == nil {
-			err = errHostsNotActive
-		}
+	if err != nil {
+		// The mode could not be read: the breach is still a breach.
+		s.latchLocked(reason)
+		go s.persistInvalidation(context.WithoutCancel(ctx), store, reason)
+		s.pageInvalidation(ctx, reason)
+		return nil
+	}
+	if s.hosts.state.Mode != provision.HostsModeActive {
 		s.hosts.mu.Unlock()
-		if !errors.Is(err, errHostsNotActive) {
-			// The mode could not be read: the breach is still a breach.
-			s.latchLocked(reason)
-			go s.persistInvalidation(context.WithoutCancel(ctx), store, reason)
-			s.pageInvalidation(ctx, reason)
-			return nil
-		}
-		return err
+		return errHostsNotActive
 	}
 	next := s.hosts.state
 	next.Mode, next.Reason, next.At = provision.HostsModeInvalidated, reason, time.Now().UTC()

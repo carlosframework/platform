@@ -56,6 +56,7 @@ func RunSystemManagedBoot(ctx context.Context, args []string) {
 	m := newManagedBoot("/", 0, 0, serviceGID)
 	in, err := m.readInput()
 	if err != nil {
+		m.breadcrumb(managedboot.StepInput)
 		m.breadcrumb(managedboot.CodeBootstrapFailed)
 		log.Fatalf("system managed-boot: %v", err)
 	}

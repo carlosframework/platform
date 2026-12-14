@@ -141,8 +141,8 @@ error in the console log. Re-run once the store answers.
 
 `carlos fleets remove <fleet>` sets the fleet's removal gate before it checks which apps are placed on the fleet.
 While the gate is set, `carlos fleets boxes add` and `carlos apps place` onto that fleet refuse with
-"fleet <fleet> is being removed. wait until carlos fleets show <fleet> lists no boxes, then try again. nothing
-changed". The gate is accepted just before the first box is touched. Before that, a refusal on the merits (an
+"fleet <fleet> is being removed. wait until carlos fleets show <fleet> lists only terminated boxes, then try
+again. nothing changed". The gate is accepted just before the first box is touched. Before that, a refusal on the merits (an
 app is still placed, an operation is open, a box is publishing) clears a gate that was never accepted, including
 one left by a console that stopped partway through. A failed read never clears it: the gate stays, and the next
 run of `carlos fleets remove` that gets further clears it or goes on. Once the gate is accepted, only the write

@@ -439,6 +439,10 @@ func (s *Server) dropLinkedAppObjects(ctx context.Context, accountID int64, sqid
 	if err != nil || len(keys) == 0 {
 		return err
 	}
+	// A linked app has no record, but a restored bucket may hold one.
+	if err := s.beginRecordDeletion(ctx, sqid, app, keys...); err != nil {
+		return err
+	}
 	return s.appMutation(ctx, &Account{ID: accountID, Sqid: sqid}, app, "linked-app-remove", func(ctx context.Context) error {
 		for _, k := range keys {
 			if err := s.cfg.Releases.Delete(ctx, k); err != nil {

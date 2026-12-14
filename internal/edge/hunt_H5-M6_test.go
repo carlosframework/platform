@@ -29,7 +29,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -184,10 +183,7 @@ func TestOversizedSiteIsNotExtractedTwice(t *testing.T) {
 			}
 		}
 	}
-	h.mu.Lock()
-	h.checkedAt = time.Time{}
-	_, err := h.resolveLocked(context.Background())
-	h.mu.Unlock()
+	_, err := h.currentDir(context.Background())
 	if !errors.Is(err, errSiteTooLarge) {
 		t.Fatalf("a third resolve: %v; want the remembered size refusal, not a download", err)
 	}
@@ -265,9 +261,7 @@ func TestSiteTarImpliedDirectoriesCountAgainstTheInodeBudget(t *testing.T) {
 			if w.Code != http.StatusBadGateway {
 				t.Fatalf("serve: %d, want 502 for a site refused at extraction", w.Code)
 			}
-			h.mu.Lock()
-			_, err := h.resolveLocked(context.Background())
-			h.mu.Unlock()
+			_, err := h.currentDir(context.Background())
 			if !errors.Is(err, errSiteTooLarge) {
 				t.Fatalf("resolve: %v, want errSiteTooLarge", err)
 			}
@@ -373,9 +367,7 @@ func TestSiteTarRetainedDirectoryNamesAreBudgeted(t *testing.T) {
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("serve: %d, want 502 for a site refused at extraction", w.Code)
 	}
-	h.mu.Lock()
-	_, err := h.resolveLocked(context.Background())
-	h.mu.Unlock()
+	_, err := h.currentDir(context.Background())
 	if !errors.Is(err, errSiteTooLarge) {
 		t.Fatalf("resolve: %v, want errSiteTooLarge for directory names over a budget of %d bytes", err, siteMaxDirNames)
 	}

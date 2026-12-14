@@ -1275,6 +1275,9 @@ func TestManagedBoxRemoveDoor(t *testing.T) {
 		if c := p.Calls(); b.State != "terminated" || b.Removal == nil || c["Launch"] != 0 || c["Find"] != 0 || c["Terminate"] != 0 {
 			t.Fatalf("reserved: %+v %v", b, p.Calls())
 		}
+		if got := managedBoxNote(b); got != "removed before its machine launched. the box is detached" {
+			t.Fatalf("reserved note: %q", got)
+		}
 		wantOutcome(t, removeDoor(s, "abc", b.Fleet, b.Label, ""), managedRemoveAlreadyRemoved)
 	})
 	t.Run("publishing", func(t *testing.T) {
@@ -2108,7 +2111,7 @@ func TestManagedFleetRemoveGate(t *testing.T) {
 		t.Fatalf("not at the hook: %s %v", b1.State, g.p.Calls())
 	}
 	acct := g.account()
-	if status, msg := g.s.placeAppTarget(ctx, acct, "blog", "fleet/shop"); status != http.StatusConflict || msg != "fleet shop is being removed. wait until carlos fleets show shop lists no boxes, then try again. nothing changed" {
+	if status, msg := g.s.placeAppTarget(ctx, acct, "blog", "fleet/shop"); status != http.StatusConflict || msg != "fleet shop is being removed. wait until carlos fleets show shop lists only terminated boxes, then try again. nothing changed" {
 		t.Fatalf("place door: %d %q", status, msg)
 	}
 	if got, err := provision.GetRecord(ctx, g.s.cfg.Releases, "abc", "blog", rec.Host); err != nil || got.Region != "" || g.placement("blog") != "" {
@@ -2120,7 +2123,7 @@ func TestManagedFleetRemoveGate(t *testing.T) {
 	add := managedReq("shop", "abc")
 	add.Kind, add.Boxes, add.RequestID = "add", 1, strings.Repeat("b", 22)
 	var refusal *managedStoreError
-	if _, _, _, err := g.s.reserveManagedFleet(ctx, add); !errors.As(err, &refusal) || refusal.Status != http.StatusConflict || refusal.Reason != "fleet shop is being removed. wait until carlos fleets show shop lists no boxes, then try again. nothing changed" {
+	if _, _, _, err := g.s.reserveManagedFleet(ctx, add); !errors.As(err, &refusal) || refusal.Status != http.StatusConflict || refusal.Reason != "fleet shop is being removed. wait until carlos fleets show shop lists only terminated boxes, then try again. nothing changed" {
 		t.Fatalf("boxes add: %v", err)
 	}
 	if ops, bs, _ := g.s.store.ManagedFleet(ctx, "abc", "shop"); len(ops) != 1 || len(bs) != 2 {

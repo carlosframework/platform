@@ -728,6 +728,8 @@ func (s *Server) demoClaimBrowserAccountError(w http.ResponseWriter, r *http.Req
 		s.demoClaimBrowserError(w, 409, demoClaimAccountCap)
 	case errors.Is(err, errDemoClaimPlacement):
 		s.demoClaimBrowserError(w, 409, demoClaimPlacement)
+	case errors.Is(err, errAppRegionsPending):
+		s.demoClaimBrowserError(w, 503, msgAppRegionsPending)
 	case errors.Is(err, ErrDemoBusy):
 		s.demoClaimBrowserError(w, 409, demoClaimPending)
 	default:

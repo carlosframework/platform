@@ -132,7 +132,7 @@ func (s *Server) refuseHAPool(w http.ResponseWriter, acct *Account, app, pool, d
 // never one. With the region switch off every create lands on the home, so
 // only the home can be named. The allowlist check is the pool gate,
 // haPoolAllowed, which never consults a region.
-func (s *Server) haCreateChoice(p Principal, acct *Account, app, raw, place string) (pool, region string, ref *doorRefusal) {
+func (s *Server) haCreateChoice(ctx context.Context, p Principal, acct *Account, app, raw, place string) (pool, region string, ref *doorRefusal) {
 	if p.Kind != PrincipalUser {
 		return "", "", &doorRefusal{Status: http.StatusForbidden, Msg: haCopyNotAllowed, Code: haPoolNotAllowedCode}
 	}
@@ -144,7 +144,10 @@ func (s *Server) haCreateChoice(p Principal, acct *Account, app, raw, place stri
 		return "", "", &doorRefusal{Status: http.StatusBadRequest, Msg: fmt.Sprintf(haCopyRegion, place)}
 	}
 	code := s.homeRegionIn(raw)
-	if pool = s.haPoolFor(code); pool == "" || (!s.appRegionsOn() && code != "") {
+	// Pending regions pass here: the create refuses them where it resolves
+	// the region, after the name's own checks.
+	on, pending := s.appRegionsNow(ctx)
+	if pool = s.haPoolFor(code); pool == "" || (!on && !pending && code != "") {
 		return "", "", &doorRefusal{Status: http.StatusBadRequest, Msg: fmt.Sprintf(haCopyRegion, s.offlinePlace(code))}
 	}
 	if !s.haPoolAllowed(acct, pool) {

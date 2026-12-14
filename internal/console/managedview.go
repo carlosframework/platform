@@ -266,6 +266,11 @@ func managedBoxNote(b managedBox) string {
 func managedRemovalNote(b managedBox) string {
 	r := b.Removal
 	if b.State == "terminated" {
+		// Only positive proof that no launch was ever dispatched (as for a
+		// released reservation) says no machine existed.
+		if b.LaunchStartedAt.IsZero() && b.CloudID == "" {
+			return managedNoteRemovedUnlaunched
+		}
 		return managedNoteRemoved
 	}
 	switch r.Stopped {
@@ -316,13 +321,14 @@ func managedRemovalShow(b managedBox) string {
 	return "active"
 }
 
-// Approved copy (2c-lite C18-C26, C63).
+// Approved copy (2c-lite C18-C26, C22b, C63).
 const (
 	managedStateRemoving         = "removing"
 	managedNoteMoving            = "moving its instances to the fleet's other boxes"
 	managedNoteWaiting           = "waiting for its instances to stop, until %s UTC"
 	managedNoteTerminating       = "terminating its machine"
 	managedNoteRemoved           = "removed. its machine is terminated and the box is detached"
+	managedNoteRemovedUnlaunched = "removed before its machine launched. the box is detached"
 	managedNoteStoppedRunning    = "removal stopped. instances still ran on it after 15 minutes, so its machine was not terminated. the box takes no new instances. try again with carlos fleets boxes remove %s %s"
 	managedNoteStoppedNoReport   = "removal stopped. the box did not report for 15 minutes, so its machine was not terminated. the box takes no new instances. try again with carlos fleets boxes remove %s %s"
 	managedNoteStoppedInventory  = "removal stopped. the console could not read the fleet's instances, so the machine was not terminated. try again with carlos fleets boxes remove %s %s"
@@ -333,7 +339,7 @@ const (
 // Approved copy (2c-lite C40-C45).
 const (
 	managedSummaryPartial    = "%d of %d boxes are ready. failed: %s. add the missing boxes with carlos fleets boxes add --boxes %d %s"
-	managedSummaryNoneReady  = "no box became ready. failed: %s. each box's reason is below"
+	managedSummaryNoneReady  = "no box is ready now. failed: %s. each box's reason is below"
 	managedNoteCapacity      = "AWS has no capacity for this size in %s right now. try again later or choose another size"
 	managedNoteInstanceLimit = "the AWS account reached its instance limit in %s. ask your operator to raise it"
 	managedNoteSettings      = "AWS refused the operator's settings for %s. ask your operator to check the managed fleet settings"

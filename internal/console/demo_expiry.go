@@ -353,7 +353,7 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 		// No absence-based inference is needed if final row deletion then fails.
 		if lifetimesUnit(ctx) {
 			err = s.purgeAppWithLifetimes(ctx, d.AccountSqid, d.App, at, now, true)
-		} else {
+		} else if err = s.beginRecordDeletion(ctx, d.AccountSqid, d.App); err == nil {
 			err = release.PurgeAppExcept(ctx, s.cfg.Releases, s.cfg.ReleasePub, d.AccountSqid, d.App, at, now, func(key string) bool { return key == release.AppTombstoneKey(d.AccountSqid, d.App) })
 		}
 		if err != nil {

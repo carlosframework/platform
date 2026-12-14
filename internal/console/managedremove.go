@@ -790,7 +790,7 @@ const (
 	msgManagedFleetRemoveOpen      = "fleet %s has an operation in progress. wait for it to finish with carlos fleets show %s, then try again. nothing changed"
 	msgManagedFleetRemoveBYO       = "carlos fleets remove works on managed fleets only. for your own boxes use carlos fleets drain, then carlos fleets detach-box --terminated"
 	msgManagedFleetRemoveHostClaim = "carlos fleets remove is not available on this console"
-	msgManagedFleetRemoving        = "fleet %s is being removed. wait until carlos fleets show %s lists no boxes, then try again. nothing changed"
+	msgManagedFleetRemoving        = "fleet %s is being removed. wait until carlos fleets show %s lists only terminated boxes, then try again. nothing changed"
 )
 
 var (

@@ -55,6 +55,8 @@ func Commands() []*clireg.Node {
 		leaf("restore-verify", runRestoreVerify),
 		leaf("hibernate-verify", runHibernateVerify),
 		haGenerationsCommand(),
+		leaf("plain-probe", runPlainProbe),
+		leaf("plain-verify", runPlainVerify),
 	}
 }
 
@@ -99,6 +101,13 @@ func usage() {
                              host at one. point permanently gives up every
                              transaction after the one you name and writes
                              nothing without --yes.
+  carlos ops plain-probe     check, from this box, that its data bucket takes
+                             daily copies and refuses to change or delete
+                             them. Saves the result in the bucket for
+                             plain-verify to read.
+  carlos ops plain-verify    check a data bucket's settings and its latest
+                             probe, then approve it for daily copies for 35
+                             days. Run it from an operator shell.
 
 No verb for your task? Extend ops in a small PR — never a hand-run sequence
 reconstructed from docs.

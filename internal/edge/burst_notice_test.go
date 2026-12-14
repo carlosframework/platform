@@ -778,6 +778,8 @@ func TestBurstNoticeWireBodyIsOpaque(t *testing.T) {
 	if len(trips) != 2 {
 		t.Fatalf("annie filed %d trips, want 2", len(trips))
 	}
+	// The tap records a body once the edge has answered, after the notice applies.
+	waitFor(t, 5*time.Second, "both notice bodies recorded", func() bool { return len(b.wireBodies()) >= 2 })
 	wire := b.wireBodies()
 	if len(wire) != 2 {
 		t.Fatalf("betty saw %d notice bodies, want 2", len(wire))
@@ -1015,6 +1017,7 @@ func TestBurstNoticeRotation(t *testing.T) {
 		_, _, ok := b.edge().burst.cooling(noticePrefix(t, "203.0.113.9"))
 		return ok
 	})
+	waitFor(t, 5*time.Second, "the notice body recorded", func() bool { return len(b.wireBodies()) >= 1 })
 	wire := b.wireBodies()
 	if len(wire) != 1 {
 		t.Fatalf("betty saw %d notices over the wire, want 1", len(wire))

@@ -3620,7 +3620,7 @@ and reasons, and the command exits with a failure status. With no operation in p
 If a box has not reported its version, you see `unknown`. Bring-your-own fleets
 have no managed readiness checks. Use `--account-id` to select an exact account ID.
 
-When a box stops reporting, carlos fleets show says why: its machine is still running, stopped, terminated, or cannot be found. On a fleet with two or more boxes the console notices after about 20 minutes. On a one-box fleet it notices within about an hour, once the machine is terminated or gone. The box's instances move to the fleet's other boxes. A box whose machine cannot be found counts toward your box limit until an operator confirms it is gone. carlos fleets show keeps following while a box is being removed.
+When a box stops reporting, carlos fleets show says why: its machine is still running, stopped, terminated, or cannot be found. On a fleet with two or more boxes the console notices after about 20 minutes. On a one-box fleet it notices within about an hour, once the machine is terminated or gone. The box's instances move to the fleet's other boxes. A box whose machine cannot be found counts toward your box limit until an operator confirms it is gone. carlos fleets show keeps following while a box is being removed, and stops once only the final check that its machine is terminated is left.
 
 <!-- COPY: linked deployments slice 1, carlos link and carlos links: drafts awaiting copy review (Task 9 copy addendum). -->
 ### carlos link
@@ -4908,6 +4908,12 @@ again, then point again.
 ```sh
 carlos ops ha-generations point shop.example.com --gen g-00000000000000000005 --accept-loss-after 120
 ```
+
+- `plain-probe`: check, from this box, that its data bucket takes daily copies
+  and refuses to change or delete them. Saves the result in the bucket for
+  plain-verify to read.
+- `plain-verify`: check a data bucket's settings and its latest probe, then
+  approve it for daily copies for 35 days. Run it from an operator shell.
 
 ## Everything else
 

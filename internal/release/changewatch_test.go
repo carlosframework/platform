@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -607,4 +608,77 @@ func TestChangeWatchWakeAfterRecovery(t *testing.T) {
 	default:
 		t.Fatal("recovered unchanged index did not wake consumer")
 	}
+}
+
+// PollIfOlder joins a recent poll, and reads the index itself when the last
+// good one is old or the watch cannot vouch.
+func TestChangeWatchPollIfOlder(t *testing.T) {
+	t.Parallel()
+	c := &condCounter{DirStore: indexedDirStore(t)}
+	writeScoped(t, c.DirStore, "apps/bab/shop/instances/h.json")
+	w := NewChangeWatch(c)
+	ctx := context.Background()
+	for i, step := range []struct {
+		age  time.Duration
+		want int
+		err  error
+	}{
+		{time.Hour, 1, nil}, // never polled
+		{time.Hour, 1, nil}, // recent
+		{0, 2, nil},         // too old, unchanged
+		{time.Hour, 2, nil}, // a 304 counts as recent
+		{0, 3, fs.ErrPermission},
+		{time.Hour, 4, nil}, // unusable
+	} {
+		c.setErr(step.err)
+		if err := w.PollIfOlder(ctx, step.age); !errors.Is(err, step.err) {
+			t.Fatalf("step %d: %v, want %v", i, err, step.err)
+		}
+		if n := len(c.seen()); n != step.want {
+			t.Fatalf("step %d: %d index reads, want %d", i, n, step.want)
+		}
+	}
+}
+
+// A PollIfOlder waiting behind another caller's poll takes its answer: it
+// does not read the index again the moment that poll is done.
+func TestChangeWatchPollIfOlderJoinsARunningPoll(t *testing.T) {
+	t.Parallel()
+	b := &blockingCond{DirStore: indexedDirStore(t)}
+	c := &condCounter{DirStore: b.DirStore}
+	writeScoped(t, b.DirStore, "apps/bab/shop/instances/h.json")
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := b.arm()
+		w := NewChangeWatch(struct {
+			Store
+			ConditionalGetter
+		}{b.DirStore, getters{c, b}})
+		errs := make(chan error, 2)
+		go func() { _, err := w.Poll(t.Context()); errs <- err }()
+		<-entered
+		go func() { errs <- w.PollIfOlder(t.Context(), time.Second) }()
+		synctest.Wait()
+		close(release)
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if n := len(c.seen()); n != 1 {
+		t.Fatalf("%d index reads, want the running poll's alone", n)
+	}
+}
+
+// getters counts a conditional read on c, then makes b's.
+type getters struct {
+	c *condCounter
+	b *blockingCond
+}
+
+func (g getters) GetIfChanged(ctx context.Context, key, etag string) ([]byte, string, bool, error) {
+	g.c.mu.Lock()
+	g.c.etags = append(g.c.etags, etag)
+	g.c.mu.Unlock()
+	return g.b.GetIfChanged(ctx, key, etag)
 }

@@ -46,6 +46,7 @@ type ChangeWatch struct {
 	usable  bool
 	etag    string            // etag of the last good index body ("" when it was absent)
 	entries map[string]uint64 // the last good observation
+	goodAt  time.Time         // when the last good poll ended
 }
 
 // NewChangeWatch returns a watch over s. It has not polled yet, so it is
@@ -73,6 +74,29 @@ func NewChangeWatch(s Store) *ChangeWatch {
 // trusts an observation a stalled index GET has frozen. The ETag and entries
 // are kept, so the next good poll of an unchanged index is a 304 again.
 func (w *ChangeWatch) Poll(ctx context.Context) (moved []string, err error) {
+	return w.poll(ctx, func() bool { return false })
+}
+
+// PollIfOlder polls unless the watch is usable and its last good poll ended
+// less than age ago: a consumer that needs the index fresh shares the others'
+// polls, one still running included, and reads the bucket itself only when
+// they have fallen behind.
+func (w *ChangeWatch) PollIfOlder(ctx context.Context, age time.Duration) error {
+	fresh := func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.usable && time.Since(w.goodAt) < age
+	}
+	if fresh() {
+		return nil
+	}
+	_, err := w.poll(ctx, fresh)
+	return err
+}
+
+// poll is Poll, unless done says, once this caller's turn to read has come,
+// that the poll it waited behind answered for it.
+func (w *ChangeWatch) poll(ctx context.Context, done func() bool) (moved []string, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, w.fail(err)
 	}
@@ -82,6 +106,9 @@ func (w *ChangeWatch) Poll(ctx context.Context) (moved []string, err error) {
 		return nil, w.fail(ctx.Err())
 	}
 	defer func() { <-w.pollSem }()
+	if done() {
+		return nil, nil
+	}
 
 	g, ok := w.store.(ConditionalGetter)
 	if !ok {
@@ -105,6 +132,7 @@ func (w *ChangeWatch) Poll(ctx context.Context) (moved []string, err error) {
 			w.changed = nil
 		}
 		w.usable = true // same bytes as the last good body, which are the last good observation
+		w.goodAt = time.Now()
 		w.mu.Unlock()
 		return nil, nil
 	}
@@ -140,6 +168,7 @@ func (w *ChangeWatch) adopt(idx ChangeIndex, etag string) []string {
 	w.entries = idx.Entries
 	w.etag = etag
 	w.usable = true
+	w.goodAt = time.Now()
 	if (len(moved) > 0 || !wasUsable) && w.changed != nil {
 		close(w.changed)
 		w.changed = nil

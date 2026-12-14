@@ -85,6 +85,7 @@ type opStore struct {
 	// record through.
 	failPut      string
 	landThenFail bool
+	failDelete   string // a key whose delete fails
 }
 
 func (o *opStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
@@ -104,6 +105,10 @@ func (o *opStore) Put(ctx context.Context, key string, body []byte, ifMatch stri
 }
 
 func (o *opStore) Delete(ctx context.Context, key string) error {
+	if key == o.failDelete {
+		o.ops = append(o.ops, "delete-fail "+key)
+		return errors.New("opStore: bucket unavailable")
+	}
 	o.ops = append(o.ops, "delete "+key)
 	return o.Store.Delete(ctx, key)
 }
@@ -112,6 +117,10 @@ func (o *opStore) Delete(ctx context.Context, key string) error {
 // store below: the legacy retire binds its delete to the read it asked the
 // fleet seed hold of (hostclaimops.go).
 func (o *opStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	if key == o.failDelete {
+		o.ops = append(o.ops, "delete-fail "+key)
+		return errors.New("opStore: bucket unavailable")
+	}
 	o.ops = append(o.ops, "delete "+key)
 	return release.DeleteIfMatch(ctx, o.Store, key, etag)
 }
@@ -468,6 +477,30 @@ func TestAttachAmbiguousRecordFailureUnwindsBoth(t *testing.T) {
 	claimDel := ops.opIndex("delete " + domains.ClaimKey(host))
 	if recDel < 0 || claimDel < 0 || recDel > claimDel {
 		t.Errorf("ops %v: want the record dropped before the claim (record=%d claim=%d)", ops.ops, recDel, claimDel)
+	}
+}
+
+// TestAttachKeepsItsClaimWhenTheRecordRollbackFails: the record landed, the
+// write reported failure, and the rollback's delete fails too. The claim
+// stays with the record, and a detach clears both.
+func TestAttachKeepsItsClaimWhenTheRecordRollbackFails(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	const host = "story.carlosframework.com"
+	key := provision.RecordKey(fx.sqid, "story", host)
+	ops := &opStore{Store: fx.rel, failPut: key, landThenFail: true, failDelete: key}
+	fx.srv.cfg.Releases = ops
+	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev"); ref == nil || ref.Status != 500 {
+		t.Fatalf("refusal = %+v, want 500 for an ambiguous record write", ref)
+	}
+	for _, k := range []string{key, domains.ClaimKey(host)} {
+		if _, _, err := fx.rel.Get(context.Background(), k); err != nil {
+			t.Errorf("%s after the failed rollback: %v, want it kept", k, err)
+		}
+	}
+	if at := ops.opIndex("delete " + domains.ClaimKey(host)); at >= 0 {
+		t.Errorf("ops %v: the claim was released with its record standing", ops.ops)
 	}
 }
 

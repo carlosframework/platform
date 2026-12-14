@@ -1842,7 +1842,7 @@ func TestManaged2CHoldUnconfirmed(t *testing.T) {
 
 // obC53 is C53 with shop's arguments: a placement or box add refused while
 // the fleet is being removed.
-const obC53 = "fleet shop is being removed. wait until carlos fleets show shop lists no boxes, then try again. nothing changed"
+const obC53 = "fleet shop is being removed. wait until carlos fleets show shop lists only terminated boxes, then try again. nothing changed"
 
 // TestManaged2CFleetRemovePlacementRefused (Review Focus 5): fleets remove
 // shop sets the fleet's removal gate and removes both boxes; meanwhile a

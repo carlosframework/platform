@@ -110,6 +110,9 @@ func (s *Server) admitManagedHistory(ctx context.Context, f registry.Fleet, labe
 			continue
 		}
 		if e != nil {
+			// It may have landed: a first read of the mode still out is made
+			// again (lockHosts).
+			s.hosts.forgets++
 			return errManagedHistoryUnavailable
 		}
 		s.hosts.state, s.hosts.etag = st, next

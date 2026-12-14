@@ -25,6 +25,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - new `internal/ops/sleepimage_linux.go:imageSource.compare`: reads +file:ReadAt ×3, +file:Stat; written legacy, accepted-legacy, frozen
 - new `internal/ops/sleepimage_linux.go:imageSource.open`: reads +file:ReadAt; written legacy, accepted-legacy, frozen
 
-Seal: `9972c4c0a0fabbe0612a961c86a5a2a8ea618ba9eb13193e0ff57ca5b52f68f8` → `68dcc05c92568b7931735e9f01123c70c9aeb939284a66ea9684833e8728a118`.
+Seal: `016422c649b2d1f88c76aca589d11593ed55314a12b1909b9571c84eb36a8904` → `2edfe4b0002e477e447b8266f4fc40d89057d0e32e6b23e4f22dc40cf007ed13`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-sleeping-backup-image.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

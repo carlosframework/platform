@@ -58,7 +58,7 @@ func newRefuseBox(t *testing.T, rt registry.Route) *refuseBox {
 	if err != nil {
 		t.Fatal(err)
 	}
-	x.a = newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, x.b, reg)
+	x.a = newTrackedService(t, Config{Bucket: "test-bucket", Idle: time.Hour}, &SplitBackend{Exec: x.b}, reg)
 	x.a.Startup = make(chan struct{})
 	//lint:ignore SA1019 drives the x/net ClientConn the hub uses in production (internal/edge/tunnel.go)
 	conns := make(chan *http2.ClientConn, 1)
@@ -112,6 +112,11 @@ func newRefuseBox(t *testing.T, rt registry.Route) *refuseBox {
 func TestServeRefusesBeforeAppRead(t *testing.T) {
 	single := testRoute("shop.example.com")
 	set := replicaRoute("shop.example.com")
+	one := set
+	one.Hibernate, one.Copies, one.FleetBoxes = false, 1, `["box-1"]`
+	if !one.ValidReplicaProjection() {
+		t.Fatal("invalid single-copy test route")
+	}
 	for _, c := range []struct {
 		name            string
 		rt              registry.Route
@@ -123,6 +128,7 @@ func TestServeRefusesBeforeAppRead(t *testing.T) {
 		{"shutdown begun, two copies", set, true, false, false, true},
 		{"app stopped outside, two copies", set, false, true, false, true},
 		{"app stopped outside, one copy", single, false, true, false, false},
+		{"app stopped outside, one assigned resident", one, false, true, false, false},
 		// #511 R28 review round 2: the edge's retired-copy set.
 		{"copy retiring, two copies", set, false, false, true, true},
 		{"copy retiring, one copy", single, false, false, true, false},

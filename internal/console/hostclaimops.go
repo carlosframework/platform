@@ -10,16 +10,22 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
-	"github.com/carlosframework/platform/internal/release"
 )
 
 func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) error {
-	// Before anything is deleted, and in memory, where it cannot fail: the
-	// canary-retire guard's evidence that this app lost a record just now
-	// (recentRecordDeletion). A delete that then fails costs at most a
-	// retire held back for channelSettle. Every other console path that
-	// deletes a record does the same.
-	s.noteRecordDeletion(ref.Account, ref.App, time.Now())
+	// Before anything is deleted: the canary-retire guard's evidence, in
+	// memory, that this app lost a record just now (recentRecordDeletion),
+	// and the hostname history's check of the app's records while the
+	// start-up check runs. A delete that then fails costs at most a retire
+	// held back for channelSettle. Every other console path that deletes a
+	// record does the same.
+	key := provision.RecordKey(ref.Account, ref.App, ref.Host)
+	if ref.Family == "sidecar" {
+		key = provision.SidecarRecordKey(ref.Account, ref.App, ref.Name)
+	}
+	if err := s.beginRecordDeletion(ctx, ref.Account, ref.App, key); err != nil {
+		return err
+	}
 	if s.cfg.HostClaim {
 		// The claim chain does not ask the fleet seed hold (fleetSeedHold).
 		// That is safe only because a claim console never admits a seed:
@@ -70,7 +76,7 @@ func (s *Server) retireLegacyInstanceRecord(ctx context.Context, ref provision.R
 		return err
 	}
 	key := provision.RecordKey(ref.Account, ref.App, ref.Host)
-	if err := release.DeleteIfMatch(ctx, s.cfg.Releases, key, obs.ETag); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.deleteRecordIfMatch(ctx, ref.Account, ref.App, key, obs.ETag); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

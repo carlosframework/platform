@@ -43,13 +43,17 @@ const (
 // mbCountingStore counts every read the box makes of the store door.
 type mbCountingStore struct {
 	release.Store
-	mu   sync.Mutex
-	gets int
+	mu       sync.Mutex
+	gets     int
+	pointers int // reads of the stable pointer alone
 }
 
 func (c *mbCountingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
 	c.mu.Lock()
 	c.gets++
+	if key == release.SystemPointerKey("router", "stable") {
+		c.pointers++
+	}
 	c.mu.Unlock()
 	return c.Store.Get(ctx, key)
 }
@@ -100,6 +104,9 @@ type mbFixture struct {
 	// openStoreFn replaces the store door check, for a box enrolled by a
 	// real console whose tunnel token the fixture cannot know.
 	openStoreFn func(env map[string]string) (release.Store, error)
+	// onSleep runs after each fake sleep, at the clock it left: what the
+	// rest of the deployment does while the box waits.
+	onSleep func(now time.Time)
 }
 
 func newMBFixture(t *testing.T) *mbFixture {
@@ -298,8 +305,11 @@ func (f *mbFixture) boot(crashAt string) error {
 			f.mu.Lock()
 			f.clock = f.clock.Add(d)
 			f.sleptFor += d
-			stop := f.cancel
+			stop, now, after := f.cancel, f.clock, f.onSleep
 			f.mu.Unlock()
+			if after != nil {
+				after(now)
+			}
 			if stop {
 				cancel()
 				return ctx.Err()
@@ -1203,6 +1213,17 @@ func TestManagedBootStableTrust(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"cancelled": func(f *mbFixture) {
+			// A signed cancellation reads as absent, but the store answered.
+			raw, err := release.SignRootEnvelope(release.RootSigner(f.priv), &release.SystemPointer{Schema: 1, Component: "router", Channel: "stable", CancellationID: "act-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.fresh()
+			if _, err = f.dir.Put(context.Background(), stableKey, raw, ""); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"no linux-arm64": func(f *mbFixture) {
 			f.fresh()
 			f.publish(f.binary, "router", "stable", "linux-amd64", f.priv)
@@ -1249,6 +1270,11 @@ func TestManagedBootStableTrust(t *testing.T) {
 			}
 			if f.count("bootstrap") != 0 || f.exists(mbCompleteMarker) || f.count("systemctl start") != 0 {
 				t.Error("something ran from an untrusted release")
+			}
+			// The store answered, so nothing is asked for twice: one read of
+			// the pointer, and at most one of the artifact.
+			if n := f.store.count(); f.store.pointers != 1 || n > 2 || f.sleptFor != 0 {
+				t.Errorf("a refused release was retried: %d pointer reads of %d, waited %s", f.store.pointers, n, f.sleptFor)
 			}
 			f.assertNotAdmitted()
 		})

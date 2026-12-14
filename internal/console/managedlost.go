@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/compute"
@@ -54,7 +55,7 @@ const (
 // its own evidence; an operator's confirmation names the operator.
 const managedLostByConsole = "console"
 
-// Approved copy (2c-lite C34-C39, C55).
+// Approved copy (2c-lite C34-C39, C55; C34 found-missing opening).
 const (
 	managedNoteLostChecking  = "not reporting since %s UTC. the console is checking its machine"
 	managedNoteLostRunning   = "not reporting since %s UTC. its machine is still running. its instances move to the fleet's other boxes. the box is kept"
@@ -63,11 +64,18 @@ const (
 	managedNoteLostNotFound  = "not reporting since %s UTC and its machine cannot be found. it still counts toward your box limit until an operator confirms it is gone"
 	managedNoteLostOperator  = "an operator confirmed its machine is gone. add a box to restore capacity with carlos fleets boxes add --boxes 1 %s"
 	managedNoteLostNoBox     = "its machine is gone. its instances wait for another box. add one with carlos fleets boxes add --boxes 1 %s"
+	// managedNoteLostFoundMissing replaces the opening managedNoteLostSince
+	// of a note when the console has no heartbeat time for the box (the
+	// orphan sweep, not a silent heartbeat, noticed it, or it never
+	// reported), so the time shown is when the console noticed it.
+	managedNoteLostFoundMissing = "found missing at %s UTC."
+	managedNoteLostSince        = "not reporting since %s UTC."
 )
 
-// Approved copy (2c-lite C47, C48, C54).
+// Approved copy (2c-lite C47, C47b, C48, C54).
 const (
 	msgManagedConfirmNotWaiting = "%s/%s is not waiting for an operator. nothing changed"
+	msgManagedConfirmReporting  = "%s/%s is reporting again, so it is not waiting for an operator. it is no longer marked lost"
 	msgManagedConfirmed         = "confirmed. %s/%s is being removed"
 	msgManagedConfirmUnchecked  = "could not check the machine of %s/%s. nothing changed. try again"
 )
@@ -517,15 +525,23 @@ func managedLostNote(b managedBox) string {
 		seen = l.Since
 	}
 	at := seen.UTC().Format("2006-01-02 15:04")
+	var note string
 	switch l.Evidence {
 	case managedLostRunning:
-		return fmt.Sprintf(managedNoteLostRunning, at)
+		note = fmt.Sprintf(managedNoteLostRunning, at)
 	case managedLostStopped:
-		return fmt.Sprintf(managedNoteLostStopped, at)
+		note = fmt.Sprintf(managedNoteLostStopped, at)
 	case managedLostNotFound:
-		return fmt.Sprintf(managedNoteLostNotFound, at)
+		note = fmt.Sprintf(managedNoteLostNotFound, at)
+	default:
+		note = fmt.Sprintf(managedNoteLostChecking, at)
 	}
-	return fmt.Sprintf(managedNoteLostChecking, at)
+	// Only the exact opening changes; C38, which goes on "UTC and its
+	// machine cannot be found", keeps its own.
+	if since := fmt.Sprintf(managedNoteLostSince, at); l.LastSeen.IsZero() && strings.HasPrefix(note, since) {
+		note = fmt.Sprintf(managedNoteLostFoundMissing, at) + strings.TrimPrefix(note, since)
+	}
+	return note
 }
 
 // confirmGoneBeforeLock runs in the confirm-gone door after its fresh
@@ -546,7 +562,7 @@ func managedAwaitsOperator(b managedBox) bool {
 // machine not found) and only on fresh evidence read before the fleet
 // lock: one exact Lookup and one heartbeat read. A heartbeat fresh now
 // (within fleetBoxLostAfter) clears the unconfirmed stamp under the lock
-// and refuses (C47). Otherwise the Lookup must answer NotFound, or
+// and refuses (C47b once cleared; C47 if the clear failed). Otherwise the Lookup must answer NotFound, or
 // terminated with the box's tags; a report newer than the stamp but silent
 // now moves the stamp to it in the confirming write. Under the lock the
 // box must still be the one it read; then the loss is confirmed in the
@@ -637,9 +653,12 @@ func (s *Server) handleAPISystemManagedConfirmGone(w http.ResponseWriter, r *htt
 	if err == nil && fresh {
 		if err = s.clearManagedLost(ctx, current, now); err != nil {
 			log.Printf("console: managed confirm-gone %s/%s: clear: %v", in.Fleet, in.Label, err)
+			unlock()
+			notWaiting()
+			return
 		}
 		unlock()
-		notWaiting()
+		jsonError(w, http.StatusConflict, fmt.Sprintf(msgManagedConfirmReporting, in.Fleet, in.Label))
 		return
 	}
 	if err == nil {

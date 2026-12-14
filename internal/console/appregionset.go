@@ -291,6 +291,11 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 	if raw == "" {
 		return appRegionView{}, &doorRefusal{Status: http.StatusBadRequest, Msg: appRegionSetCopy.NoRegion}
 	}
+	// Until the start-up check passes, regionCands cannot say which regions
+	// the history covers, so a region stored now could be one it refuses.
+	if _, pending := s.appRegionsNow(ctx); pending {
+		return appRegionView{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgAppRegionsPending}
+	}
 	code := s.homeRegionIn(raw)
 	choices, ref := s.appRegionChoices(ctx)
 	if ref != nil {

@@ -19,8 +19,12 @@ import (
 type regionReq struct {
 	explicit    string // a person's choice, record vocabulary
 	hasExplicit bool
-	tz          string
-	ip          net.IP // request-local, person requests only
+	// pending is an explicit region the door could not judge, because app
+	// regions were pending (appRegionsNow): never dropped for a guess or
+	// the home, even if they are in effect once the region is resolved.
+	pending bool
+	tz      string
+	ip      net.IP // request-local, person requests only
 	// haPool is the HA pool the new row is born into, set only by an HA
 	// create (haCreateChoice). An adoption with one is refused.
 	haPool string
@@ -109,32 +113,39 @@ func (s *Server) explicitChoices(g explicitGate) []string {
 // resolveNewAppRegion is spec §5.5 and §5.6 for a NEW row. A guess must
 // pass the same predicate that builds the C18 and C19 lists
 // (explicitGate.refusal), so no door ever stores a region another door
-// would refuse to list.
-func (s *Server) resolveNewAppRegion(ctx context.Context, rq regionReq, adopting bool) (region, source string) {
-	if !s.appRegionsOn() {
-		return "", "default"
+// would refuse to list. While app regions are pending the answer is not
+// known and the error is errAppRegionsPending; so it is for a choice the
+// door judged and the switch has since dropped. An adoption that chose no
+// region is the home whatever the answer, so it goes ahead.
+func (s *Server) resolveNewAppRegion(ctx context.Context, rq regionReq, adopting bool) (region, source string, err error) {
+	on, pending := s.appRegionsNow(ctx)
+	if rq.pending || rq.hasExplicit && !on || pending && !adopting {
+		return "", "", errAppRegionsPending
+	}
+	if !on {
+		return "", "default", nil
 	}
 	if rq.hasExplicit {
 		// Defence in depth for a future door that forgets to validate: a
 		// code that is not a region never reaches the row. "" is the home.
 		if rq.explicit != "" && !provision.ValidRegion(rq.explicit) {
-			return "", "default"
+			return "", "default", nil
 		}
-		return rq.explicit, "chosen"
+		return rq.explicit, "chosen", nil
 	}
 	if adopting {
-		return "", "default"
+		return "", "default", nil
 	}
 	g := s.readExplicitGate(ctx)
 	if g.cands == nil {
-		return "", "default"
+		return "", "default", nil
 	}
 	guess, ok := guessRegion(g.cands, func(code string) bool { return g.refusal(code) == "" },
 		guessInput{TZ: rq.tz, IP: rq.ip}, s.cfg.GeoIP)
 	if !ok {
-		return "", "default"
+		return "", "default", nil
 	}
-	return guess.Code, guess.Source
+	return guess.Code, guess.Source, nil
 }
 
 // placeOf names a record-vocabulary code: its AWS region's place, else the

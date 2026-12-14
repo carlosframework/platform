@@ -742,7 +742,7 @@ var errRetireUnsettled = errors.New("the app's instances have not settled")
 //     listing (deleted since it was read);
 //   - any was deleted in the last channelSettle (recentRecordDeletion):
 //     every console path that deletes a record notes the app in memory
-//     before deleting (noteRecordDeletion: retireHostRecord,
+//     before deleting (beginRecordDeletion: retireHostRecord,
 //     retireClaimHostRecord, deleteRead, finishSeedOnce, the owner's purge,
 //     the claim purge, the expiry purge, every lifetime retirement step
 //     (retirementStepsLocked, which detach and recovery reach too) and
@@ -862,8 +862,21 @@ const retireAuditWindow = 500
 // processStart is when this console process started.
 var processStart = time.Now()
 
+// beginRecordDeletion is called before the console deletes any instance or
+// sidecar record of acct/app, whichever path deletes it: keys are the
+// records, none of them given meaning all the app has. It notes the
+// deletion for the canary-retire guard (noteRecordDeletion), then applies
+// the hostname history's start-up check to those records while that check
+// is still running (checkBeforeDeletion, #1952). On an error nothing
+// may be deleted: the caller fails as it does when the bucket refuses the
+// delete, and is tried again later.
+func (s *Server) beginRecordDeletion(ctx context.Context, acct, app string, keys ...string) error {
+	s.noteRecordDeletion(acct, app, time.Now())
+	return s.checkBeforeDeletion(ctx, acct, app, keys...)
+}
+
 // noteRecordDeletion records that an instance or sidecar record of
-// acct/app is being deleted now (retireHostRecord calls it first).
+// acct/app is being deleted now (beginRecordDeletion calls it first).
 //
 // It also drops what the pages hold about ownership: the shared box-report
 // read is invalidated, and pageRecords reads this app's records from the
@@ -882,11 +895,13 @@ func (s *Server) noteRecordDeletion(acct, app string, at time.Time) {
 
 // deleteRecordIfMatch is the conditional delete of an instance record
 // (key, a record key of acct/app) for every path that removes one: the
-// deletion is noted for the canary-retire guard first (noteRecordDeletion),
-// then the key is deleted on its ETag. A note for a delete that then fails
+// deletion begins first (beginRecordDeletion), then the key is deleted on
+// its ETag. A note for a delete that then fails
 // costs at most one refused retire for channelSettle.
 func (s *Server) deleteRecordIfMatch(ctx context.Context, acct, app, key, etag string) error {
-	s.noteRecordDeletion(acct, app, time.Now())
+	if err := s.beginRecordDeletion(ctx, acct, app, key); err != nil {
+		return err
+	}
 	return release.DeleteIfMatch(ctx, s.cfg.Releases, key, etag)
 }
 

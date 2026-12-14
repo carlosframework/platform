@@ -587,7 +587,7 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	var haPool, haRegion string
 	if req.HA {
 		var ref *doorRefusal
-		if haPool, haRegion, ref = s.haCreateChoice(p, acct, name, req.Region, place); ref != nil {
+		if haPool, haRegion, ref = s.haCreateChoice(r.Context(), p, acct, name, req.Region, place); ref != nil {
 			writeHARefusal(w, ref)
 			return
 		}
@@ -647,6 +647,8 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, appCreateStoreFailedMsg)
 	case claimPolicyClearFailed:
 		jsonError(w, http.StatusServiceUnavailable, fmt.Sprintf(appCreatePolicyClearMsg, apppolicy.Key(acct.Sqid, name)))
+	case claimRegionsPending:
+		jsonError(w, http.StatusServiceUnavailable, msgAppRegionsPending)
 	case claimPolicyWriterRefused:
 		// placed is the lease refusal's message for this outcome.
 		jsonError(w, http.StatusServiceUnavailable, placed)
@@ -772,7 +774,11 @@ func (s *Server) newAppRegionReq(r *http.Request, region, timezone string) (regi
 	// With the switch off an explicit region is neither validated nor
 	// refused (spec §9.6): resolveNewAppRegion stores the home as "default",
 	// and a refusal there would offer choices that would not be honoured.
-	if strings.TrimSpace(region) != "" && s.appRegionsOn() {
+	if strings.TrimSpace(region) == "" {
+		return rq, nil
+	}
+	var on bool
+	if on, rq.pending = s.appRegionsNow(r.Context()); on {
 		code, ref := s.validateExplicitRegion(r.Context(), region)
 		if ref != nil {
 			return regionReq{}, ref

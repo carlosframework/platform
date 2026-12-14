@@ -5173,6 +5173,7 @@ const (
 	claimPolicyClearFailed                // an earlier app's policy at the name's key could not be cleared (#328, #329)
 	claimPolicyWriterRefused              // the create could not take the policy writer holding (another console holds it)
 	claimStaleSealed                      // adopting an existing app onto a fleet whose boxes cannot open its sealed values (fleet secrets key spec §5.5); placed carries the message
+	claimRegionsPending                   // the region cannot be resolved until the start-up check passes (appRegionsNow)
 )
 
 // Create door copy (collected for review in plan Task 15): the create-time
@@ -5472,7 +5473,10 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 	if s.beforeClaimRegion != nil {
 		s.beforeClaimRegion()
 	}
-	region, source := s.resolveNewAppRegion(ctx, rq, adoptingExistingApp)
+	region, source, err := s.resolveNewAppRegion(ctx, rq, adoptingExistingApp)
+	if err != nil {
+		return claimRegionsPending, "", nil
+	}
 	// An HA pool is written only at the region it was admitted for. The
 	// switch resolveNewAppRegion reads can have turned off since the door
 	// checked (an invalidated hostname history), which would put the pool
@@ -5666,7 +5670,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// The HA choice is the API door's "ha", for the person this session
 	// is, before anything is written.
 	if ha {
-		pool, haRegion, ref := s.haCreateChoice(Principal{Kind: PrincipalUser, Address: addr}, acct, name, region, "")
+		pool, haRegion, ref := s.haCreateChoice(r.Context(), Principal{Kind: PrincipalUser, Address: addr}, acct, name, region, "")
 		if ref != nil {
 			fail(sentenceCase(ref.Msg))
 			return
@@ -5728,6 +5732,8 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("Could not create the app. Please try again.")
 	case claimPolicyClearFailed:
 		fail(appCreatePolicyClearFlash)
+	case claimRegionsPending:
+		fail(sentenceCase(msgAppRegionsPending))
 	case claimPolicyWriterRefused:
 		fail(msg)
 	case claimOK:

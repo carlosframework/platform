@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,9 +40,19 @@ func sendTransfer(t *testing.T, tr media.Transfers, x media.Transfer, body []byt
 	for k, v := range change {
 		req.Header.Set(k, v)
 	}
+	// A connection of its own. MinIO closes the connection after refusing a
+	// PUT (412) and doesn't say so in the answer, and Go makes no PUT again:
+	// a request that reused the connection could meet the close (#1939).
+	req.Close = true
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal("the request did not complete")
+		// A *url.Error quotes the whole presigned URL, signature included:
+		// print only the error inside it.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		t.Fatalf("%s %q did not complete: %v", x.Method, x.Name, err)
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, resp.Body)
