@@ -118,6 +118,7 @@ func runFleetsManagedAdd(args []string) {
 	acctRaw := fs.String("account", "", "account name or ID")
 	acctIDRaw := fs.String("account-id", "", "exact account ID; overrides --account")
 	consoleFlag := consoleOption(fs, "console to add boxes through")
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, "<fleet>")
 	fs.Parse(args)
 	if fs.NArg() != 1 || *boxes <= 0 {
@@ -128,6 +129,7 @@ func runFleetsManagedAdd(args []string) {
 		log.Fatal(err)
 	}
 	sess := fleetsSignedInSession(*consoleFlag)
+	sess.acceptUnsaved = *accept
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	runManagedFleetCommand(sess, acct, name, "add", "", "", *boxes)
 }
@@ -163,6 +165,7 @@ func runFleetsManagedRemove(args []string) error {
 	acctRaw := fs.String("account", "", fleetsBoxesRemoveAccountFlag)
 	acctIDRaw := fs.String("account-id", "", fleetsBoxesRemoveIDFlag)
 	consoleFlag := consoleOption(fs, fleetsBoxesRemoveConsoleFlag)
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, fleetsBoxesRemoveUsage)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -188,6 +191,7 @@ func runFleetsManagedRemove(args []string) error {
 	if err != nil {
 		return &exitError{code: 1, err: err}
 	}
+	sess.acceptUnsaved = *accept
 	printUsing(stdout, sess)
 	ctx := context.Background()
 	if acct.Seg == "" {

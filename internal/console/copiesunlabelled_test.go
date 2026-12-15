@@ -115,8 +115,8 @@ func TestNoTransitionCutsOffAStatelessInstance(t *testing.T) {
 	}
 	addBox := func(label string) func(*testing.T, *consoleFixture, string) (int, string) {
 		return func(t *testing.T, fx *consoleFixture, token string) (int, string) {
-			code, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/pi/boxes", map[string]string{"label": label}, token)
-			return code, fmt.Sprint(body)
+			code, _, raw := rawAccept(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/pi/boxes", token, `{"label":"`+label+`"}`)
+			return code, raw
 		}
 	}
 	transitions := []transition{

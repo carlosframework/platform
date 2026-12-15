@@ -350,3 +350,58 @@ func TestE2EReleaseCopyRootfs(t *testing.T) {
 		t.Fatalf("B's rootfs release = %+v, want A's %+v", got, src)
 	}
 }
+
+// #1969: an owner with only the released build ships the same files again,
+// declared stateless, under a new version. The first version is untouched.
+func TestE2EReleaseShippedAgainStateless(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	a, dir := copySource(t)
+	before := manifestOf(t, a, "shop", "v12")
+	buf := captureStdout(t)
+	runShip([]string{"--from-release", dir, "--app", "shop", "--version", "v12-stateless", "--stateless"})
+	if !strings.Contains(buf.String(), "shipped shop v12-stateless") || !strings.Contains(buf.String(), shipStatelessNote) {
+		t.Fatalf("ship stdout = %q, want the new version and what stateless means", buf.String())
+	}
+	got := manifestOf(t, a, "shop", "v12-stateless")
+	if !got.Stateless || !reflect.DeepEqual(got.Artifacts, before.Artifacts) || got.Label != before.Label || got.Notes != before.Notes || got.Swap != before.Swap {
+		t.Fatalf("v12-stateless = %+v, want v12's files and settings, stateless: %+v", got, before)
+	}
+	if after := manifestOf(t, a, "shop", "v12"); !reflect.DeepEqual(after, before) {
+		t.Fatalf("v12 changed: %+v, was %+v", after, before)
+	}
+	runPromote([]string{"--app", "shop", "v12-stateless", "edge"})
+	if ptr, err := release.Channel(context.Background(), a.rel, a.pub, release.OpsAccount, "shop", "edge"); err != nil || ptr.Version != "v12-stateless" {
+		t.Fatalf("edge = %+v, %v; want v12-stateless", ptr, err)
+	}
+}
+
+func TestE2ERootfsReleaseShippedAgainStateless(t *testing.T) {
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	a := newCopyConsole(t, "shop")
+	image := filepath.Join(t.TempDir(), "rootfs.squashfs")
+	if err := os.WriteFile(image, bytes.Repeat([]byte{0x45}, 4<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seed := release.Manifest{
+		App: "shop", Version: "v12", Kind: release.KindRootfs, BuiltBy: "e2e",
+		Processes: map[string]release.Process{release.ProcessWeb: {Command: []string{"/bin/web"}}},
+		Hibernate: true, JIT: true,
+		Artifacts: map[string]release.Artifact{release.RootfsArtifactKey: {File: release.RootfsArtifactFile}},
+	}
+	if err := release.ShipSpooled(context.Background(), a.rel, release.OpsAccount, seed, map[string]string{release.RootfsArtifactKey: image}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "release")
+	useConsole(t, a, a.token(t, "shop", svcrole.Deploy))
+	captureStdout(t)
+	if err := runReleasesPull([]string{"v12", "--app", "shop", "--out", dir}); err != nil {
+		t.Fatal(err)
+	}
+	runShip([]string{"--from-release", dir, "--app", "shop", "--version", "v13", "--stateless"})
+	src, got := manifestOf(t, a, "shop", "v12"), manifestOf(t, a, "shop", "v13")
+	if !got.Stateless || src.Stateless || !reflect.DeepEqual(got.Artifacts, src.Artifacts) || !reflect.DeepEqual(got.Processes, src.Processes) || !got.Hibernate || !got.JIT {
+		t.Fatalf("v13 = %+v, want v12's image and settings, stateless: %+v", got, src)
+	}
+}

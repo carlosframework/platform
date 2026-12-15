@@ -48,6 +48,24 @@ func PlannedSelectionFrom(ctx context.Context) (PlannedSelection, bool) {
 	return s, true
 }
 
+type rescueKey struct{}
+
+// WithRescue returns ctx marked as a refused start's second attempt
+// (refusedStartRescue, #1969). No planner chose its build, so the agent's
+// pre-exec record gives it none of a planner's exemptions: it is refused
+// while the state read for that write keeps the instance on another build
+// (HeldWake.OnAnother). That answer must come before the write, which names
+// the rescue's own build as the last one executed.
+func WithRescue(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rescueKey{}, true)
+}
+
+// Rescued reports whether ctx is marked by WithRescue.
+func Rescued(ctx context.Context) bool {
+	rescued, _ := ctx.Value(rescueKey{}).(bool)
+	return rescued
+}
+
 // recoverySelection is the selection a recovery plan makes (decideWake's
 // recovery: the good build booted because the failure book blocks the
 // installed build, or the installed build is not staged correctly): plan
@@ -57,7 +75,7 @@ func PlannedSelectionFrom(ctx context.Context) (PlannedSelection, bool) {
 // of anything, and its record is revalidated as any other.
 func recoverySelection(plan WakePlan, rt registry.Route) (PlannedSelection, bool) {
 	boot := plan.Boot.Version
-	if !plan.planned() || plan.FirstWake || boot == "" || boot != rt.GoodVersion || rt.Version == "" || rt.Version == boot {
+	if !plan.planned() || plan.rescued || plan.FirstWake || boot == "" || boot != rt.GoodVersion || rt.Version == "" || rt.Version == boot {
 		return PlannedSelection{}, false
 	}
 	return PlannedSelection{Build: boot, InPlaceOf: rt.Version}, true

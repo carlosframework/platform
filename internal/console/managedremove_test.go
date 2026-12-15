@@ -1349,7 +1349,7 @@ func TestManagedBoxRemoveDoor(t *testing.T) {
 		}
 		unlock := g.s.lockFleet(g.b.Fleet)
 		f, _ := g.reg.GetFleet(g.b.Fleet)
-		_, _, err := g.s.removeManagedBoxHeld(context.Background(), f, g.b.Label, "member@example.com", managedRemovalMember, g.t0)
+		_, _, err := g.s.removeManagedBoxHeld(context.Background(), f, g.b.Label, "member@example.com", managedRemovalMember, nil, g.t0)
 		unlock()
 		if !errors.Is(err, errManagedRemoveHostClaim) {
 			t.Fatal(err)
@@ -1596,7 +1596,7 @@ func TestFleetDrainKeepsRemovalDrain(t *testing.T) {
 	g.begin(g.t0)
 	// A row written before the begin write owned the drain.
 	workerAdvance(t, g.s, g.box(), func(b *managedBox) { b.DrainClearCompleted = false })
-	if _, err := g.s.drainBox(context.Background(), b.Fleet, b.Label); err != nil {
+	if _, err := g.s.drainBox(context.Background(), b.Fleet, b.Label, nil); err != nil {
 		t.Fatal(err)
 	}
 	if g.row().DrainingSince != enrol {

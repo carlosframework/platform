@@ -141,6 +141,16 @@ const dryRunConfigRefusalHost = "refused-secret.internal"
 
 var dryRunConfigRefusalNeedles = []string{dryRunConfigRefusalHost}
 
+// dryRunStartRefusalHost and dryRunSavedCopyHost are the needles of the
+// saved copy reports (#1969): Box.Metrics.StartRefusals and SavedCopies name
+// hosts, so the same scope split applies.
+const (
+	dryRunStartRefusalHost = "no-saved-copy-secret.internal"
+	dryRunSavedCopyHost    = "saved-copy-secret.internal"
+)
+
+var dryRunSavedCopyNeedles = []string{dryRunStartRefusalHost, dryRunSavedCopyHost}
+
 // dryRunReleaseRefusalHost is the release refusal needle (D1):
 // Box.Metrics.ReleaseRefusals names the hosts whose build this box rolled
 // back, so the same scope split applies. REQUIRED in status/boxes/*.json and
@@ -288,6 +298,12 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 			{Host: dryRunConfigRefusalHost, Reason: "no_key", Since: time.Now().Add(-time.Hour), Last: time.Now(), Count: 2},
 		},
 		ConfigRefusalsTotal: 1,
+		// One refused start and one saved copy (#1969), for the same check.
+		StartRefusals: []StartRefusal{
+			{Host: dryRunStartRefusalHost, Account: "dryrun", App: "dryrun", Reason: "no_saved_copy", Since: time.Now().Add(-time.Hour), Last: time.Now()},
+		},
+		StartRefusalsTotal: 1,
+		SavedCopies:        map[string]SavedCopy{dryRunSavedCopyHost: {CheckedAt: time.Now()}},
 		// One rolled-back build (D1), for the same scope check.
 		ReleaseRefusals: []ReleaseRefusal{
 			{Host: dryRunReleaseRefusalHost, Version: "v-dryrun", Reason: "exited: status=2", RefusedAt: time.Now(), Kind: "wrong-program"},
@@ -475,6 +491,9 @@ func DryRun(dir string, out io.Writer) error {
 	// configRefusalKeySeen is the same positive half for the config guard's
 	// refusal list (dryRunConfigRefusalNeedles), amadan #213.
 	configRefusalKeySeen := false
+	// savedCopyKeySeen is the same positive half for the saved copy reports
+	// (dryRunSavedCopyNeedles).
+	savedCopyKeySeen := false
 	// releaseRefusalKeySeen is the same positive half for D1's release
 	// refusal list (dryRunReleaseRefusalNeedles).
 	releaseRefusalKeySeen := false
@@ -573,6 +592,20 @@ func DryRun(dir string, out io.Writer) error {
 			return fmt.Errorf("dry run: %s leaked a config_refusals fixture %v — ConfigRefusals must never reach the public feed", key, leaks)
 		}
 
+		// dryRunSavedCopyNeedles: the same split for the saved copy reports.
+		// Both hosts are required in the private object, so neither field can
+		// go unexercised.
+		if strings.HasPrefix(key, "status/boxes/") {
+			for _, needle := range dryRunSavedCopyNeedles {
+				if len(ScanForLeaks(body, []string{needle})) == 0 {
+					return fmt.Errorf("dry run: %s: expected the saved copy fixture %q, found none: StartRefusals or SavedCopies not attached?", key, needle)
+				}
+			}
+			savedCopyKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunSavedCopyNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked a saved copy fixture %v: StartRefusals and SavedCopies must never reach the public feed", key, leaks)
+		}
+
 		// dryRunReleaseRefusalNeedles: the fifth scope split, on the same
 		// pattern. The rolled-back builds name real hosts.
 		if strings.HasPrefix(key, "status/boxes/") {
@@ -657,6 +690,9 @@ func DryRun(dir string, out io.Writer) error {
 	}
 	if !configRefusalKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — config_refusals scope check never ran")
+	}
+	if !savedCopyKeySeen {
+		return fmt.Errorf("dry run: no status/boxes object carried the saved copy fixtures")
 	}
 	if !releaseRefusalKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — release_refusals scope check never ran")

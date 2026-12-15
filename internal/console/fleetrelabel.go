@@ -507,8 +507,9 @@ func (e *fleetPausedError) Error() string { return msgLabelsPaused(e.fleet, e.bo
 // to chooseDestination's choice. A record that changed since it was read,
 // or whose import has not committed, is left for the worker, which moves
 // every record of a draining box; so is one whose write failed, which is
-// err.
-func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []string, err error) {
+// err. check (drainBoxHeld) judges the moves before anything is written;
+// the door passes savedCopyGate's.
+func (s *Server) drainBox(ctx context.Context, fleet, label string, check func(plan []relabel) error) (stuck []string, err error) {
 	if s.cfg.HostClaim {
 		return nil, errFleetDrainHostClaim
 	}
@@ -525,7 +526,7 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 	} else if m != nil {
 		return nil, &maintenanceOtherError{fleet: fleet, label: m.Label}
 	}
-	stuck, _, err = s.drainBoxHeld(ctx, fleet, label, time.Now())
+	stuck, _, err = s.drainBoxHeld(ctx, fleet, label, time.Now(), check)
 	return stuck, err
 }
 
@@ -536,16 +537,13 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 // or an error before the drain). A managed box with a removal keeps its
 // drain: the enrolment drain's clear never runs for it (the removal owns
 // the drain, managed fleets 2c-lite Task 4), so no door clears it.
-func (s *Server) drainBoxHeld(ctx context.Context, fleet, label string, now time.Time) (stuck []string, since int64, err error) {
-	return s.drainBoxHeldWith(ctx, fleet, label, now, nil)
-}
-
-// drainBoxHeldWith is drainBoxHeld with beforeDrain, which maintenance
-// start (#1900) passes: it runs once the plan is known and nothing is
-// stranded, before anything is written, and its error stops the drain
-// with nothing written. The maintenance it answers is what replica
-// placement reads from the store in this same call.
-func (s *Server) drainBoxHeldWith(ctx context.Context, fleet, label string, now time.Time, beforeDrain func(plan []relabel) (*fleetMaintenance, error)) (stuck []string, since int64, err error) {
+//
+// beforeDrain, nil for none, runs once the plan is known and nothing is
+// stranded, before anything is written, and its error stops the drain with
+// nothing written. The doors name the instances with no known saved copy in
+// it (savedCopyGate, #1969), and maintenance start (#1900) also writes its
+// row, which replica placement reads from the store in this same call.
+func (s *Server) drainBoxHeld(ctx context.Context, fleet, label string, now time.Time, beforeDrain func(plan []relabel) error) (stuck []string, since int64, err error) {
 	ctx = withAppPolicyMemo(ctx) // each app's policy read once a drain (#892 S2 P7)
 	if s.cfg.HostClaim {
 		return nil, 0, errFleetDrainHostClaim
@@ -700,7 +698,7 @@ func (s *Server) drainBoxHeldWith(ctx context.Context, fleet, label string, now 
 		return stuck, 0, nil
 	}
 	if beforeDrain != nil {
-		if _, err := beforeDrain(plan); err != nil {
+		if err := beforeDrain(plan); err != nil {
 			return nil, 0, err
 		}
 	}

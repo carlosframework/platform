@@ -558,7 +558,8 @@ func managedAwaitsOperator(b managedBox) bool {
 // handleAPISystemManagedConfirmGone is POST /api/cli/system/managed-fleets/
 // confirm-gone (carlos system managed-fleets confirm-gone, a configured
 // system operator only; decision D1, Paul's rule 18). Its body is exactly
-// {"fleet","label"}. It acts only on a box waiting for an operator (its
+// {"fleet","label"}, and accept_no_saved_copy on the retry that names the
+// instances savedCopyGate listed. It acts only on a box waiting for an operator (its
 // machine not found) and only on fresh evidence read before the fleet
 // lock: one exact Lookup and one heartbeat read. A heartbeat fresh now
 // (within fleetBoxLostAfter) clears the unconfirmed stamp under the lock
@@ -576,10 +577,11 @@ func (s *Server) handleAPISystemManagedConfirmGone(w http.ResponseWriter, r *htt
 		return
 	}
 	var in struct {
-		Fleet string `json:"fleet"`
-		Label string `json:"label"`
+		Fleet  string          `json:"fleet"`
+		Label  string          `json:"label"`
+		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
 	}
-	if !readManagedJSON(w, r, &in) {
+	if !readManagedJSONLimit(w, r, &in, acceptBodyLimit) {
 		return
 	}
 	if !registry.ValidTunnelName(in.Fleet) || !registry.ValidTunnelName(in.Label) {
@@ -662,6 +664,13 @@ func (s *Server) handleAPISystemManagedConfirmGone(w http.ResponseWriter, r *htt
 		return
 	}
 	if err == nil {
+		// The box's instances move to the fleet's other boxes after this,
+		// and what it held on its disk is gone (#1969).
+		if err := s.confirmGoneSavedCopyGate(ctx, b, in.Accept); err != nil {
+			unlock()
+			answerSavedCopyGate(w, err, fmt.Sprintf(msgManagedConfirmUnchecked, in.Fleet, in.Label))
+			return
+		}
 		// A report newer than the stamp but silent now does not block: the
 		// confirming write moves the stamp to it.
 		err = s.confirmManagedGoneSeen(ctx, current, p.Address, seen, now)

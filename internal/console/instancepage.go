@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/rolloutwords"
+	"github.com/carlosframework/platform/internal/startwords"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -42,6 +43,9 @@ type instanceDetail struct {
 	// Backups is the instance's Backups section (member backups spec §2);
 	// nil when the page has nothing to say about the host's copy.
 	Backups *backupsSection
+	// StartAdvice is why the box the instance is tied to won't start it, and
+	// what the owner can do (startrefusal.go); nil when nothing is refused.
+	StartAdvice *startwords.Advice
 }
 
 // retryable is whether the box's report holds this host back in a way a
@@ -313,6 +317,9 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 		// the Installed and Serving facts above come from one reading.
 		detail.Updates = s.updatesPage(r.Context(), acct, p.AppName, host, detail, join.update(host, acct.Sqid, p.AppName), p.Role == RoleOwner)
 	}
+	// Asked of the record, for a remote row too: a refusal is matched on the
+	// whole record, not on the hostname alone.
+	detail.StartAdvice = s.startAdvice(r.Context(), acct, p.AppName, host, detail.Row.ShownHost())
 	if reg, err := openRegistry(s.cfg.Registry); err == nil && !selected.remote {
 		if aliases, err := reg.ListAliases(); err == nil {
 			for _, alias := range aliases {

@@ -39,7 +39,7 @@ func TestDemoCannotMoveWithoutData(t *testing.T) {
 			t.Errorf("%s: status=%d body=%v", door, code, body)
 		}
 	}
-	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 	if err != nil || len(stuck) != 1 || stuck[0] != app {
 		t.Errorf("drain: stuck=%v err=%v", stuck, err)
 	}

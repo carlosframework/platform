@@ -53,6 +53,10 @@ type WakePlan struct {
 	// last passed (the scheduler's hold-ran marker), where nothing falls
 	// back. Nil: nothing to re-check. It is called without a.mu held.
 	Check func(build string) error
+	// rescued marks a refused start's second attempt (refusedStartRescue).
+	// No planner chose Boot, so it has none of a recovery's exemptions: it
+	// runs only while nothing holds the instance to another build.
+	rescued bool
 	// Token identifies this planned wake (final review F4). The planner
 	// assigns it, unique per plan it makes (a replan, checkPlan's, is a new
 	// plan with a new token), before it registers anything for the wake.

@@ -239,7 +239,7 @@ func (m *freshnessSim) latency(max time.Duration) {
 func (m *freshnessSim) contend() {
 	switch {
 	case m.chance(0.1):
-		_, _ = m.s.drainBox(context.Background(), m.b.Fleet, m.b.Label)
+		_, _ = m.s.drainBox(context.Background(), m.b.Fleet, m.b.Label, nil)
 	case m.chance(0.1):
 		unlock := m.s.lockFleet(m.b.Fleet)
 		m.clock.add(time.Duration(m.rng.Int64N(int64(90 * time.Second))))

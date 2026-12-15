@@ -21,6 +21,10 @@ func TestShipFromReleaseRefusesOtherFlags(t *testing.T) {
 	}{
 		{[]string{"--app", "shop", "--label", "x"}, "--from-release ships the release's own settings, so it cannot be combined with --label"},
 		{[]string{"--app", "shop", "./bin"}, "--from-release ships the files in its directory, so it takes no file arguments"},
+		{[]string{"--app", "shop", "--version", "v13"}, shipFromReleasePair},
+		{[]string{"--app", "shop", "--stateless"}, shipFromReleasePair},
+		{[]string{"--app", "shop", "--version", "v13", "--stateless=false"}, shipFromReleasePair},
+		{[]string{"--app", "shop", "--version", "", "--stateless"}, shipFromReleasePair},
 	} {
 		cmd := exec.Command(sharedCarlos(t), append([]string{"ship", "--from-release", dir}, tc.args...)...)
 		cmd.Dir = t.TempDir()
@@ -129,5 +133,33 @@ func TestLoadReleaseDirNeedsAManifest(t *testing.T) {
 	_, _, err := loadReleaseDir(dir)
 	if err == nil || err.Error() != dir+" has no manifest.json. run carlos releases pull first" {
 		t.Fatalf("loadReleaseDir of an empty dir = %v", err)
+	}
+}
+
+func TestStatelessRelease(t *testing.T) {
+	src := release.Manifest{Version: "v12", Kind: "binary", Swap: "hold", Label: "fixing modals"}
+	got, err := statelessRelease(&src, "v12-stateless")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != "v12-stateless" || !got.Stateless || got.Swap != "hold" || got.Label != "fixing modals" {
+		t.Fatalf("got %+v, want v12's settings under the new version, stateless", got)
+	}
+	if src.Version != "v12" || src.Stateless {
+		t.Fatalf("the source manifest changed: %+v", src)
+	}
+	for name, tc := range map[string]struct {
+		m       release.Manifest
+		version string
+		want    string
+	}{
+		"the same version":  {release.Manifest{Version: "v12", Kind: "binary"}, "v12", "v12 is this release's own version"},
+		"already stateless": {release.Manifest{Version: "v12", Kind: "binary", Stateless: true}, "v13", "v12 is already stateless"},
+		"a static site":     {release.Manifest{Version: "v12", Kind: "static"}, "v13", release.ErrStatelessKind.Error()},
+		"a bad version":     {release.Manifest{Version: "v12", Kind: "binary"}, "../v13", "invalid version"},
+	} {
+		if _, err := statelessRelease(&tc.m, tc.version); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
 	}
 }

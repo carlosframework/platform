@@ -599,7 +599,9 @@ func (b *buildStates) forget(bucket, key string) {
 // The one exception is the zero-downtime planner's checked selection of
 // build in place of that target, which the activator carries on ctx for this
 // exec only (activator.PlannedSelection; ruling R-PLANNED-RECOVERY): it is
-// admitted, and still recorded. A consumed file another tenant of the
+// admitted, and still recorded. A refused start's rescue
+// (activator.WithRescue, #1969) is the other way round: no planner chose it,
+// so any hold on another build refuses it. A consumed file another tenant of the
 // hostname left (Consumed.ForeignTo) is read as none (ruling R26).
 func (b *buildStates) beforeExec(ctx context.Context, host, build string) error {
 	if build == "" {
@@ -633,7 +635,11 @@ func (b *buildStates) beforeExec(ctx context.Context, host, build string) error 
 	}
 	_, err = b.write(ctx, host, func(cur *release.BuildState) (release.BuildState, bool, error) {
 		if held {
-			if err := release.HeldExecStale(release.DecideHeldWake(b.heldWakeInput(*rt, cur)), cur, build, inPlaceOf); err != nil {
+			d := release.DecideHeldWake(b.heldWakeInput(*rt, cur))
+			if activator.Rescued(ctx) && heldWakeOf(d).OnAnother(build) {
+				return release.BuildState{}, false, fmt.Errorf("%s may be held on %q, so %s does not start in its place", host, d.Target, build)
+			}
+			if err := release.HeldExecStale(d, cur, build, inPlaceOf); err != nil {
 				return release.BuildState{}, false, err
 			}
 		}
@@ -750,11 +756,16 @@ func (b *buildStates) heldTarget(host string) activator.HeldWake {
 		return activator.HeldWake{}
 	}
 	d := release.DecideHeldWake(b.heldWakeInput(*rt, nil))
-	h := activator.HeldWake{Target: d.Target, Held: d.Held, Unknown: d.Unknown, Failed: d.Failed, AskRoot: d.AskRoot, Unread: d.Unread}
+	h := heldWakeOf(d)
 	if h.Held && h.Target != "" && !h.Failed && !h.AskRoot && !h.Unknown && !h.Unread {
 		h.Staged = b.retained(*rt, h.Target)
 	}
 	return h
+}
+
+// heldWakeOf is d as the activator's answer, with no retained copy.
+func heldWakeOf(d release.HeldWakeDecision) activator.HeldWake {
+	return activator.HeldWake{Target: d.Target, Held: d.Held, Unknown: d.Unknown, Failed: d.Failed, AskRoot: d.AskRoot, Unread: d.Unread}
 }
 
 // heldWakeInput reads DecideHeldWake's input for rt. state, when set, is

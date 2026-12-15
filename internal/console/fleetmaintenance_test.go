@@ -27,7 +27,7 @@ func maintenanceURL(fx *consoleFixture, label, verb string) string {
 // sentence ("" on 200) and its decoded 200 body.
 func maintenancePost(t *testing.T, fx *consoleFixture, token, label, verb string) (int, string, map[string]bool) {
 	t.Helper()
-	code, _, raw := rawReq(t, http.MethodPost, maintenanceURL(fx, label, verb), token, `{}`)
+	code, _, raw := rawAccept(t, http.MethodPost, maintenanceURL(fx, label, verb), token, `{}`)
 	if code != http.StatusOK {
 		return code, errorOf(t, raw), nil
 	}
@@ -443,7 +443,7 @@ func TestMaintenanceKeepsAnOwedRecordAtNMinusOne(t *testing.T) {
 	}
 	wantReplicaBoxes(t, fx, "a.example.com", []string{"pi-1"}, []string{"pi-2"})
 
-	code, _, raw := rawReq(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`)
+	code, _, raw := rawAccept(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`)
 	if code != http.StatusConflict || errorOf(t, raw) != msgMaintenanceOther("pi", "pi-2") {
 		t.Fatalf("drain during maintenance = %d %s", code, raw)
 	}

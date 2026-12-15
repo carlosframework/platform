@@ -273,6 +273,10 @@ type instanceListRecord struct {
 	// those listed and the box does not have it awake: the refusal, if there
 	// is one, is out of sight (refusalFor). Never set from a platform box.
 	RefusalsCapped bool `json:"refusals_capped,omitempty"`
+	// StartRefusal is why the box the record is tied to will not start it:
+	// it was tied or moved and there is no database to start it from
+	// (#1969), with what the owner can do (startrefusal.go).
+	StartRefusal *startRefusalView `json:"start_refusal,omitempty"`
 	// SettingsDefault says the record and the app's policy together ask for
 	// today's behaviour (provision.EffectiveUpdates(...).Default()), so the
 	// CLI can tell an instance on a box that ignores settings from one that
@@ -704,6 +708,7 @@ type boxJoin struct {
 	refusals     map[string]status.ConfigRefusal
 	capped       map[string]bool
 	cappedFleets map[string]bool
+	starts       startRefusals
 }
 
 // configRefusalView is one host's config refusal as a member sees it: the
@@ -1295,6 +1300,7 @@ func (j *boxJoin) joinFleet(fleet string, boxes []status.Box, now time.Time) {
 		j.foldRollout(b, false)
 		j.foldUpdates(b, false)
 		j.foldRefusals(b, fleet)
+		j.starts.fold(b, fleet, now)
 		j.foldSizeCells(b, false)
 	}
 }
@@ -1441,6 +1447,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		refusal, refusalsCapped := join.refusalFor(rec, ro)
 		matched = append(matched, instanceListRecord{Record: rec, PublicHost: public,
 			ConfigRefusal: refusal, RefusalsCapped: refusalsCapped,
+			StartRefusal:  s.startRefusalFor(ctx, join.starts, rec, ro, policy, recs),
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
 			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host),
 			Rollout:         ro,

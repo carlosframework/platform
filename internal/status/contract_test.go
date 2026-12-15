@@ -83,7 +83,7 @@ var allowedBoxKeys = map[string][]string{
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
 	// capabilities names supported protocols only, in the bucket-private metrics.
-	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move", "demo_disk", "route_channels", "route_channels_reported"},
+	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "start_refusals", "start_refusals_total", "saved_copies", "replica_store", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move", "demo_disk", "route_channels", "route_channels_reported"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
@@ -94,6 +94,11 @@ var allowedBoxKeys = map[string][]string{
 	// the private block only. Pinned to the field level so a future field on
 	// the refusal is a publication decision too.
 	"metrics.config_refusals[]": {"host", "reason", "since", "last", "count"},
+	// start_refusals and saved_copies (#1969) name hosts, in the private
+	// object only. The reason is a closed word.
+	"metrics.start_refusals[]": {"host", "account", "app", "created_at", "assignment", "reason", "since", "last"},
+	"metrics.saved_copies":     {wildcardAnyKey},
+	"metrics.saved_copies.*":   {"created_at", "checked_at"},
 	// release_refusals (D1) names the host and build the box rolled back, in
 	// the private block only, pinned to the field level for the same reason.
 	"metrics.release_refusals[]": {"host", "version", "reason", "refused_at", "kind", "recovery_error"},
@@ -370,6 +375,14 @@ func fixtureProbes() status.Probes {
 			{Host: "contract-refused.internal", Reason: "cannot_open", Since: time.Now().Add(-time.Hour), Last: time.Now(), Count: 2},
 		},
 		ConfigRefusalsTotal: 1,
+		// One refused start and one saved copy, for the same reason.
+		StartRefusals: []status.StartRefusal{
+			{Host: "contract-no-saved-copy.internal", Account: "bab", App: "km", CreatedAt: time.Now(), Assignment: "2026-12-14T09:00:00Z",
+				Reason: "no_saved_copy", Since: time.Now().Add(-time.Hour), Last: time.Now()},
+		},
+		StartRefusalsTotal: 1,
+		SavedCopies:        map[string]status.SavedCopy{"contract-saved-copy.internal": {CreatedAt: time.Now(), CheckedAt: time.Now()}},
+		ReplicaStore:       "0123456789abcdef",
 		// One rolled-back build, so metrics.release_refusals is exercised
 		// by the allowlist walk too.
 		ReleaseRefusals: []status.ReleaseRefusal{

@@ -319,3 +319,50 @@ func TestTheGoodBuildWithoutThePlannersSelectionIsRefused(t *testing.T) {
 		t.Fatalf("durable state %+v; want T untouched", st)
 	}
 }
+
+// A refused start's rescue (#1969) is no planner's choice, so the record
+// refuses it while the instance is held on another build, also one root
+// reports failed, and writes nothing: once the record named the rescue's
+// build, the hold's target would read as that build. A wake that is no
+// rescue keeps the exemption for a failed target, and a rescue onto the
+// held build itself is recorded.
+func TestTheRecordRefusesARescueOffTheHeldBuild(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reason   release.TargetReason
+		build    string
+		rescue   bool
+		admitted bool
+	}{
+		{"rescue off a failed target", release.ReasonFailed, "A", true, false},
+		{"rescue off a held target", release.ReasonManual, "A", true, false},
+		{"planner off a failed target", release.ReasonFailed, "A", false, true},
+		{"rescue onto the held target", release.ReasonManual, "T", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, b, s := plannedWake(t, "T", nil, func(good, _ release.StagedIdentity) activator.WakePlan {
+				return activator.WakePlan{Boot: good}
+			})
+			st := release.BuildState{LastExecuted: "T"}
+			if err := put(t, b, context.Background(), astraHost, st); err != nil {
+				t.Fatal(err)
+			}
+			setCopy(t, b.reg, release.BuildStateCopy{Known: true, Replica: true, State: &st})
+			decided(t, b, release.Consumed{Reason: string(tc.reason), Desired: "T", Detail: "T"})
+			ctx := context.Background()
+			if tc.rescue {
+				ctx = activator.WithRescue(ctx)
+			}
+			want := "T"
+			if tc.admitted {
+				want = tc.build
+			}
+			if err := b.beforeExec(ctx, astraHost, tc.build); (err == nil) != tc.admitted {
+				t.Errorf("beforeExec(%s) = %v, want admitted %v", tc.build, err, tc.admitted)
+			}
+			if got := durable(t, b, s); got == nil || got.LastExecuted != want {
+				t.Errorf("durable state %+v, want last executed %s", got, want)
+			}
+		})
+	}
+}

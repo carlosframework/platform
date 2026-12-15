@@ -128,12 +128,24 @@ func validManagedRequest(r managedRequest) bool {
 // reserveManagedFleet is the authenticated door's admission core. Request
 // aliases are resolved before provider/config gates or claiming a new name.
 func (s *Server) reserveManagedFleet(ctx context.Context, r managedRequest) (managedOp, []managedBox, bool, error) {
+	return s.reserveManagedFleetChecked(ctx, r, nil)
+}
+
+// reserveManagedFleetChecked is reserveManagedFleet with check, nil for
+// none, asked under the fleet's lock for a request not seen before and
+// before anything is written.
+func (s *Server) reserveManagedFleetChecked(ctx context.Context, r managedRequest, check func() error) (managedOp, []managedBox, bool, error) {
 	if !validManagedRequest(r) {
 		return managedOp{}, nil, false, managedRefusal(400, "invalid managed fleet request", "")
 	}
 	defer s.lockFleet(r.Fleet)()
 	if op, bs, found, e := s.store.lookupManagedRequest(ctx, r); found || e != nil {
 		return op, bs, found, e
+	}
+	if check != nil {
+		if e := check(); e != nil {
+			return managedOp{}, nil, false, e
+		}
 	}
 	reg, e := openRegistry(s.cfg.Registry)
 	if e != nil {

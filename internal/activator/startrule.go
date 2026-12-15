@@ -69,6 +69,9 @@ var ErrNothingToRestore = errors.New("nothing to restore")
 // aside), so the operator's recovery starts from the refusal.
 type emptyStartRefusal struct{ host, setAside string }
 
+// nothingSetAside is setAside for a moved row with nothing set aside.
+const nothingSetAside = "none"
+
 func (r emptyStartRefusal) Error() string {
 	// approved copy (C43), Luna review by Paul's delegation 2026-11-14
 	return fmt.Sprintf("refusing to start %s empty: it was tied to this box and there is no saved copy to restore. set-aside copies: %s", r.host, r.setAside)
@@ -384,7 +387,7 @@ func (b *ExecBackend) startAllowed(rt registry.Route, haveLocal, restored bool) 
 		return emptyStartRefusal{host: host, setAside: strings.Join(paths, ", ")}
 	}
 	if rt.Moved {
-		return emptyStartRefusal{host: host, setAside: "none"}
+		return emptyStartRefusal{host: host, setAside: nothingSetAside}
 	}
 	return nil
 }

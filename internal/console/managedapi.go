@@ -49,12 +49,16 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 
 // COPY: request errors and operation progress in this file await controller review.
 func readManagedJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	return readManagedJSONLimit(w, r, out, 16<<10)
+}
+
+func readManagedJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
 	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
 		jsonError(w, 415, "send a JSON request")
 		return false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(out); err != nil {
@@ -150,10 +154,11 @@ func (s *Server) handleAPIManagedFleetAdd(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var in struct {
-		Boxes     int    `json:"boxes"`
-		RequestID string `json:"request_id"`
+		Boxes     int             `json:"boxes"`
+		RequestID string          `json:"request_id"`
+		Accept    acceptedUnsaved `json:"accept_no_saved_copy"`
 	}
-	if !readManagedJSON(w, r, &in) {
+	if !readManagedJSONLimit(w, r, &in, acceptBodyLimit) {
 		return
 	}
 	req := managedRequest{RequestID: in.RequestID, Account: acct.Sqid, Fleet: fleet.Name, Kind: "add", Boxes: in.Boxes, CreatedBy: addr}
@@ -188,7 +193,16 @@ func (s *Server) handleAPIManagedFleetAdd(w http.ResponseWriter, r *http.Request
 		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
-	op, _, _, err := s.reserveManagedFleet(r.Context(), req)
+	op, _, _, err := s.reserveManagedFleetChecked(r.Context(), req, func() error {
+		return s.growthSavedCopyGate(r.Context(), reg, fleet.Name, "", req.Boxes, in.Accept)
+	})
+	if writeNoSavedCopy(w, err) {
+		return
+	}
+	if errors.Is(err, errSavedCopiesUnread) {
+		jsonError(w, http.StatusServiceUnavailable, msgSavedCopiesUnread)
+		return
+	}
 	if err != nil {
 		s.managedAPIError(w, err)
 		return

@@ -1220,7 +1220,7 @@ func (b *ExecBackend) restorePlainStaging(ctx context.Context, rt registry.Route
 			// restore for as long as the replica stays broken, which is the
 			// right way round — a permanently corrupt replica is an alarm
 			// someone is answering, not a steady state to optimise for.
-			return false, fmt.Errorf("restored replica for %s is corrupt: %w", host, err)
+			return false, fmt.Errorf("restored replica for %s is %w: %w", host, errReplicaCorrupt, err)
 		}
 		log.Printf("activator: restored %s from s3://%s/%s", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
 		// A clean restore of a copy promoted THIS call is the moment the

@@ -254,7 +254,7 @@ func TestManagedProviderOutsideFleetLock(t *testing.T) {
 				}
 				held := workerBox(t, s)
 				member := make(chan error, 1)
-				go func() { _, err := s.drainBox(context.Background(), b.Fleet, b.Label); member <- err }()
+				go func() { _, err := s.drainBox(context.Background(), b.Fleet, b.Label, nil); member <- err }()
 				select {
 				case err := <-member:
 					if !errors.Is(err, errManagedJoiningDrain) {

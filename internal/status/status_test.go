@@ -1508,6 +1508,47 @@ func TestCollectBoxCarriesRouteDBBytes(t *testing.T) {
 	}
 }
 
+// TestCollectBoxCarriesSavedCopyReports (#1969): the starts a box refuses
+// and the saved copies it has seen reach its private Metrics block, each on
+// its own, and never the public fleet.json.
+func TestCollectBoxCarriesSavedCopyReports(t *testing.T) {
+	at := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	refused := status.StartRefusal{Host: "refused-secret.example.com", Account: "a", App: "b", CreatedAt: at, Assignment: "x", Reason: "set_aside", Since: at, Last: at}
+	saved := map[string]status.SavedCopy{"saved-secret.example.com": {CreatedAt: at, CheckedAt: at}}
+	for name, p := range map[string]status.Probes{
+		"a refusal":    {StartRefusals: []status.StartRefusal{refused}, StartRefusalsTotal: 3},
+		"a saved copy": {SavedCopies: saved, ReplicaStore: "store"},
+		"a store":      {ReplicaStore: "store"},
+	} {
+		p.MachineID = "m"
+		b := status.CollectBox(nil, p, at)
+		if b.Metrics == nil {
+			t.Fatalf("%s alone attaches no metrics", name)
+		}
+		if m := b.Metrics; !reflect.DeepEqual(m.StartRefusals, p.StartRefusals) || m.StartRefusalsTotal != p.StartRefusalsTotal ||
+			!reflect.DeepEqual(m.SavedCopies, p.SavedCopies) || m.ReplicaStore != p.ReplicaStore {
+			t.Fatalf("%s: metrics = %+v, want %+v", name, m, p)
+		}
+		s := teststore(t)
+		if err := status.WriteBox(context.Background(), s, b); err != nil {
+			t.Fatal(err)
+		}
+		f, err := status.BuildFleet(context.Background(), s, nil, at, 5*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fj, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, needle := range []string{"secret.example.com", "start_refusals", "saved_copies", "replica_store"} {
+			if strings.Contains(string(fj), needle) {
+				t.Errorf("%s: fleet.json leaked %q: %s", name, needle, fj)
+			}
+		}
+	}
+}
+
 // TestCollectBoxCarriesConfigRefusals (amadan #213): a box that refuses to
 // take an instance because it cannot provide that instance's config says so
 // in its private Metrics block, where an operator can see which hosts and

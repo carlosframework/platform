@@ -373,6 +373,14 @@ the release's digests, and ship checks the digests it answers with.
 carlos ship --from-release ./release --app shop
 ```
 
+If an app keeps nothing on its box, no database and no files, you can say so about a release you already shipped. Give it a new version with `--version` and `--stateless` together, then promote that version. The files are the same and nothing is rebuilt. Every instance on the channel gets it, so do this only if none of them keeps anything.
+
+```sh
+carlos releases pull v12 --app shop --out v12
+carlos ship --from-release v12 --app shop --version v12-stateless --stateless
+carlos promote --app shop v12-stateless edge
+```
+
 ### carlos promote
 
 Points a channel at a version you have already shipped.
@@ -1532,6 +1540,8 @@ For an instance with more than one copy, `carlos instances list` prints a second
 
 When a box refuses an instance's config, REASON in `carlos instances list` says why and what to do. A box without a secrets key needs `CARLOS_SECRETS_KEY` in its `host.env` and a restart with `systemctl restart carlos-edge`. A box that cannot open a secret needs its key compared with the fleet's using `carlos secrets fingerprint` and `carlos fleets ls`. If the keys match, run `carlos secrets set` for the listed values and rotate any credential the console minted.
 
+When a box won't start an instance because there is no saved copy of its database, REASON says so. What you can do is printed under the table and on the instance's page in the console. If the app keeps nothing on its box, ship its release again with `--stateless`. If it keeps a database, contact support, or the people who run your platform.
+
 For a rootfs app, RUNTIME says `rootfs`, or `rootfs, hibernates` for an instance that sleeps when idle. WORKERS counts the instance's running workers out of the ones it declares, and names a worker that keeps crashing. A binary instance shows `binary` and a dash.
 
 For an app with process sizes, `carlos instances list` adds PROCESS-SIZES, the size given to each worker (`sidekiq:12g`), and PROCESS-IN-FORCE, what the box reports: `sidekiq:12g`, `sidekiq:8g>12g` while a new size waits for the worker's next start, `sidekiq:?` when its slice cannot be read, or `sidekiq:shared` when the worker has a size but no slice of its own at that size.
@@ -1784,7 +1794,7 @@ carlos instances set-pages --app shop a.shop.example.com off
 
 Ties an instance on a fleet to the box serving it now. An instance that is not tied to a box is carried by every box of its fleet. That is fine while the fleet has one box. With more than one, the platform will not add a box, run more than one copy, or switch it to a release without a local database until the instance is tied to one box.
 
-Use it when a refusal tells you to tie an instance first, or before you add a second box to a fleet that already runs instances. New process instances on a fleet with more than one box are tied when they are created. Older process instances are the ones that need it.
+Use it when a refusal tells you to tie an instance first. Once tied, an instance needs a saved copy of its database to start again, so check that it has one before you tie it: the dry run says when none is known. See [Instances with no saved copy](/docs/cli#instances-with-no-saved-copy). New process instances on a fleet with more than one box are tied when they are created. Older process instances are the ones that need it.
 
 Run it without `--box` first. This is a dry run and changes nothing. It shows two reports: the box that last reported running the instance, and the box the hub sends its requests to. When they agree, it names that box and gives you the command that ties it.
 
@@ -3548,6 +3558,30 @@ If apps on the fleet already hold sealed values, the command lists them. They we
 To check that a box holds the registered key, run `carlos secrets fingerprint` on the box. Its answer should start with the characters in the SECRETS KEY column of `carlos fleets ls`, which shows the first 12 after `sha256:`.
 
 You can replace a fleet's key only while none of its apps holds a sealed value. Unset those apps' secrets, register the new key, set the secrets again and rotate the credentials the console minted. If a key may have leaked, take the box off the fleet first. A box that has never run an instance can be detached at once with `carlos fleets detach-box <fleet> <label>`. Otherwise drain it with `carlos fleets drain <fleet> <label>`, terminate its machine once its instances have moved, then detach it with `carlos fleets detach-box --terminated <fleet> <label>`. Rotate the credentials after detaching. The drain needs the box's current token: rotating first would cut the box off before it sees its instances leave. A detached box stops reading the platform's store.
+
+#### Instances with no saved copy
+
+While an instance runs, the platform keeps a saved copy of its database in storage. An instance that is tied to a box, or moved to another one, needs that copy to start there. Without it the instance stays stopped. The platform never starts it with an empty database instead, because it can't tell whether the app had data.
+
+These commands look for instances with no known saved copy before they change anything:
+
+- `carlos instances label`
+- `carlos fleets drain` and `carlos fleets detach-box`
+- `carlos fleets maintenance start` and `carlos fleets maintenance end`
+- `carlos fleets add-box`
+- `carlos fleets boxes add` and `carlos fleets boxes remove`
+
+If there are any, the command lists them and asks before it goes on. If you say yes, they may stay stopped afterwards.
+
+A copy made in the last hour may not be known yet, and a box on an older release can't report its copies. If you say no, nothing changes, and you can try again later.
+
+In a script, name every one of them:
+
+```sh
+carlos fleets drain --accept-no-saved-copy a.example.com,b.example.com acme pi-1
+```
+
+If you leave one out, the command names it and changes nothing.
 
 ### carlos fleets maintenance start
 

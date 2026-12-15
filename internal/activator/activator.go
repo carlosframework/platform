@@ -1489,6 +1489,11 @@ type Service struct {
 	liveExecGate func(rt registry.Route, build string) error
 	liveGateSaid map[string]string
 
+	// refusals and saved are the box's reports about saved copies, each
+	// under its own lock (savedcopy.go).
+	refusals startRefusals
+	saved    savedCopies
+
 	fences          map[string]uint64
 	seedExclusions  map[string]*SeedExclusion
 	seedDiagnostics map[string]*seedDiagnostic
@@ -2641,41 +2646,11 @@ type wokenInstance struct {
 // fixed at entry construction, before the wake goroutine starts, so reading
 // them here without a.mu is safe by construction.
 func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, error) {
-	w, err := a.doWakeRetryingTake(ctx, e)
-	var change *wakeModeChange
-	if !errors.As(err, &change) || w == nil {
-		return w, err
+	w, err := a.doWakeChangingMode(ctx, e)
+	if err == nil && !e.worker {
+		a.clearStartRefusal(e.host)
 	}
-	a.mu.Lock()
-	unproven := a.unprovenWakes[e.host] != nil || len(a.straySidecars[e.host]) > 0 || a.releaseOps[e.host] != nil
-	original := e.plan
-	a.mu.Unlock()
-	if unproven || (w.proc != nil && !a.failedWakeStopped(e.route, w.gen, w.proc, w.launchLayout)) {
-		return w, errWakeUnproven
-	}
-	if !w.gen.Stateless && w.stopOutcome != nil && !w.stopOutcome.leaseReleased {
-		return w, errWakeUnproven
-	}
-	next := original
-	next.Boot, next.Fallback, next.FirstWake = change.id, nil, false
-	if change.selection != nil {
-		next.Declarations = append(append([]release.RuntimeSelection(nil), next.Declarations...), *change.selection)
-	}
-	nextCtx := context.WithValue(ctx, wakeFallbackKey{}, next)
-	nextCtx = WithPlannedSelection(nextCtx, PlannedSelection{Build: change.id.Version, InPlaceOf: original.Boot.Version})
-	result, nextErr := a.doWakeOnce(nextCtx, e)
-	a.mu.Lock()
-	e.plan = original
-	if w.pend != 0 {
-		a.dropPendingGenerationLocked(w.pend)
-	}
-	a.mu.Unlock()
-	if result != nil {
-		result.failed, result.failReason, result.bootRan = w.failed, w.failReason, w.bootRan
-		result.fellBack = nextErr == nil && w.failed != nil
-		result.untried = nextErr == nil && w.failed == nil
-	}
-	return result, nextErr
+	return w, err
 }
 
 func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, error) {
@@ -3064,7 +3039,8 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	// routeCurrentUnderLease re-reads it, and for a labelled row on a fleet
 	// box reads the instance record once. Otherwise the lease goes back and
 	// nothing starts; the next wake reads the current row.
-	if err := a.routeCurrentUnderLease(ctx, rt, e.worker); err != nil {
+	_, rec, err := a.currentWakeRoute(ctx, rt, e.worker)
+	if err != nil {
 		log.Printf("activator: %v; giving the lease back", err)
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, err
@@ -3094,17 +3070,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	// and no marker is ever read to skip that.
 	fresh, err := a.backend.Restore(ctx, rt)
 	if err != nil {
-		if errors.Is(err, ErrSeedUnproven) {
-			// An earlier seed's processes are still not proven gone (its
-			// <db>.seed-unproven obligation, Task 8): they may still write
-			// the database, so the lease is left to its TTL, as the seed's
-			// own ErrSeedUnproven leaves it (step 3).
-			log.Printf("activator: %s: %v; leaving the lease to its TTL", host, err)
-			w.stopOutcome.uncertain = true
-		} else {
-			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
-		}
-		return w, fmt.Errorf("restore %s: %w", host, err)
+		return w, a.restoreFailed(ctx, w, e, ib, plan.planned(), lease, rt, declarationRoute, rec, err)
 	}
 	w.steps.mark(a.now(), "restore")
 	// An HA restore may have imported the host's published wake state,

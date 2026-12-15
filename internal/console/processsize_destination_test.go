@@ -521,7 +521,7 @@ func TestJoiningBoxWithLabelledRecords(t *testing.T) {
 			})
 			t.Run("drain", func(t *testing.T) {
 				fx := world(t, fmt.Sprintf("code-pz-join-%d-drain", i), k.mib, k.mut)
-				if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2"); err != nil || len(stuck) != 0 {
+				if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2", nil); err != nil || len(stuck) != 0 {
 					t.Fatalf("drain = %v, %v", stuck, err)
 				}
 				if b := shopRec(t, fx, "b.example.com"); b.FleetBox != "pi-1" {

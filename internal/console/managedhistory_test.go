@@ -377,7 +377,7 @@ func TestManagedBYOBoundary(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = fx.srv.drainBox(context.Background(), b.Fleet, b.Label); errors.Is(e, errManagedJoiningDrain) {
+	if _, e = fx.srv.drainBox(context.Background(), b.Fleet, b.Label, nil); errors.Is(e, errManagedJoiningDrain) {
 		t.Fatal("ready box refused as joining")
 	}
 }

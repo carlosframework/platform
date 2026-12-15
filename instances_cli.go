@@ -43,6 +43,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/rolloutwords"
+	"github.com/carlosframework/platform/internal/startwords"
 	"github.com/carlosframework/platform/internal/updatewords"
 )
 
@@ -770,15 +771,63 @@ const routeHeldMaxBytes = 512
 // plainReasonWord is what a config refusal's reason word may look like.
 var plainReasonWord = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
 
-// reasonCell is the REASON column: a config refusal first (it is why the
+// printStartAdvice prints, under the table, why each listed instance that
+// won't start is refused and what its owner can do: startwords' advice, the
+// same as the instance page's. The facts come from a console and end up in
+// commands, so a word that is not a plain one drops every command.
+func printStartAdvice(w io.Writer, recs []apiInstanceRecord) {
+	for _, r := range recs {
+		if r.StartRefusal == nil || r.StartRefusal.Reason == startwords.NotListed {
+			continue
+		}
+		f := r.StartRefusal.Facts
+		if slices.ContainsFunc(slices.Concat([]string{f.App, f.Host, f.Channel, f.Version, f.Pin}, f.Path, f.Untied),
+			func(v string) bool { return v != "" && labelShellWord(v) != v }) {
+			f = startwords.Facts{Host: r.Host, Channel: r.Channel}
+		}
+		f.Shown = r.shown()
+		a, ok := startwords.For(r.StartRefusal.Reason, f)
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(w, "\n%s\n%s\n", a.Why, a.Choice)
+		for i, s := range a.Steps {
+			fmt.Fprintf(w, "  %d. %s\n", i+1, s.Text)
+			for _, c := range s.Commands {
+				fmt.Fprintf(w, "       %s\n", c)
+			}
+		}
+		fmt.Fprintln(w, a.Support)
+	}
+}
+
+// startRefusalReason is the REASON cell for a refused start, or "". A word
+// this command does not know prints as a refusal without its reason.
+func startRefusalReason(r apiInstanceRecord) string {
+	if r.StartRefusal == nil {
+		return ""
+	}
+	if s := startwords.Short(r.StartRefusal.Reason); s != "" {
+		return s
+	}
+	return startRefusalUnknown
+}
+
+const startRefusalUnknown = "won't start. update the carlos command to see why"
+
+// reasonCell is the REASON column: a refused start (#1969), then a config refusal (it is why the
 // instance is not running), then a held host (another route on the hub holds
 // the instance's name, so requests do not reach its fleet; the console's
 // FPR-C08 sentence, printed only when cleanConsoleText finds it fit for a
 // terminal), then a replicated deploy's state, then a rollout reason (a failure hold outranks a preference),
 // else the settings reason.
 func reasonCell(r apiInstanceRecord) string {
-	if s := configRefusalReason(r); s != "" {
-		return s
+	config, start := configRefusalReason(r), startRefusalReason(r)
+	if start != "" && (config == "" || r.StartRefusal.Reason != startwords.NotListed) {
+		return start
+	}
+	if config != "" {
+		return config
 	}
 	if s := cleanConsoleText(r.RouteHeld, routeHeldMaxBytes); s != "" {
 		return s
@@ -862,6 +911,7 @@ func runInstancesList(args []string) {
 		log.Fatalf("instances list: %v", err)
 	}
 	printInstancesList(stdout, recs)
+	printStartAdvice(stdout, recs)
 	// Spec §8.4: a held build is retried everywhere by `promote --retry`, or
 	// on one instance by `instances retry`. Said once, under the table, only
 	// when something is held.
@@ -1431,6 +1481,10 @@ type instanceLabelAnswer struct {
 	FloorBox       string `json:"floor_box,omitempty"` // a box label, or "console"
 	FloorRelease   string `json:"floor_release,omitempty"`
 	Floor          string `json:"floor,omitempty"`
+	// On an answer that says it can be tied: the instance, when no saved copy
+	// of its database is known, and the boxes that cannot say.
+	NoSavedCopy []unsavedInstance `json:"no_saved_copy,omitempty"`
+	SilentBoxes []string          `json:"silent_boxes,omitempty"`
 }
 
 // instanceLabelHTTPTimeout outlasts the door's own 30-second bound
@@ -1458,7 +1512,7 @@ func (s *apiSession) instanceLabel(ctx context.Context, acct apiAcct, app, host,
 		Box    string `json:"box"`
 		DryRun bool   `json:"dry_run"`
 	}{box, !write}
-	status, body, err := clone.postJSON(ctx, apiPath(acct, app, "/instances/"+url.PathEscape(host)+"/label"), in)
+	status, body, err := clone.postAsking(ctx, apiPath(acct, app, "/instances/"+url.PathEscape(host)+"/label"), in, askTie)
 	switch {
 	// A gateway status decides before any body-read error: its body may
 	// be cut off, and the write may have landed either way.
@@ -1607,6 +1661,9 @@ func renderInstanceLabel(w io.Writer, app, host string, write bool, via []string
 	// copy (C48), then that nothing changed (C16).
 	fmt.Fprintf(w, labelCanTake+"\n", a.Box)
 	fmt.Fprintf(w, labelIfWrong+"\n", a.Box)
+	if len(a.NoSavedCopy) > 0 {
+		printUnsaved(w, a.NoSavedCopy, a.SilentBoxes, askTie)
+	}
 	fmt.Fprintln(w, labelRunToTie)
 	fmt.Fprintln(w, "  "+labelCommand(app, host, a.Box, via))
 	fmt.Fprintln(w, labelDryRun)
@@ -1699,6 +1756,7 @@ func runInstancesLabel(args []string) {
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", instancesLabelFlagAcctID)
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	words := interleavedArgs(fs, args)
 	host := ""
@@ -1710,6 +1768,7 @@ func runInstancesLabel(args []string) {
 	}
 	host = strings.ToLower(host)
 	sess := requireAPISession("label", *consoleFlag)
+	sess.acceptUnsaved = *accept
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)

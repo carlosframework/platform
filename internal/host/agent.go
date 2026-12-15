@@ -1189,7 +1189,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 			nestedAtStart: nestedAtStart,
 		}, owners, alerts)
 		go configSyncLoop(reg, svc, dd, claims.Writes)
-		go escrowLoop(agentCtx, reg, svc)
+		startCopyLoops(agentCtx, reg, svc)
 		go configGenLoop(reg, svc, dd, claims.Writes)
 		go socketAdvisoryLoop(reg, svc)
 
@@ -4904,6 +4904,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		claimReport(&p)
 		p.ConfigRefusals, p.ConfigRefusalsTotal = configRefusalProbe()
 		p.ConfigGuard = configGuardProbe()
+		// The starts this box refuses for want of a database, and the
+		// instances it has seen a saved copy of (#1969). Private Metrics.
+		savedCopyProbe(&p, svc)
 		// Builds the root pass rolled back (D1), as the metrics loop's
 		// refusal watch last read them. Private Metrics only: hosts.
 		p.ReleaseRefusals = releaseRefusalProbe()

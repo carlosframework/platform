@@ -470,7 +470,7 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/listquery.go: healthSlug: strings.ToLower(word)":                                                                                       {1, whyDisplay},
 	"internal/console/mailevents.go: (*Store).MailEvents: sql: recipient = ? COLLATE NOCASE":                                                                 {1, whyAppMailFilter},
 	"internal/console/mailpush.go: (*Server).mailPushURL: strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))":                                              {1, whyHost},
-	"internal/console/managedapi.go: readManagedJSON: strings.ToLower(ct)":                                                                                   {1, whyHTTP},
+	"internal/console/managedapi.go: readManagedJSONLimit: strings.ToLower(ct)":                                                                              {1, whyHTTP},
 	"internal/console/opbilling.go: buildOpBillingPayments: strings.ToLower(p.SettledCurrency)":                                                              {1, whyCurrency},
 	"internal/console/opbilling_money.go: accountMoneyRows: strings.ToLower(p.SettledCurrency)":                                                              {1, whyCurrency},
 	"internal/console/opbilling_money.go: minorText: strings.ToLower(currency)":                                                                              {1, whyCurrency},

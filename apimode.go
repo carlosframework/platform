@@ -45,6 +45,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/schedule"
+	"github.com/carlosframework/platform/internal/startwords"
 	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/updatewords"
 )
@@ -66,6 +67,10 @@ type apiSession struct {
 	// once for the seal key, once for the write; two chooser prompts there
 	// once sealed a value with one account's key and wrote it to another).
 	defAcct *apiAcct
+	// acceptUnsaved is --accept-no-saved-copy as typed (postAsking).
+	// flagAccepted is the list it accepted, the first one a door named.
+	acceptUnsaved string
+	flagAccepted  []unsavedInstance
 	// The memberships response, fetched at most once (listAccounts):
 	// account resolution reads the accounts, app resolution reads each
 	// account's apps — same wire bytes, one request.
@@ -3630,6 +3635,10 @@ type apiInstanceRecord struct {
 	// absent from an older console and for an instance no box refuses.
 	ConfigRefusal  *apiConfigRefusal `json:"config_refusal,omitempty"`
 	RefusalsCapped bool              `json:"refusals_capped,omitempty"`
+	// StartRefusal is why the box the instance is tied to won't start it
+	// (the console's start_refusal, #1969). Absent from an older console and
+	// for an instance nothing refuses.
+	StartRefusal *apiStartRefusal `json:"start_refusal,omitempty"`
 	// RouteHeld is the console's held-host sentence (FPR-C08): the record
 	// is placed on a fleet and another route on the hub holds its host, so
 	// requests do not reach the fleet. Absent from an older console and for
@@ -3647,6 +3656,13 @@ type apiInstanceRecord struct {
 	// delete still name the host.
 	DesiredCopies int             `json:"desired_copies,omitempty"`
 	Copies        []replicas.Copy `json:"copies,omitempty"`
+}
+
+// apiStartRefusal mirrors the console's startRefusalView
+// (internal/console/startrefusal.go).
+type apiStartRefusal struct {
+	Reason string           `json:"reason"`
+	Facts  startwords.Facts `json:"facts"`
 }
 
 // apiConfigRefusal mirrors the console's configRefusalView
@@ -5473,7 +5489,7 @@ func (s *apiSession) addFleetBox(ctx context.Context, a apiAcct, fleet, label st
 	in := struct {
 		Label string `json:"label"`
 	}{label}
-	status, body, err := s.postJSON(ctx, fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes"), in)
+	status, body, err := s.postAsking(ctx, fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes"), in, askGrowth)
 	if err != nil {
 		return "", err
 	}
@@ -5539,8 +5555,8 @@ func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label
 	in := struct {
 		Terminated bool `json:"terminated,omitempty"`
 	}{terminated}
-	status, body, err := s.postJSON(ctx,
-		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/detach"), in)
+	status, body, err := s.postAsking(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/detach"), in, askMove)
 	if err != nil {
 		return nil, err
 	}
@@ -5560,8 +5576,8 @@ func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label
 // it no new ones: `carlos fleets drain`. A refusal names the apps whose
 // instances have nowhere to go (handleAPIFleetDrainBox).
 func (s *apiSession) drainFleetBox(ctx context.Context, a apiAcct, fleet, label string) error {
-	status, body, err := s.postJSON(ctx,
-		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/drain"), struct{}{})
+	status, body, err := s.postAsking(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/drain"), struct{}{}, askMove)
 	if err != nil {
 		return err
 	}

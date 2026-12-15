@@ -438,7 +438,7 @@ func TestDrainMovesEverythingOrNothing(t *testing.T) {
 	cs := newCountStore(fx.rel)
 	fx.srv.cfg.Releases = cs
 
-	code, _, raw := rawReq(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`)
+	code, _, raw := rawAccept(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`)
 	if code != http.StatusConflict || errorOf(t, raw) != msgDrainStrandsApps("pi", "pi-1", []string{"blog"}) {
 		t.Fatalf("drain with a stranded record = %d %s; want 409 naming blog", code, raw)
 	}
@@ -450,7 +450,7 @@ func TestDrainMovesEverythingOrNothing(t *testing.T) {
 	}
 
 	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetBoxLabelFloor)
-	if code, _, raw := rawReq(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`); code != http.StatusOK {
+	if code, _, raw := rawAccept(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`); code != http.StatusOK {
 		t.Fatalf("drain = %d %s", code, raw)
 	}
 	if r := shopRec(t, fx, "a.example.com"); r.FleetBox != "pi-2" || !r.FleetBoxMoved {
@@ -490,7 +490,7 @@ func TestDrainRefusesAnUnmanagedRecord(t *testing.T) {
 			placeBlog(t, fx)
 			putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
 			putFleetRecord(t, fx, "blog", "x.example.com", tc.mut)
-			stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+			stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 			if err != nil || len(stuck) != 1 || stuck[0] != "blog" {
 				t.Fatalf("drainBox = %v, %v; want blog stranded", stuck, err)
 			}
@@ -531,13 +531,13 @@ func TestDrainSkipsATrashedAppsUnlabelledRecord(t *testing.T) {
 	before := blogRecBytes(t, fx, "x.example.com")      // raw object bytes, for "not written"
 
 	// Baseline: live, it strands the drain (as TestDrainRefusesAnUnmanagedRecord/unlabelled).
-	if stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1"); err != nil || !slices.Equal(stuck, []string{"blog"}) {
+	if stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1", nil); err != nil || !slices.Equal(stuck, []string{"blog"}) {
 		t.Fatalf("live: drainBox = %v, %v; want blog stranded", stuck, err)
 	}
 	if err := release.TrashApp(ctx, fx.rel, fx.sqid, "blog", "paul@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1", nil)
 	if err != nil || len(stuck) != 0 {
 		t.Fatalf("trashed: drainBox = %v, %v; want nothing stranded", stuck, err)
 	}
@@ -576,7 +576,7 @@ func TestDrainOfTheLastBoxStillRefusesATrashedApp(t *testing.T) {
 	}
 	cs := newCountStore(fx.rel)
 	fx.srv.cfg.Releases = cs
-	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1", nil)
 	if err != nil || !slices.Equal(stuck, []string{"blog"}) {
 		t.Fatalf("drainBox = %v, %v; want blog stranded", stuck, err)
 	}
@@ -628,7 +628,7 @@ func TestDrainRacingARestoreLeavesTheInstanceOnTheSurvivor(t *testing.T) {
 	}
 	race := &restoreOnGet{Store: fx.rel, key: release.AppTombstoneKey(fx.sqid, "blog"), fx: fx}
 	fx.srv.cfg.Releases = race
-	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1", nil)
 	if err != nil || len(stuck) != 0 {
 		t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
 	}
@@ -688,7 +688,7 @@ func TestDrainRefusesATrashedStatelessRecordWithNoCapableSurvivor(t *testing.T) 
 	}
 	cs := newCountStore(fx.rel)
 	fx.srv.cfg.Releases = cs
-	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1", nil)
 	if err != nil || !slices.Equal(stuck, []string{"shop"}) {
 		t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
 	}
@@ -759,7 +759,7 @@ func TestDrainStillRefusesATrashedAppTheBoxesServe(t *testing.T) {
 			}
 			cs := newCountStore(fx.rel)
 			fx.srv.cfg.Releases = cs
-			stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+			stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1", nil)
 			if err != nil || !slices.Equal(stuck, []string{"blog"}) {
 				t.Fatalf("drainBox = %v, %v; want blog stranded", stuck, err)
 			}
@@ -784,7 +784,7 @@ func TestDrainReadsTrashStateOnlyForUnlabelledApps(t *testing.T) {
 	putFleetRecord(t, fx, "blog", "x.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
 	cs := newCountStore(fx.rel)
 	fx.srv.cfg.Releases = cs
-	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); err != nil {
+	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := cs.getsOf(release.AppTombstoneKey(fx.sqid, "blog")); n != 0 {
@@ -803,7 +803,7 @@ func drainedPi1(t *testing.T, code string) (*consoleFixture, string, *registry.R
 	putFleetRecord(t, fx, "shop", "a.example.com", nil)
 	labelOn(t, fx, reg, "a.example.com", "pi-1")
 	wantLabel(t, shopRec(t, fx, "a.example.com"), "pi-1")
-	if code, _, raw := rawReq(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`); code != http.StatusOK {
+	if code, _, raw := rawAccept(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`); code != http.StatusOK {
 		t.Fatalf("drain = %d %s", code, raw)
 	}
 	return fx, token, reg
@@ -817,7 +817,7 @@ func detachAPI(t *testing.T, fx *consoleFixture, token, label string, terminated
 	if terminated {
 		body = `{"terminated":true}`
 	}
-	code, _, raw := rawReq(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/pi/boxes/"+label+"/detach", token, body)
+	code, _, raw := rawAccept(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/pi/boxes/"+label+"/detach", token, body)
 	return code, raw
 }
 
@@ -1083,11 +1083,11 @@ func TestIdlePassJudgesEveryRecord(t *testing.T) {
 func TestDrainRefusedOnAHostClaimConsole(t *testing.T) {
 	fx, token, _ := fleetBoxWorld(t, "code-rl-claim", "pi-1", "pi-2")
 	fx.srv.cfg.HostClaim = true
-	code, _, raw := rawReq(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`)
+	code, _, raw := rawAccept(t, http.MethodPost, drainURL(fx, "pi-1"), token, `{}`)
 	if code != http.StatusConflict || errorOf(t, raw) != claimFleetDrainUnsupportedMsg {
 		t.Fatalf("drain on a host-claim console = %d %s", code, raw)
 	}
-	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); !errors.Is(err, errFleetDrainHostClaim) {
+	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil); !errors.Is(err, errFleetDrainHostClaim) {
 		t.Fatalf("drainBox on a host-claim console = %v", err)
 	}
 }
@@ -1139,7 +1139,7 @@ func TestLostBoxMovesAnAlwaysOnStatelessRecord(t *testing.T) {
 
 func TestDrainMovesAnAlwaysOnStatelessRecord(t *testing.T) {
 	fx, reg := statelessShopWorld(t, "code-r3-drain", "edge", time.Now())
-	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 	if err != nil || len(stuck) != 0 {
 		t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
 	}
@@ -1171,7 +1171,7 @@ func TestStatelessMoveSkipsABoxBelowTheRuntimeFloor(t *testing.T) {
 	})
 	t.Run("drain", func(t *testing.T) {
 		fx, _ := statelessShopWorldOn(t, "code-r3-floor-drain", "edge", time.Now(), beats)
-		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 		if err != nil || len(stuck) != 0 {
 			t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
 		}
@@ -1206,7 +1206,7 @@ func TestStatelessMoveWithNoBoxAtTheRuntimeFloor(t *testing.T) {
 	})
 	t.Run("drain", func(t *testing.T) {
 		fx, reg := statelessShopWorldOn(t, "code-r3-nofloor-drain", "edge", time.Now(), beats)
-		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 		if err != nil || len(stuck) != 1 || stuck[0] != "shop" {
 			t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
 		}
@@ -1268,7 +1268,7 @@ func TestUnverifiableManifestLeavesTheRecord(t *testing.T) {
 
 	piBeat(t, fx, "pi-1", true, time.Now(), release.FleetBoxLabelFloor)
 	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetBoxLabelFloor)
-	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 	if err != nil || len(stuck) != 1 || stuck[0] != "shop" {
 		t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
 	}
@@ -1297,7 +1297,7 @@ func TestLostBoxAndDrainLeaveAUnitInPlace(t *testing.T) {
 	t.Run("drain", func(t *testing.T) {
 		fx, _, reg := fleetBoxWorld(t, "code-rl-unit-drain", "pi-1", "pi-2")
 		putFleetRecord(t, fx, "shop", "a.example.com", unit)
-		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+		stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 		if err != nil || len(stuck) != 1 || stuck[0] != "shop" {
 			t.Fatalf("drainBox = %v, %v; want shop stranded", stuck, err)
 		}
@@ -1405,8 +1405,16 @@ func TestDetachDoorMovesTheDetachedBoxesRecords(t *testing.T) {
 				if code, raw := detachAPI(t, fx, token, "pi-2", true); code != http.StatusOK || strings.TrimSpace(raw) != "{}" {
 					t.Fatalf("API detach = %d %s; want 200 {}", code, raw)
 				}
-			} else if body := detachPage(t, fx, "pi-2", true); !strings.Contains(body, "Detached pi/pi-2.") {
-				t.Fatalf("page detach shows no confirmation:\n%s", body)
+			} else {
+				// The page cannot accept an instance with no known saved copy.
+				saved := map[string]status.SavedCopy{}
+				for _, h := range []string{"b.example.com", "c.example.com"} {
+					saved[h] = status.SavedCopy{CreatedAt: shopRec(t, fx, h).CreatedAt, CheckedAt: time.Now()}
+				}
+				storeBeat(t, fx, "pi-1", "store", saved, nil)
+				if body := detachPage(t, fx, "pi-2", true); !strings.Contains(body, "Detached pi/pi-2.") {
+					t.Fatalf("page detach shows no confirmation:\n%s", body)
+				}
 			}
 			if b := boxRow(t, reg, "pi-2"); b.Status != "detached" {
 				t.Fatalf("box %+v; want detached", b)
@@ -1609,7 +1617,7 @@ func TestDrainRefusesATrashedAppsUnmovableUnlabelledRecord(t *testing.T) {
 			}
 			cs := newCountStore(fx.rel)
 			fx.srv.cfg.Releases = cs
-			stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1")
+			stuck, err := fx.srv.drainBox(ctx, "pi", "pi-1", nil)
 			if err != nil || !slices.Equal(stuck, []string{"blog"}) {
 				t.Fatalf("drainBox = %v, %v; want blog stranded", stuck, err)
 			}
@@ -1677,7 +1685,7 @@ func TestRelabelMovesBumpTheSerial(t *testing.T) {
 		fx, _, _ := fleetBoxWorld(t, "code-rl-serial-drain", "pi-1", "pi-2")
 		putFleetRecord(t, fx, "shop", "a.example.com", func(r *provision.Record) { r.FleetBox = "pi-1" })
 		before := serialOf(t, fx)
-		if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); err != nil || len(stuck) != 0 {
+		if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil); err != nil || len(stuck) != 0 {
 			t.Fatalf("drainBox = %v, %v", stuck, err)
 		}
 		wantMovedTo(t, shopRec(t, fx, "a.example.com"), "pi-2")
@@ -1725,18 +1733,18 @@ func TestDrainBoxHeldUnchanged(t *testing.T) {
 	piBeat(t, fx, "pi-2", true, time.Now(), release.FleetBoxLabelFloor)
 	first := time.Now()
 	unlock := fx.srv.lockFleet("pi")
-	stuck, since, err := fx.srv.drainBoxHeld(context.Background(), "pi", "pi-1", first)
+	stuck, since, err := fx.srv.drainBoxHeld(context.Background(), "pi", "pi-1", first, nil)
 	unlock()
 	if err != nil || len(stuck) != 0 || since != first.UnixNano() || boxRow(t, reg, "pi-1").DrainingSince != since {
 		t.Fatalf("first drain: %v %v %d", stuck, err, since)
 	}
 	unlock = fx.srv.lockFleet("pi")
-	_, again, err := fx.srv.drainBoxHeld(context.Background(), "pi", "pi-1", first.Add(time.Hour))
+	_, again, err := fx.srv.drainBoxHeld(context.Background(), "pi", "pi-1", first.Add(time.Hour), nil)
 	unlock()
 	if err != nil || again != since || boxRow(t, reg, "pi-1").DrainingSince != since {
 		t.Fatalf("re-drain answered %d, want the first start %d (%v)", again, since, err)
 	}
-	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1"); err != nil || boxRow(t, reg, "pi-1").DrainingSince != since {
+	if _, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil); err != nil || boxRow(t, reg, "pi-1").DrainingSince != since {
 		t.Fatalf("drainBox: %v", err)
 	}
 }

@@ -374,7 +374,7 @@ func (e *maintenanceNotReadyError) Error() string { return e.msg }
 // startFleetMaintenance is the start's work for fleet's box label, by
 // actor. already reports that the box was in maintenance before this call
 // (a re-run, which only makes sure the drain mark is there).
-func (s *Server) startFleetMaintenance(ctx context.Context, acct *Account, fleet, label, actor string, now time.Time) (already bool, err error) {
+func (s *Server) startFleetMaintenance(ctx context.Context, acct *Account, fleet, label, actor string, accepted acceptedUnsaved, now time.Time) (already bool, err error) {
 	if s.cfg.HostClaim {
 		return false, errFleetDrainHostClaim
 	}
@@ -418,22 +418,25 @@ func (s *Server) startFleetMaintenance(ctx context.Context, acct *Account, fleet
 		return true, s.ensureMaintenanceDrain(ctx, reg, m, now)
 	}
 	var row *fleetMaintenance
-	stuck, since, err := s.drainBoxHeldWith(ctx, fleet, label, now, func(plan []relabel) (*fleetMaintenance, error) {
+	stuck, since, err := s.drainBoxHeld(ctx, fleet, label, now, func(plan []relabel) error {
+		if err := s.savedCopyGate(ctx, fleet, label, relabelMoves(plan), accepted, now); err != nil {
+			return err
+		}
 		next := fleetMaintenance{Fleet: fleet, Label: label, Account: acct.Sqid, Phase: maintenanceStarted, StartedAt: now.UnixNano(), StartedBy: actor}
 		for _, p := range plan {
 			next.Moves = addKey(next.Moves, replicaRecordKey(p.rec))
 		}
 		got, inserted, err := s.store.insertFleetMaintenance(ctx, next)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !inserted {
 			// Only a fleet lock held elsewhere could get here (another
 			// console process): refuse rather than share the row.
-			return nil, &maintenanceOtherError{fleet: fleet, label: got.Label}
+			return &maintenanceOtherError{fleet: fleet, label: got.Label}
 		}
 		row = got
-		return got, nil
+		return nil
 	})
 	if len(stuck) > 0 {
 		return false, &maintenanceStuckError{fleet: fleet, label: label, apps: stuck}
@@ -472,7 +475,7 @@ func (s *Server) ensureMaintenanceDrain(ctx context.Context, reg consoleRegistry
 // endFleetMaintenance is the end's work for fleet's box label. pending
 // reports that the end's one pass could not finish now (the drain mark
 // moved under it, or a write failed) and the relabel pass finishes it.
-func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, now time.Time) (pending bool, err error) {
+func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, accepted acceptedUnsaved, now time.Time) (pending bool, err error) {
 	if s.cfg.HostClaim {
 		return false, errFleetDrainHostClaim
 	}
@@ -521,6 +524,22 @@ func (s *Server) endFleetMaintenance(ctx context.Context, fleet, label string, n
 			if slices.Contains(m.Moves, replicaRecordKey(rec)) && rec.Runtime == provision.RuntimeRootfsV1 {
 				return false, &maintenanceNotReadyError{msg: msgMaintenanceRootfs(fleet, label)}
 			}
+		}
+	}
+	// The instances to put back are named before anything is written, and
+	// the row keeps only those judged here, so a later pass that finishes
+	// this end moves no other.
+	plan := s.maintenanceBackPlan(ctx, &v, m)
+	if err := s.savedCopyGate(ctx, fleet, "", relabelMoves(plan), accepted, now); err != nil {
+		return false, err
+	}
+	judged := []string{}
+	for _, p := range plan {
+		judged = addKey(judged, replicaRecordKey(p.rec))
+	}
+	if !slices.Equal(judged, m.Moves) {
+		if err := s.store.setFleetMaintenanceMoves(ctx, m, judged); err != nil {
+			return false, err
 		}
 	}
 	if m.Phase != maintenanceEnding {
@@ -595,7 +614,20 @@ func (s *Server) continueMaintenanceEnding(ctx context.Context, reg consoleRegis
 // copies, its manifest unverifiable, refused by the app's destinations, the
 // box below a floor it needs, a write that lost a race) stays where it is.
 func (s *Server) moveMaintenanceBack(ctx context.Context, v *fleetView, m *fleetMaintenance, now time.Time) {
+	plan := s.maintenanceBackPlan(ctx, v, m)
+	landed := s.writeRelabelsLanded(ctx, m.Fleet, plan, now)
+	if len(landed) < len(plan) {
+		log.Printf("console: fleet maintenance %s/%s: %d of %d moves back landed; the rest stay where they are", m.Fleet, m.Label, len(landed), len(plan))
+	}
+}
+
+// maintenanceBackPlan is the moves moveMaintenanceBack makes, as if the
+// maintenance's own drain mark were already cleared. A record made since
+// the maintenance started is another instance under the same name: the start
+// did not move it, and the end does not either.
+func (s *Server) maintenanceBackPlan(ctx context.Context, v *fleetView, m *fleetMaintenance) []relabel {
 	b, _ := v.box(m.Label)
+	b.Draining = false
 	byKey := map[string]provision.Record{}
 	for _, rec := range v.Records {
 		byKey[replicaRecordKey(rec)] = rec
@@ -603,8 +635,8 @@ func (s *Server) moveMaintenanceBack(ctx context.Context, v *fleetView, m *fleet
 	var plan []relabel
 	for _, key := range m.Moves {
 		rec, ok := byKey[key]
-		if !ok || rec.ReplicaAssignment != nil || rec.FleetBox == "" || rec.FleetBox == m.Label || !fleetLabelsRecord(rec) {
-			continue // gone, now copies, already back, or unlabelled
+		if !ok || rec.ReplicaAssignment != nil || rec.FleetBox == "" || rec.FleetBox == m.Label || !fleetLabelsRecord(rec) || rec.CreatedAt.UnixNano() > m.StartedAt {
+			continue // gone, now copies, already back, unlabelled, or made since
 		}
 		movable, stateless, err := s.movableVerified(ctx, rec)
 		if err != nil || !movable {
@@ -618,10 +650,7 @@ func (s *Server) moveMaintenanceBack(ctx context.Context, v *fleetView, m *fleet
 		}
 		plan = append(plan, relabel{rec: rec, to: m.Label, reason: "maintenance end"})
 	}
-	landed := s.writeRelabelsLanded(ctx, m.Fleet, plan, now)
-	if len(landed) < len(plan) {
-		log.Printf("console: fleet maintenance %s/%s: %d of %d moves back landed; the rest stay where they are", m.Fleet, m.Label, len(landed), len(plan))
-	}
+	return plan
 }
 
 // settleMaintenanceOwed drops each owed key that no longer needs this box:
@@ -989,8 +1018,10 @@ func (s *Server) handleAPIFleetMaintenanceStart(w http.ResponseWriter, r *http.R
 		jsonError(w, http.StatusTooManyRequests, "too many requests. wait a minute and try again")
 		return
 	}
-	var req struct{}
-	if !readJSON(w, r, &req) {
+	var req struct {
+		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
+	}
+	if !readJSONLimit(w, r, &req, acceptBodyLimit) {
 		return
 	}
 	label := r.PathValue("label")
@@ -998,7 +1029,10 @@ func (s *Server) handleAPIFleetMaintenanceStart(w http.ResponseWriter, r *http.R
 		jsonError(w, http.StatusConflict, msgMaintenanceManaged())
 		return
 	}
-	already, err := s.startFleetMaintenance(r.Context(), acct, fleet.Name, label, addr, time.Now())
+	already, err := s.startFleetMaintenance(r.Context(), acct, fleet.Name, label, addr, req.Accept, time.Now())
+	if writeNoSavedCopy(w, err) {
+		return
+	}
 	var other *maintenanceOtherError
 	var stuck *maintenanceStuckError
 	var paused *fleetPausedError
@@ -1040,12 +1074,17 @@ func (s *Server) handleAPIFleetMaintenanceEnd(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusTooManyRequests, "too many requests. wait a minute and try again")
 		return
 	}
-	var req struct{}
-	if !readJSON(w, r, &req) {
+	var req struct {
+		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
+	}
+	if !readJSONLimit(w, r, &req, acceptBodyLimit) {
 		return
 	}
 	label := r.PathValue("label")
-	pending, err := s.endFleetMaintenance(r.Context(), fleet.Name, label, time.Now())
+	pending, err := s.endFleetMaintenance(r.Context(), fleet.Name, label, req.Accept, time.Now())
+	if writeNoSavedCopy(w, err) {
+		return
+	}
 	var notReady *maintenanceNotReadyError
 	var paused *fleetPausedError
 	switch {

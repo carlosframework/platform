@@ -728,6 +728,51 @@ func TestWriteBoxMarksDroppedCopyFields(t *testing.T) {
 	}
 }
 
+// The saved copy reports (#1969) never make a heartbeat unreadable: the
+// copies go before the box's other words, and then all of them do.
+func TestWriteBoxDropsSavedCopyReports(t *testing.T) {
+	at := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	with := func(b *Box, copies int) {
+		addCopySample(b, true)
+		b.Metrics.ReplicaStore, b.Metrics.StartRefusalsTotal = "store", 1
+		b.Metrics.StartRefusals = []StartRefusal{{Host: "refused.example.com", Reason: "no_saved_copy", Since: at, Last: at}}
+		b.Metrics.SavedCopies = map[string]SavedCopy{}
+		for i := range copies {
+			b.Metrics.SavedCopies[fmt.Sprintf("saved-%05d.example.com", i)] = SavedCopy{CreatedAt: at, CheckedAt: at}
+		}
+	}
+	for _, tc := range []struct {
+		name            string
+		size, copies    int
+		copiesIn, refIn bool
+	}{
+		{"room for all but the sample", AdditiveHeartbeatLimit - 8<<10, 10, true, true},
+		{"too many copies", AdditiveHeartbeatLimit - 8<<10, 5000, false, true},
+		{"no room for anything new", 1<<20 - 1<<10, 5000, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := legacyCopyBox(t, 500, tc.size)
+			legacy := indentJSON(t, b)
+			with(&b, tc.copies)
+			got := writtenBox(t, b)
+			if in := strings.Contains(string(got), "saved-00000"); in != tc.copiesIn {
+				t.Errorf("saved copies written: %v", in)
+			}
+			for _, key := range []string{`"replica_store"`, `"start_refusals"`, `"start_refusals_total"`} {
+				if in := strings.Contains(string(got), key); in != tc.refIn {
+					t.Errorf("%s written: %v", key, in)
+				}
+			}
+			if !tc.refIn && string(got) != string(legacy) {
+				t.Errorf("wrote %d bytes, want the heartbeat of a box without the reports (%d)", len(got), len(legacy))
+			}
+			if len(b.Metrics.SavedCopies) != tc.copies || b.Metrics.ReplicaStore == "" {
+				t.Error("writing altered the box")
+			}
+		})
+	}
+}
+
 func TestWriteBoxKeepsNewFieldsUnderLimit(t *testing.T) {
 	b := legacyCopyBox(t, 3, 0)
 	addCopySample(&b, true)

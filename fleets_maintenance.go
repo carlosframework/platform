@@ -98,6 +98,7 @@ func maintenanceArgs(name, usage string, args []string) (fleet, label string, ac
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid only. supersedes --account")
 	consoleFlag := consoleOption(fs, "console to use (default: the only logged-in one)")
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, usage)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -121,6 +122,7 @@ func maintenanceArgs(name, usage string, args []string) (fleet, label string, ac
 	if sess, err = fleetsSession(*consoleFlag); err != nil {
 		return "", "", apiAcct{}, nil, &exitError{code: 1, err: err}
 	}
+	sess.acceptUnsaved = *accept
 	printUsing(stdout, sess)
 	if acct.Seg == "" {
 		if acct, err = sess.defaultAccount(context.Background()); err != nil {
@@ -185,8 +187,8 @@ func (s *apiSession) endFleetMaintenance(ctx context.Context, a apiAcct, fleet, 
 }
 
 func (s *apiSession) fleetMaintenanceCall(ctx context.Context, a apiAcct, fleet, label, verb string, out any) error {
-	status, body, err := s.postJSON(ctx,
-		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/maintenance/"+verb), struct{}{})
+	status, body, err := s.postAsking(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/maintenance/"+verb), struct{}{}, askMove)
 	if err != nil {
 		return err
 	}

@@ -626,6 +626,21 @@ func (w *fleetWorld) mustDo(method, path, body string, want int) string {
 	return out
 }
 
+// acceptedNoSavedCopy is the body that accepts the instances answer, a
+// door's 409, names as having no known saved copy (#1969): what the carlos
+// command sends once its owner says yes.
+func acceptedNoSavedCopy(t *testing.T, answer []byte) string {
+	t.Helper()
+	var named struct {
+		Code      string          `json:"code"`
+		Instances json.RawMessage `json:"instances"`
+	}
+	if err := json.Unmarshal(answer, &named); err != nil || named.Code != "no_saved_copy" || len(named.Instances) == 0 {
+		t.Fatalf("not the question about saved copies: %s (%v)", answer, err)
+	}
+	return `{"accept_no_saved_copy":` + string(named.Instances) + `}`
+}
+
 // create is `carlos instances create` of shop at host.
 func (w *fleetWorld) create(host string) provision.Record {
 	w.t.Helper()
@@ -868,7 +883,9 @@ func TestTwoBoxFleetEndToEnd_Real(t *testing.T) {
 	// confirmation that its machine is terminated (rule 5): refused
 	// without it, then given it once pi-2 has dropped its rows, stopped a
 	// (its final sync) and released the lease.
-	w.mustDo(http.MethodPost, "/api/cli/fleets/"+w.acct+"/pi/boxes/pi-2/drain", `{}`, http.StatusOK)
+	// These heartbeats say nothing of saved copies, so the drain asks first.
+	asked := w.mustDo(http.MethodPost, "/api/cli/fleets/"+w.acct+"/pi/boxes/pi-2/drain", `{}`, http.StatusConflict)
+	w.mustDo(http.MethodPost, "/api/cli/fleets/"+w.acct+"/pi/boxes/pi-2/drain", acceptedNoSavedCopy(w.t, []byte(asked)), http.StatusOK)
 	w.wantRecord(fleetA, "pi-1", true)
 	w.wantRecord(fleetB, "pi-1", true)
 	w.wantForwards(map[string]string{fleetA: "pi-1", fleetB: "pi-1"})

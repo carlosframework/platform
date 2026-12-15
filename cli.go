@@ -2601,6 +2601,7 @@ func runShip(args []string) {
 		if err = runShipFromRelease(fs, fromReleaseOpts{
 			dir: *fromRelease, app: *app, console: *consoleFlag, acctRaw: acctRaw, acctIDRaw: acctIDRaw,
 			programChange: *programChange, messageFlags: messageFlags,
+			version: *ver, stateless: *stateless,
 		}); err == nil {
 			return
 		}

@@ -431,9 +431,10 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Label string `json:"label"`
+		Label  string          `json:"label"`
+		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
 	}
-	if !readJSON(w, r, &req) {
+	if !readJSONLimit(w, r, &req, acceptBodyLimit) {
 		return
 	}
 	label := strings.TrimSpace(req.Label)
@@ -447,6 +448,12 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 	// rule). AddFleetBox both adds and reactivates, so this covers both.
 	if ref := s.fleetGrowthRefusal(r.Context(), reg, acct, fleet.Name, label); ref != nil {
 		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	// The fleet's untied instances with no known saved copy (#1969), judged
+	// under the lock a create and a tie hold, through the add.
+	defer s.lockFleet(fleet.Name)()
+	if answerSavedCopyGate(w, s.growthSavedCopyGate(r.Context(), reg, fleet.Name, label, 1, req.Accept), msgFleetBoxNotAdded) {
 		return
 	}
 	plaintext, hash, err := mintFleetToken()
@@ -625,9 +632,10 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 		// Terminated confirms the box's machine is gone (managed fleets
 		// 1b, rule 5): a box the console ever placed instances on is
 		// detached only with it (detachHeld).
-		Terminated bool `json:"terminated"`
+		Terminated bool            `json:"terminated"`
+		Accept     acceptedUnsaved `json:"accept_no_saved_copy"`
 	}
-	if !readJSON(w, r, &req) {
+	if !readJSONLimit(w, r, &req, acceptBodyLimit) {
 		return
 	}
 	label := r.PathValue("label")
@@ -652,6 +660,13 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 	}
 	if detachHeld(*box, req.Terminated) {
 		jsonError(w, http.StatusConflict, msgDetachNotDrained(fleet.Name, label))
+		return
+	}
+	switch err := s.detachSavedCopyGate(r.Context(), *box, req.Terminated, req.Accept); {
+	case errors.Is(err, errDetachNotTerminated):
+		jsonError(w, http.StatusConflict, msgDetachNotDrained(fleet.Name, label))
+		return
+	case answerSavedCopyGate(w, err, "could not detach the box. try again"):
 		return
 	}
 	warnings := s.replicaDetachWarnings(r.Context(), fleet.Name, label)
@@ -686,8 +701,10 @@ func (s *Server) handleAPIFleetDrainBox(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusTooManyRequests, "too many requests. wait a minute and try again")
 		return
 	}
-	var req struct{}
-	if !readJSON(w, r, &req) {
+	var req struct {
+		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
+	}
+	if !readJSONLimit(w, r, &req, acceptBodyLimit) {
 		return
 	}
 	label := r.PathValue("label")
@@ -701,7 +718,12 @@ func (s *Server) handleAPIFleetDrainBox(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusNotFound, "no such box")
 		return
 	}
-	stuck, err := s.drainBox(r.Context(), fleet.Name, label)
+	stuck, err := s.drainBox(r.Context(), fleet.Name, label, func(plan []relabel) error {
+		return s.savedCopyGate(r.Context(), fleet.Name, label, relabelMoves(plan), req.Accept, time.Now())
+	})
+	if writeNoSavedCopy(w, err) {
+		return
+	}
 	var paused *fleetPausedError
 	var inMaintenance *maintenanceOtherError
 	switch {
@@ -1863,6 +1885,20 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 	}
 	if detachHeld(*box, terminated) {
 		back("err", msgDetachNotDrainedPage(fleet.Name, label))
+		return
+	}
+	if err := s.detachSavedCopyGate(r.Context(), *box, terminated, nil); err != nil {
+		if errors.Is(err, errDetachNotTerminated) {
+			back("err", msgDetachNotDrainedPage(fleet.Name, label))
+			return
+		}
+		var named *noSavedCopyError
+		if errors.As(err, &named) {
+			back("err", msgDetachNoSavedCopyPage(fleet.Name, label, named.Instances))
+			return
+		}
+		log.Printf("console: fleet detach %s/%s/%s: saved copies: %v", acct.Sqid, fleet.Name, label, err)
+		back("err", "Could not read the whole fleet. Nothing changed. Try again.")
 		return
 	}
 	warnings := s.replicaDetachWarnings(r.Context(), fleet.Name, label)

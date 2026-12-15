@@ -653,7 +653,7 @@ func TestFleetRelabelSkipsUnfit(t *testing.T) {
 		t.Run("drain "+name, func(t *testing.T) {
 			fx, reg := world(t, "code-fs-drain-"+strings.ReplaceAll(name, " ", "-"), policy)
 			fleetMemBeat(t, fx, "pi", "pi-1", 8192, nil)
-			stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2")
+			stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2", nil)
 			if err != nil || !slices.Equal(stuck, []string{"shop"}) {
 				t.Fatalf("drain with no box fit for 12g = %v, %v; want shop stranded", stuck, err)
 			}
@@ -661,7 +661,7 @@ func TestFleetRelabelSkipsUnfit(t *testing.T) {
 				t.Fatal("a refused drain marked pi-2 draining")
 			}
 			fleetMemBeat(t, fx, "pi", "pi-1", 32768, nil)
-			if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2"); err != nil || len(stuck) != 0 {
+			if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2", nil); err != nil || len(stuck) != 0 {
 				t.Fatalf("drain = %v, %v", stuck, err)
 			}
 			if b := shopRec(t, fx, "b.example.com"); b.FleetBox != "pi-1" {
@@ -679,7 +679,7 @@ func TestFleetRelabelSkipsUnfit(t *testing.T) {
 	}
 	t.Run("no fleet size", func(t *testing.T) {
 		fx, _ := world(t, "code-fs-drain-plain", plain)
-		if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2"); err != nil || len(stuck) != 0 {
+		if stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2", nil); err != nil || len(stuck) != 0 {
 			t.Fatalf("drain = %v, %v", stuck, err)
 		}
 		if b := shopRec(t, fx, "b.example.com"); b.FleetBox != "pi-3" {

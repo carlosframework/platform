@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
@@ -309,9 +311,133 @@ type wakeFallbackKey struct{}
 type wakeModeChange struct {
 	id        release.StagedIdentity
 	selection *release.RuntimeSelection
+	rescued   bool // refusedStartRescue's
 }
 
 func (*wakeModeChange) Error() string { return errStorageDeclaration.Error() }
+
+// doWakeChangingMode is doWake's body: the wake, and once more as the other
+// storage mode when the build it found keeps its data the other way.
+func (a *Service) doWakeChangingMode(ctx context.Context, e *actEntry) (*wokenInstance, error) {
+	w, err := a.doWakeRetryingTake(ctx, e)
+	var change *wakeModeChange
+	if !errors.As(err, &change) || w == nil {
+		return w, err
+	}
+	a.mu.Lock()
+	unproven := a.unprovenWakes[e.host] != nil || len(a.straySidecars[e.host]) > 0 || a.releaseOps[e.host] != nil
+	original := e.plan
+	a.mu.Unlock()
+	if unproven || (w.proc != nil && !a.failedWakeStopped(e.route, w.gen, w.proc, w.launchLayout)) {
+		return w, errWakeUnproven
+	}
+	if !w.gen.Stateless && w.stopOutcome != nil && !w.stopOutcome.leaseReleased {
+		return w, errWakeUnproven
+	}
+	next := original
+	next.Boot, next.Fallback, next.FirstWake, next.rescued = change.id, nil, false, change.rescued
+	if change.selection != nil {
+		next.Declarations = append(append([]release.RuntimeSelection(nil), next.Declarations...), *change.selection)
+	}
+	nextCtx := context.WithValue(ctx, wakeFallbackKey{}, next)
+	nextCtx = WithPlannedSelection(nextCtx, PlannedSelection{Build: change.id.Version, InPlaceOf: original.Boot.Version})
+	if change.rescued {
+		nextCtx = WithRescue(nextCtx)
+	}
+	result, nextErr := a.doWakeOnce(nextCtx, e)
+	a.mu.Lock()
+	e.plan = original
+	if w.pend != 0 {
+		a.dropPendingGenerationLocked(w.pend)
+	}
+	a.mu.Unlock()
+	if result != nil {
+		result.failed, result.failReason, result.bootRan = w.failed, w.failReason, w.bootRan
+		result.fellBack = nextErr == nil && w.failed != nil
+		result.untried = nextErr == nil && w.failed == nil
+	}
+	return result, nextErr
+}
+
+// restoreFailed settles a wake whose restore failed with err, and returns
+// what the wake answers: the lease goes back, unless an earlier seed may
+// still write the database, and a wake the start rule refused (#1969) is
+// first asked whether it may run as a stateless one instead
+// (refusedStartRescue), then noted as refused.
+func (a *Service) restoreFailed(ctx context.Context, w *wokenInstance, e *actEntry, ib identityBackend, planned bool, lease Lease, rt, declarationRoute registry.Route, rec *provision.Record, err error) error {
+	if errors.Is(err, ErrSeedUnproven) {
+		// An earlier seed's processes are still not proven gone (its
+		// <db>.seed-unproven obligation, Task 8): they may still write
+		// the database, so the lease is left to its TTL, as the seed's
+		// own ErrSeedUnproven leaves it (step 3).
+		log.Printf("activator: %s: %v; leaving the lease to its TTL", rt.Host, err)
+		w.stopOutcome.uncertain = true
+	} else {
+		w.stopOutcome.leaseReleased = a.giveBack(ctx, rt.Host, lease)
+	}
+	if ib != nil && !planned && e.pin == nil && errors.Is(err, ErrNothingToRestore) {
+		err = a.refusedStartRescue(ctx, ib, declarationRoute, rec, err)
+		var change *wakeModeChange
+		if errors.As(err, &change) {
+			return err
+		}
+	}
+	if !e.worker {
+		a.noteStartRefusal(ctx, rt, rec, err)
+	}
+	return fmt.Errorf("restore %s: %w", rt.Host, err)
+}
+
+// refusedStartRescue is what a wake with no plan and no pin answers for
+// refusal, the start rule's (ErrNothingToRestore) (#1969). With swaps off a
+// wake reads its build's storage declaration only after the restore, so a
+// row that once ran a build with a database stayed refused after its owner
+// shipped a stateless one. The live build is captured here, and one that is
+// verified stateless answers a wakeModeChange: the wake runs again as a
+// stateless one, which restores and replicates nothing. The
+// instance must not be kept on another build (keptOnAnother), and the live
+// exec gate is asked before the build is chosen, since the retry is planned
+// and does not ask it. Anything else keeps refusal, with the gate's answer
+// beside it. The caller has given the lease back.
+func (a *Service) refusedStartRescue(ctx context.Context, ib identityBackend, rt registry.Route, rec *provision.Record, refusal error) error {
+	id, err := ib.LiveIdentity(ctx, rt)
+	if err != nil {
+		log.Printf("activator: %s: start refused, and its live build cannot be read: %v", rt.Host, err)
+		return refusal
+	}
+	if id.StagedPath == "" || id.Version == "" || a.keptOnAnother(rt.Host, rec, id.Version) {
+		return refusal
+	}
+	stateless, digest, err := a.storageMode(ctx, rt, id)
+	if err != nil {
+		log.Printf("activator: %s: start refused, and the storage declaration of its live build %s cannot be verified: %v", rt.Host, id.Version, err)
+		return refusal
+	}
+	if !stateless {
+		return refusal
+	}
+	if err := a.askLiveExecGate(rt, id.Version); err != nil {
+		return fmt.Errorf("%w; its stateless build %s may not run on this box: %w", refusal, id.Version, err)
+	}
+	log.Printf("activator: %s: nothing to restore, and its live build %s keeps no database: starting it stateless", rt.Host, id.Version)
+	return &wakeModeChange{id: id, selection: &release.RuntimeSelection{Identity: id, Stateless: true, ManifestDigest: digest}, rescued: true}
+}
+
+// keptOnAnother reports whether host may be kept on a build other than
+// build: rec, the record read under the lease, pins another, or root holds
+// the instance on one, also one that failed, or cannot say. It is the whole
+// rule for which build a rescue may start, asked for the first attempt and
+// again at the second one's last check (statelessFinalRecord), and knows
+// none of the exemptions a planner's choice has: no planner chose a rescue.
+// That last check comes after the pre-exec record, which names build as the
+// last one executed and so can hide a hold: the record itself refuses a
+// rescue under a hold on another build (WithRescue).
+func (a *Service) keptOnAnother(host string, rec *provision.Record, build string) bool {
+	if rec != nil && rec.Pin != "" && rec.Pin != build {
+		return true
+	}
+	return a.HeldTarget != nil && a.HeldTarget(host).OnAnother(build)
+}
 
 func (a *Service) statelessObservation(ctx context.Context, rt registry.Route, id release.StagedIdentity, digest string) (context.Context, error) {
 	if _, target, _, err := ObservedReplicaRelease(ctx, rt); err == nil && target.Version == id.Version && target.Digest == digest {
@@ -341,6 +467,9 @@ func (a *Service) statelessFinalRecord(ctx context.Context, rt registry.Route) e
 	_, rec, err := a.currentWakeRoute(ctx, rt, rt.IsSidecar())
 	if err != nil {
 		return err
+	}
+	if plan, ok := ctx.Value(wakeFallbackKey{}).(WakePlan); ok && plan.rescued && a.keptOnAnother(rt.Host, rec, plan.Boot.Version) {
+		return ErrFenced // kept on another build since the first attempt
 	}
 	var facts RecordFacts
 	if rec != nil {

@@ -222,8 +222,21 @@ func confirmGoneDoor(s *Server, addr, body string) *httptest.ResponseRecorder {
 	return w
 }
 
+// confirmGone confirms label gone as an operator who accepts the instances
+// the door names as having no saved copy, if it names any (#1969).
 func (g *lostRig) confirmGone(label string) *httptest.ResponseRecorder {
-	return confirmGoneDoor(g.s, "operator@example.com", `{"fleet":"shop","label":"`+label+`"}`)
+	w := confirmGoneDoor(g.s, "operator@example.com", `{"fleet":"shop","label":"`+label+`"}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), codeNoSavedCopy) {
+		return w
+	}
+	return confirmGoneDoor(g.s, "operator@example.com", g.confirmBody(w, label))
+}
+
+// confirmBody is the body that accepts what asked, the door's 409, names.
+func (g *lostRig) confirmBody(asked *httptest.ResponseRecorder, label string) string {
+	g.t.Helper()
+	_, accept := unsavedNamed(g.t, asked.Code, asked.Body.String())
+	return `{"fleet":"shop","label":"` + label + `",` + accept + `}`
 }
 
 // note is show's note for label, as a member reads it.
@@ -797,9 +810,12 @@ func TestManagedLostOperatorConfirm(t *testing.T) {
 				g.kill("box-2")
 			}
 			token := g.row("box-2").TokenHash
+			accepted := g.confirmBody(confirmGoneDoor(g.s, "operator@example.com", `{"fleet":"shop","label":"box-2"}`), "box-2")
 			lookups, beats := g.lookups(), g.beatGets("box-2")
-			w := g.confirmGone("box-2")
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), fmt.Sprintf(msgManagedConfirmed, "shop", "box-2")) || g.lookups() != lookups+1 || g.beatGets("box-2") != beats+1 {
+			w := confirmGoneDoor(g.s, "operator@example.com", accepted)
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), fmt.Sprintf(msgManagedConfirmed, "shop", "box-2")) || g.lookups() != lookups+1 || g.beatGets("box-2") != beats+2 {
+				// Two reads of the beat: the door's own, and the fleet's for
+				// its saved copies.
 				t.Fatal(w.Code, w.Body, g.lookups()-lookups, g.beatGets("box-2")-beats)
 			}
 			b := g.box("box-2")

@@ -292,6 +292,7 @@ func runFleetsAddBox(args []string) {
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := consoleOption(fs, "console to add the box through (default: the only logged-in one)")
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
@@ -307,6 +308,7 @@ func runFleetsAddBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
+	sess.acceptUnsaved = *accept
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	token, err := sess.addFleetBox(context.Background(), acct, fleet, label)
@@ -437,6 +439,7 @@ func runFleetsDrain(args []string) {
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid only. supersedes --account")
 	consoleFlag := consoleOption(fs, "console to drain through (default: the only logged-in one)")
 	const drainUsage = "usage: carlos fleets drain [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <fleet> <label>"
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, drainUsage)
 	fs.Parse(args)
 	if fs.NArg() != 2 {
@@ -451,6 +454,7 @@ func runFleetsDrain(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
+	sess.acceptUnsaved = *accept
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	if err := sess.drainFleetBox(context.Background(), acct, fleet, label); err != nil {
@@ -466,6 +470,7 @@ func runFleetsDetachBox(args []string) {
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := consoleOption(fs, "console to detach through (default: the only logged-in one)")
 	terminated := fs.Bool("terminated", false, "confirm that the box's machine is terminated. a box that has ever run an instance is detached only with this flag")
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
@@ -481,6 +486,7 @@ func runFleetsDetachBox(args []string) {
 	}
 
 	sess := fleetsSignedInSession(*consoleFlag)
+	sess.acceptUnsaved = *accept
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	warnings, err := sess.detachFleetBox(context.Background(), acct, fleet, label, *terminated)

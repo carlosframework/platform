@@ -41,7 +41,7 @@ func TestReplicaEvidenceFailureDoesNotBlockLegacy(t *testing.T) {
 					copiesBeat(t, fx, "pi-2", release.StatelessReplicasFloor, time.Now().Add(-time.Hour))
 					relabelPass(t, fx)
 				} else {
-					stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2")
+					stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2", nil)
 					if err != nil || len(stuck) != 0 {
 						t.Fatalf("legacy drain: %v %v", stuck, err)
 					}
@@ -167,7 +167,7 @@ func TestReplicaLegacyDrainAndDiscoveryAfterDecrease(t *testing.T) {
 	if len(onPi1) == 0 {
 		t.Fatal("no converted record is on pi-1; the drain proves nothing")
 	}
-	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1")
+	stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-1", nil)
 	if err != nil || len(stuck) != 0 {
 		t.Fatalf("drainBox = %v, %v; want nothing stranded", stuck, err)
 	}

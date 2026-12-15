@@ -125,7 +125,7 @@ func TestReplicaPlacementLostAndReturning(t *testing.T) {
 func TestReplicaDetachPreservesDesiredShortfall(t *testing.T) {
 	fx, token, _ := replicaPlacementWorld(t)
 	relabelPass(t, fx)
-	code, _, out := rawReq(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/pi/boxes/pi-2/detach", token, `{"terminated":true}`)
+	code, _, out := rawAccept(t, http.MethodPost, fleetsURL(fx, fx.sqid)+"/pi/boxes/pi-2/detach", token, `{"terminated":true}`)
 	if code != 200 || !strings.Contains(out, "detaching pi-2 leaves 1 of 2 copies available. the requested count stays 2") {
 		t.Fatalf("detach: %d %s", code, out)
 	}
@@ -410,7 +410,7 @@ func TestReplicaPlacementDrain(t *testing.T) {
 				registerFleetBox(t, reg, "pi", "pi-3")
 				copiesBeat(t, fx, "pi-3", release.StatelessReplicasFloor, time.Now())
 			}
-			stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2")
+			stuck, err := fx.srv.drainBox(context.Background(), "pi", "pi-2", nil)
 			if err != nil || len(stuck) != 0 {
 				t.Fatalf("drain: %v %v", stuck, err)
 			}

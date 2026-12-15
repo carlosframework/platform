@@ -573,6 +573,103 @@ func TestDeclinedBoxRefusesAHeldBuildAtLaunch(t *testing.T) {
 	}
 }
 
+// refusedLaunchBackend refuses the restore as the start rule does, after
+// before has run, and captures the live link as the real backend does.
+type refusedLaunchBackend struct {
+	liveLaunchBackend
+	before   func()
+	captured []string
+}
+
+func (b *refusedLaunchBackend) Restore(context.Context, registry.Route) (bool, error) {
+	b.before()
+	return false, activator.ErrNothingToRestore
+}
+
+func (b *refusedLaunchBackend) LiveIdentity(ctx context.Context, rt registry.Route) (release.StagedIdentity, error) {
+	id, err := b.eb.LiveIdentity(ctx, rt)
+	b.captured = append(b.captured, id.Version)
+	return id, err
+}
+
+func (b *refusedLaunchBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint64, gated bool, id release.StagedIdentity) (activator.Proc, activator.Gen, error) {
+	return b.eb.StartGenExe(ctx, rt, n, gated, id)
+}
+
+func (b *refusedLaunchBackend) SeedExe(context.Context, registry.Route, release.StagedIdentity) error {
+	return errors.New("nothing is seeded here")
+}
+
+// #1969: a start refused for want of a saved copy looks at the live build
+// again, after the plan. Root repoints the link during the restore at v2, a
+// stateless build this box holds as failed: the rescue must ask the gate,
+// since the wake it would retry with is planned and does not.
+func TestDeclinedBoxRefusesToRescueOntoAHeldBuild(t *testing.T) {
+	prev := activator.GenerationsEnabled()
+	activator.SetGenerations(false)
+	t.Cleanup(func() { activator.SetGenerations(prev) })
+	resetRollout(t)
+	env := newFastFixture(t)
+	t.Setenv("CARLOS_OPT_DIR", env.optDir)
+	host, run := "warm.test", t.TempDir()
+	rt := registry.Route{Host: host, Kind: "instance", App: "fastapp", Account: "bab", Channel: "edge",
+		Status: "ready", Hibernate: true, Version: "v1", GoodVersion: "v1", GoodDigest: "sha256:v1",
+		Socket: filepath.Join(run, host+".sock"), DBPath: filepath.Join(env.dataDir, host+".db")}
+	if err := env.reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	env.stageLive(t, host, "v1")
+	mark := filepath.Join(t.TempDir(), "v2.ran")
+	if err := release.StageArtifact(env.optDir, "bab", "v2", "fastapp", []byte("#!/bin/sh\necho ran > '"+mark+"'\nexec sleep 30\n")); err != nil {
+		t.Fatal(err)
+	}
+	writeFailureBook(t, env.dataDir, []rollout.FailureRecord{{Account: release.RouteAccount(rt), App: "fastapp", Build: "v2", Host: "sibling.test"}}, nil)
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{Bucket: "test-bucket", Idle: time.Hour},
+		OptDir: env.optDir, DataDir: t.TempDir(), RunDirOverride: run}
+	backend := &refusedLaunchBackend{liveLaunchBackend: liveLaunchBackend{eb: eb}}
+	backend.before = func() {
+		if err := release.PointLive(context.Background(), nil, env.optDir, host, "bab", "v2", "fastapp"); err != nil {
+			t.Error(err)
+		}
+		raw, err := json.Marshal(release.Manifest{Schema: 1, App: "fastapp", Version: "v2", Kind: "binary", Stateless: true})
+		if err != nil {
+			t.Error(err)
+		}
+		if err := release.StageManifest(env.optDir, "bab", "v2", "fastapp", raw); err != nil {
+			t.Error(err)
+		}
+	}
+	svc := activator.New(activator.Config{Bucket: "test-bucket", Idle: time.Hour}, backend, env.reg)
+	svc.Routes = env.reg
+	declared := 0
+	svc.StorageDeclaration = func(context.Context, registry.Route, release.StagedIdentity) (bool, string, error) {
+		declared++
+		return true, "canonical", nil
+	}
+	t.Cleanup(func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		svc.Shutdown(sctx)
+	})
+	declineWithBook(t, svc, env.reg, env.dataDir)
+	rec := httptest.NewRecorder()
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	if !svc.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil), rt, proxy) {
+		t.Fatal("the activator did not take the request")
+	}
+	if rec.Code == http.StatusNoContent {
+		t.Fatal("the rescue onto held v2 was served")
+	}
+	// The rescue reached the gate, once: v2 was captured and verified as
+	// stateless, and no retry looked at it again.
+	if len(backend.captured) != 1 || backend.captured[0] != "v2" || declared != 1 {
+		t.Fatalf("captured %q, declared %d; want v2 judged once", backend.captured, declared)
+	}
+	if _, err := os.Stat(mark); err == nil {
+		t.Fatal("held v2 was exec'd by the rescue")
+	}
+}
+
 // Task 9 rule 2 and Correction 3: a declined box honours hold-ran markers
 // as the armed planner does (decideHoldRan, planCheck), refusing where the
 // armed box would refuse. A book holding only a marker is honoured. The

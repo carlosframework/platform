@@ -736,21 +736,31 @@ func (s *Server) reconcileReplicaApp(ctx context.Context, fleet string, app AppR
 }
 
 func (s *Server) replicaSelected(ctx context.Context, rec provision.Record) (*release.Manifest, error) {
-	return memoize(ctx, "replica-selected:"+rec.Account+"/"+rec.App+"/"+rec.Channel+"/"+rec.Pin, func() (*release.Manifest, error) {
-		ver := rec.Pin
-		if ver == "" {
-			head, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, rec.Account, rec.App, rec.Channel)
-			if err != nil {
-				return nil, err
-			}
-			if head == nil {
-				return nil, replicas.ErrFenced
-			}
-			ver = head.Version
+	if rec.Pin != "" {
+		return s.versionManifest(ctx, rec.Account, rec.App, rec.Pin)
+	}
+	return s.channelManifest(ctx, rec.Account, rec.App, rec.Channel)
+}
+
+// channelManifest is the authorized manifest of channel's current build,
+// replicas.ErrFenced when it has none; versionManifest is ver's. Both are
+// read once per request.
+func (s *Server) channelManifest(ctx context.Context, sqid, app, channel string) (*release.Manifest, error) {
+	return memoize(ctx, "channel-manifest:"+sqid+"/"+app+"/"+channel, func() (*release.Manifest, error) {
+		head, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, channel)
+		if err != nil {
+			return nil, err
 		}
-		return memoize(ctx, "replica-manifest:"+release.ManifestKey(rec.Account, rec.App, ver), func() (*release.Manifest, error) {
-			return release.AuthorizedManifest(ctx, s.cfg.Releases, s.cfg.ReleasePub, rec.Account, rec.App, ver)
-		})
+		if head == nil {
+			return nil, replicas.ErrFenced
+		}
+		return s.versionManifest(ctx, sqid, app, head.Version)
+	})
+}
+
+func (s *Server) versionManifest(ctx context.Context, sqid, app, ver string) (*release.Manifest, error) {
+	return memoize(ctx, "replica-manifest:"+release.ManifestKey(sqid, app, ver), func() (*release.Manifest, error) {
+		return release.AuthorizedManifest(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, ver)
 	})
 }
 

@@ -119,6 +119,7 @@ const systemManagedConfirmGonePath = systemManagedPath + "/confirm-gone"
 func runSystemManagedConfirmGone(args []string) error {
 	fs := flag.NewFlagSet("system managed-fleets confirm-gone", flag.ContinueOnError)
 	console := consoleOption(fs, "console origin (default: the only logged-in one)")
+	accept := acceptUnsavedFlag(fs)
 	fs.Usage = flagUsage(fs, systemManagedUsage)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -133,6 +134,7 @@ func runSystemManagedConfirmGone(args []string) error {
 	if err != nil {
 		return &exitError{code: 1, err: err}
 	}
+	sess.acceptUnsaved = *accept
 	msg, err := sess.confirmManagedGone(context.Background(), fs.Arg(0), fs.Arg(1))
 	if err != nil {
 		return err
@@ -144,10 +146,10 @@ func runSystemManagedConfirmGone(args []string) error {
 // confirmManagedGone asks the console to confirm that fleet/label's machine
 // is gone: the console's sentence, or its refusal as an error.
 func (s *apiSession) confirmManagedGone(ctx context.Context, fleet, label string) (string, error) {
-	code, body, err := s.postJSON(ctx, systemManagedConfirmGonePath, struct {
+	code, body, err := s.postAsking(ctx, systemManagedConfirmGonePath, struct {
 		Fleet string `json:"fleet"`
 		Label string `json:"label"`
-	}{fleet, label})
+	}{fleet, label}, askMove)
 	if err != nil {
 		return "", err
 	}

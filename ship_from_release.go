@@ -20,7 +20,8 @@ import (
 )
 
 // `carlos ship --from-release <dir>` (#1389 item 1): the target half of
-// copying a shipped release from one console to another. It ships the
+// copying a shipped release from one console to another, and the way to
+// declare a released build stateless without building it again. It ships the
 // files `carlos releases pull` wrote into dir under the release's own
 // version and settings, sends the source's digests as expect_artifacts so
 // the console stores those exact bytes or nothing, and checks the digests
@@ -29,7 +30,7 @@ import (
 // release's settings come from the source manifest.
 
 const (
-	shipFromReleaseUsage        = "usage: carlos ship --from-release <dir> [--app <a>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--program-change] [--message <text>]"
+	shipFromReleaseUsage        = "usage: carlos ship --from-release <dir> [--app <a>] [--version <new version> --stateless] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--program-change] [--message <text>]"
 	shipFromReleaseNeedsConsole = "carlos ship --from-release needs a console. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR, then set CARLOS_CONSOLE or run carlos login"
 	shipFromReleaseFlagConflict = "--from-release ships the release's own settings, so it cannot be combined with --%s"
 	shipFromReleaseNoFileArgs   = "--from-release ships the files in its directory, so it takes no file arguments"
@@ -38,6 +39,9 @@ const (
 	shipFromReleaseDigestDiffer = "the console stored %s with a different digest than the source release. do not promote this version"
 	shipFromReleaseDone         = "shipped %s %s from %s. every digest matches the source release"
 	shipFromReleaseNoOp         = "already shipped %s %s with identical content, nothing to do"
+	shipFromReleasePair         = "--from-release takes --version and --stateless only together. they ship the same files under a new version that keeps no database"
+	shipFromReleaseOwnVersion   = "%s is this release's own version, and a shipped version cannot change. give --version a new one"
+	shipFromReleaseStateless    = "%s is already stateless. ship it without --version and --stateless"
 )
 
 // shipFromReleaseFlags are the flags --from-release may be given with:
@@ -47,6 +51,8 @@ var shipFromReleaseFlags = map[string]bool{
 	"from-release": true, "app": true, "a": true, "account": true, "account-id": true,
 	"console": true, "destination": true, "d": true, "message": true, "no-prompt": true,
 	"program-change": true,
+	// Only together (statelessRelease).
+	"version": true, "v": true, "stateless": true,
 }
 
 // fromReleaseOpts is runShip's flags as --from-release reads them.
@@ -55,6 +61,10 @@ type fromReleaseOpts struct {
 	acctRaw, acctIDRaw *string
 	programChange      bool
 	messageFlags       mutationMessageFlags
+	// version and stateless go together: the release's files and settings
+	// under a new version that keeps no database (#1969).
+	version   string
+	stateless bool
 }
 
 // fromReleaseConflicts refuses a flag the release's own settings would
@@ -76,12 +86,33 @@ func fromReleaseConflicts(fs *flag.FlagSet) error {
 	return nil
 }
 
+// statelessRelease is m as --version version --stateless ships it: the same
+// files and settings under a new version, declared stateless. A shipped
+// version never changes, so the release's own version is refused.
+func statelessRelease(m *release.Manifest, version string) (*release.Manifest, error) {
+	switch {
+	case m.Stateless:
+		return nil, fmt.Errorf(shipFromReleaseStateless, m.Version)
+	case version == m.Version:
+		return nil, fmt.Errorf(shipFromReleaseOwnVersion, version)
+	case !release.ValidVersion(version):
+		return nil, fmt.Errorf("invalid version %q (allowed: letters, digits, . _ -)", version)
+	}
+	out := *m
+	out.Version, out.Stateless = version, true
+	return &out, release.ValidateStateless(&out)
+}
+
 // runShipFromRelease is `carlos ship --from-release <dir>`. dir is read and
 // every file checked against manifest.json before the console is asked
 // anything.
 func runShipFromRelease(fs *flag.FlagSet, o fromReleaseOpts) error {
 	if err := fromReleaseConflicts(fs); err != nil {
 		return err
+	}
+	again := flagWasSet(fs, "version") || flagWasSet(fs, "stateless")
+	if again && (o.version == "" || !o.stateless) {
+		return errors.New(shipFromReleasePair)
 	}
 	sess, err := resolveMode(o.console)
 	if err != nil {
@@ -93,6 +124,11 @@ func runShipFromRelease(fs *flag.FlagSet, o fromReleaseOpts) error {
 	m, parts, err := loadReleaseDir(o.dir)
 	if err != nil {
 		return err
+	}
+	if again {
+		if m, err = statelessRelease(m, o.version); err != nil {
+			return err
+		}
 	}
 	printUsing(stdout, sess)
 	ctx := context.Background()
@@ -123,6 +159,9 @@ func runShipFromRelease(fs *flag.FlagSet, o fromReleaseOpts) error {
 		mutedf(stdout, shipFromReleaseNoOp+"\n", app, m.Version)
 	} else {
 		fmt.Fprintf(stdout, shipFromReleaseDone+"\n", app, m.Version, o.dir)
+	}
+	if again {
+		mutedf(stdout, "%s\n", shipStatelessNote)
 	}
 	if m.Swap == release.DemandHold {
 		mutedf(stdout, shipHoldNote)

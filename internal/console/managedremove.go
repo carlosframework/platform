@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -638,7 +639,7 @@ const (
 // so a re-run after a restart between the drain and the stamp adopts the
 // first drain. A box before ready is failed with its removal in one
 // write. A publishing box is never removed (C08 of 2b-1).
-func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, label, by, reason string, now time.Time) (managedRemoveOutcome, []string, error) {
+func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, label, by, reason string, accepted acceptedUnsaved, now time.Time) (managedRemoveOutcome, []string, error) {
 	if s.cfg.HostClaim {
 		return "", nil, errManagedRemoveHostClaim
 	}
@@ -665,7 +666,9 @@ func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, la
 		if b.Removal != nil && b.Removal.Stopped == "" {
 			return managedRemoveAlreadyRemoving, nil, nil
 		}
-		stuck, since, err := s.drainBoxHeld(ctx, f.Name, label, now)
+		stuck, since, err := s.drainBoxHeld(ctx, f.Name, label, now, func(plan []relabel) error {
+			return s.savedCopyGate(ctx, f.Name, label, relabelMoves(plan), accepted, now)
+		})
 		if err != nil || len(stuck) > 0 {
 			return "", stuck, err
 		}
@@ -699,12 +702,19 @@ func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, la
 // refused with readManagedJSON's own 400, before anything is read or
 // written. (A struct{} destination would take null.)
 func readEmptyJSONObject(w http.ResponseWriter, r *http.Request) bool {
+	return readManagedObject(w, r, &struct{}{})
+}
+
+// readManagedObject is readEmptyJSONObject for a body that may hold out's
+// fields and no other, up to acceptBodyLimit.
+func readManagedObject(w http.ResponseWriter, r *http.Request, out any) bool {
 	var raw json.RawMessage
-	if !readManagedJSON(w, r, &raw) {
+	if !readManagedJSONLimit(w, r, &raw, acceptBodyLimit) {
 		return false
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil || fields == nil || len(fields) != 0 {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if len(raw) == 0 || raw[0] != '{' || d.Decode(out) != nil {
 		jsonError(w, http.StatusBadRequest, "invalid managed fleet request")
 		return false
 	}
@@ -713,7 +723,7 @@ func readEmptyJSONObject(w http.ResponseWriter, r *http.Request) bool {
 
 // handleAPIManagedBoxRemove is POST /api/cli/fleets/{account}/{fleet}/
 // boxes/{label}/remove (any member, a human act like drain). Its body is
-// an empty JSON object; its answer is {"outcome": managedRemoveOutcome}.
+// an empty JSON object, or accept_no_saved_copy (savedCopyGate); its answer is {"outcome": managedRemoveOutcome}.
 func (s *Server) handleAPIManagedBoxRemove(w http.ResponseWriter, r *http.Request) {
 	addr, acct, fleet, _, ok := s.apiFleet(w, r)
 	if !ok {
@@ -732,7 +742,10 @@ func (s *Server) handleAPIManagedBoxRemove(w http.ResponseWriter, r *http.Reques
 		jsonError(w, http.StatusTooManyRequests, "too many requests. wait a minute and try again")
 		return
 	}
-	if !readEmptyJSONObject(w, r) {
+	var in struct {
+		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
+	}
+	if !readManagedObject(w, r, &in) {
 		return
 	}
 	label := r.PathValue("label")
@@ -741,8 +754,11 @@ func (s *Server) handleAPIManagedBoxRemove(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	unlock := s.lockFleet(fleet.Name)
-	outcome, stuck, err := s.removeManagedBoxHeld(r.Context(), fleet, label, addr, managedRemovalMember, s.managedClockNow())
+	outcome, stuck, err := s.removeManagedBoxHeld(r.Context(), fleet, label, addr, managedRemovalMember, in.Accept, s.managedClockNow())
 	unlock()
+	if writeNoSavedCopy(w, err) {
+		return
+	}
 	var paused *fleetPausedError
 	switch {
 	case errors.Is(err, errManagedRemoveHostClaim):
@@ -930,7 +946,7 @@ func (s *Server) removeManagedFleetCounted(ctx context.Context, f *registry.Flee
 		if b.State == "terminated" {
 			continue
 		}
-		outcome, stuck, err := s.removeManagedBoxHeld(ctx, f, b.Label, by, managedRemovalFleet, now)
+		outcome, stuck, err := s.removeManagedBoxHeld(ctx, f, b.Label, by, managedRemovalFleet, nil, now)
 		if err == nil && len(stuck) > 0 {
 			// No app is placed, so the inventory holds no record: a drain
 			// has nothing to strand. Never expected; refused all the same.

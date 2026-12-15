@@ -1043,3 +1043,39 @@ func fleetUnlabelled(rt registry.Route) registry.Route {
 	rt.Assigned, rt.Moved = "", false
 	return rt
 }
+
+// An instance deleted and created again under the same name (#1969): a box
+// that set the old one's copy aside keeps it under that name, so it refuses
+// the new one too. Any other box, and any other name on this one, starts
+// empty.
+func TestCreatedAgainWhereTheOldCopyWasSetAside(t *testing.T) {
+	b := testExecBackend(t)
+	old := fleetRoute(b, assignA, true)
+	want := localCopy(t, old.DBPath, "")
+	replicaCalls(t, false)
+	if _, err := wakeOn(t, b, old, nil); !errors.Is(err, ErrNothingToRestore) {
+		t.Fatalf("err %v; want the old instance refused", err)
+	}
+	again := fleetRoute(b, assignB, false) // a new record, never moved
+	if rb, err := wakeOn(t, b, again, nil); !errors.Is(err, ErrNothingToRestore) || rb.starts != 0 {
+		t.Fatalf("same name, same box: err %v starts %d; want refused", err, rb.starts)
+	}
+	assertSetAside(t, b, old.Host, want)
+
+	elsewhere := testExecBackend(t)
+	if rb, err := wakeOn(t, elsewhere, fleetRoute(elsewhere, assignB, false), nil); err != nil || rb.starts != 1 {
+		t.Fatalf("same name, another box: err %v starts %d; want started", err, rb.starts)
+	}
+	other := again
+	other.Host = "shop2.example.com"
+	other.DBPath = strings.Replace(again.DBPath, "shop.example.com", "shop2.example.com", 1)
+	if other.DBPath == again.DBPath {
+		t.Fatalf("the test's database path %s does not carry the host", again.DBPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(other.DBPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rb, err := wakeOn(t, b, other, nil); err != nil || rb.starts != 1 {
+		t.Fatalf("another name, same box: err %v starts %d; want started", err, rb.starts)
+	}
+}

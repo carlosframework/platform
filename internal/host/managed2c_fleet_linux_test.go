@@ -821,9 +821,15 @@ func (w *oneBoxWorld) setAccountLimit(n int) {
 }
 
 // removeBox is carlos fleets boxes remove shop label through the CLI door.
+// These boxes report no saved copies, so the door asks and the owner says
+// yes.
 func (w *oneBoxWorld) removeBox(label string) (int, string) {
 	w.t.Helper()
-	code, body := w.api("POST", "/api/cli/fleets/"+obAccount+"/shop/boxes/"+label+"/remove", "{}")
+	path := "/api/cli/fleets/" + obAccount + "/shop/boxes/" + label + "/remove"
+	code, body := w.api("POST", path, "{}")
+	if code == 409 && strings.Contains(string(body), `"no_saved_copy"`) {
+		code, body = w.api("POST", path, acceptedNoSavedCopy(w.t, body))
+	}
 	return code, string(body)
 }
 

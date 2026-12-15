@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,7 +78,7 @@ func labelBody(box string, dryRun bool) string {
 // labelPost asks the door about labelHost and decodes a 200's answer.
 func labelPost(t *testing.T, fx *consoleFixture, token, box string, dryRun bool) instanceLabelAnswer {
 	t.Helper()
-	code, _, raw := rawReq(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody(box, dryRun))
+	code, _, raw := rawAccept(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody(box, dryRun))
 	if code != http.StatusOK {
 		t.Fatalf("label = %d %s; want 200", code, raw)
 	}
@@ -205,7 +206,7 @@ func TestLabelDoorWrongAccountRecordIs404(t *testing.T) {
 	assertNotFound(t, "a host with no record in this account", want, code, h, raw)
 
 	editShop(t, fx, func(r *provision.Record) { r.Region = "fleet/away" })
-	code, h, raw = rawReq(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
+	code, h, raw = rawAccept(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
 	assertNotFound(t, "a record placed on another account's fleet", want, code, h, raw)
 	if r := shopRec(t, fx, labelHost); r.FleetBox != "" {
 		t.Fatalf("labelled %q", r.FleetBox)
@@ -233,7 +234,7 @@ func TestLabelDoorRetiredRecordIs404(t *testing.T) {
 	fx, token, reg, created := labelWorld(t, "code-ld-retired", "pi-1", "pi-2")
 	servingEvidence(t, fx, reg, created, "pi-1")
 	editShop(t, fx, func(r *provision.Record) { r.Retired = true })
-	code, h, raw := rawReq(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
+	code, h, raw := rawAccept(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
 	assertNotFound(t, "a retired record", canonicalNotFound(t), code, h, raw)
 }
 
@@ -543,7 +544,7 @@ func TestLabelDoorHostClaimConsole(t *testing.T) {
 	fx, token, reg, created := labelWorld(t, "code-ld-claim", "pi-1", "pi-2")
 	servingEvidence(t, fx, reg, created, "pi-1")
 	fx.srv.cfg.HostClaim = true
-	code, _, raw := rawReq(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
+	code, _, raw := rawAccept(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
 	if code != http.StatusConflict || errorOf(t, raw) != "tying instances to boxes is not available on this console" {
 		t.Fatalf("host-claim console = %d %s; want 409 with C33", code, raw)
 	}
@@ -583,7 +584,7 @@ func TestLabelDoorMarkSurvivesFailedWrite(t *testing.T) {
 	fx, token, reg, created := labelWorld(t, "code-ld-failwrite", "pi-1", "pi-2")
 	servingEvidence(t, fx, reg, created, "pi-1")
 	fx.srv.cfg.Releases = putFailStore{Store: fx.srv.cfg.Releases, key: provision.RecordKey(fx.sqid, "shop", labelHost)}
-	code, _, raw := rawReq(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
+	code, _, raw := rawAccept(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
 	want := fmt.Sprintf("the result is unknown: it may or may not be tied. to see which, run carlos instances label --app shop %s", labelHost)
 	if code != http.StatusBadGateway || errorOf(t, raw) != want {
 		t.Fatalf("a failed write = %d %s; want 502 with C38", code, raw)
@@ -598,10 +599,19 @@ func TestLabelDoorMarkSurvivesFailedWrite(t *testing.T) {
 }
 
 // labelPostAsync is labelPost for a goroutine: it reports instead of
-// failing the test.
+// failing the test, and accepts in its one request that labelHost has no
+// saved copy.
 func labelPostAsync(fx *consoleFixture, token, box string) (instanceLabelAnswer, error) {
 	var a instanceLabelAnswer
-	req, err := http.NewRequest(http.MethodPost, labelURL(fx, labelHost), strings.NewReader(labelBody(box, false)))
+	rec, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "shop", labelHost)
+	if err != nil {
+		return a, err
+	}
+	body, err := json.Marshal(map[string]any{"box": box, "accept_no_saved_copy": []unsavedInstance{{Host: rec.Host, App: rec.App, CreatedAt: rec.CreatedAt}}})
+	if err != nil {
+		return a, err
+	}
+	req, err := http.NewRequest(http.MethodPost, labelURL(fx, labelHost), bytes.NewReader(body))
 	if err != nil {
 		return a, err
 	}
@@ -727,7 +737,7 @@ func TestLabelDoorReadFailureIs503(t *testing.T) {
 	fx, token, reg, created := labelWorld(t, "code-ld-read-503", "pi-1", "pi-2")
 	servingEvidence(t, fx, reg, created, "pi-1")
 	fx.srv.cfg.Releases = &getFailStore{Store: fx.srv.cfg.Releases, key: provision.RecordKey(fx.sqid, "shop", labelHost), n: -1}
-	code, _, raw := rawReq(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
+	code, _, raw := rawAccept(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
 	if code != http.StatusServiceUnavailable || errorOf(t, raw) != "could not read the instance or its fleet, so it was not tied. try again" {
 		t.Fatalf("a failed read = %d %s; want 503 with C37", code, raw)
 	}
@@ -772,7 +782,7 @@ func TestLabelDoorDefiniteNonWritesAreChanged(t *testing.T) {
 		fx, token, reg, created := labelWorld(t, "code-ld-cas", "pi-1", "pi-2")
 		servingEvidence(t, fx, reg, created, "pi-1")
 		fx.srv.cfg.Releases = &landedConflictStore{Store: fx.srv.cfg.Releases, key: provision.RecordKey(fx.sqid, "shop", labelHost)}
-		code, _, raw := rawReq(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
+		code, _, raw := rawAccept(t, http.MethodPost, labelURL(fx, labelHost), token, labelBody("pi-1", false))
 		want := fmt.Sprintf("the result is unknown: it may or may not be tied. to see which, run carlos instances label --app shop %s", labelHost)
 		if code != http.StatusBadGateway || errorOf(t, raw) != want || strings.Contains(raw, `"applied":true`) {
 			t.Fatalf("an exhausted CAS = %d %s; want 502 with C38, not applied", code, raw)

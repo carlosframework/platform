@@ -74,6 +74,12 @@ type instanceLabelAnswer struct {
 	FloorBox     string `json:"floor_box,omitempty"`
 	FloorRelease string `json:"floor_release,omitempty"`
 	Floor        string `json:"floor,omitempty"`
+	// NoSavedCopy names the instance when it is eligible and has no known
+	// saved copy of its database (savedCopyGate, #1969): tied, it would not
+	// start again. SilentBoxes are the fleet's boxes that cannot say. A tie
+	// answers the same as a 409 until the request accepts it.
+	NoSavedCopy []unsavedInstance `json:"no_saved_copy,omitempty"`
+	SilentBoxes []string          `json:"silent_boxes,omitempty"`
 }
 
 // The door's why_not codes, each one copy key in the CLI (plan T5/T7).
@@ -172,8 +178,9 @@ func (s *Server) handleAPIInstanceLabel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Box    string `json:"box"`
-		DryRun bool   `json:"dry_run"`
+		Box    string          `json:"box"`
+		DryRun bool            `json:"dry_run"`
+		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -234,6 +241,20 @@ func (s *Server) handleAPIInstanceLabel(w http.ResponseWriter, r *http.Request) 
 	write := req.Box != "" && !req.DryRun
 	s.judgeLabel(ctx, reg, *rec, fleet, &ans)
 	ans.Eligible = ans.WhyNot == ""
+	if ans.Eligible {
+		err := s.savedCopyGate(ctx, fleet, "", []tiedMove{{*rec, ans.Box}}, req.Accept, time.Now())
+		if write && answerSavedCopyGate(w, err, msgLabelReadFailed) {
+			return
+		}
+		var named *noSavedCopyError
+		if errors.As(err, &named) {
+			ans.NoSavedCopy, ans.SilentBoxes = named.Instances, named.Boxes
+		} else if err != nil {
+			log.Printf("console: api instance label %s/%s/%s: saved copy: %v", acct.Sqid, app, host, err)
+			jsonError(w, http.StatusServiceUnavailable, msgLabelReadFailed)
+			return
+		}
+	}
 	if !ans.Eligible || !write {
 		writeJSON(w, http.StatusOK, ans)
 		return

@@ -527,7 +527,7 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/console.Server).offlineBegin":                   1,
 		"(*internal/console.Server).placementsBindings":             3,
 		"(*internal/console.Server).reconcileReplicaApp":            2,
-		"(*internal/console.Server).moveMaintenanceBack":            2, // none: maintenance (#1900) looks its moves up by key (byKey); never written
+		"(*internal/console.Server).maintenanceBackPlan":            2, // none: maintenance (#1900) looks its moves up by key (byKey); never written
 		"(*internal/console.Server).settleMaintenanceOwed":          2, // none: the same, for its owed copies
 		"(*internal/console.Server).requestInstall":                 1,
 		"(*internal/console.Server).restoreHint":                    1,

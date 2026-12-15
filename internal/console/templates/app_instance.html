@@ -5,6 +5,18 @@
 <p><a href="{{.InstanceListURL}}">Running</a></p>
 {{with .InstanceDetail}}
 <h2 class="instance-address">{{.Row.ShownHost}} <a class="instance-open" href="https://{{.Row.ShownHost}}" aria-label="{{$.InstanceCopy.Open}} {{.Row.ShownHost}}">{{icon "external-link"}}</a></h2>
+{{with .StartAdvice}}
+<section class="start-refusal" aria-labelledby="start-refusal-heading">
+  <h3 id="start-refusal-heading">{{.Heading}}</h3>
+  <p>{{.Why}}</p>
+  {{with .Choice}}<p>{{.}}</p>{{end}}
+  {{if .Steps}}<ol>{{range .Steps}}
+    <li>{{.Text}}<pre><code>{{range $i, $c := .Commands}}{{if $i}}
+{{end}}{{$c}}{{end}}</code></pre></li>{{end}}
+  </ol>{{end}}
+  {{with .Support}}<p>{{.}}</p>{{end}}
+</section>
+{{end}}
 <p><a href="{{$.Nav}}/apps/{{$.AppName}}/logs?host={{.Row.Host}}">Logs</a></p>
 {{if .Row.Restartable}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/instances/{{.Row.Host}}/restart">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">

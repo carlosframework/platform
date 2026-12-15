@@ -99,9 +99,12 @@ func (s *apiSession) addManagedFleetBoxes(ctx context.Context, a apiAcct, name, 
 }
 func (s *apiSession) postManagedFleet(ctx context.Context, a apiAcct, name, path string, in any) (out apiFleetShowReply, err error) {
 	for attempt := 0; attempt < 3; attempt++ {
-		code, body, e := s.postJSON(ctx, fleetPath(a, path), in)
+		code, body, e := s.postAsking(ctx, fleetPath(a, path), in, askGrowth)
 		if e == nil && code != http.StatusAccepted {
 			return out, apiErrorFromBody(code, body)
+		}
+		if e != nil && code == http.StatusConflict {
+			return out, e // postAsking's: not accepted
 		}
 		if e == nil {
 			e = json.Unmarshal(body, &out)
@@ -133,7 +136,7 @@ var errBoxRemoveUnreadable = errors.New("could not start the removal. try again"
 // remove door's outcome (started, already_removing or already_removed),
 // or the console's refusal as an error.
 func (s *apiSession) removeManagedBox(ctx context.Context, a apiAcct, fleet, label string) (string, error) {
-	code, body, err := s.postJSON(ctx, fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/remove"), struct{}{})
+	code, body, err := s.postAsking(ctx, fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/remove"), struct{}{}, askDestroy)
 	if err != nil {
 		return "", err
 	}
@@ -283,7 +286,7 @@ func (s *apiSession) runManagedFleet(ctx context.Context, a apiAcct, name, kind,
 		out, err = s.addManagedFleetBoxes(ctx, a, name, requestID, boxes)
 	}
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !errors.Is(err, errUnsavedDeclined) {
 			managedFollowInterrupted(w, name)
 		}
 		return err

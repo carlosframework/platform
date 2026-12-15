@@ -464,7 +464,7 @@ func TestManagedJoiningPlacement(t *testing.T) {
 		if state == "publishing" {
 			b = workerStep(t, s, now)
 		}
-		if _, err := s.drainBox(context.Background(), b.Fleet, b.Label); !errors.Is(err, errManagedJoiningDrain) {
+		if _, err := s.drainBox(context.Background(), b.Fleet, b.Label, nil); !errors.Is(err, errManagedJoiningDrain) {
 			t.Fatal("joining drain accepted", state, err)
 		}
 		if _, _, err := s.cfg.Releases.Get(context.Background(), managedReadyKey(b)); !errors.Is(err, os.ErrNotExist) {
@@ -476,7 +476,7 @@ func TestManagedJoiningPlacement(t *testing.T) {
 	raw, _ := s.managedReadyWire(b)
 	s.cfg.Releases.Put(context.Background(), managedReadyKey(b), raw, "")
 	b = workerAdvance(t, s, b, func(b *managedBox) { b.State = "ready" })
-	if _, err := s.drainBox(context.Background(), b.Fleet, b.Label); err != nil {
+	if _, err := s.drainBox(context.Background(), b.Fleet, b.Label, nil); err != nil {
 		t.Fatal("ready drain failed", err)
 	}
 	b = workerBox(t, s)

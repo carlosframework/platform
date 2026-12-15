@@ -51,6 +51,13 @@ type HeldWake struct {
 	Staged *release.StagedIdentity
 }
 
+// OnAnother reports whether root keeps the instance on a build other than
+// build, also one that failed, or cannot say which one. A refused start's
+// rescue may not start build then (#1969).
+func (h HeldWake) OnAnother(build string) bool {
+	return h.Held && (h.Unread || h.Unknown || h.Failed || h.Target != build)
+}
+
 // heldPoll is how often a held wake re-reads the live link while it waits
 // for root to install its target. A var so tests can shrink it.
 var heldPoll = 250 * time.Millisecond
@@ -260,5 +267,5 @@ func heldIdentityOK(target string, id release.StagedIdentity, plan WakePlan, rt 
 	if target == "" || id.Version == target {
 		return true
 	}
-	return plan.planned() && !plan.FirstWake && id.Version != "" && id.Version == rt.GoodVersion
+	return plan.planned() && !plan.rescued && !plan.FirstWake && id.Version != "" && id.Version == rt.GoodVersion
 }

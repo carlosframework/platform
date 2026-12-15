@@ -220,6 +220,15 @@ type Probes struct {
 	// how many are refused in all when the guard capped the list.
 	ConfigRefusals      []ConfigRefusal
 	ConfigRefusalsTotal int
+	// StartRefusals is the tied instances this box refuses to start because
+	// there is no database to start them from (#1969), capped, with how many
+	// there are in all. SavedCopies is the instances of its fleet it has
+	// seen a saved copy of, and ReplicaStore the id of the storage it looked
+	// in. Private Metrics only: they name hosts.
+	StartRefusals      []StartRefusal
+	StartRefusalsTotal int
+	SavedCopies        map[string]SavedCopy
+	ReplicaStore       string
 	// ReleaseRefusals is the builds this box rolled back and is now refusing
 	// to re-adopt (D1); nil when there are none. Private Metrics only.
 	ReleaseRefusals []ReleaseRefusal
@@ -463,6 +472,34 @@ type ConfigRefusal struct {
 	Since  time.Time `json:"since"`
 	Last   time.Time `json:"last"`
 	Count  int       `json:"count"`
+}
+
+// StartRefusal is one instance tied to this box that it refuses to start,
+// because the instance was tied or moved and there is no database to start
+// it from (#1969). Reason is a closed word: no_saved_copy, set_aside or
+// unusable_copy. CreatedAt and Assignment are the instance record's own
+// created_at and fleet_box_at: a reader whose record says otherwise drops
+// the report, since it is about an earlier instance or an earlier tie.
+//
+// PRIVATE, like everything under Box.Metrics: the host is a real route name.
+type StartRefusal struct {
+	Host       string    `json:"host"`
+	Account    string    `json:"account"`
+	App        string    `json:"app"`
+	CreatedAt  time.Time `json:"created_at"`
+	Assignment string    `json:"assignment"`
+	Reason     string    `json:"reason"`
+	Since      time.Time `json:"since"`
+	Last       time.Time `json:"last"`
+}
+
+// SavedCopy says a box saw a saved copy (a replica) of an instance whose
+// record was created at CreatedAt, and when it last looked. It says one
+// exists, not that it is current or can be restored. A host with no entry
+// is not known to have one.
+type SavedCopy struct {
+	CreatedAt time.Time `json:"created_at"`
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 // ConsoleFleet is the hub console spec §8's heartbeat block: root's
@@ -968,6 +1005,14 @@ type BoxMetrics struct {
 	// ConfigRefusalsTotal is the count of refused hosts when ConfigRefusals
 	// was capped, so a long list reads as long. Omitted when zero.
 	ConfigRefusalsTotal int `json:"config_refusals_total,omitempty"`
+	// StartRefusals, StartRefusalsTotal, SavedCopies and ReplicaStore are
+	// Probes' fields carried through (#1969). Hostname-bearing, so private
+	// like ConfigRefusals. Each omitted when empty; an absent SavedCopies
+	// entry always reads as "not known to have one".
+	StartRefusals      []StartRefusal       `json:"start_refusals,omitempty"`
+	StartRefusalsTotal int                  `json:"start_refusals_total,omitempty"`
+	SavedCopies        map[string]SavedCopy `json:"saved_copies,omitempty"`
+	ReplicaStore       string               `json:"replica_store,omitempty"`
 	// ReleaseRefusals is the builds this box rolled back because their unit
 	// did not come up (D1), one per host. Hostname-bearing, so private like
 	// ConfigRefusals. Omitted when empty.
@@ -1491,10 +1536,12 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil ||
 		p.MailerArmed || p.PusherArmed || p.OfflineMove != nil || p.NamedUnits != nil || p.SeedsFloor != nil || p.ConsoleFleet != nil || p.DemoDisk != nil
 	// The copy sample attaches the block on its own (a complete, empty
-	// table is something to say), but heartbeat tiers that drop it must
-	// fall back to today's shape, so whether the legacy rule held is kept.
+	// table is something to say), and so do the saved copy reports, but
+	// heartbeat tiers that drop them must fall back to today's shape, so
+	// whether the legacy rule held is kept.
 	sampled := p.ReplicaCopiesSampledAt != nil || p.ReplicaCopiesComplete
-	if legacyKnown || sampled {
+	savedReports := len(p.StartRefusals) > 0 || len(p.SavedCopies) > 0 || p.ReplicaStore != ""
+	if legacyKnown || sampled || savedReports {
 		var capabilities []string
 		if p.DemoClaimSeedReady {
 			capabilities = append(capabilities, seeds.DemoClaimCapability)
@@ -1547,6 +1594,10 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			// A fresh copy: the guard's own slice is its to mutate.
 			ConfigRefusals:      append([]ConfigRefusal(nil), p.ConfigRefusals...),
 			ConfigRefusalsTotal: p.ConfigRefusalsTotal,
+			StartRefusals:       p.StartRefusals,
+			StartRefusalsTotal:  p.StartRefusalsTotal,
+			SavedCopies:         p.SavedCopies,
+			ReplicaStore:        p.ReplicaStore,
 			ReleaseRefusals:     append([]ReleaseRefusal(nil), p.ReleaseRefusals...),
 			ProofWaits:          append([]ProofWait(nil), p.ProofWaits...),
 			Rollout:             p.Rollout,
@@ -1577,29 +1628,44 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 const AdditiveHeartbeatLimit = 768 << 10
 
 // heartbeatTiers is what WriteBox tries, in order: the whole box; the box
-// without the copy sample but marked as having dropped it; today's
-// heartbeat. Slice 1b inserts its tier first.
+// without the copy sample but marked as having dropped it; that box without
+// its saved copies, which the console then takes as not known; today's
+// heartbeat, with no saved copy report at all. Slice 1b inserts its tier
+// first.
 func heartbeatTiers(b Box) []Box {
 	marked := stripCopyFields(b)
 	if marked.Metrics != nil {
 		marked.Metrics.CopyFieldsDropped = true
 	}
-	return []Box{b, marked, b.withoutCopyFields()}
+	unsaved := marked
+	if unsaved.Metrics != nil {
+		m := *unsaved.Metrics
+		m.SavedCopies = nil
+		unsaved.Metrics = &m
+	}
+	return []Box{b, marked, unsaved, b.withoutCopyFields()}
 }
 
-// withoutCopyFields is b as a writer before the copy sample would have
-// built it: a deep copy with the sample time, completeness, drop marker and
-// every copy's not-running fields cleared, and no Metrics block at all when
-// the sample was the block's only reason to exist. b is never altered.
+// withoutCopyFields is b as a writer before the copy sample and the saved
+// copy reports would have built it: a deep copy with the sample time,
+// completeness, drop marker, every copy's not-running fields and the
+// reports cleared, and no Metrics block at all when those were the block's
+// only reason to exist. b is never altered.
 func (b Box) withoutCopyFields() Box {
 	out := stripCopyFields(b)
-	if out.Metrics != nil && out.Metrics.sampleOnly {
-		out.Metrics = nil
+	if out.Metrics == nil {
+		return out
 	}
+	if out.Metrics.sampleOnly {
+		out.Metrics = nil
+		return out
+	}
+	m := out.Metrics // stripCopyFields' own
+	m.StartRefusals, m.StartRefusalsTotal, m.SavedCopies, m.ReplicaStore = nil, 0, nil, ""
 	return out
 }
 
-// stripCopyFields is withoutCopyFields keeping the Metrics block: a new
+// stripCopyFields clears the copy sample and keeps the Metrics block: a new
 // BoxMetrics, a new copies map and new copy slices, so b is never altered.
 func stripCopyFields(b Box) Box {
 	if b.Metrics == nil {
