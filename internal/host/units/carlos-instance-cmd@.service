@@ -7,10 +7,17 @@
 # /cmd/<host>; the agent, not this file, enforces the run's own timeout.
 [Unit]
 Description=carlos exec-backed instance %I (cmd)
-# Stop-only coupling, as for the seed: when the edge stops, the command
-# stops, and only the agent starts one. A run picked before an agent
-# restart is never run again (run spec §5.2).
+# When the edge stops, the command stops, and only the agent starts
+# one. A run picked before an agent restart is never run again (run
+# spec §5.2).
 BindsTo=carlos-edge.service
+# BindsTo= stops this unit with the edge, and carries a restart of the
+# edge here as a stop and then a start. That start is skipped (#1981):
+# the unit starts only when instance-control marked it, and the edge
+# clears the marks as it starts (instancectl/startmarks.go). No marks
+# directory, no check.
+ConditionPathExists=|/run/carlos-control/started/%n
+ConditionPathExists=|!/run/carlos-control/started
 Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 # Stops only after the ingress drain's stop has finished (W6 spec §5.2).

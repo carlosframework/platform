@@ -58,6 +58,7 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 		platform: "linux-arm64",
 	}
 	f.a.ops = sysOps{
+		clearStartMarks: func() error { f.calls = append(f.calls, "clear start marks"); return nil },
 		systemctl: func(args ...string) (string, error) {
 			f.calls = append(f.calls, "systemctl "+strings.Join(args, " "))
 			switch {
@@ -499,10 +500,14 @@ func TestApplyInstallsGatesArmsAndRecords(t *testing.T) {
 	joined := strings.Join(f.calls, "\n")
 	order := []string{
 		"systemctl stop carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-adopt.service carlos-config-sync.service carlos-stage.service carlos-restart.service",
+		// #1981: before the new units; the new control service, which
+		// creates the directory again, restarts before the edge.
+		"clear start marks",
 		"systemctl disable --now carlos-old-only.timer",
 		"run systemd-sysusers",
 		"run systemd-tmpfiles --create",
 		"systemctl daemon-reload",
+		"systemctl restart carlos-instance-control.service",
 		"systemctl reset-failed carlos-edge",
 		"systemctl restart carlos-edge",
 		"systemctl is-active carlos-edge",

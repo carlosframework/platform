@@ -84,6 +84,13 @@ func TestGVisorProbeReportNonce(t *testing.T) {
 const gvisorRunSkeleton = `[Unit]
 Description=carlos gVisor demo instance %I
 BindsTo=carlos-edge.service
+# BindsTo= stops this unit with the edge, and carries a restart of the
+# edge here as a stop and then a start. That start is skipped (#1981):
+# the unit starts only when instance-control marked it, and the edge
+# clears the marks as it starts (instancectl/startmarks.go). No marks
+# directory, no check.
+ConditionPathExists=|/run/carlos-control/started/%n
+ConditionPathExists=|!/run/carlos-control/started
 Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 Before=carlos-edge-drain.service

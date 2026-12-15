@@ -102,6 +102,9 @@ func unitNameReason(unit string) string {
 	if strings.Contains(unit, "@") {
 		return fmt.Sprintf("%s is a template or instance name; its drop-in directory would apply to every instance of the template", unit)
 	}
+	if registry.ReservedUnitName(unit) {
+		return fmt.Sprintf("%s: %v", unit, registry.ErrReservedUnit)
+	}
 	if strings.HasSuffix(strings.TrimSuffix(unit, ".service"), "-") {
 		return fmt.Sprintf("%s is a prefix name; systemd applies its drop-in directory to every unit sharing the prefix", unit)
 	}

@@ -345,8 +345,8 @@ func runAdd(args []string) {
 	// --backing is: registry.SetUnit would refuse it too, but a route created
 	// with a typo'd unit is a route whose adoption silently restarts nothing
 	// — the failure this column exists to end.
-	if !registry.ValidUnitName(*unit) {
-		log.Fatalf("add %s: unit %q: want a systemd service unit name (e.g. console.service)", host, *unit)
+	if why := routeUnitRefusal(*unit, ""); why != "" {
+		log.Fatalf("add %s: unit %q: %s", host, *unit, why)
 	}
 	// The same combination `carlos route --unit` refuses (unitRail), refused at
 	// the OTHER door onto these two columns — and this is the door that could
@@ -976,8 +976,8 @@ func runRoute(args []string) {
 		if *unit == "" {
 			log.Fatal(`route: --unit "" is refused — use "--unit -" to clear the stamp, or name the unit that owns this route's process (e.g. --unit console.service)`)
 		}
-		if !registry.ValidUnitName(*unit) {
-			log.Fatalf("route: unit %q: want a systemd service unit name (e.g. console.service), or \"-\" to clear the stamp", *unit)
+		if why := routeUnitRefusal(*unit, `, or "-" to clear the stamp`); why != "" {
+			log.Fatalf("route: unit %q: %s", *unit, why)
 		}
 	}
 	// --replication's value is checked at the flag, before the registry is

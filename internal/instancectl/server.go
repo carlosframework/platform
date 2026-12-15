@@ -324,6 +324,11 @@ type Server struct {
 
 	// imageDigests caches validateStagedImage's hashes by file identity.
 	imageDigests imageDigests
+
+	// StartMarks is the start marks directory (StartMarksDir; startmarks.go,
+	// #1981): every start verb marks the instance units it names there
+	// first. Empty marks nothing.
+	StartMarks string
 }
 
 const (
@@ -425,9 +430,10 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		Build:             version.Build,
 		ExeCurrent:        installedBinaryCurrent,
 		Egress:            egress,
+		StartMarks:        StartMarksDir,
 	}
 	// #990: every start this service asks for checks the edge fence first
-	// (guardStarts, edgefence.go).
+	// (guardStarts, edgefence.go); #1981: and marks its instance units.
 	s.Systemctl = s.guardStarts(s.Systemctl)
 	// Root's hold authority on a managed box (2c-lite, rule 21), claims on
 	// or off like admission; on a BYO box RootHold answers not held.
@@ -448,6 +454,11 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		if err != nil {
 			log.Fatalf("instance-control: %v", err)
 		}
+	}
+	// #1981: before the first request, so a start of the edge from now on
+	// leaves bound units down until this service starts them.
+	if err := EnsureStartMarks(s.StartMarks); err != nil {
+		log.Printf("instance-control: %v (an edge restart brings every instance back, for the agent to stop)", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -213,6 +213,12 @@ func (s *Server) removeGenFiles(unit string, sandbox ...gvisorRemoval) (removed 
 		took, err := removeTree(filepath.Join(s.DropInDir, unit+".d"))
 		removed, errs = removed || took, append(errs, err)
 	}
+	if s.StartMarks != "" {
+		// Its start mark (#1981): generation numbers are never reused.
+		// Not counted in removed, which asks for a daemon-reload.
+		_, err := removeEntry(filepath.Join(s.StartMarks, unit))
+		errs = append(errs, err)
+	}
 	iid, ok := Unescape(esc)
 	if !ok || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
 		return removed, errors.Join(errs...)
@@ -246,6 +252,12 @@ func (s *Server) removeRootfsGenFiles(unit string) (removed bool, err error) {
 	if s.DropInDir != "" {
 		took, err := removeTree(filepath.Join(s.DropInDir, unit+".d"))
 		removed, errs = removed || took, append(errs, err)
+	}
+	if s.StartMarks != "" {
+		// Its start mark (#1981): generation numbers are never reused.
+		// Not counted in removed, which asks for a daemon-reload.
+		_, err := removeEntry(filepath.Join(s.StartMarks, unit))
+		errs = append(errs, err)
 	}
 	iid, ok := Unescape(esc)
 	if !ok || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {

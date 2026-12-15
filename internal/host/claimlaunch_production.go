@@ -91,10 +91,9 @@ func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Act
 		return ClaimRootWithLaunch{}, ErrClaimStopUnavailable
 	}
 	units := instancectl.ClaimUnits{
-		Systemctl: func(ctx context.Context, args ...string) (string, error) {
-			out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(ctx)
-			return string(out), err
-		},
+		// An ordinary claim launch starts carlos-instance@, which is
+		// gated on its start mark (#1981): marked like control's own.
+		Systemctl:  instancectl.MarkingSystemctl(claimUnitsStartMarks, claimUnitsSystemctl),
 		CgroupRoot: "/sys/fs/cgroup",
 		UnitRoot:   "/run/systemd/system", DataRoot: roots["data"],
 		ExeRoot: filepath.Join(controlsock.Dir, "exe"),
@@ -114,6 +113,16 @@ func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Act
 	}
 	return ClaimRootWithLaunch{Root: root, Launch: launch}, nil
 }
+
+// claimUnitsStartMarks and claimUnitsSystemctl are the claim launch's start marks
+// directory and systemctl; tests replace them.
+var (
+	claimUnitsStartMarks = instancectl.StartMarksDir
+	claimUnitsSystemctl  = func(ctx context.Context, args ...string) (string, error) {
+		out, err := systemd.Command(systemd.Systemctl, args...).CombinedOutput(ctx)
+		return string(out), err
+	}
+)
 
 // claimLaunchEnv is the process environment; tests replace it.
 var claimLaunchEnv = os.Getenv

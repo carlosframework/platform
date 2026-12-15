@@ -585,6 +585,18 @@ func ValidUnitName(name string) bool {
 	return name == "" || unitNameRe.MatchString(name)
 }
 
+// ErrReservedUnit refuses a route unit named like an instance template.
+var ErrReservedUnit = errors.New("carlos-instance units are started only by instance control")
+
+// ReservedUnitName reports whether name is in the instance templates'
+// namespace (carlos-instance*). Those units start only when instance
+// control has marked them (#1981, internal/instancectl/startmarks.go): one
+// started by a route's restart would be skipped by systemd while systemctl
+// reports success. So no route may name one: SetUnit and the CLI doors
+// refuse it, and the host's named-unit restarts refuse a row that already
+// holds one.
+func ReservedUnitName(name string) bool { return strings.HasPrefix(name, "carlos-instance") }
+
 // The replication ladder — the vocabulary of the routes.replication column,
 // and the ONE place it is written down. internal/activator maps these to
 // litestream sync intervals; `carlos route --replication` is the door that
@@ -2448,6 +2460,9 @@ func (r *Registry) SetUnit(host, unit string) error {
 
 	if !ValidUnitName(unit) {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service) or \"\" to clear", unit)
+	}
+	if ReservedUnitName(unit) {
+		return fmt.Errorf("unit %q: %w", unit, ErrReservedUnit)
 	}
 	res, err := r.sql.Exec(`UPDATE routes SET unit = ? WHERE host = ? AND kind <> 'forward'`, unit, host)
 	if err != nil {

@@ -215,6 +215,10 @@ func (s *Server) guardStarts(raw func(context.Context, ...string) (string, error
 				return "", err
 			}
 		}
+		// #1981: a bound instance unit starts only when marked (startmarks.go).
+		if err := markStarts(s.StartMarks, args); err != nil {
+			return "", err
+		}
 		return raw(ctx, args...)
 	}
 }
@@ -225,6 +229,11 @@ func (s *Server) guardStarts(raw func(context.Context, ...string) (string, error
 func (s *Server) bindEgressFence() {
 	if s.Egress == nil {
 		return
+	}
+	// Its try-restarts start units too, so they are marked like any other
+	// start (#1981, startmarks.go).
+	if raw := s.Egress.Systemctl; raw != nil {
+		s.Egress.Systemctl = MarkingSystemctl(s.StartMarks, raw)
 	}
 	previous := s.Egress.RestartAllowed
 	s.Egress.RestartAllowed = func(ctx context.Context) error {

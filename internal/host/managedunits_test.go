@@ -138,14 +138,26 @@ func (u unitTree) list(t *testing.T, unit, section, key string) []string {
 // paths read under the tree's root.
 func (u unitTree) conditionMet(t *testing.T, unit string) bool {
 	t.Helper()
+	// systemd's rule: every plain condition must hold, and if any are
+	// triggering ("|" first), at least one of those must (#1981's start
+	// marks are a triggering pair).
+	triggering, anyTriggered := false, false
 	for _, p := range u.list(t, unit, "[Unit]", "ConditionPathExists") {
+		trig := strings.HasPrefix(p, "|")
+		p = strings.TrimPrefix(p, "|")
 		neg := strings.HasPrefix(p, "!")
 		_, err := os.Stat(filepath.Join(u.root, strings.TrimPrefix(p, "!")))
-		if (err == nil) == neg {
+		met := (err == nil) != neg
+		if trig {
+			triggering = true
+			anyTriggered = anyTriggered || met
+			continue
+		}
+		if !met {
 			return false
 		}
 	}
-	return true
+	return !triggering || anyTriggered
 }
 
 // admissionLast reports whether conds, a unit's effective

@@ -277,7 +277,7 @@ func TestStartActivatorRecoversAfterTheSweepAndBeforeStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var events []string
 			var gotSwept bool
-			startActivator(context.Background(),
+			startActivator(t.Context(),
 				func(context.Context) error { events = append(events, "sweep"); return tc.sweepErr },
 				func(_ context.Context, swept bool) { events = append(events, "recover"); gotSwept = swept },
 				func() { events = append(events, "start") })
@@ -340,6 +340,55 @@ func TestStartupSweepRetriesARefusalBeforeAnyWake(t *testing.T) {
 	}
 }
 
+// #1981: an agent that serves unswept keeps saying so, as startActivator
+// wires it: a sweep that failed starts the reminder; a sweep that worked,
+// and a box with no control socket (a flat box, which never sweeps), do
+// not.
+func TestStartActivatorRemindsOnlyWhenUnswept(t *testing.T) {
+	fastSweepRetries(t)
+	every, logf := unsweptEvery, unsweptLogf
+	t.Cleanup(func() { unsweptEvery, unsweptLogf = every, logf })
+	unsweptEvery = 5 * time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		sweepErr error
+		reminds  bool
+	}{
+		{"sweep failed", errors.New("deadline exceeded"), true},
+		{"sweep ok", nil, false},
+		{"no socket", fmt.Errorf("instance control socket /run/x.sock: %w", os.ErrNotExist), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := make(chan string, 64)
+			unsweptLogf = func(f string, a ...any) {
+				select {
+				case lines <- fmt.Sprintf(f, a...):
+				default:
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			startActivator(ctx,
+				func(context.Context) error { return tc.sweepErr },
+				func(context.Context, bool) {},
+				func() {})
+			select {
+			case l := <-lines:
+				if !tc.reminds {
+					t.Fatalf("reminded: %q", l)
+				}
+				if !strings.Contains(l, "UNSWEPT") {
+					t.Fatalf("line %q", l)
+				}
+			case <-time.After(200 * time.Millisecond):
+				if tc.reminds {
+					t.Fatal("no reminder from an unswept agent")
+				}
+			}
+		})
+	}
+}
+
 // The retries stop at the window: a sweep that hangs to its own deadline
 // is not tried again, so the box never waits minutes before it serves.
 func TestStartupSweepRetriesStopAtTheWindow(t *testing.T) {
@@ -347,7 +396,7 @@ func TestStartupSweepRetriesStopAtTheWindow(t *testing.T) {
 	startupSweepWindow = 0
 	sweeps := 0
 	var gotSwept = true
-	startActivator(context.Background(),
+	startActivator(t.Context(),
 		func(context.Context) error { sweeps++; return errors.New("refused") },
 		func(_ context.Context, swept bool) { gotSwept = swept },
 		func() {})
@@ -1187,5 +1236,34 @@ func TestFlatLayoutChosen(t *testing.T) {
 		if got := flatLayoutChosen(); got != tc.want {
 			t.Errorf("seen %q env %q: flatLayoutChosen = %v, want %v", tc.seen, tc.env, got, tc.want)
 		}
+	}
+}
+
+// #1981: an agent that gave up its startup sweep says so again on every
+// tick for as long as it runs, not once at the give-up, and stops when its
+// context ends.
+func TestUnsweptAgentKeepsSayingSo(t *testing.T) {
+	lines := make(chan string, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		remindUnswept(ctx, errors.New("sweep: deadline exceeded"), time.Now(), 5*time.Millisecond, func(f string, a ...any) { lines <- fmt.Sprintf(f, a...) })
+	}()
+	for range 2 {
+		select {
+		case l := <-lines:
+			if !strings.Contains(l, "UNSWEPT") || !strings.Contains(l, "deadline exceeded") || !strings.Contains(l, "until the agent restarts") {
+				t.Fatalf("line %q", l)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no repeat")
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop with its context")
 	}
 }

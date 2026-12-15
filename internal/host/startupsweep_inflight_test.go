@@ -97,7 +97,7 @@ func TestStartupWaitsForAStartRootIsStillServing(t *testing.T) {
 			tries := 0
 			var recovered []bool
 			startedActivator := false
-			startActivator(context.Background(),
+			startActivator(t.Context(),
 				func(ctx context.Context) error {
 					tries++
 					if tc.settleAt != 0 && tries == tc.settleAt {

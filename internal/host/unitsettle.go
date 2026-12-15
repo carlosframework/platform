@@ -105,6 +105,11 @@ func (systemdUnits) StartTime(pid int) (string, error) {
 }
 
 func systemctlVerb(verb, unit string) error {
+	if verb != "reset-failed" {
+		if err := refuseReservedUnit(unit); err != nil {
+			return err
+		}
+	}
 	// Background: systemctlVerb takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
 	out, err := systemd.Command(systemd.Systemctl, verb, unit).CombinedOutput(context.Background())
 	if err != nil {

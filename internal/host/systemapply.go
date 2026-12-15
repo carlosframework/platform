@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
@@ -114,6 +115,9 @@ type sysOps struct {
 	probeEdge           func() error
 	edgeStartedThisBoot func() bool
 	logf                func(format string, args ...any)
+	// clearStartMarks removes instance-control's start marks directory
+	// (#1981) before units are installed; nil in tests.
+	clearStartMarks func() error
 }
 
 // RunSystemApply is `carlos system apply [-recover]`: the root oneshot
@@ -209,6 +213,7 @@ func openSystemRegistry(dataDir string) (*registry.Registry, error) {
 // productionSysOps is the real box behind the seam.
 func productionSysOps() sysOps {
 	return sysOps{
+		clearStartMarks: func() error { return os.RemoveAll(instancectl.StartMarksDir) },
 		systemctl: func(args ...string) (string, error) {
 			// Background: the sysOps seam takes no context. A query is bounded
 			// by QueryTimeout; a mutation (the edge restart above all) has no
@@ -1613,6 +1618,31 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 		remove = groupManualUnits(remove)
 		if err := preserveGroupUnits(a.etcDir); err != nil {
 			return err
+		}
+	}
+	// #1981: no start marks directory until the control service this
+	// apply restarts creates it. A control service of another release,
+	// still running while these units are installed, may write no marks,
+	// so it must not meet a directory left from earlier (a downgrade and
+	// an upgrade within one boot): with none, every start goes ahead. The
+	// new service creates it as it starts, before the edge restart that
+	// follows has drained and started again, which is when the bound
+	// units' checks are read. A failure here leaves that window, logged.
+	//
+	// Accepted (Paul, 2026-12-15, #1981 round 2): an installer of a release
+	// before this one has no such clear. On a box's first upgrade to it,
+	// if the health gate fails and that installer rolls back, the
+	// directory stays; a second upgrade in the same boot, again by the
+	// older installer, then installs these templates while the older
+	// control service, which marks nothing, still serves. A start it runs
+	// in those seconds is skipped. That window always ends in the edge
+	// restart that follows, which stops every instance and restarts the
+	// agent that asked, so the outcome is today's: the new agent starts
+	// what it needs through the new control service. A reboot or any apply
+	// by this release clears it.
+	if a.ops.clearStartMarks != nil {
+		if err := a.ops.clearStartMarks(); err != nil {
+			a.ops.logf("system apply: start marks: %v", err)
 		}
 	}
 	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(a.etcDir, "carlos", "host.env"))

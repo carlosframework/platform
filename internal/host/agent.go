@@ -5235,11 +5235,28 @@ func systemctlTryRestart(host string) {
 // ValidUnitName), where a typo can still be reported to the person who typed
 // it.
 func systemctlTryRestartUnit(unit string) error {
+	if err := refuseReservedUnit(unit); err != nil {
+		return err
+	}
 	// Background: systemctlTryRestartUnit takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
 	out, err := systemd.Command(systemd.Systemctl, "try-restart", unit).CombinedOutput(context.Background())
 	if err != nil {
 		log.Printf("adopt: try-restart %s: %v: %s", unit, err, strings.TrimSpace(string(out)))
 		return fmt.Errorf("try-restart %s: %w: %s", unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// refuseReservedUnit refuses a route unit in the instance templates'
+// namespace (registry.ReservedUnitName, #1981), before systemctl is asked:
+// every named-unit start and restart of a route reaches systemctl through
+// systemctlTryRestartUnit, systemctlStartUnit, systemctlVerb or (config
+// delivery's) systemctlRestartUnit, so a row written before the doors
+// refused such a name is refused here.
+func refuseReservedUnit(unit string) error {
+	if registry.ReservedUnitName(unit) {
+		log.Printf("adopt: %s: %v; not restarted", unit, registry.ErrReservedUnit)
+		return fmt.Errorf("%s: %w", unit, registry.ErrReservedUnit)
 	}
 	return nil
 }
@@ -5358,6 +5375,9 @@ func agentRollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir str
 // name an operator would grep for. Same no-shell shape too: the unit reaches
 // systemctl as ONE argv element.
 func systemctlStartUnit(unit string) error {
+	if err := refuseReservedUnit(unit); err != nil {
+		return err
+	}
 	// Background: systemctlStartUnit takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
 	out, err := systemd.Command(systemd.Systemctl, "start", unit).CombinedOutput(context.Background())
 	if err != nil {

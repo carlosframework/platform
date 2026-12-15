@@ -434,6 +434,34 @@ retry:
 	}
 	recoverLayout(ctx, err == nil)
 	start()
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		go remindUnswept(ctx, err, time.Now(), unsweptEvery, unsweptLogf)
+	}
+}
+
+// unsweptEvery is how often an agent that gave up its startup sweep says
+// so again (#1981): one line at the give-up scrolls away while rootfs
+// instances, seeds and same-box recovery stay off for as long as this
+// agent runs. The status snapshot carries it too (rootfs_blocked
+// startup-sweep).
+var unsweptEvery = time.Minute
+
+// unsweptLogf is where those lines go; tests replace it.
+var unsweptLogf = log.Printf
+
+// remindUnswept logs, every every, that this agent serves unswept, until
+// ctx ends.
+func remindUnswept(ctx context.Context, err error, since time.Time, every time.Duration, logf func(string, ...any)) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			logf("agent: UNSWEPT for %s (startup sweep: %v): rootfs instances, seeds and same-box recovery stay off until the agent restarts and sweeps clean", now.Sub(since).Round(time.Second), err)
+		}
+	}
 }
 
 // rootfsSweptMarker is the activator's MarkRootfsSwept.

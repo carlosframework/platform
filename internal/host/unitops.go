@@ -373,6 +373,9 @@ func daemonReload() error {
 // unit owes a restart even when a previous one left it inactive (spec
 // §3.2 step 4). Logs and returns like systemctlTryRestartUnit.
 func systemctlRestartUnit(unit string) error {
+	if err := refuseReservedUnit(unit); err != nil {
+		return err
+	}
 	// Background: systemctlRestartUnit takes no context; a mutation has no deadline of its own (internal/systemd), as with exec.Command.
 	out, err := systemd.Command(systemd.Systemctl, "restart", unit).CombinedOutput(context.Background())
 	if err != nil {

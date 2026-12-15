@@ -8,9 +8,15 @@
 # POST /tty; the agent, not this file, enforces the session's own limits.
 [Unit]
 Description=carlos rootfs instance %I (tty)
-# Stop-only coupling, as for the cmd: when the edge stops, the session
-# stops, and only the agent starts one.
+# When the edge stops, the session stops, and only the agent starts one.
 BindsTo=carlos-edge.service
+# BindsTo= stops this unit with the edge, and carries a restart of the
+# edge here as a stop and then a start. That start is skipped (#1981):
+# the unit starts only when instance-control marked it, and the edge
+# clears the marks as it starts (instancectl/startmarks.go). No marks
+# directory, no check.
+ConditionPathExists=|/run/carlos-control/started/%n
+ConditionPathExists=|!/run/carlos-control/started
 Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 # Stops only after the ingress drain's stop has finished (W6 spec §5.2).

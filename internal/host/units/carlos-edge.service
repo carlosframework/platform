@@ -26,6 +26,13 @@ Upholds=carlos-edge-drain.service
 # Optional host-wide config (0600, root-owned): CARLOS_HIBERNATE_*,
 # CARLOS_DEPLOYMENT_BUCKET/_DIR, CARLOS_RELEASE_PUBKEY, CARLOS_RESERVED_SLUGS...
 EnvironmentFile=-/etc/carlos/host.env
+# #1981: before anything bound to the edge can start, forget which
+# instance units the control service asked for, so none comes back with
+# a restart of the edge (instancectl/startmarks.go). Root ("+"): the marks
+# are root's. It never creates the directory, which is the control
+# service's switch. "-": a failure, or no directory, leaves the old
+# behaviour, where they come back and the agent's startup sweep stops them.
+ExecStartPre=-+/usr/bin/find /run/carlos-control/started -mindepth 1 -maxdepth 1 -delete
 ExecStart=/opt/carlos/carlos agent
 # `carlos add` writes are picked up by the registry fingerprint watcher within
 # seconds; SIGHUP is the operator's explicit "reload now".
