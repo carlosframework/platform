@@ -33,6 +33,36 @@ func (e *Edge) beginShutdown() {
 		e.shutdownStarted(time.Now())
 	}
 	e.closeTenantAdmission()
+	// Last: the local holds end only once every refusal above is in
+	// place (the tunnel drain among the shutdownStarted hooks), so a held
+	// fleet request is refused for the hub to resend, not answered (#1388).
+	e.handoffMu.Lock()
+	if !e.holdsReleased {
+		e.holdsReleased = true
+		if p := e.holdsStop.Load(); p != nil {
+			close(*p)
+		}
+	}
+	e.handoffMu.Unlock()
+}
+
+// holdsDone is closed at the end of beginShutdown: the local dial holds
+// (retryLocalDial, dialGenUntil, waitServingGen) end on it (#1388).
+func (e *Edge) holdsDone() <-chan struct{} {
+	if p := e.holdsStop.Load(); p != nil {
+		return *p
+	}
+	e.handoffMu.Lock()
+	defer e.handoffMu.Unlock()
+	if p := e.holdsStop.Load(); p != nil {
+		return *p
+	}
+	ch := make(chan struct{})
+	if e.holdsReleased {
+		close(ch)
+	}
+	e.holdsStop.Store(&ch)
+	return ch
 }
 
 // shutdownBegun is closed once the graceful shutdown has begun

@@ -410,6 +410,14 @@ type Edge struct {
 	// stopped is closed when stopping is set (shutdownBegun), made on
 	// first ask. Under handoffMu.
 	stopped chan struct{}
+	// holdsStop is closed, and holdsReleased set, at the end of
+	// beginShutdown (holdsDone): the local holds' signal, after every
+	// shutdown refusal is in place. holdsReleased is under handoffMu.
+	holdsStop     atomic.Pointer[chan struct{}]
+	holdsReleased bool
+	// holdWaiting, when set (tests), is called once per request when one
+	// of its local holds first waits.
+	holdWaiting func()
 	// gzipOn is the CARLOS_EDGE_GZIP kill switch, read once in New. When
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
@@ -993,6 +1001,25 @@ func defaultProxyError(classify func(*http.Request, error) string) func(http.Res
 	return func(w http.ResponseWriter, r *http.Request, err error) {
 		noteCause(r, classify(r, err))
 		log.Printf("http: proxy error: %v", err)
+		// A local hold the edge's shutdown ended (#1388): answered now, not
+		// at the hold's 13 s deadline, which outlasted the drain's bound.
+		if errors.Is(err, errShutdownHold) {
+			var nr *appNotReachedError
+			if errors.As(err, &nr) {
+				// Proven never delivered (appDelivery): safe to send
+				// elsewhere or to ask the client to try again.
+				if RefuseBeforeApp(r, false) {
+					return
+				}
+				answerWithoutBody(w, r, func() { AdmissionUnavailableResponse(w, r) })
+				return
+			}
+			// Delivery not proven (a redial after a pooled connection may
+			// follow bytes the app read): today's 502, only sooner, and
+			// never offered to another copy (#1943).
+			answerWithoutBody(w, r, func() { w.WriteHeader(http.StatusBadGateway) })
+			return
+		}
 		w.WriteHeader(http.StatusBadGateway)
 	}
 }
@@ -2463,6 +2490,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// before any branch below reads or forwards it, on every path in. The
 	// CDN pair waits in the context for edgeRulesAdmit to decide.
 	r, untrack, admitted := e.conns.track(w, withDeclaredBodyEnd(stripArrivingClaims(r)))
+	// The shutdown signal rides on the request, for the local holds
+	// (retryLocalDial, dialGenUntil): once the shutdown has begun a held
+	// dial ends at once rather than at its deadline (#1388).
+	r = r.WithContext(withRequestStop(r.Context(), e.holdsDone(), e.holdWaiting))
 	if !admitted {
 		handoverExit(w, r, answerHolderUnreachable)
 		return

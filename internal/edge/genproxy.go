@@ -85,8 +85,10 @@ func dialGen(ctx context.Context, d *net.Dialer, src GenSource, host string, own
 // short gives errHoldExpired.
 func dialGenUntil(ctx context.Context, deadline time.Time, d *net.Dialer, src GenSource, host string, own GenInfo) (net.Conn, error) {
 	drained := tunnelclient.DrainSignal(ctx)
+	stop, waiting, retrying := requestStop(ctx), holdWaits(ctx), retryHook(ctx)
 	for {
 		actx, cancel := context.WithDeadline(ctx, deadline)
+		byStop := attemptUntilStop(actx, cancel, stop)
 		conn, err := unixdial.Checked(actx, d, own.Socket)
 		cut := actx.Err() != nil // read before cancel, which would also set it
 		cancel()
@@ -113,6 +115,9 @@ func dialGenUntil(ctx context.Context, deadline time.Time, d *net.Dialer, src Ge
 		if ctx.Err() != nil {
 			return nil, err
 		}
+		if endedByStop(byStop, err) {
+			return nil, &shutdownHoldError{err}
+		}
 		retryable := isRetryableDialErr(err)
 		if !retryable && cutByDeadline(cut, err) {
 			return nil, errHoldExpired
@@ -127,13 +132,24 @@ func dialGenUntil(ctx context.Context, deadline time.Time, d *net.Dialer, src Ge
 		if holdEnded(ctx, src, host) {
 			return nil, err
 		}
+		if stopped(stop) {
+			return nil, &shutdownHoldError{err}
+		}
+		waiting()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-stop:
+			return nil, &shutdownHoldError{err}
 		case <-drained:
 			// The box began shutting down: the hold ends now (holdEnded).
 			return nil, err
 		case <-time.After(min(localDialStep, left)):
+		}
+		// As retryLocalDial: no retry after the shutdown began.
+		retrying()
+		if stopped(stop) {
+			return nil, &shutdownHoldError{err}
 		}
 		if !time.Now().Before(deadline) {
 			return nil, err
@@ -395,6 +411,10 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 				if hb != nil {
 					hb.release()
 				}
+				if stopped(requestStop(req.Context())) {
+					// The edge's shutdown ended the wait (#1388).
+					return nil, notReached(&shutdownHoldError{errNoGeneration})
+				}
 				return nil, notReached(errNoGeneration)
 			}
 		}
@@ -445,15 +465,19 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 func waitServingGen(ctx context.Context, src GenSource, host string) (GenInfo, bool) {
 	deadline := time.Now().Add(localDialHold)
 	drained := tunnelclient.DrainSignal(ctx)
+	stop, waiting := requestStop(ctx), holdWaits(ctx)
 	for {
 		if g, ok := src.ServingGen(host); ok {
 			return g, true
 		}
-		if time.Now().After(deadline) || holdEnded(ctx, src, host) {
+		if time.Now().After(deadline) || holdEnded(ctx, src, host) || stopped(stop) {
 			return GenInfo{}, false
 		}
+		waiting()
 		select {
 		case <-ctx.Done():
+			return GenInfo{}, false
+		case <-stop:
 			return GenInfo{}, false
 		case <-drained:
 			return GenInfo{}, false

@@ -30,7 +30,7 @@ const (
 	// bound, always inside the sender's 30 s header timeout).
 	fleetWarmHold = 10 * time.Second
 	// fleetWarmPerHost and fleetWarmPerHub cap the requests held at once.
-	fleetWarmPerHost = 64
+	fleetWarmPerHost = 256
 	fleetWarmPerHub  = 1024
 )
 

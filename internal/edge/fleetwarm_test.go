@@ -198,9 +198,9 @@ func TestWarmHoldCaps(t *testing.T) {
 		for range fleetWarmPerHost {
 			warmAwait(t, "a hold", held)
 		}
-		r := warmAwait(t, "the 65th answer", warmGet(edgeURL, "shop.example.com"))
+		r := warmAwait(t, "the answer over the cap", warmGet(edgeURL, "shop.example.com"))
 		if r.err != nil || r.code != http.StatusServiceUnavailable || r.site != "fleet-unreachable" {
-			t.Fatalf("65th: got %d site %q (%v), want 503 fleet-unreachable at once", r.code, r.site, r.err)
+			t.Fatalf("over the cap: got %d site %q (%v), want 503 fleet-unreachable at once", r.code, r.site, r.err)
 		}
 		close(timer.fire)
 		for _, res := range results {

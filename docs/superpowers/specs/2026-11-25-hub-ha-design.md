@@ -115,7 +115,7 @@ A copy whose channel registered inside the window rises on its **first** passing
 | Bound | Value | When exceeded |
 |---|---|---|
 | Hold per request | 10 s, or the hop's remaining header time less 2 s if shorter | today's 503 `Retry-After: 2` |
-| Held per host | 64 | the new request gets today's answer |
+| Held per host | 256 (64 until #1388) | the new request gets today's answer |
 | Held per hub | 1,024 | the same |
 | Warm-up window | 60 s from first serve | no holds |
 

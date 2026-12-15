@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -68,6 +70,89 @@ func cutByDeadline(cut bool, err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+// errShutdownHold ends a local hold once the edge's shutdown has begun
+// (#1388): nothing in this process will bring a gone socket back, so the
+// request is answered now (defaultProxyError) instead of at the hold's
+// deadline, which outlasted the drain's 10 s bound. It wraps the last dial
+// error, so a caller that classifies that error still can.
+var errShutdownHold = errors.New("edge: the edge is shutting down; the local upstream will not come back in this process")
+
+type shutdownHoldError struct{ last error }
+
+func (e *shutdownHoldError) Error() string   { return errShutdownHold.Error() + ": " + e.last.Error() }
+func (e *shutdownHoldError) Unwrap() []error { return []error{errShutdownHold, e.last} }
+
+// requestStopKey carries the local holds' shutdown signal (holdsDone) on a
+// request's context, set by ServeHTTP. Unlike untilStop's it never cancels
+// the request: an accepted request is still served if it can be.
+type requestStopKey struct{}
+
+type requestStopValue struct {
+	stop <-chan struct{}
+	// waiting, when set (tests), is called once when a hold first waits.
+	waiting func()
+	// retrying, when set (tests), is called after each wait, before the
+	// stop is checked and the next attempt made.
+	retrying func()
+}
+
+func withRequestStop(ctx context.Context, stop <-chan struct{}, waiting func()) context.Context {
+	return context.WithValue(ctx, requestStopKey{}, requestStopValue{stop: stop, waiting: waiting})
+}
+
+// retryHook is ctx's retrying hook, or a no-op.
+func retryHook(ctx context.Context) func() {
+	v, _ := ctx.Value(requestStopKey{}).(requestStopValue)
+	if v.retrying == nil {
+		return func() {}
+	}
+	return v.retrying
+}
+
+// requestStop is ctx's shutdown signal; nil (never ready) without one.
+func requestStop(ctx context.Context) <-chan struct{} {
+	v, _ := ctx.Value(requestStopKey{}).(requestStopValue)
+	return v.stop
+}
+
+// holdWaits returns the function a hold calls before each wait: it calls
+// the test hook the first time only.
+func holdWaits(ctx context.Context) func() {
+	v, _ := ctx.Value(requestStopKey{}).(requestStopValue)
+	if v.waiting == nil {
+		return func() {}
+	}
+	var once sync.Once
+	return func() { once.Do(v.waiting) }
+}
+
+// attemptUntilStop makes one dial attempt's context end when stop closes,
+// if stop was still open when the attempt began: a connect that blocks
+// rather than failing does not hold the shutdown to its deadline. A
+// request that arrives after the shutdown began gets its attempt whole
+// (a live socket still serves it). It reports whether stop ended it.
+func attemptUntilStop(actx context.Context, cancel context.CancelFunc, stop <-chan struct{}) func() bool {
+	var byStop atomic.Bool
+	if stop != nil && !stopped(stop) {
+		go func() {
+			select {
+			case <-stop:
+				byStop.Store(true)
+				cancel()
+			case <-actx.Done():
+			}
+		}()
+	}
+	return byStop.Load
+}
+
+// endedByStop is whether a failed attempt is the shutdown's to answer: the
+// stop cut it, and it failed the way a cut or a gone socket fails, not for
+// some other reason.
+func endedByStop(byStop func() bool, err error) bool {
+	return byStop() && (isRetryableDialErr(err) || errors.Is(err, context.Canceled))
+}
+
 // localDialStep is the pause between attempts.
 const localDialStep = 100 * time.Millisecond
 
@@ -80,8 +165,10 @@ const localDialStep = 100 * time.Millisecond
 // short (and failed with its deadline error) gives errHoldExpired; any
 // other non-retryable error is returned as it is. A cancelled ctx returns ctx's error.
 func retryLocalDial(ctx context.Context, deadline time.Time, attempt func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	stop, waiting, retrying := requestStop(ctx), holdWaits(ctx), retryHook(ctx)
 	for {
 		actx, cancel := context.WithDeadline(ctx, deadline)
+		byStop := attemptUntilStop(actx, cancel, stop)
 		conn, err := attempt(actx)
 		cut := actx.Err() != nil // read before cancel, which would also set it
 		cancel()
@@ -90,6 +177,9 @@ func retryLocalDial(ctx context.Context, deadline time.Time, attempt func(contex
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if endedByStop(byStop, err) {
+			return nil, &shutdownHoldError{err}
 		}
 		retryable := isRetryableDialErr(err)
 		if !retryable && cutByDeadline(cut, err) {
@@ -102,10 +192,23 @@ func retryLocalDial(ctx context.Context, deadline time.Time, attempt func(contex
 		if left <= 0 {
 			return nil, err
 		}
+		if stopped(stop) {
+			return nil, &shutdownHoldError{err}
+		}
+		waiting()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-stop:
+			return nil, &shutdownHoldError{err}
 		case <-time.After(min(localDialStep, left)):
+		}
+		// A retry never starts after the shutdown began: attemptUntilStop
+		// arms no cut on a closed stop, so this attempt could block to the
+		// deadline (Astra R2-1).
+		retrying()
+		if stopped(stop) {
+			return nil, &shutdownHoldError{err}
 		}
 		if !time.Now().Before(deadline) {
 			return nil, err
