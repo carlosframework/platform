@@ -206,28 +206,26 @@ func TestNoSavedCopyLeavesOtherRefusalsAlone(t *testing.T) {
 func TestNoSavedCopyInterruptedAtTheQuestion(t *testing.T) {
 	s, bodies := askWorld(t, `{}`, "["+askA+"]")
 	typeAnswers(t, true, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	// Ctrl-C once the question is waiting for its answer. Any earlier, and
+	// the question still has the test's globals to read after the test ends.
 	r, w := io.Pipe()
 	defer w.Close()
-	chooserIn = r
-	ctx, cancel := context.WithCancel(context.Background())
-	asked := &signalWriter{on: "[y/N]", then: cancel}
-	stdout = asked
+	chooserIn = &signalReader{Reader: r, then: cancel}
 	if _, err := s.startFleetMaintenance(ctx, apiAcct{Seg: "abcd"}, "acme", "pi-1"); err == nil || len(*bodies) != 1 {
 		t.Fatalf("err %v after %d requests", err, len(*bodies))
 	}
 }
 
-// signalWriter calls then once on has been written.
-type signalWriter struct {
-	on   string
+// signalReader calls then at each read, before it waits for input.
+type signalReader struct {
+	io.Reader
 	then func()
 }
 
-func (s *signalWriter) Write(p []byte) (int, error) {
-	if strings.Contains(string(p), s.on) {
-		s.then()
-	}
-	return len(p), nil
+func (s *signalReader) Read(p []byte) (int, error) {
+	s.then()
+	return s.Reader.Read(p)
 }
 
 // Every command whose door names instances asks and sends the list back.
