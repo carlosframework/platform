@@ -32,6 +32,17 @@ func (s *Server) demoMutationRefusal(ctx context.Context, acct *Account, app str
 	return nil
 }
 
+// demoDoorRefusal is demoMutationRefusal at the app doors' shared entry. It
+// refuses exactly what that does; at the sign-in gate's doors a demo app is
+// told so in their own words (copy: set.demo).
+func (s *Server) demoDoorRefusal(r *http.Request, acct *Account, app string) *doorRefusal {
+	ref := s.demoMutationRefusal(r.Context(), acct, app)
+	if ref != nil && ref.Msg == demoCopy["DEMO-POLICY"] && strings.HasSuffix(r.Pattern, "/{app}/signin-gate") {
+		ref.Msg = signinDemoMsg
+	}
+	return ref
+}
+
 // Only the private publisher carries this authority through the create cores.
 // A descriptor supplied to an ordinary create does not grant it.
 type demoRecordCreateKey struct{}

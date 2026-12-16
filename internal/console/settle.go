@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -69,7 +70,13 @@ func (s *Server) doorEvidence(ctx context.Context) bool {
 //	no marker, row live         -> nothing
 //
 // An unreadable marker is an error and changes nothing.
-func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app string, now time.Time, evidence evidenceFunc) error {
+//
+// An app whose sign-in gate is protected is never trashed and its name never
+// freed here (sign-in spec §4): the doors refuse both, so a marker on one, or
+// the absence of everything, was made past them. Its row stays as it is and
+// the log says so. h is the caller's shared hold, taken before lockApp; a
+// gate that cannot be read is an error and changes nothing.
+func (s *Server) settleApp(ctx context.Context, h signinHold, accountID int64, sqid, app string, now time.Time, evidence evidenceFunc) error {
 	if ref := s.demoClaimMutationRefusal(ctx, accountID, app); ref != nil {
 		if ref.Status == 409 {
 			return nil // Claim recovery owns pending destinations.
@@ -96,6 +103,11 @@ func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app strin
 		return err
 	}
 	if tomb != nil {
+		if !life.Trashed() || life.Restoring {
+			if kept, err := s.signinKeepsRow(ctx, h, sqid, app, signinMarkerKept); err != nil || kept {
+				return err
+			}
+		}
 		switch {
 		case !life.Trashed():
 			if err := s.store.TrashAppRowContext(ctx, accountID, app, tomb.DeletedAt); err != nil {
@@ -140,9 +152,47 @@ func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app strin
 			"leaving the row. Is CARLOS_DEPLOYMENT_BUCKET pointing at the right bucket?", sqid, app)
 		return nil
 	}
+	if kept, err := s.signinKeepsRow(ctx, h, sqid, app, signinNameKept); err != nil || kept {
+		return err
+	}
 	if err := s.store.PurgeAppRow(accountID, app); err != nil {
 		return err
 	}
 	log.Printf("console: %s/%s is gone from the bucket; releasing the name here", sqid, app)
 	return nil
+}
+
+// What settling logs when it leaves a protected app's row alone; each takes
+// the account and the app.
+const (
+	signinMarkerKept = "console: %s/%s has a trash marker in the bucket and a sign-in gate; not trashing it here"             // copy: NEW
+	signinNameKept   = "console: %s/%s is gone from the bucket but has a sign-in gate; not releasing the name"                // copy: NEW
+	signinKeptUnread = "console: %s/%s: the bucket says it was trashed or purged, but its sign-in gate could not be read: %v" // copy: NEW
+)
+
+// signinKeepsRow reports whether sqid/app's gate is protected, under the
+// caller's hold, and logs why its row is left alone, once an hour.
+func (s *Server) signinKeepsRow(ctx context.Context, h signinHold, sqid, app, why string) (bool, error) {
+	err := s.signinGuard(ctx, h, sqid, app)
+	if errors.Is(err, ErrSigninProtected) {
+		s.lifetimeLogHourly("signin settle "+sqid+"/"+app, why, sqid, app)
+		return true, nil
+	}
+	return false, err
+}
+
+// signinRowKept is the same for MaterializeApps, which has a Store and no
+// Server. It runs before a console serves, in a verb's own process, or on a
+// console in the legacy record mode, where set refuses: no gate turns on
+// beside it in this process. A gate that cannot be read keeps the row too.
+func (s *Store) signinRowKept(ctx context.Context, r AppRow, why string) bool {
+	p, err := s.signinProtectedByID(ctx, r.AccountID, r.App)
+	switch {
+	case err != nil:
+		log.Printf(signinKeptUnread, r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("read the sign-in gate of %s/%s: %w", r.Sqid, r.App, err))
+	case p:
+		log.Printf(why, r.Sqid, r.App)
+	}
+	return p || err != nil
 }

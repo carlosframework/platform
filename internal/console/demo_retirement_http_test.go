@@ -22,7 +22,7 @@ func TestDemoOfflineRetirementHTTP(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, d, _, _ := demoPublishFixture(t)
 			life, _ := s.store.AppLife(d.AccountID, d.App)
-			if err := s.expireDemoLocked(t.Context(), d, time.Unix(life.ExpiresAt, 0)); err != nil {
+			if err := s.expireDemoLocked(t.Context(), testSigninHold(s), d, time.Unix(life.ExpiresAt, 0)); err != nil {
 				t.Fatal(err)
 			}
 			in := demoTestAdmission(t, s.cfg.Demo)
@@ -187,17 +187,17 @@ func TestDemoRetirementAuditAndWaiting(t *testing.T) {
 	old := log.Writer()
 	log.SetOutput(&logs)
 	defer log.SetOutput(old)
-	if err := s.expireDemoLocked(t.Context(), d, now); err != nil {
+	if err := s.expireDemoLocked(t.Context(), testSigninHold(s), d, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.expireDemoLocked(t.Context(), d, now.Add(59*time.Minute)); err != nil {
+	if err := s.expireDemoLocked(t.Context(), testSigninHold(s), d, now.Add(59*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(logs.String(), "waiting for its box") {
 		t.Fatal("waiting log before bound")
 	}
 	for _, offset := range []time.Duration{time.Hour, time.Hour + time.Minute, 2 * time.Hour} {
-		if err := s.expireDemoLocked(t.Context(), d, now.Add(offset)); err != nil {
+		if err := s.expireDemoLocked(t.Context(), testSigninHold(s), d, now.Add(offset)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -216,10 +216,10 @@ func TestDemoRetirementAuditAndWaiting(t *testing.T) {
 	if err := s.completeDemoRetirement(t.Context(), d.Fleet+"/"+d.AssignedBox, receipt.Wire); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.expireDemoLocked(t.Context(), d, now.Add(3*time.Hour)); err != nil {
+	if err := s.expireDemoLocked(t.Context(), testSigninHold(s), d, now.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.expireDemoLocked(t.Context(), d, now.Add(4*time.Hour)); err != nil {
+	if err := s.expireDemoLocked(t.Context(), testSigninHold(s), d, now.Add(4*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	events, err := s.store.Events(d.AccountID, d.App, 20)

@@ -95,7 +95,7 @@ func tunnelLoginScene(t *testing.T, frontGate bool) (srv *httptest.Server, front
 		}
 	}
 	if frontGate {
-		if err := reg.SetGate(tlFront, frontHash); err != nil {
+		if err := reg.SetGate(tlFront, frontHash, ""); err != nil {
 			t.Fatal(err)
 		}
 	}

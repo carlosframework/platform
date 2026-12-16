@@ -249,6 +249,9 @@ func (c Controller) BeginRetire(ctx context.Context, key, by, expectedInc string
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
+	if err := refuseSigninRecord(r); err != nil {
+		return hostclaim.Observed{}, err
+	}
 	inc, ierr := r.Incarnation()
 	if ierr != nil {
 		return hostclaim.Observed{}, ierr
@@ -319,6 +322,10 @@ func (c Controller) Retire(ctx context.Context, host, id string) error {
 	if rerr == nil {
 		if !matches(r, obs.Claim.Holder) {
 			return ErrIdentity
+		}
+		// Recovery reaches this delete with no console's check before it.
+		if err := refuseSigninRecord(r); err != nil {
+			return err
 		}
 		if r.ETag != op.Intent["etag"] {
 			if authority, ok := c.Authority.(interface {

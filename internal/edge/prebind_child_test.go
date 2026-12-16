@@ -77,6 +77,12 @@ func TestEdgeBindsAndServesFromDiskWithEveryStoreReadHeld(t *testing.T) {
 	if err := reg.Upsert(registry.Route{Host: "site.example.test", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}); err != nil {
 		t.Fatal(err)
 	}
+	// And a sign-in target (#852): its account's revocation list is read by
+	// the sign-in mirror, a loop like the others, only once the edge serves.
+	if err := reg.Upsert(registry.Route{Host: "gated.bab.apps.test", Kind: "instance", Status: "ready", Addr: backend.Listener.Addr().String(), Account: "bab", App: "gated",
+		Gate: "x", SignIn: "https://console.example.test " + strings.Repeat("ab", 16)}); err != nil {
+		t.Fatal(err)
+	}
 	reg.Close()
 
 	// The bucket: another box's edges file homing a platform host under an

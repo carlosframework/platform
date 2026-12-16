@@ -75,7 +75,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Status: "ready", LastError: "prior fail",
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
-		Environment: "demo", Caps: "host-role,port:25",
+		Environment: "demo", Caps: "host-role,port:25", SignIn: "https://console.example.com 0123456789abcdef0123456789abcdef",
 		Stateless: true, Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
 		Steering:    "latency",
@@ -2750,13 +2750,13 @@ func TestGateColumnPreservedByUpsertClearedBySetGate(t *testing.T) {
 	if got := mustRoute(t, reg, "g.example.com").Gate; got != "$2a$10$hash" {
 		t.Fatalf("Gate after a gate-less upsert = %q, want it preserved", got)
 	}
-	if err := reg.SetGate("g.example.com", ""); err != nil {
+	if err := reg.SetGate("g.example.com", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustRoute(t, reg, "g.example.com").Gate; got != "" {
 		t.Fatalf("Gate after SetGate(\"\") = %q, want cleared", got)
 	}
-	if err := reg.SetGate("g.example.com", "$2a$10$other"); err != nil {
+	if err := reg.SetGate("g.example.com", "$2a$10$other", ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustRoute(t, reg, "g.example.com").Gate; got != "$2a$10$other" {
@@ -2766,7 +2766,7 @@ func TestGateColumnPreservedByUpsertClearedBySetGate(t *testing.T) {
 
 func TestSetGateErrorsOnUnmatchedHost(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.SetGate("nope.example.com", "$2a$10$hash"); err == nil {
+	if err := reg.SetGate("nope.example.com", "$2a$10$hash", ""); err == nil {
 		t.Fatal("SetGate on an unmatched host: want error, got nil")
 	}
 }
@@ -2783,7 +2783,7 @@ func TestFingerprintSeesGateChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetGate("g.example.com", "$2a$10$hash"); err != nil {
+	if err := reg.SetGate("g.example.com", "$2a$10$hash", ""); err != nil {
 		t.Fatal(err)
 	}
 	fp2, err := reg.Fingerprint()

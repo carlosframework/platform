@@ -261,6 +261,22 @@ type Record struct {
 	// (reconcile.go) and read by the edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
 	Gate string `json:"gate,omitempty"`
 
+	// SignIn marks a sign-in gate (#852). Gate holds the bcrypt hash of a
+	// secret nobody keeps, so a box that predates this field shows a password
+	// page nothing passes. Changed only by the console's converge
+	// (WithSigninConverge); WriteRecord keeps the shape (validSignInShape).
+	SignIn *SignInGate `json:"signin,omitempty"`
+
+	// GateSince is when the console first saw the current Gate, unix seconds;
+	// 0 is unproven. Kept by WriteRecord (signin gate spec §4.2), never by a
+	// caller.
+	GateSince int64 `json:"gate_since,omitempty"`
+
+	// GateIndexGen is the change-index generation the touch that set
+	// GateSince wrote (§4.2); 0 with GateSince 0. Kept by WriteRecord, never
+	// by a caller.
+	GateIndexGen uint64 `json:"gate_index_gen,omitempty"`
+
 	// --- lifetime fields (self-serve moves, lifetime.go) ---
 
 	// Incarnation names which lifetime of this hostname the record belongs
@@ -756,6 +772,11 @@ func ValidateShape(rec Record) error {
 	if rec.Gate != "" {
 		if _, err := bcrypt.Cost([]byte(rec.Gate)); err != nil {
 			return errors.New("gate: want a bcrypt hash — the console hashes the password; a record never carries it in clear")
+		}
+	}
+	if rec.SignIn != nil {
+		if err := validSignInShape(rec); err != nil {
+			return err
 		}
 	}
 	if rec.RateLimit != nil {

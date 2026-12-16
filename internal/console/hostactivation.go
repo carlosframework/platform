@@ -225,20 +225,26 @@ func (s *Server) promoteHostUpdate(ctx context.Context, rel release.SystemReleas
 	if err != nil {
 		return nil, err
 	}
-	id, err := s.reserveHostUpdate(ctx, &rel, channel, "promote", options, etag)
-	if err != nil {
-		return nil, err
-	}
 	// The fleet forward floor and the regional floor are judged again on
 	// the same snapshot, under fleetFloorMu and then regionalMu, with the
-	// write (#447 T10 R1 P1; fleet public routes spec §9). A reservation
-	// held from an earlier attempt binds the same snapshot through its
-	// expected ETag, and one already published judged here as its own
-	// target, which never crosses, so it keeps its idempotent answer. A
-	// snapshot with no pointer is a first publication: the fleet floor
-	// judges it too, the regional floor does not.
+	// write (#447 T10 R1 P1; fleet public routes spec §9). The activation is
+	// reserved under fleetFloorMu and signinFloorMu, once the fleet floor
+	// and the sign-in floor have passed: a refusal by either leaves nothing
+	// held, where a reservation made before them would block every later
+	// publication of the channel until an operator cancelled it. It comes
+	// before replicaFloorMu and regionalMu, which the tenants' doors take
+	// and which never cover a reservation's reads. A reservation held from
+	// an earlier attempt binds the same snapshot through its expected ETag,
+	// and one already published judged here as its own target, which never
+	// crosses, so it keeps its idempotent answer. A snapshot with no
+	// pointer is a first publication: the fleet floor judges it too, the
+	// regional floor does not.
 	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: release.RootSigner(s.cfg.Key).RootPublicKey(), Bucket: s.cfg.Bucket}
 	return s.fleetFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, options.AllowBelowFleetForwardFloor, func() (*release.SystemPointer, error) {
+		id, err := s.reserveHostUpdate(ctx, &rel, channel, "promote", options, etag)
+		if err != nil {
+			return nil, err
+		}
 		return s.replicaFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, func() (*release.SystemPointer, error) {
 			return s.regionalFloorPublish(ctx, channel, judgedPointer(cur), rel.Version, options.AllowBelowRegionalFloor, func() (*release.SystemPointer, error) {
 				if id == "" {
@@ -338,13 +344,20 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 	if err := s.replicaFloorJudge(ctx, channel, current, target.Version); err != nil {
 		return nil, err
 	}
-	options := release.SystemPromoteOptions{Actor: actor, AllowBelowRootfsFloor: allowBelowRootfsFloor, AllowBelowRegionalFloor: allowBelowRegionalFloor,
-		AllowBelowFleetForwardFloor: allowBelowFleetForwardFloor}
-	id, err := s.reserveHostUpdate(ctx, &target, channel, "rollback", options, etag)
-	if err != nil {
+	// Early and unlocked; judged again under signinFloorMu, before the
+	// reservation and the publication.
+	if err := s.signinChannelJudge(ctx, channel, target.Version); err != nil {
 		return nil, err
 	}
+	options := release.SystemPromoteOptions{Actor: actor, AllowBelowRootfsFloor: allowBelowRootfsFloor, AllowBelowRegionalFloor: allowBelowRegionalFloor,
+		AllowBelowFleetForwardFloor: allowBelowFleetForwardFloor}
+	// Reserved once the fleet floor and the sign-in floor have passed, under
+	// their locks, as promoteHostUpdate does.
 	return s.fleetFloorPublish(ctx, channel, judgedPointer(current), target.Version, allowBelowFleetForwardFloor, func() (*release.SystemPointer, error) {
+		id, err := s.reserveHostUpdate(ctx, &target, channel, "rollback", options, etag)
+		if err != nil {
+			return nil, err
+		}
 		return s.replicaFloorPublish(ctx, channel, judgedPointer(current), target.Version, func() (*release.SystemPointer, error) {
 			return s.regionalFloorPublish(ctx, channel, judgedPointer(current), target.Version, allowBelowRegionalFloor, func() (*release.SystemPointer, error) {
 				if id == "" {

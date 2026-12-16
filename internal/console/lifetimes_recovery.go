@@ -62,17 +62,21 @@ func (s *Server) recoverLifetimes(ctx context.Context) error {
 		return fmt.Errorf("pending retirements: %w", err)
 	}
 	for _, r := range rets {
-		r := r
-		_ = s.withAppHost(r.Account, r.App, r.Host, func() error {
-			switch r.Kind {
-			case retireOrphan:
-				s.recoverOrphanLocked(ctx, r)
-			case retireNormal, retireCleanup:
-				s.recoverRetirementLocked(ctx, r) // lifetimes_retire.go
-			default:
-				s.lifetimeLogHourly("retirement-kind "+r.OpID, "console: lifetime recovery: retirement %s of %s is of kind %s, which this console does not know; it stays pending", r.OpID, r.Host, r.Kind)
-			}
-			return nil
+		// Each item is an operation: the sign-in shape lock, shared, before
+		// its first lock (spec §4.3), and a protected app's row stays
+		// pending.
+		s.recoverUnderSignin(ctx, "retirement "+r.OpID, r.Account, r.App, func(h signinHold) {
+			_ = s.withAppHost(r.Account, r.App, r.Host, func() error {
+				switch r.Kind {
+				case retireOrphan:
+					s.recoverOrphanLocked(ctx, h, r)
+				case retireNormal, retireCleanup:
+					s.recoverRetirementLocked(ctx, h, r) // lifetimes_retire.go
+				default:
+					s.lifetimeLogHourly("retirement-kind "+r.OpID, "console: lifetime recovery: retirement %s of %s is of kind %s, which this console does not know; it stays pending", r.OpID, r.Host, r.Kind)
+				}
+				return nil
+			})
 		})
 	}
 	allocs, err := s.store.PendingAllocations()
@@ -80,35 +84,47 @@ func (s *Server) recoverLifetimes(ctx context.Context) error {
 		return fmt.Errorf("pending allocations: %w", err)
 	}
 	for _, a := range allocs {
-		a := a
-		// A recovered record and a fleet key replacement share the account
-		// lock, taken before the app and hostname locks as at the create door.
-		unlock := s.lockAccount(a.Account)
-		_ = s.withAppHost(a.Account, a.App, a.Host, func() error {
-			s.recoverAllocationLocked(ctx, a)
-			return nil
+		s.recoverUnderSignin(ctx, "allocation "+a.OpID, a.Account, a.App, func(h signinHold) {
+			// A recovered record and a fleet key replacement share the account
+			// lock, taken before the app and hostname locks as at the create door.
+			defer s.lockAccount(a.Account)()
+			_ = s.withAppHost(a.Account, a.App, a.Host, func() error {
+				s.recoverAllocationLocked(ctx, h, a)
+				return nil
+			})
 		})
-		unlock()
 	}
 	migs, err := s.store.PendingMigrations()
 	if err != nil {
 		return fmt.Errorf("pending migrations: %w", err)
 	}
 	for _, m := range migs {
-		m := m
-		_ = s.withAppHost(m.Account, m.App, m.Host, func() error {
-			s.recoverMigrationLocked(ctx, m)
-			return nil
+		s.recoverUnderSignin(ctx, "migration "+m.OpID, m.Account, m.App, func(h signinHold) {
+			_ = s.withAppHost(m.Account, m.App, m.Host, func() error {
+				s.recoverMigrationLocked(ctx, h, m)
+				return nil
+			})
 		})
 	}
 	return nil
+}
+
+// recoverUnderSignin runs one item's recovery under the sign-in shape lock,
+// shared, unless its app's gate leaves the row pending (signinReplayRefused).
+func (s *Server) recoverUnderSignin(ctx context.Context, what, sqid, app string, item func(signinHold)) {
+	_ = s.withSigninShape(func(h signinHold) error {
+		if !s.signinReplayRefused(ctx, h, what, sqid, app) {
+			item(h)
+		}
+		return nil
+	})
 }
 
 // recoverOrphanLocked is the orphan branch of the retirement table: a
 // successor slot voids it; the slot already retired by it commits it once
 // any body under the key is gone; the captured live slot (pred) runs O1;
 // anything else stays pending.
-func (s *Server) recoverOrphanLocked(ctx context.Context, r Retirement) {
+func (s *Server) recoverOrphanLocked(ctx context.Context, h signinHold, r Retirement) {
 	if err := s.admit(r.Host, r.OpID); err != nil {
 		s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s waits: %v", r.OpID, r.Host, err)
 		return
@@ -128,14 +144,14 @@ func (s *Server) recoverOrphanLocked(ctx context.Context, r Retirement) {
 	case succ:
 		_ = s.settleRetirement(ctx, r, lifetimeVoid, nil)
 	case retired:
-		if err := s.deleteUnderRetiredSlot(ctx, r, true); err != nil {
+		if err := s.deleteUnderRetiredSlot(ctx, h, r, true); err != nil {
 			s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s: remove the body under the retired slot: %v (pending)", r.OpID, r.Host, err)
 			jobFailed(ctx, fmt.Errorf("lifetime recovery: retirement %s of %s: remove the body under the retired slot: %w (pending)", r.OpID, r.Host, err))
 			return
 		}
 		_ = s.settleRetirement(ctx, r, lifetimeCommitted, nil)
 	case pred:
-		_ = s.orphanStepsLocked(ctx, r)
+		_ = s.orphanStepsLocked(ctx, h, r)
 	default:
 		s.lifetimeLogHourly("retirement "+r.OpID, "console: lifetime recovery: retirement %s of %s: the slot is neither its own nor a successor (%+v); it stays pending", r.OpID, r.Host, slot)
 	}
@@ -166,7 +182,7 @@ func (s *Server) recoverOrphanLocked(ctx context.Context, r Retirement) {
 //
 // A branch that wrote a step classifies again (bounded), so the next step is
 // chosen from what is there now, never from memory.
-func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
+func (s *Server) recoverAllocationLocked(ctx context.Context, h signinHold, a Allocation) {
 	logKey := "allocation " + a.OpID
 	if err := s.admit(a.Host, a.OpID); err != nil {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s waits: %v", a.OpID, a.Host, err)
@@ -209,7 +225,7 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 		}
 		if !alive {
 			if ours {
-				if err := s.retireSlotOrphanLocked(ctx, a.Host, slot, obs.SlotETag, a.OpID); err != nil && !errors.Is(err, errLifetimeSettling) {
+				if err := s.retireSlotOrphanLocked(ctx, h, a.Host, slot, obs.SlotETag, a.OpID); err != nil && !errors.Is(err, errLifetimeSettling) {
 					s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: cancel it: %v", a.OpID, a.Host, err)
 					jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s: cancel it: %w", a.OpID, a.Host, err))
 				}
@@ -220,7 +236,7 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 		}
 		switch {
 		case ours && obs.Present && obs.Rec != nil && !obs.Rec.Retired && obs.Rec.Incarnation == a.Incarnation:
-			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
+			if err := s.allocPrevOwnerCleanLocked(ctx, h, a); err != nil {
 				return
 			}
 			// The record landed before the door could finish: it may not
@@ -229,16 +245,16 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, a Allocation) {
 			_ = s.settleAllocation(ctx, a, lifetimeCommitted, nil)
 			return
 		case ours && obs.Present:
-			if err := s.allocCleanLocked(ctx, a, obs.ETag, createPlan{}); err != nil {
+			if err := s.allocCleanLocked(ctx, h, a, obs.ETag, createPlan{}); err != nil {
 				return
 			}
-			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
+			if err := s.allocPrevOwnerCleanLocked(ctx, h, a); err != nil {
 				return
 			}
 			_, _ = s.allocRecordLocked(ctx, a, false)
 			return
 		case ours:
-			if err := s.allocPrevOwnerCleanLocked(ctx, a); err != nil {
+			if err := s.allocPrevOwnerCleanLocked(ctx, h, a); err != nil {
 				return
 			}
 			_, _ = s.allocRecordLocked(ctx, a, false)

@@ -183,7 +183,7 @@ func TestAttachAliasWhenAppHasReadyRoute(t *testing.T) {
 	const host = "story.carlosframework.com"
 	ops := &opStore{Store: fx.rel}
 	fx.srv.cfg.Releases = ops
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
@@ -237,7 +237,7 @@ func TestAttachNeverAliasesAHostToItself(t *testing.T) {
 		registry.Route{Host: host, Kind: "static", App: "story",
 			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
 	)
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
@@ -266,7 +266,7 @@ func TestAttachBackfillTakesChannelFromTheExistingRoute(t *testing.T) {
 		registry.Route{Host: host, Kind: "static", App: "story",
 			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
 	)
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v, want the backfill to go through on the row's own channel", ref)
 	}
@@ -286,7 +286,7 @@ func TestAttachBackfillTakesChannelFromTheExistingRoute(t *testing.T) {
 		registry.Route{Host: other, Kind: "static", App: "story",
 			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
 	)
-	res, ref = fx.srv.attachDomain(context.Background(), acct, "story", other, "", "stable", "paul@keymail.dev")
+	res, ref = fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", other, "", "stable", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach with --channel stable: refused %+v", ref)
 	}
@@ -319,7 +319,7 @@ func TestAttachFirstRouteWritesClaimThenRecord(t *testing.T) {
 	fx.srv.cfg.Releases = ops
 
 	const host = "story.carlosframework.com"
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
@@ -378,7 +378,7 @@ func TestAttachIdempotentWhenRecordAlreadyExists(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v, want the idempotent success", ref)
 	}
@@ -390,7 +390,7 @@ func TestAttachIdempotentWhenRecordAlreadyExists(t *testing.T) {
 	}
 	// And the second call is idempotent too (#151's same-owner contract):
 	// claim and record both stand, nothing is written, Created is false.
-	res, ref = fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref = fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Errorf("second attach = %+v, want the idempotent success", ref)
 	} else if res.Created {
@@ -410,7 +410,7 @@ func TestAttachUnreadableExistingRecordRefuses422(t *testing.T) {
 		provision.RecordKey(fx.sqid, "story", host), []byte("{not json"), ""); err != nil {
 		t.Fatal(err)
 	}
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 422 {
 		t.Fatalf("refusal = %+v, want 422 for an unreadable record at the key", ref)
 	}
@@ -439,7 +439,7 @@ func TestAttachInstanceRecordAtTheKeyIsNotAdopted(t *testing.T) {
 	if err := provision.CreateRecord(context.Background(), fx.rel, instance); err != nil {
 		t.Fatal(err)
 	}
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 422 {
 		t.Fatalf("refusal = %+v, want 422 — an instance record is not an attach to adopt", ref)
 	}
@@ -465,7 +465,7 @@ func TestAttachAmbiguousRecordFailureUnwindsBoth(t *testing.T) {
 	ops := &opStore{Store: fx.rel, failPut: provision.RecordKey(fx.sqid, "story", host), landThenFail: true}
 	fx.srv.cfg.Releases = ops
 
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 500 {
 		t.Fatalf("refusal = %+v, want 500 for an ambiguous record write", ref)
 	}
@@ -495,7 +495,7 @@ func TestAttachKeepsItsClaimWhenTheRecordRollbackFails(t *testing.T) {
 	key := provision.RecordKey(fx.sqid, "story", host)
 	ops := &opStore{Store: fx.rel, failPut: key, landThenFail: true, failDelete: key}
 	fx.srv.cfg.Releases = ops
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev"); ref == nil || ref.Status != 500 {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev"); ref == nil || ref.Status != 500 {
 		t.Fatalf("refusal = %+v, want 500 for an ambiguous record write", ref)
 	}
 	for _, k := range []string{key, domains.ClaimKey(host)} {
@@ -517,7 +517,7 @@ func TestAttachClaimWriteFailureIs500(t *testing.T) {
 	const host = "story.carlosframework.com"
 	fx.srv.cfg.Releases = &opStore{Store: fx.rel, failPut: domains.ClaimKey(host)}
 
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 500 {
 		t.Fatalf("refusal = %+v, want 500 for a claim write that failed for reasons other than a lost race", ref)
 	}
@@ -530,7 +530,7 @@ func TestAttachClaimWriteFailureIs500(t *testing.T) {
 func TestAttachWithNothingShippedRefused(t *testing.T) {
 	fx, acct := attachFixture(t)
 	const host = "story.carlosframework.com"
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 422 || ref.Msg != "nothing shipped yet — carlos ship first" {
 		t.Fatalf("refusal = %+v, want 422 \"nothing shipped yet — carlos ship first\"", ref)
 	}
@@ -543,7 +543,7 @@ func TestAttachInvalidChannelFlagRefused(t *testing.T) {
 	seedChannel(t, fx, "story", "canary/live", "v1")
 	const host = "story.carlosframework.com"
 	for _, bad := range []string{"../escape", "a/b/c", "canary live"} {
-		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", bad, "paul@keymail.dev")
+		_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", bad, "paul@keymail.dev")
 		if ref == nil || ref.Status != 422 {
 			t.Fatalf("channel %q: refusal = %+v, want 422", bad, ref)
 		}
@@ -556,10 +556,10 @@ func TestAttachInvalidChannelFlagRefused(t *testing.T) {
 func TestAttachWithoutBucketIs503(t *testing.T) {
 	fx, acct := attachFixture(t)
 	fx.srv.cfg.Releases = nil
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", "story.carlosframework.com", "", "", "paul@keymail.dev"); ref == nil || ref.Status != 503 {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "story.carlosframework.com", "", "", "paul@keymail.dev"); ref == nil || ref.Status != 503 {
 		t.Errorf("attach refusal = %+v, want 503", ref)
 	}
-	if ref := fx.srv.detachDomain(context.Background(), acct, "story", "story.carlosframework.com", "paul@keymail.dev"); ref == nil || ref.Status != 503 {
+	if ref := fx.srv.detachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "story.carlosframework.com", "paul@keymail.dev"); ref == nil || ref.Status != 503 {
 		t.Errorf("detach refusal = %+v, want 503", ref)
 	}
 }
@@ -575,7 +575,7 @@ func TestAttachFirstRouteRollsBackClaimOnRecordFailure(t *testing.T) {
 	ops := &opStore{Store: fx.rel, failPut: provision.RecordKey(fx.sqid, "story", host)}
 	fx.srv.cfg.Releases = ops
 
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 500 {
 		t.Fatalf("refusal = %+v, want a 500 for a record write that failed", ref)
 	}
@@ -592,7 +592,7 @@ func TestAttachAmbiguousChannelRefusesNamingAll(t *testing.T) {
 	seedChannel(t, fx, "story", "stable", "v1")
 
 	const host = "story.carlosframework.com"
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 422 {
 		t.Fatalf("refusal = %+v, want 422 for two channels and no flag", ref)
 	}
@@ -604,7 +604,7 @@ func TestAttachAmbiguousChannelRefusesNamingAll(t *testing.T) {
 	claimAbsent(t, fx, host)
 
 	// The same attach with the flag supplied goes through.
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "stable", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "stable", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach with --channel stable: refused %+v", ref)
 	}
@@ -619,7 +619,7 @@ func TestAttachProxiedKindWithoutRouteRefused(t *testing.T) {
 	seedChannel(t, fx, "story", "canary/live", "v1")
 
 	const host = "story.carlosframework.com"
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "instance", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "instance", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 422 {
 		t.Fatalf("refusal = %+v, want 422 for a proxied kind with no process to serve", ref)
 	}
@@ -636,7 +636,7 @@ func TestAttachHeldHostIsNeutral409(t *testing.T) {
 		shipVersion(t, fx, "story", "v1")
 		seedChannel(t, fx, "story", "canary/live", "v1")
 		seedClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: "zzz", App: "rival"})
-		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 		if ref == nil || ref.Status != 409 || ref.Msg != "hostname unavailable" {
 			t.Fatalf("refusal = %+v, want exactly 409 \"hostname unavailable\"", ref)
 		}
@@ -649,7 +649,7 @@ func TestAttachHeldHostIsNeutral409(t *testing.T) {
 		shipVersion(t, fx, "story", "v1")
 		seedChannel(t, fx, "story", "canary/live", "v1")
 		seedClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: acct.Sqid, App: "docs"})
-		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 		if ref == nil || ref.Status != 409 || ref.Msg != "hostname unavailable" {
 			t.Fatalf("refusal = %+v, want exactly 409 \"hostname unavailable\" for the caller's own other app too", ref)
 		}
@@ -662,14 +662,14 @@ func TestAttachHeldHostIsNeutral409(t *testing.T) {
 		fx, acct := attachFixture(t)
 		shipVersion(t, fx, "story", "v1")
 		seedChannel(t, fx, "story", "canary/live", "v1")
-		res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 		if ref != nil {
 			t.Fatalf("first attach: refused %+v", ref)
 		}
 		if !res.Created {
 			t.Error("first attach: Created = false, want true")
 		}
-		res, ref = fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		res, ref = fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 		if ref != nil {
 			t.Fatalf("re-attach: refused %+v, want the idempotent success", ref)
 		}
@@ -690,11 +690,11 @@ func TestAttachPlatformSpaceRefused(t *testing.T) {
 	// case, ported): a host that would walk out of the domains/ prefix must
 	// die at the shape check, never reach a bucket key — claimAbsent can't
 	// even ASK about it (the store refuses the key), which is the point.
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", "../control/serial", "", "", "paul@keymail.dev"); ref == nil || ref.Status != 422 {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "../control/serial", "", "", "paul@keymail.dev"); ref == nil || ref.Status != 422 {
 		t.Fatalf("attach traversal host: refusal = %+v, want 422", ref)
 	}
 	for _, host := range []string{"oncarlos.com", "story." + fx.sqid + ".oncarlos.com", "not a host"} {
-		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 		if ref == nil || ref.Status != 422 {
 			t.Fatalf("attach %q: refusal = %+v, want 422", host, ref)
 		}
@@ -712,14 +712,14 @@ func TestAttachPlatformSpaceOpenByDefault(t *testing.T) {
 	seedChannel(t, fx, "story", "canary/live", "v1")
 
 	const host = "blog.oncarlos.com"
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev"); ref != nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("attach %q under the apps domain, unreserved: refused %+v", host, ref)
 	}
 	origin, err := url.Parse(fx.srv.cfg.Origin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", origin.Hostname(), "", "", "paul@keymail.dev"); ref == nil || ref.Status != 422 {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", origin.Hostname(), "", "", "paul@keymail.dev"); ref == nil || ref.Status != 422 {
 		t.Fatalf("attach the console's own origin host: refusal = %+v, want 422", ref)
 	}
 }
@@ -736,7 +736,7 @@ func TestAttachRefusesReservedSidecarSuffix(t *testing.T) {
 	seedChannel(t, fx, "story", "canary/live", "v1")
 
 	host := "bot.eleven.bdm" + provision.SidecarSuffix
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 422 {
 		t.Fatalf("attach %q: refusal = %+v, want 422", host, ref)
 	}
@@ -748,13 +748,13 @@ func TestDetachFirstRouteDeletesRecordThenClaim(t *testing.T) {
 	shipVersion(t, fx, "story", "v1")
 	seedChannel(t, fx, "story", "canary/live", "v1")
 	const host = "story.carlosframework.com"
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev"); ref != nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
 	ops := &opStore{Store: fx.rel}
 	fx.srv.cfg.Releases = ops
 
-	if ref := fx.srv.detachDomain(context.Background(), acct, "story", host, "paul@keymail.dev"); ref != nil {
+	if ref := fx.srv.detachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "paul@keymail.dev"); ref != nil {
 		t.Fatalf("detach: refused %+v", ref)
 	}
 	claimAbsent(t, fx, host)
@@ -782,13 +782,13 @@ func TestDetachAliasLeavesRecordsAlone(t *testing.T) {
 		registry.Route{Host: "story." + fx.sqid + ".oncarlos.com", Kind: "static", App: "story",
 			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
 	)
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil || res.Claim.Route == "" {
 		t.Fatalf("attach: %+v / %+v, want an alias claim", res, ref)
 	}
 	ops := &opStore{Store: fx.rel}
 	fx.srv.cfg.Releases = ops
-	if ref := fx.srv.detachDomain(context.Background(), acct, "story", host, "paul@keymail.dev"); ref != nil {
+	if ref := fx.srv.detachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "paul@keymail.dev"); ref != nil {
 		t.Fatalf("detach: refused %+v", ref)
 	}
 	claimAbsent(t, fx, host)
@@ -801,7 +801,7 @@ func TestDetachForeignClaimIs404(t *testing.T) {
 	fx, acct := attachFixture(t)
 	const host = "story.carlosframework.com"
 	seedClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: "zzz", App: "rival"})
-	ref := fx.srv.detachDomain(context.Background(), acct, "story", host, "paul@keymail.dev")
+	ref := fx.srv.detachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "paul@keymail.dev")
 	if ref == nil || ref.Status != 404 {
 		t.Fatalf("refusal = %+v, want 404 for another account's claim", ref)
 	}
@@ -812,11 +812,11 @@ func TestDetachForeignClaimIs404(t *testing.T) {
 	// A claim held by this account for a DIFFERENT app is the same refusal.
 	const other = "docs.carlosframework.com"
 	seedClaim(t, fx, domains.Claim{Schema: 1, Host: other, Account: acct.Sqid, App: "docs"})
-	if ref := fx.srv.detachDomain(context.Background(), acct, "story", other, "paul@keymail.dev"); ref == nil || ref.Status != 404 {
+	if ref := fx.srv.detachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", other, "paul@keymail.dev"); ref == nil || ref.Status != 404 {
 		t.Fatalf("refusal = %+v, want 404 for this account's OTHER app's claim", ref)
 	}
 	// And a host nobody has claimed.
-	if ref := fx.srv.detachDomain(context.Background(), acct, "story", "unclaimed.example.com", "paul@keymail.dev"); ref == nil || ref.Status != 404 {
+	if ref := fx.srv.detachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "unclaimed.example.com", "paul@keymail.dev"); ref == nil || ref.Status != 404 {
 		t.Fatalf("refusal = %+v, want 404 for an unclaimed host", ref)
 	}
 }
@@ -853,7 +853,7 @@ func TestAttachNeverAliasesOntoASidecar(t *testing.T) {
 			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
 	)
 
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", "echo.example.com", "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "echo.example.com", "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
@@ -890,7 +890,7 @@ func TestAttachAliasesARouteThatLivesOnAnotherBox(t *testing.T) {
 	)
 
 	const host = "feed.grove.dev"
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "feed", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "feed", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
@@ -919,7 +919,7 @@ func TestAttachSkipsReplicaRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "feed", "feed.grove.dev", "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "feed", "feed.grove.dev", "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
@@ -942,7 +942,7 @@ func TestAttachRefusesWhenAnInstanceRecordCannotBeRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	const host = "feed.grove.dev"
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "feed", host, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "feed", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 500 {
 		t.Fatalf("refusal = %+v, want a retryable 500", ref)
 	}

@@ -73,10 +73,12 @@ func (s *Server) demoClaimCapabilityGates(ctx context.Context, op claimOp) (demo
 // The operation mutex serializes pickup, upload, abort and recovery. It is
 // separate from lifecycle locks, which are acquired in the normal order.
 func (s *Server) advanceDemoClaim(ctx context.Context, id string) error {
+	h, unhold := s.holdSigninShape() // spec §4.3: first, before any other lock
+	defer unhold()
 	defer s.acctLocks.lock("demo-claim:" + id)()
-	return s.advanceDemoClaimLocked(ctx, id)
+	return s.advanceDemoClaimLocked(ctx, h, id)
 }
-func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
+func (s *Server) advanceDemoClaimLocked(ctx context.Context, h signinHold, id string) error {
 	if !demobuild.ValidJobID(id) || s.cfg.HostClaim || s.store.claimGated() {
 		return ErrDemoToken
 	}
@@ -96,32 +98,32 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 			return err
 		}
 		if op.Phase == "committed" {
-			return s.finishDemoClaim(ctx, op)
+			return s.finishDemoClaim(ctx, h, op)
 		}
 		if op.Phase == "aborting" {
-			return s.continueDemoClaimAbort(ctx, op)
+			return s.continueDemoClaimAbort(ctx, h, op)
 		}
 		now := time.Now()
 		if !now.Before(op.Deadline) || now.Unix() >= op.SourceExpiresAt || (p.Until != 0 && now.UnixNano() >= p.Until) {
-			return s.beginDemoClaimAbort(ctx, op, "deadline")
+			return s.beginDemoClaimAbort(ctx, h, op, "deadline")
 		}
 		bounded, cancel := context.WithDeadline(ctx, op.Deadline)
 		defer cancel()
 		ctx = bounded
 		// Older in-flight claims must not cross the new commit prerequisite.
 		if op.Phase != "reserved" && !p.SourceCopied {
-			return s.beginDemoClaimAbort(ctx, op, "source_unready")
+			return s.beginDemoClaimAbort(ctx, h, op, "source_unready")
 		}
 		switch op.Phase {
 		case "reserved":
 			if !s.demoClaimEnabled() {
-				return s.beginDemoClaimAbort(ctx, op, "disabled")
+				return s.beginDemoClaimAbort(ctx, h, op, "disabled")
 			}
 			if gates, err := s.demoClaimCapabilityGates(ctx, op); err != nil {
-				return s.beginDemoClaimAbort(ctx, op, "capability", gates...)
+				return s.beginDemoClaimAbort(ctx, h, op, "capability", gates...)
 			}
 			if err = s.pinDemoClaim(ctx, &op); err != nil {
-				return s.beginDemoClaimAbort(ctx, op, "source_unready")
+				return s.beginDemoClaimAbort(ctx, h, op, "source_unready")
 			}
 			if err = s.claimBoundary("source-pin"); err != nil {
 				return err
@@ -129,7 +131,7 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 			if !p.SourceCopied {
 				if err = s.copyDemoClaimSource(ctx, &op); err != nil {
 					if errors.Is(err, errClaimSourceInvalid) || errors.Is(err, os.ErrNotExist) {
-						return s.beginDemoClaimAbort(ctx, op, "source_unready")
+						return s.beginDemoClaimAbort(ctx, h, op, "source_unready")
 					}
 					return err
 				}
@@ -140,7 +142,7 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 			if err = s.claimBoundary("pipeline"); err != nil {
 				return err
 			}
-			if _, err = s.createDemoClaimSeed(ctx, op); err != nil {
+			if _, err = s.createDemoClaimSeed(ctx, h, op); err != nil {
 				return err
 			}
 			if err = s.claimBoundary("seed-record"); err != nil {
@@ -172,7 +174,7 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 			return s.ensureDemoClaimHold(ctx, op, false)
 		case "freezing":
 			if !p.HoldReady && !s.demoClaimEnabled() {
-				return s.beginDemoClaimAbort(ctx, op, "disabled")
+				return s.beginDemoClaimAbort(ctx, h, op, "disabled")
 			}
 			if !p.HoldAck {
 				if len(p.Wire) == 0 {
@@ -227,7 +229,7 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 				return err
 			}
 			op.Phase = "committed"
-			return s.finishDemoClaim(ctx, op)
+			return s.finishDemoClaim(ctx, h, op)
 		default:
 			return ErrDemoToken
 		}
@@ -741,7 +743,7 @@ func (s *Server) commitDemoClaim(ctx context.Context, op claimOp) error {
 	return tx.Commit()
 }
 
-func (s *Server) finishDemoClaim(ctx context.Context, op claimOp) error {
+func (s *Server) finishDemoClaim(ctx context.Context, h signinHold, op claimOp) error {
 	for _, step := range []string{"open", "moved", "retire"} {
 		var n int
 		if err := s.store.db.QueryRowContext(ctx, `SELECT count(*) FROM demo_claim_outbox WHERE operation_id=? AND step=?`, op.ID, step).Scan(&n); err != nil {
@@ -788,7 +790,7 @@ func (s *Server) finishDemoClaim(ctx context.Context, op claimOp) error {
 			if err == nil {
 				func() {
 					defer s.lockApp(d.AccountSqid, d.App)()
-					err = s.retireDemoLocked(ctx, d, time.Now(), "claimed")
+					err = s.retireDemoLocked(ctx, h, d, time.Now(), "claimed")
 				}()
 			}
 		}
@@ -822,19 +824,21 @@ func (s *Server) finishDemoClaim(ctx context.Context, op claimOp) error {
 }
 
 func (s *Server) abortDemoClaim(ctx context.Context, id, reason string) error {
+	h, unhold := s.holdSigninShape() // spec §4.3: first, before any other lock
+	defer unhold()
 	defer s.acctLocks.lock("demo-claim:" + id)()
-	return s.abortDemoClaimLocked(ctx, id, reason)
+	return s.abortDemoClaimLocked(ctx, h, id, reason)
 }
-func (s *Server) abortDemoClaimLocked(ctx context.Context, id, reason string) error {
+func (s *Server) abortDemoClaimLocked(ctx context.Context, h signinHold, id, reason string) error {
 	return s.lifetimesStep(withDemoClaimOperation(ctx, id), true, func(ctx context.Context) error {
 		op, err := s.store.demoClaimOp(ctx, id)
 		if err != nil {
 			return err
 		}
-		return s.beginDemoClaimAbort(ctx, op, reason)
+		return s.beginDemoClaimAbort(ctx, h, op, reason)
 	})
 }
-func (s *Server) beginDemoClaimAbort(ctx context.Context, op claimOp, reason string, gates ...string) error {
+func (s *Server) beginDemoClaimAbort(ctx context.Context, h signinHold, op claimOp, reason string, gates ...string) error {
 	if op.Phase == "committed" || op.Phase == "done" {
 		return ErrDemoToken
 	}
@@ -862,15 +866,15 @@ func (s *Server) beginDemoClaimAbort(ctx context.Context, op claimOp, reason str
 		log.Printf("console: demo claim capability: refusing: %s", demoClaimGates(gates).names())
 	}
 	op.Phase = "aborting"
-	return s.continueDemoClaimAbort(ctx, op)
+	return s.continueDemoClaimAbort(ctx, h, op)
 }
-func (s *Server) continueDemoClaimAbort(ctx context.Context, op claimOp) error {
+func (s *Server) continueDemoClaimAbort(ctx context.Context, h signinHold, op claimOp) error {
 	p, err := s.claimProgress(ctx, op.ID)
 	if err != nil {
 		return err
 	}
 	if !p.Cleanup {
-		ok, err := s.abortDemoClaimSeed(ctx, op)
+		ok, err := s.abortDemoClaimSeed(ctx, h, op)
 		if err != nil || !ok {
 			return err
 		}
@@ -891,7 +895,7 @@ func (s *Server) continueDemoClaimAbort(ctx context.Context, op claimOp) error {
 			if p.Reason == "operator" {
 				reason = "operator"
 			}
-			return s.retireDemoLocked(ctx, d, time.Now(), reason)
+			return s.retireDemoLocked(ctx, h, d, time.Now(), reason)
 		}(); err != nil {
 			return err
 		}
@@ -913,9 +917,14 @@ func (s *Server) continueDemoClaimAbort(ctx context.Context, op claimOp) error {
 	if !p.AbortAck {
 		return nil
 	}
-	return s.finishDemoClaimAbort(ctx, op)
+	return s.finishDemoClaimAbort(ctx, h, op)
 }
-func (s *Server) finishDemoClaimAbort(ctx context.Context, op claimOp) error {
+func (s *Server) finishDemoClaimAbort(ctx context.Context, h signinHold, op claimOp) error {
+	// The reserved target holds no gate (set refuses it); asked before the
+	// trash marker all the same, as every purge asks (sign-in spec §4).
+	if err := s.signinGuard(ctx, h, op.Target.Sqid, op.Target.App); err != nil {
+		return err
+	}
 	defer s.lockAccount(op.Target.Sqid)()
 	defer s.lockApp(op.Target.Sqid, op.Target.App)()
 	if _, err := s.demoClaimSeedOperation(ctx, op); err != nil {
@@ -947,6 +956,11 @@ func (s *Server) finishDemoClaimAbort(ctx context.Context, op claimOp) error {
 	}
 	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id=? AND app=? AND lifetime=? AND demo_claim_op=? AND linked_link_id=''`, op.Target.AccountID, op.Target.App, op.Target.Lifetime, op.ID); err != nil {
+		return err
+	}
+	// The name's sign-in gate row goes with the row (spec §5.2); a demo
+	// target can hold none, so this deletes nothing in practice.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM signin_gates WHERE account_id=? AND app=?`, op.Target.AccountID, op.Target.App); err != nil {
 		return err
 	}
 	// The target's lifetime ended with its row (interactivepolicy.go),
@@ -998,11 +1012,14 @@ func (s *Server) reconcileDemoClaims(ctx context.Context, now time.Time) error {
 	}
 	var errs []error
 	for _, id := range ids {
-		unlock, ok := s.acctLocks.tryLock("demo-claim:" + id)
-		if !ok {
-			continue
-		}
 		func() {
+			// The sign-in shape lock, shared, first (spec §4.3), per item.
+			h, unhold := s.holdSigninShape()
+			defer unhold()
+			unlock, ok := s.acctLocks.tryLock("demo-claim:" + id)
+			if !ok {
+				return
+			}
 			defer unlock()
 			// The loop and backstop can select the same due row. Recheck after
 			// acquiring its lock so a completed pass cannot spend this budget twice.
@@ -1019,7 +1036,7 @@ func (s *Server) reconcileDemoClaims(ctx context.Context, now time.Time) error {
 				errs = append(errs, e)
 				return
 			}
-			if e = s.advanceDemoClaimLocked(ctx, id); e != nil {
+			if e = s.advanceDemoClaimLocked(ctx, h, id); e != nil {
 				errs = append(errs, e)
 			}
 			after, e := s.demoClaimCheckpoint(ctx, id)

@@ -597,7 +597,7 @@ func newWSScene(t *testing.T, fx tlsFixture, opts wsOpts) *wsScene {
 	// t.example.com is gated on the box only (spec §4.5: the hub passes the
 	// login and the cookie, the box judges them); tg.example.com on the hub
 	// only, whose gate judges and strips before the tunnel.
-	if err := s.hubReg.SetGate(wsHubGateHost, s.hash); err != nil {
+	if err := s.hubReg.SetGate(wsHubGateHost, s.hash, ""); err != nil {
 		t.Fatal(err)
 	}
 	s.hubStore = &callStore{Store: release.NewDirStore(t.TempDir())}
@@ -618,7 +618,7 @@ func newWSScene(t *testing.T, fx tlsFixture, opts wsOpts) *wsScene {
 		}
 	}
 	for _, h := range []string{wsHost, wsTunnelHost} {
-		if err := s.boxReg.SetGate(h, s.hash); err != nil {
+		if err := s.boxReg.SetGate(h, s.hash, ""); err != nil {
 			t.Fatal(err)
 		}
 	}

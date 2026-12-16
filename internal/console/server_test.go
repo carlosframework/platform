@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -40,6 +41,22 @@ type consoleFixture struct {
 	priv    ed25519.PrivateKey
 	pub     ed25519.PublicKey
 	sqid    string // the fixture account's public identity
+	// dials is the TLS fixture's logical-host table (consoleFixtureOptions.TLS),
+	// nil otherwise; addDial adds to it.
+	dials *signinDials
+	ca    *signinCA
+	// dbPath is the console database's file, for a Reopen over it.
+	dbPath string
+}
+
+// addDial routes a dial of host:443 (host may be "*.<domain>") to addr, on
+// a TLS fixture.
+func (fx *consoleFixture) addDial(t *testing.T, host, addr string) {
+	t.Helper()
+	if fx.dials == nil {
+		t.Fatal("addDial: the fixture is not a TLS fixture")
+	}
+	fx.dials.add(host, addr)
 }
 
 func newConsoleFixture(t *testing.T) *consoleFixture {
@@ -90,6 +107,23 @@ type consoleFixtureOptions struct {
 	// Tweak, when set, edits the server's Config before NewServer reads
 	// it.
 	Tweak func(*Config)
+	// TLS serves the console over TLS from a CA minted for this test
+	// (signin_tls_test.go), as https://console.test: fx.ts.URL and
+	// Config.Origin are both that origin, and http.DefaultTransport is
+	// replaced, for the test, by one that trusts the CA and dials the
+	// logical host to the listener (fx.addDial adds hosts).
+	TLS bool
+	// Reopen, when set, opens that database instead of a fresh one, with
+	// OpenGated when Gated, and seeds nothing into it; a console with
+	// Config.HostClaim then runs ConfigureClaimRuntime as serve does.
+	Reopen *consoleReopen
+}
+
+// consoleReopen is consoleFixtureOptions.Reopen: an existing console
+// database.
+type consoleReopen struct {
+	Path  string
+	Gated bool
 }
 
 // newConsoleFixtureWith builds the fixture o describes.
@@ -112,8 +146,15 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 		served = o.WrapReleases(served)
 	}
 	// A copy of the migrated template, through the real Open
-	// (storetemplate_test.go).
-	st, err := openTestDB(filepath.Join(t.TempDir(), "console.db"))
+	// (storetemplate_test.go); a reopened database is opened as it is.
+	dbPath, open := filepath.Join(t.TempDir(), "console.db"), openTestDB
+	if o.Reopen != nil {
+		dbPath, open = o.Reopen.Path, Open
+		if o.Reopen.Gated {
+			open = OpenGated
+		}
+	}
+	st, err := open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,8 +169,7 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	if o.Wrap != nil {
 		h = o.Wrap(h)
 	}
-	ts := httptest.NewServer(h)
-	t.Cleanup(ts.Close)
+	ts, ca, dials := fixtureListener(t, h, o.TLS)
 	cfg := Config{
 		Origin:     ts.URL,
 		Keymail:    fk.srv.URL,
@@ -158,6 +198,16 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	// A console that has been up a while: the canary-retire guard does not
 	// vouch for the window before a console started (recentRecordDeletion).
 	srv.startedAt = time.Now().Add(-24 * time.Hour)
+	fx := &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath,
+		priv: priv, pub: pub, sqid: release.OpsAccount, dials: dials, ca: ca, dbPath: dbPath}
+	if o.Reopen != nil {
+		// Over a database that already holds its people and apps; a claims
+		// console then binds its runtime exactly as serve does.
+		if err := srv.ConfigureClaimRuntime(context.Background()); err != nil {
+			t.Fatalf("ConfigureClaimRuntime: %v", err)
+		}
+		return fx
+	}
 	// paul owns the built-in ops account (created by NewServer's backfill),
 	// which claims kass — the shape a deployment is in once the pre-accounts
 	// grants have been mapped onto memberships.
@@ -170,8 +220,25 @@ func newConsoleFixtureWith(t *testing.T, o consoleFixtureOptions) *consoleFixtur
 	witnessDeletionEvidence(t, srv, relStore)
 	witnessRecordWritesLocked(t, srv, relStore)
 	witnessImageKeys(t, relStore)
-	return &consoleFixture{ts: ts, srv: srv, st: st, fk: fk, rel: relStore, regPath: regPath,
-		priv: priv, pub: pub, sqid: release.OpsAccount}
+	return fx
+}
+
+// fixtureListener starts the console's listener: plain HTTP, or with tlsOn
+// a TLS listener for signinConsoleOrigin over a CA minted for the test,
+// whose URL is then that logical origin (the dial table maps it back).
+func fixtureListener(t *testing.T, h http.Handler, tlsOn bool) (*httptest.Server, *signinCA, *signinDials) {
+	t.Helper()
+	if !tlsOn {
+		ts := httptest.NewServer(h)
+		t.Cleanup(ts.Close)
+		return ts, nil, nil
+	}
+	ca := newSigninCA(t)
+	dials := useSigninTransport(t, ca)
+	ts := newSigninTLSServer(t, ca, h)
+	dials.add(strings.TrimPrefix(signinConsoleOrigin, "https://"), ts.Listener.Addr().String())
+	ts.URL = signinConsoleOrigin
+	return ts, ca, dials
 }
 
 // fixtureS3Store starts an s3fake over seeded's DirStore, attaches it to
@@ -200,6 +267,9 @@ func fixtureS3Store(t *testing.T, seeded release.Store, lat *perfLatency, rec *p
 	s, err := release.NewDeploymentS3Store(context.Background(), "carlos-fixture")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if lat.Wrap != nil {
+		s.Client = awss3.New(s.Client.Options(), func(o *awss3.Options) { o.HTTPClient = lat.Wrap(o.HTTPClient) })
 	}
 	return TimeS3Store(s, rec)
 }

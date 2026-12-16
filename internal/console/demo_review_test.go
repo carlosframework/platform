@@ -88,7 +88,7 @@ func TestDemoZoneRecordCreators(t *testing.T) {
 				rec := provision.Record{Schema: 1, Account: "other", App: "shop", Host: host, Channel: "edge", Kind: "static"}
 				var err error
 				if lifetime {
-					_, err = s.createRecordWithLifetime(t.Context(), rec, "life")
+					_, err = s.createRecordWithLifetime(t.Context(), testSigninHold(s), rec, "life")
 				} else {
 					_, err = s.createRecordMarked(t.Context(), rec)
 				}
@@ -274,7 +274,7 @@ func TestDemoZoneSeedImportDoors(t *testing.T) {
 
 func TestDemoZoneDescriptorDoesNotAuthorizeCreate(t *testing.T) {
 	s, d, j, out := demoPublishFixture(t)
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	rec, err := provision.GetRecord(t.Context(), s.cfg.Releases, j.Account, j.App, j.Host)
@@ -284,8 +284,11 @@ func TestDemoZoneDescriptorDoesNotAuthorizeCreate(t *testing.T) {
 	// Even the exact signed identity cannot grant an ordinary caller access.
 	for _, create := range []func() error{
 		func() error { _, err := s.createRecordMarked(t.Context(), *rec); return err },
-		func() error { _, err := s.createRecordWithLifetime(t.Context(), *rec, j.Lifetime); return err },
-		func() error { return s.createSeedRecord(t.Context(), seedCreate{}, *rec) },
+		func() error {
+			_, err := s.createRecordWithLifetime(t.Context(), testSigninHold(s), *rec, j.Lifetime)
+			return err
+		},
+		func() error { return s.createSeedRecord(t.Context(), testSigninHold(s), seedCreate{}, *rec) },
 	} {
 		err := create()
 		var ref *hostsUsedError
@@ -338,7 +341,7 @@ func TestDemoZoneFirstDeployAndAttach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, ref := s.attachDomain(t.Context(), acct, fromApp, "alias."+fromDomain, "static", "stable", "operator@example.com")
+	_, ref := s.attachDomain(t.Context(), testSigninHold(s), acct, fromApp, "alias."+fromDomain, "static", "stable", "operator@example.com")
 	if ref == nil || ref.Status != 409 || ref.Msg != demoCopy["DEMO-POLICY"] {
 		t.Fatalf("attach: %+v", ref)
 	}

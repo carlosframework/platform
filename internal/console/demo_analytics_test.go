@@ -111,7 +111,7 @@ func TestDemoPurgeStraysAndLateFlush(t *testing.T) {
 			if _, err := s.cfg.Releases.Put(t.Context(), key, []byte("{}"), ""); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.expireDemoLocked(t.Context(), d, now); err != nil {
+			if err := s.expireDemoLocked(t.Context(), testSigninHold(s), d, now); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, err := s.cfg.Releases.Get(t.Context(), key); !errors.Is(err, os.ErrNotExist) {

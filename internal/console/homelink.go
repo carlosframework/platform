@@ -555,6 +555,11 @@ func (s *Server) handleAPIHomeLinkPublish(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	// The sign-in shape lock, shared, before the link's mutex and held
+	// through the publication: a protected app is not published through
+	// a link (spec §4).
+	sh, unhold := s.holdSigninShape()
+	defer unhold()
 	s.homeLink.ops.Lock()
 	defer s.homeLink.ops.Unlock()
 	l, ok := s.homeLinkHeld(w, reg)
@@ -563,6 +568,10 @@ func (s *Server) handleAPIHomeLinkPublish(w http.ResponseWriter, r *http.Request
 	}
 	acct, ok := s.homeLinkAppAccount(w, strings.TrimSpace(req.Account), app)
 	if !ok {
+		return
+	}
+	if ref := s.refuseIfSigninProtected(r.Context(), sh, acct, app); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
 	host, ok := s.homeLinkAppHost(w, reg, acct, app)

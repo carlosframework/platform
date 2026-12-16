@@ -97,7 +97,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		fx := newConsoleFixture(t)
 		tempApp(t, fx, "tmp-a", now.Add(29*24*time.Hour))
 		release.TrashApp(ctx, fx.rel, fx.sqid, "tmp-a", "paul@keymail.dev", at)
-		if err := fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(true)); err != nil {
+		if err := fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true)); err != nil {
 			t.Fatal(err)
 		}
 		l := lifeOf(t, fx, "tmp-a")
@@ -108,7 +108,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 	t.Run("live permanent row, marker present: trashed, no early purge", func(t *testing.T) {
 		fx := newConsoleFixture(t)
 		release.TrashApp(ctx, fx.rel, fx.sqid, "kass", "paul@keymail.dev", at)
-		fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "kass", now, always(true))
+		fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "kass", now, always(true))
 		if l := lifeOf(t, fx, "kass"); l.DeletedAt != at.Unix() || l.PurgeAfter != 0 {
 			t.Fatalf("row = %+v", l)
 		}
@@ -119,7 +119,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		release.TrashApp(ctx, fx.rel, fx.sqid, "tmp-a", "expiry", at)
 		fx.st.TrashAppRow(OpsAccountID, "tmp-a", at)
 		fx.st.SetRestoring(OpsAccountID, "tmp-a", true)
-		fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(true))
+		fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true))
 		if l := lifeOf(t, fx, "tmp-a"); l.Restoring || !l.Trashed() || l.PurgeAfter != at.Unix()+72*3600 {
 			t.Fatalf("row = %+v", l)
 		}
@@ -129,7 +129,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		tempApp(t, fx, "tmp-a", now.Add(time.Hour))
 		fx.st.TrashAppRow(OpsAccountID, "tmp-a", at)
 		fx.st.SetRestoring(OpsAccountID, "tmp-a", true)
-		fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(true))
+		fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true))
 		if l := lifeOf(t, fx, "tmp-a"); l.Trashed() || l.Restoring || l.PurgeAfter != 0 {
 			t.Fatalf("row = %+v", l)
 		}
@@ -138,7 +138,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		fx := newConsoleFixture(t)
 		tempApp(t, fx, "tmp-a", now.Add(-time.Minute))
 		fx.st.TrashAppRow(OpsAccountID, "tmp-a", at)
-		fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(true))
+		fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true))
 		l := lifeOf(t, fx, "tmp-a")
 		if l.Trashed() || l.ExpiresAt != now.Add(temporaryTTLDefault).Unix() {
 			t.Fatalf("row = %+v, want live with expiry now+7d", l)
@@ -148,7 +148,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		fx := newConsoleFixture(t)
 		fx.st.CreateTemporaryAppIn(OpsAccountID, "tmp-a", "paul@keymail.dev", now, now.Add(time.Hour))
 		fx.st.TrashAppRow(OpsAccountID, "tmp-a", at)
-		fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(true))
+		fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true))
 		if l := lifeOf(t, fx, "tmp-a"); l != nil {
 			t.Fatalf("row = %+v, want it gone", l)
 		}
@@ -158,7 +158,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		fx.st.CreateTemporaryAppIn(OpsAccountID, "tmp-a", "paul@keymail.dev", now, now.Add(time.Hour))
 		fx.st.TrashAppRow(OpsAccountID, "tmp-a", at)
 		before := *lifeOf(t, fx, "tmp-a")
-		fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(false))
+		fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(false))
 		if l := lifeOf(t, fx, "tmp-a"); l == nil || *l != before {
 			t.Fatalf("row = %+v, want unchanged %+v", l, before)
 		}
@@ -167,7 +167,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		fx := newConsoleFixture(t)
 		tempApp(t, fx, "tmp-a", now.Add(time.Hour))
 		before := *lifeOf(t, fx, "tmp-a")
-		fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(true))
+		fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true))
 		if l := lifeOf(t, fx, "tmp-a"); *l != before {
 			t.Fatalf("row = %+v, want unchanged", l)
 		}
@@ -177,7 +177,7 @@ func TestSettleAppEachCombination(t *testing.T) {
 		tempApp(t, fx, "tmp-a", now.Add(time.Hour))
 		fx.rel.Put(ctx, release.AppTombstoneKey(fx.sqid, "tmp-a"), []byte("{"), "")
 		before := *lifeOf(t, fx, "tmp-a")
-		if err := fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "tmp-a", now, always(true)); err == nil {
+		if err := fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true)); err == nil {
 			t.Fatal("settleApp believed an unparseable marker")
 		}
 		if l := lifeOf(t, fx, "tmp-a"); *l != before {

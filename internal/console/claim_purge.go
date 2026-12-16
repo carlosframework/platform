@@ -116,6 +116,11 @@ func (p *ClaimPurgeCoordinator) Request(ctx context.Context, account, app, id, r
 	if id == "" || (reason != "owner" && reason != "automatic") {
 		return "", hostops.ErrIdentity
 	}
+	// Before the reservation, the purge's first write: the automatic purge
+	// of a marker written straight to the bucket reaches no door's check.
+	if err = s.signinClaimGuard(ctx, "purge", account, app); err != nil {
+		return "", err
+	}
 	control, _, err := s.store.AppFlags(acct.ID, app)
 	if err != nil {
 		return "", err
@@ -212,6 +217,12 @@ func (p *ClaimPurgeCoordinator) Resume(ctx context.Context, account, app, id, ap
 	}
 	if j.Phase == "done" && a.Value.Op == nil {
 		return w.RemovePurgeJournal(ctx, account, app, id)
+	}
+	// A purge reserved before the app's gate was set waits for the gate.
+	if j.Phase != "done" {
+		if err = s.signinClaimGuard(ctx, "purge", account, app); err != nil {
+			return err
+		}
 	}
 	// BeginPurge transfers a reserved journal or replays the existing op.
 	h, err := w.BeginPurge(ctx, account, app, appID, id, p.Owner)

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // The console's instance-record readers (self-serve moves plan 1, Task 6).
@@ -21,13 +22,23 @@ import (
 // tombstone or an absent one is os.ErrNotExist, a corrupt body
 // provision.ErrRecordCorrupt, and a read that could not be judged its error.
 func (s *Server) readRecord(ctx context.Context, acct, app, host string) (*provision.Record, string, error) {
-	return provision.ReadRecordJudged(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct, app, host)
+	return readRecordIn(ctx, s.cfg.Releases, acct, app, host)
+}
+
+// readRecordIn is readRecord from st.
+func readRecordIn(ctx context.Context, st release.Store, acct, app, host string) (*provision.Record, string, error) {
+	return provision.ReadRecordJudged(ctx, st, provision.JudgeFrom(ctx), acct, app, host)
 }
 
 // observeRecord is one observation of acct/app/host's record under the
 // context's judge, for a caller that acts on the exact bytes it read.
 func (s *Server) observeRecord(ctx context.Context, acct, app, host string) provision.Observation {
-	return provision.JudgeFrom(ctx).Observe(ctx, s.cfg.Releases, acct, app, host)
+	return observeRecordIn(ctx, s.cfg.Releases, acct, app, host)
+}
+
+// observeRecordIn is observeRecord from st.
+func observeRecordIn(ctx context.Context, st release.Store, acct, app, host string) provision.Observation {
+	return provision.JudgeFrom(ctx).Observe(ctx, st, acct, app, host)
 }
 
 // listRecords is ListRecords under the context's judge, read as
@@ -49,7 +60,12 @@ func (s *Server) listRecordsStrict(ctx context.Context, acct, app string, max in
 // records, truncation and skipped hosts in the same order.
 // TestListRecordsCompleteMatchesProvision holds the two together.
 func (s *Server) listRecordsComplete(ctx context.Context, acct, app string, max int) ([]provision.Record, bool, []string, error) {
-	st, j := s.cfg.Releases, provision.JudgeFrom(ctx)
+	return listRecordsCompleteIn(ctx, s.cfg.Releases, acct, app, max)
+}
+
+// listRecordsCompleteIn is listRecordsComplete from st.
+func listRecordsCompleteIn(ctx context.Context, st release.Store, acct, app string, max int) ([]provision.Record, bool, []string, error) {
+	j := provision.JudgeFrom(ctx)
 	if max < 0 {
 		max = 0
 	}

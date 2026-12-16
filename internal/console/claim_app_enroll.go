@@ -2,7 +2,11 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+
+	"github.com/carlosframework/platform/internal/apppolicy"
 )
 
 // policyWriterRefused is a create that could not take the policy writer
@@ -142,4 +146,46 @@ func (s *Server) clearForCreate(ctx context.Context, acct *Account, app string, 
 		return false, fmt.Errorf("%w: the writer holding ended during the clear", errAppPolicyClear)
 	}
 	return true, nil
+}
+
+// appPolicyPresent reads the name's policy key. Only confirmed absence is
+// false; an error reading the key is errAppPolicyClear, so a create that
+// cannot tell fails closed as a failed clear.
+func (s *Server) appPolicyPresent(ctx context.Context, acct *Account, app string) (bool, error) {
+	key := apppolicy.Key(acct.Sqid, app)
+	if _, _, err := s.cfg.Releases.Get(ctx, key); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("%w: read %s: %w", errAppPolicyClear, key, err)
+	}
+	return true, nil
+}
+
+// clearAppPolicy deletes an earlier app's policy at the name's key. It reads
+// first: deployments built from infra/modules/region-host deny
+// s3:DeleteObject across the deployment bucket, and a delete is sent even for
+// an absent key, so confirmed absence sends no delete (Astra plan R5-1). A
+// present object is deleted as the app's "app-policy-clear" mutation; any
+// failure, an access-denied delete included, is errAppPolicyClear. Under
+// claims a failed delete is an issued effect: it settles uncertain and leaves
+// the name's admission closed, so later creates of the name fail closed until
+// claim recovery covers it (a follow-up for claim activation).
+//
+// announce reports a delete that may have landed (policyWriteMayHaveLanded):
+// the caller moves the app-policy token (#1357) once it has settled the
+// clear against its holding, so a slow announcement never reads as the
+// holding ending during the clear.
+func (s *Server) clearAppPolicy(ctx context.Context, acct *Account, app string) (announce bool, err error) {
+	if present, err := s.appPolicyPresent(ctx, acct, app); err != nil || !present {
+		return false, err
+	}
+	err = s.appMutation(ctx, acct, app, "app-policy-clear", func(ctx context.Context) error {
+		err := apppolicy.Delete(ctx, s.cfg.Releases, acct.Sqid, app)
+		announce = policyWriteMayHaveLanded(err)
+		return err
+	})
+	if err != nil {
+		return announce, fmt.Errorf("%w: %w", errAppPolicyClear, err)
+	}
+	return announce, nil
 }

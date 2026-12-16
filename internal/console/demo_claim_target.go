@@ -321,7 +321,7 @@ func (s *Server) demoClaimAppMutationError(ctx context.Context, sqid, app string
 	if s.store == nil {
 		return nil
 	}
-	acct, err := s.store.AccountBySqid(sqid)
+	acct, err := s.store.AccountBySqidContext(ctx, sqid)
 	if err != nil {
 		return err
 	}

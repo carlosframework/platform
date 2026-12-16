@@ -859,7 +859,7 @@ func (s *apiSession) sendJSONHeader(ctx context.Context, method, path string, in
 	}
 	defer res.Body.Close()
 	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
-		return res.StatusCode, res.Header, nil, offerConsoleMoved(merr)
+		return res.StatusCode, res.Header, nil, offerConsoleMovedFor(ctx, merr)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
@@ -3553,6 +3553,13 @@ type apiInstanceRecord struct {
 	// column can give, since the person reading it is checking whether
 	// something private is exposed.
 	Gated *bool `json:"gated"`
+	// GateKind is what the record enforces ("password", "signin" or "") and
+	// SigninState what the owner asked for ("", "on", "pending", "off"):
+	// sign-in gate spec §22 item 3. A pending change's direction is
+	// GateKind's. An older console sends neither, and a gated host is then
+	// a password gate, as before.
+	GateKind    string `json:"gate_kind"`
+	SigninState string `json:"signin_state"`
 	// DBBytes is the instance's SQLite database size as its box last
 	// measured it (instanceListRecord.DBBytes). nil when unknown, or from a
 	// console that predates the field — the DB column prints a dash.
@@ -4083,16 +4090,6 @@ func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, he
 	return res.Instances, res.Truncated, res.Total, nil
 }
 
-// errGateOpen is instanceGatePass's answer for a host with no gate left on it.
-var errGateOpen = errors.New("no password gate is set on this host")
-
-// gatePassRefused is instanceGatePass's answer when the console will not
-// issue a pass at all, as distinct from failing to.
-type gatePassRefused struct{ err error }
-
-func (e *gatePassRefused) Error() string { return e.err.Error() }
-func (e *gatePassRefused) Unwrap() error { return e.err }
-
 // instanceGatePass asks the console for a short-lived gate cookie for one
 // gated host (handleAPIInstanceGatePass), so the deploy watch can read the
 // version through the password page instead of timing out on it
@@ -4126,7 +4123,7 @@ func (s *apiSession) instanceGatePass(ctx context.Context, a apiAcct, app, host 
 	if err := json.Unmarshal(body, &pass); err != nil || pass.Name == "" || pass.Value == "" {
 		return "", fmt.Errorf("gate pass: unreadable response")
 	}
-	return (&http.Cookie{Name: pass.Name, Value: pass.Value}).String(), nil
+	return passCookie(pass.Name, pass.Value)
 }
 
 // shown is the record's host as printed: PublicHost, or Host.

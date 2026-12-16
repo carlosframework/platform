@@ -43,13 +43,13 @@ type createPlan struct {
 // admitted on runs (the create, seed and import doors): s.lockApp, then
 // withHostname, then createRecordWithLifetimeLocked. lifetime is the
 // apps.lifetime the door read before taking any lock.
-func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Record, lifetime string) (*provision.Record, error) {
+func (s *Server) createRecordWithLifetime(ctx context.Context, h signinHold, rec provision.Record, lifetime string) (*provision.Record, error) {
 	trace := objstore.TraceFrom(ctx) // a private create's timing (#1653 Step 0)
 	defer trace.Step("record")()
 	var out *provision.Record
 	err := s.withAppHost(rec.Account, rec.App, rec.Host, func() error {
 		var err error
-		if out, err = s.createRecordWithLifetimeLocked(ctx, rec, lifetime); err == nil {
+		if out, err = s.createRecordWithLifetimeLocked(ctx, h, rec, lifetime); err == nil {
 			instanceCreateStage(instanceCreateAfterRecordWrite, rec.Host) // still under both locks
 		}
 		return err
@@ -64,7 +64,7 @@ func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Rec
 // untouched), *hostHeldError, *regionalHostError, *lifetimeAppError,
 // errLifetimeSettling, errLifetimePending, or a read error with nothing
 // persisted.
-func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provision.Record, lifetime string) (*provision.Record, error) {
+func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, h signinHold, rec provision.Record, lifetime string) (*provision.Record, error) {
 	defer s.copiesCreateNameLock(ctx)()
 	if err := s.demoRecordReservation(ctx, rec); err != nil {
 		return nil, err
@@ -145,7 +145,7 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 		return nil, err
 	}
 	// Step 2.
-	plan, err := s.planCreateLocked(ctx, acct, rec)
+	plan, err := s.planCreateLocked(ctx, h, acct, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +220,7 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if err := s.allocSlotLocked(ctx, a); err != nil {
 		return nil, err
 	}
-	if err := s.allocCleanLocked(ctx, a, a.StaleETag, plan); err != nil {
+	if err := s.allocCleanLocked(ctx, h, a, a.StaleETag, plan); err != nil {
 		return nil, err
 	}
 	return s.allocRecordLocked(ctx, a, true)
@@ -272,7 +272,7 @@ func (s *Server) lifetimeAppCheck(ctx context.Context, sqid, app, lifetime strin
 // slot owned by another key with any record present under that key (valid,
 // stale-looking or corrupt), or a holder hostHolder finds, refuses the
 // create: another owner's slot is an orphan only when no record exists.
-func (s *Server) planCreateLocked(ctx context.Context, acct *Account, rec provision.Record) (createPlan, error) {
+func (s *Server) planCreateLocked(ctx context.Context, h signinHold, acct *Account, rec provision.Record) (createPlan, error) {
 	host := rec.Host
 	for round := 0; ; round++ {
 		obs, err := s.classifyLocked(ctx, rec.Account, rec.App, host)
@@ -315,7 +315,7 @@ func (s *Server) planCreateLocked(ctx context.Context, acct *Account, rec provis
 				// create then classifies again. Nothing is durable before
 				// the cleanup row, so a failure there (the copy among
 				// them) touches nothing and answers pending.
-				switch err := s.retireStaleLocked(ctx, rec.Account, rec.App, host, obs, true); {
+				switch err := s.retireStaleLocked(ctx, h, rec.Account, rec.App, host, obs, true); {
 				case err == nil:
 				case errors.Is(err, errLifetimeSettling), errors.Is(err, errLifetimePending):
 					return createPlan{}, err
@@ -326,7 +326,7 @@ func (s *Server) planCreateLocked(ctx context.Context, acct *Account, rec provis
 				}
 				continue
 			}
-			if err := s.retireSlotOrphanLocked(ctx, host, slot, obs.SlotETag, ""); err != nil {
+			if err := s.retireSlotOrphanLocked(ctx, h, host, slot, obs.SlotETag, ""); err != nil {
 				return createPlan{}, err
 			}
 			continue
@@ -422,9 +422,9 @@ func (s *Server) allocSlotLocked(ctx context.Context, a Allocation) error {
 // allocCleanLocked is step 5: the stale body under this key, on its ETag,
 // and the best-effort stale body under the retired slot's previous owner.
 // Any failure, a conflict included, leaves the allocation pending.
-func (s *Server) allocCleanLocked(ctx context.Context, a Allocation, staleETag string, plan createPlan) error {
+func (s *Server) allocCleanLocked(ctx context.Context, h signinHold, a Allocation, staleETag string, plan createPlan) error {
 	if staleETag != "" {
-		if err := s.deleteRecordIfMatch(ctx, a.Account, a.App, provision.RecordKey(a.Account, a.App, a.Host), staleETag); err != nil {
+		if err := s.deleteRecordIfMatch(ctx, h, a.Account, a.App, provision.RecordKey(a.Account, a.App, a.Host), staleETag); err != nil {
 			log.Printf("console: lifetimes: allocation %s of %s: remove the stale record: %v (pending)", a.OpID, a.Host, err)
 			jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: remove the stale record: %w (pending)", a.OpID, a.Host, err))
 			return errLifetimePending
@@ -432,7 +432,7 @@ func (s *Server) allocCleanLocked(ctx context.Context, a Allocation, staleETag s
 	}
 	if plan.ownerStaleETag != "" {
 		key := provision.RecordKey(plan.ownerAccount, plan.ownerApp, a.Host)
-		if err := s.deleteRecordIfMatch(ctx, plan.ownerAccount, plan.ownerApp, key, plan.ownerStaleETag); err != nil {
+		if err := s.deleteRecordIfMatch(ctx, h, plan.ownerAccount, plan.ownerApp, key, plan.ownerStaleETag); err != nil {
 			log.Printf("console: lifetimes: allocation %s of %s: remove the stale record under %s/%s: %v (pending)",
 				a.OpID, a.Host, plan.ownerAccount, plan.ownerApp, err)
 			jobFailed(ctx, fmt.Errorf("lifetimes: allocation %s of %s: remove the stale record under %s/%s: %w (pending)",
@@ -450,7 +450,7 @@ func (s *Server) allocCleanLocked(ctx context.Context, a Allocation, staleETag s
 // conditional delete. A body gone already, or one the create's plan would
 // not have removed (corrupt), is done. A read or delete that fails leaves
 // the allocation pending, so recovery returns to it, logged once an hour.
-func (s *Server) allocPrevOwnerCleanLocked(ctx context.Context, a Allocation) error {
+func (s *Server) allocPrevOwnerCleanLocked(ctx context.Context, h signinHold, a Allocation) error {
 	if a.PrevOwnerKey == "" {
 		return nil
 	}
@@ -474,7 +474,7 @@ func (s *Server) allocPrevOwnerCleanLocked(ctx context.Context, a Allocation) er
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: the slot moved while removing the previous owner's record (pending)", a.OpID, a.Host)
 		return errLifetimePending
 	}
-	if err := s.deleteRecordIfMatch(ctx, acct, app, a.PrevOwnerKey, prev.ETag); err != nil {
+	if err := s.deleteRecordIfMatch(ctx, h, acct, app, a.PrevOwnerKey, prev.ETag); err != nil {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: remove the stale record %s: %v (pending)", a.OpID, a.Host, a.PrevOwnerKey, err)
 		jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s: remove the stale record %s: %w (pending)", a.OpID, a.Host, a.PrevOwnerKey, err))
 		return errLifetimePending
@@ -602,7 +602,7 @@ const (
 // lock table). nil: the slot is retired and the row committed;
 // errLifetimeSettling: a successor took the slot (the row is void);
 // errLifetimePending: the row is pending; anything else: nothing durable.
-func (s *Server) retireSlotOrphanLocked(ctx context.Context, host string, slot *provision.HostIncarnation, slotETag, cancels string) error {
+func (s *Server) retireSlotOrphanLocked(ctx context.Context, h signinHold, host string, slot *provision.HostIncarnation, slotETag, cancels string) error {
 	opID, err := newLifetimeOpID()
 	if err != nil {
 		return err
@@ -617,13 +617,13 @@ func (s *Server) retireSlotOrphanLocked(ctx context.Context, host string, slot *
 	if err != nil {
 		return fmt.Errorf("console: lifetimes: begin the orphan retirement of %s: %w", host, err)
 	}
-	return s.orphanStepsLocked(ctx, r)
+	return s.orphanStepsLocked(ctx, h, r)
 }
 
 // orphanStepsLocked is O1: the slot retired by CAS from the captured ETag,
 // then any body under the key (a late write, stale under the retired slot)
 // deleted on its ETag, then the row committed.
-func (s *Server) orphanStepsLocked(ctx context.Context, r Retirement) error {
+func (s *Server) orphanStepsLocked(ctx context.Context, h signinHold, r Retirement) error {
 	switch disp, err := s.retireSlotLocked(ctx, r); disp {
 	case slotSuperseded:
 		return s.settleRetirement(ctx, r, lifetimeVoid, errLifetimeSettling)
@@ -632,7 +632,7 @@ func (s *Server) orphanStepsLocked(ctx context.Context, r Retirement) error {
 		jobFailed(ctx, fmt.Errorf("lifetimes: orphan retirement %s of %s: retire the slot: %w (pending)", r.OpID, r.Host, err))
 		return errLifetimePending
 	}
-	if err := s.deleteUnderRetiredSlot(ctx, r, false); err != nil {
+	if err := s.deleteUnderRetiredSlot(ctx, h, r, false); err != nil {
 		log.Printf("console: lifetimes: orphan retirement %s of %s: remove the body: %v (pending)", r.OpID, r.Host, err)
 		jobFailed(ctx, fmt.Errorf("lifetimes: orphan retirement %s of %s: remove the body: %w (pending)", r.OpID, r.Host, err))
 		return errLifetimePending
@@ -686,7 +686,7 @@ func (s *Server) retireSlotLocked(ctx context.Context, r Retirement) (slotDispos
 // conflict means another body landed meanwhile, stale all the same: with
 // again it is observed and deleted once more (a further conflict is an
 // error), without it the conflict is logged and left.
-func (s *Server) deleteUnderRetiredSlot(ctx context.Context, r Retirement, again bool) error {
+func (s *Server) deleteUnderRetiredSlot(ctx context.Context, h signinHold, r Retirement, again bool) error {
 	key := provision.RecordKey(r.Account, r.App, r.Host)
 	for round := 0; ; round++ {
 		obs, err := s.classifyLocked(ctx, r.Account, r.App, r.Host)
@@ -701,7 +701,7 @@ func (s *Server) deleteUnderRetiredSlot(ctx context.Context, r Retirement, again
 			log.Printf("console: lifetimes: retirement %s of %s: the slot moved on (%+v); the body under %s is not this retirement's to remove", r.OpID, r.Host, slot, key)
 			return nil
 		}
-		err = s.deleteRecordIfMatch(ctx, r.Account, r.App, key, obs.ETag)
+		err = s.deleteRecordIfMatch(ctx, h, r.Account, r.App, key, obs.ETag)
 		switch {
 		case err == nil, !errors.Is(err, release.ErrCASConflict):
 			return err

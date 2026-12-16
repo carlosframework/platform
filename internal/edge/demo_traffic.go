@@ -125,6 +125,10 @@ func demoPlatformResponse(r *http.Request) {
 // serveDemoTraffic is the demo-only route. It never enters a shared cache,
 // local-asset catch, held-stream reconnect, or raw-socket upgrade path.
 func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up upstream) {
+	// The sign-in rule (signin.go) at the entry both demo paths reach.
+	if e.signinDemoGuard(dst, r, up, true) {
+		return
+	}
 	host, valid := demoAuthority(r.Host)
 	if !valid {
 		serveDemoPlain(dst, r, 400, "DEMO-GONE")

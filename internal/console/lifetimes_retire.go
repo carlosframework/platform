@@ -81,7 +81,7 @@ const retireRounds = 10
 // retireRecordWithLifetime retires acct/app/host's record as expect states,
 // under s.lockApp then the hostname lock (the lock table). See
 // retireRecordWithLifetimeLocked for the answers.
-func (s *Server) retireRecordWithLifetime(ctx context.Context, acct, app, host string, expect provision.RetireExpectation) error {
+func (s *Server) retireRecordWithLifetime(ctx context.Context, h signinHold, acct, app, host string, expect provision.RetireExpectation) error {
 	if expect.Set() > 1 {
 		return errRetireExpectation
 	}
@@ -89,7 +89,7 @@ func (s *Server) retireRecordWithLifetime(ctx context.Context, acct, app, host s
 	// deletion itself, for the record as they find it.
 	s.noteRecordDeletion(acct, app, time.Now())
 	return s.withAppHost(acct, app, host, func() error {
-		return s.retireRecordWithLifetimeLocked(ctx, acct, app, host, expect)
+		return s.retireRecordWithLifetimeLocked(ctx, h, acct, app, host, expect)
 	})
 }
 
@@ -102,7 +102,7 @@ func (s *Server) retireRecordWithLifetime(ctx context.Context, acct, app, host s
 // (another operation of the hostname is pending), errRetireRefused,
 // errLifetimePending, errRetireExpectation, or a read error with nothing
 // persisted.
-func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, host string, expect provision.RetireExpectation) error {
+func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, h signinHold, acct, app, host string, expect provision.RetireExpectation) error {
 	if expect.Set() > 1 {
 		return errRetireExpectation
 	}
@@ -142,14 +142,14 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 	case !obs.Present && slot == nil: // (a)
 		return nil
 	case !obs.Present && liveOwned: // (b): an orphan
-		if err := s.retireSlotOrphanLocked(ctx, host, slot, obs.SlotETag, ""); !errors.Is(err, errLifetimeSettling) {
+		if err := s.retireSlotOrphanLocked(ctx, h, host, slot, obs.SlotETag, ""); !errors.Is(err, errLifetimeSettling) {
 			return err
 		}
 		return nil // a successor took the slot: void
 	case !obs.Present: // (c): another key's slot, or retired
 		return nil
 	case obs.Verdict == provision.LifetimeStale || obs.Verdict == provision.LifetimeCorrupt: // (d), (g)
-		return s.retireStaleLocked(ctx, acct, app, host, obs, liveOwned)
+		return s.retireStaleLocked(ctx, h, acct, app, host, obs, liveOwned)
 	}
 	rec, etag, slotETag := obs.Rec, obs.ETag, obs.SlotETag
 	// The candidate for restore evidence (#658): the exact bytes at
@@ -157,7 +157,7 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 	// bytes are not to hand, and it has no allocation at its incarnation).
 	body := obs.Raw
 	if rec.Incarnation == 0 && slot == nil { // (e): legacy, bound to this read
-		mrec, _, metag, state, err := s.migrateHostLifetimeLocked(ctx, acct, app, host, obs.ETag)
+		mrec, _, metag, state, err := s.migrateHostLifetimeLocked(ctx, h, acct, app, host, obs.ETag)
 		switch {
 		case errors.Is(err, release.ErrCASConflict):
 			return err
@@ -191,14 +191,14 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 		return fmt.Errorf("console: lifetimes: begin the retirement of %s: %w", host, err)
 	}
 	// Durable from here: pending, terminal or done.
-	return s.retirementStepsLocked(ctx, r)
+	return s.retirementStepsLocked(ctx, h, r)
 }
 
 // retireStaleLocked is cases (d) and (g): a body the slot does not vouch for.
 // A corrupt body is copied aside first. Beside a live slot of this key it is
 // a cleanup retirement (the slot first); otherwise the body is removed on its
 // ETag with no intent, and a conflict is another writer still settling.
-func (s *Server) retireStaleLocked(ctx context.Context, acct, app, host string, obs provision.Observation, liveOwned bool) error {
+func (s *Server) retireStaleLocked(ctx context.Context, h signinHold, acct, app, host string, obs provision.Observation, liveOwned bool) error {
 	key := provision.RecordKey(acct, app, host)
 	if obs.Verdict == provision.LifetimeCorrupt {
 		if err := s.quarantineCopy(ctx, acct, app, host, obs.Raw, obs.ETag); err != nil {
@@ -215,9 +215,9 @@ func (s *Server) retireStaleLocked(ctx context.Context, acct, app, host string, 
 		if err := s.store.BeginRetirement(r); err != nil {
 			return fmt.Errorf("console: lifetimes: begin the cleanup of %s: %w", host, err)
 		}
-		return s.retirementStepsLocked(ctx, r)
+		return s.retirementStepsLocked(ctx, h, r)
 	}
-	switch err := s.deleteRecordIfMatch(ctx, acct, app, key, obs.ETag); {
+	switch err := s.deleteRecordIfMatch(ctx, h, acct, app, key, obs.ETag); {
 	case err == nil:
 		return nil
 	case errors.Is(err, release.ErrCASConflict):
@@ -251,7 +251,7 @@ func (s *Server) retireStaleLocked(ctx context.Context, acct, app, host string, 
 // branch before N2, the retired branch before N3) is the one written over
 // exactly that body (provenTombstone). A failed mark is pending, so the
 // tombstone stays for the next pass to prove.
-func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error {
+func (s *Server) retirementStepsLocked(ctx context.Context, h signinHold, r Retirement) error {
 	key := provision.RecordKey(r.Account, r.App, r.Host)
 	logf := func(format string, args ...any) {
 		log.Printf("console: lifetimes: retirement %s (%s) of %s: "+format, append([]any{r.OpID, r.Kind, r.Host}, args...)...)
@@ -307,7 +307,7 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 						return err
 					}
 				}
-				if err := s.deleteUnderRetiredSlot(ctx, r, true); err != nil {
+				if err := s.deleteUnderRetiredSlot(ctx, h, r, true); err != nil {
 					return pending("remove the body under the retired slot", err)
 				}
 			}
@@ -318,7 +318,7 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 		}
 		switch r.Kind {
 		case retireOrphan:
-			return s.orphanStepsLocked(ctx, r)
+			return s.orphanStepsLocked(ctx, h, r)
 		case retireCleanup:
 			if done, err := s.retireSlotStep(ctx, r, logf); done {
 				return err
@@ -432,13 +432,13 @@ func (s *Server) retireSlotStep(ctx context.Context, r Retirement, logf func(str
 // admitted against every other pending operation of the hostname, then the
 // dispatcher from a fresh classification. The caller holds s.lockApp then
 // the hostname lock.
-func (s *Server) recoverRetirementLocked(ctx context.Context, r Retirement) {
+func (s *Server) recoverRetirementLocked(ctx context.Context, h signinHold, r Retirement) {
 	logKey := "retirement " + r.OpID
 	if err := s.admit(r.Host, r.OpID); err != nil {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: retirement %s of %s waits: %v", r.OpID, r.Host, err)
 		return
 	}
-	if err := s.retirementStepsLocked(ctx, r); errors.Is(err, errLifetimePending) {
+	if err := s.retirementStepsLocked(ctx, h, r); errors.Is(err, errLifetimePending) {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: retirement %s of %s stays pending", r.OpID, r.Host)
 	}
 }

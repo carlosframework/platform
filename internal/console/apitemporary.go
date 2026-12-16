@@ -261,8 +261,8 @@ var (
 // Settling first is what makes a keep after a failed expiry step 4 find the
 // app in the Trash and refuse ("restore it first"), rather than succeed on a
 // row the bucket has already trashed (spec §5).
-func (s *Server) temporaryLive(ctx context.Context, acct *Account, app string, now time.Time) (*AppLife, error) {
-	if err := s.settleApp(ctx, acct.ID, acct.Sqid, app, now, s.doorEvidence); err != nil {
+func (s *Server) temporaryLive(ctx context.Context, h signinHold, acct *Account, app string, now time.Time) (*AppLife, error) {
+	if err := s.settleApp(ctx, h, acct.ID, acct.Sqid, app, now, s.doorEvidence); err != nil {
 		return nil, err
 	}
 	life, err := s.store.AppLife(acct.ID, app)
@@ -283,8 +283,10 @@ func (s *Server) temporaryLive(ctx context.Context, acct *Account, app string, n
 
 // keepApp is `carlos apps keep` and the Keep button: expires_at = 0.
 func (s *Server) keepApp(ctx context.Context, acct *Account, app string, now time.Time) error {
+	h, unhold := s.holdSigninShape() // before the app lock (spec §4.3), for the settle
+	defer unhold()
 	defer s.lockApp(acct.Sqid, app)()
-	if _, err := s.temporaryLive(ctx, acct, app, now); err != nil {
+	if _, err := s.temporaryLive(ctx, h, acct, app, now); err != nil {
 		return err
 	}
 	ok, err := s.store.KeepAppContext(ctx, acct.ID, app)
@@ -300,8 +302,15 @@ func (s *Server) keepApp(ctx context.Context, acct *Account, app string, now tim
 // setAppTTL is `carlos apps ttl`: expires_at = now + ttl, live temporary
 // apps only (spec §7). It never sets an expiry on a permanent row.
 func (s *Server) setAppTTL(ctx context.Context, acct *Account, app string, ttl time.Duration, now time.Time) (time.Time, error) {
+	// The sign-in shape lock, shared, before the app lock: a protected app
+	// is never given an expiry (spec §4.4).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	if err := s.signinGuard(ctx, h, acct.Sqid, app); err != nil {
+		return time.Time{}, err
+	}
 	defer s.lockApp(acct.Sqid, app)()
-	if _, err := s.temporaryLive(ctx, acct, app, now); err != nil {
+	if _, err := s.temporaryLive(ctx, h, acct, app, now); err != nil {
 		return time.Time{}, err
 	}
 	exp := now.Add(ttl).Truncate(time.Second)
@@ -329,6 +338,8 @@ func lifecycleRefusal(w http.ResponseWriter, r *http.Request, app string, err er
 		jsonError(w, http.StatusConflict, app+" is in the Trash. Restore it first with: carlos apps restore "+app)
 	case errors.Is(err, errNotTemporary):
 		jsonError(w, http.StatusConflict, app+" is permanent. It has no expiry to move or keep")
+	case errors.Is(err, ErrSigninProtected):
+		jsonError(w, http.StatusConflict, signinDoorProtectedMsg)
 	default:
 		log.Printf("console: lifecycle %s: %v", app, err)
 		jsonError(w, http.StatusInternalServerError, "could not change "+app+". Nothing was changed. Try again")

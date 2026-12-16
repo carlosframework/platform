@@ -147,7 +147,7 @@ func (s *Server) beginFileSeed(w http.ResponseWriter, r *http.Request, c seedCre
 	// Not the request's cancellation: a client leaving now must not turn a
 	// write that landed into an error.
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
-	err = s.createSeedRecord(writeCtx, c, rec)
+	err = s.createSeedRecord(writeCtx, c.hold, c, rec)
 	writeCancel()
 	if err != nil {
 		// A pending lifetime create's record, once recovery writes it, is a
@@ -414,7 +414,7 @@ func fileSeedUnreadied(rec *provision.Record) bool {
 // An abort CAS that finds the seed moved on (its upload landed, the sweep
 // got there) decides once more from a fresh read when again allows, else
 // answers SD-N60.
-func (s *Server) fileSeedDeleteRule(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, rec *provision.Record, again bool) (answered, finished bool) {
+func (s *Server) fileSeedDeleteRule(w http.ResponseWriter, r *http.Request, h signinHold, acct *Account, app, host string, rec *provision.Record, again bool) (answered, finished bool) {
 	seed, onFleet := rec.Seed, seedOnFleet(rec)
 	if s.cfg.HostClaim {
 		// No finish runs on a claim console, so nothing there may abort a
@@ -433,7 +433,7 @@ func (s *Server) fileSeedDeleteRule(w http.ResponseWriter, r *http.Request, acct
 		writeJSON(w, http.StatusAccepted, aborting)
 		return true, false
 	case seeds.StateRolledBack:
-		if err := s.finishImport(r, acct.Sqid, app, host, seed.ID); err != nil {
+		if err := s.finishImport(r, h, acct.Sqid, app, host, seed.ID); err != nil {
 			return s.deleteRefused(w, acct.Sqid, app, host, fmt.Errorf("finish file seed %s: %w", seed.ID, err))
 		}
 		return true, true
@@ -449,7 +449,7 @@ func (s *Server) fileSeedDeleteRule(w http.ResponseWriter, r *http.Request, acct
 	case errors.Is(err, os.ErrNotExist):
 		return true, true // gone already: the delete's idempotent answer
 	case lostTransition(err) && again:
-		return s.importDeleteRule(w, r, acct, app, host, false)
+		return s.importDeleteRule(w, r, h, acct, app, host, false)
 	case lostTransition(err):
 		s.importTransitionFailure(w, app, host, err) // SD-N60
 		return true, false

@@ -258,8 +258,8 @@ func TestGroupNameClassCensus(t *testing.T) {
 		value  any
 		fields string
 	}{
-		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff ImageKeys LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt ProcessSizes BuildState Replicas Replica CreatedAt"},
-		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove RegionChangedAt ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages ImageKeys Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
+		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff ImageKeys LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate SignIn RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt ProcessSizes BuildState Replicas Replica CreatedAt"},
+		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove RegionChangedAt ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages ImageKeys Gate SignIn GateSince GateIndexGen Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
 		{edgeHost{}, "Role Platform Alias Replica Fleet Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing RouteAccount RouteApp PathFront PathTarget"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances AccountNamespace RetiredAt Revision Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
@@ -527,6 +527,15 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //
 // TestHAIngressNamesWithoutLocalRow, TestHAIngressAliasBinding and
 // TestHAIngressStartupNames exercise these existing name classes end to end.
+//
+// The sign-in gate (#852) re-pins four producers and adds no name class:
+// deriveNamespaceAliases calls domains.SplitUnderApps, the exported name of
+// splitUnderApps; RouteFor copies the record's SignInColumn onto the route;
+// Reconcile repairs the (gate, signin) pair whole through SetGate; and
+// PlatformAliasFold's static rule reads Route.Gated (Gate or SignIn), so a
+// sign-in app's minted name folds or is refused as a password-gated one's
+// (TestPlatformAliasFoldStaticSignin). The Route schema gains SignIn and
+// the Record schema SignIn, GateSince and GateIndexGen; none names a host.
 var groupNameProducerInventory = map[string]string{
 	"../domains/aliases.go:deriveHAIngressAliases":      "1270bb264188aa12930ace74cf721d71b801fa43efd7bee6ebf7eab3f71eb7f1",
 	"haingress.go:*haIngressProjection.lookup":          "cfbab465600f42e2da5fd03bfe2a4f229d449bc00b541dc160d5debbaf6db8d0",
@@ -543,7 +552,7 @@ var groupNameProducerInventory = map[string]string{
 	// claim host, local or not, keyed by its exact host; no new name class.
 	"../domains/aliases.go:derivePaths":                     "b8ee17573968b7e38090747092e26cfb365aa7c91dcc6a6de122e6c1706bd37f",
 	"../domains/aliases.go:deriveInstanceAliases":           "f81d4ea35478d67b610355b71a357c22346f401a68d06c95a9c371351b85147a",
-	"../domains/namespacealiases.go:deriveNamespaceAliases": "b4066d58cc5618c1323dadfc885d940143ba3abbcee0287df9639578e45fb67d",
+	"../domains/namespacealiases.go:deriveNamespaceAliases": "446af76652e6c97a841426c22a992c1be7c496a59ea1529917707cbbea68bdc6",
 	"../domains/namespacealiases.go:repairNamespaceStatus":  "1b9bae5baa6aeb724e484f17edaaafecc1df9d249f7c8723e9581be83b0536c0",
 	"../domains/aliases.go:deriveRegional":                  "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",
 	// staticcheck SA4006: the canary pass drops appKeyOwner's app, which
@@ -656,7 +665,7 @@ var groupNameProducerInventory = map[string]string{
 	// alias is, or withheld everywhere as a refused row is
 	// (FleetArmVerdict carries the refusal); a name attached to a refused
 	// one is skipped, as main skips an attachment of any refused row.
-	"../edge/platformalias.go:PlatformAliasFold": "681c20bbb6e90f8e20652ac88fd92b92f414b397a944dbf0f1aac5e3ed70d57d",
+	"../edge/platformalias.go:PlatformAliasFold": "6038d8dbebd97c75d90e8d9468e98364bc515cd0800b50ff706f65fd2d9fb5ea",
 	// Gated static aliases (#1760, Astra R3 P1.3): a folded minted static
 	// row (upstream.staticApex) counts as a real route in the collision
 	// check, so a regional name over it is denied as it was on main, where
@@ -698,9 +707,9 @@ var groupNameProducerInventory = map[string]string{
 	// policy column only, no name derived, minted or published, same class.
 	// Then (#1743, code-health): the four policy columns are stamped by
 	// appPolicyCols.stamp instead of three assignments; same columns.
-	"../provision/reconcile.go:Reconcile": "d2ff23430d48d71d86bcd64ec1c6b8c3fc99f2ec22506e89aaf0409e768291c6",
+	"../provision/reconcile.go:Reconcile": "615fbe7ddde3c026ba17407c8857b00eb637eb6349f4f3a6636b3b43ea52b64b",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
-	"../provision/reconcile.go:RouteFor": "daed20c77f420212694e4b86312fb776ceb867bc7b6720b57dcfcda861064bdd",
+	"../provision/reconcile.go:RouteFor": "2db9736e95d73fc16b71ca2fe9c987cde987df5b3dca5b24878f90f3996c5b56",
 	// Process sizes (#1743, Task 7): a held mint also carries the app
 	// policy's process_sizes column; a policy column only, same class.
 	// Then stamped by appPolicyCols.stamp (#1743, code-health); same columns.

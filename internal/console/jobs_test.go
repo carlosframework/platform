@@ -79,6 +79,11 @@ var jobPassFuncs = map[string][]string{
 	"ManagedOrphanSweep":            {"RunManagedOrphanSweep", "managedSweepInputs", "managedSweepStamp", "noteManagedLostFromSweep"},
 	"LinkSync":                      {"linkSyncPass", "syncLinkChannel"},
 	"StartMediaPass":                {"mediaPass"},
+	"SigninAttemptSweep":            {"sweepSigninAttempts"},
+	"SigninRevocationSweep":         {"sweepSigninRevocations"},
+	"SigninDrain":                   {"signinDrainRun", "signinDrainAccount", "publishSigninList", "publishSigninListOnce"},
+	"SigninRenew":                   {"signinRenewAttempt", "publishSigninList", "publishSigninListOnce"},
+	"SigninFinish":                  {"signinFinishSweep", "signinFinishRun", "signinFinish", "signinFinishSteps", "signinClearMarker"},
 	"StartInferencePublisher":       {"inferencePublisherPass", "publishInference", "inferenceResume", "inferenceResumeRow", "inferenceDrift", "inferenceDriftTick"},
 }
 

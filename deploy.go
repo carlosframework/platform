@@ -665,6 +665,21 @@ func runDeploy(args []string) {
 		mutedf(stdout, "a static route re-checks its channel about every %ds, so the URL can take that long to flip\n",
 			int(staticRecheckWindow.Seconds()))
 	}
+	if err := watchDeploy(ctx, sess, acct, *app, *ver, channel, *hostFlag, shipRes.BuildProbe, staticDeploy, hosts, recs, *timeout); err != nil {
+		log.Fatalf("deploy: %v", err)
+	}
+}
+
+// watchDeploy is runDeploy's watch, moved out of it: the build probe's
+// check, then the static URL watch and its DNS guidance, or the rollout
+// watch. While any target has a sign-in gate, set or pending, everything it
+// prints and the error it returns pass through the sign-in sink (ruling
+// R22); otherwise it is runDeploy's watch as it was.
+func watchDeploy(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel, hostFlag, probe string, staticDeploy bool, hosts []string, recs []apiInstanceRecord, timeout time.Duration) (err error) {
+	gated, targets := gatedHosts(recs), watchTargetsFor(hosts, recs, "")
+	sink := newSigninSink(targets, gated, app, acct.Seg, ver, channel)
+	defer sink.enter()()
+	defer func() { err = sink.filterErr(err) }()
 	// The probe comes from the ship response the deploy just made (spec §3b):
 	// an app that declares one is watched by asking its OWN process which
 	// build it is running, because X-Carlos-Version is stamped by the edge
@@ -686,34 +701,33 @@ func runDeploy(args []string) {
 	// of refusing to depend on that is four lines. Degrade, never fatal: the
 	// ship and promote already landed, so the honest outcome is the header
 	// watch plus a line saying why.
-	probe := shipRes.BuildProbe
 	if probe != "" {
 		if err := validBuildProbe(probe); err != nil {
-			mutedf(stdout, "ignoring the console's build probe: %v — watching the version header instead\n", err)
+			mutedf(stdout, "ignoring the console's build probe: %s — watching the version header instead\n", signinField(sink != nil, fieldProbeError, err.Error()))
 			probe = ""
 		}
 	}
-	if staticDeploy {
-		// A static route has no box rollout to follow (no process, no
-		// scheduler), so it keeps the URL watch and its DNS guidance
-		// exactly as before.
-		printWatchNote(probe, true, *app)
-		targets := watchTargetsFor(hosts, recs, probe)
-		targets = passGatedTargets(stdout, targets, gatedHosts(recs), *ver, channel,
-			func(host string) (string, error) { return sess.instanceGatePass(ctx, acct, *app, host) })
-		if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, deployDiagnostics(ctx, sess, acct, *app)); err != nil {
-			if *hostFlag != "" && isConnectionClassFailure(err) {
-				failDeployDNSGuidance(ctx, sess, acct, *app, *hostFlag)
-			}
-			log.Fatalf("deploy: %v", err)
-		}
-		return
+	for i := range targets {
+		targets[i].Probe = probe
 	}
-	// An instance deploy follows each box's rollout of the build (spec §9.1,
-	// deploywatch.go), and is today's URL watch when no box reports one.
-	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, watchTargetsFor(hosts, recs, probe), gatedHosts(recs), probe, *timeout); err != nil {
-		log.Fatalf("deploy: %v", err)
+	if !staticDeploy {
+		// An instance deploy follows each box's rollout of the build (spec
+		// §9.1, deploywatch.go), and is today's URL watch when no box
+		// reports one.
+		return watchDeployed(ctx, sess, acct, app, ver, channel, targets, gated, probe, timeout)
 	}
+	// A static route has no box rollout to follow (no process, no
+	// scheduler), so it keeps the URL watch and its DNS guidance exactly as
+	// before.
+	printWatchNote(signinField(sink != nil, fieldProbe, probe), true, app)
+	targets = passGatedTargets(stdout, targets, gated, ver, channel, sess.watchPassFetcher(acct, app, recs))
+	err = watchVersion(stdout, targets, ver, timeout, 2*time.Second, deployDiagnostics(watchContext(ctx, gated), sess, acct, app))
+	if err != nil && hostFlag != "" && isConnectionClassFailure(err) {
+		// Its text (the console's Detail, Guidance and records) passes the
+		// sink too.
+		failDeployDNSGuidance(watchContext(ctx, gated), sess, acct, app, hostFlag, sink)
+	}
+	return err
 }
 
 const deployHeldUntil = "%s is held by the %s bake window until about %s, then the fleet installs it. Fast-track it in the console if this is an emergency"
@@ -1529,14 +1543,14 @@ func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcc
 // release, and this must never read as success. Falls through silently
 // (letting the caller's own generic watch-error message stand) when
 // domainList itself cannot be read, or dnsGuidanceMessage finds neither arm
-// applies.
-func failDeployDNSGuidance(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) {
+// applies. sink, a sign-in watch's, lets out only its fixed lines (R22).
+func failDeployDNSGuidance(ctx context.Context, sess *apiSession, acct apiAcct, app, host string, sink *signinSink) {
 	domains, err := sess.domainList(ctx, acct, app)
 	if err != nil {
 		return
 	}
-	if msg, ok := dnsGuidanceMessage(domains, host, app, acct); ok {
-		log.Fatal(msg)
+	if msg, ok := dnsGuidanceMessage(signinDomains(sink != nil, domains), host, app, acct); ok {
+		log.Fatal(sink.text(msg))
 	}
 }
 
@@ -1715,7 +1729,10 @@ func filterChannelHosts(recs []apiInstanceRecord, channel, hostFlag string) ([]s
 // looking for; Gated says the host was gated when the deploy looked, so a
 // 401 from it can be named for what it is. PassErr is why a gated host has
 // no pass, when the console would not or could not give one. All three are
-// empty for an open host.
+// empty for an open host. Signin says the pass is a sign-in pass (its probe
+// keeps to the host's origin, signinpass_cli.go), and passes, for such a
+// host, is where watchVersion asks for the pass again each sweep; drop is
+// the line it leaves the watch with once no pass can come.
 type watchTarget struct {
 	// Host is the instance's host, the identity: the watch dials Origin
 	// (watchOrigin(Host)) and reads box reports by it. Display is the host
@@ -1727,6 +1744,9 @@ type watchTarget struct {
 	Cookie       string
 	Gated        bool
 	PassErr      string
+	Signin       bool
+	passes       *gatePasses
+	drop         string
 	// Place is the host's label as the console's instance list named it
 	// (region labels §5 row 20), "" when it sent none.
 	Place string
@@ -1759,11 +1779,13 @@ func hostPlaces(recs []apiInstanceRecord) map[string]string {
 }
 
 // publicHosts maps each record's host to its public host, for the records
-// the console sent one for.
+// the console sent one for. A host with a sign-in gate, set or pending, has
+// none here: the edge answers its namespace alias with a 401 and no sign-in
+// link, so it is printed by its record host, the one people can sign in at.
 func publicHosts(recs []apiInstanceRecord) map[string]string {
 	out := map[string]string{}
 	for _, r := range recs {
-		if r.PublicHost != "" {
+		if d := gateDoorFor(r); r.PublicHost != "" && d != doorSignin && d != doorPending {
 			out[r.Host] = r.PublicHost
 		}
 	}
@@ -1781,22 +1803,30 @@ func shownHost(public map[string]string, host string) string {
 // watchTargetsFor is the watch's targets for hosts: each dials and is
 // matched by its host, and prints its public host and place from recs.
 func watchTargetsFor(hosts []string, recs []apiInstanceRecord, probe string) []watchTarget {
-	places, public := hostPlaces(recs), publicHosts(recs)
+	places, public, doors := hostPlaces(recs), publicHosts(recs), gatedHosts(recs)
+	// A region label is the console's text, which a watch with a sign-in
+	// host does not print (rulings R22, R23), so none of its hosts carries
+	// one.
+	signin := slices.ContainsFunc(hosts, func(h string) bool { return doors[h] == doorSignin || doors[h] == doorPending })
 	targets := make([]watchTarget, 0, len(hosts))
 	for _, h := range hosts {
-		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Display: public[h], Probe: probe, Place: places[h]})
+		// Signin is set here, where the target is made, so no copy of it
+		// lacks the flag (ruling R21).
+		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Display: public[h], Probe: probe, Place: signinField(signin, fieldRegion, places[h]),
+			Signin: doors[h] == doorSignin})
 	}
 	return targets
 }
 
-// gatedHosts is the set of instance hosts the console says carry a password
-// gate. A console that predates gates says nothing (Gated nil), which reads
-// as open here: such a console has no way to have set one.
-func gatedHosts(recs []apiInstanceRecord) map[string]bool {
-	out := map[string]bool{}
+// gatedHosts maps each instance host the console says carries a gate to the
+// pass door the watch asks (gateDoorFor). A console that predates gates says
+// nothing (Gated nil), which reads as open here: such a console has no way
+// to have set one.
+func gatedHosts(recs []apiInstanceRecord) map[string]gateDoor {
+	out := map[string]gateDoor{}
 	for _, r := range recs {
-		if r.Gated != nil && *r.Gated {
-			out[r.Host] = true
+		if d := gateDoorFor(r); d != doorNone {
+			out[r.Host] = d
 		}
 	}
 	return out
@@ -1815,26 +1845,42 @@ func gatedHosts(recs []apiInstanceRecord) map[string]bool {
 // open host. Any other failure, a busy or unreachable console, keeps the
 // host in the watch without a pass, so the deploy fails on the gate's 401
 // rather than going green on a check it never made.
-func passGatedTargets(w io.Writer, targets []watchTarget, gated map[string]bool, ver, channel string, pass func(host string) (string, error)) []watchTarget {
+//
+// A sign-in host (signinpass_cli.go) asks its own door, and one whose fetch
+// failed transiently stays in the watch, which asks again each sweep. A host
+// whose sign-in change is pending is not watched.
+func passGatedTargets(w io.Writer, targets []watchTarget, gated map[string]gateDoor, ver, channel string, pass func(ctx context.Context, host string) (string, error)) []watchTarget {
 	out := make([]watchTarget, 0, len(targets))
-	for _, t := range targets {
-		if !gated[t.Host] {
+	var passes *gatePasses
+	signin := signinGated(gated)
+	for _, t := range dropPendingTargets(w, targets, gated) {
+		switch gated[t.Host] {
+		case doorNone:
 			out = append(out, t)
 			continue
+		case doorSignin:
+			if passes == nil {
+				passes = newGatePasses(gated, pass)
+				passes.ver, passes.channel = ver, channel
+			}
+			if t, ok := passSigninTarget(w, t, passes, ver, channel); ok {
+				out = append(out, t)
+			}
+			continue
 		}
-		cookie, err := pass(t.Host)
+		cookie, err := pass(context.Background(), t.Host)
 		var refused *gatePassRefused
 		switch {
 		case errors.Is(err, errGateOpen):
 			out = append(out, t)
 			continue
 		case errors.As(err, &refused):
-			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %v\n  %s is on %s. its version can't be checked from outside, so this host is not watched\n",
-				t.shown(), err, ver, channel)
+			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %s\n  %s is on %s. its version can't be checked from outside, so this host is not watched\n",
+				t.shown(), signinField(signin, fieldConsoleError, err.Error()), ver, channel)
 			continue
 		case err != nil:
-			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %v\n  watching it anyway. the gate will answer until the pass comes through, so this is likely to time out\n",
-				t.shown(), err)
+			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %s\n  watching it anyway. the gate will answer until the pass comes through, so this is likely to time out\n",
+				t.shown(), signinField(signin, fieldConsoleError, err.Error()))
 			out = append(out, t)
 			continue
 		}
@@ -1884,6 +1930,14 @@ type watchDiagnostics struct {
 }
 
 func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, interval time.Duration, diag *watchDiagnostics) error {
+	_, err := watchVersionLive(w, targets, ver, timeout, interval, diag)
+	return err
+}
+
+// watchVersionLive is watchVersion, also counting the hosts it saw live: a
+// watch that drops every host returns nil having seen none, and a caller
+// that reports success must ask (canary).
+func watchVersionLive(w io.Writer, targets []watchTarget, ver string, timeout, interval time.Duration, diag *watchDiagnostics) (live int, err error) {
 	// pending is a slice, not a map, so target order stays stable across
 	// sweeps — the goroutines below write into an indexed result slice keyed
 	// off this same order, and the "live" lines print in that order once the
@@ -1901,13 +1955,21 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 		pending = append(pending, t)
 	}
 	last := make(map[string]string, len(targets))
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newWatchClient()
 	deadline := time.Now().Add(timeout)
+	// A sign-in host's pass is asked for again only inside the watch's time
+	// (gatePasses.bound).
+	for _, t := range pending {
+		if t.passes != nil {
+			t.passes.bound(deadline)
+		}
+	}
 	var attempt atomic.Int64 // per-sweep-and-target: every goroutine gets a distinct probe value
 	for {
 		type result struct {
 			live bool
 			diag string
+			drop string
 		}
 		results := make([]result, len(pending))
 		var wg sync.WaitGroup
@@ -1915,6 +1977,14 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			wg.Add(1)
 			go func(i int, t watchTarget) {
 				defer wg.Done()
+				if t.passes != nil {
+					t = t.passes.apply(t)
+				}
+				if t.drop != "" {
+					// No pass can come: left out now, not at the deadline.
+					results[i] = result{drop: t.drop}
+					return
+				}
 				live, d := checkTarget(client, t, ver, attempt.Add(1))
 				results[i] = result{live: live, diag: d}
 			}(i, t)
@@ -1924,8 +1994,13 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 		var stillPending []watchTarget
 		for i, r := range results {
 			host := pending[i].Host
+			if r.drop != "" {
+				mutedf(w, "%s", r.drop)
+				continue
+			}
 			if r.live {
 				fmt.Fprintf(w, "%s https://%s%s\n", colorFor(w).ok("live"), pending[i].shown(), pending[i].tail())
+				live++
 				continue
 			}
 			last[host] = r.diag
@@ -1933,7 +2008,7 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 		}
 		pending = stillPending
 		if len(pending) == 0 {
-			return nil
+			return live, nil
 		}
 		if time.Now().After(deadline) {
 			// Sorted by host, printed as shown; the diagnostics are the
@@ -1945,13 +2020,16 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			}
 			var b strings.Builder
 			fmt.Fprintf(&b, "timed out waiting for %s to serve %s:", strings.Join(shown, ", "), ver)
+			signin := slices.ContainsFunc(targets, func(t watchTarget) bool { return t.Signin })
 			for i, t := range pending {
 				h := t.Host
-				fmt.Fprintf(&b, "\n  %s: %s", shown[i], last[h])
+				fmt.Fprintf(&b, "\n  %s: %s", shown[i], signinField(signin && !t.Signin, fieldDiag, last[h]))
 				// The reason a wake failed used to be journal-only (#131);
 				// now the platform log stream carries it member-safe, so a
 				// timeout report can SAY it instead of guessing at causes.
-				if diag != nil && diag.wakeReason != nil {
+				// Not for a sign-in host: the log's text is no fixed
+				// reason (ruling R21).
+				if diag != nil && diag.wakeReason != nil && !signin {
 					if r := diag.wakeReason(h); r != "" {
 						fmt.Fprintf(&b, "\n      %s", r)
 					}
@@ -1960,9 +2038,9 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			if diag != nil && diag.logsHint != "" {
 				fmt.Fprintf(&b, "\nfull timeline: %s", diag.logsHint)
 			}
-			return errors.New(b.String())
+			return live, errors.New(b.String())
 		}
-		time.Sleep(interval)
+		time.Sleep(min(interval, max(time.Until(deadline), 0)))
 	}
 }
 
@@ -1971,6 +2049,9 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 // not report on exactly as this watch always has. n is the poll's
 // cache-buster, distinct for every poll of the watch.
 func checkTarget(client *http.Client, t watchTarget, ver string, n int64) (live bool, diag string) {
+	if t.Signin {
+		return checkSigninTarget(client, t, ver, n)
+	}
 	// The cache-buster rides BOTH legs. The edge caches a proxied
 	// 2xx — body included — for up to 5 minutes, longer than this
 	// function's own default timeout, so an un-busted probe poll
@@ -1990,7 +2071,7 @@ func checkTarget(client *http.Client, t watchTarget, ver string, n int64) (live 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, "unreachable: " + err.Error()
+		return false, watchRequestError(url, err)
 	}
 	// A 401 with no version header is the password gate's login page, on
 	// either leg: the edge stamps X-Carlos-Version before it proxies, so an

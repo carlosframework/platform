@@ -327,7 +327,12 @@ func (s *Server) seedsPass(ctx context.Context, now time.Time) {
 		if rec.Seed == nil || rec.Seed.State != seeds.StateRolledBack || held(rec.Host) || !regionHalf && !seedOnFleet(&rec) {
 			continue
 		}
-		if err := s.finishSeed(ctx, rec.Account, rec.App, rec.Host, rec.Seed.ID); err != nil {
+		// Each finish is an operation: the sign-in shape lock, shared, first
+		// (spec §4.3).
+		err := s.withSigninShape(func(h signinHold) error {
+			return s.finishSeed(ctx, h, rec.Account, rec.App, rec.Host, rec.Seed.ID)
+		})
+		if err != nil {
 			log.Printf("console: seeds pass: finish seed %s of %s: %v", rec.Seed.ID, rec.Host, err)
 			jobFailed(ctx, fmt.Errorf("seeds pass: finish seed %s of %s: %w", rec.Seed.ID, rec.Host, err))
 		}

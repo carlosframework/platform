@@ -48,7 +48,9 @@ func (s *Server) handleAppDomainPoint(w http.ResponseWriter, r *http.Request) {
 	domain := normalizePointDomain(r.FormValue("domain"))
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	pending, ref := s.pointBoughtDomain(ctx, acct, app, domain, addr)
+	h, unhold := s.holdSigninShape() // spec §4.3, before any other lock
+	defer unhold()
+	pending, ref := s.pointBoughtDomain(ctx, h, acct, app, domain, addr)
 	if ref != nil {
 		s.renderDoorRefusal(w, r, ref)
 		return
@@ -94,7 +96,9 @@ func (s *Server) handleAPIDomainPoint(w http.ResponseWriter, r *http.Request) {
 	domain := normalizePointDomain(in.Domain)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	pending, ref := s.pointBoughtDomain(ctx, acct, app, domain, auditActor(p, acct))
+	h, unhold := s.holdSigninShape() // spec §4.3, before any other lock
+	defer unhold()
+	pending, ref := s.pointBoughtDomain(ctx, h, acct, app, domain, auditActor(p, acct))
 	if ref != nil {
 		writeDoorRefusalJSON(w, r, ref)
 		return
@@ -132,7 +136,12 @@ func normalizePointDomain(domain string) string {
 // proof is not visible yet, so nothing serves it). The doors then say the
 // domain is waiting, never that it points at the app; pointing again once
 // the proofs show finishes the attach.
-func (s *Server) pointBoughtDomain(ctx context.Context, acct *Account, app, domain, principal string) (pending bool, ref *doorRefusal) {
+func (s *Server) pointBoughtDomain(ctx context.Context, h signinHold, acct *Account, app, domain, principal string) (pending bool, ref *doorRefusal) {
+	// A protected app takes no domain (spec §4), refused before the zone
+	// is written.
+	if ref := s.refuseIfSigninProtected(ctx, h, acct, app); ref != nil {
+		return false, ref
+	}
 	if domain == "" {
 		return false, &doorRefusal{Status: http.StatusNotFound}
 	}
@@ -173,10 +182,10 @@ func (s *Server) pointBoughtDomain(ctx context.Context, acct *Account, app, doma
 		return false, pointUnavailable()
 	}
 	for _, host := range []string{domain, "www." + domain} {
-		if ref := s.takeOverPurgedClaim(ctx, acct, retained, host, principal); ref != nil {
+		if ref := s.takeOverPurgedClaim(ctx, h, acct, retained, host, principal); ref != nil {
 			return false, ref
 		}
-		res, ref := s.attachDomain(ctx, acct, app, host, "", "", principal)
+		res, ref := s.attachDomain(ctx, h, acct, app, host, "", "", principal)
 		if ref != nil {
 			return false, ref
 		}
@@ -193,7 +202,7 @@ func (s *Server) pointBoughtDomain(ctx context.Context, acct *Account, app, doma
 // No claim, a claim of an app that still exists, and another account's
 // claim are left to attachDomain's own answer. A failed read or release is
 // a refusal; pointing again retries.
-func (s *Server) takeOverPurgedClaim(ctx context.Context, acct *Account, retained []string, host, principal string) *doorRefusal {
+func (s *Server) takeOverPurgedClaim(ctx context.Context, h signinHold, acct *Account, retained []string, host, principal string) *doorRefusal {
 	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -205,7 +214,7 @@ func (s *Server) takeOverPurgedClaim(ctx context.Context, acct *Account, retaine
 	if c.Account != acct.Sqid || slices.Contains(retained, c.App) {
 		return nil
 	}
-	if ref := s.releaseDomainHost(ctx, acct, c.App, host, principal); ref != nil && ref.Status != http.StatusNotFound {
+	if ref := s.releaseDomainHost(ctx, h, acct, c.App, host, principal); ref != nil && ref.Status != http.StatusNotFound {
 		// 404: gone already, or no longer that app's; attach decides.
 		return ref
 	}

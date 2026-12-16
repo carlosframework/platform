@@ -37,7 +37,12 @@ import (
 // caller holds s.lockApp(sqid, app) and releases the apps row afterwards. Any
 // error leaves the marker: errLifetimePending and errLifetimeSettling stop
 // the purge for a later run, and every step is idempotent.
-func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, want, now time.Time, keepMarker ...bool) error {
+func (s *Server) purgeAppWithLifetimes(ctx context.Context, h signinHold, sqid, app string, want, now time.Time, keepMarker ...bool) error {
+	// Every caller has asked already, before its own first step; asked again
+	// here so that no later caller can purge a protected app (spec §4).
+	if err := s.signinGuard(ctx, h, sqid, app); err != nil {
+		return err
+	}
 	if err := s.demoClaimAppMutationError(ctx, sqid, app); err != nil {
 		return err
 	}
@@ -87,7 +92,7 @@ func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, wa
 	sort.Strings(hosts)
 	for _, host := range hosts {
 		err := s.withHostname(host, func() error {
-			return s.purgeHostLocked(ctx, sqid, app, host, byHost[host], retsByHost[host])
+			return s.purgeHostLocked(ctx, h, sqid, app, host, byHost[host], retsByHost[host])
 		})
 		if err != nil {
 			return fmt.Errorf("console: purge %s/%s: %s: %w", sqid, app, host, err)
@@ -102,16 +107,16 @@ func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, wa
 // pending retirements and allocations settled first (recovery's own
 // branches; the app is trashed, so an allocation is cancelled), then the key
 // observed and retired in the same hold.
-func (s *Server) purgeHostLocked(ctx context.Context, sqid, app, host string, allocs []Allocation, rets []Retirement) error {
+func (s *Server) purgeHostLocked(ctx context.Context, h signinHold, sqid, app, host string, allocs []Allocation, rets []Retirement) error {
 	for _, r := range rets {
 		if r.Kind == retireOrphan {
-			s.recoverOrphanLocked(ctx, r)
+			s.recoverOrphanLocked(ctx, h, r)
 		} else {
-			s.recoverRetirementLocked(ctx, r)
+			s.recoverRetirementLocked(ctx, h, r)
 		}
 	}
 	for _, a := range allocs {
-		s.recoverAllocationLocked(ctx, a)
+		s.recoverAllocationLocked(ctx, h, a)
 	}
 	switch n, err := s.store.PendingForHost(host, ""); {
 	case err != nil:
@@ -129,11 +134,11 @@ func (s *Server) purgeHostLocked(ctx context.Context, sqid, app, host string, al
 		if obs.Verdict == provision.LifetimeValid && obs.Rec != nil && obs.Rec.Incarnation != 0 {
 			expect = retireExpectIncarnation(obs.Rec.Incarnation)
 		}
-		if err := s.retireRecordWithLifetimeLocked(ctx, sqid, app, host, expect); err != nil {
+		if err := s.retireRecordWithLifetimeLocked(ctx, h, sqid, app, host, expect); err != nil {
 			return err
 		}
 	case slotOwnedBy(slot, sqid, app) && slot.State == provision.SlotLive:
-		if err := s.retireSlotOrphanLocked(ctx, host, slot, obs.SlotETag, ""); err != nil && !errors.Is(err, errLifetimeSettling) {
+		if err := s.retireSlotOrphanLocked(ctx, h, host, slot, obs.SlotETag, ""); err != nil && !errors.Is(err, errLifetimeSettling) {
 			return err
 		}
 	}
@@ -205,6 +210,23 @@ type trashSweepState struct {
 }
 
 func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now time.Time) {
+	// The sign-in shape lock, shared, before lockApp (spec §4.3), held to
+	// the end of the purge. A protected app is left as it is, marker and
+	// all, in every record mode: the console's own doors never trash one,
+	// but a marker can be written straight to the bucket (headless `carlos
+	// apps delete`), and nothing below may retire a job, a lifetime or an
+	// object of it. The next sweep asks again.
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	switch err := s.signinGuard(ctx, h, a.Account, a.App); {
+	case errors.Is(err, ErrSigninProtected):
+		s.lifetimeLogHourly("trash-sweep "+a.Account+"/"+a.App, "console: trash sweep: %s/%s has a sign-in gate; not purging it", a.Account, a.App) // copy: NEW
+		return
+	case err != nil:
+		log.Printf("console: trash sweep: %s/%s: %v; not purging it this run", a.Account, a.App, err) // copy: NEW
+		jobFailed(ctx, fmt.Errorf("trash sweep: %s/%s: %w", a.Account, a.App, err))
+		return
+	}
 	defer s.lockApp(a.Account, a.App)()
 	if err := s.demoClaimAppMutationError(ctx, a.Account, a.App); err != nil {
 		return
@@ -278,7 +300,7 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 			return
 		}
 		if lifetimesUnit(ctx) {
-			err = s.purgeAppWithLifetimes(ctx, a.Account, a.App, tomb.DeletedAt, now)
+			err = s.purgeAppWithLifetimes(ctx, h, a.Account, a.App, tomb.DeletedAt, now)
 		} else {
 			if err = s.beginRecordDeletion(ctx, a.Account, a.App); err == nil {
 				err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, a.Account, a.App, tomb.DeletedAt, now)
@@ -360,8 +382,10 @@ func (s *Server) materializeAppsJudged(ctx context.Context) error {
 	evidence := bucketEvidence(keys)
 	for _, r := range rows {
 		func() {
+			h, unhold := s.holdSigninShape() // per row, before the app lock (spec §4.3)
+			defer unhold()
 			defer s.lockApp(r.Sqid, r.App)()
-			if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, time.Now(), func(context.Context) bool { return evidence }); err != nil {
+			if err := s.settleApp(ctx, h, r.AccountID, r.Sqid, r.App, time.Now(), func(context.Context) bool { return evidence }); err != nil {
 				log.Printf("console: materialise %s/%s: %v", r.Sqid, r.App, err)
 				jobFailed(ctx, fmt.Errorf("materialise %s/%s: %w", r.Sqid, r.App, err))
 			}

@@ -221,7 +221,7 @@ func TestPlatformAttachReservedStaysRefused(t *testing.T) {
 		t.Fatalf("account: %v", err)
 	}
 	for _, host := range []string{"console.carloku.test", "hub.carloku.test", "edge.oncarlos.test", "titogo.bab.oncarlos.test"} {
-		if _, ref := fx.srv.attachDomainAs(context.Background(), nil, acct, "titogo", host, "static", "", "paul@keymail.dev", true); ref == nil || ref.Status != http.StatusUnprocessableEntity {
+		if _, ref := fx.srv.attachDomainAs(context.Background(), testSigninHold(fx.srv), nil, acct, "titogo", host, "static", "", "paul@keymail.dev", true); ref == nil || ref.Status != http.StatusUnprocessableEntity {
 			t.Errorf("core attach of reserved %s with the door granted = %+v, want 422", host, ref)
 		}
 		claimAbsent(t, fx, host)
@@ -285,18 +285,18 @@ func TestPlatformBrowserDoors(t *testing.T) {
 		t.Fatalf("account: %v", err)
 	}
 	ctx := context.Background()
-	if _, ref := fx.srv.attachDomain(ctx, acct, "titogo", "carloku.test", "", "", "paul@keymail.dev"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "titogo", "carloku.test", "", "", "paul@keymail.dev"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
 		t.Fatalf("browser attach by the operator = %+v, want 422", ref)
 	}
 	if code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), paul,
 		platformAttachBody("carloku.test", "go.tito.io")); code != http.StatusOK {
 		t.Fatalf("operator attach = %d %s", code, out)
 	}
-	if ref := fx.srv.detachDomain(ctx, acct, "titogo", "carloku.test", "alice@keymail.dev"); ref == nil || ref.Status != http.StatusForbidden {
+	if ref := fx.srv.detachDomain(ctx, testSigninHold(fx.srv), acct, "titogo", "carloku.test", "alice@keymail.dev"); ref == nil || ref.Status != http.StatusForbidden {
 		t.Fatalf("browser detach by a member = %+v, want 403", ref)
 	}
 	claimOf(t, fx, "carloku.test")
-	if ref := fx.srv.detachDomain(ctx, acct, "titogo", "carloku.test", "paul@keymail.dev"); ref != nil {
+	if ref := fx.srv.detachDomain(ctx, testSigninHold(fx.srv), acct, "titogo", "carloku.test", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("browser detach by the operator = %+v, want released", ref)
 	}
 	claimAbsent(t, fx, "carloku.test")

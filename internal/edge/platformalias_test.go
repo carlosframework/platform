@@ -232,3 +232,31 @@ func TestPlatformAliasFoldStatic(t *testing.T) {
 		}
 	}
 }
+
+// TestPlatformAliasFoldStaticSignin: the static rule reads a sign-in gate as
+// a gate (Route.Gated, #852), even on a row with SignIn and no Gate, which
+// the converge never writes: a bound-only sign-in app refuses its minted
+// name, as a password-gated one does ("bo" above), where an open one would
+// be left untouched; a sign-in app's one ready unbound route folds.
+func TestPlatformAliasFoldStaticSignin(t *testing.T) {
+	const col = "https://console.example.com 0123456789abcdef0123456789abcdef"
+	site := func(host, app string) registry.Route {
+		return registry.Route{Host: host, Kind: "static", Account: "abc", App: app, Channel: "edge", SignIn: col, Status: "ready", Provisioned: true}
+	}
+	minted := func(host, app string) registry.Route {
+		return registry.Route{Host: host, Kind: "static", Account: "abc", App: app, Channel: "edge", Status: "ready", Platform: true}
+	}
+	bound := site("sb.example.com", "sb")
+	bound.Tunnel = "home"
+	routes := []registry.Route{
+		bound, minted("sb.abc.example.com", "sb"), // sign-in, bound only: refused
+		site("sf.example.com", "sf"), minted("sf.abc.example.com", "sf"), // the one sign-in route: folds
+	}
+	sources, refused := PlatformAliasFold(routes)
+	if want := map[string]string{"sf.abc.example.com": "sf.example.com"}; !maps.Equal(sources, want) {
+		t.Errorf("sources = %v, want %v", sources, want)
+	}
+	if want := map[string]bool{"sb.abc.example.com": true}; !maps.Equal(refused, want) {
+		t.Errorf("refused = %v, want %v", refused, want)
+	}
+}

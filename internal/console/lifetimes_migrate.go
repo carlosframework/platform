@@ -128,7 +128,7 @@ func migrationDispatch(obs provision.Observation, m Migration) migrationAction {
 // (another lifetime, a gone or corrupt body; nil error); or errLifetimePending
 // (state pending: recovery owns the row); or, before the row is durable,
 // errLifetimeSettling or an ordinary error with nothing persisted.
-func (s *Server) migrateHostLifetimeLocked(ctx context.Context, acct, app, host, expectETag string) (*provision.Record, []byte, string, string, error) {
+func (s *Server) migrateHostLifetimeLocked(ctx context.Context, h signinHold, acct, app, host, expectETag string) (*provision.Record, []byte, string, string, error) {
 	if err := s.admit(host, ""); err != nil {
 		return nil, nil, "", "", err
 	}
@@ -141,7 +141,7 @@ func (s *Server) migrateHostLifetimeLocked(ctx context.Context, acct, app, host,
 		return nil, nil, "", "", fmt.Errorf("console: lifetimes: begin the migration of %s: %w", host, err)
 	}
 	// Durable from here: pending, terminal or the record.
-	return s.migrationStepsLocked(ctx, m)
+	return s.migrationStepsLocked(ctx, h, m)
 }
 
 // migrationPending is the answer for a row left pending.
@@ -174,7 +174,7 @@ func migrationJobFailed(ctx context.Context, m Migration, args []any) {
 
 // migrationStepsLocked is the dispatcher loop: classify, dispatch, act, and
 // classify again after every step that may have changed what is there.
-func (s *Server) migrationStepsLocked(ctx context.Context, m Migration) (*provision.Record, []byte, string, string, error) {
+func (s *Server) migrationStepsLocked(ctx context.Context, h signinHold, m Migration) (*provision.Record, []byte, string, string, error) {
 	key := provision.RecordKey(m.Account, m.App, m.Host)
 	logf := func(format string, args ...any) {
 		log.Printf("console: lifetimes: migration %s of %s: "+format, append([]any{m.OpID, m.Host}, args...)...)
@@ -235,7 +235,7 @@ func (s *Server) migrationStepsLocked(ctx context.Context, m Migration) (*provis
 				logf("quarantine the corrupt body: %v (pending)", err)
 				return migrationPending()
 			}
-			err := s.deleteRecordIfMatch(ctx, m.Account, m.App, key, obs.ETag)
+			err := s.deleteRecordIfMatch(ctx, h, m.Account, m.App, key, obs.ETag)
 			if errors.Is(err, release.ErrCASConflict) {
 				continue
 			}
@@ -384,13 +384,13 @@ func (s *Server) quarantineCopy(ctx context.Context, acct, app, host string, raw
 // recoverMigrationLocked is the migration table: admitted against every other
 // pending operation of the hostname, then the dispatcher from a fresh
 // classification.
-func (s *Server) recoverMigrationLocked(ctx context.Context, m Migration) {
+func (s *Server) recoverMigrationLocked(ctx context.Context, h signinHold, m Migration) {
 	logKey := "migration " + m.OpID
 	if err := s.admit(m.Host, m.OpID); err != nil {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: migration %s of %s waits: %v", m.OpID, m.Host, err)
 		return
 	}
-	if _, _, _, state, _ := s.migrationStepsLocked(ctx, m); state == lifetimePending {
+	if _, _, _, state, _ := s.migrationStepsLocked(ctx, h, m); state == lifetimePending {
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: migration %s of %s stays pending", m.OpID, m.Host)
 	}
 }
@@ -526,21 +526,25 @@ func (s *Server) migratePreLifetimeRecords(ctx context.Context) (int, error) {
 		if attempted == migrationPassLimit {
 			break
 		}
-		_ = s.withAppHost(rec.Account, rec.App, rec.Host, func() error {
-			if s.admit(rec.Host, "") != nil {
+		// Each candidate is an operation: the sign-in shape lock, shared,
+		// before its first lock (spec §4.3).
+		_ = s.withSigninShape(func(h signinHold) error {
+			return s.withAppHost(rec.Account, rec.App, rec.Host, func() error {
+				if s.admit(rec.Host, "") != nil {
+					return nil
+				}
+				obs, err := s.classifyLocked(ctx, rec.Account, rec.App, rec.Host)
+				if err != nil || !obs.Present || !preLifetime(obs.Rec) || obs.Slot != nil {
+					return nil
+				}
+				attempted++
+				_, _, _, state, err := s.migrateHostLifetimeLocked(ctx, h, rec.Account, rec.App, rec.Host, "")
+				if err != nil || state != lifetimeCommitted {
+					log.Printf("console: incarnation migration pass: %s/%s/%s: %s %v", rec.Account, rec.App, rec.Host, state, err)
+					jobFailed(ctx, fmt.Errorf("incarnation migration pass: %s/%s/%s: %s %v", rec.Account, rec.App, rec.Host, state, err))
+				}
 				return nil
-			}
-			obs, err := s.classifyLocked(ctx, rec.Account, rec.App, rec.Host)
-			if err != nil || !obs.Present || !preLifetime(obs.Rec) || obs.Slot != nil {
-				return nil
-			}
-			attempted++
-			_, _, _, state, err := s.migrateHostLifetimeLocked(ctx, rec.Account, rec.App, rec.Host, "")
-			if err != nil || state != lifetimeCommitted {
-				log.Printf("console: incarnation migration pass: %s/%s/%s: %s %v", rec.Account, rec.App, rec.Host, state, err)
-				jobFailed(ctx, fmt.Errorf("incarnation migration pass: %s/%s/%s: %s %v", rec.Account, rec.App, rec.Host, state, err))
-			}
-			return nil
+			})
 		})
 	}
 	return attempted, nil

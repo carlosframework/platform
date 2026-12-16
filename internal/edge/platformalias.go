@@ -165,9 +165,9 @@ func PlatformAliasFold(routes []registry.Route) (sources map[string]string, refu
 				statics[k] = o
 			}
 			o.any = true
-			o.gated = o.gated || s.Gate != ""
+			o.gated = o.gated || s.Gated()
 			if s.Status == "ready" && !staticBound(s) {
-				if s.Gate != "" {
+				if s.Gated() {
 					o.localGated = append(o.localGated, s.Host)
 				} else {
 					o.localOpen = true

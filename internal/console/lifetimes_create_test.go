@@ -733,7 +733,7 @@ func TestCreateRefusesWhenTheAccountIsUnknown(t *testing.T) {
 	l := newLtOn(t)
 	before := cutoverBucket(t, l.fx.rel)
 	rec := provision.Record{Schema: 1, Host: ltOne, App: ltApp, Account: "nobody", Channel: "stable", CreatedAt: time.Now().UTC()}
-	_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), rec, "")
+	_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), rec, "")
 	if err == nil || errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("create for an unknown account = %v, want a read error", err)
 	}
@@ -806,7 +806,7 @@ func TestExhaustionIsRefusedBeforeAnyWrite(t *testing.T) {
 		}
 		rec := provision.Record{Schema: 1, Host: ltOne, App: ltApp, Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
 		life, _ := l.fx.st.AppLife(OpsAccountID, ltApp)
-		_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), rec, life.Lifetime)
+		_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), rec, life.Lifetime)
 		if !errors.Is(err, provision.ErrLifetimeExhausted) {
 			t.Fatalf("create = %v, want ErrLifetimeExhausted", err)
 		}
@@ -837,7 +837,7 @@ func TestExhaustionIsRefusedBeforeAnyWrite(t *testing.T) {
 		// And under the locks, the protocol's own classification refuses it.
 		life, _ := l.fx.st.AppLife(OpsAccountID, ltApp)
 		rec := provision.Record{Schema: 1, Host: ltOne, App: ltApp, Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
-		if _, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), rec, life.Lifetime); !errors.Is(err, provision.ErrLifetimeExhausted) {
+		if _, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), rec, life.Lifetime); !errors.Is(err, provision.ErrLifetimeExhausted) {
 			t.Fatalf("the protocol = %v, want the unreadable slot's ErrLifetimeExhausted", err)
 		}
 		if rows := allocRows(t, l.fx.st, ltOne); len(rows) != 0 {
@@ -1433,7 +1433,7 @@ func TestCreateChecksTheAppUnderTheLock(t *testing.T) {
 			// took the lock.
 			c.change(t, l)
 			rec := provision.Record{Schema: 1, Host: ltOne, App: ltApp, Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
-			_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), rec, life.Lifetime)
+			_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), rec, life.Lifetime)
 			ref, ok := lifetimeCreateRefusal(ltOne, err, msgLifetimeCreatePending)
 			if !ok || ref.Status != c.code || ref.Msg != c.msg {
 				t.Fatalf("create = %v (%+v), want %d %q", err, ref, c.code, c.msg)
@@ -1473,7 +1473,7 @@ func TestCreateChecksTheAppUnderTheLock(t *testing.T) {
 		}
 		life, _ := l.fx.st.AppLife(OpsAccountID, ltApp)
 		rec := provision.Record{Schema: 1, Host: ltOne, App: ltApp, Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
-		_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), rec, life.Lifetime)
+		_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), rec, life.Lifetime)
 		if ref, ok := lifetimeCreateRefusal(ltOne, err, ""); !ok || ref.Status != http.StatusBadGateway || ref.Msg != msgLifetimeAppUnreadable {
 			t.Fatalf("create = %v, want 502 %q", err, msgLifetimeAppUnreadable)
 		}
@@ -1609,7 +1609,7 @@ func (l ltOn) acct(t *testing.T) *Account {
 
 func (l ltOn) attach(t *testing.T, ctx context.Context, app string) (attachResult, *doorRefusal) {
 	t.Helper()
-	return l.fx.srv.attachDomain(ctx, l.acct(t), app, ltDomain, "", "stable", "paul@keymail.dev")
+	return l.fx.srv.attachDomain(ctx, testSigninHold(l.fx.srv), l.acct(t), app, ltDomain, "", "stable", "paul@keymail.dev")
 }
 
 func claimHolder(t *testing.T, st release.Store, host string) string {
@@ -1856,7 +1856,9 @@ func TestCompetingAttachCannotReleaseAnotherAttachsClaim(t *testing.T) {
 		})
 		detached := make(chan *doorRefusal, 1)
 		ctxA, ctxB := onCtx(t, l.fx.srv), onCtx(t, l.fx.srv)
-		go func() { detached <- l.fx.srv.detachDomain(ctxA, l.acct(t), ltApp, ltDomain, "paul@keymail.dev") }()
+		go func() {
+			detached <- l.fx.srv.detachDomain(ctxA, testSigninHold(l.fx.srv), l.acct(t), ltApp, ltDomain, "paul@keymail.dev")
+		}()
 		waitForSignal(t, gate.entered, "shop's claim release")
 		refB := make(chan *doorRefusal, 1)
 		go func() { _, ref := l.attach(t, ctxB, "shop2"); refB <- ref }()
@@ -2243,7 +2245,7 @@ func TestDispatchFollowsTheUnit(t *testing.T) {
 	// The domain is attached before the app has an instance, so it is a
 	// first-route (static) record for the detach to delete: attached after,
 	// it would alias the instance and leave no record at its key.
-	if _, ref := l.fx.srv.attachDomain(ctx, acct, ltApp, ltDomain, "", "stable", "paul@keymail.dev"); ref != nil {
+	if _, ref := l.fx.srv.attachDomain(ctx, testSigninHold(l.fx.srv), acct, ltApp, ltDomain, "", "stable", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("attach = %+v", ref)
 	}
 	legacyRecord(t, l.fx.rel, ltOld, "stable")

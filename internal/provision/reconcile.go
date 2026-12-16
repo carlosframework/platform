@@ -649,6 +649,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		Replicas:    replicaSet(rec.Replicas),
 		Replica:     rec.Role == "replica",
 		Gate:        rec.Gate,
+		SignIn:      rec.SignInColumn(),
 		RateLimit:   rec.RateLimitColumn(),
 		Provisioned: true, Seed: seed, Status: "ready",
 		// The record's own settings over the app's policy (settings spec
@@ -2357,14 +2358,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						log.Printf("provision: converged %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
 					}
 				}
-				if existing.Gate != rec.Gate {
+				if signinPairDiffers(existing, rec) {
 					if cfg.DryRun {
-						log.Printf("provision: dry-run: would converge %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
-					} else if err := reg.SetGate(rec.Host, rec.Gate); err != nil {
+						log.Printf("provision: dry-run: would converge %s gate %s -> %s", rec.Host, gatePairWord(existing.Gate, existing.SignIn), gatePairWord(rec.Gate, rec.SignInColumn()))
+					} else if err := reg.SetGate(rec.Host, rec.Gate, rec.SignInColumn()); err != nil {
 						log.Printf("provision: converge gate on %s: %v", rec.Host, err)
 						applied = false
 					} else {
-						log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
+						log.Printf("provision: converged %s gate %s -> %s", rec.Host, gatePairWord(existing.Gate, existing.SignIn), gatePairWord(rec.Gate, rec.SignInColumn()))
 					}
 				}
 				if col := rec.RateLimitColumn(); existing.RateLimit != col {

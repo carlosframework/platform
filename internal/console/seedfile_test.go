@@ -466,7 +466,7 @@ func TestFinishFileSeedDeletesRegionReplica(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.putReplicaKeys(t, fromHost, 3)
-	if err := f.fx.srv.finishSeed(ctx, "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(ctx, testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := f.data.Get(ctx, seeds.SnapshotKey(fromHost, id)); !errors.Is(err, os.ErrNotExist) {

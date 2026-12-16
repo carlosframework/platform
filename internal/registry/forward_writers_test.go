@@ -444,7 +444,7 @@ func routeWriterCases() []writerCase {
 		errCase("SetFleetAssignment", true, nil, func(r *Registry, h string) error {
 			return r.SetFleetAssignment(h, "2026-10-30T09:00:00Z", true)
 		}),
-		errCase("SetGate", true, nil, func(r *Registry, h string) error { return r.SetGate(h, "hash") }),
+		errCase("SetGate", true, nil, func(r *Registry, h string) error { return r.SetGate(h, "hash", "") }),
 		errCase("SetRateLimit", true, nil, func(r *Registry, h string) error { return r.SetRateLimit(h, `{"rps":5}`) }),
 		errCase("SetChannels", true, nil, func(r *Registry, h string) error { return r.SetChannels([]string{h}, "beta") }),
 		errCase("SetEnvironment", true, nil, func(r *Registry, h string) error { return r.SetEnvironment(h, "staging") }),

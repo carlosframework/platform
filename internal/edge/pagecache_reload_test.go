@@ -114,7 +114,7 @@ func putRow(t *testing.T, reg *registry.Registry, rt registry.Route) {
 	if err := reg.Upsert(rt); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
-	if err := reg.SetGate(rt.Host, rt.Gate); err != nil {
+	if err := reg.SetGate(rt.Host, rt.Gate, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.SetPages(rt.Host, rt.PagesOff); err != nil {

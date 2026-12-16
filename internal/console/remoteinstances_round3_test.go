@@ -309,7 +309,7 @@ func TestRetireDeletionEvidenceCannotFail(t *testing.T) {
 	tb.fx.srv.startedAt = started
 
 	// A deletion with no audit row: retireHostRecord itself, not the door.
-	if err := tb.fx.srv.retireInstanceRecord(context.Background(), tb.sqid, "shop", localHost, "test", "", provision.RetireExpectation{}); err != nil {
+	if err := tb.fx.srv.retireInstanceRecord(context.Background(), testSigninHold(tb.fx.srv), tb.sqid, "shop", localHost, "test", "", provision.RetireExpectation{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tb.fx.srv.channelHosts(context.Background(), tb.sqid, "shop", "canary/rc"); !errorsIsUnsettled(err) || !strings.Contains(err.Error(), "deleted") {

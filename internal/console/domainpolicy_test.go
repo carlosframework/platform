@@ -194,13 +194,13 @@ func TestAttachDomainCoreAppsDomainAlias(t *testing.T) {
 	)
 	const alias = "widget.oncarlos.com"
 
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", alias, "", "", "paul@keymail.dev"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", alias, "", "", "paul@keymail.dev"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
 		t.Fatalf("attach of an apps-domain alias with the flag unset = %+v, want 422", ref)
 	}
 	claimAbsent(t, fx, alias)
 
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", alias, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", alias, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach of an apps-domain alias with the flag set = refused %+v", ref)
 	}
@@ -209,7 +209,7 @@ func TestAttachDomainCoreAppsDomainAlias(t *testing.T) {
 		t.Fatalf("claim route = %q, want the ready route %q it aliases", res.Claim.Route, want)
 	}
 
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", "a.b.oncarlos.com", "", "", "paul@keymail.dev"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "a.b.oncarlos.com", "", "", "paul@keymail.dev"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
 		t.Fatalf("attach of a nested apps-domain name with the flag set = %+v, want still 422", ref)
 	}
 	claimAbsent(t, fx, "a.b.oncarlos.com")
@@ -226,7 +226,7 @@ func TestAttachDomainCoreAppsDomainAliasStillRefusesHeldHost(t *testing.T) {
 	const alias = "widget.oncarlos.com"
 	seedClaim(t, fx, domains.Claim{Schema: 1, Host: alias, Account: "zzz", App: "rival"})
 
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", alias, "", "", "paul@keymail.dev")
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", alias, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != http.StatusConflict || ref.Msg != "hostname unavailable" {
 		t.Fatalf("refusal = %+v, want exactly 409 hostname unavailable even though aliases are allowed", ref)
 	}
@@ -271,7 +271,7 @@ func TestAppsDomainAliasCannotMintFirstRoute(t *testing.T) {
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
 	fx.srv.cfg.Registry = attachRegistry(t)
 	for _, kind := range []string{"", "static"} {
-		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", "pullup.oncarlos.com", kind, "", "actor")
+		_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "pullup.oncarlos.com", kind, "", "actor")
 		if ref == nil || ref.Status != http.StatusUnprocessableEntity {
 			t.Fatalf("kind %q: refusal=%v", kind, ref)
 		}

@@ -127,6 +127,13 @@ func (s *Server) handleAPICopies(w http.ResponseWriter, r *http.Request) {
 			s.kickReplicaPlacement(fleet)
 		}
 	}()
+	// The sign-in shape lock, shared, before the app lock and held through
+	// the write: a protected app has one copy (spec §4).
+	_, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
 	ctx = context.WithValue(ctx, copiesFleetKey{}, &fleet)

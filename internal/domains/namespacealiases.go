@@ -31,11 +31,12 @@ func sayNamespaceOnce(key, msg string) {
 	}
 }
 
-// splitUnderApps splits a host under appsDomain into the label directly
+// SplitUnderApps splits a host under appsDomain into the label directly
 // under the apps domain and everything before it: "c1.shop.bdq.apps.test"
 // gives prefix "c1.shop" and label "bdq". ok is false for a host that is not
-// at least two labels under appsDomain.
-func splitUnderApps(host, appsDomain string) (prefix, label string, ok bool) {
+// at least two labels under appsDomain. Exported, unchanged, for the sign-in
+// gate's console (#852 spec §3.5 step 4a).
+func SplitUnderApps(host, appsDomain string) (prefix, label string, ok bool) {
 	if appsDomain == "" {
 		return "", "", false
 	}
@@ -55,7 +56,7 @@ func splitUnderApps(host, appsDomain string) (prefix, label string, ok bool) {
 // under sqid's label or the result is not a normalised alias hostname (too
 // long once joined).
 func namespaceDerivedName(host, sqid, name, appsDomain string) (string, bool) {
-	prefix, label, ok := splitUnderApps(host, appsDomain)
+	prefix, label, ok := SplitUnderApps(host, appsDomain)
 	if !ok || label != sqid {
 		return "", false
 	}
@@ -71,7 +72,7 @@ func namespaceDerivedName(host, sqid, name, appsDomain string) (string, bool) {
 // name's sqid twin (<prefix>.<sqid>.<appsDomain> for <prefix>.<name>.<appsDomain>).
 // held is account_namespaces (name to sqid).
 func isNamespaceDerived(a registry.RouteAlias, held map[string]string, appsDomain string) bool {
-	prefix, name, ok := splitUnderApps(a.Alias, appsDomain)
+	prefix, name, ok := SplitUnderApps(a.Alias, appsDomain)
 	if !ok {
 		return false
 	}
@@ -188,7 +189,7 @@ routes:
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		_, sqid, ok := splitUnderApps(key, appsDomain)
+		_, sqid, ok := SplitUnderApps(key, appsDomain)
 		if !ok {
 			continue
 		}

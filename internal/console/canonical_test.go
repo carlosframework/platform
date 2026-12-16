@@ -365,3 +365,50 @@ func TestHomeLinkOmitsURLWhenServingStatusFails(t *testing.T) {
 		t.Errorf("status with the serving console down = error %q apps %+v, want an error and no URL", st.ServingError, st.Apps)
 	}
 }
+
+// TestSigninAppKeepsItsRecordHost (sign-in gate spec §3; branch review P2
+// #2): the edge answers a sign-in app's namespace alias with 401 and no
+// sign-in link, so the console advertises the record host
+// <app>.<sqid>.<apps-domain> for it everywhere it would show the name host:
+// the app list and page, the instance list, the routes and instance
+// answers, and the canary flash.
+func TestSigninAppKeepsItsRecordHost(t *testing.T) {
+	fx, c := canonFixture(t)
+	host := "shop.bab." + nsApps
+	fx.addRoute(t, registry.Route{Host: host, App: "shop", Account: "bab", Kind: "instance", Status: "ready", Channel: "stable",
+		Provisioned: true, Gate: "$2a$10$x", SignIn: "https://console.test 0123456789abcdef0123456789abcdef"})
+	for _, p := range []string{"/", "/apps/shop", "/apps/shop/instances"} {
+		_, _, body := get(t, c, fx.u(p))
+		canonHas(t, p, body, `href="https://`+host+`"`)
+		canonLacks(t, p, body, `href="https://shop.harbour.`+nsApps+`"`)
+	}
+	op := cliToken(t, fx, "paul@keymail.dev", "code-canon-signin-cli")
+	code, _, out := rawReq(t, http.MethodGet, fx.ts.URL+"/api/cli/apps/bab/shop/routes", op, "")
+	var routes struct {
+		Routes []struct {
+			Host       string `json:"host"`
+			PublicHost string `json:"public_host"`
+		} `json:"routes"`
+	}
+	if err := json.Unmarshal([]byte(out), &routes); code != http.StatusOK || err != nil {
+		t.Fatalf("routes = %d %s", code, out)
+	}
+	for _, rt := range routes.Routes {
+		if rt.Host == host && rt.PublicHost != "" {
+			t.Errorf("routes: the sign-in host's public_host = %q, want none", rt.PublicHost)
+		}
+	}
+	canon := fx.srv.canon(context.Background())
+	rec := provision.Record{Host: host, App: "shop", Account: "bab", Gate: "$2a$10$x",
+		SignIn: &provision.SignInGate{Console: "https://console.test", Gen: 1, GID: "0123456789abcdef0123456789abcdef"}}
+	if got := recordPublicHost(canon, rec); got != "" {
+		t.Errorf("a sign-in record's public_host = %q, want none", got)
+	}
+	rec.SignIn, rec.Gate = nil, ""
+	if got := recordPublicHost(canon, rec); got != "shop.harbour."+nsApps {
+		t.Errorf("the same record without the gate: public_host = %q, want the name host", got)
+	}
+	if got := fx.srv.channelFlashHost(context.Background(), canon, "bab", "shop", host); got != host {
+		t.Errorf("the canary flash for the sign-in host = %q, want %q", got, host)
+	}
+}

@@ -512,6 +512,7 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 		Environment: rec.Environment,
 		Provisioned: true,
 		Replica:     rec.Role == "replica",
+		SignIn:      rec.SignIn != nil,
 		remote:      true,
 		tenant:      metrics.Owner{Account: rec.Account, App: rec.App},
 		since:       rec.CreatedAt,
@@ -890,6 +891,9 @@ func (s *Server) noteRecordDeletion(acct, app string, at time.Time) {
 	}
 	s.deletions[acct+"/"+app] = at
 	s.deletionsMu.Unlock()
+	// The sign-in gate's removal evidence, on the lifetimes clock (#852
+	// spec §4.2, pre-flight ruling F1).
+	s.signinShape().noteRemoval(acct, app, lifetimesNow())
 	s.boxReports.invalidate()
 }
 
@@ -898,7 +902,16 @@ func (s *Server) noteRecordDeletion(acct, app string, at time.Time) {
 // deletion begins first (beginRecordDeletion), then the key is deleted on
 // its ETag. A note for a delete that then fails
 // costs at most one refused retire for channelSettle.
-func (s *Server) deleteRecordIfMatch(ctx context.Context, acct, app, key, etag string) error {
+//
+// It is the sign-in gate's delete backstop (spec §4, "Deletion and
+// retirement paths"): it takes the caller's hold of the shape lock and
+// refuses a protected app's record with one SQL read (ErrSigninProtected),
+// before the note. TestSigninDeleteGuard keeps every other console delete
+// of a record key off release.DeleteIfMatch.
+func (s *Server) deleteRecordIfMatch(ctx context.Context, h signinHold, acct, app, key, etag string) error {
+	if err := s.signinGuard(ctx, h, acct, app); err != nil {
+		return err
+	}
 	if err := s.beginRecordDeletion(ctx, acct, app, key); err != nil {
 		return err
 	}

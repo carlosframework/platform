@@ -114,8 +114,8 @@ type attachResult struct {
 // channelFlag may both be "" — the kind is then inferred (alias if there is
 // a route, static otherwise) and the channel is the one the host's own
 // existing route follows, or failing that the app's sole shipped channel.
-func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string, messages ...string) (attachResult, *doorRefusal) {
-	return s.attachDomainAs(ctx, nil, acct, app, host, kindFlag, channelFlag, principal, false, messages...)
+func (s *Server) attachDomain(ctx context.Context, h signinHold, acct *Account, app, host, kindFlag, channelFlag, principal string, messages ...string) (attachResult, *doorRefusal) {
+	return s.attachDomainAs(ctx, h, nil, acct, app, host, kindFlag, channelFlag, principal, false, messages...)
 }
 
 // attachDomainAs is attachDomain with the platform door (#209) named.
@@ -128,12 +128,17 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 // calling door has already loaded it for this host (the CLI API door, which
 // refused a failed load itself), or nil to load it here, once, after the
 // hostname is normalized.
-func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *Account, app, host, kindFlag, channelFlag, principal string, platform bool, messages ...string) (attachResult, *doorRefusal) {
+func (s *Server) attachDomainAs(ctx context.Context, h signinHold, view *namespaceView, acct *Account, app, host, kindFlag, channelFlag, principal string, platform bool, messages ...string) (attachResult, *doorRefusal) {
 	message := ""
 	if len(messages) != 0 {
 		message = messages[0]
 	}
 	if ref := s.bucketRefusal(); ref != nil {
+		return attachResult{}, ref
+	}
+	// Every attach, whichever door or pass asks, under its caller's hold of
+	// the sign-in shape lock: a protected app takes no domain (spec §4).
+	if ref := s.refuseIfSigninProtected(ctx, h, acct, app); ref != nil {
 		return attachResult{}, ref
 	}
 	// Every attach, whichever door or pass asks (a purchase's completion
@@ -300,7 +305,7 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 		return s.attachClaimFirstRoute(ctx, v, acct, app, host, channel, principal)
 	}
 	if lifetimesUnit(ctx) {
-		return s.attachFirstRouteWithLifetime(ctx, acct, app, host, channel, principal, message, claim, prove, verify)
+		return s.attachFirstRouteWithLifetime(ctx, h, acct, app, host, channel, principal, message, claim, prove, verify)
 	}
 	created, changed, pending, err := s.attachDomainClaim(ctx, acct, app, claim, time.Now(), prove)
 	if err != nil {
@@ -372,7 +377,7 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 			// in the way — the fact of a record, and nothing about who
 			// wrote it.
 			log.Printf("console: attach %s: existing record is not this door's to adopt (read: %v)", host, gerr)
-			s.rollbackAttach(ctx, acct, app, host, false, created)
+			s.rollbackAttach(ctx, h, acct, app, host, false, created)
 			return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
 				Msg: "a route record already exists for this host — detach it or pick another hostname"}
 		}
@@ -382,7 +387,7 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 		// record behind a released claim — a route materializing for a host
 		// anyone may now claim.
 		log.Printf("console: attach %s: record write: %v", host, err)
-		s.rollbackAttach(ctx, acct, app, host, true, created)
+		s.rollbackAttach(ctx, h, acct, app, host, true, created)
 		return attachResult{}, &doorRefusal{Status: http.StatusInternalServerError,
 			Msg: "could not declare the route for this domain — nothing was attached, try again"}
 	}
@@ -404,7 +409,7 @@ func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *
 // account's other app's all return the same 404, which the doors render as
 // http.NotFound — a detach must not be the probe that confirms a host is
 // claimed, or by whom.
-func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, principal string) *doorRefusal {
+func (s *Server) detachDomain(ctx context.Context, h signinHold, acct *Account, app, host, principal string) *doorRefusal {
 	if ref := s.bucketRefusal(); ref != nil {
 		return ref
 	}
@@ -436,7 +441,7 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	if s.domainHostPolicy(namespaceView{}, host, acct.Sqid) == hostPlatform && !s.platformOperator(principal) {
 		return &doorRefusal{Status: http.StatusForbidden, Msg: platformOperatorMsg}
 	}
-	return s.releaseDomainHost(ctx, acct, app, host, principal)
+	return s.releaseDomainHost(ctx, h, acct, app, host, principal)
 }
 
 func domainNotAttached() *doorRefusal {
@@ -451,7 +456,7 @@ func domainNotAttached() *doorRefusal {
 // gone releases its hosts through it too (finishPurchaseUnpointed), and so
 // does pointing a bought domain over a purged app's claim
 // (takeOverPurgedClaim). host is already normalized.
-func (s *Server) releaseDomainHost(ctx context.Context, acct *Account, app, host, principal string) *doorRefusal {
+func (s *Server) releaseDomainHost(ctx context.Context, h signinHold, acct *Account, app, host, principal string) *doorRefusal {
 	if lifetimesUnit(ctx) {
 		// Admitted on: the claim read, the record and the claim release
 		// run inside the app lock and the hostname exclusion, the same two
@@ -475,7 +480,7 @@ func (s *Server) releaseDomainHost(ctx context.Context, acct *Account, app, host
 	if firstRoute && lifetimesUnit(ctx) {
 		// First-route, admitted on: the record retires through its
 		// tombstone inside the two locks held above, before the claim.
-		ref, err := s.detachRetireLocked(ctx, acct.Sqid, app, host)
+		ref, err := s.detachRetireLocked(ctx, h, acct.Sqid, app, host)
 		if err != nil {
 			log.Printf("console: detach %s: record delete: %v", host, err)
 			return &doorRefusal{Status: http.StatusInternalServerError,
@@ -488,7 +493,7 @@ func (s *Server) releaseDomainHost(ctx context.Context, acct *Account, app, host
 		// First-route: the record goes before the claim, the mirror of
 		// attach. A record left behind by a released claim would keep a
 		// route alive for a host anyone may now claim.
-		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "domain-detach", claim.RecordIncarnation, retireAny); err != nil {
+		if err := s.retireInstanceRecord(ctx, h, acct.Sqid, app, host, "domain-detach", claim.RecordIncarnation, retireAny); err != nil {
 			if ref, ok := fleetSeedHoldRefusal(err); ok {
 				return ref
 			}
@@ -536,8 +541,8 @@ func (s *Server) releaseDomainHost(ctx context.Context, acct *Account, app, host
 // hostname exclusion the caller holds. (nil, nil) means the record is gone
 // and the claim may be released. A refusal is the lifetime's answer (the
 // claim stays); an ordinary error each door answers with its own sentence.
-func (s *Server) detachRetireLocked(ctx context.Context, sqid, app, host string) (*doorRefusal, error) {
-	err := s.retireRecordWithLifetimeLocked(ctx, sqid, app, host, retireAny)
+func (s *Server) detachRetireLocked(ctx context.Context, h signinHold, sqid, app, host string) (*doorRefusal, error) {
+	err := s.retireRecordWithLifetimeLocked(ctx, h, sqid, app, host, retireAny)
 	if err == nil {
 		return nil, nil
 	}
@@ -769,12 +774,12 @@ func (s *Server) bucketRefusal() *doorRefusal {
 // record it could not remove: visible to its own owner in the app's domain
 // list, and clearable with detach. It never leaves a record without its
 // claim, which is the failure this ordering was chosen to avoid.
-func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host string, dropRecord, dropClaim bool) {
+func (s *Server) rollbackAttach(ctx context.Context, h signinHold, acct *Account, app, host string, dropRecord, dropClaim bool) {
 	if s.cfg.HostClaim {
 		return
 	}
 	if dropRecord {
-		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "attach-rollback", "", retireAny); err != nil {
+		if err := s.retireInstanceRecord(ctx, h, acct.Sqid, app, host, "attach-rollback", "", retireAny); err != nil {
 			// The record may stand, so the claim stays with it: a record
 			// behind a released claim is a route for a host anyone may claim.
 			log.Printf("console: attach %s: record rollback: %v (its claim is kept: attach again, or detach)", host, err)
@@ -798,7 +803,7 @@ func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host st
 // another is about to release, and no release happens while another attach
 // is between its claim and its record. lifetime is the apps.lifetime read
 // here, before any lock.
-func (s *Server) attachFirstRouteWithLifetime(ctx context.Context, acct *Account, app, host, channel, principal, message string, claim domains.Claim, prove func() bool, verify dnsRecord) (attachResult, *doorRefusal) {
+func (s *Server) attachFirstRouteWithLifetime(ctx context.Context, h signinHold, acct *Account, app, host, channel, principal, message string, claim domains.Claim, prove func() bool, verify dnsRecord) (attachResult, *doorRefusal) {
 	life, err := s.store.AppLife(acct.ID, app)
 	if err != nil {
 		log.Printf("console: attach %s: read the app: %v", host, err)
@@ -809,7 +814,7 @@ func (s *Server) attachFirstRouteWithLifetime(ctx context.Context, acct *Account
 		lifetime = life.Lifetime
 	}
 	defer s.lockAppHost(acct.Sqid, app, host)()
-	return s.attachFirstRouteLocked(ctx, acct, app, host, channel, principal, message, lifetime, claim, prove, verify)
+	return s.attachFirstRouteLocked(ctx, h, acct, app, host, channel, principal, message, lifetime, claim, prove, verify)
 }
 
 // attachFirstRouteLocked is the first-route attach under both locks, which
@@ -817,7 +822,7 @@ func (s *Server) attachFirstRouteWithLifetime(ctx context.Context, acct *Account
 // createRecordWithLifetimeLocked. It never retires a record: a failed
 // lifetime create is answered with its sentence and rollbackAttachLocked,
 // which can only release the claim.
-func (s *Server) attachFirstRouteLocked(ctx context.Context, acct *Account, app, host, channel, principal, message, lifetime string, claim domains.Claim, prove func() bool, verify dnsRecord) (attachResult, *doorRefusal) {
+func (s *Server) attachFirstRouteLocked(ctx context.Context, h signinHold, acct *Account, app, host, channel, principal, message, lifetime string, claim domains.Claim, prove func() bool, verify dnsRecord) (attachResult, *doorRefusal) {
 	created, changed, pending, err := s.attachDomainClaim(ctx, acct, app, claim, time.Now(), prove)
 	if err != nil {
 		return attachResult{}, claimRefusal(host, err)
@@ -840,7 +845,7 @@ func (s *Server) attachFirstRouteLocked(ctx context.Context, acct *Account, app,
 	rec.HA = s.shouldStampHA(rec) // never true for a static record
 	ambiguous := &doorRefusal{Status: http.StatusInternalServerError,
 		Msg: "could not declare the route for this domain — nothing was attached, try again"}
-	_, err = s.createRecordWithLifetimeLocked(ctx, rec, lifetime)
+	_, err = s.createRecordWithLifetimeLocked(ctx, h, rec, lifetime)
 	switch {
 	case err == nil:
 		s.auditActivity(acct, app, principal, Activity{

@@ -1334,14 +1334,13 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		// as today. An open that finishes once the shutdown began arms
 		// nothing.
 		armEdgeCaches(agentCtx, os.Getenv, dataDir(), assetcache.Statfs, boxAssets, boxImageHelper(), e)
-		var counter demo.TrafficCounter
-		if traffic != nil {
-			counter = traffic
-		}
+		// The sign-in revocation mirror EnableStatic built (nil without
+		// static serving), where fastTick hands it each serial it reads.
+		armedSigninMirror.Store(e.SigninMirror())
 		if identity, err := resolveFleetIdentity(os.Getenv); err == nil {
 			e.SetDemoBoxLabel(identity.Label)
 		}
-		e.SetDemoTraffic(counter, func(rt registry.Route, now time.Time) bool {
+		e.SetDemoTraffic(traffic.counter(), func(rt registry.Route, now time.Time) bool {
 			w := servingWorker.Load()
 			return w != nil && w.demoServingAllowed(rt, now)
 		}, &demoGate)
@@ -3166,6 +3165,10 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	if d.managedReady != nil {
 		d.managedReady(ctx, now, doc.Serial, !held && err == nil)
 	}
+	// The same, for the sign-in mirror: only a read that happened and
+	// succeeded is an observation, so a held or failed one leaves the
+	// mirror's own read to fire (spec §6.3).
+	d.observeSigninSerial(doc.Serial, !held && err == nil)
 	switch {
 	case held:
 		// fastBoot's request baselines have not read yet: no seed, no move.
@@ -3519,7 +3522,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// sweep instead of the sweep re-cycling the service every tick. The
 	// remaining fields are filled in right below.
 	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir, serialNotify: serialNotify, fullDue: &backstopFullDue,
-		policyRev: policyRevNoter(os.Getenv)}
+		policyRev: policyRevNoter(os.Getenv), signinMirror: armedSigninMirror.Load}
 	if join := armedManagedJoin.Load(); join != nil {
 		d.managedReady = func(ctx context.Context, now time.Time, serial int64, serialOK bool) {
 			// Root's 200 flipped the box: one full reconcile now.
@@ -4810,6 +4813,7 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		}
 
 		memTotal, memAvail := readMemBytes()
+		prevRelease, applyFinished := RollbackFacts(release.OptDir())
 		p := status.Probes{
 			DemoMovedReady:     movedReady(),
 			DemoClaimSeedReady: os.Getenv("CARLOS_DEMO_CLAIM") == "1",
@@ -4864,11 +4868,11 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			// carlos.prev's release, so the console can tell whether a
 			// failed apply here could restore a build below the
 			// stateless replicas floor (#511 R16).
-			PrevRelease: prevReleaseOf(release.OptDir()),
+			PrevRelease: prevRelease,
 			// Whether the last system apply finished (no open journal): a
 			// finished apply can no longer put carlos.prev back (R16
 			// amendment).
-			ApplyFinished: systemApplyFinished(release.OptDir()),
+			ApplyFinished: applyFinished,
 			Platform:      runtime.GOOS + "-" + runtime.GOARCH,
 			// The metrics loop's disk forecast, nil unless it is growing.
 			DiskFullETAHours: diskETAProbe(&processDiskTrend, time.Now()),

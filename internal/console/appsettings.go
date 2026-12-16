@@ -203,12 +203,19 @@ type SettingsView struct {
 	// instances".
 	Gates            []GateRow
 	GatesUnavailable string
+	// Signin is the sign-in gate section (signin_views.go), nil when it is
+	// not shown: records unreadable, or a host-claim console.
+	Signin *SigninSection
 }
 
 // GateRow is one instance on the Settings page's password-gate section.
 type GateRow struct {
 	Host  string
 	Gated bool
+	// SignIn is a record carrying a sign-in gate: its Gate is then the
+	// compatibility hash of a secret nobody keeps, so the row shows no
+	// password state (sign-in gate spec §5.1).
+	SignIn bool
 
 	// The rate-limit section's view of the same record. The four numbers
 	// are the owner's own settings as text, "" when unset, so an input's
@@ -418,7 +425,9 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account, r
 		sv.NeedsChannel = route == ""
 	}
 	if reads.gates {
-		sv.Gates, sv.GatesUnavailable = s.settingsGates(ctx, acct, p.AppName)
+		var recs []provision.Record
+		sv.Gates, recs, sv.GatesUnavailable = s.settingsGates(ctx, acct, p.AppName)
+		sv.Signin = s.signinSettingsSection(ctx, acct, p.AppName, recs)
 	}
 	if s.cfg.Releases == nil {
 		sv.NoBucket = true
@@ -468,14 +477,18 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account, r
 
 // settingsGates lists the app's instance records for the password-gate
 // section. The hash never reaches the template: GateRow carries a bool.
-func (s *Server) settingsGates(ctx context.Context, acct *Account, app string) ([]GateRow, string) {
+// The records come back too, non-nil once read, for the sign-in section.
+func (s *Server) settingsGates(ctx context.Context, acct *Account, app string) ([]GateRow, []provision.Record, string) {
 	if s.cfg.Releases == nil {
-		return nil, "No deployment bucket on this host, so instance records cannot be read."
+		return nil, nil, "No deployment bucket on this host, so instance records cannot be read."
 	}
 	recs, _, err := s.listRecords(ctx, acct.Sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: settings gates %s/%s: %v", acct.Sqid, app, err)
-		return nil, "Instance records could not be read just now."
+		return nil, nil, "Instance records could not be read just now."
+	}
+	if recs == nil {
+		recs = []provision.Record{}
 	}
 	// The path lines show what the edge applies, so a rule that sets only
 	// its rate still reads with its share and burst. No plan catalog, or a
@@ -488,7 +501,7 @@ func (s *Server) settingsGates(ctx context.Context, acct *Account, app string) (
 	}
 	rows := make([]GateRow, 0, len(recs))
 	for _, rec := range recs {
-		row := GateRow{Host: rec.Host, Gated: rec.Gate != ""}
+		row := GateRow{Host: rec.Host, Gated: rec.Gate != "", SignIn: rec.SignIn != nil}
 		if rl := rec.RateLimit; rl != nil {
 			row.BusyAt, row.Share = rateLimitField(rl.BusyAt), rateLimitField(rl.ClientShare)
 			row.Rate, row.Burst = rateLimitField(rl.Rate), rateLimitField(rl.Burst)
@@ -503,7 +516,7 @@ func (s *Server) settingsGates(ctx context.Context, acct *Account, app string) (
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
-	return rows, ""
+	return rows, recs, ""
 }
 
 // FeaturesCard is the Settings page's read of the app's feature flags.
@@ -926,6 +939,14 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusConflict, "Not available", claimRenameUnsupportedMsg)
 		return
 	}
+	// The sign-in shape lock, shared, before the app lock and held through
+	// the rename: a protected app keeps its name (spec §4).
+	hold, unhold := s.holdSigninShape()
+	defer unhold()
+	if ref := s.refuseIfSigninProtected(r.Context(), hold, acct, app); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
 	defer s.lockApp(acct.Sqid, app)()
 	if msg, _ := s.temporaryRefusal(acct, app, "rename it"); msg != "" {
 		back("err", msg)
@@ -1228,6 +1249,14 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The sign-in shape lock, shared, before the record lock and held
+	// through the write: a protected app's password stays (spec §4).
+	hold, unhold := s.holdSigninShape()
+	defer unhold()
+	if ref := s.refuseIfSigninProtected(ctx, hold, acct, app); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
 	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
@@ -1254,6 +1283,11 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: gate write %s/%s/%s: %v", acct.Sqid, app, host, err)
 		back("err", "Could not update the instance — try again.")
 		return
+	}
+	if hash != "" {
+		// The sign-in gate's touch, under this door's hold (spec §4.2): best
+		// effort, so the password stands whatever it does.
+		s.signinTouchAfterPassword(r.Context(), hold, rec.Account, rec.App, rec.Host)
 	}
 	if hash == "" {
 		s.audit(acct, app, addr, "gate", "cleared password gate on "+host+" (console)")
@@ -1427,6 +1461,15 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		back("err", "No deployment bucket on this host — this console cannot delete an app.")
 		return
 	}
+	// The sign-in shape lock, shared, before the passkey and the app lock,
+	// held through the trash: a protected app is not trashed, and no
+	// passkey is asked for a refused trash (spec §4).
+	hold, unhold := s.holdSigninShape()
+	defer unhold()
+	if ref := s.refuseIfSigninProtected(r.Context(), hold, acct, app); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
@@ -1436,7 +1479,7 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	// The checks above ran before the lock: ask again. An app already in the
 	// Trash with its marker falls through to the idempotent path below.
 	defer s.lockApp(acct.Sqid, app)()
-	if _, ref := s.recheckUnderLock(ctx, acct, app, "trashed", false, time.Now()); ref != nil {
+	if _, ref := s.recheckUnderLock(ctx, hold, acct, app, "trashed", false, time.Now()); ref != nil {
 		switch ref.Kind {
 		case lockedGone:
 			back("err", app+" no longer exists.")
@@ -1750,6 +1793,15 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusConflict, "Not available", claimTransferUnsupportedMsg)
 		return
 	}
+	// The sign-in shape lock, shared, before the app lock and held through
+	// the move: a protected app stays in its account (spec §4). MoveApp
+	// refuses it again inside its transaction.
+	sh, unhold := s.holdSigninShape()
+	defer unhold()
+	if ref := s.refuseIfSigninProtected(r.Context(), sh, acct, app); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
 	defer s.lockApp(acct.Sqid, app)()
 	if msg, _ := s.temporaryRefusal(acct, app, "move it to another account"); msg != "" {
 		back("err", msg)
@@ -1847,6 +1899,9 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}); errors.As(err, &policyRefused) {
 		back("err", string(policyRefused))
+		return
+	} else if errors.Is(err, ErrSigninProtected) {
+		back("err", signinDoorProtectedMsg)
 		return
 	} else if err != nil {
 		log.Printf("console: move %s %s -> %s: %v", app, acct.Sqid, target, err)

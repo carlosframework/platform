@@ -119,6 +119,15 @@ func claimRefusedAPI(method, path, body string) func(*testing.T, *claimCase) (in
 	}
 }
 
+// claimRefusedGet is a GET in the signed-in owner's browser, answered with
+// its status and body: the sign-in begin and authorize steps.
+func claimRefusedGet(path string) func(*testing.T, *claimCase) (int, string) {
+	return func(t *testing.T, cx *claimCase) (int, string) {
+		status, _, out := get(t, cx.browser, cx.ts.URL+cx.expand(path))
+		return status, out
+	}
+}
+
 // claimRefusedForm is claimForm for a refused fixture: the signed-in
 // owner's form with the session's CSRF token (and any passkey step-up),
 // answered with its status and body.
@@ -1400,6 +1409,42 @@ var claimFixtures = map[string]claimFixture{
 			cx.instance(t, `{"host":"acme.go.tito.io","region":"ie"}`)
 		},
 		do: claimForm("/a/bab/apps/titogo/gate", "host", "acme.go.tito.io", "action", "set", "password", "claim-fixture-gate-password"),
+	}},
+	"route POST /a/{sqid}/apps/{app}/signin-gate": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedForm("/a/bab/apps/titogo/signin-gate", "action", "on"),
+		status: http.StatusConflict,
+		msg:    claimSigninUnsupportedMsg,
+	}},
+	"route PUT /api/cli/apps/{account}/{app}/signin-gate": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPut, "/api/cli/apps/bab/titogo/signin-gate", ""),
+		status: http.StatusConflict,
+		msg:    claimSigninUnsupportedMsg,
+	}},
+	"route DELETE /api/cli/apps/{account}/{app}/signin-gate": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodDelete, "/api/cli/apps/bab/titogo/signin-gate", ""),
+		status: http.StatusConflict,
+		msg:    claimSigninUnsupportedMsg,
+	}},
+	"route GET /signin/begin": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedGet("/signin/begin?h=titogo.bab.carlosapp.dev&next=%2F"),
+		status: http.StatusConflict,
+		msg:    claimSigninUnsupportedMsg,
+	}},
+	"route GET /signin/authorize": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedGet("/signin/authorize?attempt=AAAAAAAAAAAAAAAAAAAAAA&h=titogo.bab.carlosapp.dev&pk=x&state=x&v=x"),
+		status: http.StatusConflict,
+		msg:    claimSigninUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/signin-pass": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/titogo.bab.carlosapp.dev/signin-pass", ""),
+		status: http.StatusConflict,
+		msg:    claimSigninUnsupportedMsg,
 	}},
 	"route POST /a/{sqid}/apps/{app}/instances/{host}/restart": {door: &claimDoor{
 		apps: claimRefs("bab/kass"),
@@ -2935,6 +2980,11 @@ var claimFixtures = map[string]claimFixture{
 	"worker LinkSync":                      claimNonApp("writes linked deployments' channels in the hub registry from the console's links rows, and records the sync on those rows; names no app"),
 	"worker PublishMovesConsole":           claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off and no secrets key"),
 	"worker ReportApexSquats":              claimRead("logs apex squats found in the registry; writes nothing"),
+	"worker SigninAttemptSweep":            claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and writes nothing"),
+	"worker SigninRevocationSweep":         claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and writes nothing"),
+	"worker SigninDrain":                   claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and publishes nothing"),
+	"worker SigninRenew":                   claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and publishes nothing"),
+	"worker SigninFinish":                  claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and writes nothing"),
 	"worker StartMediaPass":                claimRead("off on a host-claim console: media conversion refuses claims mode and the worker returns at once"),
 	"worker StartRunSweep":                 claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),
 	"worker StartSeedsPass":                claimRead("off on a host-claim console, where every seed door and finishSeed refuse: it logs that and writes nothing"),

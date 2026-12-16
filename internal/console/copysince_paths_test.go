@@ -448,6 +448,11 @@ var copyInventory = map[string]map[string]int{
 		// none: judgediff's fixture record (test-only harness, see field),
 		// written only into a fresh test store.
 		"(internal/provision/judgediff.RecordSpec).Record": 1,
+		// none: the sign-in set's empty answers on a refusal, and its probe
+		// record (only SignIn set) to check the column parses; never
+		// written (#852).
+		"(*internal/console.Server).signinSetCheck":  2,
+		"(*internal/console.Server).signinOneRecord": 1,
 	},
 	"whole": {
 		// none: judgediff's fixture records (test-only harness, see field):
@@ -562,6 +567,14 @@ var copyInventory = map[string]map[string]int{
 		// with ErrFleetBoxNotFirst to name the competing label (C34); it
 		// writes FleetBox, FleetBoxAt and FleetBoxMoved, no copy field.
 		"internal/provision.SetRecordFirstFleetBox": 1,
+		// none: the sign-in set's reads of the app's one record (#852),
+		// held in memory to judge it; the record is written only by the
+		// touch and the converge, pinned under write.
+		"(*internal/console.Server).signinSetCheck":  3,
+		"(*internal/console.Server).signinSetReads":  1,
+		"(*internal/console.Server).signinSetHold":   1,
+		"(*internal/console.Server).signinOneRecord": 1,
+		"(*internal/console.Server).signinSetOnce":   1,
 	},
 
 	"write": {
@@ -606,6 +619,8 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/console.Server).migrationMarkLocked":   1, // none: adds the migration marker
 		"(*internal/console.Server).migrationFinishLocked": 1, // none: incarnation counter 1, marker dropped
 		"(*internal/console.Server).retirementStepsLocked": 1, // none: the tombstone; a later restore is a create
+		"(*internal/console.Server).signinTouchOnce":       2, // none: the sign-in touch's reset and stamp, the exact bytes read (#852)
+		"(*internal/console.Server).convergeSigninOnce":    1, // none: gate and signin only, over the exact bytes read (#852)
 		// none: an account migration copies a record verbatim into another
 		// deployment's bucket, whose boxes hold no verdicts from this one.
 		"github.com/carlosframework/platform.putMigrationObject": 1,

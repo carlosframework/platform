@@ -284,6 +284,13 @@ type Route struct {
 	// caps/tunnel/unit idiom), so a full-row writer that predates the
 	// column can never silently open a gated host.
 	Gate string
+	// SignIn is the host's sign-in gate (#852, spec §5.2): "<console
+	// origin> <gid>", converged from provision.Record.SignInColumn by
+	// SetGate with Gate, "" for none. Gate and SignIn are one pair: Upsert
+	// keeps both when the incoming Gate is empty and replaces both
+	// otherwise, and SetGate writes both. Route.Gated is the test for "is
+	// this host gated". IN Fingerprint(), hashed only when set.
+	SignIn string
 
 	// RateLimit is the instance owner's rate-limit settings in canonical
 	// JSON (internal/ratelimit.Settings.Canonical), converged from
@@ -804,6 +811,8 @@ var routeAddedColumns = []addedColumn{
 	// Managed fleets 1b, rule 3: a forward row's record label
 	// (Route.FleetLabel).
 	{Name: "fleet_label", Type: "TEXT", Default: "''"},
+	// The sign-in gate (#852, Route.SignIn): '' = none.
+	{Name: "signin", Type: "TEXT", Default: "''"},
 	// Process sizes (#1743): the app policy's process_sizes
 	// (Route.ProcessSizes).
 	{Name: "process_sizes", Type: "TEXT", Default: "''"},
@@ -1184,10 +1193,10 @@ args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, pages_off, incarnation, serving_seq,
 egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at,
-process_sizes, image_keys`
+process_sizes, signin, image_keys`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 80
+const routeColCount = 81
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1207,7 +1216,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &pagesOff, &t.Incarnation, &t.ServingSeq,
 		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.FleetBoxes, &t.Copies, &t.ReplicaRevision, &t.ReplicaIncarnation, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt,
-		&t.ProcessSizes, &t.ImageKeys)
+		&t.ProcessSizes, &t.SignIn, &t.ImageKeys)
 	t.Stateless = stateless != 0
 	t.HA = ha != 0
 	t.Moved = moved != 0
@@ -1688,6 +1697,7 @@ ON CONFLICT(host) DO UPDATE SET
   addrs=excluded.addrs, health=excluded.health, steering=excluded.steering,
   replicas=excluded.replicas,
   gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END,
+  signin=CASE WHEN excluded.gate = '' THEN routes.signin ELSE excluded.signin END,
   rate_limit=CASE WHEN excluded.rate_limit = '' THEN routes.rate_limit ELSE excluded.rate_limit END,
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
@@ -1794,7 +1804,7 @@ func routeArgs(t Route) []any {
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, b2iDB(t.PagesOff), t.Incarnation, t.ServingSeq,
 		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless), t.FleetBoxes, t.Copies, t.ReplicaRevision, t.ReplicaIncarnation, t.DemoID, t.DemoHost, t.DemoLifetime, t.DemoExpiresAt,
-		t.ProcessSizes, t.ImageKeys,
+		t.ProcessSizes, t.SignIn, t.ImageKeys,
 	}
 }
 
@@ -2899,17 +2909,18 @@ func b2iDB(b bool) int {
 	return 0
 }
 
-// SetGate stamps or clears a route's password gate — the narrow UPDATE the
-// provision converge uses (never a full-row Upsert, which preserves a set
-// gate by design and so could not clear one). Errors on an unmatched host,
-// SetBacking's contract.
-func (r *Registry) SetGate(host, hash string) error {
+// SetGate stamps or clears a route's gate pair — the password hash and the
+// sign-in column (#852, spec §5.2: "" for a password gate or none) — in one
+// narrow UPDATE, the one the provision converge uses (never a full-row
+// Upsert, which preserves a set pair by design and so could not clear one).
+// Errors on an unmatched host, SetBacking's contract.
+func (r *Registry) SetGate(host, hash, signin string) error {
 	if r.remote != nil {
-		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetGate", Host: host, Hash: hash}, nil)
+		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetGate", Host: host, Hash: hash, SignIn: signin}, nil)
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET gate = ? WHERE host = ? AND kind <> 'forward'`, hash, host)
+	res, err := r.sql.Exec(`UPDATE routes SET gate = ?, signin = ? WHERE host = ? AND kind <> 'forward'`, hash, signin, host)
 	if err != nil {
 		return err
 	}
@@ -4203,7 +4214,7 @@ SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
        assets_off, asset_gen, pages_off, incarnation, serving_seq, image_keys,
-       host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at,
+       host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at, signin,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -4221,13 +4232,13 @@ FROM routes ORDER BY rowid`)
 		var claim ClaimOwnership
 		var assetGen, imageKeys string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
-		var host, kind, account, app, fleetLabel, demoID, demoHost, demoLifetime string
+		var host, kind, account, app, fleetLabel, demoID, demoHost, demoLifetime, signin string
 		var demoExpiresAt int64
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
 			&assetsOff, &assetGen, &pagesOff, &pair.Incarnation, &pair.ServingSeq, &imageKeys,
-			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &forwardInert); err != nil {
+			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &signin, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -4285,6 +4296,11 @@ FROM routes ORDER BY rowid`)
 		// column existed.
 		if rateLimit != "" {
 			fmt.Fprintf(h, "\x1frate_limit=%q", rateLimit)
+		}
+		// The sign-in column (#852) too: the edge admits by it, and a
+		// registry with no sign-in gate digests as it did before the column.
+		if signin != "" {
+			fmt.Fprintf(h, "\x1fsignin=%q", signin)
 		}
 		// The asset columns follow the same rule: the edge must reload when
 		// the opt-out or the generation changes, and a registry that never
@@ -4609,7 +4625,8 @@ var snapshotClaimCols = map[string]bool{
 
 // snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5),
 // the update-settings column, the runtime column, the rate-limit column and
-// the app policy columns (#328, #329), replica set/lifetime strings, and demo identity strings.
+// the app policy columns (#328, #329), replica set/lifetime strings, demo
+// identity strings, and the sign-in column (#852).
 // A restore has to reproduce them, so
 // they are hashed, but only when set and tagged, on the hold_op rule: a
 // registry that has never recorded a good build, set update settings,
@@ -4635,6 +4652,7 @@ var snapshotWhenSetCols = map[string]bool{
 	"demo_id":             true,
 	"demo_host":           true,
 	"demo_lifetime":       true,
+	"signin":              true,
 }
 
 // snapshotPairCols are the lifetime pair and replica count/revision columns.

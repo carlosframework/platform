@@ -284,7 +284,7 @@ func TestCreateUnderUnassignedLabelRefused(t *testing.T) {
 
 	for _, label := range []string{"team", "marina"} {
 		host := "blog." + label + "." + nsApps
-		_, ref := fx.srv.attachDomain(ctx, acct, "story", host, "", "", nsActor)
+		_, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", host, "", "", nsActor)
 		if want := nsNobodysCopy(label); ref == nil || ref.Msg != want {
 			t.Errorf("attach %s under an unassigned label = %+v, want %q", host, ref, want)
 		}
@@ -293,7 +293,7 @@ func TestCreateUnderUnassignedLabelRefused(t *testing.T) {
 
 	host := "blog.marina." + nsApps
 	nsHold(t, fx, "marina", fx.sqid)
-	res, ref := fx.srv.attachDomain(ctx, acct, "story", host, "", "", nsActor)
+	res, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", host, "", "", nsActor)
 	if ref != nil || !res.FirstRoute {
 		t.Fatalf("attach %s once marina is the account's = %+v %+v, want a first route", host, res, ref)
 	}
@@ -304,21 +304,21 @@ func TestCreateUnderUnassignedLabelRefused(t *testing.T) {
 	// re-attached (declaring its record), and its existing alias converges.
 	first := "x.dock." + nsApps
 	seedClaim(t, fx, domains.Claim{Schema: 1, Host: first, Account: fx.sqid, App: "story", CreatedAt: "2026-11-11T00:00:00Z"})
-	if res, ref := fx.srv.attachDomain(ctx, acct, "story", first, "", "", nsActor); ref != nil || !res.FirstRoute {
+	if res, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", first, "", "", nsActor); ref != nil || !res.FirstRoute {
 		t.Errorf("re-attach of the account's own %s = %+v %+v, want its first route", first, res, ref)
 	}
 	alias := "y.dock." + nsApps
 	seedClaim(t, fx, domains.Claim{Schema: 1, Host: alias, Account: fx.sqid, App: "story", Route: "old.story.example.com", CreatedAt: "2026-11-11T00:00:00Z"})
 	ready := "story." + fx.sqid + "." + nsApps
 	fx.srv.cfg.Registry = attachRegistry(t, registry.Route{Host: ready, Kind: "static", App: "story", Account: fx.sqid, Channel: "canary/live", Status: "ready"})
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", alias, "", "", nsActor); ref != nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", alias, "", "", nsActor); ref != nil {
 		t.Errorf("re-pointing the account's own %s = %+v, want it changed", alias, ref)
 	}
 	if c, err := domains.GetClaim(ctx, fx.rel, alias); err != nil || c.Route != ready {
 		t.Errorf("claim %s = %+v, %v; want it pointing at %s", alias, c, err, ready)
 	}
 	// A new host beside them is still refused.
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", "z.dock."+nsApps, "", "", nsActor); ref == nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", "z.dock."+nsApps, "", "", nsActor); ref == nil {
 		t.Error("a new host under dock was accepted")
 	}
 	noClaim(t, fx, "z.dock."+nsApps)
@@ -344,10 +344,10 @@ func TestCreateUnderOtherAccountsNameRefused(t *testing.T) {
 	host := "x.harbour." + nsApps
 
 	// The browser form's core, and the first-route core.
-	if _, ref := fx.srv.attachDomain(ctx, acct, "shop", host, "", "", nsActor); ref == nil || ref.Msg != "that hostname is platform-managed" {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "shop", host, "", "", nsActor); ref == nil || ref.Msg != "that hostname is platform-managed" {
 		t.Errorf("attach core = %+v, want the platform-managed refusal", ref)
 	}
-	if _, ref := fx.srv.attachDomain(ctx, acct, "shop", host, "static", "", nsActor); ref == nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "shop", host, "static", "", nsActor); ref == nil {
 		t.Error("first-route core accepted")
 	}
 	u := domainsURL(fx, "bab", "shop")
@@ -507,7 +507,7 @@ func TestDoorRefusesWhenNamespacesUnreadable(t *testing.T) {
 	nsAccount(t, fx, 49, "bcd")
 	nsHold(t, fx, "harbour", "bcd")
 
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", "harbour."+nsApps, "", "", nsActor); ref == nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", "harbour."+nsApps, "", "", nsActor); ref == nil {
 		t.Error("a one-label attach of bcd's harbour was accepted")
 	}
 	noClaim(t, fx, "harbour."+nsApps)
@@ -515,7 +515,7 @@ func TestDoorRefusesWhenNamespacesUnreadable(t *testing.T) {
 	fx.srv.cfg.Releases = &nsFaultStore{Store: fx.rel, failList: domains.ClaimsPrefix}
 	fx.srv.claims.Reset()
 	own := "blog." + fx.sqid + "." + nsApps
-	_, ref := fx.srv.attachDomain(ctx, acct, "story", own, "", "", nsActor)
+	_, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", own, "", "", nsActor)
 	if want := fmt.Sprintf(subdomainCreateUnreadableCopy, fx.sqid+"."+nsApps); ref == nil || ref.Msg != want || ref.Status != http.StatusBadGateway {
 		t.Errorf("attach %s with the listing down = %+v, want 502 %q", own, ref, want)
 	}
@@ -524,7 +524,7 @@ func TestDoorRefusesWhenNamespacesUnreadable(t *testing.T) {
 		t.Error("loadNamespaces answered with the listing down")
 	}
 	// A host outside the apps domain needs no namespace and still attaches.
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", "story.example.com", "", "", nsActor); ref != nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", "story.example.com", "", "", nsActor); ref != nil {
 		t.Errorf("attach outside the apps domain with the listing down = %+v, want it attached", ref)
 	}
 }
@@ -586,7 +586,7 @@ func TestUnreadNamespaceRefusesEveryone(t *testing.T) {
 	}
 	want := fmt.Sprintf(subdomainCreateUnreadableCopy, "marketx."+nsApps)
 	for _, host := range []string{"x.marketx." + nsApps, "marketx." + nsApps} {
-		if _, ref := fx.srv.attachDomain(ctx, acct, "story", host, "", "", nsActor); ref == nil || ref.Msg != want {
+		if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", host, "", "", nsActor); ref == nil || ref.Msg != want {
 			t.Errorf("attach %s = %+v, want %q", host, ref, want)
 		}
 		noClaim(t, fx, host)
@@ -595,7 +595,7 @@ func TestUnreadNamespaceRefusesEveryone(t *testing.T) {
 		t.Errorf("assigning marketx = %q, want %q", got, domains.SubdomainUnreadable)
 	}
 	// Other labels are untouched.
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", "blog."+fx.sqid+"."+nsApps, "", "", nsActor); ref != nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", "blog."+fx.sqid+"."+nsApps, "", "", nsActor); ref != nil {
 		t.Errorf("attach under the account's own sqid = %+v, want it attached", ref)
 	}
 }
@@ -646,7 +646,7 @@ func TestSubdomainOccupiedByPendingAllocation(t *testing.T) {
 		t.Fatalf("app life %+v, %v", life, err)
 	}
 	rec := provision.Record{Schema: 1, Host: host, Slug: "shop", App: ltApp, Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
-	if _, err := srv.createRecordWithLifetime(onCtx(t, srv), rec, life.Lifetime); err == nil {
+	if _, err := srv.createRecordWithLifetime(onCtx(t, srv), testSigninHold(srv), rec, life.Lifetime); err == nil {
 		t.Fatal("the create wrote its record through a failing bucket")
 	}
 	if _, _, err := l.fx.rel.Get(ctx, key); !errors.Is(err, os.ErrNotExist) {
@@ -716,7 +716,7 @@ func TestRemovedNameStopsProtecting(t *testing.T) {
 	if got := fx.srv.domainHostPolicy(nsView(t, fx.srv), "x.harbour."+nsApps, fx.sqid); got != hostReserved {
 		t.Errorf("policy under bdq's harbour = %v, want reserved", got)
 	}
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", "harbour."+nsApps, "", "", nsActor); ref == nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", "harbour."+nsApps, "", "", nsActor); ref == nil {
 		t.Error("harbour.<apps> attached while bdq holds harbour")
 	}
 
@@ -724,10 +724,10 @@ func TestRemovedNameStopsProtecting(t *testing.T) {
 	if got := fx.srv.domainHostPolicy(nsView(t, fx.srv), "x.harbour."+nsApps, fx.sqid); got != hostOpen {
 		t.Errorf("policy under the removed harbour = %v, want open", got)
 	}
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", "harbour."+nsApps, "", "", nsActor); ref != nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", "harbour."+nsApps, "", "", nsActor); ref != nil {
 		t.Errorf("harbour.<apps> after removal = %+v, want it attached", ref)
 	}
-	_, ref := fx.srv.attachDomain(ctx, acct, "story", "x.harbour."+nsApps, "", "", nsActor)
+	_, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", "x.harbour."+nsApps, "", "", nsActor)
 	if want := fmt.Sprintf(subdomainCreateUnassignedCopy, "harbour."+nsApps); ref == nil || ref.Msg != want {
 		t.Errorf("attach under the removed harbour = %+v, want %q", ref, want)
 	}
@@ -801,7 +801,7 @@ func TestAttachExemptionHoldsThroughTheWrite(t *testing.T) {
 			pause := &nsDetachOnReadStore{Store: fx.rel,
 				trigger: domains.ClaimKey(domains.InstanceCatchallHost("dock." + nsApps)), victim: domains.ClaimKey(host)}
 			fx.srv.cfg.Releases = pause
-			_, ref := fx.srv.attachDomain(ctx, acct, "story", host, "", "", nsActor)
+			_, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", host, "", "", nsActor)
 			if !pause.fired {
 				t.Fatal("the attach never reached the read between its decision and its write")
 			}
@@ -844,7 +844,7 @@ func TestPendingCatchallClaimNotVerifiedUnderUnassignedLabel(t *testing.T) {
 	for _, host := range []string{"marina." + nsApps, "x.marina." + nsApps} {
 		nsPutClaim(t, fx, domains.Claim{Schema: 1, Host: host, Account: fx.sqid, App: "story", Route: ready,
 			CreatedAt: "2026-11-11T00:00:00Z", Wildcard: true, Catchall: true, Pending: true, PendingUntil: until})
-		if _, ref := fx.srv.attachDomain(ctx, acct, "story", host, "", "", nsActor); ref == nil || ref.Msg != nsNobodysCopy("marina") {
+		if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", host, "", "", nsActor); ref == nil || ref.Msg != nsNobodysCopy("marina") {
 			t.Errorf("re-attach of the pending catch-all %s = %+v, want %q", host, ref, nsNobodysCopy("marina"))
 		}
 		if c, err := domains.GetClaim(ctx, fx.rel, host); err != nil || !c.Pending {
@@ -854,7 +854,7 @@ func TestPendingCatchallClaimNotVerifiedUnderUnassignedLabel(t *testing.T) {
 	plain := "y.marina." + nsApps
 	nsPutClaim(t, fx, domains.Claim{Schema: 1, Host: plain, Account: fx.sqid, App: "story", Route: ready,
 		CreatedAt: "2026-11-11T00:00:00Z", Pending: true, PendingUntil: until})
-	if _, ref := fx.srv.attachDomain(ctx, acct, "story", plain, "", "", nsActor); ref != nil {
+	if _, ref := fx.srv.attachDomain(ctx, testSigninHold(fx.srv), acct, "story", plain, "", "", nsActor); ref != nil {
 		t.Errorf("re-attach of a pending claim with no catch-all = %+v, want it verified", ref)
 	}
 	if c, err := domains.GetClaim(ctx, fx.rel, plain); err != nil || c.Pending {
@@ -928,7 +928,7 @@ func TestUnassignableLabelAnswer(t *testing.T) {
 	seedChannel(t, fx, "story", "canary/live", "v1")
 	for _, label := range []string{"team", "www"} {
 		host := "blog." + label + "." + nsApps
-		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", nsActor)
+		_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", nsActor)
 		if want := fmt.Sprintf(subdomainCreateUnassignableCopy, label+"."+nsApps); ref == nil || ref.Msg != want {
 			t.Errorf("attach %s = %+v, want %q", host, ref, want)
 		}
@@ -942,7 +942,7 @@ func TestOwnClaimReadFailureRefuses(t *testing.T) {
 	fx, acct := attachFixture(t)
 	host := "x.dock." + nsApps
 	fx.srv.cfg.Releases = &nsFaultStore{Store: fx.rel, failGet: domains.ClaimKey(host)}
-	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", nsActor)
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", nsActor)
 	if want := fmt.Sprintf(subdomainCreateUnreadableCopy, "dock."+nsApps); ref == nil || ref.Status != http.StatusBadGateway || ref.Msg != want {
 		t.Errorf("attach with the claim unreadable = %+v, want 502 %q", ref, want)
 	}

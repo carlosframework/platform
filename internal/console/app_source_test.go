@@ -799,7 +799,7 @@ func TestAppSourceRealPublicationRollback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = s.publishDemo(t.Context(), d, b, out); err != nil {
+		if err = s.publishDemo(t.Context(), testSigninHold(s), d, b, out); err != nil {
 			t.Fatal(err)
 		}
 		demoAcceptReadiness(s, demoVersion(a))

@@ -52,7 +52,7 @@ func demoSettlementFixture(t *testing.T, update bool) (*Server, DemoRow, demobui
 			t.Fatal(err)
 		}
 	}
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	return s, d, j
@@ -296,7 +296,7 @@ func TestDemoPublishRecordMarkedUnderAccountLock(t *testing.T) {
 					if failMark {
 						s.cfg.Releases = &demoCountingStore{Store: s.cfg.Releases, failKey: provision.HostsUsedKey(j.Host)}
 					}
-					err := s.publishDemo(t.Context(), d, j, out)
+					err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out)
 					if failMark {
 						if err == nil || hit {
 							t.Fatalf("mark failure did not stop create: hit=%v err=%v", hit, err)

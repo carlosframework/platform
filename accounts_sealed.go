@@ -15,14 +15,14 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// configSnapshot is the config bundles a migration copies, keyed by source
-// key: the bytes snapshotConfig read and validated, once, before anything
-// was written (hunt H3-M3, rounds 2 and 3).
+// configSnapshot is the config bundles and records a migration copies,
+// keyed by source key: the bytes read and validated, once, before anything
+// was written (hunt H3-M3, rounds 2 and 3; records: refuseSigninRecords).
 type configSnapshot map[string][]byte
 
 // source is the bytes the migration copies for the object at key: the
-// snapshot's for a config bundle, which is never read again, and the
-// store's for anything else.
+// snapshot's for a config bundle or a record, which is never read again,
+// and the store's for anything else.
 func (s configSnapshot) source(ctx context.Context, store release.Store, key string) ([]byte, error) {
 	if body, ok := s[key]; ok {
 		return body, nil
@@ -52,8 +52,14 @@ func (s configSnapshot) source(ctx context.Context, store release.Store, key str
 // source after this read is not in the copy (reportConfigChanged says so).
 // A v1 envelope opens under any account and travels as before. A bundle
 // that does not parse holds nothing this can refuse and is copied as read.
-func snapshotConfig(ctx context.Context, store release.Store, app, from, to string, plan []copyOp) (configSnapshot, error) {
+//
+// records is the plan's record bodies as refuseSigninRecords read and
+// judged them; they join the snapshot, so the copy writes those bytes too.
+func snapshotConfig(ctx context.Context, store release.Store, app, from, to string, plan []copyOp, records map[string][]byte) (configSnapshot, error) {
 	snap := configSnapshot{}
+	for key, body := range records {
+		snap[key] = body
+	}
 	var refused []string
 	for _, c := range plan {
 		b, ok := configBundleAt(to, app, c.to)

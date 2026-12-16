@@ -12,7 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
-func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) error {
+func (s *Server) retireHostRecord(ctx context.Context, h signinHold, ref provision.RetireRef) error {
 	// Before anything is deleted: the canary-retire guard's evidence, in
 	// memory, that this app lost a record just now (recentRecordDeletion),
 	// and the hostname history's check of the app's records while the
@@ -26,6 +26,10 @@ func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) 
 	if err := s.beginRecordDeletion(ctx, ref.Account, ref.App, key); err != nil {
 		return err
 	}
+	// And noted again once the delete is over, whatever it answered: a note
+	// made only before could predate a sign-in touch that a delete
+	// finishing after it would then hide (spec §4.2, item 9).
+	defer func() { s.noteRecordDeletion(ref.Account, ref.App, time.Now()) }()
 	if s.cfg.HostClaim {
 		// The claim chain does not ask the fleet seed hold (fleetSeedHold).
 		// That is safe only because a claim console never admits a seed:
@@ -38,14 +42,14 @@ func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) 
 	if ref.Family == "instance" && lifetimesUnit(ctx) {
 		// Claims-off, admitted on: a retirement through a tombstone, bound to
 		// the caller's own expectation (lifetimes_retire.go).
-		return s.retireRecordWithLifetime(ctx, ref.Account, ref.App, ref.Host, ref.Expect)
+		return s.retireRecordWithLifetime(ctx, h, ref.Account, ref.App, ref.Host, ref.Expect)
 	}
 	var claims provision.ClaimRetirer
 	if s.cfg.HostClaimOps != nil {
 		claims = s.cfg.HostClaimOps
 	}
 	if ref.Family == "instance" {
-		return s.retireLegacyInstanceRecord(ctx, ref)
+		return s.retireLegacyInstanceRecord(ctx, h, ref)
 	}
 	return provision.RetireRecord(ctx, s.cfg.Releases, ref, provision.RetireOptions{HostClaim: s.cfg.HostClaim, Claims: claims})
 }
@@ -62,7 +66,7 @@ func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) 
 // "try again", and the next try asks the hold of it. An absent key is
 // done, as lifetimes on answers it. A body whose region and seed cannot be
 // read is refused (fleetSeedHoldRaw fails closed, slice 3 review P3-1).
-func (s *Server) retireLegacyInstanceRecord(ctx context.Context, ref provision.RetireRef) error {
+func (s *Server) retireLegacyInstanceRecord(ctx context.Context, h signinHold, ref provision.RetireRef) error {
 	// The read is the judged reader's (observeRecord): with lifetimes off it
 	// is the plain read, with the stored bytes and their etag.
 	obs := s.observeRecord(ctx, ref.Account, ref.App, ref.Host)
@@ -76,7 +80,7 @@ func (s *Server) retireLegacyInstanceRecord(ctx context.Context, ref provision.R
 		return err
 	}
 	key := provision.RecordKey(ref.Account, ref.App, ref.Host)
-	if err := s.deleteRecordIfMatch(ctx, ref.Account, ref.App, key, obs.ETag); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.deleteRecordIfMatch(ctx, h, ref.Account, ref.App, key, obs.ETag); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

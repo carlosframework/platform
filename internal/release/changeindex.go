@@ -139,6 +139,27 @@ func bumpChangeIndex(ctx context.Context,
 	get func(context.Context, string) ([]byte, string, error),
 	put func(context.Context, string, []byte, string) (string, error),
 	scopes ...string) error {
+	_, err := casChangeIndex(ctx, get, put, func(idx ChangeIndex) uint64 {
+		seen := make(map[string]bool, len(scopes))
+		for _, sc := range scopes {
+			if !seen[sc] { // one write is one generation per scope, however many keys it touched
+				seen[sc] = true
+				idx.Entries[sc]++
+			}
+		}
+		return 0
+	})
+	return err
+}
+
+// casChangeIndex is the read-modify-CAS loop both bumps share: it reads the
+// index, lets mutate change idx.Entries in place, and writes the result under
+// the etag it read, retrying a lost race up to changeIndexAttempts times. It
+// returns whatever mutate returned for the attempt that landed.
+func casChangeIndex(ctx context.Context,
+	get func(context.Context, string) ([]byte, string, error),
+	put func(context.Context, string, []byte, string) (string, error),
+	mutate func(ChangeIndex) uint64) (uint64, error) {
 	var lastErr error
 	for attempt := 0; attempt < changeIndexAttempts; attempt++ {
 		if attempt > 0 {
@@ -147,46 +168,52 @@ func bumpChangeIndex(ctx context.Context,
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return ctx.Err()
+				return 0, ctx.Err()
 			case <-t.C:
 			}
 		}
 		idx, etag, err := readChangeIndex(ctx, get)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		seen := make(map[string]bool, len(scopes))
-		for _, sc := range scopes {
-			if !seen[sc] { // one write is one generation per scope, however many keys it touched
-				seen[sc] = true
-				idx.Entries[sc]++
-			}
-		}
+		v := mutate(idx)
 		body, err := json.Marshal(idx)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		_, err = put(ctx, ChangeIndexKey, body, etag)
 		if err == nil {
-			return nil
+			return v, nil
 		}
 		if !errors.Is(err, ErrCASConflict) {
-			return err
+			return 0, err
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("bump %s: lost CAS race %d times: %w", ChangeIndexKey, changeIndexAttempts, lastErr)
+	return 0, fmt.Errorf("bump %s: lost CAS race %d times: %w", ChangeIndexKey, changeIndexAttempts, lastErr)
 }
 
 // changeIndexBumpBudget bounds one post-mutation bump, retries included. A
 // var so tests can shrink it.
 var changeIndexBumpBudget = 2 * time.Second
 
+type boundedBumpKey struct{}
+
+// WithBoundedChangeIndexBump marks ctx so that the automatic change-index
+// bump after a write made under it ends with ctx too, not only at its own
+// budget: for a caller whose whole write must end by its deadline (the
+// console's sign-in set, whose lock waits on it). A write under any other
+// context bumps exactly as before.
+func WithBoundedChangeIndexBump(ctx context.Context) context.Context {
+	return context.WithValue(ctx, boundedBumpKey{}, true)
+}
+
 // bumpAfterMutation is the hook both concrete stores call after a successful
 // mutation of key. It does nothing unless the store enabled the index and key
 // falls in a change scope. It runs under a context detached from the caller's
 // cancellation (a request that returns right after its write must not drop the
-// bump) but bounded by changeIndexBumpBudget, and it takes the stores' raw,
+// bump, unless the caller asked otherwise with WithBoundedChangeIndexBump)
+// but bounded by changeIndexBumpBudget, and it takes the stores' raw,
 // unhooked get/put so writing the index never bumps again. A failure is logged
 // and swallowed: the write already happened.
 func bumpAfterMutation(ctx context.Context, enabled bool, key string,
@@ -199,7 +226,11 @@ func bumpAfterMutation(ctx context.Context, enabled bool, key string,
 	if !ok {
 		return
 	}
-	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeIndexBumpBudget)
+	parent := context.WithoutCancel(ctx)
+	if bounded, _ := ctx.Value(boundedBumpKey{}).(bool); bounded {
+		parent = ctx
+	}
+	bctx, cancel := context.WithTimeout(parent, changeIndexBumpBudget)
 	defer cancel()
 	if err := bumpChangeIndex(bctx, get, put, scope); err != nil {
 		log.Printf("release: change index bump %s: %v", scope, err)
@@ -215,6 +246,30 @@ func BumpChangeIndex(ctx context.Context, s Store, key string) error {
 		return fmt.Errorf("release: key has no change scope: %s", key)
 	}
 	return bumpChangeIndex(ctx, s.Get, s.Put, scope)
+}
+
+// BumpChangeIndexPast is BumpChangeIndex with a floor, for the sign-in gate
+// (#852 spec 4.2): the same read-modify-CAS, but it sets key's scope to
+// max(gen+1, floor) and returns the value it wrote, so the bump lands above
+// whatever any box's view applied in any incarnation of the index, even one
+// deleted and recreated. A lost CAS is retried from a fresh read, and the
+// floor is applied to the fresh value each time. The caller passes the
+// console clock in unix nanoseconds, read just before the call, and supplies
+// the deadline. Unlike the store hook, the caller must treat an error as a
+// failure: the confirmation did not happen. An absent index is created.
+func BumpChangeIndexPast(ctx context.Context, s Store, key string, floor uint64) (uint64, error) {
+	scope, ok := ChangeScope(key)
+	if !ok {
+		return 0, fmt.Errorf("release: key has no change scope: %s", key)
+	}
+	return casChangeIndex(ctx, s.Get, s.Put, func(idx ChangeIndex) uint64 {
+		v := idx.Entries[scope] + 1
+		if floor > v {
+			v = floor
+		}
+		idx.Entries[scope] = v
+		return v
+	})
 }
 
 // BumpChangeIndexScope advances scope's generation directly, for a writer

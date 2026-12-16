@@ -36,7 +36,7 @@ func claimTransferFixtureBefore(t *testing.T, before func(*Server, DemoRow, demo
 	s.demoClaimTestEnabled = true
 	s.cfg.Releases = s.cfg.Releases.(*demoCountingStore).Store
 	s.cfg.AppsDomain = "apps.example.com"
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET state='published',publish_stage='live' WHERE id=?`, j.ID); err != nil {
@@ -580,7 +580,7 @@ func TestDemoClaimRetirementPurgeAndRetention(t *testing.T) {
 	if err = s.ackDemoRetirement(t.Context(), d.Fleet+"/"+d.AssignedBox, receipt.Wire); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.retireDemoLocked(t.Context(), d, time.Now(), "claimed"); err != nil {
+	if err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "claimed"); err != nil {
 		t.Fatal(err)
 	}
 	held, _ := s.store.demoByID(t.Context(), d.ID)
@@ -590,7 +590,7 @@ func TestDemoClaimRetirementPurgeAndRetention(t *testing.T) {
 	if err = s.completeDemoRetirement(t.Context(), d.Fleet+"/"+d.AssignedBox, receipt.Wire); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.retireDemoLocked(t.Context(), d, time.Now(), "claimed"); err != nil {
+	if err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "claimed"); err != nil {
 		t.Fatal(err)
 	}
 	purged, _ := s.store.demoByID(t.Context(), d.ID)

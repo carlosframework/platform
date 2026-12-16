@@ -101,9 +101,12 @@ func (s *Server) fleetForwardFloorJudge(ctx context.Context, channel string, cur
 // pointer, under s.fleetFloorMu, after judging the fleet forward floor
 // again on the pointer current returns (the one the write replaces; nil
 // for none, a first publication, which is judged and never skipped)
-// moving to target. An earlier judgment (systemFloorGate, before any
+// moving to target, and then under signinFloorMu after the sign-in
+// floor's channel judge (signinChannelJudge), which has no override. An earlier judgment (systemFloorGate, before any
 // reservation) refuses early; this one is the one that binds. With allow
 // nothing a new fleet does changes the answer, so current is not called.
+// publish reserves the host activation first, where there is one to reserve,
+// so a refusal here leaves none held.
 // Callers pass their regionalFloorPublish call as publish, so fleetFloorMu
 // is held before regionalMu.
 func (s *Server) fleetFloorPublish(ctx context.Context, channel string, current func() (*release.SystemPointer, error), target string, allow bool, publish func() (*release.SystemPointer, error)) (*release.SystemPointer, error) {
@@ -121,6 +124,15 @@ func (s *Server) fleetFloorPublish(ctx context.Context, channel string, current 
 			return nil, err
 		}
 	}
+	// The sign-in floor's judge (sign-in gate spec §8): under
+	// signinFloorMu, taken inside fleetFloorMu, with no override, whatever
+	// allow says, held through the publication.
+	floor := &s.signinShape().floorMu
+	floor.Lock()
+	defer floor.Unlock()
+	if err := s.signinChannelJudge(ctx, channel, target); err != nil {
+		return nil, err
+	}
 	if hook := s.fleetFloorHooks.locked; hook != nil {
 		hook()
 	}
@@ -128,8 +140,7 @@ func (s *Server) fleetFloorPublish(ctx context.Context, channel string, current 
 }
 
 // fleetFloorHooks are test seams: beforeLock runs in fleetFloorPublish
-// after every earlier judgment and reservation and before fleetFloorMu is
-// taken; locked runs under fleetFloorMu after the judgment and before the
+// after every earlier judgment and before fleetFloorMu is taken; locked runs under fleetFloorMu after the judgment and before the
 // publication; createBeforeLock runs in the fleet-create door just before
 // it takes fleetFloorMu.
 type fleetFloorHooks struct {

@@ -123,7 +123,7 @@ func domainAttachedFixture(t *testing.T, app, host string) (*consoleFixture, *ht
 	if err != nil || acct == nil {
 		t.Fatalf("fixture account %s: %v", fx.sqid, err)
 	}
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, app, host, "", "", "paul@keymail.dev"); ref != nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, app, host, "", "", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("attach setup: refused %+v", ref)
 	}
 	c := signInPaul(t, fx)

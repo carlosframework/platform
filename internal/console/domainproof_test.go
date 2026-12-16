@@ -211,7 +211,7 @@ func TestAttachFirstRouteWaitsForProof(t *testing.T) {
 	fx.srv.lookupTXT = noTXT(&lookups)
 	ops := &opStore{Store: fx.rel}
 	fx.srv.cfg.Releases = ops
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach refused %+v", ref)
 	}
@@ -230,7 +230,7 @@ func TestAttachFirstRouteWaitsForProof(t *testing.T) {
 	}
 
 	fx.srv.lookupTXT = txtFor(fx.srv, fx.sqid, host)
-	res, ref = fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	res, ref = fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("re-attach refused %+v", ref)
 	}
@@ -263,7 +263,7 @@ func TestAppsDomainNamespacesBelongToTheirAccounts(t *testing.T) {
 	fx.srv.lookupTXT = noTXT(&lookups)
 
 	for _, host := range []string{"new.cdef.oncarlos.com", "cdef.oncarlos.com", "a.b.cdef.oncarlos.com"} {
-		_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+		_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
 		if ref == nil || ref.Status != http.StatusUnprocessableEntity || ref.Msg != "that hostname is platform-managed" {
 			t.Errorf("attach %s in another account's namespace = %+v, want the platform-managed refusal", host, ref)
 		}
@@ -277,13 +277,13 @@ func TestAppsDomainNamespacesBelongToTheirAccounts(t *testing.T) {
 	}
 
 	// An unheld sqid-shaped namespace: no first route.
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", "x.zzz.oncarlos.com", "", "", "paul@keymail.dev"); ref == nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "x.zzz.oncarlos.com", "", "", "paul@keymail.dev"); ref == nil {
 		t.Error("first route under an unheld namespace was accepted")
 	}
 
 	// The account's own namespace: attached and verified without a lookup.
 	own := "blog." + fx.sqid + ".oncarlos.com"
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", own, "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", own, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach in own namespace refused %+v", ref)
 	}
@@ -298,7 +298,7 @@ func TestAppsDomainNamespacesBelongToTheirAccounts(t *testing.T) {
 	// deployment: attachable (pending proof like any custom domain).
 	fx.srv.cfg.Registry = attachRegistry(t, registry.Route{Host: "story." + fx.sqid + ".oncarlos.com",
 		Kind: "static", App: "story", Account: fx.sqid, Channel: "canary/live", Status: "ready"})
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", "www.oncarlos.com", "", "", "paul@keymail.dev"); ref != nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", "www.oncarlos.com", "", "", "paul@keymail.dev"); ref != nil {
 		t.Errorf("alias attach of www.oncarlos.com refused %+v; self-hosted behaviour must not change", ref)
 	}
 }
@@ -345,7 +345,7 @@ func TestDomainProofOffBehavesAsBefore(t *testing.T) {
 	afx.srv.lookupTXT = noTXT(&lookups)
 	shipVersion(t, afx, "story", "v1")
 	seedChannel(t, afx, "story", "canary/live", "v1")
-	res, ref := afx.srv.attachDomain(context.Background(), acct, "story", "story.example.com", "", "", "paul@keymail.dev")
+	res, ref := afx.srv.attachDomain(context.Background(), testSigninHold(afx.srv), acct, "story", "story.example.com", "", "", "paul@keymail.dev")
 	if ref != nil || res.Pending || !res.FirstRoute {
 		t.Fatalf("first-route attach = %+v / %+v, want a verified first route", res, ref)
 	}
@@ -373,7 +373,7 @@ func TestAPIDomainPlainReattachVerifiesPendingFirstRoute(t *testing.T) {
 	const host = "story.example.com"
 	lookups := 0
 	fx.srv.lookupTXT = noTXT(&lookups)
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "static", "", "paul@keymail.dev"); ref != nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "static", "", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("seed attach refused %+v", ref)
 	}
 	if c := claimOf(t, fx, host); !c.Pending || c.Route != "" {
@@ -454,7 +454,7 @@ func TestOwnSubdomainNeedsNoProof(t *testing.T) {
 	if !fx.srv.firstRouteOutsideNamespace(v, host, "bdq") || fx.srv.firstRouteOutsideNamespace(v, host, fx.sqid) {
 		t.Error("firstRouteOutsideNamespace does not treat harbour as a namespace")
 	}
-	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "owner@example.com")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "owner@example.com")
 	if ref != nil {
 		t.Fatalf("attach under the account's own name refused %+v", ref)
 	}

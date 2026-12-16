@@ -279,6 +279,14 @@ func (s *Server) handleAPIShareCreate(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, copyLinkPublishInvalidName)
 		return
 	}
+	// The sign-in shape lock, shared, held through the mint: a share never
+	// takes a protected app's name, whose hosts it would publish at (spec
+	// §4).
+	_, unhold, ok := s.signinDoorJSON(w, r, acct, name)
+	if !ok {
+		return
+	}
+	defer unhold()
 	if !s.allowAppCreate(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, copySHC17)
 		return

@@ -125,6 +125,8 @@ var claimUnsupported = map[string]string{
 	claimHostResolveUnsupportedMsg: "host-loss declaration/readmission changes claim roots; the existing service has no scoped lifecycle grant in this slice",
 	claimMoveUnsupportedMsg: "instance move request, cut and abort rewrite the record's move journal, " +
 		"which only the unbuilt host-claim Moves protocol may do under its own operation",
+	claimSigninUnsupportedMsg: "a sign-in gate needs the lifetimes record mode (sign-in gate spec §22 item 5, R14); " +
+		"every sign-in door refuses before any app read and the sign-in workers return at once",
 	claimOfflineMoveUnsupportedMsg: "the offline operator move (MV-O20) is only for consoles with host claims and Phase 1 moves off; " +
 		"every offline door, the status view included, refuses after its operator gate and before it reads evidence or writes the record",
 	claimRefusalText(errClaimAliasDetachUnsupported): "removing an alias-only marker needs its own conditional effect operation; " +
@@ -247,6 +249,10 @@ var claimWriterReasons = map[string]string{
 	"sql/demo_job_outbox":      "anonymous demo dispatch refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
 	"sql/domain_purchases":     "buying domains is off on a host-claim console: the buy doors are not registered and the purchase pass returns at once; TestBuyDoorsAbsentOnHostClaimConsole proves a live purchase is never advanced",
 	"bucket/PutFrom":           "the only console streaming caller is geoippublish.go, which writes deployment GeoIP blobs, not app state; app-prefixed fallback writes are checked by Put and the streaming new-door witness",
+
+	"sql/signin_gates": "sign-in gates are outside a host-claim console (spec §22 item 5, R14): every sign-in door refuses with " +
+		"claimSigninUnsupportedMsg before any app read and the sign-in workers return at once, so nothing there creates a row; " +
+		"the app purge, the account reap and the start-up key-loss reset only delete or move rows a lifetimes console made",
 
 	"sql/session_approvals": "interactive sessions refuse claims mode: the session door answers 409 (claimInteractiveUnsupportedMsg) before any row, " +
 		"the approvals sweep and console-start cancel return at once on a gated store, the app-lifecycle cancels match no rows there, " +

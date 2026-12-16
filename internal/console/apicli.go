@@ -87,7 +87,7 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 		return "", nil, "", false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if ref := s.demoMutationRefusal(r.Context(), acct, app); ref != nil {
+		if ref := s.demoDoorRefusal(r, acct, app); ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
 			return "", nil, "", false
 		}
@@ -1799,11 +1799,18 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// The sign-in shape lock, shared, before the app lock and held through
+	// the trash: a protected app is not trashed (spec §4).
+	h, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	// Every transition takes the app's lock and settles first (spec §2, §5).
 	// The checks above ran before the lock: ask again. An app already in the
 	// Trash with its marker falls through to the idempotent path below.
 	defer s.lockApp(acct.Sqid, app)()
-	if _, ref := s.recheckUnderLock(ctx, acct, app, "trashed", false, time.Now()); ref != nil {
+	if _, ref := s.recheckUnderLock(ctx, h, acct, app, "trashed", false, time.Now()); ref != nil {
 		switch ref.Kind {
 		case lockedGone:
 			http.NotFound(w, r) // what apiAccountApp's gate answers for this app now

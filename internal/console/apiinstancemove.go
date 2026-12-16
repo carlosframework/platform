@@ -439,6 +439,18 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
+	// The body first, holding nothing (decoded from the buffered copy
+	// below); then the sign-in shape lock, shared, before any other lock
+	// and held through the move's start: a protected app does not move
+	// (spec §4, §4.3).
+	if !bufferBodyBeforeSignin(w, r, 8<<10) {
+		return
+	}
+	_, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) {
 		return
 	}
@@ -604,6 +616,18 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
+	// The body first, holding nothing (decoded from the buffered copy
+	// below); then the sign-in shape lock, shared, before any other lock
+	// and held through the move's start: a protected app does not move
+	// (spec §4, §4.3).
+	if !bufferBodyBeforeSignin(w, r, 8<<10) {
+		return
+	}
+	_, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) {
 		return
 	}

@@ -128,8 +128,10 @@ func (s *Server) settleSweep(ctx context.Context, rows []AppRow, now time.Time, 
 	}
 	for _, r := range settle {
 		func() {
+			h, unhold := s.holdSigninShape() // per row, before the app lock (spec §4.3)
+			defer unhold()
 			defer s.lockApp(r.Sqid, r.App)()
-			s.settleAndReport(ctx, r, now, ev)
+			s.settleAndReport(ctx, h, r, now, ev)
 		}()
 	}
 }
@@ -140,14 +142,14 @@ func (s *Server) settleSweep(ctx context.Context, rows []AppRow, now time.Time, 
 // answers "not in the trash" and records nothing (Task 7 review). There is
 // no approved audit copy for a catch-up, so it is a log line; a finished
 // restore also bumps the serial so hosts bring the routes back promptly.
-func (s *Server) settleAndReport(ctx context.Context, r AppRow, now time.Time, ev evidenceFunc) {
+func (s *Server) settleAndReport(ctx context.Context, h signinHold, r AppRow, now time.Time, ev evidenceFunc) {
 	before, err := s.store.AppLife(r.AccountID, r.App)
 	if err != nil {
 		log.Printf("console: expiry pass: read %s/%s: %v", r.Sqid, r.App, err)
 		jobFailed(ctx, fmt.Errorf("expiry pass: read %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
-	if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
+	if err := s.settleApp(ctx, h, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
 		log.Printf("console: expiry pass: settle %s/%s: %v", r.Sqid, r.App, err)
 		jobFailed(ctx, fmt.Errorf("expiry pass: settle %s/%s: %w", r.Sqid, r.App, err))
 		return
@@ -168,6 +170,24 @@ func (s *Server) settleAndReport(ctx context.Context, r AppRow, now time.Time, e
 	}
 }
 
+// expirySkipsSignin is the expiry worker's sign-in backstop (spec §4.4),
+// under the item's hold: a protected app is neither trashed nor purged. A
+// gate that cannot be read skips the app this pass (fail closed).
+func (s *Server) expirySkipsSignin(ctx context.Context, h signinHold, r AppRow) bool {
+	err := s.signinGuard(ctx, h, r.Sqid, r.App)
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, ErrSigninProtected):
+		// Copy id ops.expiry_skip.
+		log.Printf("console: expiry pass: %s/%s has a sign-in gate; not expiring it", r.Sqid, r.App)
+	default:
+		log.Printf("console: expiry pass: %s/%s: %v; not expiring it this pass", r.Sqid, r.App, err)
+		jobFailed(ctx, fmt.Errorf("expiry pass: %s/%s: %w", r.Sqid, r.App, err))
+	}
+	return true
+}
+
 // The expiry job's notes for the two steps that can fail with no error.
 var (
 	errNoMarker     = errors.New("no trash marker")
@@ -176,8 +196,15 @@ var (
 
 // expireOne is spec §5 "Expire", steps 1-4, for one candidate.
 func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evidenceFunc) {
+	// The sign-in shape lock, shared, before lockApp, and a protected app
+	// skipped (spec §4.4).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	if s.expirySkipsSignin(ctx, h, r) {
+		return
+	}
 	defer s.lockApp(r.Sqid, r.App)()
-	if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
+	if err := s.settleApp(ctx, h, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
 		log.Printf("console: expiry pass: settle %s/%s: %v", r.Sqid, r.App, err)
 		jobFailed(ctx, fmt.Errorf("expiry pass: settle %s/%s: %w", r.Sqid, r.App, err))
 		return
@@ -235,8 +262,15 @@ func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evid
 
 // purgeOne is spec §5 "Early purge" for one candidate.
 func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evidenceFunc) {
+	// The sign-in shape lock, shared, before lockApp, and a protected app
+	// skipped (spec §4.4).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	if s.expirySkipsSignin(ctx, h, r) {
+		return
+	}
 	defer s.lockApp(r.Sqid, r.App)()
-	if err := s.settleApp(ctx, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
+	if err := s.settleApp(ctx, h, r.AccountID, r.Sqid, r.App, now, ev); err != nil {
 		log.Printf("console: expiry pass: settle %s/%s: %v", r.Sqid, r.App, err)
 		jobFailed(ctx, fmt.Errorf("expiry pass: settle %s/%s: %w", r.Sqid, r.App, err))
 		return
@@ -297,7 +331,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		if lifetimesUnit(ctx) {
 			// Every lifetime of the app retired first, under the lock this
 			// pass holds (lifetimes_purge.go).
-			err = s.purgeAppWithLifetimes(ctx, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
+			err = s.purgeAppWithLifetimes(ctx, h, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
 		} else if err = s.beginRecordDeletion(ctx, r.Sqid, r.App); err == nil {
 			err = release.PurgeAppIfTrashedAt(ctx, s.cfg.Releases, s.cfg.ReleasePub, r.Sqid, r.App, time.Unix(life.PurgeFor, 0), now)
 		}
@@ -316,7 +350,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		// restore all look the same at the marker. settleApp tells them
 		// apart by listing the prefix, under the tripwire.
 		log.Printf("console: expiry pass: %s/%s left the trash before its purge; settling it", r.Sqid, r.App)
-		s.settleAndReport(ctx, r, now, ev)
+		s.settleAndReport(ctx, h, r, now, ev)
 	default:
 		// Interrupted, a clock mismatch, a production flag, store estate:
 		// purge_after stays, and the next pass resumes or refuses again.

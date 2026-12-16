@@ -206,7 +206,7 @@ func TestNoOriginWithoutTheDoorFlag(t *testing.T) {
 			if tc.flag {
 				ctx = withOriginEligible(ctx)
 			}
-			if _, err := l.fx.srv.createRecordWithLifetime(ctx, rec, life.Lifetime); err != nil {
+			if _, err := l.fx.srv.createRecordWithLifetime(ctx, testSigninHold(l.fx.srv), rec, life.Lifetime); err != nil {
 				t.Fatalf("create = %v", err)
 			}
 			if !marked(t, l.fx.rel, ltOne) {

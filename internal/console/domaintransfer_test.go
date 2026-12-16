@@ -923,7 +923,7 @@ func TestPointRefusesTransferredDomain(t *testing.T) {
 	if err := tf.st.AddDomainRegistration(DomainRegistration{Domain: "shop.com", AccountID: tf.acct.ID, RegistrarID: "reg-shop", ZoneID: ""}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ref := tf.srv.pointBoughtDomain(context.Background(), tf.acct, "kass", "shop.com", "buyer@example.test"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
+	if _, ref := tf.srv.pointBoughtDomain(context.Background(), testSigninHold(tf.srv), tf.acct, "kass", "shop.com", "buyer@example.test"); ref == nil || ref.Status != http.StatusUnprocessableEntity {
 		t.Fatalf("point of a transferred domain: %+v", ref)
 	}
 	if len(tf.zone.Zones) != 0 {

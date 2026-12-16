@@ -293,7 +293,7 @@ func (e *Edge) localAssetHost(host string, up upstream) (HostAssets, bool) {
 	// spec §4.8): its gate is on the fleet edge, out of this box's sight, so
 	// nothing here may answer for it from storage. The hop fill
 	// (serveAssetFillForHop) goes through this check as well.
-	if up.route.Kind == "status" || up.route.Gate != "" || up.route.ImportGate != "" || up.route.IsForward() {
+	if up.route.Kind == "status" || up.route.Gated() || up.route.ImportGate != "" || up.route.IsForward() {
 		return HostAssets{}, false
 	}
 	return st.local.For(host)

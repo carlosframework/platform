@@ -191,14 +191,14 @@ func TestSizedSeedAndImportRefused(t *testing.T) {
 			for i, kind := range []string{seeds.KindReplica, seeds.KindImport, seeds.KindFile} {
 				host := []string{"shop-r", "shop-i", "shop-f"}[i] + ".example.com"
 				rec := pzSeedRecord(pzNewRecord(fx, host), kind)
-				err := fx.srv.createSeedRecord(context.Background(), seedCreate{acct: acct, app: "shop", rec: rec}, rec)
+				err := fx.srv.createSeedRecord(context.Background(), testSigninHold(fx.srv), seedCreate{acct: acct, app: "shop", rec: rec}, rec)
 				wantFleetRefusal(t, "a "+kind+" seed of a sized app", pzCreateRefusal(t, host, err), http.StatusConflict, pzC41("shop"))
 				noShopRecord(t, fx, host)
 			}
 			// Unsized: as today.
 			pzSet(t, fx, "sidekiq", "")
 			rec := pzSeedRecord(pzNewRecord(fx, "shop-r.example.com"), seeds.KindReplica)
-			if err := fx.srv.createSeedRecord(context.Background(), seedCreate{acct: acct, app: "shop", rec: rec}, rec); err != nil {
+			if err := fx.srv.createSeedRecord(context.Background(), testSigninHold(fx.srv), seedCreate{acct: acct, app: "shop", rec: rec}, rec); err != nil {
 				t.Fatalf("a seed of an unsized app: %v", err)
 			}
 			if got := shopRec(t, fx, "shop-r.example.com"); got.FleetBox != "" || got.Seed == nil {
@@ -338,7 +338,7 @@ func TestUnsizedCreateIsByteIdentical(t *testing.T) {
 		fx, _, _ := pzCreateWorld(t, "code-pz-plain-seed", false, "pi-1")
 		seen := reads(fx)
 		rec := pzSeedRecord(pzNewRecord(fx, "shop-c.example.com"), seeds.KindImport)
-		if err := fx.srv.createSeedRecord(context.Background(), seedCreate{acct: pzAccount(t, fx), app: "shop", rec: rec}, rec); err != nil {
+		if err := fx.srv.createSeedRecord(context.Background(), testSigninHold(fx.srv), seedCreate{acct: pzAccount(t, fx), app: "shop", rec: rec}, rec); err != nil {
 			t.Fatal(err)
 		}
 		if got, want := stored(t, fx.rel, fx.sqid, rec.Host), today(t, rec); !bytes.Equal(got, want) {
@@ -353,7 +353,7 @@ func TestUnsizedCreateIsByteIdentical(t *testing.T) {
 		seen := reads(fx)
 		rec := pzNewRecord(fx, "shop-c.example.com")
 		life := mustLife(t, fx.st, OpsAccountID, "shop").Lifetime
-		out, err := fx.srv.createRecordWithLifetime(onCtx(t, fx.srv), rec, life)
+		out, err := fx.srv.createRecordWithLifetime(onCtx(t, fx.srv), testSigninHold(fx.srv), rec, life)
 		if err != nil {
 			t.Fatal(err)
 		}

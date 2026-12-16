@@ -199,6 +199,10 @@ func (s *Server) fleetSeedDoor(w http.ResponseWriter, r *http.Request, op string
 		return
 	}
 	acct, app, host := r.PathValue("account"), r.PathValue("app"), r.PathValue("host")
+	// The sign-in shape lock, shared, before the record lock (spec §4.3),
+	// held through the finish below.
+	h, unhold := s.holdSigninShape()
+	defer unhold()
 	unauthorized, changed := false, false
 	err := s.withRecordLock(acct, app, func() error {
 		// Ownership again, under the lock: the record and the fleet's
@@ -246,7 +250,7 @@ func (s *Server) fleetSeedDoor(w http.ResponseWriter, r *http.Request, op string
 		// is under its walk lock, and the record goes only by a CAS on the
 		// etag of a read that saw this seed rolled-back, so the second
 		// either finds work done or loses that CAS and stops.
-		if err := s.finishSeed(context.WithoutCancel(r.Context()), acct, app, host, body.ID); err != nil {
+		if err := s.finishSeed(context.WithoutCancel(r.Context()), h, acct, app, host, body.ID); err != nil {
 			log.Printf("console: fleet seeds door: %s/%s/%s: finish seed %s: %v (the seeds sweep retries)", acct, app, host, body.ID, err)
 		}
 	}

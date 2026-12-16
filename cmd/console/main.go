@@ -411,6 +411,52 @@ func startFleetWorkers(startClaimWorker func(name string)) {
 	startClaimWorker("ManagedOrphanSweep")
 }
 
+// startSignedObjectPasses starts, through serve's startClaimWorker, the
+// passes that keep the console's signed objects fresh.
+func startSignedObjectPasses(startClaimWorker func(name string)) {
+	// Door keys (#175 P7): re-sign every app's record before its 72-hour
+	// expiry, once at startup and then every 12 hours. Inert without a
+	// signing key or a deployment bucket.
+	startClaimWorker("StartDoorKeyResign")
+	// The inference publisher (internal/console/inference_publish.go): signs
+	// the authority object from the console tables on change and every 15
+	// minutes, under the policy writer lease. Off on a host-claim console
+	// and without CONSOLE_INFERENCE_URL, CONSOLE_INFERENCE_BOX or a key.
+	startClaimWorker("StartInferencePublisher")
+}
+
+// startSignin is the sign-in gate's start (spec §5.2): the start-up
+// transaction that makes the console's sign-in keys, or resets every gate
+// and cuts every old pass off when the key was lost, runs first and
+// before the console serves; a failure stops the console. Then, through
+// serve's startClaimWorker, the sign-in workers. console.Open never makes
+// the keys, so a verb that only opens the database (console member) cannot.
+// srv is for the workers the later sign-in work adds here.
+func startSignin(st *console.Store, srv *console.Server, startClaimWorker func(name string)) {
+	// One bounded SQL transaction at start, before the console serves; the
+	// stop's worker context is not passed in, and a start must not be cut
+	// short by it, so it runs detached.
+	if err := st.InitSigninSecret(context.Background()); err != nil {
+		log.Fatalf("console: sign-in keys: %v", err)
+	}
+	// Every minute, the used sign-in attempts that have expired.
+	startClaimWorker("SigninAttemptSweep")
+	// Every hour, member removals stamped more than 12 hours and 5
+	// minutes ago, for the accounts that never publish a list.
+	startClaimWorker("SigninRevocationSweep")
+	// Member removals to the edges within seconds: at once after a removal
+	// this process commits, and every 5 seconds for removals committed by
+	// another process; each publish is followed by one serial bump.
+	startClaimWorker("SigninDrain")
+	// Each account's revocation list, at start and then 3 minutes after
+	// its last publish, so the edges keep admitting its sign-in apps.
+	startClaimWorker("SigninRenew")
+	// What makes a set or a clear of a sign-in gate take effect: every
+	// unfinished one at start, when the lifetimes gate turns on and every 5
+	// minutes, and each at once after the change that began it.
+	startClaimWorker("SigninFinish")
+}
+
 // startStoreObjectPasses starts, through serve's startClaimWorker (so on
 // the stop's worker context), the claim workers that work on objects in
 // apps' stores.
@@ -1000,15 +1046,7 @@ func serve() {
 	// SES outcomes an app asked to be told about. Same placement rule as
 	// every pass above; with nothing queued, a pass is two indexed queries.
 	startClaimWorker("StartMailEventPush")
-	// Door keys (#175 P7): re-sign every app's record before its 72-hour
-	// expiry, once at startup and then every 12 hours. Inert without a
-	// signing key or a deployment bucket.
-	startClaimWorker("StartDoorKeyResign")
-	// The inference publisher (internal/console/inference_publish.go): signs
-	// the authority object from the console tables on change and every 15
-	// minutes, under the policy writer lease. Off on a host-claim console
-	// and without CONSOLE_INFERENCE_URL, CONSOLE_INFERENCE_BOX or a key.
-	startClaimWorker("StartInferencePublisher")
+	startSignedObjectPasses(startClaimWorker)
 	// The fleet-address report (internal/console/egressfleet.go, #328):
 	// re-checks every live egress allow against the boxes' published
 	// addresses on an edges change and the 30-minute backstop, and alerts.
@@ -1017,6 +1055,7 @@ func serve() {
 	// The workers that only log, for an operator to read.
 	startLogReports(work, startClaimWorker)
 	startFleetWorkers(startClaimWorker)
+	startSignin(st, srv, startClaimWorker)
 	// The link sync (internal/console/links_sync.go): every 10 seconds,
 	// and once at start, writes the hub registry's channel for each linked
 	// deployment whose last write failed. Reads only the console database.

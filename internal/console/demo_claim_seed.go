@@ -138,7 +138,7 @@ func demoClaimRecordMatches(rec *provision.Record, op claimOp) bool {
 // createDemoClaimSeed reserves exactly the instance counted by Task 2.
 // The reserving record mints no route. Its ready transition supplies the
 // hash before the reconciler creates a route and traffic gate together.
-func (s *Server) createDemoClaimSeed(ctx context.Context, op claimOp) (*provision.Record, error) {
+func (s *Server) createDemoClaimSeed(ctx context.Context, h signinHold, op claimOp) (*provision.Record, error) {
 	if err := s.demoClaimSeedReady(ctx, op.Target.Region); err != nil {
 		return nil, err
 	}
@@ -188,7 +188,7 @@ func (s *Server) createDemoClaimSeed(ctx context.Context, op claimOp) (*provisio
 		Channel: "edge", CreatedBy: op.Person, Region: op.Target.Region, CreatedAt: time.Now(),
 		Seed: &provision.SeedSource{ID: op.Target.SeedID, ClaimID: op.ID, Kind: seeds.KindDemoClaim, State: seeds.StateReserving, By: op.Person, At: time.Now()}}
 	if lifetimesUnit(ctx) {
-		return s.createRecordWithLifetimeLocked(ctx, rec, op.Target.Lifetime)
+		return s.createRecordWithLifetimeLocked(ctx, h, rec, op.Target.Lifetime)
 	}
 	return s.createRecordMarkedLocked(ctx, rec)
 }
@@ -341,7 +341,7 @@ func (s *Server) demoClaimSeedVerifyToken(ctx context.Context, op claimOp) (stri
 
 // abortDemoClaimSeed requests a stop. false means the box has not yet
 // acknowledged cleanup. The coordinator retains the source hold until true.
-func (s *Server) abortDemoClaimSeed(ctx context.Context, op claimOp) (bool, error) {
+func (s *Server) abortDemoClaimSeed(ctx context.Context, h signinHold, op claimOp) (bool, error) {
 	ctx = withDemoClaimOperation(ctx, op.ID)
 	ready, err := func() (bool, error) {
 		defer s.lockApp(op.Target.Sqid, op.Target.App)()
@@ -350,7 +350,7 @@ func (s *Server) abortDemoClaimSeed(ctx context.Context, op claimOp) (bool, erro
 	if err != nil || !ready {
 		return false, err
 	}
-	if err = s.finishSeed(ctx, op.Target.Sqid, op.Target.App, op.Target.Host, op.Target.SeedID); err != nil {
+	if err = s.finishSeed(ctx, h, op.Target.Sqid, op.Target.App, op.Target.Host, op.Target.SeedID); err != nil {
 		return false, err
 	}
 	return true, nil

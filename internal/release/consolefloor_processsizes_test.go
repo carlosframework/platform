@@ -79,6 +79,12 @@ const floorTagConst = "const ProcessSizesFloor ="
 // declares ProcessSizesFloor in internal/release. It needs the tagged
 // commit and its tree, and no history.
 func floorTagCheck(dir, tag string) (floorTagAnswer, string) {
+	return floorTagDeclares(dir, tag, floorTagConst)
+}
+
+// floorTagDeclares is floorTagCheck for any floor's declaration
+// (TestSigninGateFloorTagCarriesTheFloor asks it too).
+func floorTagDeclares(dir, tag, decl string) (floorTagAnswer, string) {
 	git := func(args ...string) *exec.Cmd {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
@@ -89,13 +95,13 @@ func floorTagCheck(dir, tag string) (floorTagAnswer, string) {
 	if err != nil || commit == "" {
 		return floorTagUnknown, "no such tag: not cut yet, or not fetched"
 	}
-	err = git("grep", "-q", "-F", "-e", floorTagConst, commit, "--", ":(top)internal/release/").Run()
+	err = git("grep", "-q", "-F", "-e", decl, commit, "--", ":(top)internal/release/").Run()
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
 		return floorTagCarries, ""
 	case errors.As(err, &exit) && exit.ExitCode() == 1:
-		return floorTagLacks, fmt.Sprintf("its tree, at %s, has no %q in internal/release", commit, floorTagConst)
+		return floorTagLacks, fmt.Sprintf("its tree, at %s, has no %q in internal/release", commit, decl)
 	default:
 		return floorTagUnknown, fmt.Sprintf("git cannot read the tree of %s: %v", commit, err)
 	}

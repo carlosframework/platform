@@ -448,6 +448,11 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 			if tomb == nil {
 				continue // restored between the listing and the read
 			}
+			// A protected app is not trashed by a marker written past the
+			// doors: its row stays as it is (settleApp has the rule).
+			if (!r.Deleted || r.Restoring) && st.signinRowKept(ctx, r, signinMarkerKept) {
+				continue
+			}
 			if r.Deleted {
 				// A restore that crashed before deleting the marker: release
 				// its cap slot; the app stays in the Trash (spec §6).
@@ -489,6 +494,9 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 			// this reasoning is ever wrong.
 			if purgesHeld {
 				continue // an empty listing is no evidence; see the tripwire above
+			}
+			if st.signinRowKept(ctx, r, signinNameKept) {
+				continue
 			}
 			if err := st.PurgeAppRow(r.AccountID, r.App); err != nil {
 				log.Printf("console: purge %s/%s: %v", r.Sqid, r.App, err)

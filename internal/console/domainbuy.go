@@ -682,6 +682,10 @@ func (s *Server) pointedManagedSet(ctx context.Context, domain, sqid string) (zo
 // or put in Trash since, it marks the purchase Unpointing and finishes
 // unpointed instead, on this pass or a later one.
 func (s *Server) capturedPurchase(ctx context.Context, acct *Account, p *DomainPurchase) error {
+	// The sign-in shape lock, shared, first (spec §4.3): the attach below
+	// refuses a protected app under it.
+	h, unhold := s.holdSigninShape()
+	defer unhold()
 	if p.App == "" {
 		return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.Reason = "" })
 	}
@@ -690,7 +694,7 @@ func (s *Server) capturedPurchase(ctx context.Context, acct *Account, p *DomainP
 		return err
 	}
 	if p.Unpointing {
-		return s.finishPurchaseUnpointed(ctx, acct, p)
+		return s.finishPurchaseUnpointed(ctx, h, acct, p)
 	}
 	present, err := s.store.HasAppInContext(ctx, acct.ID, p.App)
 	if err != nil {
@@ -703,10 +707,10 @@ func (s *Server) capturedPurchase(ctx context.Context, acct *Account, p *DomainP
 		if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) { p.Unpointing = true }); err != nil {
 			return err
 		}
-		return s.finishPurchaseUnpointed(ctx, acct, p)
+		return s.finishPurchaseUnpointed(ctx, h, acct, p)
 	}
 	for _, host := range []string{p.Domain, "www." + p.Domain} {
-		_, ref := s.attachDomain(ctx, acct, p.App, host, "", "", p.Principal)
+		_, ref := s.attachDomain(ctx, h, acct, p.App, host, "", "", p.Principal)
 		if ref != nil {
 			capacityRefused := ref.haCapacityRetryAfter > 0
 			if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) {
@@ -735,9 +739,9 @@ func (s *Server) capturedPurchase(ctx context.Context, acct *Account, p *DomainP
 // for the next pass; a failed release counts as an attempt, as a failed
 // attach does, and the tenth pages the operator. Buying is off under host
 // claims, so this never runs against an armed gate.
-func (s *Server) finishPurchaseUnpointed(ctx context.Context, acct *Account, p *DomainPurchase) error {
+func (s *Server) finishPurchaseUnpointed(ctx context.Context, h signinHold, acct *Account, p *DomainPurchase) error {
 	for _, host := range []string{p.Domain, "www." + p.Domain} {
-		ref := s.releaseDomainHost(ctx, acct, p.App, host, p.Principal)
+		ref := s.releaseDomainHost(ctx, h, acct, p.App, host, p.Principal)
 		if ref == nil || ref.Status == http.StatusNotFound {
 			continue
 		}

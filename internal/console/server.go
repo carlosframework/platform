@@ -34,7 +34,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/applog"
-	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/dbreads"
@@ -1052,7 +1051,8 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
-	platformSeams // platform accounts' lifecycle lock and test seams (platform_seams.go)
+	platformSeams              // platform accounts' lifecycle lock and test seams (platform_seams.go)
+	signin        *signinState // the sign-in gate's console state (signin_store.go)
 	// mailCallerGaps holds caller-class sends not yet recorded (apisubmission.go).
 	mailCallerGaps mailCallerGapSet
 	// submissionSwitchHook, when set (tests only), is called by the email
@@ -2112,6 +2112,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		seen:        map[string]time.Time{},
 		legalHTTP:   newLegalHTTPClient(),
 		dpaPDFHTTP:  newDPAPDFClient(),
+		signin:      newSigninState(),
 	}
 	s.initMedia()
 	if capacity, err := parseHACapacityConfig(cfg.HACapacityConfig, cfg.HARegions, cfg.HomeRegion); err != nil {
@@ -2145,7 +2146,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// The middleware wraps the mux directly, nothing between them: it reads
 	// the matched route pattern back from the request it handed the mux.
 	// Every test built on NewServer serves through this same chain.
-	s.handler = perf.Middleware(s.perf, perf.Options{Skip: consolePerfSkip})(s.mux)
+	s.handler = perf.Middleware(s.perf, perf.Options{Skip: s.signinPerfSkip})(s.mux)
 	s.seedScratch = startSeedScratch(cfg.SeedScratchDir)
 	if s.lookupTXT == nil {
 		s.lookupTXT = net.DefaultResolver.LookupTXT
@@ -2271,12 +2272,10 @@ func (s *Server) publishesConsoleRecord() bool {
 // reveals nothing).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.browserSecurityHeaders(w.Header())
-	if s.redirects[normalizeHost(r.Host)] {
-		code := http.StatusMovedPermanently
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			code = http.StatusPermanentRedirect // 308 keeps the method
-		}
-		http.Redirect(w, r, s.cfg.Origin+redirectTarget(r.URL), code)
+	// The sign-in legs first (signin_flow.go): no-store and no-referrer on
+	// every answer, the retired-host redirect's included, and a host-claim
+	// console's refusal before that redirect and any credential dispatch.
+	if s.signinFront(w, r) || s.redirectRetiredHost(w, r) {
 		return
 	}
 	// Every claims-off request is a unit of record work, admitted by the
@@ -4214,7 +4213,7 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 		return "", "", nil, "", "", false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if ref := s.demoMutationRefusal(r.Context(), acct, app); ref != nil {
+		if ref := s.demoDoorRefusal(r, acct, app); ref != nil {
 			s.renderMessage(w, r, ref.Status, "Demo", ref.Msg)
 			return "", "", nil, "", "", false
 		}
@@ -5556,48 +5555,6 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 // policy object at the name's key is still there (or may be), so the create
 // inserts no row (spec §3 "before the name is usable").
 var errAppPolicyClear = errors.New("console: an earlier app's policy could not be cleared")
-
-// appPolicyPresent reads the name's policy key. Only confirmed absence is
-// false; an error reading the key is errAppPolicyClear, so a create that
-// cannot tell fails closed as a failed clear.
-func (s *Server) appPolicyPresent(ctx context.Context, acct *Account, app string) (bool, error) {
-	key := apppolicy.Key(acct.Sqid, app)
-	if _, _, err := s.cfg.Releases.Get(ctx, key); errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	} else if err != nil {
-		return false, fmt.Errorf("%w: read %s: %w", errAppPolicyClear, key, err)
-	}
-	return true, nil
-}
-
-// clearAppPolicy deletes an earlier app's policy at the name's key. It reads
-// first: deployments built from infra/modules/region-host deny
-// s3:DeleteObject across the deployment bucket, and a delete is sent even for
-// an absent key, so confirmed absence sends no delete (Astra plan R5-1). A
-// present object is deleted as the app's "app-policy-clear" mutation; any
-// failure, an access-denied delete included, is errAppPolicyClear. Under
-// claims a failed delete is an issued effect: it settles uncertain and leaves
-// the name's admission closed, so later creates of the name fail closed until
-// claim recovery covers it (a follow-up for claim activation).
-//
-// announce reports a delete that may have landed (policyWriteMayHaveLanded):
-// the caller moves the app-policy token (#1357) once it has settled the
-// clear against its holding, so a slow announcement never reads as the
-// holding ending during the clear.
-func (s *Server) clearAppPolicy(ctx context.Context, acct *Account, app string) (announce bool, err error) {
-	if present, err := s.appPolicyPresent(ctx, acct, app); err != nil || !present {
-		return false, err
-	}
-	err = s.appMutation(ctx, acct, app, "app-policy-clear", func(ctx context.Context) error {
-		err := apppolicy.Delete(ctx, s.cfg.Releases, acct.Sqid, app)
-		announce = policyWriteMayHaveLanded(err)
-		return err
-	})
-	if err != nil {
-		return announce, fmt.Errorf("%w: %w", errAppPolicyClear, err)
-	}
-	return announce, nil
-}
 
 // handleNewAppForm is the create-app page; the claim itself stays on
 // POST /a/{sqid}/apps/new (handleNewApp).

@@ -272,8 +272,10 @@ var (
 // exactly as setAppTTL does, so it serialises with keep, ttl, restore, trash
 // and the expiry pass.
 func (s *Server) extendAppExpiry(ctx context.Context, acct *Account, app string, days int, now time.Time) (time.Time, error) {
+	h, unhold := s.holdSigninShape() // before the app lock (spec §4.3), for the settle
+	defer unhold()
 	defer s.lockApp(acct.Sqid, app)()
-	life, err := s.temporaryLive(ctx, acct, app, now)
+	life, err := s.temporaryLive(ctx, h, acct, app, now)
 	if err != nil {
 		return time.Time{}, err
 	}

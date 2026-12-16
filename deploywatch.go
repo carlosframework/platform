@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -236,18 +237,20 @@ type watchedHost struct {
 	urlLive bool
 	urlDiag string
 	printed bool
+	// dropLine is rw.drop's line once it gave one.
+	dropLine string
 }
 
 // urlPolling is whether this sweep requests the host's URL: it is watched by
 // URL, is not yet live, and the console still lists it.
 func (h *watchedHost) urlPolling() bool {
-	return h.mode == modeURL && !h.urlLive && !h.absent
+	return h.mode == modeURL && !h.urlLive && h.dropLine == "" && !h.absent
 }
 
 func (h *watchedHost) done() bool {
 	switch h.mode {
 	case modeURL:
-		return h.urlLive
+		return h.urlLive || h.dropLine != ""
 	case modeRollout:
 		return h.state.final()
 	}
@@ -273,12 +276,21 @@ type rolloutWatch struct {
 	// back to (it carries the gate pass, #164); nil leaves targets as they
 	// are. check does its own preparing.
 	prep func(t watchTarget) watchTarget
+	// drop is the line for a host polled by URL that will never get its
+	// pass (a sign-in refusal), "" otherwise; nil drops nothing. A dropped
+	// host is done, printed with its line, and counts as neither live nor
+	// failed (Astra T16 R1 #3).
+	drop func(t watchTarget) string
+	// signin is set by run when any target has a sign-in gate: then every
+	// box- or console-supplied field goes through signinField (ruling R23).
+	signin bool
 }
 
 func (rw rolloutWatch) run(targets []watchTarget) error {
 	// One deadline governs the whole watch (Astra plan 6 R1 #2): every list
 	// request, every wait between lists, and what is left for watchVersion.
 	deadline := time.Now().Add(rw.timeout)
+	rw.signin = slices.ContainsFunc(targets, func(t watchTarget) bool { return t.Signin })
 	// A failed list (a 5xx, a rate limit, a console restart, the network)
 	// says nothing about the boxes, so it is asked again on the list's
 	// cadence until the deadline, and never read as "no reports" (Astra plan
@@ -287,11 +299,11 @@ func (rw rolloutWatch) run(targets []watchTarget) error {
 	for err != nil && !listAbsent(err) {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return rw.listFailed(err)
+			return rw.listFailed(err, targets)
 		}
 		time.Sleep(min(max(rw.listEvery, rw.interval), left))
 		if time.Until(deadline) <= 0 {
-			return rw.listFailed(err)
+			return rw.listFailed(err, targets)
 		}
 		l, err = rw.list(deadline)
 	}
@@ -349,6 +361,11 @@ func (rw rolloutWatch) run(targets []watchTarget) error {
 			wg.Add(1)
 			go func(h *watchedHost, n int64) {
 				defer wg.Done()
+				if rw.drop != nil {
+					if h.dropLine = rw.drop(h.t); h.dropLine != "" {
+						return
+					}
+				}
 				h.urlLive, h.urlDiag = rw.check(h.t, n)
 			}(h, n)
 		}
@@ -368,7 +385,7 @@ func (rw rolloutWatch) run(targets []watchTarget) error {
 			}
 			if !boxPrinted[l] {
 				boxPrinted[l] = true
-				fmt.Fprintln(rw.w, boxSummary(l, boxes[l]))
+				fmt.Fprintln(rw.w, boxSummary(signinField(rw.signin, fieldBox, l), boxes[l]))
 			}
 		}
 		hostsDone := true
@@ -437,11 +454,17 @@ func legacyOnly(l watchList, targets []watchTarget) bool {
 }
 
 // listFailed is the timeout when no list answered before the deadline:
-// nothing was followed and nothing was polled, so it names the list.
-func (rw rolloutWatch) listFailed(err error) error {
+// nothing was followed and nothing was polled, so it names the list. With
+// a sign-in target the cause is a fixed reason, never the console's text
+// (ruling R21, census finding 3).
+func (rw rolloutWatch) listFailed(err error, targets []watchTarget) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, watchTimeout, rw.ver)
-	fmt.Fprintf(&b, "\n  %s: %v", watchListFailed, err)
+	if slices.ContainsFunc(targets, func(t watchTarget) bool { return t.Signin }) {
+		fmt.Fprintf(&b, "\n  %s: %s", watchListFailed, signinListReason(err))
+	} else {
+		fmt.Fprintf(&b, "\n  %s: %v", watchListFailed, err)
+	}
 	if rw.diag != nil && rw.diag.logsHint != "" {
 		fmt.Fprintf(&b, "\nfull timeline: %s", rw.diag.logsHint)
 	}
@@ -580,18 +603,28 @@ func (rw rolloutWatch) printHost(c colors, h *watchedHost) {
 	// tail is RC-17's " in <place>" (region labels §5 row 20), "" when the
 	// console sent no label.
 	host, tail := h.t.shown(), h.t.tail()
+	if h.mode == modeURL && h.dropLine != "" {
+		mutedf(rw.w, "%s", h.dropLine)
+		return
+	}
 	if h.mode == modeURL {
 		fmt.Fprintf(rw.w, "%s https://%s%s\n", c.ok("live"), host, tail)
 		return
 	}
-	switch h.state {
-	case rolloutSwapped:
+	switch {
+	case h.state == rolloutSwapped:
 		fmt.Fprintf(rw.w, "%s https://%s%s\n", c.ok(watchWordSwapped), host, tail)
-	case rolloutAsleep:
+	case h.state == rolloutAsleep:
 		fmt.Fprintf(rw.w, "%s https://%s%s (%s)\n", c.ok(watchWordInstalled), host, tail, watchAsleepTail)
-	case rolloutFailed:
+	case h.state == rolloutFailed && rw.signin:
+		// A sign-in watch's reasons are fixed (rulings R21, R23): never the
+		// box's own word, nor the build it names.
+		fmt.Fprintf(rw.w, "%s https://%s%s: %s\n", c.warn(watchWordFailed), host, tail, signinField(rw.signin, fieldFailure, h.fin.Reason))
+	case h.state == rolloutFailed:
 		fmt.Fprintf(rw.w, "%s https://%s%s: %s\n", c.warn(watchWordFailed), host, tail, rolloutwords.Reason(h.fin.Reason))
-	case rolloutHeld:
+	case h.state == rolloutHeld && rw.signin:
+		fmt.Fprintf(rw.w, "%s https://%s%s: %s\n", c.warn(watchWordHeld), host, tail, fmt.Sprintf(signinWatchHeldTail, rw.ver))
+	case h.state == rolloutHeld:
 		fmt.Fprintf(rw.w, "%s https://%s%s: %s\n", c.warn(watchWordHeld), host, tail, fmt.Sprintf(watchHeldTail, stayedOn(h.fin), rw.ver))
 	}
 }
@@ -635,13 +668,19 @@ func (rw rolloutWatch) pendingDetail(h *watchedHost) string {
 		}
 		return watchPendingUnlisted
 	case h.mode == modeURL:
-		return h.urlDiag
+		return signinField(rw.signin && !h.t.Signin, fieldDiag, h.urlDiag)
 	case h.dark:
 		return watchPendingDark
+	case r.Unavailable != "" && rw.signin:
+		// A sign-in host's reasons are fixed (ruling R21): not the box's
+		// code, not the build it names.
+		return signinWatchBoxCannot
 	case r.Unavailable != "":
 		return rolloutwords.Unavailable(r.Unavailable)
 	case r.Installed == "":
 		return watchPendingNotInstalled
+	case r.Installed != rw.ver && rw.signin:
+		return signinWatchBoxOther
 	case r.Installed != rw.ver:
 		return fmt.Sprintf(watchPendingOther, r.Installed)
 	case r.Attempt == status.AttemptQueued:
@@ -669,7 +708,8 @@ func (rw rolloutWatch) timedOut(hosts []*watchedHost, boxes map[string][]*watche
 		// The reason a wake failed, from the platform log stream, as
 		// watchVersion gives it: only for a host polled by URL, whose poll
 		// is what woke it.
-		if h.mode == modeURL && rw.diag != nil && rw.diag.wakeReason != nil {
+		// Not for a sign-in host: the log's text is no fixed reason (R21).
+		if h.mode == modeURL && rw.diag != nil && rw.diag.wakeReason != nil && !rw.signin {
 			if r := rw.diag.wakeReason(h.t.Host); r != "" {
 				fmt.Fprintf(&b, "\n      %s", r)
 			}
@@ -681,7 +721,7 @@ func (rw rolloutWatch) timedOut(hosts []*watchedHost, boxes map[string][]*watche
 			allFinal = allFinal && h.state.final()
 		}
 		if allFinal && !boxDone(boxes[l]) {
-			fmt.Fprintf(&b, "\n  "+watchBoxBusy, l)
+			fmt.Fprintf(&b, "\n  "+watchBoxBusy, signinField(rw.signin, fieldBox, l))
 		}
 	}
 	if rw.diag != nil && rw.diag.logsHint != "" {
@@ -691,22 +731,32 @@ func (rw rolloutWatch) timedOut(hosts []*watchedHost, boxes map[string][]*watche
 }
 
 // watchDeployed is the watch for an instance (non-static) deploy of ver onto
-// channel.
-func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, targets []watchTarget, gated map[string]bool, probe string, timeout time.Duration) error {
-	return newDeployWatch(ctx, sess, acct, app, ver, channel, probe, timeout, gated).run(targets)
+// channel. A host whose sign-in change is pending is not watched, and when
+// that leaves nothing to watch the watch asks the console nothing more
+// (Astra T16 R1 #5).
+func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, targets []watchTarget, gated map[string]gateDoor, probe string, timeout time.Duration) error {
+	kept := dropPendingTargets(stdout, targets, gated)
+	if len(kept) == 0 && len(targets) > 0 {
+		return nil
+	}
+	return newDeployWatch(ctx, sess, acct, app, ver, channel, probe, timeout, gated).run(kept)
 }
 
 // newDeployWatch is watchDeployed's watch, built apart so a test can read
 // its cadence without a console.
-func newDeployWatch(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel, probe string, timeout time.Duration, gated map[string]bool) rolloutWatch {
-	client := &http.Client{Timeout: 10 * time.Second}
-	passes := newGatePasses(gated, func(host string) (string, error) {
+func newDeployWatch(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel, probe string, timeout time.Duration, gated map[string]gateDoor) rolloutWatch {
+	ctx = watchContext(ctx, gated)
+	client := newWatchClient()
+	passes := newGatePasses(gated, func(fctx context.Context, host string) (string, error) {
 		// Bounded below the console client's own timeout, so a hung console
-		// costs a poll round seconds rather than the watch its deadline.
-		fctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		// costs a poll round seconds rather than the watch its deadline;
+		// fctx already ends at the watch's deadline (gatePasses.bound).
+		fctx, cancel := context.WithTimeout(fctx, 10*time.Second)
 		defer cancel()
-		return sess.instanceGatePass(fctx, acct, app, host)
+		return sess.watchPass(fctx, acct, app, gated[host], host)
 	})
+	passes.ver, passes.channel = ver, channel
+	passes.bound(time.Now().Add(timeout))
 	return rolloutWatch{
 		w: stdout, app: app, ver: ver, channel: channel, timeout: timeout,
 		interval: deployWatchPollEvery, listEvery: deployWatchListEvery,
@@ -716,8 +766,9 @@ func newDeployWatch(ctx context.Context, sess *apiSession, acct apiAcct, app, ve
 			return sess.watchInstanceList(lctx, acct, app)
 		},
 		check: func(t watchTarget, n int64) (bool, string) { return checkTarget(client, passes.apply(t), ver, n) },
+		drop:  func(t watchTarget) string { return passes.apply(t).drop },
 		prep:  passes.apply,
-		onURL: func() { printWatchNote(probe, false, app) },
+		onURL: func() { printWatchNote(signinField(signinGated(gated), fieldProbe, probe), false, app) },
 		diag:  deployDiagnostics(ctx, sess, acct, app),
 	}
 }
@@ -729,19 +780,29 @@ func newDeployWatch(ctx context.Context, sess *apiSession, acct apiAcct, app, ve
 // uses is still an audit row and a credential in flight. Safe for the
 // watch's concurrent polls.
 //
-// A refusal and a cleared gate are final for the watch. A pass is kept for
-// gatePassReuse, a minute short of the console's 15-minute lifetime, then
-// fetched afresh, so a long --timeout never polls with an expired one. Any
-// other failure is asked again, but no more often than gatePassRetry, so a
+// A refusal, a sign-in 409 and a cleared gate are final for the watch. A
+// pass is kept for gatePassReuse, a minute short of the console's 15-minute
+// lifetime, then fetched afresh, so a long --timeout never polls with an
+// expired one. Any other failure is asked again, but no more often than
+// gatePassRetry (or, from a console still starting, its Retry-After), so a
 // console that is shedding load is not polled at the watch's own cadence.
+// A sign-in host's target carries the passes, so watchVersion asks again for
+// it each sweep (passSigninTarget).
 // Each host has its own lock, so one host's slow fetch never holds up
 // another's.
+//
+// No fetch starts at or after the watch's deadline (bound), each runs under
+// a context that ends there, and one that answers after it does not count
+// (Astra T16 R1 #4). ver and channel name the deploy in a sign-in host's
+// drop line.
 type gatePasses struct {
-	gated map[string]bool
-	fetch func(host string) (string, error)
-	now   func() time.Time
-	mu    sync.Mutex
-	hosts map[string]*gatePassHost
+	gated        map[string]gateDoor
+	fetch        func(ctx context.Context, host string) (string, error)
+	now          func() time.Time
+	ver, channel string
+	mu           sync.Mutex
+	deadline     time.Time
+	hosts        map[string]*gatePassHost
 }
 
 type gatePassHost struct {
@@ -754,6 +815,9 @@ type gatePassState struct {
 	cookie, err string
 	open, final bool
 	tried       time.Time
+	wait        time.Duration // before asking again after a transient failure
+	term        error         // a refusal that leaves no way to a pass
+	cause       error         // the fetch's error, for a sign-in host's PassErr
 }
 
 const (
@@ -761,50 +825,96 @@ const (
 	gatePassReuse = 14 * time.Minute
 )
 
-func newGatePasses(gated map[string]bool, fetch func(host string) (string, error)) *gatePasses {
+func newGatePasses(gated map[string]gateDoor, fetch func(ctx context.Context, host string) (string, error)) *gatePasses {
 	return &gatePasses{gated: gated, fetch: fetch, now: time.Now, hosts: map[string]*gatePassHost{}}
 }
 
-// apply returns t carrying the host's pass, or the reason it has none.
+// apply returns t carrying the host's pass, or the reason it has none. A
+// pending host gets neither: no door issues for it.
 func (g *gatePasses) apply(t watchTarget) watchTarget {
-	if !g.gated[t.Host] {
+	door := g.gated[t.Host]
+	if door == doorNone || door == doorPending {
 		return t
 	}
-	g.mu.Lock()
-	h := g.hosts[t.Host]
-	if h == nil {
-		h = &gatePassHost{}
-		g.hosts[t.Host] = h
-	}
-	g.mu.Unlock()
-
-	h.mu.Lock()
-	st := h.st
-	stale := !h.seen ||
-		(!st.final && g.now().Sub(st.tried) >= gatePassRetry) ||
-		(st.cookie != "" && g.now().Sub(st.tried) >= gatePassReuse)
-	if stale {
-		cookie, err := g.fetch(t.Host)
-		var refused *gatePassRefused
-		st = gatePassState{tried: g.now(), final: true}
-		switch {
-		case err == nil:
-			st.cookie = cookie
-		case errors.Is(err, errGateOpen):
-			st.open = true
-		case errors.As(err, &refused):
-			st.err = err.Error()
-		default:
-			st.err, st.final = err.Error(), false
-		}
-		h.st, h.seen = st, true
-	}
-	h.mu.Unlock()
+	st, _ := g.passState(t.Host)
 	if st.open {
 		return t
 	}
 	t.Gated, t.Cookie, t.PassErr = true, st.cookie, st.err
+	if door == doorSignin {
+		t.Signin, t.passes, t.PassErr = true, g, ""
+		if st.cause != nil {
+			t.PassErr = string(signinRedact(st.cause))
+		}
+		if st.term != nil {
+			t.drop = signinDropLine(t.shown(), st.term, g.ver, g.channel)
+		}
+	}
 	return t
+}
+
+// bound sets the watch's deadline, keeping an earlier one.
+func (g *gatePasses) bound(deadline time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.deadline.IsZero() || deadline.Before(g.deadline) {
+		g.deadline = deadline
+	}
+}
+
+// passState is host's pass state, fetched afresh when stale; err is that
+// fetch's own error, nil when this call did not fetch.
+func (g *gatePasses) passState(host string) (gatePassState, error) {
+	g.mu.Lock()
+	h := g.hosts[host]
+	if h == nil {
+		h = &gatePassHost{}
+		g.hosts[host] = h
+	}
+	deadline := g.deadline
+	g.mu.Unlock()
+	late := func() bool { return !deadline.IsZero() && !g.now().Before(deadline) }
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.st
+	wait := st.wait
+	if wait == 0 {
+		wait = gatePassRetry
+	}
+	stale := !h.seen ||
+		(!st.final && g.now().Sub(st.tried) >= wait) ||
+		(st.cookie != "" && g.now().Sub(st.tried) >= gatePassReuse)
+	if !stale || late() {
+		return st, nil
+	}
+	ctx := context.Background()
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	cookie, err := g.fetch(ctx, host)
+	if late() {
+		return h.st, nil
+	}
+	var starting *signinPassStarting
+	st = gatePassState{tried: g.now(), final: true}
+	switch {
+	case err == nil:
+		st.cookie = cookie
+	case errors.Is(err, errGateOpen):
+		st.open = true
+	case terminalPassErr(err):
+		st.err, st.term = err.Error(), err
+	case errors.As(err, &starting):
+		st.err, st.final, st.wait = err.Error(), false, starting.after
+	default:
+		st.err, st.final = err.Error(), false
+	}
+	st.cause = err
+	h.st, h.seen = st, true
+	return st, err
 }
 
 // deployDiagnostics is the timeout report's help, moved out of runDeploy

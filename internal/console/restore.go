@@ -59,6 +59,10 @@ func (s *Server) restoreApp(ctx context.Context, acct *Account, app string, now 
 	if s.cfg.HostClaim {
 		return s.restoreClaimApp(ctx, acct, app, now)
 	}
+	// The sign-in shape lock, shared, before the account lock (spec §4.3),
+	// for the settle.
+	h, unhold := s.holdSigninShape()
+	defer unhold()
 	defer s.lockAccount(acct.Sqid)()
 	defer s.lockApp(acct.Sqid, app)()
 	// The row as it stood before the settle, read under the lock. A trashed
@@ -70,7 +74,7 @@ func (s *Server) restoreApp(ctx context.Context, acct *Account, app string, now 
 	if err != nil {
 		return &restoreFailure{Marker: true, Err: err}
 	}
-	if err := s.settleApp(ctx, acct.ID, acct.Sqid, app, now, s.doorEvidence); err != nil {
+	if err := s.settleApp(ctx, h, acct.ID, acct.Sqid, app, now, s.doorEvidence); err != nil {
 		return &restoreFailure{Marker: true, Err: err}
 	}
 	life, err := s.store.AppLife(acct.ID, app)
@@ -166,8 +170,8 @@ type lockedRefusal struct {
 // email and store estate) are not re-asked here because each door already
 // reads them after this call, under the lock. Nothing about a temporary row
 // stops a trash or a purge.
-func (s *Server) recheckUnderLock(ctx context.Context, acct *Account, app, verb string, purge bool, now time.Time) (*AppLife, *lockedRefusal) {
-	if err := s.settleApp(ctx, acct.ID, acct.Sqid, app, now, s.doorEvidence); err != nil {
+func (s *Server) recheckUnderLock(ctx context.Context, h signinHold, acct *Account, app, verb string, purge bool, now time.Time) (*AppLife, *lockedRefusal) {
+	if err := s.settleApp(ctx, h, acct.ID, acct.Sqid, app, now, s.doorEvidence); err != nil {
 		log.Printf("console: %s %s/%s: settle: %v", verb, acct.Sqid, app, err)
 		return nil, &lockedRefusal{Kind: lockedUnreadable, Err: err}
 	}

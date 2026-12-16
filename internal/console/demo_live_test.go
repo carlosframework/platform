@@ -56,7 +56,7 @@ func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	t.Setenv("CARLOS_DEMO_FLEET", s.cfg.Demo.Fleet)
 	t.Setenv("CARLOS_TUNNEL_HOST", "127.0.0.1")
 	t.Setenv("CARLOS_FLEET", "")
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	pointer, err := release.Channel(t.Context(), s.cfg.Releases, s.cfg.ReleasePub, j.Account, j.App, "edge")

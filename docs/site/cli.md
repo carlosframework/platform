@@ -2233,6 +2233,26 @@ attached to the app are gated along with the platform hostname. This is a
 curtain in front of the whole hostname, not accounts for the app's own
 users; an app with real sign-in keeps doing that itself.
 
+`carlos gate set --app shop --signin` swaps the password for a sign-in gate:
+only members of the app's account get in, once they sign in with the account
+they use for this console. A sign-in lasts 12 hours, and removing someone
+from the team shuts them out within seconds.
+
+The app must already have its password gate, unchanged, for 65 minutes, so
+no open copy of it is left cached anywhere. Run `set` before then and it
+tells you when to try again. The gate covers the app's own address,
+`shop.<account id>.<apps domain>`; the app must have exactly one instance,
+and no domain may point at it.
+
+```sh
+carlos gate set --app shop --signin
+carlos gate list --app shop
+carlos gate clear --app shop --signin
+```
+
+Only an owner can clear it. Clearing makes the app public: the old password
+is gone, so set a new one if it should stay private.
+
 ### carlos ratelimit
 
 ```text

@@ -907,6 +907,13 @@ const placeInstancesFailed = "could not update this app's instances — try agai
 // A console with no deployment bucket configured (cfg.Releases == nil)
 // refuses the whole request: it has no records to stamp.
 func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target string) (status int, errMsg string) {
+	// Every place door's core: the sign-in shape lock, shared, first, held
+	// through the placement; a protected app is not placed (spec §4).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	if ref := s.refuseIfSigninProtected(ctx, h, acct, app); ref != nil {
+		return ref.Status, ref.Msg
+	}
 	if ref := s.demoMutationRefusal(ctx, acct, app); ref != nil {
 		return ref.Status, ref.Msg
 	}

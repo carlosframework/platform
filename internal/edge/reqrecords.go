@@ -7,6 +7,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/reqrec"
+	"github.com/carlosframework/platform/internal/signin"
 )
 
 // RequestRecorder is where the edge files request records: one Response per
@@ -45,6 +46,11 @@ func requestResponse(rt registry.Route, r *http.Request, status int) reqrec.Resp
 		Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
 		UA: r.Header.Get("User-Agent"), ClientIP: clientIP(r), Country: geoAns.Country,
 		Status: status,
+	}
+	// A sign-in leg's query (seal, voucher, state, attempt) is never filed
+	// (sign-in gate spec §3).
+	if signin.IsLegPath(r.URL.Path) {
+		x.RawQuery = ""
 	}
 	if o := outcomeFrom(r); o != nil {
 		x.SelectedBox, x.Attempts = o.replicaBox, o.replicaAttempts

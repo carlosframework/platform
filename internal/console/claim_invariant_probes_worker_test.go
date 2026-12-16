@@ -91,6 +91,13 @@ var claimWorkerProbes = map[string]claimProbe{
 	"worker StartLifetimesCutoverWatch":    claimLogWorkerProbe("StartLifetimesCutoverWatch", nil, "lifetimes cutover watch", "host-claim console"),
 	"worker StartLifetimeRecoveryPass":     claimLogWorkerProbe("StartLifetimeRecoveryPass", nil, "lifetime recovery pass", "host-claim console"),
 	"worker StartIncarnationMigrationPass": claimLogWorkerProbe("StartIncarnationMigrationPass", nil, "incarnation migration pass", "host-claim console"),
+	// The sign-in workers' line is their job label and the sign-in claims
+	// refusal (copy ids jobs.signin_* and claims.unsupported).
+	"worker SigninAttemptSweep":    claimLogWorkerProbe("SigninAttemptSweep", nil, "Sign-in attempt cleanup", claimSigninUnsupportedMsg),
+	"worker SigninRevocationSweep": claimLogWorkerProbe("SigninRevocationSweep", nil, "Old member removals cleanup", claimSigninUnsupportedMsg),
+	"worker SigninDrain":           claimLogWorkerProbe("SigninDrain", nil, "Member removals to boxes", claimSigninUnsupportedMsg),
+	"worker SigninRenew":           claimLogWorkerProbe("SigninRenew", nil, "Member list renewal", claimSigninUnsupportedMsg),
+	"worker SigninFinish":          claimLogWorkerProbe("SigninFinish", nil, "Sign-in gate switching", claimSigninUnsupportedMsg),
 	"worker StartMediaPass": claimLogWorkerProbe("StartMediaPass", func(t *testing.T, cx *claimCase) {
 		// With an engine, so the worker reaches its host-claim refusal.
 		cx.srv.cfg.MediaEngine = mediatest.NewFakeEngine(time.Now)

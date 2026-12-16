@@ -54,45 +54,50 @@ func (s *Server) expireDemos(ctx context.Context, now time.Time, evidence bool) 
 		return
 	}
 	for _, id := range ids {
-		d, err := s.store.demoByID(ctx, id)
-		if err != nil {
-			jobFailed(ctx, err)
-			continue
-		}
-		var pending string
-		if e := s.store.db.QueryRowContext(ctx, `SELECT id FROM demo_claim_ops WHERE demo_id=? AND phase NOT IN ('done','committed','aborted') AND source_expires_at<=?`, d.ID, now.Unix()).Scan(&pending); e == nil {
-			unlock, ok := s.acctLocks.tryLock("demo-claim:" + pending)
-			if !ok {
-				continue
-			}
-			e = s.abortDemoClaimLocked(ctx, pending, "expired")
-			unlock()
-			if e != nil {
-				jobFailed(ctx, e)
-			}
-		}
 		func() {
-			defer s.lockApp(d.AccountSqid, d.App)()
-			if d.State == "anonymous" && !evidence {
+			// The sign-in shape lock, shared, first (spec §4.3), per demo.
+			h, unhold := s.holdSigninShape()
+			defer unhold()
+			d, err := s.store.demoByID(ctx, id)
+			if err != nil {
+				jobFailed(ctx, err)
 				return
 			}
-			var retireErr error
-			if d.State == "retiring" {
-				retireErr = s.retireDemoLocked(ctx, d, now, "expired")
-			} else {
-				retireErr = s.expireDemoLocked(ctx, d, now)
+			var pending string
+			if e := s.store.db.QueryRowContext(ctx, `SELECT id FROM demo_claim_ops WHERE demo_id=? AND phase NOT IN ('done','committed','aborted') AND source_expires_at<=?`, d.ID, now.Unix()).Scan(&pending); e == nil {
+				unlock, ok := s.acctLocks.tryLock("demo-claim:" + pending)
+				if !ok {
+					return
+				}
+				e = s.abortDemoClaimLocked(ctx, h, pending, "expired")
+				unlock()
+				if e != nil {
+					jobFailed(ctx, e)
+				}
 			}
-			if err := retireErr; err != nil {
-				log.Printf("console: DEMO-EXPIRED: %s demo=%s host=%s box=%s: %v", demoCopy["DEMO-EXPIRED-CLEANUP"], d.ID, d.Host, d.AssignedBox, err)
-				jobFailed(ctx, err)
-			}
+			func() {
+				defer s.lockApp(d.AccountSqid, d.App)()
+				if d.State == "anonymous" && !evidence {
+					return
+				}
+				var retireErr error
+				if d.State == "retiring" {
+					retireErr = s.retireDemoLocked(ctx, h, d, now, "expired")
+				} else {
+					retireErr = s.expireDemoLocked(ctx, h, d, now)
+				}
+				if err := retireErr; err != nil {
+					log.Printf("console: DEMO-EXPIRED: %s demo=%s host=%s box=%s: %v", demoCopy["DEMO-EXPIRED-CLEANUP"], d.ID, d.Host, d.AssignedBox, err)
+					jobFailed(ctx, err)
+				}
+			}()
 		}()
 	}
 }
 
 // expireDemoLocked shares publication's app mutex. The SQL fence commits
 // before any retirement object; retries retain its original signed lifetime.
-func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time) error {
+func (s *Server) expireDemoLocked(ctx context.Context, h signinHold, d DemoRow, now time.Time) error {
 	life, err := s.store.AppLife(d.AccountID, d.App)
 	if err != nil {
 		return err
@@ -110,15 +115,21 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 	if now.Unix() < life.ExpiresAt {
 		return nil
 	}
-	return s.retireDemoLocked(ctx, d, now, "expired")
+	return s.retireDemoLocked(ctx, h, d, now, "expired")
 }
 
 // retireDemoLocked's reason is "expired", "operator" or "claimed". Any other
 // reason must first be added to demo_spent_tokens' CHECK (demo_store.go), or
 // the spent-token insert fails the whole retirement transaction.
-func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time, reason string) error {
+func (s *Server) retireDemoLocked(ctx context.Context, h signinHold, d DemoRow, now time.Time, reason string) error {
 	if reason != "expired" && reason != "operator" && reason != "claimed" {
 		return demo.ErrPolicy
+	}
+	// Set refuses a demo app (sign-in spec §22), so no gate stands on one;
+	// asked all the same, before the first write, so that every purge has
+	// the one rule.
+	if err := s.signinGuard(ctx, h, d.AccountSqid, d.App); err != nil {
+		return err
 	}
 	var committed int
 	if err := s.store.db.QueryRowContext(ctx, `SELECT count(*) FROM demo_claim_commits WHERE demo_id=?`, d.ID).Scan(&committed); err != nil {
@@ -352,7 +363,7 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 		// Keep the matching marker until SQL records successful content removal.
 		// No absence-based inference is needed if final row deletion then fails.
 		if lifetimesUnit(ctx) {
-			err = s.purgeAppWithLifetimes(ctx, d.AccountSqid, d.App, at, now, true)
+			err = s.purgeAppWithLifetimes(ctx, h, d.AccountSqid, d.App, at, now, true)
 		} else if err = s.beginRecordDeletion(ctx, d.AccountSqid, d.App); err == nil {
 			err = release.PurgeAppExcept(ctx, s.cfg.Releases, s.cfg.ReleasePub, d.AccountSqid, d.App, at, now, func(key string) bool { return key == release.AppTombstoneKey(d.AccountSqid, d.App) })
 		}
@@ -376,8 +387,9 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 	}
 	defer tx.Rollback()
 	// appGone: this run deleted the demo's apps row. Only then are the
-	// app's per-app alert settings its own to forget; with no row deleted,
-	// settings under the name belong to whatever app holds it now.
+	// app's per-app alert settings and its sign-in gate row its own to
+	// forget; with no row deleted, they belong to whatever app holds the
+	// name now.
 	appGone := false
 	for _, q := range []struct {
 		sql  string
@@ -408,6 +420,11 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 	}
 	if appGone {
 		if err = forgetAppAlertRulesTx(ctx, tx, d.AccountSqid, d.App); err != nil {
+			return err
+		}
+		// A demo app can hold no sign-in gate (set refuses it), but the
+		// name's gate row goes with the row all the same (spec §5.2).
+		if _, err = tx.ExecContext(ctx, `DELETE FROM signin_gates WHERE account_id=? AND app=?`, d.AccountID, d.App); err != nil {
 			return err
 		}
 	}

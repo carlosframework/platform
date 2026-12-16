@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"os"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 //	  (completed retirement, or a successor incarnation that replaced it)
 //	closed by any operation               -> hold (the operation owns the app)
 //	another incarnation, no evidence      -> hold
+//	marker, the app has a sign-in gate    -> hold
 //	exact marker, row live                -> trash with the marker's clock
 //	exact marker, row restoring           -> release the stale restoring slot
 //	no marker, completed receipt          -> replay that receipt's restore
@@ -117,6 +119,16 @@ func projectClaimApp(ctx context.Context, bucket release.Store, st *Store, accou
 		return true, err
 	}
 	if tomb != nil {
+		if !life.Trashed() || life.Restoring {
+			// A marker written past the doors does not trash an app with a
+			// sign-in gate (settleApp's rule), whichever console set it.
+			if protected, err := claimAppSignin(ctx, bucket, st, account, app); err != nil {
+				return true, err
+			} else if protected {
+				log.Printf(signinMarkerKept, account, app)
+				return true, nil
+			}
+		}
 		switch {
 		case !life.Trashed():
 			return true, st.WithAppMutation(ctx, []sqlGrant{tombstoneGrant(ctx, bucket, account, scope, tag)}, func(v *Store) error {

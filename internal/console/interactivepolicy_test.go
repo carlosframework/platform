@@ -409,7 +409,7 @@ func TestInteractivePolicyDemoClaimAbortForgets(t *testing.T) {
 		t.Fatal("claim op has no target lifetime")
 	}
 	mustPutPolicy(t, s.store, op.Target.Lifetime, strictPolicy)
-	if err := s.finishDemoClaimAbort(t.Context(), op); err != nil {
+	if err := s.finishDemoClaimAbort(t.Context(), testSigninHold(s), op); err != nil {
 		t.Fatal(err)
 	}
 	if l, _ := s.store.AppLife(op.Target.AccountID, op.Target.App); l != nil {

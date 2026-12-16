@@ -121,7 +121,7 @@ var forwardShape = map[string]string{
 	"GoodDigest": "forbidden", "GoodDemand": "forbidden", "ServingVersion": "forbidden",
 	"Pool": "forbidden", "Environment": "forbidden", "Tunnel": "forbidden",
 	"Caps": "forbidden", "Hibernate": "forbidden", "HA": "forbidden",
-	"Runtime": "forbidden", "Gate": "forbidden", "Canary": "forbidden",
+	"Runtime": "forbidden", "Gate": "forbidden", "SignIn": "forbidden", "Canary": "forbidden",
 	"Replication": "forbidden", "NextDue": "forbidden", "StatusNamed": "forbidden",
 	"Backing": "forbidden", "Unit": "forbidden", "Platform": "forbidden",
 	"Seed": "forbidden", "Args": "forbidden", "IdleSeconds": "forbidden",
@@ -173,6 +173,7 @@ var ForwardForbidden = []ForwardColumn{
 	{"HA", "ha", "INTEGER"},
 	{"Runtime", "runtime", "TEXT"},
 	{"Gate", "gate", "TEXT"},
+	{"SignIn", "signin", "TEXT"},
 	{"Canary", "canary", "INTEGER"},
 	{"Replication", "replication", "TEXT"},
 	{"NextDue", "next_due", "INTEGER"},
@@ -237,6 +238,7 @@ func (t Route) InertForward() bool {
 		!t.HA &&
 		t.Runtime == "" &&
 		t.Gate == "" &&
+		t.SignIn == "" &&
 		!t.Canary &&
 		t.Replication == "" &&
 		t.NextDue == 0 &&

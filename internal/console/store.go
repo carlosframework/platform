@@ -790,6 +790,11 @@ func (s *Store) migrateFeatures() error {
 		// (platform_store.go). Last: it alters accounts and cli_tokens, which
 		// migrate and migrateCLIAuth create.
 		s.migratePlatformAccounts,
+		// The sign-in gate's tables (signin_store.go), for the same reason.
+		s.migrateSignin,
+		// record_retirements.settled_at and its backfill (lifetimes_store.go),
+		// which the sign-in gate's one-record evidence reads.
+		s.migrateRetirementSettled,
 		// pdf_renders.reason (#1870, pdfrenders.go).
 		s.migratePDFRendersReason,
 	} {
@@ -1415,9 +1420,15 @@ ON CONFLICT(account_id, address) DO UPDATE SET role = excluded.role`,
 // was never inserted. AccountAnyBySqid is the one exception, and it exists
 // for a different question — "has this sqid ever been seen" — not this one.
 func (s *Store) AccountBySqid(sqid string) (*Account, error) {
+	return s.AccountBySqidContext(context.Background(), sqid)
+}
+
+// AccountBySqidContext is AccountBySqid bounded by ctx, the wait for a
+// connection included: sign-in set's touch reads it inside its deadline.
+func (s *Store) AccountBySqidContext(ctx context.Context, sqid string) (*Account, error) {
 	var a Account
 	var created int64
-	err := s.db.QueryRow(`SELECT id, sqid, name, created_at FROM accounts WHERE sqid = ? AND deleted_at = 0`, sqid).
+	err := s.db.QueryRowContext(ctx, `SELECT id, sqid, name, created_at FROM accounts WHERE sqid = ? AND deleted_at = 0`, sqid).
 		Scan(&a.ID, &a.Sqid, &a.Name, &created)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -1774,6 +1785,11 @@ func removeMembershipRowsTx(tx *sql.Tx, accountID int64, address string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
 		return err
 	}
+	// Every removal is queued for the sign-in drain in the same
+	// transaction, gate or no gate (spec §6.2).
+	if err := queueSigninRevocationTx(ctx, tx, accountID, address); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `DELETE FROM memberships WHERE account_id = ? AND address = ?`,
 		accountID, address)
 	return err
@@ -2035,6 +2051,10 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 		// A linked app's row goes only by unlink (deleteLinkedAppRow): the
 		// caller unlinks first, and linkSyncPass finishes any it could not.
 		`DELETE FROM apps WHERE account_id = ? AND linked_link_id = ''`,
+		// Its sign-in gate rows go with its apps; signin_lists and
+		// signin_revocations stay, so the cutoff below is still published
+		// (spec §6.1 "After reap", §6.2).
+		`DELETE FROM signin_gates WHERE account_id = ?`,
 		// The account's inference identities end with it (plan 4 Task 2),
 		// a linked app's included: its account is gone, so nothing of it
 		// may be signed again. Its inference credits and currency stay as
@@ -2044,6 +2064,11 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 		if _, err := tx.Exec(stmt, accountID); err != nil {
 			return err
 		}
+	}
+	// One account-wide sign-in cutoff, in the transaction that deletes the
+	// memberships (spec §6.2).
+	if err := queueSigninRevocationTx(context.Background(), tx, accountID, ""); err != nil {
+		return err
 	}
 	// The reaped apps' lifetimes ended: their interactive policies and live
 	// approvals go with them (interactivepolicy.go). ReapAccount takes no
@@ -2312,7 +2337,13 @@ AND NOT EXISTS (SELECT 1 FROM managed_fleet_storage WHERE removing=1 AND 'fleet/
 // (the ship gate and the deploy watch), and a second round trip to the same
 // row buys nothing.
 func (s *Store) AppFlags(accountID int64, app string) (controlPlane bool, buildProbe string, err error) {
-	err = s.db.QueryRow(`SELECT control_plane, build_probe FROM apps WHERE account_id = ? AND app = ?`,
+	return s.AppFlagsContext(context.Background(), accountID, app)
+}
+
+// AppFlagsContext is AppFlags bounded by ctx, the wait for a connection
+// included: sign-in set reads it inside its one deadline.
+func (s *Store) AppFlagsContext(ctx context.Context, accountID int64, app string) (controlPlane bool, buildProbe string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT control_plane, build_probe FROM apps WHERE account_id = ? AND app = ?`,
 		accountID, app).Scan(&controlPlane, &buildProbe)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No row is not an error here: every caller has already been through
@@ -2500,6 +2531,11 @@ func forgetAppTx(ctx context.Context, tx *sql.Tx, accountID int64, app string) e
 	// Plans 4d: the app's lapse bookkeeping goes with its identity
 	// (Astra finding 6); nothing could admit a delete of it later.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
+		return err
+	}
+	// Its sign-in gate row too: a recreated app of the name starts with
+	// none, and a fresh gid when its gate is set (spec §5.2).
+	if _, err := tx.ExecContext(ctx, `DELETE FROM signin_gates WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
 		return err
 	}
 	// Plan 4 Task 2: the app's inference identity ends with its row, so a
@@ -2761,6 +2797,14 @@ func (s *Store) moveApp(app string, from, to int64) error {
 	}
 	if srcExpires > 0 {
 		return ErrTemporaryApp
+	}
+	// A protected app never changes accounts (sign-in gate spec §4): every
+	// path here, the console's door and `console migrate-app`, is refused
+	// inside this transaction. MoveApp takes no context to pass on.
+	if p, err := signinProtectedTx(context.Background(), tx, from, app); err != nil {
+		return err
+	} else if p {
+		return ErrSigninProtected
 	}
 	// App-scoped CLI tokens — legacy kind='app' AND kind='service' — are
 	// bound (account, name), so they must follow the app or the running
@@ -3456,15 +3500,15 @@ type Activity struct {
 // own a "blog", and a shared activity stream would show each of them the
 // other's actions — including the other account's member addresses, which is
 // a membership leak dressed up as a convenience.
-func (s *Store) claimRawRecordEvent(accountID int64, app, address, action, detail string, now time.Time) error {
-	return s.RecordActivity(accountID, app, address, Activity{Action: action, Detail: detail}, now)
+func (s *Store) claimRawRecordEvent(ctx context.Context, accountID int64, app, address, action, detail string, now time.Time) error {
+	return s.RecordActivityContext(ctx, accountID, app, address, Activity{Action: action, Detail: detail}, now)
 }
 
 // RecordActivity appends a structured audit row. The account and app remain
 // separate arguments so callers cannot accidentally move either into
 // user-controlled metadata.
-func (s *Store) claimRawRecordActivity(accountID int64, app, address string, activity Activity, now time.Time) error {
-	_, err := s.db.Exec(`INSERT INTO audit
+func (s *Store) claimRawRecordActivity(ctx context.Context, accountID int64, app, address string, activity Activity, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO audit
   (account_id, app, address, action, target_type, target, message, detail, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, accountID, app, address, activity.Action,
 		activity.TargetType, activity.Target, activity.Message, activity.Detail, now.Unix())
@@ -3674,7 +3718,7 @@ func (s *Store) RecordActivity(accountID int64, app, address string, activity Ac
 }
 func (s *Store) RecordActivityContext(claimContext context.Context, accountID int64, app, address string, activity Activity, now time.Time) (claimResult0 error) {
 	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.RecordActivity", func(claimView *Store) error {
-		claimResult0 = claimView.claimRawRecordActivity(accountID, app, address, activity, now)
+		claimResult0 = claimView.claimRawRecordActivity(claimContext, accountID, app, address, activity, now)
 		return claimResult0
 	})
 	return
@@ -3684,7 +3728,7 @@ func (s *Store) RecordEvent(accountID int64, app, address, action, detail string
 }
 func (s *Store) RecordEventContext(claimContext context.Context, accountID int64, app, address, action, detail string, now time.Time) (claimResult0 error) {
 	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.RecordEvent", func(claimView *Store) error {
-		claimResult0 = claimView.claimRawRecordEvent(accountID, app, address, action, detail, now)
+		claimResult0 = claimView.claimRawRecordEvent(claimContext, accountID, app, address, action, detail, now)
 		return claimResult0
 	})
 	return

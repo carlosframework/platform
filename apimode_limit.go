@@ -65,7 +65,7 @@ func (s *apiSession) doLimit(req *http.Request, limit int64) (int, http.Header, 
 	}
 	defer res.Body.Close()
 	if merr := consoleMoved(s.c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
-		return res.StatusCode, res.Header, nil, offerConsoleMoved(merr)
+		return res.StatusCode, res.Header, nil, offerConsoleMovedFor(req.Context(), merr)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {

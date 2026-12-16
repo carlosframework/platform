@@ -53,6 +53,7 @@ var notScanned = []string{
 	"internal/provision/s3_polling_4_task7_census_test.go",
 	"internal/provision/sec_h2_flat_tier_census_test.go",
 	"internal/provision/self_serve_moves1_census_test.go",
+	"internal/provision/signin_gate_census_test.go",
 	"internal/provision/stateless_placement_census_test.go",
 	"internal/provision/stateless_replicas_4_drill1_census_test.go",
 	"internal/provision/stateless_scale_2_fleet_sizes_census_test.go",

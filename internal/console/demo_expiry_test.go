@@ -38,7 +38,7 @@ func TestDemoExpiryRaces(t *testing.T) {
 	if err = s.store.db.QueryRow(`SELECT claim_token_hash FROM demo_apps WHERE demo_id=?`, d.ID).Scan(&hash); err != nil || len(hash) != 0 {
 		t.Fatalf("token not wiped: %v", err)
 	}
-	if err = s.publishDemo(t.Context(), d, j, out); err == nil {
+	if err = s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 		t.Fatal("late result published")
 	}
 	if ok, err := s.store.KeepApp(d.AccountID, d.App); err != nil || ok {

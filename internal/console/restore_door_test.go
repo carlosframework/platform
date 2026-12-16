@@ -429,7 +429,7 @@ func TestRestoreStaticKindRefused(t *testing.T) {
 		rec := d.deleted(t)
 		rec.Kind = "static"
 		ctx := withRestore(onCtx(t, d.fx.srv), d.ask)
-		_, err := d.fx.srv.createRecordWithLifetime(ctx, rec, d.ask.Lifetime)
+		_, err := d.fx.srv.createRecordWithLifetime(ctx, testSigninHold(d.fx.srv), rec, d.ask.Lifetime)
 		var used *hostsUsedError
 		if !errors.As(err, &used) || used.ref.Status != http.StatusConflict || used.ref.Msg != msgRestoreNotPlain(ltOne) {
 			t.Fatalf("the core's static restore = %v, want R7", err)

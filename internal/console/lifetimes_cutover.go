@@ -259,6 +259,17 @@ func (g *cutoverGate) status() cutoverStatus {
 	return st
 }
 
+// activatedAt is when lifetimes turned on in this process (onAt), zero
+// while they are not on.
+func (g *cutoverGate) activatedAt() time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.state != cutoverOn {
+		return time.Time{}
+	}
+	return g.onAt
+}
+
 // markerValidated reports whether a marker body was read and validated (or
 // written by the door). It is the only evidence that lets the door skip the
 // box floor: draining by a failed read is not.
@@ -303,6 +314,15 @@ func (s *Server) recordCtx(ctx context.Context, u *admittedUnit) context.Context
 		return ctx
 	}
 	return provision.WithLifetimes(ctx, s.judge)
+}
+
+// lifetimesOnAt is when this console turned lifetimes on (onAt), zero on a
+// console the gate does not govern or while they are not on.
+func (s *Server) lifetimesOnAt() time.Time {
+	if !s.lifetimesGoverned() {
+		return time.Time{}
+	}
+	return s.cutover.activatedAt()
 }
 
 // lifetimesOn reports whether this console has turned lifetimes on.
@@ -404,7 +424,7 @@ func lifetimesMutating(method string) bool {
 // closed to it, ended when the handler returns unless a detached
 // continuation took it over.
 func (s *Server) serveAdmitted(w http.ResponseWriter, r *http.Request) {
-	if !s.lifetimesGoverned() || lifetimesExempt(r.URL.Path) {
+	if !s.lifetimesGoverned() || lifetimesExempt(r.URL.Path) || s.signinRoute(r) != "" {
 		s.handler.ServeHTTP(w, r)
 		return
 	}

@@ -242,9 +242,16 @@ type instanceListRecord struct {
 	ServedBy []servedBy `json:"served_by,omitempty"`
 	// HiddenGate shadows Record.Gate for encoding/json (a shallower field of
 	// the same name wins), so the bcrypt hash never leaves the console; it
-	// is always "" and omitted. Gated is what a member may know.
-	HiddenGate string `json:"gate,omitempty"`
-	Gated      bool   `json:"gated"`
+	// is always "" and omitted. Gated is what a member may know. The other
+	// Hidden fields shadow the sign-in evidence the same way, and GateKind
+	// and SigninState are the sign-in contract (signin_views.go).
+	HiddenGate         string    `json:"gate,omitempty"`
+	HiddenSignIn       *struct{} `json:"signin,omitempty"`
+	HiddenGateSince    int64     `json:"gate_since,omitempty"`
+	HiddenGateIndexGen uint64    `json:"gate_index_gen,omitempty"`
+	Gated              bool      `json:"gated"`
+	GateKind           string    `json:"gate_kind"`
+	SigninState        string    `json:"signin_state"`
 	// DBBytes is the on-disk size of this instance's SQLite database (file
 	// plus -wal) as its box last measured it (status.BoxMetrics.RouteDBBytes),
 	// under the same staleness rule as StagedVersion. Absent when no fresh
@@ -1423,6 +1430,11 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		health[host] = replicaHealthWord(v)
 	}
 	canon := s.canon(ctx) // one namespace listing for every row
+	signinState, err := s.signinStateRead(ctx, acct, app, "list")
+	if err != nil {
+		jsonError(w, http.StatusBadGateway, "could not list instances")
+		return
+	}
 	wantedSizes := s.listProcessSizes(ctx, acct, app)
 	counts := map[string]int{}
 	matched := make([]instanceListRecord, 0, len(recs))
@@ -1449,7 +1461,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			ConfigRefusal: refusal, RefusalsCapped: refusalsCapped,
 			StartRefusal:  s.startRefusalFor(ctx, join.starts, rec, ro, policy, recs),
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
-			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host),
+			ServedBy: served[rec.Host], Gated: recordGated(rec), GateKind: recordGateKind(rec), SigninState: signinState,
+			DBBytes:         join.dbSize(rec.Host),
 			Rollout:         ro,
 			UpdateReport:    join.update(rec.Host, acct.Sqid, app),
 			SettingsDefault: provision.EffectiveUpdates(rec, policy).Default(),
@@ -1540,9 +1553,14 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
 		return
 	}
+	signinState, err := s.signinStateRead(ctx, acct, app, "get")
+	if err != nil {
+		jsonError(w, http.StatusBadGateway, "could not read the instance")
+		return
+	}
 	home, names := s.regionHome(), s.regionNames()
 	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec, PublicHost: recordPublicHost(s.canon(ctx), *rec),
-		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: rec.Gate != "",
+		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: recordGated(*rec), GateKind: recordGateKind(*rec), SigninState: signinState,
 		RegionName: regionlabel.ForRecord(*rec, home, names).Text, MovePhrase: regionlabel.MovePhrase(*rec, home, names)})
 }
 
@@ -1556,11 +1574,14 @@ type instanceGetRecord struct {
 	// PublicHost is as apiRecordView's.
 	PublicHost string     `json:"public_host,omitempty"`
 	ServedBy   []servedBy `json:"served_by,omitempty"`
-	// HiddenGate shadows Record.Gate for encoding/json (a shallower field of
-	// the same name wins), so the bcrypt hash never leaves the console; it
-	// is always "" and omitted. Gated is what a member may know.
-	HiddenGate string `json:"gate,omitempty"`
-	Gated      bool   `json:"gated"`
+	// The gate fields are instanceListRecord's.
+	HiddenGate         string    `json:"gate,omitempty"`
+	HiddenSignIn       *struct{} `json:"signin,omitempty"`
+	HiddenGateSince    int64     `json:"gate_since,omitempty"`
+	HiddenGateIndexGen uint64    `json:"gate_index_gen,omitempty"`
+	Gated              bool      `json:"gated"`
+	GateKind           string    `json:"gate_kind"`
+	SigninState        string    `json:"signin_state"`
 	// RegionName is the record's label and MovePhrase its move's phrase
 	// (region labels spec §4), from the console's name map: no read.
 	RegionName string `json:"region_name"`
@@ -1573,8 +1594,14 @@ type instanceGetRecord struct {
 // place — not five — where "the hash never leaves" has to hold.
 type apiRecordView struct {
 	provision.Record
-	HiddenGate string `json:"gate,omitempty"`
-	Gated      bool   `json:"gated"`
+	// The gate fields are instanceListRecord's, less SigninState: this view
+	// carries what the record says and nothing read beside it.
+	HiddenGate         string    `json:"gate,omitempty"`
+	HiddenSignIn       *struct{} `json:"signin,omitempty"`
+	HiddenGateSince    int64     `json:"gate_since,omitempty"`
+	HiddenGateIndexGen uint64    `json:"gate_index_gen,omitempty"`
+	Gated              bool      `json:"gated"`
+	GateKind           string    `json:"gate_kind"`
 	// PublicHost is the record's host as the platform shows it: the name
 	// host where the account has a subdomain (account subdomains spec §4.8,
 	// canonical.go). Host stays the identity; a client prints this one when
@@ -1601,7 +1628,7 @@ type apiRecordView struct {
 }
 
 func recordView(rec provision.Record) apiRecordView {
-	return apiRecordView{Record: rec, Gated: rec.Gate != ""}
+	return apiRecordView{Record: rec, Gated: recordGated(rec), GateKind: recordGateKind(rec)}
 }
 
 // publicRecordView is recordView with PublicHost, the record's host as the
@@ -1773,9 +1800,14 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// restoreProof at the door and again under the core's locks.
 		Restore bool `json:"restore"`
 	}
-	if !readJSON(w, r, &req) {
+	// The body first, then the sign-in shape lock, shared, before any other
+	// lock and held through the create and any seed's record: a protected
+	// app gets no instance (spec §4).
+	h, unhold, ok := s.readJSONUnderSignin(w, r, &req, acct, app)
+	if !ok {
 		return
 	}
+	defer unhold()
 	message, ok := checkedActivityMessage(w, req.Message)
 	if !ok {
 		return
@@ -1798,15 +1830,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	seeded := req.From != nil || req.Import != nil
-	if seeded {
-		if ref := seedOneDoorRefusal(req.From != nil, req.Import != nil); ref != nil {
-			jsonError(w, ref.Status, ref.Msg)
-			return
-		}
-		if ref := seedCommonRefusal(strings.TrimSpace(req.Kind), req.Addrs, strings.TrimSpace(req.Role), req.Replicas); ref != nil {
-			jsonError(w, ref.Status, ref.Msg)
-			return
-		}
+	if ref := seedCreateRefusal(req.From != nil, req.Import != nil, strings.TrimSpace(req.Kind), req.Addrs, strings.TrimSpace(req.Role), req.Replicas); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
 	}
 	host := strings.TrimSpace(req.Host)
 	// Path-traversal defence stated as such (spec §11): this host becomes a
@@ -2642,12 +2668,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	if req.From != nil {
 		s.createFrom(w, r, seedCreate{acct: acct, app: app, principal: principal, message: message, m: m,
-			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime}, *req.From)
+			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime, hold: h}, *req.From)
 		return
 	}
 	if req.Import != nil {
 		s.createImport(w, r, seedCreate{acct: acct, app: app, principal: principal, message: message, m: m,
-			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime}, *req.Import)
+			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime, hold: h}, *req.Import)
 		return
 	}
 	// Born HA (region HA P1a): only here, after the seed doors above have
@@ -2831,7 +2857,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		case req.From == nil && req.Import == nil:
 			originCtx = withOriginEligible(ctx)
 		}
-		if created, recordWriteErr = s.createRecordWithLifetime(originCtx, rec, lifetime); recordWriteErr == nil {
+		if created, recordWriteErr = s.createRecordWithLifetime(originCtx, h, rec, lifetime); recordWriteErr == nil {
 			rec = *created
 		}
 	default:
@@ -2882,7 +2908,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			if lifetimesUnit(ctx) {
 				undo = retireExpectIncarnation(rec.Incarnation)
 			}
-			if derr := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, mustCreateIncarnation(acct.Sqid, app, host, rec.CreatedAt), undo); derr != nil {
+			if derr := s.retireInstanceRecord(ctx, h, acct.Sqid, app, host, principal, mustCreateIncarnation(acct.Sqid, app, host, rec.CreatedAt), undo); derr != nil {
 				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create and UNDO FAILED: %v", acct.Sqid, app, host, siblingLabel, derr)
 			}
 			if privateBucket != "" {
@@ -3209,6 +3235,14 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if !readJSON(w, r, &req) {
 		return
 	}
+	// The sign-in shape lock, shared, after the body and before any other
+	// lock, held through the write: a protected app's addresses and
+	// password stay as they are (spec §4).
+	hold, unhold, ok := s.signinDoorJSON(w, r, acct, signinAppsIf(req.Addrs != nil || req.Gate != nil, app)...)
+	if !ok {
+		return
+	}
+	defer unhold()
 	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil && req.Gate == nil &&
 		req.RateLimit == nil && req.Assets == nil && req.Pages == nil {
 		jsonError(w, http.StatusBadRequest,
@@ -3490,6 +3524,11 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not update the instance — try again")
 		return
 	}
+	if req.Gate != nil && rec.Gate != "" {
+		// The sign-in gate's touch, under this door's hold (spec §4.2): best
+		// effort, so the password stands whatever it does.
+		s.signinTouchAfterPassword(r.Context(), hold, rec.Account, rec.App, rec.Host)
+	}
 	// "upstreams" no longer names the whole of what this door can change
 	// (steering joined it in Task 3), so the audit line names exactly the
 	// fields THIS request carried rather than either overclaiming ("upstreams"
@@ -3585,6 +3624,13 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, "invalid host")
 		return
 	}
+	// The sign-in shape lock, shared, before any other lock and held to the
+	// end of the delete: a protected app's instance is not deleted (spec §4).
+	h, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	// Held to the end of the delete: creating a sender takes the same lock
 	// and re-checks the instance under it (instance senders decision 13).
 	defer mail.LockApp(acct.Sqid, app)()
@@ -3611,7 +3657,7 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	if s.refuseDeleteDuringMove(ctx, w, acct.Sqid, app, host) {
 		return
 	}
-	if answered, finished := s.refuseImportDelete(w, r, acct, app, host); answered {
+	if answered, finished := s.refuseImportDelete(w, r, h, acct, app, host); answered {
 		if finished {
 			s.auditActivity(acct, app, principal, Activity{
 				Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
@@ -3624,7 +3670,7 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	}
 	// Reached on a claim console only: importDeleteRule answers every
 	// claims-off delete.
-	if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, "", retireAny); err != nil {
+	if err := s.retireInstanceRecord(ctx, h, acct.Sqid, app, host, principal, "", retireAny); err != nil {
 		if ref, ok := lifetimeRetireRefusal(err, msgLifetimeSettling, msgLifetimeDeletePending, http.StatusBadGateway); ok {
 			jsonError(w, ref.Status, ref.Msg)
 			return

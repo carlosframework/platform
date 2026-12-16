@@ -60,7 +60,7 @@ func TestDemoSpentTokenSurfaces(t *testing.T) {
 					retirement = "expired"
 					now = time.Unix(d.CreatedAt+86400, 0)
 				}
-				if err := s.retireDemoLocked(t.Context(), d, now, retirement); err != nil {
+				if err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, now, retirement); err != nil {
 					t.Fatal(err)
 				}
 			case "expired-live":
@@ -203,7 +203,7 @@ func TestDemoSpentTokenClearingPaths(t *testing.T) {
 				if reason == "expired" {
 					now = time.Unix(d.CreatedAt+86400, 0)
 				}
-				if err := s.retireDemoLocked(t.Context(), d, now, reason); err != nil {
+				if err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, now, reason); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -241,7 +241,7 @@ func TestDemoSpentTokenClearingPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := s.retireDemoLocked(t.Context(), d, time.Now().Add(48*time.Hour), reason); err != nil {
+			if err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now().Add(48*time.Hour), reason); err != nil {
 				t.Fatal(err)
 			}
 			check()
@@ -317,7 +317,7 @@ func TestDemoSpentTokenBrowserHeadless(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.retireDemoLocked(t.Context(), d, time.Unix(d.CreatedAt+86400, 0), "expired"); err != nil {
+	if err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Unix(d.CreatedAt+86400, 0), "expired"); err != nil {
 		t.Fatal(err)
 	}
 	s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
@@ -347,7 +347,7 @@ func TestDemoSpentTokenDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.retireDemoLocked(t.Context(), d, time.Now(), "operator"); err != nil {
+	if err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator"); err != nil {
 		t.Fatal(err)
 	}
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -388,7 +388,7 @@ func TestDemoSpentTokenAtomicClearing(t *testing.T) {
 				if reason == "expired" {
 					now = time.Unix(d.CreatedAt+86400, 0)
 				}
-				clear = func() error { return s.retireDemoLocked(t.Context(), d, now, reason) }
+				clear = func() error { return s.retireDemoLocked(t.Context(), testSigninHold(s), d, now, reason) }
 			}
 			var before, beforeCode []byte
 			if err := s.store.db.QueryRow(`SELECT claim_token_hash,claim_code_hash FROM demo_apps WHERE demo_id=?`, d.ID).Scan(&before, &beforeCode); err != nil {
@@ -522,7 +522,7 @@ func TestDemoSpentTokenFirstReasonWins(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.retireDemoLocked(t.Context(), d, time.Unix(op.SourceExpiresAt+1, 0), retirement); err != nil {
+			if err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Unix(op.SourceExpiresAt+1, 0), retirement); err != nil {
 				t.Fatal(err)
 			}
 			var after int64

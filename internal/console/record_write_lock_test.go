@@ -130,7 +130,7 @@ var (
 // whole body, by name, parsed from the package source once.
 func appLockHolders(t *testing.T) map[string]bool {
 	appLockHoldersOnce.Do(func() {
-		set := map[string]bool{"withAppHost": true, "withRecordLock": true}
+		set := map[string]bool{"withAppHost": true, "withRecordLock": true, "withRecordLockUntil": true}
 		fset := token.NewFileSet()
 		files, err := filepath.Glob("*.go")
 		if err != nil {

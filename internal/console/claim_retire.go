@@ -35,6 +35,13 @@ func (s *Server) retireClaimHostRecord(ctx context.Context, ref provision.Retire
 	if c == nil || c.Control == nil || s.claimOwner == (hostops.RegistrationOwner{}) {
 		return provision.ErrClaimRetirer
 	}
+	// Recovery finishes a retirement here with no door's check before it.
+	if err := s.signinClaimGuard(ctx, "retirement", ref.Account, ref.App); err != nil {
+		return err
+	}
+	// The canary-retire guard's evidence, before anything is deleted: this
+	// door is also where claim recovery finishes a delayed deletion.
+	s.noteRecordDeletion(ref.Account, ref.App, time.Now())
 	acct, err := s.store.AccountBySqid(ref.Account)
 	if err != nil {
 		return err
@@ -305,8 +312,8 @@ func (s *Server) releaseClaimRetireMarkers(ctx context.Context, h *hostops.Opera
 // retireInstanceRecord retires an instance record. expect is the claims-off
 // lifetime retirement's expectation (lifetimes_retire.go); the claims-on
 // chain and the legacy delete ignore it.
-func (s *Server) retireInstanceRecord(ctx context.Context, account, app, host, by, incarnation string, expect provision.RetireExpectation) error {
-	return s.retireHostRecord(ctx, provision.RetireRef{Family: "instance", Account: account, App: app, Host: host, By: by, Incarnation: incarnation, Expect: expect})
+func (s *Server) retireInstanceRecord(ctx context.Context, h signinHold, account, app, host, by, incarnation string, expect provision.RetireExpectation) error {
+	return s.retireHostRecord(ctx, h, provision.RetireRef{Family: "instance", Account: account, App: app, Host: host, By: by, Incarnation: incarnation, Expect: expect})
 }
 
 func mustCreateIncarnation(account, app, host string, created time.Time) string {

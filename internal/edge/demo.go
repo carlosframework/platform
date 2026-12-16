@@ -117,6 +117,11 @@ func (e *Edge) handleDemoRequest(w http.ResponseWriter, r *http.Request, serve b
 	if !e.demoReserved(host) && !marked && !(ok && up.route.IsDemo()) {
 		return false
 	}
+	// The sign-in rule before any app traffic (signin.go): this entry can
+	// call serveDemoTraffic directly.
+	if e.signinDemoGuard(w, r, up, ok) {
+		return true
+	}
 	if serve && valid && ok && up.route.IsDemo() && e.demoRouteOK(host, up.route) && !up.alias && !up.platformAlias {
 		e.serveDemoTraffic(w, r, up)
 		return true

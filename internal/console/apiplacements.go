@@ -498,6 +498,13 @@ func (s *Server) handleAPIDomainPlacementsPut(w http.ResponseWriter, r *http.Req
 	if !readJSONStrictLimit(w, r, &in, 8<<10) {
 		return
 	}
+	// The sign-in shape lock, shared, before step 4's locks and held
+	// through the write: a protected app's placements stay (spec §4).
+	_, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	set, ref := s.placementsBindings(ctx, acct, app, host, in.Placements)

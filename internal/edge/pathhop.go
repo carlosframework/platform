@@ -94,7 +94,13 @@ func hopName(wireHost, routeHost string) string {
 // the request still belongs to the target, so nothing on this box answers it
 // instead (not the front's route, not its declared assets): the 503 a known
 // remote owner gets when it cannot be reached (serveNameOwner).
+//
+// The target is another app: the two sign-in cookies never go with the hop
+// (sign-in gate spec §9), and an unreadable one is refused here.
 func (e *Edge) servePathRemote(w http.ResponseWriter, r *http.Request, host string, rt *remoteTarget) bool {
+	if !stripSigninCookies(w, r) {
+		return true
+	}
 	if !e.backhaulRouteTo(w, r, host, rt.Target, rt.Route.Dial, rt.Route.Box, rt.Route.Owner) {
 		AdmissionResponse(w, r)
 	}

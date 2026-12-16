@@ -29,6 +29,7 @@ route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}/email/addresses/{address}
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}/move
 route DELETE /api/cli/apps/{account}/{app}/sidecars/{name}
+route DELETE /api/cli/apps/{account}/{app}/signin-gate
 route DELETE /api/cli/link
 route DELETE /api/cli/link/publications/{name}
 route DELETE /api/cli/links/{account}/{id}
@@ -208,6 +209,8 @@ route GET /fleet/store
 route GET /healthz
 route GET /invite/{token}
 route GET /settings
+route GET /signin/authorize
+route GET /signin/begin
 route GET /static/{hash}/{file...}
 route GET /upgrade
 route GET /{$}
@@ -247,6 +250,7 @@ route POST /a/{sqid}/apps/{app}/rename
 route POST /a/{sqid}/apps/{app}/restart
 route POST /a/{sqid}/apps/{app}/rollback
 route POST /a/{sqid}/apps/{app}/settings/environments
+route POST /a/{sqid}/apps/{app}/signin-gate
 route POST /a/{sqid}/apps/{app}/star
 route POST /a/{sqid}/apps/{app}/store/destroy
 route POST /a/{sqid}/apps/{app}/swap
@@ -321,6 +325,7 @@ route POST /api/cli/apps/{account}/{app}/instances
 route POST /api/cli/apps/{account}/{app}/instances/{host}/channel
 route POST /api/cli/apps/{account}/{app}/instances/{host}/email
 route POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass
+route POST /api/cli/apps/{account}/{app}/instances/{host}/signin-pass
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/abort
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/commit
 route POST /api/cli/apps/{account}/{app}/instances/{host}/import/stopped
@@ -471,6 +476,7 @@ route PUT /api/cli/apps/{account}/{app}/policy
 route PUT /api/cli/apps/{account}/{app}/policy/process-size
 route PUT /api/cli/apps/{account}/{app}/region
 route PUT /api/cli/apps/{account}/{app}/sidecars-manifest
+route PUT /api/cli/apps/{account}/{app}/signin-gate
 route PUT /api/cli/apps/{account}/{app}/swap
 route PUT /api/cli/apps/{account}/{app}/telemetry
 route PUT /api/cli/apps/{account}/{app}/edge-rules
@@ -488,6 +494,11 @@ worker ManagedOrphanSweep
 worker PublishMovesConsole
 worker PublishPlansMarker
 worker ReportApexSquats
+worker SigninAttemptSweep
+worker SigninDrain
+worker SigninFinish
+worker SigninRenew
+worker SigninRevocationSweep
 worker StartAlertEngine
 worker StartBillingSyncPass
 worker StartClaimRecoveryPass

@@ -688,7 +688,7 @@ func stampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 		}
 		for _, a := range aliases {
 			if err != nil {
-				if _, _, under := splitUnderApps(a.Alias, cfg.AppsDomain); under {
+				if _, _, under := SplitUnderApps(a.Alias, cfg.AppsDomain); under {
 					continue
 				}
 			} else if isNamespaceDerived(a, held, cfg.AppsDomain) {

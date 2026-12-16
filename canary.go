@@ -27,6 +27,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"os/exec"
 	"strings"
 	"time"
@@ -607,9 +608,7 @@ func runCanaryDeploy(args []string) {
 			log.Fatalf("canary: create %s: %v", host, cerr)
 		}
 		fmt.Fprintf(stdout, "%s %s\n", pal.ok("canary host"), instanceCreatedLine(rec, environmentSuffix(rec.Environment)))
-		if rec.PublicHost != "" {
-			public[rec.Host] = rec.PublicHost
-		}
+		maps.Copy(public, publicHosts([]apiInstanceRecord{rec})) // none for a sign-in host
 	case canaryPlanRechannel:
 		// set-channel, not `carlos route --channel`: the record is where a
 		// provisioned route's channel lives, and the reconciler reverts the
@@ -619,9 +618,7 @@ func runCanaryDeploy(args []string) {
 			log.Fatalf("canary: move %s onto %s: %v", host, channel, serr)
 		}
 		fmt.Fprintf(stdout, "%s %s (now on %s)\n", pal.ok("canary host"), rec.Host, rec.Channel)
-		if rec.PublicHost != "" {
-			public[rec.Host] = rec.PublicHost
-		}
+		maps.Copy(public, publicHosts([]apiInstanceRecord{rec})) // none for a sign-in host
 	case canaryPlanReady:
 		mutedf(stdout, "canary host %s already follows %s\n", host, channel)
 	}
@@ -673,16 +670,23 @@ func runCanaryDeploy(args []string) {
 	fmt.Fprintf(stdout, "%s %s to %s\n", pal.ok("promoted"), *ver, channel)
 
 	shown := shownHost(public, host)
-	targets := passGatedTargets(stdout, []watchTarget{{Host: host, Origin: watchOrigin(host), Display: public[host]}}, gatedHosts(recs), *ver, channel,
-		func(h string) (string, error) { return sess.instanceGatePass(ctx, acct, app2, h) })
-	// Empty only when the host is gated and the console gave no pass, which
-	// passGatedTargets has already said. "canary live at" would be a claim
-	// nothing checked.
-	if len(targets) > 0 {
-		if err = watchVersion(stdout, targets, *ver, *timeout, canaryWatchEvery, nil); err != nil {
-			log.Fatalf("canary: %v", err)
-		}
-		fmt.Fprintf(stdout, "\n%s https://%s\n", pal.ok("canary live at"), shown)
+	watched := []watchTarget{{Host: host, Origin: watchOrigin(host), Display: public[host], Signin: gatedHosts(recs)[host] == doorSignin}}
+	// The watch's one output boundary (ruling R22): with a sign-in host, all
+	// it prints and the error it ends with pass the sign-in sink.
+	sink := newSigninSink(watched, gatedHosts(recs), app2, acct.Seg, *ver, channel)
+	defer sink.enter()()
+	targets := passGatedTargets(stdout, watched, gatedHosts(recs), *ver, channel, sess.watchPassFetcher(acct, app2, recs))
+	// "canary live at" only when the watch saw the host live: passGatedTargets
+	// may have left it out (the console gave no pass, which it has said),
+	// and the watch itself may drop it (a refusal after a transient failure).
+	// Either way it would be a claim nothing checked.
+	if live, werr := watchVersionLive(stdout, targets, *ver, *timeout, canaryWatchEvery, nil); werr != nil {
+		log.Fatalf("canary: %v", sink.filterErr(werr))
+	} else if live > 0 {
+		// Two writes, styled for the stdout the watch prints to: the sink
+		// judges each write whole (ruling R23).
+		fmt.Fprintln(stdout)
+		fmt.Fprintf(stdout, "%s https://%s\n", colorFor(stdout).ok("canary live at"), shown)
 	}
 	mutedf(stdout, "promote it onward when you're happy — it costs no rung: carlos promote --app %s %s <channel>\n", app2, *ver)
 }

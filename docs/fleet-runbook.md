@@ -47,3 +47,39 @@ lower a floor on a box, publish the lower object, then as root delete
 `/data/.moves/seeds-floor.json` and
 `/data/.moves/seeds-floor.min-release`.
 The next apply arms the published value.
+
+## Sign-in gates
+
+A sign-in gate lets only people signed in to the app's account reach
+it. These rules keep one working.
+
+**Before gating an app**
+- Set a gate when no console release is due. A console restart while a
+  gate is switching restarts the wait.
+- Update the `carlos` CLI to the release that carries sign-in gates
+  (v0.63.0 or later) on every machine that runs `carlos deploy` or
+  `carlos canary` for the app. An older CLI reads the console's 409 as
+  "gate open", and its deploy watch times out.
+- A sign-in app has exactly one instance at `<app>.<sqid>.<apps-domain>`.
+  Do not add `carlos route` bindings, DNS overrides or `Backing` to it.
+
+**While a gate is on**
+- Do not trash a sign-in app with the headless `carlos apps` command.
+  If a trash marker gets written anyway, `carlos apps restore` clears it.
+  Turning the gate off also deletes any trash marker the app still has,
+  before the app becomes public, so an old marker cannot delete it.
+- After changing the apps domain, turn every sign-in gate off and on
+  again. Until you do, those apps issue no passes and members are
+  refused.
+
+**Bucket and fleet changes**
+- After recreating `control/changes.json`, restart the agents or wait
+  one backstop rebuild (about 30 minutes). Until then a box may not see
+  the app's later writes.
+- When you retire a box, remove its edges file
+  (`control/edges/<box>.json`). A stale one keeps the box in the floor
+  check, and gates cannot be set.
+
+**Downgrading**
+- To roll the platform below v0.63.0, the sign-in gate floor, clear
+  every sign-in gate first. Boxes below the floor do not enforce them.

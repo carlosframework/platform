@@ -72,7 +72,7 @@ func (f fleetSeedFx) seed(t *testing.T, host, region, box, kind, state string) s
 		t.Fatalf("app life: %v %v", life, err)
 	}
 	ctx := f.ctx(t)
-	if err := f.fx.srv.createSeedRecord(ctx, seedCreate{lifetime: life.Lifetime}, rec); err != nil {
+	if err := f.fx.srv.createSeedRecord(ctx, testSigninHold(f.fx.srv), seedCreate{lifetime: life.Lifetime}, rec); err != nil {
 		t.Fatal(err)
 	}
 	f.putSnapshot(t, host, id)

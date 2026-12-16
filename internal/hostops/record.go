@@ -102,6 +102,21 @@ func matches(r Record, h *hostclaim.Holder) bool {
 	return err == nil && n.Acquisition == h.Acquisition && n.Key == h.Key && n.Family == h.Family && n.Account == h.Account && n.App == h.App && n.Name == h.Name && n.CreatedAt.Equal(h.CreatedAt) && inc == h.Incarnation
 }
 
+// refuseSigninRecord refuses to retire or delete a record carrying a sign-in
+// gate (#852, spec §4), or one whose gate cannot be told. The record is the
+// evidence every console and box shares: a claims console may have no row of
+// its own for the gate. ErrPending, so recovery asks again later.
+func refuseSigninRecord(r Record) error {
+	carries, err := provision.RecordCarriesSignin(r.Body)
+	if err != nil {
+		return errors.Join(ErrPending, err)
+	}
+	if carries {
+		return errors.Join(ErrPending, provision.ErrSigninProtected)
+	}
+	return nil
+}
+
 // The caller reads the record first. This function performs the later claim read.
 func RemoveOrphan(ctx context.Context, s release.Store, r Record) (bool, error) {
 	if err := CheckHostQuarantine(ctx, s, r.Holder.Host); err != nil {
@@ -117,6 +132,9 @@ func RemoveOrphan(ctx context.Context, s release.Store, r Record) (bool, error) 
 	}
 	if !hostclaim.IsOrphan(inc, obs) {
 		return false, nil
+	}
+	if err := refuseSigninRecord(r); err != nil {
+		return false, err
 	}
 	if err := release.DeleteIfMatch(ctx, s, r.Holder.Key, r.ETag); err != nil {
 		return false, err

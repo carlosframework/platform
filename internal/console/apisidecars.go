@@ -261,9 +261,13 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		Region  string `json:"region"`
 		Channel string `json:"channel"`
 	}
-	if !readJSON(w, r, &req) {
+	// The body first, then the sign-in shape lock, shared, held through the
+	// create: a protected app gets no sidecar (spec §4).
+	_, unhold, ok := s.readJSONUnderSignin(w, r, &req, acct, app)
+	if !ok {
 		return
 	}
+	defer unhold()
 	name := strings.TrimSpace(req.Name)
 	// Path-traversal defence stated as such: this name becomes a bucket key
 	// segment here and, on the box, a segment of the derived host — which is
@@ -540,6 +544,10 @@ func (s *Server) handleAPISidecarDelete(w http.ResponseWriter, r *http.Request) 
 	name := r.PathValue("name")
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The sign-in shape lock, shared, before any other lock (spec §4.3). A
+	// protected app has no sidecar to delete (set refuses one).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
 	// SHAPE ONLY, always — and the manifest is not read here at all. Policy
 	// is CREATE-time ("may this app have sidecars"), and deletion has to
 	// outlive every version of it: an app that retired its manifest still has
@@ -552,7 +560,7 @@ func (s *Server) handleAPISidecarDelete(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusBadRequest, "invalid name")
 		return
 	}
-	if err := s.retireHostRecord(ctx, provision.RetireRef{Family: "sidecar", Account: acct.Sqid, App: app, Host: provision.SidecarHost(name, app, acct.Sqid), Name: name, By: principal}); err != nil {
+	if err := s.retireHostRecord(ctx, h, provision.RetireRef{Family: "sidecar", Account: acct.Sqid, App: app, Host: provision.SidecarHost(name, app, acct.Sqid), Name: name, By: principal}); err != nil {
 		// An accepted delete is this principal's durable request: audit it
 		// and announce it before answering 202 with the operation.
 		if accepted, ok := claimRetireAcceptedOf(err); ok {

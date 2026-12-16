@@ -110,6 +110,11 @@ var routeDecls = []routeDecl{
 	// route so a step-up code and a sign-in code are never interchangeable.
 	{Pattern: "GET /auth/stepup/callback", Handler: (*Server).handleStepUpCallback},
 	{Pattern: "GET /auth/confirm", Handler: (*Server).handleConfirm},
+	// Signing in to a sign-in-gated app (signin_flow.go, spec §3.3, §3.5):
+	// begin starts an attempt, authorize issues the pass. Both outside
+	// /a/{sqid}/..., and neither names an app in its path.
+	{Pattern: "GET /signin/begin", Handler: (*Server).handleSigninBegin},
+	{Pattern: "GET /signin/authorize", Handler: (*Server).handleSigninAuthorize},
 	{Pattern: "POST /auth/signout", Handler: (*Server).handleSignout},
 	{Pattern: "GET /fleet", Handler: (*Server).handleDashboard},
 	{Pattern: "GET /fleet/accounts", Handler: (*Server).handleOpAccounts},
@@ -342,6 +347,9 @@ var routeDecls = []routeDecl{
 	// The password-gate form (appsettings.go's handleAppGate): member-gated,
 	// unlike the owner-only writes above it.
 	{Pattern: "POST /a/{sqid}/apps/{app}/gate", Handler: (*Server).handleAppGate},
+	// The sign-in gate form (signin_set_doors.go): on is any member's, off
+	// an owner's behind a fresh passkey.
+	{Pattern: "POST /a/{sqid}/apps/{app}/signin-gate", Handler: (*Server).handleAppSigninGate},
 	// The rate-limit form beside it (handleAppRateLimit): member-gated too.
 	{Pattern: "POST /a/{sqid}/apps/{app}/ratelimit", Handler: (*Server).handleAppRateLimit},
 	// The Deploys card's form (appswap.go): member-gated, like the gate.
@@ -814,6 +822,13 @@ var routeDecls = []routeDecl{
 	// (a passkey or approval rung turns its promote into a proposal), and it
 	// cannot list instances, so `carlos deploy` never reaches this with one.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance, svcrole.Deploy), Handler: (*Server).handleAPIInstanceGatePass},
+	// The sign-in gate (signin_set_doors.go): people only, so the zero Set
+	// closes both doors to every service credential (spec §22 item 2).
+	{Pattern: "PUT /api/cli/apps/{account}/{app}/signin-gate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISigninGateSet},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/signin-gate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISigninGateClear},
+	// The deploy watch's sign-in pass (signin_watch.go, spec §7): people
+	// only, as the gate it opens lets in people only (R6).
+	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/signin-pass", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISigninPass},
 	// The backups door (member backups spec 2026-11-11 §1, #898): what the
 	// console knows about one instance's copy, for `carlos instances
 	// backups`. Read only, and no data: a member, and the deploy and operate

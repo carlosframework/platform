@@ -273,6 +273,10 @@ var claimSQLTables = map[string]claimSQLTable{
 	// the sweep and the console-start cancel skip a gated store.
 	"session_approvals": {Account: "account_id", App: "app", Refuse: "interactive session approvals require claims mode off"},
 
+	// The sign-in gate (signin_store.go, spec §5.2): one row per gated app,
+	// written under the app's permit.
+	"signin_gates": {Account: "account_id", App: "app"},
+
 	// ---- not app-scoped: each with its reason ----
 	"sessions":            {NonApp: "browser sessions, keyed by token hash and address"},
 	"users":               {NonApp: "people, keyed by address"},
@@ -320,6 +324,13 @@ var claimSQLTables = map[string]claimSQLTable{
 	"app_process_size_publication": {NonApp: "publication state of the process sizes keyed by app lifetime; names no app or account, and process sizes are refused under host claims"},
 	"app_process_sizes_tracked":    {NonApp: "marker that an app lifetime has had a process size, keyed by app lifetime; names no app or account, and process sizes are refused under host claims"},
 	"console_obligations":          {NonApp: "what the deployment owes whatever its apps do next (the process sizes console floor); one row per obligation, names no app or account"},
+
+	// The sign-in gate's account-scoped and console-wide tables
+	// (signin_store.go, spec §5.2, §6.2).
+	"signin_revocations":   {NonApp: "member removals queued for the sign-in revocation list, keyed by account and subject; names no app, and survives the account's reaping so its final cutoff is published"},
+	"signin_lists":         {NonApp: "the account's sign-in revocation list bookkeeping (revision reserved, last published); names no app"},
+	"signin_secret":        {NonApp: "the console's own sign-in subject and attempt keys; names no account and no app"},
+	"signin_attempts_used": {NonApp: "spent sign-in attempt ids and their expiry, console-wide; names no account and no app"},
 
 	"platform_grants":        {NonApp: "an account's platform grant and its generation, keyed by account; names no app"},
 	"platform_pending_mints": {NonApp: "customer account creates a platform has been promised, keyed by mint id and platform sqid; names no app"},

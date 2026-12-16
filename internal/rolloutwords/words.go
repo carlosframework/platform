@@ -10,7 +10,10 @@
 // activator can use it without an import cycle.
 package rolloutwords
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+)
 
 // causes are the attempt causes of spec §6.3, as a member reads them.
 var causes = map[string]string{
@@ -52,6 +55,25 @@ func Reason(r string) string {
 		return p
 	}
 	return fmt.Sprintf(reasonUnknown, r)
+}
+
+// Known reports whether r is a failure word this binary words itself, so a
+// caller that must not show the box's own word can tell (signin gate census
+// finding 3).
+func Known(r string) bool {
+	_, ok := reasons[r]
+	return ok
+}
+
+// Phrases is every failure word's phrase this binary knows, sorted: the
+// closed set a sign-in watch may print as a failure (signin gate ruling R22).
+func Phrases() []string {
+	out := make([]string, 0, len(reasons))
+	for _, p := range reasons {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Event formats (spec §9.4), one per text function in internal/rollout/events.go

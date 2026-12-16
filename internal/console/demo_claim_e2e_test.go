@@ -103,7 +103,7 @@ func claimE2EPublish(t *testing.T, s *Server, d DemoRow, archive, binary []byte)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err = s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.finishDemoPublish(t.Context(), j, true); err != nil {

@@ -164,11 +164,21 @@ func derivesName(provisioned, platform, replica bool, kind string) bool {
 	return (provisioned || platform) && kind != "sidecar" && !replica
 }
 
+// advertisesName reports whether the console shows a route's name host: a
+// box derives one (derivesName) and the host has no sign-in gate. The edge
+// answers a sign-in app's namespace alias with 401 and no sign-in link
+// (sign-in gate spec §3), so the console advertises its record host,
+// <app>.<sqid>.<apps-domain>, and never the alias.
+func advertisesName(provisioned, platform, replica bool, kind string, signin bool) bool {
+	return derivesName(provisioned, platform, replica, kind) && !signin
+}
+
 // recordPublicHost is a record's public_host: records are provisioned, so
 // the name host where the account has one, unless the record is a replica
-// or a sidecar (derivesName); "" when it would be the host itself.
+// or a sidecar (derivesName) or carries a sign-in gate (advertisesName); ""
+// when it would be the host itself.
 func recordPublicHost(c *hostCanon, rec provision.Record) string {
-	if !derivesName(true, false, rec.Role == "replica", rec.KindOrDefault()) {
+	if !advertisesName(true, false, rec.Role == "replica", rec.KindOrDefault(), rec.SignIn != nil) {
 		return ""
 	}
 	return c.public(rec.Host)
@@ -176,7 +186,7 @@ func recordPublicHost(c *hostCanon, rec provision.Record) string {
 
 // routePublicHost is a registry row's public_host, by the same rule.
 func routePublicHost(c *hostCanon, rt registry.Route) string {
-	if !derivesName(rt.Provisioned, rt.Platform, rt.Replica, rt.Kind) {
+	if !advertisesName(rt.Provisioned, rt.Platform, rt.Replica, rt.Kind, rt.SignIn != "") {
 		return ""
 	}
 	return c.public(rt.Host)
@@ -201,7 +211,7 @@ func (s *Server) channelFlashHost(ctx context.Context, c *hostCanon, acct, app, 
 	}
 	for _, rt := range routes {
 		if rt.Host == host {
-			if !derivesName(rt.Provisioned, rt.Platform, rt.Replica, rt.Kind) {
+			if !advertisesName(rt.Provisioned, rt.Platform, rt.Replica, rt.Kind, rt.SignIn != "") {
 				return host
 			}
 			return c.host(host)
@@ -211,7 +221,7 @@ func (s *Server) channelFlashHost(ctx context.Context, c *hostCanon, acct, app, 
 		return host
 	}
 	rec, _, err := s.readRecord(ctx, acct, app, host)
-	if err != nil || rec == nil || !derivesName(true, false, rec.Role == "replica", rec.KindOrDefault()) {
+	if err != nil || rec == nil || !advertisesName(true, false, rec.Role == "replica", rec.KindOrDefault(), rec.SignIn != nil) {
 		return host
 	}
 	return c.host(host)
@@ -227,7 +237,7 @@ func (c *hostCanon) canonicalViews(views []AppView) {
 		shown := map[string]string{}
 		for j := range v.Routes {
 			rt := &v.Routes[j]
-			if derivesName(rt.Provisioned, rt.Platform, rt.Replica, rt.Kind) {
+			if advertisesName(rt.Provisioned, rt.Platform, rt.Replica, rt.Kind, rt.SignIn) {
 				rt.PublicHost = c.host(rt.Host)
 				shown[rt.Host] = rt.PublicHost
 			}

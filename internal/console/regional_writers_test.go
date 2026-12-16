@@ -238,7 +238,7 @@ func TestFirstRouteAttachOnARegionalHostWritesNoRecord(t *testing.T) {
 			if err != nil || acct == nil {
 				t.Fatalf("account bab: %v", err)
 			}
-			_, ref := l.fx.srv.attachDomain(ctx, acct, ltApp, ltDomain, "", "stable", "paul@keymail.dev")
+			_, ref := l.fx.srv.attachDomain(ctx, testSigninHold(l.fx.srv), acct, ltApp, ltDomain, "", "stable", "paul@keymail.dev")
 			if ref == nil || ref.Status != http.StatusConflict || ref.Msg != domains.ErrRegionalClaim.Error() {
 				t.Fatalf("first-route attach = %+v, want 409 RD-26", ref)
 			}

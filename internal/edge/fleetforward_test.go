@@ -885,7 +885,7 @@ func TestForwardLoginThroughTheRealFleetGate(t *testing.T) {
 		},
 		[]registry.Route{{Host: "shop.example.com", Kind: "instance", Status: "ready", Addr: app.Listener.Addr().String(), Account: fwdOwner, App: "shop"}},
 		nil)
-	if err := box.reg.SetGate("shop.example.com", hash); err != nil {
+	if err := box.reg.SetGate("shop.example.com", hash, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := box.Reload(); err != nil {

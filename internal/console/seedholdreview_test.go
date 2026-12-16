@@ -53,7 +53,7 @@ func holdWorld(t *testing.T, on bool) (*consoleFixture, string, func(*testing.T)
 		Region: "fleet/pi", CreatedAt: now,
 		Seed: &provision.SeedSource{ID: newSeedID(t), Kind: seeds.KindFile, State: seeds.StateReady,
 			SHA256: strings.Repeat("a", 64), Bytes: 4, By: "alice@keymail.dev", At: now}}
-	if err := fx.srv.createSeedRecord(ctxOf(t), seedCreate{lifetime: life.Lifetime}, rec); err != nil {
+	if err := fx.srv.createSeedRecord(ctxOf(t), testSigninHold(fx.srv), seedCreate{lifetime: life.Lifetime}, rec); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := provision.SetRecordSeed(ctxOf(t), fx.rel, "bab", "titogo", holdHost,
@@ -121,12 +121,12 @@ func TestRetireRefusesHeldFleetFileSeed(t *testing.T) {
 		t.Run(map[bool]string{false: "lifetimes off", true: "lifetimes on"}[on], func(t *testing.T) {
 			fx, _, ctxOf := holdWorld(t, on)
 			var held *fleetSeedHoldError
-			err := fx.srv.retireInstanceRecord(ctxOf(t), "bab", "titogo", holdHost, "test", "", retireAny)
+			err := fx.srv.retireInstanceRecord(ctxOf(t), testSigninHold(fx.srv), "bab", "titogo", holdHost, "test", "", retireAny)
 			if !errors.As(err, &held) || held.Host != holdHost {
 				t.Fatalf("retireInstanceRecord = %v, want the hold", err)
 			}
 			if on {
-				err := fx.srv.retireRecordWithLifetime(ctxOf(t), "bab", "titogo", holdHost, retireAny)
+				err := fx.srv.retireRecordWithLifetime(ctxOf(t), testSigninHold(fx.srv), "bab", "titogo", holdHost, retireAny)
 				if !errors.As(err, &held) {
 					t.Fatalf("retireRecordWithLifetime = %v, want the hold", err)
 				}
@@ -141,7 +141,7 @@ func TestRetireRefusesHeldFleetFileSeed(t *testing.T) {
 			if _, err := provision.SetRecordSeed(ctxOf(t), fx.rel, "bab", "titogo", holdHost, provision.SeedRolledBack(rec.Seed.ID)); err != nil {
 				t.Fatal(err)
 			}
-			if err := fx.srv.finishSeed(ctxOf(t), "bab", "titogo", holdHost, rec.Seed.ID); err != nil {
+			if err := fx.srv.finishSeed(ctxOf(t), testSigninHold(fx.srv), "bab", "titogo", holdHost, rec.Seed.ID); err != nil {
 				t.Fatal(err)
 			}
 			if holdRecord(t, fx) != nil {
@@ -285,12 +285,12 @@ func TestLegacyRetireBindsDeleteToItsRead(t *testing.T) {
 			t.Error(err)
 		}
 	}}
-	if err := fx.srv.retireInstanceRecord(context.Background(), "bab", "titogo", holdHost, "test", "", retireAny); !errors.Is(err, release.ErrCASConflict) {
+	if err := fx.srv.retireInstanceRecord(context.Background(), testSigninHold(fx.srv), "bab", "titogo", holdHost, "test", "", retireAny); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("retireInstanceRecord = %v, want ErrCASConflict", err)
 	}
 	// Absent is done.
 	fx.srv.cfg.Releases = fx.rel
-	if err := fx.srv.retireInstanceRecord(context.Background(), "bab", "titogo", "absent.example.com", "test", "", retireAny); err != nil {
+	if err := fx.srv.retireInstanceRecord(context.Background(), testSigninHold(fx.srv), "bab", "titogo", "absent.example.com", "test", "", retireAny); err != nil {
 		t.Fatalf("an absent record = %v, want nil", err)
 	}
 }

@@ -66,7 +66,7 @@ type migResult struct {
 func migrateUnder(ctx context.Context, srv *Server, host, expect string) migResult {
 	var r migResult
 	_ = srv.withAppHost("bab", ltApp, host, func() error {
-		r.rec, r.raw, r.etag, r.state, r.err = srv.migrateHostLifetimeLocked(ctx, "bab", ltApp, host, expect)
+		r.rec, r.raw, r.etag, r.state, r.err = srv.migrateHostLifetimeLocked(ctx, testSigninHold(srv), "bab", ltApp, host, expect)
 		return nil
 	})
 	return r

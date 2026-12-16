@@ -774,6 +774,17 @@ func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	// The body first, holding nothing (offlineBeginChecks decodes the
+	// buffered copy); then the sign-in shape lock, shared, before any other
+	// lock, held through the start: a protected app does not move (spec §4, §4.3).
+	if !bufferBodyBeforeSignin(w, r, 8<<10) {
+		return
+	}
+	_, unhold, ok := s.signinDoorJSON(w, r, d.acct, d.app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	to, fleet, createOnly, ok := s.offlineBeginChecks(w, r, d)
 	if !ok {
 		return
@@ -813,6 +824,17 @@ func (s *Server) handleAPIInstanceOfflineStage(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	// The body first, holding nothing (offlineBeginChecks decodes the
+	// buffered copy); then the sign-in shape lock, shared, before any other
+	// lock, held through the stage: a protected app is not staged to move (spec §4, §4.3).
+	if !bufferBodyBeforeSignin(w, r, 8<<10) {
+		return
+	}
+	_, unhold, ok := s.signinDoorJSON(w, r, d.acct, d.app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	to, fleet, createOnly, ok := s.offlineBeginChecks(w, r, d)
 	if !ok {
 		return

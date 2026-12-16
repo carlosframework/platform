@@ -14,8 +14,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | partial | 10 |
 | gap | 82 |
 | cli-only | 22 |
-| console-only | 19 |
-| Total | 182 |
+| console-only | 21 |
+| Total | 184 |
 
 ## account
 
@@ -115,7 +115,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | domains-point | both | `domains point` | `POST /a/{sqid}/apps/{app}/domains/point` |  |  |
 | domains-paths | partial | `domains paths [--set,--file,--clear]` | `GET /a/{sqid}/domains/{domain}` |  | The domain page shows each address's path routes; only the CLI writes them. |
 | domains-placements | gap | `domains placements` |  | [wp-settings](#wp-settings) |  |
-| gate | both | `gate set`<br>`gate clear`<br>`gate list` | `POST /a/{sqid}/apps/{app}/gate`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
+| gate | both | `gate set`<br>`gate clear`<br>`gate list` | `POST /a/{sqid}/apps/{app}/gate`<br>`POST /a/{sqid}/apps/{app}/signin-gate`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
+| signin-begin | console-only |  | `GET /signin/begin` |  | A step of a visitor's sign-in to a sign-in-gated app, reached from the app's Sign-in page. |
+| signin-authorize | console-only |  | `GET /signin/authorize` |  | A step of a visitor's sign-in to a sign-in-gated app; the CLI's deploy watch gets its pass from its own door. |
 | ratelimit | both | `ratelimit show`<br>`ratelimit set`<br>`ratelimit clear` | `POST /a/{sqid}/apps/{app}/ratelimit`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | reserved | gap | `reserved show`<br>`reserved set`<br>`reserved clear` |  | [wp-settings](#wp-settings) |  |
 | assets | gap | `assets status`<br>`assets purge` |  | [wp-settings](#wp-settings) |  |

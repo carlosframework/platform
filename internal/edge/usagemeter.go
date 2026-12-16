@@ -227,6 +227,18 @@ type countingWriter struct {
 	// status stays 0. The request record reads this to file the answer as
 	// the 101 it was (observeRecords).
 	hijacked bool
+	// privateNoStore: a sign-in admission let this response through (spec
+	// §9), so it leaves with Cache-Control: private, no-store at its final
+	// commit, whatever the app said.
+	privateNoStore bool
+}
+
+// commitPrivate sets the sign-in admission's Cache-Control just before the
+// response's headers are committed.
+func (c *countingWriter) commitPrivate() {
+	if c.privateNoStore && !c.wroteHdr {
+		c.ResponseWriter.Header().Set("Cache-Control", "private, no-store")
+	}
 }
 
 // WriteHeader latches the first final status. 1xx are forwarded and never
@@ -237,6 +249,7 @@ func (c *countingWriter) WriteHeader(status int) {
 		return
 	}
 	if !c.wroteHdr {
+		c.commitPrivate()
 		c.wroteHdr = true
 		c.status = status
 		c.ctype = c.ResponseWriter.Header().Get("Content-Type")
@@ -246,6 +259,7 @@ func (c *countingWriter) WriteHeader(status int) {
 
 func (c *countingWriter) Write(p []byte) (int, error) {
 	if !c.wroteHdr {
+		c.commitPrivate()
 		c.wroteHdr = true
 		c.status = http.StatusOK
 		c.ctype = c.ResponseWriter.Header().Get("Content-Type")
@@ -279,6 +293,7 @@ func (c *countingWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter 
 // stream incrementally to the real client, e.g. Server-Sent Events, instead
 // of buffering until the handler returns.
 func (c *countingWriter) Flush() {
+	c.commitPrivate()
 	if f, ok := c.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}

@@ -316,6 +316,9 @@ func runAppsDelete(args []string) {
 //     fails toward refusal" rule one step earlier.
 //   - the production flag ON, or genuinely UNREADABLE, refuses — NOTHING is
 //     written on this path.
+//   - a record carrying a sign-in gate, or records that cannot be read,
+//     refuses (refuseSigninTrash): the console's doors never trash such an
+//     app, and its sweep never purges one.
 //   - only then TrashApp, followed by the SAME re-read handleAPITrashApp
 //     does: TrashApp is create-only, so an app already in the trash (a
 //     racing headless caller, or a previous run) keeps its ORIGINAL clock,
@@ -340,6 +343,9 @@ func headlessTrash(ctx context.Context, store release.Store, pub ed25519.PublicK
 	if prod != nil && prod.Production {
 		return time.Time{}, fmt.Errorf("%s/%s is flagged production, so deleting is refused — turn production off "+
 			"first, then try again", acct, app)
+	}
+	if err := refuseSigninTrash(ctx, store, acct, app); err != nil {
+		return time.Time{}, err
 	}
 	if err := release.TrashApp(ctx, store, acct, app, defaultLabel(), now); err != nil {
 		return time.Time{}, err

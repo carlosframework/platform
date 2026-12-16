@@ -46,6 +46,15 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// The sign-in shape lock, shared, before any other lock, held through
+	// the attach: a protected app takes no domain, an instance catch-all
+	// included (spec §4).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	if ref := s.refuseIfSigninProtected(ctx, h, acct, app); ref != nil {
+		s.renderDoorRefusal(w, r, ref)
+		return
+	}
 	// "*.<parent>" is an instance catch-all (domaincatchall.go). The owner
 	// gate above is the person check: a session is always a person.
 	if parent, ok := domains.ParseInstanceCatchallHost(host); ok {
@@ -66,7 +75,7 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"), http.StatusSeeOther)
 		return
 	}
-	res, ref := s.attachDomain(ctx, acct, app, host, "", channel, addr)
+	res, ref := s.attachDomain(ctx, h, acct, app, host, "", channel, addr)
 	if ref != nil {
 		if ref.Status == http.StatusUnprocessableEntity {
 			s.renderAppSettingsForm(w, r, ref.Status, "domains", ref.Msg, map[string]string{
@@ -119,6 +128,10 @@ func (s *Server) handleAppDomainDetach(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// The sign-in shape lock, shared, before any other lock (spec §4.3):
+	// a first-route detach may remove a record (deleteRecordIfMatch).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
 	if parent, ok := domains.ParseInstanceCatchallHost(host); ok {
 		if _, err := s.detachInstanceCatchall(ctx, acct, app, parent, addr); err != nil {
 			if msg, ok := claimAliasRefusal(err); ok {
@@ -133,7 +146,7 @@ func (s *Server) handleAppDomainDetach(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"), http.StatusSeeOther)
 		return
 	}
-	if ref := s.detachDomain(ctx, acct, app, host, addr); ref != nil {
+	if ref := s.detachDomain(ctx, h, acct, app, host, addr); ref != nil {
 		s.renderDoorRefusal(w, r, ref)
 		return
 	}

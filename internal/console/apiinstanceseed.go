@@ -75,22 +75,38 @@ type seedCreate struct {
 	// lifetime is the apps.lifetime the create door read before any lock,
 	// for a create admitted with lifetimes on (doorLifetime).
 	lifetime string
+	// hold is the create door's hold of the sign-in shape lock (spec §4.3),
+	// taken after the body was read and kept through the seed's writes.
+	hold signinHold
 }
 
 // createSeedRecord writes a seed door's first record: the lifetime create
 // when the request was admitted with lifetimes on (dispatch by the unit),
 // today's create-only write otherwise. Both mark the hostname first
 // (hostsused.go).
-func (s *Server) createSeedRecord(ctx context.Context, c seedCreate, rec provision.Record) error {
+func (s *Server) createSeedRecord(ctx context.Context, h signinHold, c seedCreate, rec provision.Record) error {
 	// The writers ask which door this is: an app with a process size takes
 	// no seeded or imported instance (sizedCreate, PZ-41).
 	ctx = withCreateDoor(ctx, seedCreateDoor(rec))
 	if lifetimesUnit(ctx) {
-		_, err := s.createRecordWithLifetime(ctx, rec, c.lifetime)
+		_, err := s.createRecordWithLifetime(ctx, h, rec, c.lifetime)
 		return err
 	}
 	_, err := s.createRecordMarked(ctx, rec)
 	return err
+}
+
+// seedCreateRefusal is the create door's seed shape rules, for a seeded
+// create (from or imp) only: one seed door at a time
+// (seedOneDoorRefusal), then seedCommonRefusal.
+func seedCreateRefusal(from, imp bool, kind string, addrs []string, role string, replicas []string) *doorRefusal {
+	if !from && !imp {
+		return nil
+	}
+	if ref := seedOneDoorRefusal(from, imp); ref != nil {
+		return ref
+	}
+	return seedCommonRefusal(kind, addrs, role, replicas)
 }
 
 // seedCommonRefusal is both seed doors' shape rule: an ordinary instance.
@@ -373,7 +389,7 @@ func (s *Server) beginFrom(w http.ResponseWriter, r *http.Request, c seedCreate,
 	// copy while the reserving record held the host.
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
 	defer writeCancel()
-	if err := s.createSeedRecord(writeCtx, c, rec); err != nil {
+	if err := s.createSeedRecord(writeCtx, c.hold, c, rec); err != nil {
 		// A pending lifetime create writes nothing further and starts no
 		// copy: the record recovery completes carries this reserving seed,
 		// which holds the host until the seeds sweep abandons it (up to

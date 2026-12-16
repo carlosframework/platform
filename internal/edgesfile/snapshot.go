@@ -44,6 +44,10 @@ type PlacementView struct {
 	// Key is not on the wire: ReadSnapshot sets it to the bucket key the
 	// file was read from, the order the home election takes files in.
 	Key string `json:"-"`
+	// placementPresence is not on the wire: ReadSnapshot sets it from the
+	// raw placement key, which Placement alone cannot tell apart (absent,
+	// null and "" all decode to ""). Read through PlacementKnown.
+	placementPresence placementPresence
 	// DataBucket is the box's CARLOS_HIBERNATE_BUCKET, verbatim
 	// (internal/host/edgesfile.go writes it from that env and omits the key
 	// entirely when it is unset). It carries the move lane's actual
@@ -226,6 +230,60 @@ func JoinLive(snap Snapshot, boxes []status.Box, boxesComplete bool, loadErr err
 	return snap
 }
 
+// placementPresence is what the raw placement key held. The zero value is
+// a view ReadSnapshot did not build.
+type placementPresence uint8
+
+const (
+	placementUnread placementPresence = iota
+	placementAbsent
+	placementNull
+	placementString
+)
+
+// PlacementKnown is the box's placement as its reconciler scopes by it
+// (sign-in gate spec §8, "The placement value"), and whether the file
+// makes it known. An absent key is the legal unset state, a box with no
+// CARLOS_REGION (internal/host writes no key then), so it is the known
+// placement "". A string is known, verbatim. A null key is unknown, and so
+// is a view ReadSnapshot did not build.
+func (f PlacementView) PlacementKnown() (string, bool) {
+	switch f.placementPresence {
+	case placementAbsent:
+		return "", true
+	case placementString:
+		return f.Placement, true
+	}
+	return "", false
+}
+
+// readPlacementPresence reads the raw placement key of an edges file body
+// that already decoded as a PlacementView, so placement is absent, null or
+// a string.
+func readPlacementPresence(body []byte) placementPresence {
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(body, &raw) != nil {
+		return placementUnread
+	}
+	// encoding/json matches keys without case, so a key spelled otherwise
+	// may have filled Placement: that, or two spellings, is unknown.
+	var keys []string
+	for k := range raw {
+		if strings.EqualFold(k, "placement") {
+			keys = append(keys, k)
+		}
+	}
+	switch {
+	case len(keys) == 0:
+		return placementAbsent
+	case len(keys) > 1 || keys[0] != "placement":
+		return placementUnread
+	case strings.TrimSpace(string(raw["placement"])) == "null":
+		return placementNull
+	}
+	return placementString
+}
+
 // Snapshot is one read of control/edges/. Complete is false when any
 // listed file could not be read or parsed: positive facts about the boxes
 // that WERE read still hold, but nothing may be concluded about "every
@@ -285,6 +343,7 @@ func ReadSnapshot(ctx context.Context, s release.Store) (Snapshot, error) {
 			continue
 		}
 		f.Key = key
+		f.placementPresence = readPlacementPresence(body)
 		snap.Files = append(snap.Files, f)
 	}
 	return snap, nil

@@ -184,7 +184,7 @@ func TestInstanceCreateMintsAssetGenForAttach(t *testing.T) {
 	shipVersion(t, fx, assetsApp, "v1")
 	seedChannel(t, fx, assetsApp, "stable", "v1")
 	const host = "shop.example.com"
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, assetsApp, host, "", "", "paul@keymail.dev"); ref != nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, assetsApp, host, "", "", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
 	rec, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, assetsApp, host)

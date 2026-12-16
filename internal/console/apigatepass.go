@@ -66,6 +66,11 @@ func (s *Server) handleAPIInstanceGatePass(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The sign-in shape lock, shared, before the record is read and held
+	// through the mint (sign-in gate spec §4, §7): no gate turns on between
+	// the check below and the cookie.
+	hold, unhold := s.holdSigninShape()
+	defer unhold()
 	rec, _, err := s.readRecord(ctx, acct.Sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		http.NotFound(w, r)
@@ -74,6 +79,10 @@ func (s *Server) handleAPIInstanceGatePass(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		log.Printf("console: api instances gate pass %s/%s/%s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
+		return
+	}
+	if ref := s.signinLegacyPassRefusal(ctx, hold, acct, app, *rec); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
 	if rec.Gate == "" {
@@ -131,4 +140,23 @@ func deployGatePassAllowed(p Principal, pipe *release.Pipeline, channel string) 
 		return false
 	}
 	return holdWindow(pipe, channel) == 0
+}
+
+// signinLegacyMsg is this door's answer for a sign-in app. Copy id
+// door.legacy_pass.
+const signinLegacyMsg = "this app has a sign-in gate. update carlos to watch its deploys"
+
+// signinLegacyPassRefusal is the gate-pass door's check, under its shared
+// hold (spec §7): no v1 cookie for a record that carries signin, nor while
+// the app's row is protected, which begins before the record is written and
+// lasts until a clear has finished. A read that fails refuses with 503.
+func (s *Server) signinLegacyPassRefusal(ctx context.Context, h signinHold, acct *Account, app string, rec provision.Record) *doorRefusal {
+	ref := s.refuseIfSigninProtected(ctx, h, acct, app)
+	if rec.SignIn != nil || ref != nil && ref.Status == http.StatusConflict {
+		return &doorRefusal{Status: http.StatusConflict, Msg: signinLegacyMsg}
+	}
+	if ref != nil {
+		log.Printf("console: gate pass %s/%s: the sign-in gate could not be read", acct.Sqid, app) // copy: NEW
+	}
+	return ref
 }

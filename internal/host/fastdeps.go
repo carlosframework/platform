@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -95,6 +96,9 @@ type fastDeps struct {
 	// managedReady is a joining managed box's ready leg (managedJoin.readyLeg),
 	// asked after the serial read on every tick; nil on a BYO box.
 	managedReady func(ctx context.Context, now time.Time, serial int64, serialOK bool)
+	// signinMirror is the edge's sign-in mirror (armedSigninMirror.Load),
+	// handed every serial the tick reads (observeSigninSerial); nil = none.
+	signinMirror func() *edge.SigninMirror
 
 	// startup times the parts of the first tick after the agent starts
 	// (startuptiming.go); nil on every other tick, where its calls do

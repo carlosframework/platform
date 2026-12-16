@@ -271,3 +271,212 @@ func TestPrintGateList(t *testing.T) {
 		t.Errorf("empty list = %q, want \"no instances\"", out.String())
 	}
 }
+
+// signinGateConsole is a fake console for the sign-in gate doors: PUT and
+// DELETE .../signin-gate, answered with the status, body and Retry-After the
+// test hands it (preflight F12: {"state","pending","cause"}). Every
+// request is recorded, so a test can prove no other door was asked.
+func signinGateConsole(t *testing.T, status int, body, retryAfter string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var seen []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(status)
+		w.Write([]byte(body))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, &seen
+}
+
+// set -signin is one PUT for the whole app, and its line says whether the
+// gate is on or still switching on.
+func TestSigninGateSet(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       string
+	}{
+		{"on", `{"state":"on","pending":false,"cause":""}`, "sign-in gate on for shop"},
+		{"pending", `{"state":"on","pending":true,"cause":""}`,
+			"sign-in gate switching on for shop. boxes pick it up within a minute or so; carlos gate list shows when it is done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, seen := signinGateConsole(t, http.StatusOK, tc.body, "")
+			var out bytes.Buffer
+			if err := gateSigninApply(newTestSession(ts.URL), apiAcct{Seg: "bah"}, "shop", true, &out); err != nil {
+				t.Fatalf("set: %v", err)
+			}
+			if len(*seen) != 1 || (*seen)[0] != "PUT /api/cli/apps/bah/shop/signin-gate" {
+				t.Fatalf("requests = %v, want one PUT to the app's signin-gate door", *seen)
+			}
+			if strings.TrimSpace(out.String()) != tc.want {
+				t.Errorf("output = %q, want %q", out.String(), tc.want)
+			}
+		})
+	}
+
+	// A 409 is the console's own sentence (it names the wait), returned as
+	// an error so the caller exits non-zero.
+	ts, _ := signinGateConsole(t, http.StatusConflict, `{"error":"try again in 120 seconds"}`, "120")
+	var out bytes.Buffer
+	err := gateSigninApply(newTestSession(ts.URL), apiAcct{Seg: "bah"}, "shop", true, &out)
+	if err == nil {
+		t.Fatal("a 409 was taken as success")
+	}
+	if got := strings.TrimSpace(out.String()); got != "sign-in gate not set on shop: try again in 120 seconds" {
+		t.Errorf("output = %q, want the failed line with the console's reason", got)
+	}
+}
+
+// clear -signin is one DELETE and nothing else, and its line speaks for the
+// sign-in gate only: whether the app is now open depends on a password the
+// answer says nothing about, and no instance list can prove it (a list can
+// be cut short or skip a record), so clear never claims it.
+func TestSigninGateClear(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       string
+	}{
+		{"off", `{"state":"off","pending":false,"cause":""}`, "sign-in gate off for shop"},
+		{"pending", `{"state":"off","pending":true,"cause":""}`, "sign-in gate switching off for shop. boxes pick it up within a minute or so; carlos gate list shows when it is done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, seen := signinGateConsole(t, http.StatusOK, tc.body, "")
+			var out bytes.Buffer
+			if err := gateSigninApply(newTestSession(ts.URL), apiAcct{Seg: "bah"}, "shop", false, &out); err != nil {
+				t.Fatalf("clear: %v", err)
+			}
+			if len(*seen) != 1 || (*seen)[0] != "DELETE /api/cli/apps/bah/shop/signin-gate" {
+				t.Fatalf("requests = %v, want exactly one DELETE to the app's signin-gate door and no list read", *seen)
+			}
+			if got := strings.TrimSpace(out.String()); got != tc.want {
+				t.Errorf("output = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(out.String(), "everyone") {
+				t.Errorf("clear claimed the app is open: %q", out.String())
+			}
+		})
+	}
+
+	ts, _ := signinGateConsole(t, http.StatusForbidden, `{"error":"only an account owner can turn off a sign-in gate"}`, "")
+	var out bytes.Buffer
+	if err := gateSigninApply(newTestSession(ts.URL), apiAcct{Seg: "bah"}, "shop", false, &out); err == nil {
+		t.Fatal("a 403 was taken as success")
+	}
+	if got := strings.TrimSpace(out.String()); got != "sign-in gate not cleared on shop: only an account owner can turn off a sign-in gate" {
+		t.Errorf("output = %q, want the failed line with the console's reason", got)
+	}
+}
+
+// sends no gate_kind gets today's output (preflight F25).
+func TestSigninGateList(t *testing.T) {
+	yes, no := true, false
+	var out bytes.Buffer
+	printGateList(&out, []apiInstanceRecord{
+		{Host: "pw.example.com", Gated: &yes, GateKind: "password"},
+		{Host: "pend.example.com", Gated: &yes, GateKind: "password", SigninState: "pending"},
+		{Host: "pendoff.example.com", Gated: &yes, GateKind: "signin", SigninState: "pending"},
+		{Host: "on.example.com", Gated: &yes, GateKind: "signin", SigninState: "on"},
+		{Host: "stale.example.com", Gated: &yes, GateKind: "signin", SigninState: "off"},
+		{Host: "open.example.com", Gated: &no},
+		{Host: "oldset.example.com", Gated: &yes},
+		{Host: "old.example.com"},
+	})
+	want := map[string]string{
+		"pw.example.com":      "password",
+		"pend.example.com":    "signin (pending)",
+		"pendoff.example.com": "signin (pending)",
+		"on.example.com":      "signin",
+		"stale.example.com":   "signin",
+		"open.example.com":    "open",
+		"oldset.example.com":  "password set",
+		"old.example.com":     "unknown — console predates gates",
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(out.String(), "\n")[1:] {
+		if host, state, ok := strings.Cut(line, " "); ok {
+			got[host] = strings.TrimSpace(state)
+		}
+	}
+	for host, w := range want {
+		if got[host] != w {
+			t.Errorf("%s: GATE = %q, want %q\n%s", host, got[host], w, out.String())
+		}
+	}
+}
+
+// -signin covers the whole app: with -password or -host it is refused, and
+// before any console is asked (this shell has none).
+func TestSigninGateSigninAndPasswordExclusive(t *testing.T) {
+	const want = "-signin covers the whole app, so it cannot be used with -password or -host"
+	for _, args := range [][]string{
+		{"gate", "set", "-app", "shop", "-signin", "-password", "correct horse"},
+		{"gate", "set", "-app", "shop", "-signin", "-host", "a.example.com"},
+		{"gate", "clear", "-app", "shop", "-signin", "-host", "a.example.com"},
+		{"gate", "set", "-app", "shop", "-signin", "-host", ""},
+		{"gate", "set", "-app", "shop", "-signin", "-host", "  "},
+		{"gate", "clear", "-app", "shop", "-signin", "-host", ""},
+		{"gate", "clear", "-app", "shop", "-signin", "-host", "  "},
+	} {
+		out, err := runCarlosCLI(t, args...)
+		if err == nil || !strings.Contains(out, want) {
+			t.Errorf("%v: err=%v out=%s", args, err, out)
+		}
+	}
+}
+
+// A word left over after the flags is refused before any session or app is
+// resolved, on every gate verb: `gate clear -signin staging` must not clear
+// the configured default app instead of staging.
+func TestSigninGateRefusesPositionalArguments(t *testing.T) {
+	const want = `unexpected argument "staging"`
+	for _, args := range [][]string{
+		{"gate", "set", "-signin", "staging"},
+		{"gate", "clear", "-signin", "staging"},
+		{"gate", "set", "-app", "shop", "-password", "correct horse", "staging"},
+		{"gate", "clear", "-app", "shop", "staging"},
+		{"gate", "list", "staging"},
+	} {
+		out, err := runCarlosCLI(t, args...)
+		if err == nil || !strings.Contains(out, want) {
+			t.Errorf("%v: err=%v out=%s", args, err, out)
+		}
+	}
+}
+
+// Success is reported only for a well-formed answer: the state asked for
+// and pending present. Anything else fails with a fixed reason.
+func TestSigninGateMalformedAnswerFails(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		on         bool
+	}{
+		{"set empty object", `{}`, true},
+		{"set null", `null`, true},
+		{"set no pending", `{"state":"on"}`, true},
+		{"set wrong state", `{"state":"off","pending":false}`, true},
+		{"set pending null", `{"state":"on","pending":null}`, true},
+		{"set not json", `ok`, true},
+		{"clear empty object", `{}`, false},
+		{"clear wrong state", `{"state":"on","pending":false}`, false},
+		{"clear no pending", `{"state":"off"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, _ := signinGateConsole(t, http.StatusOK, tc.body, "")
+			var out bytes.Buffer
+			err := gateSigninApply(newTestSession(ts.URL), apiAcct{Seg: "bah"}, "shop", tc.on, &out)
+			if err == nil {
+				t.Fatalf("%s was reported as success: %q", tc.body, out.String())
+			}
+			want := "sign-in gate not set on shop: unexpected response (status 200)"
+			if !tc.on {
+				want = "sign-in gate not cleared on shop: unexpected response (status 200)"
+			}
+			if got := strings.TrimSpace(out.String()); got != want {
+				t.Errorf("output = %q, want %q", got, want)
+			}
+		})
+	}
+}

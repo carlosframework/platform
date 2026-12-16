@@ -28,6 +28,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
+	"github.com/carlosframework/platform/internal/signin"
 	"time"
 )
 
@@ -1770,4 +1771,45 @@ func controlLiteralKeys(t *testing.T) []string {
 		t.Fatal(err)
 	}
 	return keys
+}
+
+// TestSigninDoorRefusesListToFleet pins spec §6.1 "Fleets cannot read it":
+// the account's own fleet can neither read, write, delete nor list a
+// sign-in revocation list, over the door's wire too.
+func TestSigninDoorRefusesListToFleet(t *testing.T) {
+	keys := []string{
+		signin.ListPrefix + testSqid + ".json",
+		signin.ListKey(sgAcct),
+		signin.ListPrefix + "zz99.json",
+	}
+	if signin.ListKey(sgAcct) == "" {
+		t.Fatal("precondition: no list key for a valid account")
+	}
+	for _, key := range keys {
+		for _, op := range []aclOp{opRead, opWrite, opDelete} {
+			if aclAllows(key, op) {
+				t.Errorf("%s allowed for %q", op, key)
+			}
+		}
+	}
+	for _, prefix := range []string{"control/signin", "control/signin/", signin.ListPrefix, signin.ListPrefix + testSqid} {
+		if _, ok := aclListScope(testSqid, testFleet, prefix); ok {
+			t.Errorf("listing allowed for %q", prefix)
+		}
+		if aclDir(testSqid, testFleet, prefix) {
+			t.Errorf("directory visible: %q", prefix)
+		}
+	}
+	d, store := newTestDoor(t)
+	key := signin.ListPrefix + testSqid + ".json"
+	seedObject(t, store, key, `{"payload":"x","sig":"y"}`)
+	if w := doorDo(d, "GET", "/store/o/"+key, "", nil); w.Code != http.StatusNotFound {
+		t.Fatalf("GET the account's own list through the door = %d, want 404", w.Code)
+	}
+	if w := doorDo(d, "PUT", "/store/o/"+key, `{}`, nil); w.Code != http.StatusNotFound {
+		t.Errorf("PUT the list = %d, want 404", w.Code)
+	}
+	if w := doorDo(d, "GET", "/store/list?prefix="+signin.ListPrefix, "", nil); w.Code != http.StatusNotFound {
+		t.Errorf("list the lists = %d, want 404", w.Code)
+	}
 }

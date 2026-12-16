@@ -1107,7 +1107,7 @@ func cpDetachFixture(t *testing.T, label, host string) (*consoleFixture, string)
 	if err != nil || acct == nil {
 		t.Fatalf("fixture account %s: %v", fx.sqid, err)
 	}
-	if _, ref := fx.srv.attachDomain(context.Background(), acct, "kass", host, "", "", "paul@keymail.dev"); ref != nil {
+	if _, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "kass", host, "", "", "paul@keymail.dev"); ref != nil {
 		t.Fatalf("attach setup: refused %+v", ref)
 	}
 	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", true); err != nil {

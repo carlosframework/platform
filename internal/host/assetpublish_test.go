@@ -585,7 +585,7 @@ func TestPublishesNothingUnderAnExclusion(t *testing.T) {
 			}
 		}},
 		{"gated", func(w *assetWorld) {
-			if err := w.reg.SetGate("shop.example.com", "$2a$10$abcdefghijklmnopqrstuv"); err != nil {
+			if err := w.reg.SetGate("shop.example.com", "$2a$10$abcdefghijklmnopqrstuv", ""); err != nil {
 				w.t.Fatal(err)
 			}
 		}},
@@ -770,7 +770,7 @@ func TestAliasPublishesItsPrimarysBlock(t *testing.T) {
 		}
 	}
 	// The primary gated: its aliases stop with it.
-	if err := w.reg.SetGate("shop.example.com", "$2a$10$abcdefghijklmnopqrstuv"); err != nil {
+	if err := w.reg.SetGate("shop.example.com", "$2a$10$abcdefghijklmnopqrstuv", ""); err != nil {
 		t.Fatal(err)
 	}
 	hosts = w.hosts()

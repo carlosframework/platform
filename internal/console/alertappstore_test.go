@@ -392,7 +392,7 @@ func TestForgetAppDeletesAlertAppRulesDemoClaimAbort(t *testing.T) {
 	s, op, _ := claimTransferFixture(t)
 	putAppRuleRow(t, s.store, "fleet", op.Target.Sqid, op.Target.App, "copy_unhealthy")
 	putAppRuleRow(t, s.store, "fleet", op.Target.Sqid, "kept", "copy_unhealthy")
-	if err := s.finishDemoClaimAbort(t.Context(), op); err != nil {
+	if err := s.finishDemoClaimAbort(t.Context(), testSigninHold(s), op); err != nil {
 		t.Fatal(err)
 	}
 	if l, _ := s.store.AppLife(op.Target.AccountID, op.Target.App); l != nil {

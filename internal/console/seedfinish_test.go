@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,7 +180,7 @@ func TestFinishSeedTearsDownAndFreesTheHost(t *testing.T) {
 	sourceReplica := replicaKeys(t, f, fromSource)
 	f.rollBack(t, fromHost, id)
 
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.canaryStore(t); got != nil {
@@ -203,7 +204,7 @@ func TestFinishSeedTearsDownAndFreesTheHost(t *testing.T) {
 	f.requireRecordGone(t, fromHost)
 
 	// Idempotent: a second finish (the sweep after an inline one) is done.
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatalf("a second finish: %v", err)
 	}
 	again := f.copy(t, fromBody)
@@ -226,7 +227,7 @@ func TestFinishSeedResumesAfterAFailedTeardown(t *testing.T) {
 	f.rollBack(t, fromHost, id)
 	f.fake.FailNext["DeleteBucket"] = errors.New("the backend is down")
 
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 		t.Fatal("a failed teardown answered nil")
 	}
 	if got, err := f.record(t, fromHost); err != nil || got.Seed == nil || got.Seed.State != seeds.StateRolledBack {
@@ -235,7 +236,7 @@ func TestFinishSeedResumesAfterAFailedTeardown(t *testing.T) {
 	if f.canaryStore(t) == nil {
 		t.Fatal("the store record went before its estate")
 	}
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatalf("the resumed finish: %v", err)
 	}
 	if got := f.canaryStore(t); got != nil {
@@ -258,7 +259,7 @@ func TestFinishSeedLeavesAStoreItDidNotMake(t *testing.T) {
 			f.markedStore(t, seed)
 			key := objstore.KeyIn("bab", fromApp, "canary")
 			before := f.rawKey(t, f.fx.rel, key)
-			if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+			if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 				t.Fatal(err)
 			}
 			if after := f.rawKey(t, f.fx.rel, key); after != before {
@@ -297,7 +298,7 @@ func TestFinishSeedLeavesARecordItDoesNotOwn(t *testing.T) {
 			recKey := provision.RecordKey("bab", fromApp, fromHost)
 			storeKey := objstore.KeyIn("bab", fromApp, "canary")
 			recBefore, storeBefore := f.rawKey(t, f.fx.rel, recKey), f.rawKey(t, f.fx.rel, storeKey)
-			if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+			if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 				t.Fatal(err)
 			}
 			if after := f.rawKey(t, f.fx.rel, recKey); after != recBefore {
@@ -324,7 +325,9 @@ func TestFinishSeedReReadsTheStoreUnderItsLock(t *testing.T) {
 	f.markedStore(t, id)
 	unlock := f.fx.srv.storeWalks.lock("bab", fromApp, "canary")
 	done := make(chan error, 1)
-	go func() { done <- f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id) }()
+	go func() {
+		done <- f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id)
+	}()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		f.fx.srv.storeWalks.mu.Lock()
@@ -376,7 +379,7 @@ func TestFinishSeedSparesAStoreAnotherInstanceUses(t *testing.T) {
 	f.markedStore(t, id)
 	key := objstore.KeyIn("bab", fromApp, "canary")
 	before := f.rawKey(t, f.fx.rel, key)
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if after := f.rawKey(t, f.fx.rel, key); after != before {
@@ -398,7 +401,7 @@ func TestFinishSeedSparesAStoreWhenARecordIsUnreadable(t *testing.T) {
 	f.markedStore(t, id)
 	key := objstore.KeyIn("bab", fromApp, "canary")
 	before := f.rawKey(t, f.fx.rel, key)
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if after := f.rawKey(t, f.fx.rel, key); after != before {
@@ -433,7 +436,7 @@ func TestFinishSeedRetriesWhenTheRecordsCannotBeListed(t *testing.T) {
 	f.markedStore(t, id)
 	rel := f.fx.srv.cfg.Releases
 	f.fx.srv.cfg.Releases = failingRecordList{Store: rel, prefix: provision.RecordsPrefix("bab", fromApp)}
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 		t.Fatal("a failed listing answered nil")
 	}
 	if f.canaryStore(t) == nil {
@@ -452,7 +455,7 @@ func TestFinishSeedNeedsAStorageBackend(t *testing.T) {
 	f.seedRecord(t, fromHost, "canary", id, seeds.KindImport, seeds.StateRolledBack)
 	f.markedStore(t, id)
 	f.fx.srv.cfg.StoreProvisioner = nil
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 		t.Fatal("no backend answered nil")
 	}
 	if _, err := f.record(t, fromHost); err != nil {
@@ -472,7 +475,7 @@ func TestFinishSeedLeavesAnImportsReplica(t *testing.T) {
 	}
 	dbdoortest.Replicate(t, filepath.Join(f.root, "instances", fromHost), 2)
 	before := replicaKeys(t, f, fromHost)
-	if err := f.fx.srv.finishSeed(ctx, "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(ctx, testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := f.data.Get(ctx, seeds.SnapshotKey(fromHost, id)); !errors.Is(err, os.ErrNotExist) {
@@ -497,7 +500,7 @@ func TestFinishSeedChecksTheSeedBeforeAnyKey(t *testing.T) {
 	// finish would match it and delete the sentinel.
 	f.seedRecord(t, fromHost, "canary", "sd_bad", seeds.KindImport, seeds.StateRolledBack)
 	for _, c := range []struct{ host, id string }{{fromHost, "sd_bad"}, {"../shop", newSeedID(t)}} {
-		if err := f.fx.srv.finishSeed(ctx, "bab", fromApp, c.host, c.id); !errors.Is(err, seeds.ErrBadID) && !errors.Is(err, seeds.ErrBadHost) {
+		if err := f.fx.srv.finishSeed(ctx, testSigninHold(f.fx.srv), "bab", fromApp, c.host, c.id); !errors.Is(err, seeds.ErrBadID) && !errors.Is(err, seeds.ErrBadHost) {
 			t.Fatalf("finishSeed(%q, %q) = %v; want a seeds.Check error", c.host, c.id, err)
 		}
 	}
@@ -509,7 +512,7 @@ func TestFinishSeedChecksTheSeedBeforeAnyKey(t *testing.T) {
 // No record: nothing to finish, and no error.
 func TestFinishSeedWithNoRecord(t *testing.T) {
 	f := finishFixture(t)
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, newSeedID(t)); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, newSeedID(t)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -545,7 +548,7 @@ func TestFinishSeedWaitsForTheHostsLease(t *testing.T) {
 			if c.expiresIn != nil {
 				f.putLease(t, fromHost, time.Now().Add(*c.expiresIn))
 			}
-			err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id)
+			err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id)
 			if !c.blocked {
 				if err != nil {
 					t.Fatal(err)
@@ -635,7 +638,7 @@ func TestFinishSeedNeverDeletesANewInstancesReplica(t *testing.T) {
 			id, keys := f.rolledBackFrom(t, fromHost)
 			d := wrap(f)
 			f.fx.srv.cfg.SeedData = d
-			if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+			if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 				t.Fatal("a re-created host answered nil")
 			}
 			if !d.done {
@@ -650,7 +653,7 @@ func TestFinishSeedNeverDeletesANewInstancesReplica(t *testing.T) {
 			// The sweep's next finish of the old seed leaves the new
 			// instance alone and is done.
 			f.fx.srv.cfg.SeedData = f.data
-			if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+			if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 				t.Fatal(err)
 			}
 			if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
@@ -679,14 +682,14 @@ func TestFinishSeedStopsWhenTheRecordChangesMidReplica(t *testing.T) {
 				t.Error(err)
 			}
 		}}
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 		t.Fatal("a record changed mid-replica answered nil")
 	}
 	if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
 		t.Fatalf("replica after the record changed:\n before %v\n after  %v", keys, got)
 	}
 	f.fx.srv.cfg.SeedData = f.data
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := replicaKeys(t, f, fromHost); len(got) != 0 {
@@ -707,7 +710,7 @@ func TestFinishSeedStopsWhenAnotherFinishDeletedTheRecord(t *testing.T) {
 				t.Error(err)
 			}
 		}}
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
@@ -721,7 +724,7 @@ func TestFinishSeedReplicaPrefixStopsAtTheHost(t *testing.T) {
 	f := finishFixture(t)
 	id, _ := f.rolledBackFrom(t, fromHost)
 	sibling := f.putReplicaKeys(t, fromHost+".au", 2)
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := replicaKeys(t, f, fromHost); len(got) != 0 {
@@ -744,7 +747,7 @@ func TestFinishSeedLeavesAReplicaOutsideItsBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := f.putReplicaKeys(t, fromHost, 2)
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
@@ -766,7 +769,7 @@ func TestFinishSeedRefusesATruncatedListing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 		t.Fatal("a truncated listing answered nil")
 	}
 	if f.canaryStore(t) == nil {
@@ -807,7 +810,7 @@ func TestFinishSeedRetriesALostRecordDelete(t *testing.T) {
 	f.seedRecord(t, fromHost, "canary", id, seeds.KindImport, seeds.StateRolledBack)
 	rel := &touchOnDelete{Store: f.fx.rel, key: provision.RecordKey("bab", fromApp, fromHost)}
 	f.fx.srv.cfg.Releases = rel
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if !rel.touched {
@@ -824,7 +827,7 @@ func TestFinishSeedNeedsADataBucketBeforeTheTeardown(t *testing.T) {
 	f.seedRecord(t, fromHost, "canary", id, seeds.KindImport, seeds.StateRolledBack)
 	f.markedStore(t, id)
 	f.fx.srv.cfg.SeedData = nil
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 		t.Fatal("no data bucket answered nil")
 	}
 	if f.canaryStore(t) == nil {
@@ -842,7 +845,7 @@ func TestFinishSeedRefusesAClaimConsole(t *testing.T) {
 	f.seedRecord(t, fromHost, "canary", id, seeds.KindImport, seeds.StateRolledBack)
 	f.markedStore(t, id)
 	f.fx.srv.cfg.HostClaim = true
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err == nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
 		t.Fatal("a claim console answered nil")
 	}
 	if f.canaryStore(t) == nil {
@@ -850,5 +853,38 @@ func TestFinishSeedRefusesAClaimConsole(t *testing.T) {
 	}
 	if _, err := f.record(t, fromHost); err != nil {
 		t.Fatalf("a claim console deleted the record: %v", err)
+	}
+}
+
+// TestFinishSeedAsksTheHistoryOnce: with lifetimes off and the hostname
+// history's start-up check still running, a finished seed's record is put to
+// that check once, by the guarded delete. Asked twice, a failed second read
+// would keep a record whose snapshot is already gone.
+func TestFinishSeedAsksTheHistoryOnce(t *testing.T) {
+	f := finishFixture(t)
+	rec := f.copy(t, fromBody)
+	requireReady(t, rec)
+	f.rollBack(t, fromHost, rec.Seed.ID)
+	if _, err := provision.MarkHostUsed(context.Background(), f.fx.rel, provision.HostUse{Host: fromHost, Source: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	forceHostsState(t, f.fx.srv, provision.HostsState{Mode: provision.HostsModeActive})
+	checkHeld(t, f.fx.srv)
+	var marks atomic.Int64
+	st := &slowSigninStore{Store: f.fx.srv.cfg.Releases}
+	count := func(_ context.Context, key string) error {
+		if key == provision.HostsUsedKey(fromHost) {
+			marks.Add(1)
+		}
+		return nil
+	}
+	st.slow.Store(&count)
+	f.fx.srv.cfg.Releases = st
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, rec.Seed.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.requireRecordGone(t, fromHost)
+	if n := marks.Load(); n != 1 {
+		t.Fatalf("the hostname's mark was read %d times, want once", n)
 	}
 }

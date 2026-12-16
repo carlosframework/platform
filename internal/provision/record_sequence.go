@@ -122,6 +122,12 @@ type preparedRecord struct {
 // Put stores): this guard is every writer's. A body whose kind differs from
 // before's is refused with ErrKindChange, except a create or a tombstone
 // (checkKindUnchanged). A before of {} is a create and takes no etag.
+// The sign-in rule (signinFixed) refuses a write that breaks a sign-in
+// record's shape, a create or tombstone involving signin, and any change to
+// signin, or to Gate under it, outside WithSigninConverge: ErrSigninProtected.
+// gate_since and gate_index_gen are the primitive's (gateEvidence): a
+// writer's values are ignored, and only WithGateReset and WithGateSince
+// move them on an unchanged gate.
 func WriteRecord(ctx context.Context, s release.Store, key string, before, body []byte, etag string) (string, uint64, error) {
 	if !IsRecordKey(key) {
 		return "", 0, ErrRecordSequence
@@ -140,6 +146,9 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 	if err != nil {
 		return "", 0, err
 	}
+	if err := signinFixed(ctx, before, body); err != nil {
+		return "", 0, err
+	}
 	if err := replicaFieldsFixed(ctx, before, body); err != nil {
 		return "", 0, err
 	}
@@ -147,6 +156,12 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 		return "", 0, err
 	}
 	if err := runtimeFixed(before, body); err != nil {
+		return "", 0, err
+	}
+	// The gate evidence is the primitive's, like record_seq: set on the
+	// prepared body before the exact comparison and the nested-call check,
+	// so a nested call handed the prepared bytes still matches.
+	if body, err = gateEvidence(ctx, before, body); err != nil {
 		return "", 0, err
 	}
 	exact := bytes.Equal(before, body)
@@ -176,6 +191,9 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 	}
 	if err := runtimeFixed(before, body); err != nil {
 		return "", 0, err // the bytes Put stores, after any sequencing, pass too
+	}
+	if err := signinFixed(ctx, before, body); err != nil {
+		return "", 0, err
 	}
 	// A record's kind is fixed at create (nearest-region never-reuse,
 	// hostsused.go): only a create ({} before) or a tombstone may differ.

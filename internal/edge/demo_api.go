@@ -157,6 +157,10 @@ func (e *Edge) serveDemoAPIAlias(w http.ResponseWriter, r *http.Request, host st
 	// Load exactly once: endpoint, identity, version and admission settings
 	// must all describe the same reload snapshot. Never use a wildcard/path.
 	up, local := e.table().hosts[console]
+	// The sign-in rule (signin.go) before either proxy below.
+	if e.signinDemoGuard(dw, r, up, local) {
+		return true
+	}
 	if local {
 		if !demoAPIConsoleEligible(console, up) || up.demoAPIProxy == nil {
 			demoAPIUnavailable(dw)

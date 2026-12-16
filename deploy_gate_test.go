@@ -105,9 +105,9 @@ func TestWatchVersionAppOwn401IsNotTheGate(t *testing.T) {
 func TestPassGatedTargets(t *testing.T) {
 	targets := []watchTarget{{Host: "open.test"}, {Host: "gated.test"}, {Host: "nopass.test"},
 		{Host: "cleared.test"}, {Host: "busy.test"}}
-	gated := map[string]bool{"gated.test": true, "nopass.test": true, "cleared.test": true, "busy.test": true}
+	gated := map[string]gateDoor{"gated.test": doorPassword, "nopass.test": doorPassword, "cleared.test": doorPassword, "busy.test": doorPassword}
 	var asked []string
-	pass := func(host string) (string, error) {
+	pass := func(_ context.Context, host string) (string, error) {
 		asked = append(asked, host)
 		switch host {
 		case "nopass.test":
@@ -199,9 +199,9 @@ func TestInstanceGatePassClassifiesAnswers(t *testing.T) {
 // hosts, once each; a pass, a refusal and a cleared gate are final, while a
 // failure is asked again no sooner than gatePassRetry.
 func TestGatePassesLazy(t *testing.T) {
-	gated := map[string]bool{"gated.test": true, "refused.test": true, "cleared.test": true, "busy.test": true}
+	gated := map[string]gateDoor{"gated.test": doorPassword, "refused.test": doorPassword, "cleared.test": doorPassword, "busy.test": doorPassword}
 	asked := map[string]int{}
-	g := newGatePasses(gated, func(host string) (string, error) {
+	g := newGatePasses(gated, func(_ context.Context, host string) (string, error) {
 		asked[host]++
 		switch host {
 		case "refused.test":
@@ -265,7 +265,7 @@ func TestCheckTargetNamesAMissingPass(t *testing.T) {
 // polls with an expired one.
 func TestGatePassesRefreshBeforeExpiry(t *testing.T) {
 	n := 0
-	g := newGatePasses(map[string]bool{"gated.test": true}, func(string) (string, error) {
+	g := newGatePasses(map[string]gateDoor{"gated.test": doorPassword}, func(context.Context, string) (string, error) {
 		n++
 		return "carlos_gate=v1." + string(rune('0'+n)), nil
 	})
@@ -289,7 +289,7 @@ func TestGatePassesRefreshBeforeExpiry(t *testing.T) {
 func TestRolloutWatchFallbackCarriesThePass(t *testing.T) {
 	const host, hash = "report.bab.test", "$2a$10$stand-in-hash"
 	srv := gatedEdge(t, host, hash, B)
-	g := newGatePasses(map[string]bool{host: true}, func(string) (string, error) { return passFor(host, hash), nil })
+	g := newGatePasses(map[string]gateDoor{host: doorPassword}, func(context.Context, string) (string, error) { return passFor(host, hash), nil })
 	rw := testWatch(&bytes.Buffer{},
 		func(time.Time) (watchList, error) {
 			return watchList{}, &listStatusError{status: http.StatusNotFound, err: errors.New("no list")}

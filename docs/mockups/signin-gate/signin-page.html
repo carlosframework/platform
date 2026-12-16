@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Sign-in required</title>
+<!--
+  Mockup of the edge's Sign-in page (spec §3.8), one page per variant below.
+  The CSS is internal/gate/login.html's, unchanged, plus:
+    - a.button, styled exactly as login.html's button, because the Sign in
+      control is a link to /.carlos/signin/start, not a form;
+    - html[data-theme="dark"], so the kit's dark flip works on this file too
+      (the real page follows prefers-color-scheme only, as login.html does);
+    - .mock-*: furniture that labels and separates the variants. Not built.
+  No product name, no logo. Hosts are neutral examples.
+-->
+<style>
+:root {
+  --bg: #ffffff; --ink: #1d2029; --muted: #64707f; --accent: #0f5e85;
+  --accent-soft: rgba(15, 94, 133, 0.09); --rule: #e7e9f0; --bad: #b3403a;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14151c; --ink: #eef0f6; --muted: #93a4ba; --accent: #5db8dd;
+    --accent-soft: rgba(93, 184, 221, 0.12); --rule: #2a2e38; --bad: #e07b76;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #14151c; --ink: #eef0f6; --muted: #93a4ba; --accent: #5db8dd;
+  --accent-soft: rgba(93, 184, 221, 0.12); --rule: #2a2e38; --bad: #e07b76;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 400 1rem/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { width: 100%; max-width: 22rem; }
+h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+p { color: var(--muted); margin-bottom: 1.25rem; }
+p code { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+a.button {
+  display: block; width: 100%; text-align: center; text-decoration: none;
+  font: inherit; font-weight: 600; color: var(--bg); background: var(--accent);
+  border: 0; border-radius: 0.4rem; padding: 0.6rem 0.9rem;
+}
+a.button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Mockup furniture only. In the build each variant is the whole page, and
+   body centres main exactly as login.html does. */
+.mock-page {
+  min-height: min(100vh, 34rem); display: flex; align-items: center; justify-content: center;
+  padding: 1.25rem; position: relative; border-top: 1px dashed var(--rule);
+}
+.mock-page:first-of-type { border-top: 0; }
+.mock-label {
+  position: absolute; top: 0.75rem; left: 1.25rem; right: 1.25rem;
+  font: 500 0.7rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted);
+}
+</style>
+</head>
+<body>
+
+<!-- 1. The Sign-in page: a sign-in target, no pass. 401. -->
+<section class="mock-page">
+  <p class="mock-label">1 · Sign-in page · 401 · shop.k3v9qzt.apps.example.com/orders</p>
+  <main>
+    <h1>Sign-in required</h1>
+    <p><code>shop.k3v9qzt.apps.example.com</code> is private. Members sign in to continue.</p>
+    <a class="button" href="/.carlos/signin/start?next=%2Forders">Sign in</a>
+  </main>
+</section>
+
+<!-- 2. Closed name: the namespace-derived alias. No button, no link; the
+     record host as plain text. 401. -->
+<section class="mock-page">
+  <p class="mock-label">2 · Closed name · 401 · shop.shop.apps.example.com</p>
+  <main>
+    <h1>Sign-in required</h1>
+    <p><code>shop.shop.apps.example.com</code> is private. To sign in, go to <code>shop.k3v9qzt.apps.example.com</code>.</p>
+  </main>
+</section>
+
+<!-- 2b. No link elsewhere: wherever §9's Direct rule withholds the link
+     and there is no record host to name. 401. -->
+<section class="mock-page">
+  <p class="mock-label">2b · No link (not the app’s own address) · 401</p>
+  <main>
+    <h1>Sign-in required</h1>
+    <p><code>shop.k3v9qzt.apps.example.com</code> is private. Sign-in isn’t offered at this address.</p>
+  </main>
+</section>
+
+<!-- 3. 503: the key leg on an edge without a mesh key. -->
+<section class="mock-page">
+  <p class="mock-label">3 · Sign-in unavailable · 503 · /.carlos/signin/key</p>
+  <main>
+    <h1>Sign-in required</h1>
+    <p>Sign-in isn’t available right now. Try again in a few minutes.</p>
+    <a class="button" href="/.carlos/signin/start?next=%2Forders">Try again</a>
+  </main>
+</section>
+
+<!-- 4. Plain 400: an unreadable sign-in cookie, on any route. No link. -->
+<section class="mock-page">
+  <p class="mock-label">4 · Unreadable sign-in cookie · 400</p>
+  <main>
+    <h1>This request can’t be read</h1>
+    <p>Your browser sent a sign-in cookie for this site that can’t be read. Clear this site’s cookies, then reload the page.</p>
+  </main>
+</section>
+
+</body>
+</html>

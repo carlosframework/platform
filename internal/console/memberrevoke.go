@@ -451,6 +451,7 @@ func scanStrings(rows *sql.Rows) ([]string, error) {
 // and each link's channel (syncLinkChannel, as unlink does). A failure here
 // is retried by the link sync loop: the queue row and revoke_synced stay.
 func (s *Server) afterMemberRemoved(r *http.Request, acct *Account, rev memberRevocation) {
+	s.wakeSigninDrain(acct.ID)
 	dctx, dcancel := context.WithTimeout(context.WithoutCancel(r.Context()), doorKeyPublishBudget)
 	if err := s.drainMemberRevocations(dctx, acct.ID); err != nil {
 		log.Printf("console: door keys after member removal: %v (the link sync loop retries)", err)

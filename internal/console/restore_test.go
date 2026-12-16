@@ -88,7 +88,7 @@ func TestRestoreThatStopsBeforeStepFiveHoldsItsSlot(t *testing.T) {
 	if err := fx.srv.temporaryCapCheck(OpsAccountID); err == nil {
 		t.Fatal("the half-restored app's slot was free for a new app to take")
 	}
-	if err := fx.srv.settleApp(context.Background(), OpsAccountID, fx.sqid, "tmp-a", now, always(true)); err != nil {
+	if err := fx.srv.settleApp(context.Background(), testSigninHold(fx.srv), OpsAccountID, fx.sqid, "tmp-a", now, always(true)); err != nil {
 		t.Fatal(err)
 	}
 	if l := lifeOf(t, fx, "tmp-a"); l.Trashed() || l.Restoring {

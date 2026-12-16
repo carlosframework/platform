@@ -319,10 +319,11 @@ func (p *assetPolicy) decide(ctx context.Context, in assetInputs, clocks assetCl
 	if !ok || r.Status != "ready" || r.IsSidecar() {
 		return edge.HostAssets{}, false
 	}
-	// The record's opt-out and generation, the password gate, and the import
-	// gate of the row the hostname resolves to (an alias resolves to its
-	// primary's row, and a hostname with path rows is refused below).
-	if r.AssetsOff || r.AssetGen == "" || r.Gate != "" || r.ImportGate != "" {
+	// The record's opt-out and generation, a gate of either kind
+	// (Route.Gated), and the import gate of the row the hostname resolves to
+	// (an alias resolves to its primary's row, and a hostname with path rows
+	// is refused below).
+	if r.AssetsOff || r.AssetGen == "" || r.Gated() || r.ImportGate != "" {
 		return edge.HostAssets{}, false
 	}
 	// A plan throttle in force on the row's account, or a lapse that turned

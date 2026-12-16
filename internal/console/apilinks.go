@@ -227,6 +227,13 @@ func (s *Server) handleLinkPublish(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, copyLinkPublishInvalidName)
 		return
 	}
+	// The sign-in shape lock, shared, before the account lock: a linked
+	// publication never lands on a protected app's name (spec §4).
+	_, unhold, ok := s.signinDoorJSON(w, r, acct, name)
+	if !ok {
+		return
+	}
+	defer unhold()
 	if s.apexHost(acct.Sqid, name) == "" {
 		jsonError(w, http.StatusServiceUnavailable, copyLinkNoAppsDomain)
 		return

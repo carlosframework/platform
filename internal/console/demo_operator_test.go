@@ -26,7 +26,7 @@ func TestDemoTakedownBeforeExpiry(t *testing.T) {
 	life, _ := s.store.AppLife(d.AccountID, d.App)
 	now := time.Now()
 	unlock := s.lockApp(d.AccountSqid, d.App)
-	err := s.retireDemoLocked(t.Context(), d, now, "operator")
+	err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, now, "operator")
 	unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +40,7 @@ func TestDemoTakedownBeforeExpiry(t *testing.T) {
 		t.Fatalf("receipt %+v %v", receipt, err)
 	}
 	unlock = s.lockApp(d.AccountSqid, d.App)
-	err = s.retireDemoLocked(t.Context(), d, now.Add(time.Second), "operator")
+	err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, now.Add(time.Second), "operator")
 	unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestDemoTakedownBeforeExpiry(t *testing.T) {
 	if err != nil || !bytes.Equal(retry.Wire, r.Wire) {
 		t.Fatal("retiring retry replaced signed receipt")
 	}
-	if err = s.publishDemo(t.Context(), d, j, out); err == nil {
+	if err = s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 		t.Fatal("publication after fence")
 	}
 	s.expireDemos(t.Context(), now.Add(time.Second), true)
@@ -120,7 +120,7 @@ func TestDemoKillFence(t *testing.T) {
 		t.Fatal("idempotent off moved fence")
 	}
 	unlock := s.lockApp(d.AccountSqid, d.App)
-	err = s.retireDemoLocked(t.Context(), d, now, "operator")
+	err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, now, "operator")
 	unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -323,7 +323,7 @@ func TestDemoTakedownRacesPublication(t *testing.T) {
 	store := &demoPausePublicationStore{Store: s.cfg.Releases, entered: make(chan struct{}), resume: make(chan struct{})}
 	s.cfg.Releases = store
 	published := make(chan error, 1)
-	go func() { published <- s.publishDemo(t.Context(), d, j, out) }()
+	go func() { published <- s.publishDemo(t.Context(), testSigninHold(s), d, j, out) }()
 	select {
 	case <-store.entered:
 	case <-time.After(5 * time.Second):
@@ -333,7 +333,7 @@ func TestDemoTakedownRacesPublication(t *testing.T) {
 	retired := make(chan error, 1)
 	go func() {
 		defer s.lockApp(d.AccountSqid, d.App)()
-		retired <- s.retireDemoLocked(t.Context(), d, time.Now(), "operator")
+		retired <- s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator")
 	}()
 	select {
 	case <-retired:
@@ -352,7 +352,7 @@ func TestDemoTakedownRacesPublication(t *testing.T) {
 	if err != nil || current.State != "retiring" || current.Generation != d.Generation+1 {
 		t.Fatalf("fence %+v %v", current, err)
 	}
-	if err = s.publishDemo(t.Context(), d, j, out); err == nil {
+	if err = s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 		t.Fatal("late publication escaped retirement")
 	}
 }
@@ -368,7 +368,7 @@ func TestDemoTakedownFenceFailures(t *testing.T) {
 				s.cfg.Releases.(*demoCountingStore).fail.Store(true)
 			}
 			unlock := s.lockApp(d.AccountSqid, d.App)
-			err := s.retireDemoLocked(t.Context(), d, time.Now(), "operator")
+			err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator")
 			unlock()
 			if err == nil {
 				t.Fatal("injected failure absent")
@@ -437,7 +437,7 @@ func TestDemoOperatorUnprotectedStopPending(t *testing.T) {
 				}
 				if retiring {
 					unlock := s.lockApp(d.AccountSqid, d.App)
-					err := s.retireDemoLocked(t.Context(), d, time.Now(), "operator")
+					err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator")
 					unlock()
 					if err != nil {
 						t.Fatal(err)
@@ -507,7 +507,7 @@ func TestDemoOperatorProtectedStopEvidence(t *testing.T) {
 			}
 			// Purge acknowledgement remains sufficient even for a legacy worker.
 			unlock := s.lockApp(d.AccountSqid, d.App)
-			err = s.retireDemoLocked(t.Context(), d, time.Now(), "operator")
+			err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator")
 			unlock()
 			if err != nil {
 				t.Fatal(err)

@@ -38,8 +38,10 @@ var policyWriterSites = map[string][]string{
 	// and the re-sign pass's repair (processsizeresign.go) sign a revision
 	// and publish it through apipolicy.go's writers.
 	"apppolicy.Sign": {"internal/console/apipolicy.go", "internal/console/apiprocesssize.go", "internal/console/processsizeresign.go"},
-	// The create-time clear (Task 11).
-	"apppolicy.Delete": {"internal/console/server.go"},
+	// The create-time clear (Task 11): clearAppPolicy. It moved unchanged
+	// from server.go to claim_app_enroll.go, next to its only caller, in
+	// the signin-gate merge of main b46ec4634 (server.go's line record).
+	"apppolicy.Delete": {"internal/console/claim_app_enroll.go"},
 	// The purge, the box's store door and the mutation classifier.
 	releasePolicyKey: {"internal/release/trash.go", "internal/edge/storedoor.go", "internal/hostops/mutation_classifier.go"},
 }
@@ -123,7 +125,7 @@ func read() string { return ap.Key("bab", "shop") }
 import . "` + releaseImport + `"
 `,
 		// The permitted callers.
-		"internal/console/server.go": `package console
+		"internal/console/claim_app_enroll.go": `package console
 import "` + apppolicyImport + `"
 func create() { apppolicy.Delete(); _ = apppolicy.Key("bab", "shop") }
 `,

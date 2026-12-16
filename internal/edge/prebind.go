@@ -141,6 +141,7 @@ func (c *preBindClock) boundLine() string {
 // served, on a goroutine of its own; at once if they already are. Work
 // that must not start before the edge serves (the agent's disk caches)
 // waits here rather than in the ready hook, which runs before the bind.
+// An edge served by the caller's own HTTP server runs it on MarkServing.
 func (e *Edge) OnServing(fn func()) {
 	e.servingMu.Lock()
 	if !e.serving {
@@ -159,7 +160,17 @@ func (e *Edge) Serving() bool {
 	return e.serving
 }
 
-// servingStarted runs every OnServing func, once the listeners serve.
+// MarkServing says this edge is being served. A caller that serves the edge
+// (an http.Handler) from its own HTTP server calls it once that server's
+// listener is bound: every background pass registered with OnServing waits
+// for it, EnableStatic's among them (the static cache's sweep and release
+// follow, and the sign-in revocation mirror, without which a sign-in target
+// admits nobody). The carlos commands mark their own edge, after taking the
+// public listeners. Calling it again does nothing.
+func (e *Edge) MarkServing() { e.servingStarted() }
+
+// servingStarted runs every OnServing func, once the listeners serve. A
+// second call finds none.
 func (e *Edge) servingStarted() {
 	e.servingMu.Lock()
 	fns := e.onServing

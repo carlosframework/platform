@@ -57,7 +57,7 @@ func TestFinishSeedSparesAStoreBoundAfterItsFirstLook(t *testing.T) {
 	}
 	t.Cleanup(func() { finishSeedCheckedHook = nil })
 
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fromHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if !bound {

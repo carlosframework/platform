@@ -104,7 +104,7 @@ func TestDemoPublishRechecksLifetime(t *testing.T) {
 			case "path":
 				out.BinaryPath = "/not-a-console-spool"
 			}
-			if err := s.publishDemo(t.Context(), d, j, out); err == nil {
+			if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 				t.Fatal("fenced publication accepted")
 			}
 			if _, _, err := s.cfg.Releases.Get(t.Context(), release.ChannelKey(j.Account, j.App, "edge")); !errors.Is(err, os.ErrNotExist) {
@@ -117,7 +117,7 @@ func TestDemoPublishRechecksLifetime(t *testing.T) {
 func TestDemoUsesRealReleasePath(t *testing.T) {
 	s, d, j, out := demoPublishFixture(t)
 	for range 2 {
-		if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+		if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -170,7 +170,7 @@ func TestDemoFleetOnly(t *testing.T) {
 			case "flat":
 				s.demoJobs.peers["box"].ready.Capability = ""
 			}
-			if err := s.publishDemo(t.Context(), d, j, out); err == nil {
+			if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 				t.Fatal("ineligible placement published")
 			}
 		})
@@ -227,14 +227,14 @@ func TestDemoPublishRestartWaitsForWorker(t *testing.T) {
 		t.Fatalf("restart lost durable publication: state=%s err=%v", row.State, err)
 	}
 	s.demoJobs.peers = peers
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestDemoPublishCrashReplay(t *testing.T) {
 	s, d, j, out := demoPublishFixture(t)
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	first, _, err := s.cfg.Releases.Get(t.Context(), release.ChannelKey(j.Account, j.App, "edge"))
@@ -246,7 +246,7 @@ func TestDemoPublishCrashReplay(t *testing.T) {
 		if _, err := s.store.db.Exec(`UPDATE demo_jobs SET publish_stage=? WHERE id=?`, stage, j.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+		if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 			t.Fatalf("%s: %v", stage, err)
 		}
 		got, _, err := s.cfg.Releases.Get(t.Context(), release.ChannelKey(j.Account, j.App, "edge"))
@@ -258,14 +258,14 @@ func TestDemoPublishCrashReplay(t *testing.T) {
 
 func TestDemoPublishStartingDeadlineSurvivesReplay(t *testing.T) {
 	s, d, j, out := demoPublishFixture(t)
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	until := time.Now().Add(-time.Second).UnixNano()
 	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET publish_stage='promoted',starting_until=? WHERE id=?`, until, j.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.publishDemo(t.Context(), d, j, out); err == nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 		t.Fatal("replay extended starting deadline")
 	}
 	var got int64
@@ -276,7 +276,7 @@ func TestDemoPublishStartingDeadlineSurvivesReplay(t *testing.T) {
 
 func TestDemoPublishLeaseRecheckedAfterShip(t *testing.T) {
 	s, d, j, out := demoPublishFixture(t)
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET publish_stage='shipped' WHERE id=?`, j.ID); err != nil {
@@ -284,7 +284,7 @@ func TestDemoPublishLeaseRecheckedAfterShip(t *testing.T) {
 	}
 	s.cfg.Bucket = "configured-bucket"
 	s.cfg.PolicyLease = nil
-	if err := s.publishDemo(t.Context(), d, j, out); err == nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 		t.Fatal("promotion boundary accepted without writer lease")
 	}
 }
@@ -354,7 +354,7 @@ func TestDemoPublishBoundaryLifetimeFences(t *testing.T) {
 					}
 				}
 			}}
-			if err := s.publishDemo(t.Context(), d, j, out); err == nil {
+			if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 				t.Fatal("expired publication continued")
 			}
 			if !fired {
@@ -374,7 +374,7 @@ func TestDemoPublishBoundaryLifetimeFences(t *testing.T) {
 
 func TestDemoPublishTimeoutReleasesSlot(t *testing.T) {
 	s, d, j, out := demoPublishFixture(t)
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET starting_until=? WHERE id=?`, time.Now().Add(-time.Second).UnixNano(), j.ID); err != nil {
@@ -406,7 +406,7 @@ func TestDemoPublishPlacementValidationBeforePromotion(t *testing.T) {
 	if err := provision.PutManifest(t.Context(), s.cfg.Releases, j.Account, j.App, provision.Manifest{Schema: 1, App: j.App, Domain: "other.example.com", Channel: "edge"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.publishDemo(t.Context(), d, j, out); err == nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err == nil {
 		t.Fatal("conflicting placement accepted")
 	}
 	if _, _, err := s.cfg.Releases.Get(t.Context(), release.ChannelKey(j.Account, j.App, "edge")); !errors.Is(err, os.ErrNotExist) {
@@ -507,7 +507,7 @@ func TestDemoPublishAnnouncesThePolicyAfterItsAttempt(t *testing.T) {
 	var mu sync.Mutex
 	var ops []string
 	s.cfg.Releases = demoOrderStore{Store: s.cfg.Releases, mu: &mu, ops: &ops}
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	doc, _, err := release.ReadSerial(t.Context(), s.cfg.Releases)

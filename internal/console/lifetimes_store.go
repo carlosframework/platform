@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -128,9 +129,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 // terminal row never changes again, and an unknown or pending target is
 // refused; a missing row is an error too, so a recovery pass cannot believe
 // it settled something that is not there.
+//
+// A retirement row also records when it settled (settled_at, the lifetimes
+// clock), in the same UPDATE: the sign-in gate's evidence that no second
+// record of the app was retired after its touch (spec §4.2).
 func (s *Store) setState(table, opID, state string) error {
 	if lifetimeKnownState(state) && state != lifetimePending {
-		res, err := s.db.Exec(`UPDATE `+table+` SET state = ? WHERE op_id = ? AND state = ?`, state, opID, lifetimePending)
+		set, args := `state = ?`, []any{state}
+		if table == "record_retirements" {
+			set, args = `state = ?, settled_at = ?`, append(args, lifetimesNow().Unix())
+		}
+		res, err := s.db.Exec(`UPDATE `+table+` SET `+set+` WHERE op_id = ? AND state = ?`, append(args, opID, lifetimePending)...)
 		if err != nil {
 			return err
 		}
@@ -146,6 +155,22 @@ func (s *Store) setState(table, opID, state string) error {
 		return err
 	}
 	return fmt.Errorf("console: %s op %q is %s and cannot move to %s", table, opID, cur, state)
+}
+
+// migrateRetirementSettled adds record_retirements.settled_at (sign-in gate
+// spec §4.2: 0 for a row still pending) and backfills every row already
+// settled without one with the migration's own time, an upper bound on when
+// it settled. Each start repeats the backfill, so a row an older binary
+// settled in between is covered too.
+func (s *Store) migrateRetirementSettled() error {
+	ctx := context.Background() // migrate takes no context to pass on
+	_, err := s.db.ExecContext(ctx, `ALTER TABLE record_retirements ADD COLUMN settled_at INTEGER NOT NULL DEFAULT 0;`)
+	if err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE record_retirements SET settled_at = ? WHERE state != ? AND settled_at = 0`,
+		lifetimesNow().Unix(), lifetimePending)
+	return err
 }
 
 func oneRow(res sql.Result, err error, table, opID string) error {

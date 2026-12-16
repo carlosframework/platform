@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,15 @@ const (
 	// CookieName is the browser cookie a passed gate sets; stripped from
 	// the request before it reaches the app.
 	CookieName = "carlos_gate"
+	// SigninCookieName is the sign-in gate's pass cookie (spec
+	// docs/superpowers/specs/2026-12-07-signin-gate-design.md §3.6), and
+	// SigninTxCookieName the key leg's transaction cookie (§3.4). Both are
+	// host-only __Host- cookies, verified only by a platform edge holding a
+	// sign-in target and stripped before any dispatch to tenant code
+	// (JudgeSigninCookies). Named here, not in internal/signin, because this
+	// package never imports that one (pre-flight ruling F9).
+	SigninCookieName   = "__Host-carlos_signin"
+	SigninTxCookieName = "__Host-carlos_signin_tx"
 	// LoginPath is the form's action on a gated host. Ordinary on every
 	// other host and for every other method.
 	LoginPath = "/.carlos/gate"
@@ -283,11 +293,17 @@ func clientKey(r *http.Request) string {
 // mattered for a real client — but an app that hand-parses exotic cookies
 // is looking at this function, not at a browser bug.
 func stripCookie(r *http.Request) {
+	stripNamed(r, CookieName)
+}
+
+// stripNamed rewrites r's Cookie header from r.Cookies() without the cookies
+// called one of names (stripCookie's rules).
+func stripNamed(r *http.Request, names ...string) {
 	cookies := r.Cookies()
 	r.Header.Del("Cookie")
 	parts := make([]string, 0, len(cookies))
 	for _, c := range cookies {
-		if c.Name != CookieName {
+		if !slices.Contains(names, c.Name) {
 			parts = append(parts, c.Name+"="+c.Value)
 		}
 	}
@@ -319,17 +335,88 @@ func StripCookie(r *http.Request) bool {
 	return !namesGateCookie(r.Header.Values("Cookie"))
 }
 
+// SigninCookies is what one request's Cookie header, as it came, holds of the
+// two sign-in cookies (SigninCookieName, SigninTxCookieName): JudgeSigninCookies
+// makes it once per request, and Strip acts on it without judging again.
+type SigninCookies struct {
+	named int // pairs of either name in the header text
+	read  int // of those, the ones net/http read
+}
+
+// signinScanned, when set (tests only), is called once per JudgeSigninCookies.
+var signinScanned func(*http.Request)
+
+// OnSigninCookieScan installs f, called with the request at each call of
+// JudgeSigninCookies; nil removes it. For tests: it is not safe to
+// call while requests are served.
+func OnSigninCookieScan(f func(*http.Request)) { signinScanned = f }
+
+// JudgeSigninCookies scans r's Cookie header once for the sign-in cookies,
+// for an edge handing the request to tenant code, local or remote (sign-in
+// gate spec §9): only a platform edge holding a sign-in target verifies them,
+// and no app may see them. It changes nothing. A request whose header names
+// neither costs that one scan and no more. A header that names one, say a
+// cookie left over from a gate since turned off, is parsed again: here, to
+// count the ones net/http read, and by Strip, to rebuild it.
+//
+// It is asked before any strip. Every strip rewrites the header from the
+// cookies net/http read, so an unread sign-in cookie would be gone,
+// unrefused, if it were judged after one.
+func JudgeSigninCookies(r *http.Request) SigninCookies {
+	if f := signinScanned; f != nil {
+		f(r)
+	}
+	c := SigninCookies{named: countNamed(r.Header.Values("Cookie"), SigninCookieName, SigninTxCookieName)}
+	if c.named == 0 {
+		return c
+	}
+	for _, ck := range r.Cookies() {
+		if ck.Name == SigninCookieName || ck.Name == SigninTxCookieName {
+			c.read++
+		}
+	}
+	return c
+}
+
+// Readable reports whether net/http read every sign-in cookie the header
+// names. When it did not, the caller refuses the request (400,
+// WriteUnreadableSigninCookie): nothing here can vouch that one is gone.
+func (c SigninCookies) Readable() bool { return c.named <= c.read }
+
+// Strip removes both sign-in cookies from r, the request c was judged on and
+// found Readable. A request that named neither is left exactly as it came.
+// carlos_gate is not touched: it follows its own rule (StripCookie, Admit).
+func (c SigninCookies) Strip(r *http.Request) {
+	if c.named > 0 {
+		stripNamed(r, SigninCookieName, SigninTxCookieName)
+	}
+}
+
 // namesGateCookie reports whether any pair in the Cookie header text is
 // named CookieName, by net/http's own trimming (spaces and tabs around the
 // pair and around the name).
 func namesGateCookie(vals []string) bool {
+	return namesCookie(vals, CookieName)
+}
+
+// namesCookie reports whether any pair in the Cookie header text is named
+// one of names (namesGateCookie's trimming).
+func namesCookie(vals []string, names ...string) bool {
+	return countNamed(vals, names...) > 0
+}
+
+// countNamed counts the pairs in the Cookie header text named one of names,
+// by net/http's own trimming (spaces and tabs around the pair and around
+// the name).
+func countNamed(vals []string, names ...string) int {
+	n := 0
 	for _, v := range vals {
 		for _, part := range strings.Split(v, ";") {
 			name, _, _ := strings.Cut(strings.Trim(part, " \t"), "=")
-			if strings.Trim(name, " \t") == CookieName {
-				return true
+			if slices.Contains(names, strings.Trim(name, " \t")) {
+				n++
 			}
 		}
 	}
-	return false
+	return n
 }

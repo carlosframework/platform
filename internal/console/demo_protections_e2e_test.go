@@ -592,7 +592,7 @@ func TestDemoProtectionsNoBucketTraffic(t *testing.T) {
 		t.Fatal("direct report/status/switch path added bucket calls")
 	}
 	t.Run("forwarded-report-shared-key-cache-exception", TestDemoReportForwardingUsesSharedKeyCache)
-	if err = s.retireDemoLocked(t.Context(), d, time.Now(), "operator"); err != nil {
+	if err = s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator"); err != nil {
 		t.Fatal(err)
 	}
 	if store.requests() <= before {

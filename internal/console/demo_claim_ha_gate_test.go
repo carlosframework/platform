@@ -70,7 +70,7 @@ func TestDemoClaimReservationBornHA(t *testing.T) {
 			s.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 				return lsfile.NewReplicaClient(filepath.Join(root, prefix)), nil
 			})
-			rec, err := s.createDemoClaimSeed(t.Context(), op)
+			rec, err := s.createDemoClaimSeed(t.Context(), testSigninHold(s), op)
 			if err != nil {
 				t.Fatal(err)
 			}

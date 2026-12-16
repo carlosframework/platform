@@ -208,6 +208,11 @@ func (s *Store) PurgeClaimAppRow(ctx context.Context, accountID int64, app, appI
 	if _, err = tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id=? AND app=?`, accountID, app); err != nil {
 		return err
 	}
+	// Its sign-in gate row, as forgetAppTx deletes it: a later app of the
+	// name must not inherit the gate or its gid (sign-in spec §5.2).
+	if _, err = tx.ExecContext(ctx, `DELETE FROM signin_gates WHERE account_id=? AND app=?`, accountID, app); err != nil {
+		return err
+	}
 	// The incarnation's lifetime ended: its interactive policy and live
 	// approvals go too (interactivepolicy.go).
 	if err = forgetDeadLifetimesTx(ctx, tx, time.Now()); err != nil {

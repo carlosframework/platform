@@ -136,6 +136,31 @@ already be attached to an app in this account, and a wildcard DNS record
 (<code>*</code>) must point here.</p>
 {{end}}
 
+{{with .Settings.Signin}}{{/* The words are the approved sign-in gate copy: settings.heading,
+chip.stopped, button.on, needs, button.off, off.owner_only; the rest come from signin_views.go. */}}
+<h2>Sign-in gate</h2>
+{{if .Unavailable}}<p class="small">{{.Unavailable}}</p>{{else}}
+<div class="chips"><span class="chip {{.ChipClass}}">{{.Chip}}</span>{{if .Stopped}}<span class="chip chip-stale">Sign-in stopped</span>{{end}}{{if .Host}}<code>{{.Host}}</code>{{end}}</div>
+{{if .Cause}}<p class="error">{{.Cause}}</p>{{end}}
+{{if .After}}<p class="small">{{.After}}</p>{{end}}
+{{if .Help}}<p class="small">{{.Help}}</p>{{end}}
+{{if .CanOn}}
+<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/signin-gate" class="settings-row">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="action" value="on">
+  <button type="submit" class="btn-sm" data-busy>Turn on</button>
+</form>
+<p class="small">Needs the app’s password gate on for 65 minutes first.</p>
+{{end}}
+{{if .CanOff}}{{if $.IsOwner}}
+<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/signin-gate" class="settings-row">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="action" value="off">
+  <button type="submit" class="btn-sm btn-secondary">Turn off</button>
+</form>
+{{else}}<p class="small">Only an account owner can turn it off.</p>{{end}}{{end}}
+{{end}}{{end}}
+
 <h2>Password gate</h2>
 <p class="small">One shared password in front of a hostname — for a static
 site or a prototype that should not be world-readable. Visitors see a plain
@@ -148,8 +173,9 @@ page asking for it and stay signed in for a week. It is set per instance.</p>
   {{range $i, $g := .Settings.Gates}}
   <tr>
     <td><code>{{$g.Host}}</code></td>
-    <td>{{if $g.Gated}}Password set{{else}}Open{{end}}</td>
+    <td>{{if $g.SignIn}}{{else if $g.Gated}}Password set{{else}}Open{{end}}</td>
     <td>
+      {{if and $.Settings.Signin $.Settings.Signin.Locked}}{{if not $.Settings.Signin.Unavailable}}<span class="small">Turn the sign-in gate off first.</span>{{end}}{{else}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/gate" class="settings-row">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="host" value="{{$g.Host}}">
@@ -166,7 +192,7 @@ page asking for it and stay signed in for a week. It is set per instance.</p>
         <input type="hidden" name="action" value="clear">
         <button type="submit" class="btn-sm btn-danger">Turn off</button>
       </form>
-      {{end}}
+      {{end}}{{end}}
     </td>
   </tr>
   {{end}}

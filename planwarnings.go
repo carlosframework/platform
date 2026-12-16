@@ -20,12 +20,17 @@ type planWarningTransport struct {
 }
 
 func (t *planWarningTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
-	req.Header.Set("X-Carlos-Plan-Warnings", "1")
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	// A quiet request (the sign-in watch door's) prints nothing but fixed
+	// reasons, so it makes no promise to print a warning and prints none.
+	if isQuietRequest(req.Context()) {
+		return base.RoundTrip(req)
+	}
+	req = req.Clone(req.Context())
+	req.Header.Set("X-Carlos-Plan-Warnings", "1")
 	resp, err := base.RoundTrip(req)
 	if err != nil {
 		return resp, err

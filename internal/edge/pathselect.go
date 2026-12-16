@@ -482,11 +482,12 @@ func isFleetForwardFront(t *routeTable, host string, front upstream) bool {
 // prefix (#1722, Paul 2026-12-06): a route served on this box itself (never
 // another forward row, a link or anything else that leaves over a reverse
 // channel, which would carry the hostname down another fleet's tunnel), and
-// one with no password gate. A gated target stays the fleet's, so the hub
-// never puts up a login form or issues a gate cookie for a fleet hostname:
-// every login on one goes down the tunnel whole, as before #1722.
+// one with no gate of either kind (Route.Gated: a password or a sign-in
+// gate). A gated target stays the fleet's, so the hub never puts up a login
+// form or issues a gate cookie or pass for a fleet hostname: every login on
+// one goes down the tunnel whole, as before #1722.
 func fleetFrontTarget(tu upstream) bool {
-	return !tu.viaTunnel && !tu.route.IsForward() && tu.route.Gate == ""
+	return !tu.viaTunnel && !tu.route.IsForward() && !tu.route.Gated()
 }
 
 // selectForUnservedFront is case 3: this box does not serve host exactly

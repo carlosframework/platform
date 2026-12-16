@@ -406,7 +406,7 @@ func TestDemoClaimSettlePendingTarget(t *testing.T) {
 	}
 	unlock := s.lockApp(a.Sqid, op.Target.App)
 	defer unlock()
-	if err := s.settleApp(t.Context(), a.ID, a.Sqid, op.Target.App, time.Now(), always(true)); err != nil {
+	if err := s.settleApp(t.Context(), testSigninHold(s), a.ID, a.Sqid, op.Target.App, time.Now(), always(true)); err != nil {
 		t.Fatalf("pending claim must be skipped: %v", err)
 	}
 	life, err := s.store.AppLife(a.ID, op.Target.App)

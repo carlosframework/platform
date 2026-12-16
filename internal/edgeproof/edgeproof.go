@@ -67,6 +67,16 @@ const Skew = 30 * time.Second
 // label separates this MAC from every other use of the mesh key.
 const label = "carlos-forwarded-for\n"
 
+// SigningKey is which of the two mirrored mesh keys a signer uses: next the
+// instant it exists, else current. internal/edge signs with it, and the
+// console checks it before turning a sign-in gate on.
+func SigningKey(current, next []byte) []byte {
+	if len(next) > 0 {
+		return next
+	}
+	return current
+}
+
 // Sign returns the Header value for a request to host carrying xff, its
 // full X-Forwarded-For chain as one comma-joined string.
 func Sign(key []byte, host, xff string, now time.Time) string {
@@ -138,6 +148,23 @@ func LoadKeys(ctx context.Context, s release.Store) (current, next []byte, err e
 	if nextErr != nil {
 		log.Printf("mesh key: %s is unreadable, treating as no rotation in flight until fixed: %v", NextMeshKeyObject, nextErr)
 		next = nil
+	}
+	return current, next, nil
+}
+
+// LoadKeysStrict is LoadKeys for a caller that must know the signing key
+// for certain: any failure to read either object, other than its absence,
+// fails the call. The console's sign-in activation uses it, since an edge
+// that did read a .next the console could not would sign with that key;
+// ordinary forwarding keeps LoadKeys's tolerance of a bad .next.
+func LoadKeysStrict(ctx context.Context, s release.Store) (current, next []byte, err error) {
+	current, err = getKeyHex(ctx, s, MeshKeyObject)
+	if err != nil {
+		return nil, nil, err
+	}
+	next, err = getKeyHex(ctx, s, NextMeshKeyObject)
+	if err != nil {
+		return nil, nil, err
 	}
 	return current, next, nil
 }

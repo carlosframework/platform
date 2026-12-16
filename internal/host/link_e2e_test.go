@@ -654,10 +654,10 @@ func TestLinkIgnoresPathMapAndEdgeHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.homeReg.SetGate(linkHomeHost("shop"), shopHash); err != nil {
+	if err := w.homeReg.SetGate(linkHomeHost("shop"), shopHash, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.homeReg.SetGate(linkHomeHost("admin"), adminHash); err != nil {
+	if err := w.homeReg.SetGate(linkHomeHost("admin"), adminHash, ""); err != nil {
 		t.Fatal(err)
 	}
 	w.reloadHome(t)
@@ -724,7 +724,7 @@ func TestLinkGateLoginFromPublicOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.homeReg.SetGate(linkHomeHost("shop"), hash); err != nil {
+	if err := w.homeReg.SetGate(linkHomeHost("shop"), hash, ""); err != nil {
 		t.Fatal(err)
 	}
 	w.reloadHome(t)
@@ -788,7 +788,7 @@ func TestLinkGatedAppRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.homeReg.SetGate(linkHomeHost("shop"), hash); err != nil {
+	if err := w.homeReg.SetGate(linkHomeHost("shop"), hash, ""); err != nil {
 		t.Fatal(err)
 	}
 	w.reloadHome(t)
@@ -1127,7 +1127,7 @@ func TestLinkVisitorIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.homeReg.SetGate(linkHomeHost("shop"), hash); err != nil {
+	if err := w.homeReg.SetGate(linkHomeHost("shop"), hash, ""); err != nil {
 		t.Fatal(err)
 	}
 	w.reloadHome(t)

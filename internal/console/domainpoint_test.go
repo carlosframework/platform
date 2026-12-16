@@ -118,7 +118,7 @@ func TestPointUnpointedDomainWritesApexAndAttaches(t *testing.T) {
 		t.Fatalf("claim principal: %+v", c)
 	}
 	// A repeat is the same canonical set and a re-attach.
-	if pending, ref := f.srv.pointBoughtDomain(context.Background(), f.acct, "kass", p.Domain, pointOwner(f)); ref != nil || pending {
+	if pending, ref := f.srv.pointBoughtDomain(context.Background(), testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f)); ref != nil || pending {
 		t.Fatalf("repeat: pending %v, %+v", pending, ref)
 	}
 	f.wantPointed(t, p.Domain)
@@ -136,8 +136,8 @@ func TestPointOtherAppsClaimRefusedNothingDetached(t *testing.T) {
 	apex, www := f.claim(t, p.Domain), f.claim(t, "www."+p.Domain)
 
 	ctx := context.Background()
-	_, ref := f.srv.pointBoughtDomain(ctx, f.acct, "kass", p.Domain, pointOwner(f))
-	_, attachRef := f.srv.attachDomain(ctx, f.acct, "kass", p.Domain, "", "", pointOwner(f))
+	_, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f))
+	_, attachRef := f.srv.attachDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, "", "", pointOwner(f))
 	if ref == nil || attachRef == nil || *ref != *attachRef {
 		t.Fatalf("point refusal %+v, attach door's %+v", ref, attachRef)
 	}
@@ -156,7 +156,7 @@ func TestPointRetryCompletesPartialAttach(t *testing.T) {
 	putPurgeClaim(t, f.rel, "zzz", "theirs", "www."+p.Domain, false)
 
 	before := setCalls(f, p.Domain)
-	_, ref := f.srv.pointBoughtDomain(ctx, f.acct, "kass", p.Domain, pointOwner(f))
+	_, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f))
 	if ref == nil {
 		t.Fatal("the www attach was refused, but the point succeeded")
 	}
@@ -173,7 +173,7 @@ func TestPointRetryCompletesPartialAttach(t *testing.T) {
 	if err := f.rel.Delete(ctx, domains.ClaimKey("www."+p.Domain)); err != nil {
 		t.Fatal(err)
 	}
-	if _, ref := f.srv.pointBoughtDomain(ctx, f.acct, "kass", p.Domain, pointOwner(f)); ref != nil {
+	if _, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f)); ref != nil {
 		t.Fatalf("retry: %+v", ref)
 	}
 	if n := setCalls(f, p.Domain) - before; n != 2 {
@@ -195,7 +195,7 @@ func TestPointRefusedWhilePurchaseLive(t *testing.T) {
 		t.Fatalf("registration while registered: %+v %v", r, err)
 	}
 	before := setCalls(f, p.Domain)
-	_, ref := f.srv.pointBoughtDomain(context.Background(), f.acct, "kass", p.Domain, pointOwner(f))
+	_, ref := f.srv.pointBoughtDomain(context.Background(), testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f))
 	if ref == nil || ref.Status != http.StatusConflict || ref.Msg != domainPointCopy.Buying {
 		t.Fatalf("refusal: %+v", ref)
 	}
@@ -255,7 +255,7 @@ func TestPointAfterPurgeTakesOverOwnStaleClaim(t *testing.T) {
 	}
 	putFirstRouteClaim(t, f.rel, f.acct.Sqid, "gone", "www."+p.Domain)
 
-	if _, ref := f.srv.pointBoughtDomain(ctx, f.acct, "web", p.Domain, pointOwner(f)); ref != nil {
+	if _, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "web", p.Domain, pointOwner(f)); ref != nil {
 		t.Fatalf("point after purge: %+v", ref)
 	}
 	f.wantPointed(t, p.Domain)
@@ -291,7 +291,7 @@ func TestPointTakeoverWithLifetimesOn(t *testing.T) {
 	}
 	ctx := onCtx(t, l.fx.srv)
 	for _, host := range []string{"shop.example", "www.shop.example", "blog.example"} {
-		if ref := l.fx.srv.takeOverPurgedClaim(ctx, acct, retained, host, "paul@keymail.dev"); ref != nil {
+		if ref := l.fx.srv.takeOverPurgedClaim(ctx, testSigninHold(l.fx.srv), acct, retained, host, "paul@keymail.dev"); ref != nil {
 			t.Fatalf("%s: %+v", host, ref)
 		}
 	}
@@ -326,8 +326,8 @@ func TestPointLeavesTrashedAppsClaim(t *testing.T) {
 	f.trashKassAt(t, time.Now().Add(-time.Hour))
 	apex, www := f.claim(t, p.Domain), f.claim(t, "www."+p.Domain)
 
-	_, ref := f.srv.pointBoughtDomain(ctx, f.acct, "web", p.Domain, pointOwner(f))
-	_, attachRef := f.srv.attachDomain(ctx, f.acct, "web", p.Domain, "", "", pointOwner(f))
+	_, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "web", p.Domain, pointOwner(f))
+	_, attachRef := f.srv.attachDomain(ctx, testSigninHold(f.srv), f.acct, "web", p.Domain, "", "", pointOwner(f))
 	if ref == nil || attachRef == nil || *ref != *attachRef {
 		t.Fatalf("point refusal %+v, attach door's %+v", ref, attachRef)
 	}
@@ -350,8 +350,8 @@ func TestPointNeverTouchesForeignClaim(t *testing.T) {
 	putFirstRouteClaim(t, f.rel, "zzz", "gone", "www."+p.Domain)
 	apex, www := f.claim(t, p.Domain), f.claim(t, "www."+p.Domain)
 
-	_, ref := f.srv.pointBoughtDomain(ctx, f.acct, "kass", p.Domain, pointOwner(f))
-	_, attachRef := f.srv.attachDomain(ctx, f.acct, "kass", p.Domain, "", "", pointOwner(f))
+	_, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f))
+	_, attachRef := f.srv.attachDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, "", "", pointOwner(f))
 	if ref == nil || attachRef == nil || *ref != *attachRef {
 		t.Fatalf("point refusal %+v, attach door's %+v", ref, attachRef)
 	}
@@ -363,7 +363,7 @@ func TestPointNeverTouchesForeignClaim(t *testing.T) {
 	if err := f.rel.Delete(ctx, domains.ClaimKey(p.Domain)); err != nil {
 		t.Fatal(err)
 	}
-	_, ref = f.srv.pointBoughtDomain(ctx, f.acct, "kass", p.Domain, pointOwner(f))
+	_, ref = f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f))
 	if ref == nil {
 		t.Fatal("point succeeded over another account's www claim")
 	}
@@ -380,7 +380,7 @@ func TestPointNotOwnedDomainIsNeutralNotFound(t *testing.T) {
 	}
 	ctx := context.Background()
 	for _, domain := range []string{"other.com", "never.com", ""} {
-		_, ref := f.srv.pointBoughtDomain(ctx, f.acct, "kass", domain, pointOwner(f))
+		_, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "kass", domain, pointOwner(f))
 		if ref == nil || ref.Status != http.StatusNotFound {
 			t.Fatalf("%q: %+v", domain, ref)
 		}
@@ -591,7 +591,7 @@ func TestPointPendingProofSaysWaiting(t *testing.T) {
 	f.srv.lookupTXT = txtForPoint(f, p.Domain)
 	ctx := context.Background()
 
-	pending, ref := f.srv.pointBoughtDomain(ctx, f.acct, "kass", p.Domain, pointOwner(f))
+	pending, ref := f.srv.pointBoughtDomain(ctx, testSigninHold(f.srv), f.acct, "kass", p.Domain, pointOwner(f))
 	if ref != nil || !pending {
 		t.Fatalf("direct: pending %v, %+v", pending, ref)
 	}
@@ -638,7 +638,7 @@ func TestPointRefusesDomainWithoutZone(t *testing.T) {
 		ZoneID: "", Expires: time.Now().AddDate(1, 0, 0), Registrant: purchaseContact()}); err != nil {
 		t.Fatal(err)
 	}
-	_, ref := f.srv.pointBoughtDomain(context.Background(), f.acct, "kass", pointOwnerDomain, pointOwner(f))
+	_, ref := f.srv.pointBoughtDomain(context.Background(), testSigninHold(f.srv), f.acct, "kass", pointOwnerDomain, pointOwner(f))
 	if ref == nil || ref.Status != http.StatusUnprocessableEntity || ref.Msg != domainDNSElsewhereCopy.PointRefused {
 		t.Fatalf("refusal: %+v", ref)
 	}

@@ -97,7 +97,7 @@ func TestMigrateRefusesBoundSecretsBeforeAnyWrite(t *testing.T) {
 	}
 	store := &orderStore{Store: inner}
 	plan, src := migratePlanTo(t, store, "demo", "cac")
-	snap, err := snapshotConfig(ctx, store, "demo", src, "cac", plan)
+	snap, err := snapshotConfig(ctx, store, "demo", src, "cac", plan, nil)
 	if err == nil || snap != nil {
 		t.Fatal("a plan carrying bound secrets passed the preflight")
 	}
@@ -128,7 +128,7 @@ func TestMigrateRefusesBoundSecretsBeforeAnyWrite(t *testing.T) {
 		}
 	}
 	plan, src = migratePlanTo(t, store, "demo", "cac")
-	if _, err := snapshotConfig(ctx, store, "demo", src, "cac", plan); err != nil {
+	if _, err := snapshotConfig(ctx, store, "demo", src, "cac", plan, nil); err != nil {
 		t.Fatalf("a plan without bound secrets = %v, want it to pass", err)
 	}
 }
@@ -147,7 +147,7 @@ func TestMigrateRefusesAnInstanceOnlyBoundSecret(t *testing.T) {
 		t.Fatal("fixture: the app has a default bundle")
 	}
 	plan, src := migratePlanTo(t, store, "solo", "cac")
-	_, err := snapshotConfig(ctx, store, "solo", src, "cac", plan)
+	_, err := snapshotConfig(ctx, store, "solo", src, "cac", plan, nil)
 	if err == nil || !strings.Contains(err.Error(), "instance b.solo.example.com (ONLY_HERE): no carlos command sets or removes") {
 		t.Fatalf("instance-only bound secret = %v, want a refusal naming it", err)
 	}
@@ -183,7 +183,7 @@ func TestMigrateLegacyRecoveryNamesTheObject(t *testing.T) {
 		store := release.NewDirStore(t.TempDir())
 		putManifest(t, store, "apps/demo/config.json", map[string]appconfig.Var{"OLD_KEY": seal("x")})
 		plan, src, _ := migrationPlan(ctx, store, "demo", release.LegacySource, "cac", release.AppPrefix("cac", "demo"))
-		_, err := snapshotConfig(ctx, store, "demo", src, "cac", plan)
+		_, err := snapshotConfig(ctx, store, "demo", src, "cac", plan, nil)
 		if err == nil || !strings.Contains(err.Error(), legacyLine("default config", "OLD_KEY", "apps/demo/config.json")) {
 			t.Fatalf("refusal = %v, want the legacy object named", err)
 		}
@@ -199,7 +199,7 @@ func TestMigrateLegacyRecoveryNamesTheObject(t *testing.T) {
 		}
 		putManifest(t, store, "apps/demo/environments/staging.json", map[string]appconfig.Var{"SMTP_PASS": seal("z")})
 		plan, src, _ := migrationPlan(ctx, store, "demo", "", "cac", release.AppPrefix("cac", "demo"))
-		_, err := snapshotConfig(ctx, store, "demo", src, "cac", plan)
+		_, err := snapshotConfig(ctx, store, "demo", src, "cac", plan, nil)
 		if err == nil {
 			t.Fatal("a mixed plan carrying bound secrets passed the preflight")
 		}
@@ -255,7 +255,7 @@ func TestMigrateReportSeparatesUncheckedFromChanged(t *testing.T) {
 	gone := appconfig.EnvironmentKey(release.OpsAccount, "demo", "gone")
 	store := &failingStore{Store: inner, key: unreadable}
 	plan, src := migratePlanTo(t, store, "demo", "cac")
-	snap, err := snapshotConfig(ctx, store, "demo", src, "cac", plan)
+	snap, err := snapshotConfig(ctx, store, "demo", src, "cac", plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestMigrateCopiesTheValidatedConfigBytes(t *testing.T) {
 			}
 			store := &turningStore{Store: inner, key: tc.key, after: newer}
 			plan, src := migratePlanTo(t, store, "demo", "cac")
-			snap, err := snapshotConfig(ctx, store, "demo", src, "cac", plan)
+			snap, err := snapshotConfig(ctx, store, "demo", src, "cac", plan, nil)
 			if err != nil {
 				t.Fatalf("preflight of a plain bundle = %v", err)
 			}
@@ -377,7 +377,7 @@ func TestMigrateCopiesTheValidatedConfigBytes(t *testing.T) {
 			}
 			// A migration started now would see the bound secret and refuse.
 			plan, src = migratePlanTo(t, inner, "demo", "cac")
-			if _, err := snapshotConfig(ctx, inner, "demo", src, "cac", plan); err == nil || !strings.Contains(err.Error(), "LATE_SECRET") {
+			if _, err := snapshotConfig(ctx, inner, "demo", src, "cac", plan, nil); err == nil || !strings.Contains(err.Error(), "LATE_SECRET") {
 				t.Fatalf("a fresh preflight over the newer bytes = %v, want a refusal", err)
 			}
 		})

@@ -1,6 +1,7 @@
 package hostops
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -717,4 +718,101 @@ func TestCompleteMetadataPlacementPreservesExecution(t *testing.T) {
 	if claim.Op.Kind != hostclaim.KindServing || claim.Op.Exec != "box" || claim.Holder.Stamp != 42 || len(claim.Obligations) != 1 || claim.Gen != 50 {
 		t.Fatalf("authority changed: %+v", claim)
 	}
+}
+
+// signinOnRecord gives the record at key a sign-in gate, straight in the
+// store, and returns the body written.
+func (f *fixture) signinOnRecord(t *testing.T, key string) []byte {
+	t.Helper()
+	raw, etag, err := f.store.Store.Get(f.ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := append(bytes.Clone(bytes.TrimSuffix(bytes.TrimSpace(raw), []byte("}"))), []byte(`,"gate":"hash","signin":{"console":"https://console.test","gen":1,"gid":"0123456789abcdef0123456789abcdef"}}`)...)
+	if _, err := f.store.Store.Put(f.ctx, key, body, etag); err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+// TestSigninRecordNeverRetired: the claim chain neither starts retiring nor
+// deletes a record carrying a sign-in gate, whoever asks (#852, spec §4).
+// The recovery pass retires a deleting claim with no console's check before
+// it, and the orphan sweep deletes with none, so the record itself is asked.
+func TestSigninRecordNeverRetired(t *testing.T) {
+	refused := func(t *testing.T, f *fixture, what, key string, body []byte, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrPending) || !errors.Is(err, provision.ErrSigninProtected) {
+			t.Errorf("%s = %v, want ErrPending for the gate", what, err)
+		}
+		if got, _, err := f.store.Get(f.ctx, key); err != nil || !bytes.Equal(got, body) {
+			t.Fatalf("%s: the record is now %q, %v", what, got, err)
+		}
+	}
+	const host = "shop.bab.example.com"
+	t.Run("begin", func(t *testing.T) {
+		f := newFixture(t)
+		obs := f.serving(t, host)
+		key := obs.Claim.Holder.Key
+		body := f.signinOnRecord(t, key)
+		_, err := f.c.BeginRetire(f.ctx, key, "test", obs.Claim.Holder.Incarnation)
+		refused(t, f, "BeginRetire", key, body, err)
+		if now, _ := hostclaim.Read(f.ctx, f.store, host); now.Claim.Op.Kind != hostclaim.KindServing {
+			t.Fatalf("the claim went to %s", now.Claim.Op.Kind)
+		}
+	})
+	for _, kind := range []string{"deleting", "purging"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newFixture(t)
+			obs := f.serving(t, host)
+			key := obs.Claim.Holder.Key
+			// The gate stands on the very version the operation is bound to.
+			body := f.signinOnRecord(t, key)
+			rec, err := ReadRecord(f.ctx, f.store, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "deleting" {
+				obs, err = hostclaim.Update(f.ctx, f.store, obs, hostclaim.BeginDelete("op", "test", rec.ETag, f.now, []string{"ie"}, []string{"box-a"}, ""))
+			} else if obs, err = hostclaim.Update(f.ctx, f.store, obs, BeginPurge("op", "test", f.now, []string{"ie"}, []string{"box-a"}, "")); err == nil {
+				obs, err = hostclaim.Update(f.ctx, f.store, obs, PurgeRecordIntent("op", key, rec.ETag))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			refused(t, f, "Retire", key, body, f.c.Retire(f.ctx, host, "op"))
+			if kind == "purging" {
+				return
+			}
+			none := func(context.Context) error { return nil }
+			f.now = f.now.Add(6 * time.Minute)
+			r := Recovery{Controller: f.c, SweepRecords: none, SweepPurges: none, SweepAdmissions: none,
+				Purge:     func(context.Context, hostclaim.Observed) error { return nil },
+				Placement: func(context.Context, hostclaim.Observed) error { return nil }}
+			if err := r.Pass(f.ctx); err != nil {
+				t.Errorf("the recovery pass = %v, want it to wait quietly", err)
+			}
+			if got, _, err := f.store.Get(f.ctx, key); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("the recovery pass: the record is now %q, %v", got, err)
+			}
+		})
+	}
+	t.Run("orphan", func(t *testing.T) {
+		f := newFixture(t)
+		r := f.record(t, host)
+		if _, err := f.store.Put(f.ctx, r.Holder.Key, r.Body, ""); err != nil {
+			t.Fatal(err)
+		}
+		body := f.signinOnRecord(t, r.Holder.Key)
+		orphan, err := ReadRecord(f.ctx, f.store, r.Holder.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		absent, _ := hostclaim.Read(f.ctx, f.store, host)
+		if _, err := hostclaim.Update(f.ctx, f.store, absent, func(*hostclaim.Claim) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		_, err = RemoveOrphan(f.ctx, f.store, orphan)
+		refused(t, f, "RemoveOrphan", r.Holder.Key, body, err)
+	})
 }

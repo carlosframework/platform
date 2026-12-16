@@ -225,7 +225,7 @@ func TestTunnelledForwardedFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetGate(host, hash); err != nil {
+	if err := reg.SetGate(host, hash, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Reload(); err != nil {

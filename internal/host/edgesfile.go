@@ -1316,6 +1316,52 @@ func edgesFileRegion(getenv func(string) string, probedRegion string) string {
 	return strings.TrimSpace(probedRegion)
 }
 
+// edgesFileIdent is the edges file's identity as the loop arms it, from the
+// box's environment (getenv) and the region IMDS gave (probedRegion; ""
+// off EC2): everything the file says about the box that no pass re-reads.
+func edgesFileIdent(getenv func(string) string, box, probedRegion, acmeDir string) edgesFile {
+	// Eligibility is read once here at arm, from the reconcile config's own
+	// parse, never a second reading of CARLOS_POOLS or CARLOS_INBOUND.
+	sharedPool, inbound, namedPools := edgesFileEligibility(getenv)
+	// edgesFileRegion applies the CARLOS_AWS_REGION override on top of the
+	// probed region, pure.
+	region := edgesFileRegion(getenv, probedRegion)
+	// The placement code alongside it: CARLOS_REGION, the same env the
+	// reconcile pass scopes by — the two vocabularies travel in one file so
+	// a reader can join them without a second source.
+	return edgesFile{
+		AcmeDir:          acmeDir,
+		Box:              box,
+		Region:           region,
+		Placement:        strings.TrimSpace(getenv("CARLOS_REGION")),
+		DataBucket:       strings.TrimSpace(getenv("CARLOS_HIBERNATE_BUCKET")),
+		DataBucketRegion: strings.TrimSpace(getenv("CARLOS_HIBERNATE_REGION")),
+		// Same env, same trim, one line apart, deliberately: this boolean
+		// must never disagree with the bucket beside it, and the way to
+		// guarantee that is to derive both from the one read rather than to
+		// ask two questions that could drift.
+		HibernationConfigured: strings.TrimSpace(getenv("CARLOS_HIBERNATE_BUCKET")) != "",
+		ServesSharedPool:      sharedPool,
+		AcceptsInbound:        inbound,
+		NamedPools:            namedPools,
+		ServedPools:           edgesFileServedPools(provisionTickConfig(getenv)),
+		SecretsKeyFP:          edgesFileSecretsFP(getenv),
+		BoxID:                 box,
+		Capabilities:          edgesFileCapabilities(getenv),
+	}
+}
+
+// WriteEdgesFileFromEnv writes box's edges file to s as one pass of a box
+// agent would (edgesFileLoop's identity, then edgesFileWrite over reg),
+// for a box whose environment is the process's and whose IMDS region is
+// probedRegion. Readers outside this package test against it (the sign-in
+// floor, #852 spec §10), so they read the bytes a box writes, not a
+// hand-built file.
+func WriteEdgesFileFromEnv(ctx context.Context, s release.Store, reg *registry.Registry, box, probedRegion string) error {
+	var last []byte
+	return edgesFileWrite(ctx, s, reg, edgesFileIdent(os.Getenv, box, probedRegion, ""), "203.0.113.10", &last, true)
+}
+
 // edgesFileEligibility derives the published eligibility answers from
 // the reconcile config this box actually runs with — provisionTickConfig,
 // the same parse the provision tick uses — so a spelling the reconciler
@@ -1409,38 +1455,11 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy, 
 		return
 	}
 	box := metricsBoxLabel(os.Getenv, readMachineID())
-	// Eligibility is read once here at arm, from the reconcile config's own
-	// parse, never a second reading of CARLOS_POOLS or CARLOS_INBOUND.
-	sharedPool, inbound, namedPools := edgesFileEligibility(os.Getenv)
 	// Region resolved once here at arm — the domains loop's read-once
 	// precedent (domainsLoop reads its env once before the loop and threads
 	// the result through every tick via cfg, never re-reading or re-probing
-	// per pass). readPlacementRegion is the one IMDS call; edgesFileRegion
-	// applies the CARLOS_AWS_REGION override on top, pure.
-	region := edgesFileRegion(os.Getenv, readPlacementRegion())
-	// The placement code alongside it: CARLOS_REGION, the same env the
-	// reconcile pass scopes by — the two vocabularies travel in one file so
-	// a reader can join them without a second source.
-	ident := edgesFile{
-		AcmeDir:          acmeDir,
-		Box:              box,
-		Region:           region,
-		Placement:        strings.TrimSpace(os.Getenv("CARLOS_REGION")),
-		DataBucket:       strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")),
-		DataBucketRegion: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_REGION")),
-		// Same env, same trim, one line apart, deliberately: this boolean
-		// must never disagree with the bucket beside it, and the way to
-		// guarantee that is to derive both from the one read rather than to
-		// ask two questions that could drift.
-		HibernationConfigured: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")) != "",
-		ServesSharedPool:      sharedPool,
-		AcceptsInbound:        inbound,
-		NamedPools:            namedPools,
-		ServedPools:           edgesFileServedPools(provisionTickConfig(os.Getenv)),
-		SecretsKeyFP:          edgesFileSecretsFP(os.Getenv),
-		BoxID:                 box,
-		Capabilities:          edgesFileCapabilities(os.Getenv),
-	}
+	// per pass). readPlacementRegion is the one IMDS call.
+	ident := edgesFileIdent(os.Getenv, box, readPlacementRegion(), acmeDir)
 	// Admission supplies one snapshot source to the existing publisher.
 	if p := armedBoxRolePublisher.Load(); p != nil {
 		ident.RoleSource = p.Source

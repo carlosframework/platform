@@ -588,6 +588,15 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail("Type “" + app + "” exactly to delete it permanently. Nothing was deleted.")
 		return
 	}
+	// The sign-in shape lock, shared, before the passkey and the app lock,
+	// held to the end of the purge: a protected app is never purged, and
+	// no passkey is asked for a purge refused (spec §4).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	if ref := s.refuseIfSigninProtected(r.Context(), h, acct, app); ref != nil {
+		fail(ref.Msg)
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
@@ -599,7 +608,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// From here the settle, the re-check, PurgeReady, the email and store
 	// checks, every teardown and the sweep all run under the app's one lock.
 	defer s.lockApp(acct.Sqid, app)()
-	if _, ref := s.recheckUnderLock(r.Context(), acct, app, "deleted", true, time.Now()); ref != nil {
+	if _, ref := s.recheckUnderLock(r.Context(), h, acct, app, "deleted", true, time.Now()); ref != nil {
 		switch ref.Kind {
 		case lockedControlPlane:
 			fail(ref.Msg)
@@ -755,7 +764,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	if lifetimesUnit(r.Context()) {
 		// Admitted on: every lifetime of the app is retired first, under
 		// the app lock this door holds (lifetimes_purge.go).
-		purgeErr = s.purgeAppWithLifetimes(r.Context(), acct.Sqid, app, time.Time{}, time.Now())
+		purgeErr = s.purgeAppWithLifetimes(r.Context(), h, acct.Sqid, app, time.Time{}, time.Now())
 	} else if purgeErr = s.beginRecordDeletion(r.Context(), acct.Sqid, app); purgeErr == nil {
 		purgeErr = release.PurgeApp(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, time.Now())
 	}
@@ -1069,6 +1078,11 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 		if _, err := tx.Exec(stmt, accountID); err != nil {
 			return err
 		}
+	}
+	// One account-wide sign-in cutoff, in the transaction that deletes the
+	// memberships (spec §6.2).
+	if err := queueSigninRevocationTx(ctx, tx, accountID, ""); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ?`, now.Unix(), accountID); err != nil {
 		return err

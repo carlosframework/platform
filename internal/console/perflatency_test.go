@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"io"
 	"log"
 	"net/http"
@@ -28,6 +29,11 @@ import (
 // a screen path must be added here.
 type perfLatency struct {
 	S3Delay, HostDelay time.Duration
+
+	// Wrap, when set, wraps the S3 client's HTTP doer when the fixture
+	// builds the store, before any reader holds it: a test sees every
+	// request any reader makes, with its context.
+	Wrap func(awss3.HTTPClient) awss3.HTTPClient
 
 	on   atomic.Bool
 	host atomic.Int64

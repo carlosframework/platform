@@ -33,3 +33,20 @@ func (s *Server) handleAppDeploymentsRedirect(w http.ResponseWriter, r *http.Req
 func (s *Server) handleAppPipelineRedirect(w http.ResponseWriter, r *http.Request) {
 	s.appRedirect(w, r, "/settings/pipeline")
 }
+
+// redirectRetiredHost answers a request to one of RedirectHosts with a
+// permanent redirect to the same path and query on Origin (308 for a method
+// other than GET and HEAD, so it is kept), and reports whether it did.
+// ServeHTTP asks it before the mux: it is purely host-based and touches no
+// session or account state.
+func (s *Server) redirectRetiredHost(w http.ResponseWriter, r *http.Request) bool {
+	if !s.redirects[normalizeHost(r.Host)] {
+		return false
+	}
+	code := http.StatusMovedPermanently
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		code = http.StatusPermanentRedirect // 308 keeps the method
+	}
+	http.Redirect(w, r, s.cfg.Origin+redirectTarget(r.URL), code)
+	return true
+}

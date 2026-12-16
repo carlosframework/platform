@@ -22,6 +22,15 @@ type demoTrafficStore struct {
 	failed atomic.Bool
 }
 
+// counter is s as the edge's demo.TrafficCounter: a nil interface, never a
+// typed nil, when the box has no traffic store.
+func (s *demoTrafficStore) counter() demo.TrafficCounter {
+	if s == nil {
+		return nil
+	}
+	return s
+}
+
 func openDemoTraffic(path string) (*demoTrafficStore, error) {
 	if !filepath.IsAbs(path) {
 		return nil, demo.ErrTrafficUnavailable

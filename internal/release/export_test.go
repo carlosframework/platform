@@ -13,3 +13,6 @@ func PutRaw(s *S3Store, ctx context.Context, key string, body []byte, ifMatch st
 func DeleteRaw(s *S3Store, ctx context.Context, key string) error {
 	return s.deleteRaw(ctx, key)
 }
+
+// ContentHashedReads exposes how many reads getLimited hashed.
+func ContentHashedReads() int64 { return contentHashedReads.Load() }

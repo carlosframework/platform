@@ -40,7 +40,7 @@ func demoVersion(j demobuild.Job) string { return fmt.Sprintf("v0.0.0-demo.%d", 
 // publishDemo consumes only the durable accepted result. Each boundary acquires
 // the expiry lock again. A crash before the progress write replays an immutable
 // ship, an idempotent promotion, or the identical instance record.
-func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, output demobuild.Result) error {
+func (s *Server) publishDemo(ctx context.Context, h signinHold, d DemoRow, j demobuild.Job, output demobuild.Result) error {
 	defer s.lockAccount(d.AccountSqid)() // account -> app -> hostname, including allocation
 	for {
 		done := false
@@ -140,7 +140,7 @@ func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, ou
 				}
 				next = "shipped"
 			case "shipped":
-				if err := s.lifetimesStep(ctx, false, func(ctx context.Context) error { return s.placeDemoLocked(ctx, current, life, false) }); err != nil {
+				if err := s.lifetimesStep(ctx, false, func(ctx context.Context) error { return s.placeDemoLocked(ctx, h, current, life, false) }); err != nil {
 					return err
 				}
 				_, err := release.RootSigner(s.cfg.Key).PromoteOnLadder(ctx, s.cfg.Releases, j.Account, j.App, "edge", demoVersion(j), release.PromoteOptions{Actor: "demo", Authorize: func(_ *release.Pipeline) error {
@@ -158,7 +158,7 @@ func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, ou
 				}
 				next = "promoted"
 			case "promoted":
-				if err := s.lifetimesStep(ctx, true, func(ctx context.Context) error { return s.placeDemoLocked(ctx, current, life, true) }); err != nil {
+				if err := s.lifetimesStep(ctx, true, func(ctx context.Context) error { return s.placeDemoLocked(ctx, h, current, life, true) }); err != nil {
 					return err
 				}
 				next = "starting"
@@ -184,7 +184,7 @@ func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, ou
 // The caller holds the app lock. These are the same record protocols the
 // authenticated create door uses, with the fixed demo shape as their input.
 // Before promotion create=false checks conflicts without making a startable record.
-func (s *Server) placeDemoLocked(ctx context.Context, d DemoRow, life AppLife, create bool) error {
+func (s *Server) placeDemoLocked(ctx context.Context, h signinHold, d DemoRow, life AppLife, create bool) error {
 	m := provision.Manifest{Schema: 1, App: d.App, Domain: s.cfg.Demo.Domain, Channel: "edge"}
 	old, err := provision.GetManifest(ctx, s.cfg.Releases, d.AccountSqid, d.App)
 	if errors.Is(err, os.ErrNotExist) {
@@ -224,7 +224,7 @@ func (s *Server) placeDemoLocked(ctx context.Context, d DemoRow, life AppLife, c
 	}
 	ctx = context.WithValue(ctx, demoRecordCreateKey{}, d.ID)
 	if lifetimesUnit(ctx) {
-		_, err = s.createRecordWithLifetimeLocked(ctx, rec, life.Lifetime)
+		_, err = s.createRecordWithLifetimeLocked(ctx, h, rec, life.Lifetime)
 		return err
 	}
 	_, err = s.createRecordMarkedLocked(ctx, rec)
@@ -259,12 +259,33 @@ func (s *Server) demoReady(ctx context.Context, d DemoRow, version string) (bool
 }
 
 // Called by the existing job loop and backstop, never by a new store poller.
+// The publish mutex serializes passes; it is taken for the listing and then
+// again per job, after that job's hold of the sign-in shape lock (spec
+// §4.3: a background pass takes the shared side per item, first, holding
+// nothing), so set and clear wait for one job at most, never a whole pass.
 func (s *Server) publishReadyDemos(ctx context.Context) error {
+	ids, err := s.readyDemoJobs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if stop, err := s.publishReadyDemo(ctx, id); stop {
+			return err
+		}
+	}
+	s.demoJobs.publish.Lock()
+	defer s.demoJobs.publish.Unlock()
+	return s.cleanDemoSpools(ctx, false)
+}
+
+// readyDemoJobs lists the jobs waiting to be published, under the publish
+// mutex.
+func (s *Server) readyDemoJobs(ctx context.Context) ([]string, error) {
 	s.demoJobs.publish.Lock()
 	defer s.demoJobs.publish.Unlock()
 	rows, err := s.store.db.QueryContext(ctx, `SELECT id FROM demo_jobs WHERE state='ready' ORDER BY id LIMIT ?`, demobuild.QueueLimit)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var ids []string
 	for rows.Next() {
@@ -278,63 +299,74 @@ func (s *Server) publishReadyDemos(ctx context.Context) error {
 		err = rows.Err()
 	}
 	rows.Close()
+	return ids, err
+}
+
+// publishReadyDemo publishes one listed job: the sign-in shape lock shared,
+// then the publish mutex, and the job read again there, so a job another
+// pass took since the listing is left alone. stop ends the pass (with err,
+// which may be nil), as the pass's own early returns did.
+func (s *Server) publishReadyDemo(ctx context.Context, id string) (stop bool, err error) {
+	h, unhold := s.holdSigninShape()
+	defer unhold()
+	s.demoJobs.publish.Lock()
+	defer s.demoJobs.publish.Unlock()
+	var state string
+	if err := s.store.db.QueryRowContext(ctx, `SELECT state FROM demo_jobs WHERE id=?`, id).Scan(&state); err != nil || state != "ready" {
+		return false, nil
+	}
+	row, err := s.readDemoJob(ctx, id)
 	if err != nil {
-		return err
+		return true, err
 	}
-	for _, id := range ids {
-		row, err := s.readDemoJob(ctx, id)
+	d, err := s.store.demoByID(ctx, row.Job.DemoID)
+	if err != nil {
+		return false, nil
+	}
+	var out demobuild.Result
+	if err = json.Unmarshal(row.Result, &out); err != nil {
+		return true, err
+	}
+	if err = s.store.db.QueryRowContext(ctx, `SELECT spool_path FROM demo_jobs WHERE id=?`, id).Scan(&out.BinaryPath); err != nil {
+		return true, err
+	}
+	err = s.publishDemo(ctx, h, d, row.Job, out)
+	if ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	if errors.Is(err, errDemoWorkerUnavailable) {
+		return false, nil
+	}
+	if err != nil {
+		log.Printf("console: demo publication %s: %v", row.Job.ID, err)
+		if !errors.Is(err, errDemoJob) && !errors.Is(err, ErrDemoToken) && !errors.Is(err, demo.ErrPolicy) && !errors.Is(err, errDemoStartTimeout) && !errors.Is(err, errDemoSettling) {
+			return false, nil
+		}
+		if e := s.finishDemoPublish(ctx, row.Job, false); e != nil && !errors.Is(e, ErrDemoToken) && !errors.Is(e, errDemoJob) {
+			log.Printf("console: demo settlement %s: %v", row.Job.ID, e)
+		}
+		return false, nil
+	}
+	var until int64
+	if err = s.store.db.QueryRowContext(ctx, `SELECT starting_until FROM demo_jobs WHERE id=?`, id).Scan(&until); err != nil {
+		return true, err
+	}
+	ready := false
+	if time.Now().UnixNano() < until {
+		probeCtx, cancel := context.WithDeadline(ctx, time.Unix(0, until))
+		ready, err = s.demoReady(probeCtx, d, demoVersion(row.Job))
 		if err != nil {
-			return err
+			log.Printf("console: demo readiness %s: %v", row.Job.ID, err)
+			ready = false
 		}
-		d, err := s.store.demoByID(ctx, row.Job.DemoID)
-		if err != nil {
-			continue
-		}
-		var out demobuild.Result
-		if err = json.Unmarshal(row.Result, &out); err != nil {
-			return err
-		}
-		if err = s.store.db.QueryRowContext(ctx, `SELECT spool_path FROM demo_jobs WHERE id=?`, id).Scan(&out.BinaryPath); err != nil {
-			return err
-		}
-		err = s.publishDemo(ctx, d, row.Job, out)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if errors.Is(err, errDemoWorkerUnavailable) {
-			continue
-		}
-		if err != nil {
-			log.Printf("console: demo publication %s: %v", row.Job.ID, err)
-			if !errors.Is(err, errDemoJob) && !errors.Is(err, ErrDemoToken) && !errors.Is(err, demo.ErrPolicy) && !errors.Is(err, errDemoStartTimeout) && !errors.Is(err, errDemoSettling) {
-				continue
-			}
-			if e := s.finishDemoPublish(ctx, row.Job, false); e != nil && !errors.Is(e, ErrDemoToken) && !errors.Is(e, errDemoJob) {
-				log.Printf("console: demo settlement %s: %v", row.Job.ID, e)
-			}
-			continue
-		}
-		var until int64
-		if err = s.store.db.QueryRowContext(ctx, `SELECT starting_until FROM demo_jobs WHERE id=?`, id).Scan(&until); err != nil {
-			return err
-		}
-		ready := false
-		if time.Now().UnixNano() < until {
-			probeCtx, cancel := context.WithDeadline(ctx, time.Unix(0, until))
-			ready, err = s.demoReady(probeCtx, d, demoVersion(row.Job))
-			if err != nil {
-				log.Printf("console: demo readiness %s: %v", row.Job.ID, err)
-				ready = false
-			}
-			cancel()
-		}
-		if ready || time.Now().UnixNano() >= until {
-			if err = s.finishDemoPublish(ctx, row.Job, ready); err != nil && !errors.Is(err, ErrDemoToken) && !errors.Is(err, errDemoJob) {
-				log.Printf("console: demo completion %s: %v", row.Job.ID, err)
-			}
+		cancel()
+	}
+	if ready || time.Now().UnixNano() >= until {
+		if err = s.finishDemoPublish(ctx, row.Job, ready); err != nil && !errors.Is(err, ErrDemoToken) && !errors.Is(err, errDemoJob) {
+			log.Printf("console: demo completion %s: %v", row.Job.ID, err)
 		}
 	}
-	return s.cleanDemoSpools(ctx, false)
+	return false, nil
 }
 
 func (s *Server) finishDemoPublish(ctx context.Context, j demobuild.Job, live bool) error {

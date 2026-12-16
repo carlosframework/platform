@@ -50,6 +50,17 @@ func systemStateProbe(optDir string) *status.SystemState {
 	return &status.SystemState{Channel: r.Channel, Version: r.Version, PromotedAt: r.PromotedAt, Outcome: r.Outcome, Reason: r.Reason, At: r.At}
 }
 
+// RollbackFacts is what a box's heartbeat says about an automatic rollback:
+// carlos.prev's release (prevReleaseOf: "none" for no carlos.prev, "" when
+// unknown) and whether the last system apply has finished
+// (systemApplyFinished), both read under optDir. The metrics loop publishes
+// exactly these two (agent.go), and the console's floor tests build their
+// heartbeats through it (the sign-in floor, #852 spec §8), so they judge
+// what a box would report.
+func RollbackFacts(optDir string) (prevRelease string, applyFinished bool) {
+	return prevReleaseOf(optDir), systemApplyFinished(optDir)
+}
+
 // systemApplyFinished reports whether this box's last system apply has
 // finished: root's apply journal (<opt>/system/router/journal.json, in the
 // root-owned, world-readable state directory) is absent. While it exists

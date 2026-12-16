@@ -8,25 +8,42 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/clireg"
 )
 
+// errGateOpen is instanceGatePass's answer for a host with no gate left on it.
+var errGateOpen = errors.New("no password gate is set on this host")
+
+// gatePassRefused is instanceGatePass's answer when the console will not
+// issue a pass at all, as distinct from failing to.
+type gatePassRefused struct{ err error }
+
+func (e *gatePassRefused) Error() string { return e.err.Error() }
+func (e *gatePassRefused) Unwrap() error { return e.err }
+
 const gateUsage = `usage: carlos gate <set|clear|list> [flags]
 
   set   -app <a> [-host <h>] [-password <p>]
                   put a password in front of the app's instances (or one host);
                   without -password, one line is read from stdin
+  set   -app <a> -signin
+                  let only the account's members in, once they sign in
   clear -app <a> [-host <h>]
                   turn the password off
-  list  -app <a>  which hosts have a password set
+  clear -app <a> -signin
+                  turn the sign-in gate off; the app is then open to everyone
+                  (owners only)
+  list  -app <a>  which hosts have a password or sign-in gate
 
   -account    <a>       account (sqid or name; default "ops")
   -account-id <id>      account sqid, matched as a sqid ONLY
@@ -36,7 +53,10 @@ Signed-in only (carlos auth login). Visitors to a gated host see a plain
 page asking for the password and stay signed in for a week; changing or
 clearing the password signs everyone out at once. The box picks the change
 up within seconds of the next converge tick.
-`
+
+A sign-in gate needs the app's password gate on for 65 minutes first. A
+sign-in lasts 12 hours, and removing a member shuts them out within seconds.
+` // copy: cli.usage
 
 // gateCommand is `carlos gate`: set, clear and list, and
 // log.Fatal(gateUsage) bare or for any other word.
@@ -46,9 +66,9 @@ func gateCommand() *clireg.Node {
 		Name:     "gate",
 		Audience: cust,
 		Children: []*clireg.Node{
-			raw("set", cust, runGateSet),
-			raw("clear", cust, runGateClear),
-			raw("list", cust, runGateList),
+			rawErr("set", cust, runGateSet),
+			rawErr("clear", cust, runGateClear),
+			rawErr("list", cust, runGateList),
 		},
 		Fallback: func(args, consumed []string) {
 			log.Fatal(gateUsage)
@@ -117,16 +137,22 @@ func gateFlags(name string) (*flag.FlagSet, *string, *string, *string, *string, 
 	return fs, app, host, consoleFlag, acctRaw, acctIDRaw
 }
 
-func runGateSet(args []string) {
+func runGateSet(args []string) error {
 	fs, app, host, consoleFlag, acctRaw, acctIDRaw := gateFlags("set")
 	pw := fs.String("password", "", "the password (default: one line from stdin)")
-	passwordGiven := false
+	signin := signinFlag(fs)
 	fs.Parse(args)
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "password" {
-			passwordGiven = true
+	given := flagsGiven(fs)
+	passwordGiven := given["password"]
+	if err := gateNoArgs(fs); err != nil {
+		return err
+	}
+	if *signin {
+		if passwordGiven || given["host"] {
+			return errGateSigninExclusive
 		}
-	})
+		return runGateSignin(*consoleFlag, acctRaw, acctIDRaw, *app, true)
+	}
 	if passwordGiven && *pw == "" {
 		log.Fatal("gate set: -password is empty — give a password of 8 to 72 characters")
 	}
@@ -157,6 +183,7 @@ func runGateSet(args []string) {
 	if failed > 0 {
 		os.Exit(1)
 	}
+	return nil
 }
 
 // gateApply is the set/clear loop both verbs share: one PATCH per host, one
@@ -181,9 +208,19 @@ func gateApply(sess *apiSession, acct apiAcct, app string, hosts []string, passw
 	return failed
 }
 
-func runGateClear(args []string) {
+func runGateClear(args []string) error {
 	fs, app, host, consoleFlag, acctRaw, acctIDRaw := gateFlags("clear")
+	signin := signinFlag(fs)
 	fs.Parse(args)
+	if err := gateNoArgs(fs); err != nil {
+		return err
+	}
+	if *signin {
+		if flagsGiven(fs)["host"] {
+			return errGateSigninExclusive
+		}
+		return runGateSignin(*consoleFlag, acctRaw, acctIDRaw, *app, false)
+	}
 	sess := requireGateAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -192,11 +229,15 @@ func runGateClear(args []string) {
 	if failed > 0 {
 		os.Exit(1)
 	}
+	return nil
 }
 
-func runGateList(args []string) {
+func runGateList(args []string) error {
 	fs, app, _, consoleFlag, acctRaw, acctIDRaw := gateFlags("list")
 	fs.Parse(args)
+	if err := gateNoArgs(fs); err != nil {
+		return err
+	}
 	sess := requireGateAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -206,13 +247,17 @@ func runGateList(args []string) {
 		log.Fatalf("gate list: %v", err)
 	}
 	printGateList(stdout, recs)
+	return nil
 }
 
-// printGateList renders the GATE column's three states. The third one is
-// the honest half: a console that predates the field sends no "gated" key,
-// which decodes to nil, and printing "open" for that would tell someone
-// checking whether a host is exposed exactly what they hoped to hear on no
-// evidence at all.
+// printGateList renders the GATE column. A sign-in gate switching on or off
+// is pending whatever the record enforces meanwhile; otherwise gate_kind
+// names the gate (preflight F25: whatever signin_state says). With no
+// gate_kind, which is every record from a console that predates sign-in
+// gates, it is today's three states. The third one is the honest half: a
+// console that predates the field sends no "gated" key, which decodes to
+// nil, and printing "open" for that would tell someone checking whether a
+// host is exposed exactly what they hoped to hear on no evidence at all.
 func printGateList(out io.Writer, recs []apiInstanceRecord) {
 	if len(recs) == 0 {
 		fmt.Fprintln(out, "no instances")
@@ -223,6 +268,12 @@ func printGateList(out io.Writer, recs []apiInstanceRecord) {
 	for _, r := range recs {
 		state := "unknown — console predates gates"
 		switch {
+		case r.SigninState == "pending":
+			state = gateListPendingMsg
+		case r.GateKind == "signin":
+			state = gateListSigninMsg
+		case r.GateKind == "password":
+			state = gateListPasswordMsg
 		case r.Gated == nil:
 		case *r.Gated:
 			state = "password set"
@@ -232,4 +283,134 @@ func printGateList(out io.Writer, recs []apiInstanceRecord) {
 		fmt.Fprintf(w, "%s\t%s\n", r.Host, state)
 	}
 	w.Flush()
+}
+
+// The sign-in gate's lines (#852, spec §22): one PUT or DELETE for the whole
+// app, so no host fan-out and no password.
+const (
+	gateSigninFlagMsg         = "the sign-in gate instead of a password: only the account's members get in, once they sign in"                         // copy: cli.flag.signin
+	gateSigninExclusiveMsg    = "-signin covers the whole app, so it cannot be used with -password or -host"                                           // copy: cli.exclusive
+	gateSetOnMsg              = "sign-in gate on for {app}"                                                                                            // copy: cli.set.on
+	gateSetPendingMsg         = "sign-in gate switching on for {app}. boxes pick it up within a minute or so; carlos gate list shows when it is done"  // copy: cli.set.pending
+	gateSetFailedMsg          = "sign-in gate not set on {app}: {reason}"                                                                              // copy: cli.set.failed
+	gateClearOffSigninMsg     = "sign-in gate off for {app}"                                                                                           // copy: NEW
+	gateClearPendingSigninMsg = "sign-in gate switching off for {app}. boxes pick it up within a minute or so; carlos gate list shows when it is done" // copy: NEW
+	gateClearFailedMsg        = "sign-in gate not cleared on {app}: {reason}"                                                                          // copy: cli.clear.failed
+	gateListSigninMsg         = "signin"                                                                                                               // copy: cli.list.signin
+	gateListPendingMsg        = "signin (pending)"                                                                                                     // copy: cli.list.pending
+	gateListPasswordMsg       = "password"                                                                                                             // copy: cli.list.password
+)
+
+// errGateSigninExclusive ends set or clear with the sentence alone, exit 1,
+// as log.Fatal did, before any console is asked.
+var errGateSigninExclusive = &exitError{code: 1, err: errors.New(gateSigninExclusiveMsg)}
+
+// gateNoArgs refuses a word left over after the flags, before any session
+// or app is resolved: `gate clear -signin staging` would otherwise act on
+// the configured default app, not staging.
+func gateNoArgs(fs *flag.FlagSet) error {
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	return nil
+}
+
+// flagsGiven is the set of flags named on the command line, whatever their
+// values: an empty -host is still a -host.
+func flagsGiven(fs *flag.FlagSet) map[string]bool {
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	return given
+}
+
+func signinFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("signin", false, gateSigninFlagMsg)
+}
+
+// runGateSignin is set -signin (on) and clear -signin: resolve, one request,
+// one line, and exit 1 when the console refused (the line has said why).
+func runGateSignin(consoleFlag string, acctRaw, acctIDRaw *string, app string, on bool) error {
+	sess := requireGateAPISession(consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, app, gateUsage)
+	if err := gateSigninApply(sess, acct, app2, on, stdout); err != nil {
+		return exitCode(1)
+	}
+	return nil
+}
+
+// signinGateAnswer is the doors' 200 body (preflight F12): the state asked
+// for, whether boxes are still catching up, and the cause of a stall.
+type signinGateAnswer struct {
+	State   string `json:"state"`
+	Pending *bool  `json:"pending"`
+	Cause   string `json:"cause"`
+}
+
+// instanceSigninGate is PUT (on) or DELETE (off)
+// /api/cli/apps/{account}/{app}/signin-gate. Every refusal is the console's
+// own sentence: a 409's names the wait, so Retry-After adds nothing to say.
+// A 200 counts only when it names the state asked for and says whether it
+// is pending; any other body ({}, null, the wrong state) is a failure, not
+// a change the answer never established.
+func (s *apiSession) instanceSigninGate(ctx context.Context, a apiAcct, app string, on bool) (signinGateAnswer, error) {
+	path := apiPath(a, app, "/signin-gate")
+	var (
+		status int
+		body   []byte
+		err    error
+	)
+	if on {
+		status, body, err = s.putJSON(ctx, path, struct{}{})
+	} else {
+		status, body, err = s.deleteJSON(ctx, path)
+	}
+	if err != nil {
+		return signinGateAnswer{}, err
+	}
+	if status != http.StatusOK {
+		return signinGateAnswer{}, apiErrorFromBody(status, body)
+	}
+	want := signinOffState
+	if on {
+		want = signinOnState
+	}
+	var out signinGateAnswer
+	if json.Unmarshal(body, &out) != nil || out.State != want || out.Pending == nil {
+		return signinGateAnswer{}, fmt.Errorf("unexpected response (status %d)", status)
+	}
+	return out, nil
+}
+
+// The states set and clear answer with (spec §22).
+const (
+	signinOnState  = "on"
+	signinOffState = "off"
+)
+
+// gateSigninApply sends the one request and prints its line: on, off, still
+// switching, or the console's refusal, which it also returns.
+func gateSigninApply(sess *apiSession, acct apiAcct, app string, on bool, w io.Writer) error {
+	done, pending, failed := gateSetOnMsg, gateSetPendingMsg, gateSetFailedMsg
+	if !on {
+		// Off speaks for the sign-in gate only. Whether the app is then open
+		// to everyone turns on a password the answer says nothing about, and
+		// no instance list can prove it (a list can be cut short or skip a
+		// record), so clear never claims it.
+		done, pending, failed = gateClearOffSigninMsg, gateClearPendingSigninMsg, gateClearFailedMsg
+	}
+	ans, err := sess.instanceSigninGate(context.Background(), acct, app, on)
+	paint := colorFor(w).ok
+	line := done
+	switch {
+	case err != nil:
+		paint, line = colorFor(w).bad, strings.ReplaceAll(failed, "{reason}", err.Error())
+	case *ans.Pending:
+		line = pending
+	}
+	// The colour covers the words before the app's name, as gateApply's do.
+	lead, rest, _ := strings.Cut(line, "{app}")
+	fmt.Fprintf(w, "%s%s%s\n", paint(lead), app, rest)
+	return err
 }

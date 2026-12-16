@@ -438,7 +438,7 @@ func TestFinishFleetFileSeedUsesDeploymentKey(t *testing.T) {
 	f := newFleetFileFixture(t)
 	f.fx.srv.cfg.SeedData, f.fx.srv.cfg.HibernateBucket = nil, ""
 	id := f.fleetSeedRecord(t, fileHost, seeds.StateRolledBack, "", "", time.Now())
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fileHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fileHost, id); err != nil {
 		t.Fatal(err)
 	}
 	f.requireNoRecord(t, fileHost)
@@ -590,7 +590,7 @@ func TestFleetFileSeedNoOwnerNeverFinished(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		f.fx.srv.seedsPass(context.Background(), now.Add(time.Duration(i)*2*time.Hour))
 	}
-	if err := f.fx.srv.finishSeed(context.Background(), "bab", fromApp, fileHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fileHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.state(t, fileHost); got != seeds.StateAborted {

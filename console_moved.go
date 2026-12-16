@@ -4,7 +4,10 @@ package main
 // consoleMovedError, in apimode.go, find and word the move; this offers to
 // log in to the new host. Split from apimode.go by concern.
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // consoleMovedOffered makes the offer once-per-process: polling verbs
 // (`logs -f`, authLogin's approval loop) hit the same 3xx every interval,
@@ -18,6 +21,16 @@ var consoleMovedOffered bool
 // whose contract is to degrade silently (whoami's memberships bonus line),
 // where even one prompt would make a working command look broken.
 var quietConsoleOffers bool
+
+// offerConsoleMovedFor is offerConsoleMoved for one request: a quiet one
+// (the sign-in watch door's, census finding 3) gets the typed error and no
+// offer.
+func offerConsoleMovedFor(ctx context.Context, e *consoleMovedError) error {
+	if isQuietRequest(ctx) {
+		return e
+	}
+	return offerConsoleMoved(e)
+}
 
 // offerConsoleMoved is the terminal's version of consoleMovedError: explain
 // the move, offer the standard device flow against the new host, and — when

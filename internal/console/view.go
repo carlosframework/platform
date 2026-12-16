@@ -318,7 +318,11 @@ type RouteView struct {
 	PublicHost string
 	// Replica mirrors registry.Route.Replica (a remote row: the record's
 	// role): an edge-checkout shard, for which no box derives a name.
-	Replica     bool
+	Replica bool
+	// SignIn is a host with a sign-in gate (registry.Route.SignIn, or the
+	// host's record, which wins over a local row not yet converged): shown
+	// by its record host, never its name host (advertisesName).
+	SignIn      bool
 	Hibernate   bool
 	Platform    bool
 	Restartable bool
@@ -710,7 +714,7 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 			Account:     rtAcct,
 			Environment: rt.Environment,
 			Caps:        capsFor,
-			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned, Replica: rt.Replica,
+			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned, Replica: rt.Replica, SignIn: rt.SignIn != "",
 			Restartable: release.Adoptable(rt),
 		}
 		if remote != nil && remote.labels {
@@ -804,6 +808,12 @@ func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]b
 			// hostname left samples under the same unit name.
 			if i, ok := ownLocal[rec.Host]; ok {
 				routes[i].since, routes[i].bounded = rec.CreatedAt, true
+				// A record carrying a sign-in gate wins over a local row
+				// not yet converged: another box may already enforce it,
+				// so the row is shown by its record host (advertisesName).
+				if rec.SignIn != nil {
+					routes[i].SignIn = true
+				}
 				if remote.labels {
 					// The record says where the instance is, and carries
 					// its move.

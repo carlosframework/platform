@@ -60,7 +60,7 @@ func TestTrashAppRefusesHeldFleetFileSeed(t *testing.T) {
 	if _, err := provision.SetRecordSeed(ctx, f.fx.rel, "bab", fromApp, fileHost, provision.SeedRolledBack(id)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.fx.srv.finishSeed(ctx, "bab", fromApp, fileHost, id); err != nil {
+	if err := f.fx.srv.finishSeed(ctx, testSigninHold(f.fx.srv), "bab", fromApp, fileHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if code, out := trash(); code != http.StatusOK {
@@ -161,12 +161,12 @@ func TestRetireHoldsAnUndecodableSeedRecord(t *testing.T) {
 			// account) is still the hold's.
 			put(`{"host":"` + holdHost + `","region":"fleet/pi","seed":{"id":"sd_x","kind":"file","state":"aborted"}}`)
 			var held *fleetSeedHoldError
-			if err := fx.srv.retireInstanceRecord(ctxOf(t), "bab", "titogo", holdHost, "test", "", retireAny); !errors.As(err, &held) {
+			if err := fx.srv.retireInstanceRecord(ctxOf(t), testSigninHold(fx.srv), "bab", "titogo", holdHost, "test", "", retireAny); !errors.As(err, &held) {
 				t.Fatalf("an undecodable held seed = %v, want the hold", err)
 			}
 			// A seed the hold cannot read: refused.
 			put(`{"host":"` + holdHost + `","seed":"garbled"}`)
-			if err := fx.srv.retireInstanceRecord(ctxOf(t), "bab", "titogo", holdHost, "test", "", retireAny); !errors.Is(err, errFleetSeedUnclassified) {
+			if err := fx.srv.retireInstanceRecord(ctxOf(t), testSigninHold(fx.srv), "bab", "titogo", holdHost, "test", "", retireAny); !errors.Is(err, errFleetSeedUnclassified) {
 				t.Fatalf("an unclassifiable seed = %v, want errFleetSeedUnclassified", err)
 			}
 			if holdRecord(t, fx) == nil {
@@ -174,7 +174,7 @@ func TestRetireHoldsAnUndecodableSeedRecord(t *testing.T) {
 			}
 			// No seed at all: corrupt, and retired as before.
 			put(`not json`)
-			if err := fx.srv.retireInstanceRecord(ctxOf(t), "bab", "titogo", holdHost, "test", "", retireAny); err != nil {
+			if err := fx.srv.retireInstanceRecord(ctxOf(t), testSigninHold(fx.srv), "bab", "titogo", holdHost, "test", "", retireAny); err != nil {
 				t.Fatalf("a corrupt body with no seed = %v, want it retired", err)
 			}
 		})

@@ -191,7 +191,7 @@ func TestPurgeRecoveryWritesNoRecord(t *testing.T) {
 			})
 			ctx := onCtx(t, l.fx.srv)
 			if err := l.fx.srv.withAppHost(l.fx.sqid, "shop", ltOne, func() error {
-				return l.fx.srv.purgeHostLocked(ctx, l.fx.sqid, "shop", ltOne, allocs, nil)
+				return l.fx.srv.purgeHostLocked(ctx, testSigninHold(l.fx.srv), l.fx.sqid, "shop", ltOne, allocs, nil)
 			}); err != nil {
 				t.Fatal(err)
 			}

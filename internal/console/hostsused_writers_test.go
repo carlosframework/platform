@@ -449,6 +449,8 @@ var createWriterSites = map[string]string{
 	"lifetimes_migrate.go Server.migrationMarkLocked provision.WriteRecord":             "exempt: an in-place rewrite of a present body",
 	"lifetimes_migrate.go Server.migrationFinishLocked provision.WriteRecord":           "exempt: an in-place rewrite of a present body",
 	"lifetimes_retire.go Server.retirementStepsLocked provision.WriteRecord":            "exempt: a tombstone of a present body",
+	"signin_touch.go Server.signinTouchOnce provision.WriteRecord":                      "exempt: the sign-in touch rewrites a present body on its etag, moving only the gate evidence fields",
+	"signin_converge.go Server.convergeSigninOnce provision.WriteRecord":                "exempt: the sign-in converge rewrites a present body on its etag, setting or removing only gate and signin",
 	"apiinstances.go Server.handleAPIInstanceCreate Server.createRecordMarked":          "marks",
 	"apiinstanceseed.go Server.createSeedRecord Server.createRecordMarked":              "marks",
 	"apisidecars.go Server.handleAPISidecarCreate Server.createSidecarMarked":           "marks",

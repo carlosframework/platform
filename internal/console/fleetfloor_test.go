@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -240,53 +239,24 @@ func TestFleetFloorJudgesAFirstPublication(t *testing.T) {
 	}
 }
 
-// fpReadHook runs between once, just before read number at of key: a read
-// the promotion makes after its up-front floor judgment and before the
-// binding one in fleetFloorPublish. Reserved, that is the preparation's
-// second read of the channel's pointer (reserveHostUpdate); unreserved,
-// reserveHostUpdate's read of the host floor, which finds none (the first
-// such read on a promote, the second on a rollback, whose own read of it
-// comes first).
-type fpReadHook struct {
-	release.Store
-	key     string
-	at      int
-	reads   int
-	between func()
-}
-
-func (s *fpReadHook) Get(ctx context.Context, key string) ([]byte, string, error) {
-	if key == s.key {
-		s.reads++
-		if s.reads == s.at && s.between != nil {
-			s.between()
-		}
-	}
-	return s.Store.Get(ctx, key)
-}
-
 // [§8 test 11 (a)] The judgment that no fleet exists holds through the
-// pointer write. A fleet created after the up-front judgment (and,
-// reserved, after the reservation) and before the publication refuses the
-// move: the floor is judged again under fleetFloorMu with the write. A
+// pointer write. A fleet created after the up-front judgment and before the
+// publication takes fleetFloorMu refuses the move: the floor is judged again
+// under it, before the reservation, so none is left held. A
 // first publication (no pointer) included, which is the case Task 9's
 // fleet-create barrier lets through. No pointer is written.
 func TestFleetFloorJudgesAgainAtPublication(t *testing.T) {
-	pointer := func(channel string) string { return release.SystemPointerKey("router", channel) }
 	cases := []struct {
 		name, mode, channel string
 		reserved            bool
-		key                 string
-		at                  int
 	}{
-		{"promote/reserved", "promote", "stable", true, pointer("stable"), 2},
-		{"promote/unreserved", "promote", "stable", false, hostfloor.Key, 1},
-		{"rollback/reserved", "rollback", "stable", true, pointer("stable"), 2},
-		{"rollback/unreserved", "rollback", "stable", false, hostfloor.Key, 2},
-		// No box follows canary, so its reservation finds nothing to
-		// reserve and the publication goes unreserved, after the
-		// preparation's read.
-		{"first-publication", "promote", "canary", true, pointer("canary"), 2},
+		{"promote/reserved", "promote", "stable", true},
+		{"promote/unreserved", "promote", "stable", false},
+		{"rollback/reserved", "rollback", "stable", true},
+		{"rollback/unreserved", "rollback", "stable", false},
+		// No box follows canary, so there is nothing to reserve and the
+		// publication would go unreserved.
+		{"first-publication", "promote", "canary", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -296,10 +266,10 @@ func TestFleetFloorJudgesAgainAtPublication(t *testing.T) {
 				unreserved(t, d)
 			}
 			ran := false
-			s.cfg.Releases = &fpReadHook{Store: d.Store, key: c.key, at: c.at, between: func() {
+			s.fleetFloorHooks.beforeLock = func() {
 				ran = true
 				fpCreateFleet(t, regPath, "home")
-			}}
+			}
 			var err error
 			if c.mode == "rollback" {
 				_, err = s.rollbackHostUpdate(t.Context(), "router", c.channel, "operator", false, false, false)
@@ -320,6 +290,9 @@ func TestFleetFloorJudgesAgainAtPublication(t *testing.T) {
 				fpNoPointer(t, s, "canary")
 			} else if v := currentVersion(t, s, d); v != "v0.32.0" {
 				t.Fatalf("the downgrade published: the pointer is at %s", v)
+			}
+			if o, err := d.Read(t.Context()); err != nil || len(o.Roster.Activations) != 0 {
+				t.Fatalf("after the refusal the roster is %+v, %v, want no activation held", o.Roster.Activations, err)
 			}
 		})
 	}

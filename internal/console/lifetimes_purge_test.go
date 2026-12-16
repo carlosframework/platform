@@ -67,7 +67,7 @@ func requirePurged(t *testing.T, l ltOn, rowGone bool) {
 func purgeCore(t *testing.T, srv *Server, ctx context.Context, want time.Time) error {
 	t.Helper()
 	defer srv.lockApp("bab", ltApp)()
-	return srv.purgeAppWithLifetimes(ctx, "bab", ltApp, want, time.Now())
+	return srv.purgeAppWithLifetimes(ctx, testSigninHold(srv), "bab", ltApp, want, time.Now())
 }
 
 func TestConsolePurgeRetiresEveryLifetime(t *testing.T) {
@@ -207,7 +207,7 @@ func TestConsolePurgeRetiresEveryLifetime(t *testing.T) {
 		go func() {
 			purged <- func() error {
 				defer l.fx.srv.lockApp("bab", ltApp)()
-				if err := l.fx.srv.purgeAppWithLifetimes(onCtx(t, l.fx.srv), "bab", ltApp, time.Time{}, time.Now()); err != nil {
+				if err := l.fx.srv.purgeAppWithLifetimes(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), "bab", ltApp, time.Time{}, time.Now()); err != nil {
 					return err
 				}
 				return l.fx.st.PurgeAppRow(OpsAccountID, ltApp)
@@ -217,7 +217,7 @@ func TestConsolePurgeRetiresEveryLifetime(t *testing.T) {
 		created := make(chan error, 1)
 		go func() {
 			rec := provision.Record{Schema: 1, Host: ltFresh, App: ltApp, Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
-			_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), rec, life.Lifetime)
+			_, err := l.fx.srv.createRecordWithLifetime(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), rec, life.Lifetime)
 			created <- err
 		}()
 		waitCount(t, &appWaits, 2, "the create to wait on the app lock")
@@ -314,7 +314,7 @@ func settleShop(t *testing.T, l ltOn) *AppLife {
 	t.Helper()
 	ctx := onCtx(t, l.fx.srv)
 	defer l.fx.srv.lockApp("bab", ltApp)()
-	if err := l.fx.srv.settleApp(ctx, OpsAccountID, "bab", ltApp, time.Now(), func(context.Context) bool { return true }); err != nil {
+	if err := l.fx.srv.settleApp(ctx, testSigninHold(l.fx.srv), OpsAccountID, "bab", ltApp, time.Now(), func(context.Context) bool { return true }); err != nil {
 		t.Fatalf("settle = %v", err)
 	}
 	life, err := l.fx.st.AppLife(OpsAccountID, ltApp)
@@ -576,7 +576,7 @@ func TestPurgeKeepsDomainClaims(t *testing.T) {
 		retire := func(at time.Time) {
 			t.Helper()
 			unlock := s.lockApp(d.AccountSqid, d.App)
-			err := s.retireDemoLocked(t.Context(), d, at, "operator")
+			err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, at, "operator")
 			unlock()
 			if err != nil {
 				t.Fatal(err)

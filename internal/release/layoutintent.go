@@ -454,6 +454,16 @@ const StatelessReplicasFloor = "v0.35.0"
 // and every box that can host the app are at it.
 const FleetSizesFloor = "v0.43.0"
 
+// SigninGateFloor is the first release that carries the sign-in gate (#852):
+// a box below it cannot enforce a gated record, so the console refuses to turn
+// the gate on until it and every box that can serve the record are at it. It
+// is one minor above the newest published release, v0.62.0; v0.57.0 to
+// v0.62.0 were cut without this work. If another release is cut before it
+// merges, re-pin this to the one that carries it.
+// TestSigninGateFloorPinned pins it, and TestSigninGateFloorTagCarriesTheFloor
+// fails once its tag exists without this constant.
+const SigninGateFloor = "v0.63.0"
+
 // ProcessSizesFloor is the first release that runs a sized worker in a
 // slice of its own (#1743, spec 2026-12-06-process-formation-design.md
 // §6.8). A box below it ignores the policy's process sizes and starts the

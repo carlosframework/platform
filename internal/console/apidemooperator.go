@@ -74,6 +74,8 @@ func (s *Server) handleAPIDemosTakedown(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	h, unhold := s.holdSigninShape() // spec §4.3: before the app lock
+	defer unhold()
 	unlock := s.lockApp(d.AccountSqid, d.App)
 	current, err := s.store.demoByID(r.Context(), d.ID)
 	if err != nil || current.AccountID != d.AccountID || current.AccountSqid != d.AccountSqid || current.App != d.App || current.Host != in.Host {
@@ -86,7 +88,7 @@ func (s *Server) handleAPIDemosTakedown(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, 503, demoCopy["DEMO-BUILD"])
 		return
 	}
-	err = s.retireDemoLocked(r.Context(), current, time.Now(), "operator")
+	err = s.retireDemoLocked(r.Context(), h, current, time.Now(), "operator")
 	// Only a committed identity fence permits an accepted response. External
 	// cleanup failures stay pending and are retried by the existing expiry loop.
 	fenced, readErr := s.store.demoByID(r.Context(), d.ID)

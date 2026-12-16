@@ -416,7 +416,7 @@ func (w *simWorld) del(app, host, outcome string) {
 func (w *simWorld) retire(app, host string) error {
 	ctx, done := w.unit()
 	defer done()
-	return w.srv().retireRecordWithLifetime(ctx, "bab", app, host, retireAny)
+	return w.srv().retireRecordWithLifetime(ctx, testSigninHold(w.srv()), "bab", app, host, retireAny)
 }
 
 // recover is one pass of the recovery worker.

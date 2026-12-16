@@ -193,7 +193,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	// Not the request's cancellation: a client leaving now must not turn a
 	// write that landed into an error.
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
-	err = s.createSeedRecord(writeCtx, c, rec)
+	err = s.createSeedRecord(writeCtx, c.hold, c, rec)
 	writeCancel()
 	if err != nil {
 		// A lifetime create refused, or left pending, wrote nothing this
@@ -211,7 +211,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 		// The write may have landed all the same: undo it by its seed id,
 		// which touches nothing if it did not.
 		log.Printf("console: import %s: write the record: %v", host, err)
-		s.unbeginImport(ctx, c, id, "a failed record write")
+		s.unbeginImport(ctx, c.hold, c, id, "a failed record write")
 		jsonError(w, http.StatusBadGateway, importFailed)
 		return
 	}
@@ -227,7 +227,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 		// which are spoken here.
 		storeRec, ok, err := s.instanceStoreProvisionFor(ctx, w, acct, app, rec.Environment, c.principal, id)
 		if !ok {
-			s.unbeginImport(ctx, c, id, "store provisioning")
+			s.unbeginImport(ctx, c.hold, c, id, "store provisioning")
 			switch {
 			case errors.Is(err, errSeedStoreTaken):
 				ref := seedStoreTakenRefusal(rec.Environment, app, storeRec)
@@ -243,7 +243,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	// created under the host's label since the door asked owns its apex.
 	if c.siblingLabel != "" {
 		if live, trashed, err := s.store.AppNameState(acct.ID, c.siblingLabel); err == nil && (live || trashed) {
-			s.unbeginImport(ctx, c, id, "a sibling app took the label")
+			s.unbeginImport(ctx, c.hold, c, id, "a sibling app took the label")
 			jsonError(w, http.StatusConflict, seedSiblingApexReason(host, c.siblingLabel))
 			return
 		}
@@ -272,7 +272,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 // store this seed made and deletes the record (spec §5.6's pre-swap path,
 // preflight M2). Neither is cut by the client leaving. A failure is
 // logged, and the record is left rolled-back for the sweep to finish.
-func (s *Server) unbeginImport(ctx context.Context, c seedCreate, id, why string) {
+func (s *Server) unbeginImport(ctx context.Context, h signinHold, c seedCreate, id, why string) {
 	sqid, app, host := c.acct.Sqid, c.app, c.rec.Host
 	bg := context.WithoutCancel(ctx)
 	rbCtx, rbCancel := context.WithTimeout(bg, instanceStoreTimeout)
@@ -286,7 +286,7 @@ func (s *Server) unbeginImport(ctx context.Context, c seedCreate, id, why string
 	}
 	finCtx, finCancel := context.WithTimeout(bg, storeTeardownTimeout+instanceStoreTimeout)
 	defer finCancel()
-	if err := s.finishSeed(finCtx, sqid, app, host, id); err != nil {
+	if err := s.finishSeed(finCtx, h, sqid, app, host, id); err != nil {
 		log.Printf("console: import %s: finish seed %s after %s: %v", host, id, why, err)
 	}
 }
@@ -488,6 +488,13 @@ func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
 	if !s.spoolImport(w, r, spool, seed, acct.Sqid, app) {
 		return
 	}
+	// Only now, with the client-paced body read and holding nothing else,
+	// the sign-in shape lock, shared, and protection judged (spec §4.3).
+	_, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	writeJSON(w, http.StatusAccepted, map[string]string{"state": "checking"})
 	handedOver = true
 	s.seedCopies.Add(1)
@@ -883,10 +890,10 @@ func committedRefusal(host string) string {
 // finishImport finishes a rolled-back import inline for a request: the
 // request's values, never its cancellation, so a client that leaves cannot
 // cut a teardown midway (preflight M15).
-func (s *Server) finishImport(r *http.Request, sqid, app, host, id string) error {
+func (s *Server) finishImport(r *http.Request, h signinHold, sqid, app, host, id string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), importFinishTimeout)
 	defer cancel()
-	return s.finishSeed(ctx, sqid, app, host, id)
+	return s.finishSeed(ctx, h, sqid, app, host, id)
 }
 
 // readDeletedRecord is the delete door's observation of host's record for
@@ -935,8 +942,13 @@ func (s *Server) handleAPIImportAbort(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The sign-in shape lock, shared, after the gate (which takes no lock)
+	// and before any other lock: a rolled-back import is finished here,
+	// record included (spec §4.3).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
 	id := rec.Seed.ID
-	if s.abortAnswered(w, r, acct.Sqid, app, host, rec.Seed) {
+	if s.abortAnswered(w, r, h, acct.Sqid, app, host, rec.Seed) {
 		return
 	}
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(r.Context()), instanceStoreTimeout)
@@ -952,7 +964,7 @@ func (s *Server) handleAPIImportAbort(w http.ResponseWriter, r *http.Request) {
 	case lostTransition(err):
 		// Another request got there first. Answer as a sequential abort
 		// would be answered after it; anything but this import is SD-N60.
-		if now := s.importNow(wctx, acct.Sqid, app, host, id); now != nil && s.abortAnswered(w, r, acct.Sqid, app, host, now) {
+		if now := s.importNow(wctx, acct.Sqid, app, host, id); now != nil && s.abortAnswered(w, r, h, acct.Sqid, app, host, now) {
 			return
 		}
 		s.importTransitionFailure(w, app, host, err)
@@ -972,14 +984,14 @@ func (s *Server) handleAPIImportAbort(w http.ResponseWriter, r *http.Request) {
 // already, and rolled-back is finished here. A finish that fails is
 // logged and still answers 200: the abort itself has landed, and the next
 // abort or the sweep finishes it.
-func (s *Server) abortAnswered(w http.ResponseWriter, r *http.Request, sqid, app, host string, seed *provision.SeedSource) bool {
+func (s *Server) abortAnswered(w http.ResponseWriter, r *http.Request, h signinHold, sqid, app, host string, seed *provision.SeedSource) bool {
 	switch seed.State {
 	case seeds.StateCommitted:
 		jsonError(w, http.StatusConflict, committedRefusal(host))
 	case seeds.StateAborted:
 		writeJSON(w, http.StatusOK, map[string]string{"state": seeds.StateAborted})
 	case seeds.StateRolledBack:
-		if err := s.finishImport(r, sqid, app, host, seed.ID); err != nil {
+		if err := s.finishImport(r, h, sqid, app, host, seed.ID); err != nil {
 			log.Printf("console: import %s: finish seed %s on abort: %v", host, seed.ID, err)
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"state": seeds.StateRolledBack})
@@ -1023,8 +1035,8 @@ func (s *Server) abortAnswered(w http.ResponseWriter, r *http.Request, sqid, app
 // (review I1). On a claim
 // console, where the finish runs nowhere, an uncommitted import is refused
 // as every import door refuses there.
-func (s *Server) refuseImportDelete(w http.ResponseWriter, r *http.Request, acct *Account, app, host string) (answered, finished bool) {
-	return s.importDeleteRule(w, r, acct, app, host, true)
+func (s *Server) refuseImportDelete(w http.ResponseWriter, r *http.Request, h signinHold, acct *Account, app, host string) (answered, finished bool) {
+	return s.importDeleteRule(w, r, h, acct, app, host, true)
 }
 
 // importDeleteRule is refuseImportDelete; again is whether a record that
@@ -1034,7 +1046,7 @@ func (s *Server) refuseImportDelete(w http.ResponseWriter, r *http.Request, acct
 // absence is the delete's own idempotent answer, so no delete runs that
 // could remove an import begun since; and otherwise the record is deleted
 // only while it is the one the rule read (deleteRead).
-func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, again bool) (answered, finished bool) {
+func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, h signinHold, acct *Account, app, host string, again bool) (answered, finished bool) {
 	sqid := acct.Sqid
 	obs, err := s.readDeletedRecord(r.Context(), sqid, app, host)
 	if err != nil {
@@ -1054,7 +1066,7 @@ func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *
 		// is left (lifetimes_retire.go).
 		if lifetimesUnit(r.Context()) {
 			ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
-			err := s.retireRecordWithLifetime(ctx, sqid, app, host, retireExpectAbsent)
+			err := s.retireRecordWithLifetime(ctx, h, sqid, app, host, retireExpectAbsent)
 			cancel()
 			if err != nil {
 				return s.deleteRefused(w, sqid, app, host, err)
@@ -1073,10 +1085,10 @@ func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *
 	// deleted outright (seedfile.go); a ready or placed one takes the
 	// ordinary delete, as --from's does.
 	if rec != nil && fileSeedUnreadied(rec) {
-		return s.fileSeedDeleteRule(w, r, acct, app, host, rec, again)
+		return s.fileSeedDeleteRule(w, r, h, acct, app, host, rec, again)
 	}
 	if rec == nil || !rec.Seed.Import() || rec.Seed.State == seeds.StateCommitted {
-		return s.deleteRead(w, r, acct, app, host, etag, again)
+		return s.deleteRead(w, r, h, acct, app, host, etag, again)
 	}
 	if s.cfg.HostClaim {
 		ref := seedClaimConsoleRefusal()
@@ -1126,7 +1138,7 @@ func (s *Server) importDeleteRule(w http.ResponseWriter, r *http.Request, acct *
 		jsonError(w, http.StatusConflict, fmt.Sprintf("%s is an import that is not committed. Abort the import instead.", host))
 		return true, false
 	}
-	if err := s.finishImport(r, sqid, app, host, id); err != nil {
+	if err := s.finishImport(r, h, sqid, app, host, id); err != nil {
 		return s.deleteRefused(w, sqid, app, host, fmt.Errorf("finish import seed %s: %w", id, err))
 	}
 	return true, true
@@ -1165,27 +1177,27 @@ func (s *Server) deleteRefused(w http.ResponseWriter, sqid, app, host string, er
 // A claim console retires records through the claim
 // (retireClaimHostRecord) and begins no import, so there the ordinary
 // delete runs as before: (false, false).
-func (s *Server) deleteRead(w http.ResponseWriter, r *http.Request, acct *Account, app, host, etag string, again bool) (answered, finished bool) {
+func (s *Server) deleteRead(w http.ResponseWriter, r *http.Request, h signinHold, acct *Account, app, host, etag string, again bool) (answered, finished bool) {
 	if s.cfg.HostClaim {
 		return false, false
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	var err error
-	if err = s.beginRecordDeletion(ctx, acct.Sqid, app, provision.RecordKey(acct.Sqid, app, host)); err == nil {
-		if lifetimesUnit(ctx) {
-			// Admitted on: a retirement through the tombstone, bound to this
-			// read (lifetimes_retire.go).
-			err = s.retireRecordWithLifetime(ctx, acct.Sqid, app, host, retireExpectETag(etag))
-		} else {
-			err = release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(acct.Sqid, app, host), etag)
-		}
+	key := provision.RecordKey(acct.Sqid, app, host)
+	if !lifetimesUnit(ctx) {
+		// Begins the deletion itself (beginRecordDeletion).
+		err = s.deleteRecordIfMatch(ctx, h, acct.Sqid, app, key, etag)
+	} else if err = s.beginRecordDeletion(ctx, acct.Sqid, app, key); err == nil {
+		// Admitted on: a retirement through the tombstone, bound to this
+		// read (lifetimes_retire.go).
+		err = s.retireRecordWithLifetime(ctx, h, acct.Sqid, app, host, retireExpectETag(etag))
 	}
 	switch {
 	case err == nil:
 		return true, true
 	case errors.Is(err, release.ErrCASConflict) && again:
-		return s.importDeleteRule(w, r, acct, app, host, false)
+		return s.importDeleteRule(w, r, h, acct, app, host, false)
 	}
 	return s.deleteRefused(w, acct.Sqid, app, host, err)
 }

@@ -59,23 +59,23 @@ import (
 // A console with host claims armed refuses: its record deletes go through
 // the claim (retireClaimHostRecord), and the seed doors refuse such a
 // console anyway (seedRegionReady).
-func (s *Server) finishSeed(ctx context.Context, sqid, app, host, seedID string) error {
+func (s *Server) finishSeed(ctx context.Context, h signinHold, sqid, app, host, seedID string) error {
 	if s.cfg.HostClaim {
 		return fmt.Errorf("finish seed %s of %s: this console has host claims armed, and finishes no seed", seedID, host)
 	}
 	if err := seeds.Check(host, seedID); err != nil {
 		return fmt.Errorf("finish seed %q of %q: %w", seedID, host, err)
 	}
-	err := s.finishSeedOnce(ctx, sqid, app, host, seedID)
+	err := s.finishSeedOnce(ctx, h, sqid, app, host, seedID)
 	if errors.Is(err, release.ErrCASConflict) {
 		// Another writer changed the record between the read and the
 		// delete. Every step is idempotent, so read it again once.
-		err = s.finishSeedOnce(ctx, sqid, app, host, seedID)
+		err = s.finishSeedOnce(ctx, h, sqid, app, host, seedID)
 	}
 	return err
 }
 
-func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID string) error {
+func (s *Server) finishSeedOnce(ctx context.Context, h signinHold, sqid, app, host, seedID string) error {
 	rec, etag, err := s.readRecord(ctx, sqid, app, host)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -140,10 +140,13 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 			return nil // another finish deleted the record
 		}
 	}
-	if err := s.beginRecordDeletion(ctx, sqid, app, provision.RecordKey(sqid, app, host)); err != nil {
-		return fmt.Errorf("delete the record of %s: %w", host, err)
-	}
+	// Off the lifetimes, the guarded delete begins the deletion itself
+	// (beginRecordDeletion), so it is not begun here too.
+	key := provision.RecordKey(sqid, app, host)
 	if lifetimesUnit(ctx) {
+		if err := s.beginRecordDeletion(ctx, sqid, app, key); err != nil {
+			return fmt.Errorf("delete the record of %s: %w", host, err)
+		}
 		// Admitted on: the record retires through its tombstone, bound to
 		// the last read that saw this seed (lifetimes_retire.go). A CAS
 		// conflict is finishSeed's one re-read.
@@ -151,10 +154,10 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 		if rec.Seed.DemoClaim() {
 			retire = s.retireRecordWithLifetimeLocked
 		}
-		if err := retire(ctx, sqid, app, host, retireExpectETag(etag)); err != nil {
+		if err := retire(ctx, h, sqid, app, host, retireExpectETag(etag)); err != nil {
 			return fmt.Errorf("retire the record of %s: %w", host, err)
 		}
-	} else if err := release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(sqid, app, host), etag); err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if err := s.deleteRecordIfMatch(ctx, h, sqid, app, key, etag); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete the record of %s: %w", host, err)
 	}
 	log.Printf("console: finished seed %s of %s/%s/%s", seedID, sqid, app, host)

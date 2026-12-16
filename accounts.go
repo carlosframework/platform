@@ -408,10 +408,15 @@ func runAccountsMigrate(args []string) {
 	// sealed to, and the copy is byte for byte. The config bundles are read
 	// once, here, into snap; the copy writes those validated bytes and
 	// never reads the source config again (accounts_sealed.go).
+	// Nor does a record carrying a sign-in gate (refuseSigninRecords): its
+	// bytes, read once here, are the ones the copy writes.
 	var snap configSnapshot
-	err = refuseDataRecords(ctx, store, plan)
+	records, err := refuseSigninRecords(ctx, store, plan)
 	if err == nil {
-		snap, err = snapshotConfig(ctx, store, *app, srcAcct, *to, plan)
+		err = refuseDataRecords(ctx, store, plan)
+	}
+	if err == nil {
+		snap, err = snapshotConfig(ctx, store, *app, srcAcct, *to, plan, records)
 	}
 	if err != nil {
 		log.Fatal(err)

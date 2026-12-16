@@ -87,7 +87,7 @@ func recordDeletions() map[string]recordDeletion {
 				}
 			},
 			func(t *testing.T, l lifetimesFx) bool {
-				return l.fx.srv.retireHostRecord(context.Background(), provision.RetireRef{Family: "sidecar", Account: "bab", App: ltApp,
+				return l.fx.srv.retireHostRecord(context.Background(), testSigninHold(l.fx.srv), provision.RetireRef{Family: "sidecar", Account: "bab", App: ltApp,
 					Host: provision.SidecarHost("bot", ltApp, "bab"), Name: "bot", By: "test"}) == nil
 			},
 			provision.SidecarRecordKey("bab", ltApp, "bot")},
@@ -102,7 +102,7 @@ func recordDeletions() map[string]recordDeletion {
 			func(t *testing.T, l lifetimesFx) { turnLifetimesOn(t, l.fx.srv, l.clock); instance(t, l) },
 			func(t *testing.T, l lifetimesFx) bool {
 				at := trashed(t, l)
-				return l.fx.srv.purgeAppWithLifetimes(context.Background(), "bab", ltApp, at, time.Now()) == nil
+				return l.fx.srv.purgeAppWithLifetimes(context.Background(), testSigninHold(l.fx.srv), "bab", ltApp, at, time.Now()) == nil
 			}, key},
 	}
 }
@@ -209,7 +209,7 @@ func TestDeletionWhilePendingOfACoveredUnreadableRecord(t *testing.T) {
 	}
 	forceHostsState(t, l.fx.srv, provision.HostsState{Mode: provision.HostsModeActive})
 	finish := checkHeld(t, l.fx.srv)
-	if err := l.fx.srv.deleteRecordIfMatch(ctx, "bab", ltApp, key, etag); err != nil {
+	if err := l.fx.srv.deleteRecordIfMatch(ctx, testSigninHold(l.fx.srv), "bab", ltApp, key, etag); err != nil {
 		t.Fatal(err)
 	}
 	finish()

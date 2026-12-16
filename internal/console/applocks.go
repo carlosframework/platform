@@ -1,6 +1,10 @@
 package console
 
-import "sync"
+import (
+	"context"
+	"sync"
+	"time"
+)
 
 // keyedLocks is a refcounted mutex per string key: storelock.go's shape with
 // the key built by the caller. Entries drop at zero references, so an app
@@ -132,6 +136,26 @@ func (l *keyedLocks) held(key string) bool {
 		return false
 	}
 	return true
+}
+
+// lockUntil is lock bounded by ctx: tryLock every signinWaitEvery until it
+// holds key's mutex or ctx ends (ok false, nothing held).
+func (l *keyedLocks) lockUntil(ctx context.Context, key string) (func(), bool) {
+	if unlock, ok := l.tryLock(key); ok {
+		return unlock, true
+	}
+	t := time.NewTicker(signinWaitEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-t.C:
+			if unlock, ok := l.tryLock(key); ok {
+				return unlock, true
+			}
+		}
+	}
 }
 
 // tryLock avoids reversing app-before-fleet order in a background pass.

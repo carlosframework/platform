@@ -68,6 +68,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/reqrec"
+	"github.com/carlosframework/platform/internal/signin"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -243,6 +244,16 @@ type Edge struct {
 	staticStore    release.Store
 	staticPub      ed25519.PublicKey
 	staticCacheDir string
+	// signinLists is what sign-in admission reads the accounts' revocation
+	// lists through (signin.go): with none, a sign-in target admits nobody.
+	signinLists signinListsHolder
+	// signinMirror is the revocation-list mirror EnableStatic builds and
+	// installs as signinLists (signin_mirror.go); signinMirrorStop ends its
+	// worker (tests). signinClock, when set, is the clock sign-in admission,
+	// its legs and the mirror judge on (SetSigninClock); nil is time.Now.
+	signinMirror     *SigninMirror
+	signinMirrorStop func()
+	signinClock      atomic.Pointer[func() time.Time]
 	// localStaticRoot, when set (WithLocalStatic), is the directory static
 	// routes are served from instead of staticStore. See localstatic.go.
 	localStaticRoot string
@@ -821,6 +832,11 @@ func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, erro
 // serve the extracted tree from cacheDir. Call Reload afterwards so existing
 // static routes pick up real handlers; without EnableStatic they 404.
 //
+// Its background reads (the static cache's sweep, the release follow and the
+// sign-in revocation mirror) start once the edge serves, not before. An edge
+// the caller serves from its own HTTP server must say so with MarkServing,
+// or they never start.
+//
 // Kind=="status" routes (statusHandlerFor, status.go) share this same store
 // handle rather than getting their own EnableXxx entry point: it's the same
 // deployment bucket, just a fixed unsigned three-key menu (status/index.html,
@@ -833,6 +849,10 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 	e.staticPub = pub
 	e.staticCacheDir = cacheDir
 	e.staticRecheck = staticRecheck
+	// The sign-in revocation mirror (spec §6.3), running from when the edge
+	// serves, for the process's life: a sign-in target admits nobody on an
+	// edge without it.
+	e.startSigninMirror(store, pub)
 	e.staticLive = nil
 	// Before any static handler exists: the cache's lock, held shared for
 	// the process's life, and whether this is the only edge using it
@@ -2641,6 +2661,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveLinkNotHere(w, r)
 		return
 	}
+	// The sign-in point (signin_legs.go): a sign-in target's legs and closed
+	// names, answered by the box holding the host by exact key.
+	if e.serveSignin(w, r, host, up, sel) {
+		return
+	}
 	// Recheck the selected row: reload may have published since entry, and
 	// no marked route may enter ordinary dispatch even outside the demo zone.
 	if ok && up.route.IsDemo() {
@@ -2846,50 +2871,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath &&
 		!up.route.IsForward()
 	if loginPost {
-		front := up
-		// Read whole, bounded in size and in time (readLoginBody), whoever
-		// judges it. The time bound was once only on the -tunnel branch
-		// below; every other login POST waited on its body for as long as
-		// the client liked, and a backhauled one held a slot toward this
-		// box while it did, so a few unfinished forms shut the hop for
-		// every host this box serves (hunt H5-M5).
-		b, ok := e.readLoginBody(w, r)
-		if !ok {
+		var answered bool
+		if up, loginPost, answered = e.settleLoginPost(w, r, host, up); answered {
 			return
-		}
-		var kept []byte
-		if front.tenancy.Arm == ArmTunnel && front.route.Gate == "" {
-			kept = b
-		}
-		r.Body = io.NopCloser(bytes.NewReader(b))
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-			return
-		}
-		// Resolve on the PATH of `next`, never on the raw string
-		// (loginLookupPath). A prefix whose target is served on another box
-		// is refused first (refuseLoginAcross, spec §7.3): never judged by
-		// the front's gate.
-		//
-		// A miss cannot happen — SafeNext yields a path on this host, and
-		// the worst case "/" resolves to the host's own route, the one
-		// already in up — but keeping the first up is the honest answer if
-		// the table changed underneath.
-		loginSel := e.selectUpstream(r, host, loginLookupPath(r))
-		if e.refuseLoginAcross(w, r, host, loginSel) {
-			return
-		}
-		if target, hit := loginSel.sameBox(); hit {
-			up = target
-			if e.admissionRefuses(w, r, up.route, up.tenancy.Arm) {
-				return
-			}
-		}
-		if kept != nil && loginPassesThrough(front, up) {
-			loginPost = false
-			r.Body = io.NopCloser(bytes.NewReader(kept))
-			r.ContentLength = int64(len(kept))
-			r.Form, r.PostForm = nil, nil
 		}
 	}
 
@@ -3073,7 +3057,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// so this is a stray or a probe, and forwarding a field named
 	// "password" to an app that never asked for it is the one outcome to
 	// rule out. Every other method leaves the path ordinary.
-	if loginPost && up.route.Gate == "" {
+	if loginPost && up.route.SignIn == "" && up.route.Gate == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -3273,9 +3257,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//
 	// A linked request is never cached, looked up or stored (ServeLinked),
 	// as a forward row is not on the hub; nor is a case 3 target (pathLRUAllowed).
+	//
+	// Nor is a gated route, by password or by sign-in (sign-in gate spec §9).
+	// The gate has admitted this request already, but the entry's identity
+	// (servedIdentity) survives a gate change: what was cached open or under
+	// one gate would answer visitors admitted by the next.
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == "" &&
-		!up.route.IsForward() && !markedRequest(r) && !e.pagesOptedIn(up) && !pinned && pathLRUAllowed(up)
+		!up.route.IsForward() && !up.route.Gated() && !markedRequest(r) && !e.pagesOptedIn(up) && !pinned && pathLRUAllowed(up)
 	var key CacheKey
 	if cacheable {
 		key = cacheKeyFor(r, host)
@@ -4736,8 +4725,33 @@ func bodyClientKey(r *http.Request) string {
 // (here, or a fleet edge's for a forward host), not to this app. A target
 // reached over a reverse channel keeps it for the gate on the far edge. It
 // reports whether the request goes on.
+//
+// The sign-in gate (#852, signin.go) comes first. A sign-in leg path is the
+// plain 404 here, whatever the route and whatever arm it dispatches to
+// (tunnel, customer fleet, link, share): the legs are answered only at the
+// sign-in point, and never reach tenant code (spec §9, pre-flight F4). A
+// sign-in target is told apart next: it never accepts carlos_gate, whatever
+// its Gate holds (spec §5.1), and a row carrying signin with no Gate is
+// never treated as ungated; it admits by pass (admitSignin). On every other
+// route the two sign-in cookies are stripped before today's carlos_gate
+// rule, which is unchanged.
 func (e *Edge) admitGate(w http.ResponseWriter, r *http.Request, up upstream, sel requestSelection) bool {
+	if signin.IsLegPath(r.URL.Path) {
+		signinNotFound(w, r)
+		return false
+	}
+	if up.route.SignIn != "" {
+		return e.admitSignin(w, r, up)
+	}
+	// Judged before either strip, then carlos_gate's rule, then the strip:
+	// in any other order one cookie's strip would drop the other's unread
+	// twin from the header, and with it the refusal.
+	cookies, ok := judgeSigninCookies(w, r)
+	if !ok {
+		return false
+	}
 	if up.route.Gate != "" {
+		cookies.Strip(r)
 		return e.gate.Admit(w, r, up.route.Host, up.route.Gate)
 	}
 	// LocalTarget alone, not with a non-empty Prefix: any selection of a
@@ -4749,7 +4763,63 @@ func (e *Edge) admitGate(w http.ResponseWriter, r *http.Request, up upstream, se
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return false
 	}
+	cookies.Strip(r)
 	return true
+}
+
+// settleLoginPost is ServeHTTP's login POST step (its long comment there
+// says why it sits where it does): the body read whole and bounded, the
+// form parsed, and the upstream re-resolved by the path of `next`. It
+// returns the settled upstream, whether the request is still a login POST
+// (false once passed down a -tunnel row whole, loginPassesThrough), and
+// whether it answered.
+func (e *Edge) settleLoginPost(w http.ResponseWriter, r *http.Request, host string, up upstream) (upstream, bool, bool) {
+	front := up
+	// Read whole, bounded in size and in time (readLoginBody), whoever
+	// judges it. The time bound was once only on the -tunnel branch
+	// below; every other login POST waited on its body for as long as
+	// the client liked, and a backhauled one held a slot toward this
+	// box while it did, so a few unfinished forms shut the hop for
+	// every host this box serves (hunt H5-M5).
+	b, ok := e.readLoginBody(w, r)
+	if !ok {
+		return up, true, true
+	}
+	var kept []byte
+	if front.tenancy.Arm == ArmTunnel && front.route.SignIn == "" && front.route.Gate == "" {
+		kept = b
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+		return up, true, true
+	}
+	// Resolve on the PATH of `next`, never on the raw string
+	// (loginLookupPath). A prefix whose target is served on another box
+	// is refused first (refuseLoginAcross, spec §7.3): never judged by
+	// the front's gate.
+	//
+	// A miss cannot happen — SafeNext yields a path on this host, and
+	// the worst case "/" resolves to the host's own route, the one
+	// already in up — but keeping the first up is the honest answer if
+	// the table changed underneath.
+	loginSel := e.selectUpstream(r, host, loginLookupPath(r))
+	if e.refuseLoginAcross(w, r, host, loginSel) {
+		return up, true, true
+	}
+	if target, hit := loginSel.sameBox(); hit {
+		up = target
+		if e.admissionRefuses(w, r, up.route, up.tenancy.Arm) {
+			return up, true, true
+		}
+	}
+	if kept != nil && loginPassesThrough(front, up) {
+		r.Body = io.NopCloser(bytes.NewReader(kept))
+		r.ContentLength = int64(len(kept))
+		r.Form, r.PostForm = nil, nil
+		return up, false, false
+	}
+	return up, true, false
 }
 
 // loginPassesThrough reports whether a login POST that arrived on front, an
@@ -4760,8 +4830,8 @@ func (e *Edge) admitGate(w http.ResponseWriter, r *http.Request, up upstream, se
 // passed: its gate at the hub judges it, or it answers 404. The arm is
 // the tenancy Reload gave the entry, the one shared decision.
 func loginPassesThrough(front, target upstream) bool {
-	return front.tenancy.Arm == ArmTunnel && front.route.Gate == "" &&
-		target.route.Host == front.route.Host && target.tenancy == front.tenancy && target.route.Gate == ""
+	return front.tenancy.Arm == ArmTunnel && !front.route.Gated() &&
+		target.route.Host == front.route.Host && target.tenancy == front.tenancy && !target.route.Gated()
 }
 
 // tunnelUpgradeError answers the tunnel transport's upgrade refusals for

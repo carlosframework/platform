@@ -95,7 +95,9 @@ domains-point	domains	both	domains point	POST /a/{sqid}/apps/{app}/domains/point
 domains-paths	domains	partial	domains paths [--set,--file,--clear]	GET /a/{sqid}/domains/{domain}			The domain page shows each address's path routes; only the CLI writes them.
 domains-placements	domains	gap	domains placements		wp-settings		
 domains-cert	domains	operator	domains cert import ; domains cert remove				Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it.
-gate	domains	both	gate set ; gate clear ; gate list	POST /a/{sqid}/apps/{app}/gate ; GET /a/{sqid}/apps/{app}/settings/{section}			
+gate	domains	both	gate set ; gate clear ; gate list	POST /a/{sqid}/apps/{app}/gate ; POST /a/{sqid}/apps/{app}/signin-gate ; GET /a/{sqid}/apps/{app}/settings/{section}			
+signin-begin	domains	console-only		GET /signin/begin			A step of a visitor's sign-in to a sign-in-gated app, reached from the app's Sign-in page.
+signin-authorize	domains	console-only		GET /signin/authorize			A step of a visitor's sign-in to a sign-in-gated app; the CLI's deploy watch gets its pass from its own door.
 ratelimit	domains	both	ratelimit show ; ratelimit set ; ratelimit clear	POST /a/{sqid}/apps/{app}/ratelimit ; GET /a/{sqid}/apps/{app}/settings/{section}			
 reserved	domains	gap	reserved show ; reserved set ; reserved clear		wp-settings		
 assets	domains	gap	assets status ; assets purge		wp-settings		

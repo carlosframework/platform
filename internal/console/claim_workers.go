@@ -37,6 +37,11 @@ func (s *Server) registerClaimWorkers() {
 		"ManagedFleets":                 s.StartManagedFleets,
 		"ManagedOrphanSweep":            s.StartManagedOrphanSweep,
 		"LinkSync":                      s.linkSyncLoop,
+		"SigninAttemptSweep":            s.StartSigninAttemptSweep,
+		"SigninRevocationSweep":         s.StartSigninRevocationSweep,
+		"SigninDrain":                   s.StartSigninDrain,
+		"SigninRenew":                   s.StartSigninRenew,
+		"SigninFinish":                  s.StartSigninFinish,
 	} {
 		s.jobs.declare(name)
 		e := claimEntry{Kind: "worker", Pattern: name, Handler: claimHandlerName(h)}

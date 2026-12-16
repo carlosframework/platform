@@ -56,7 +56,7 @@ func demoStartPublication(t *testing.T, s *Server, j, previous demobuild.Job) (D
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.publishDemo(t.Context(), d, j, out); err != nil {
+	if err := s.publishDemo(t.Context(), testSigninHold(s), d, j, out); err != nil {
 		t.Fatal(err)
 	}
 	return d, j

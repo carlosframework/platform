@@ -303,10 +303,11 @@ func pageServedHere(m map[string]upstream, rt registry.Route) bool {
 
 // pageRowEligible is the row half of pageServedHere: a ready instance this
 // box runs, not a forward row, not HA, not a sidecar, not unit-backed, with
-// no password gate, no import gate and the page switch on.
+// no gate of either kind (Route.Gated), no import gate and the page switch
+// on.
 func pageRowEligible(rt registry.Route) bool {
 	return rt.Kind == "instance" && !rt.IsForward() && !rt.HA && !rt.IsSidecar() && rt.Backing != registry.BackingUnit &&
-		rt.Status == "ready" && rt.Gate == "" && rt.ImportGate == "" && !rt.PagesOff
+		rt.Status == "ready" && !rt.Gated() && rt.ImportGate == "" && !rt.PagesOff
 }
 
 // pageReadable is the request half of the rule for reading the page cache:

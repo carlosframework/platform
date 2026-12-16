@@ -1,6 +1,9 @@
 package console
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // Record writes and the canary retire (#407). The canary retire re-lists the
 // app's records just before it deletes the channel pointer, and refuses if
@@ -20,6 +23,28 @@ import "context"
 func (s *Server) withRecordLock(acct, app string, write func() error) error {
 	defer s.lockApp(acct, app)()
 	if err := s.demoClaimAppMutationError(context.Background(), acct, app); err != nil {
+		return err
+	}
+	return write()
+}
+
+// withRecordLockUntil is withRecordLock with the wait for the app lock
+// bounded by ctx: the sign-in touch runs inside set's one deadline, so an
+// app operation holding the lock cannot keep set waiting past it. A wait
+// that ctx ends writes nothing and answers ctx's error.
+func (s *Server) withRecordLockUntil(ctx context.Context, acct, app string, write func() error) error {
+	key := acct + "/" + app
+	lockEvent("app", key, lockWaiting)
+	unlock, ok := s.appLocks.lockUntil(ctx, key)
+	if !ok {
+		return fmt.Errorf("waiting for the app lock: %w", ctx.Err()) // copy: NEW
+	}
+	lockEvent("app", key, lockHeld)
+	defer func() {
+		lockEvent("app", key, lockReleased)
+		unlock()
+	}()
+	if err := s.demoClaimAppMutationError(ctx, acct, app); err != nil {
 		return err
 	}
 	return write()

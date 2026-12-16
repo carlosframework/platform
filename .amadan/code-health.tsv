@@ -193,7 +193,7 @@ fatal	.	runDBQuery	log.Fatalf	1
 fatal	.	runDBQuery	os.Exit	1
 fatal	.	runDemoSnapshot	log.Fatal	2
 fatal	.	runDeploy	log.Fatal	10
-fatal	.	runDeploy	log.Fatalf	25
+fatal	.	runDeploy	log.Fatalf	23
 fatal	.	runDevbox	log.Fatal	1
 fatal	.	runDevbox	os.Exit	1
 fatal	.	runDomainBuyVerb	log.Fatal	5
@@ -1338,7 +1338,6 @@ db-no-context	internal/console	(*Server).advancePurchaseEffects	console.sqlHandl
 db-no-context	internal/console	(*Store).ARRSnapshots	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).AcceptInvite	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).AccountAnyBySqid	console.sqlHandle.QueryRow	1
-db-no-context	internal/console	(*Store).AccountBySqid	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AccountCLITokens	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).AccountDays	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).AccountTiers	console.sqlHandle.Query	1
@@ -1367,7 +1366,6 @@ db-no-context	internal/console	(*Store).AlertStepInputs	console.sqlHandle.Query	
 db-no-context	internal/console	(*Store).AlertUnsubscribes	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).AppAccounts	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).AppCount	console.sqlHandle.QueryRow	1
-db-no-context	internal/console	(*Store).AppFlags	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppNameState	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).AppRows	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).ApproveLinkAuth	console.sqlHandle.Exec	1
@@ -1468,7 +1466,6 @@ db-no-context	internal/console	(*Store).LatestEURRates	console.sqlHandle.QueryRo
 db-no-context	internal/console	(*Store).LifetimeHosts	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).LinkedApps	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).LinksForAccount	console.sqlHandle.Query	1
-db-no-context	internal/console	(*Store).LiveAppCount	console.sqlHandle.QueryRow	1
 db-no-context	internal/console	(*Store).LiveAppsCreated	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).LiveBillingAccounts	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).LiveDomainPurchases	console.sqlHandle.Query	1
@@ -1555,7 +1552,6 @@ db-no-context	internal/console	(*Store).ResolveSignIn	(*sql.Tx).Exec	3
 db-no-context	internal/console	(*Store).ResolveSignIn	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).RestoreAppRow	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).RestoreCheck	console.sqlHandle.QueryRow	1
-db-no-context	internal/console	(*Store).RestoringAppsIn	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).ResumeAlertConnector	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).RetryMoveLog	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).Revoke	console.sqlHandle.Exec	1
@@ -1640,7 +1636,6 @@ db-no-context	internal/console	(*Store).billingOpWhere	console.sqlHandle.QueryRo
 db-no-context	internal/console	(*Store).billingOpsWhere	console.sqlHandle.Query	1
 db-no-context	internal/console	(*Store).changed	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).checkoutIntentWhere	console.sqlHandle.QueryRow	1
-db-no-context	internal/console	(*Store).claimRawAdoptAppPolicy	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).claimRawDeleteLapseItem	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).claimRawDoorKeyAdvanceRevision	(*sql.Tx).Exec	1
 db-no-context	internal/console	(*Store).claimRawDoorKeyAdvanceRevision	(*sql.Tx).QueryRow	1
@@ -1660,7 +1655,6 @@ db-no-context	internal/console	(*Store).claimRawNewServicePrincipalScoped	consol
 db-no-context	internal/console	(*Store).claimRawProposeChange	(*sql.Tx).Exec	2
 db-no-context	internal/console	(*Store).claimRawProposeChange	console.sqlHandle.Begin	1
 db-no-context	internal/console	(*Store).claimRawPutLapseItem	console.sqlHandle.Exec	1
-db-no-context	internal/console	(*Store).claimRawRecordActivity	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).claimRawRecordAppPolicy	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).claimRawResignAppPolicy	console.sqlHandle.Exec	1
 db-no-context	internal/console	(*Store).claimRawRevokeCLIToken	console.sqlHandle.Exec	1
@@ -2159,19 +2153,18 @@ host-context	internal/host	validateServingParkRecord	context.Background	2
 host-context	internal/host	wireRawSecretPages	context.Background	1
 host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
-func-lines	.	runDeploy	-	329
 func-lines	.	runRoute	-	519
 func-lines	cmd/console	serve	-	346	# raised: public shares, Shares: shareSettings() in the console Config literal (one line; the parse lives in cmd/console/shares.go)
-func-lines	internal/activator	(*Service).doWakeOnce	-	571	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
+func-lines	internal/activator	(*Service).doWakeOnce	-	566	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	319
-func-lines	internal/console	(*Server).handleAPIInstanceCreate	-	776	# raised: #1743 Review D P2-2, process-size create admission before any paid store: two one-call checks (sizedCreateRefused, seed doors and the ordinary create) and one late-refusal call (lateCreateRefusal), after folding 22 lines into helpers
+func-lines	internal/console	(*Server).handleAPIInstanceCreate	-	772	# raised: #1743 Review D P2-2, process-size create admission before any paid store: two one-call checks (sizedCreateRefused, seed doors and the ordinary create) and one late-refusal call (lateCreateRefusal), after folding 22 lines into helpers
 func-lines	internal/console	(*Server).handleAPIShip	-	367
 func-lines	internal/console	(*Store).migrate	-	335
 func-lines	internal/console	TestDemoProtectionsSourceToLimitAndTakedown	-	412
 func-lines	internal/console	TestDemoSourceToLiveAndUpdate	-	383
 func-lines	internal/console	TestHAP2ProductionDoors	-	304
-func-lines	internal/edge	(*Edge).ServeHTTP	-	369
+func-lines	internal/edge	(*Edge).ServeHTTP	-	324
 func-lines	internal/edge	TestDemoAPIAliasBoundary	-	360
 func-lines	internal/edge	TestRegionalNameNeverLeavesItsRegion	-	330
 func-lines	internal/edge	TestTunnelWebSocketEndToEnd	-	327
@@ -2190,7 +2183,7 @@ func-lines	internal/host	plan14RequiredArtifactsRootRunner	-	374
 func-lines	internal/host	plan14TimerIntention	-	315
 func-lines	internal/host	plan14TimerIntention.func1	-	311
 func-lines	internal/host	rootFilesSeedIsolatedWitness	-	308
-func-lines	internal/host	runAgent	-	679	# raised: app edge rules (#1689): the ready hook's first line arms them (armEdgeRules) before the tunnel and link loops start; the body lives in edgerules_pass.go
+func-lines	internal/host	runAgent	-	676	# raised: app edge rules (#1689): the ready hook's first line arms them (armEdgeRules) before the tunnel and link loops start; the body lives in edgerules_pass.go
 func-lines	internal/host	runFilesSeedPreparationWithLive	-	390
 func-lines	internal/host	runServingParkPeerNamespace	-	538
 func-lines	internal/host	testRootMigrationBootstrap	-	364
@@ -2203,11 +2196,11 @@ func-lines	internal/registry	(*Registry).haJournal	-	402	# raised: ha-departure-
 func-lines	internal/release	PassFilter	-	399
 func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
-file-lines	.	apimode.go	-	4104
-file-lines	.	apimode_test.go	-	3530	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
-file-lines	internal/activator	activator.go	-	3785	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
+file-lines	.	apimode.go	-	4090
+file-lines	.	apimode_test.go	-	3500	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
+file-lines	internal/activator	activator.go	-	3752	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
 file-lines	internal/activator	activator_test.go	-	5471
-file-lines	internal/console	server.go	-	4023	# raised: #1743 merge of main, four Server fields the branch added (processSizeHooks, psBeforePersist and policyBeforeForget, nil test seams in production, and policyDiscoveredGen, the PZ-59 work list generation); main lowered the record to 4019 meanwhile
+file-lines	internal/console	server.go	-	3996	# raised: #1743 merge of main, four Server fields the branch added (processSizeHooks, psBeforePersist and policyBeforeForget, nil test seams in production, and policyDiscoveredGen, the PZ-59 work list generation); main lowered the record to 4019 meanwhile
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
 release-importers	internal/release	-	-	67	# raised: internal/inferencebox wires release.Store and CARLOS_RELEASE_PUBKEY into the inference gateway (plan 3 R1: core stays free of release)

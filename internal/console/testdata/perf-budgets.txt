@@ -34,6 +34,8 @@
 # Not requested: no fixture can drive these honestly.
 GET /auth/callback skip: needs a live OAuth state and makes a token POST to Keymail
 GET /auth/stepup/callback skip: needs a live OAuth state and makes a token POST to Keymail
+GET /signin/begin skip: a sign-in step that answers a redirect or a 400, not a screen; covered by TestSigninBeginNextNormalised
+GET /signin/authorize skip: a sign-in step that needs a live attempt cookie and an edge's voucher, and answers a redirect, a 400 or a 403; covered by TestSigninFlowThroughTheEdge
 GET /auth/cli/whoami skip: a bearer-token JSON door, not a screen; timed in production
 GET /a/{sqid}/apps/{app}/source skip: an authenticated archive download, not a screen; covered by TestAppSource
 GET /fleet/protection/data skip: the operator Protection page's JSON door, not a screen; the page makes the same reads (protectionview.go)

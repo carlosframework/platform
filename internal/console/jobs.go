@@ -380,6 +380,11 @@ var jobLabels = map[string]string{
 	"ManagedFleets":                 "Managed fleet provisioning", // COPY
 	"ManagedOrphanSweep":            "Managed orphan sweep",       // COPY
 	"LinkSync":                      copyLinkJobLabel,
+	"SigninAttemptSweep":            "Sign-in attempt cleanup",     // copy id jobs.signin_attempt_sweep
+	"SigninRevocationSweep":         "Old member removals cleanup", // copy id jobs.signin_revocation_sweep
+	"SigninDrain":                   "Member removals to boxes",    // copy id jobs.signin_drain
+	"SigninRenew":                   "Member list renewal",         // copy id jobs.signin_renew
+	"SigninFinish":                  "Sign-in gate switching",      // copy id jobs.signin_finish
 	// A request job (requestJobs).
 	"InstanceUsageRead": "Instance usage reads",
 }

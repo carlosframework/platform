@@ -170,10 +170,7 @@ func loadMeshKeys(ctx context.Context, s release.Store) (current, next []byte, e
 // side is what makes that safe, so switching signers over early costs
 // nothing and shortens how long a rotation needs both keys mirrored.
 func signingKey(current, next []byte) []byte {
-	if len(next) > 0 {
-		return next
-	}
-	return current
+	return edgeproof.SigningKey(current, next)
 }
 
 // signHop produces the value of the X-Carlos-Hop-Auth header: an

@@ -38,6 +38,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -370,6 +371,14 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	// The sign-in shape lock, shared, after the body and before any other
+	// lock, held through the attach: a protected app takes no domain, an
+	// instance catch-all included (spec §4).
+	h, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
 	// A team credential attaches an explicit hostname to one of its own
 	// instances and nothing more (§4): no first-route mint, no catch-all,
 	// no wildcard, no catchall, no platform door. Shape refusals, constant
@@ -501,7 +510,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// from the core's result: on the first-route branch the host IS the
 		// route the record just declared; on the alias branch it is the
 		// route the claim names.
-		res, ref := s.attachDomainAs(ctx, &v, acct, app, host, in.Kind, in.Channel, principal, in.Platform, message)
+		res, ref := s.attachDomainAs(ctx, h, &v, acct, app, host, in.Kind, in.Channel, principal, in.Platform, message)
 		if ref != nil {
 			setNoCapacityRetryAfter(w, ref)
 			// The app gone under the lifetime create's lock is the
@@ -1075,6 +1084,18 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 	paths := *in.Paths
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The sign-in shape lock, shared, before regionalMu and held through the
+	// write: no map is written on a protected app's claim, and none routes
+	// to a protected app's host (spec §4).
+	h, unhold, ok := s.signinDoorJSON(w, r, acct, app)
+	if !ok {
+		return
+	}
+	defer unhold()
+	if ref := s.refuseIfSigninTargetsProtected(ctx, h, slices.Collect(maps.Values(paths))); ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
 	// SetClaimPaths copies the claim it reads, Catchall included, and writes
 	// it back against that read's ETag. A write that leaves a catch-all on
 	// takes regionalMu (#447, Paul's ruling 8), so its read and write both
@@ -1244,6 +1265,10 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The sign-in shape lock, shared, before the locks below (spec §4.3):
+	// the first-route branch may remove a record (deleteRecordIfMatch).
+	h, unhold := s.holdSigninShape()
+	defer unhold()
 	// Admitted on, the claim read, the record and the claim release run
 	// inside the app lock and the hostname exclusion that every attach of
 	// the hostname holds from its claim to its record (lifetimes.go). A team
@@ -1287,7 +1312,7 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" && lifetimesUnit(ctx) {
 		// Admitted on: the record retires through its tombstone inside the
 		// two locks held above (domainattach.go detachRetireLocked).
-		ref, err := s.detachRetireLocked(ctx, acct.Sqid, app, host)
+		ref, err := s.detachRetireLocked(ctx, h, acct.Sqid, app, host)
 		if err != nil {
 			log.Printf("console: api domains detach %s/%s %s: record delete: %v", acct.Sqid, app, host, err)
 			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
@@ -1298,7 +1323,7 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if err == nil && cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
-		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, cur.RecordIncarnation, retireAny); err != nil {
+		if err := s.retireInstanceRecord(ctx, h, acct.Sqid, app, host, principal, cur.RecordIncarnation, retireAny); err != nil {
 			if ref, ok := fleetSeedHoldRefusal(err); ok {
 				jsonError(w, ref.Status, ref.Msg)
 				return

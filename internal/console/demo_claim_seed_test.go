@@ -105,7 +105,7 @@ func claimSeedConsole(t *testing.T) (*Server, claimOp) {
 }
 func TestDemoClaimFreshSeed(t *testing.T) {
 	s, op := claimSeedConsole(t)
-	rec, err := s.createDemoClaimSeed(t.Context(), op)
+	rec, err := s.createDemoClaimSeed(t.Context(), testSigninHold(s), op)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestDemoClaimFreshSeed(t *testing.T) {
 	if rec.Host != op.Target.Host || rec.Demo != nil || rec.DemoClaim != nil || rec.Region != op.Target.Region || rec.Seed.ClaimID != op.ID {
 		t.Fatalf("record: %+v", rec)
 	}
-	again, err := s.createDemoClaimSeed(t.Context(), op)
+	again, err := s.createDemoClaimSeed(t.Context(), testSigninHold(s), op)
 	if err != nil || again.Seed.ID != rec.Seed.ID {
 		t.Fatalf("retry %v %v", again, err)
 	}
@@ -188,7 +188,7 @@ func TestDemoClaimSeedCommitCleanup(t *testing.T) {
 				s.judge = provision.NewLifetimeJudge()
 				ctx = onCtx(t, s)
 			}
-			rec, err := s.createDemoClaimSeed(ctx, op)
+			rec, err := s.createDemoClaimSeed(ctx, testSigninHold(s), op)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -238,7 +238,7 @@ func TestDemoClaimSeedCommitCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			done, err := s.abortDemoClaimSeed(ctx, op)
+			done, err := s.abortDemoClaimSeed(ctx, testSigninHold(s), op)
 			if mode == "matching" || mode == "lifetimeOn" {
 				if err != nil || !done {
 					t.Fatalf("cleanup: %v %v", done, err)
@@ -249,7 +249,7 @@ func TestDemoClaimSeedCommitCleanup(t *testing.T) {
 				if _, _, err := s.readRecord(t.Context(), rec.Account, rec.App, rec.Host); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("record retained")
 				}
-				if done, err := s.abortDemoClaimSeed(ctx, op); !done || err != nil {
+				if done, err := s.abortDemoClaimSeed(ctx, testSigninHold(s), op); !done || err != nil {
 					t.Fatalf("retry: %v %v", done, err)
 				}
 			} else {
@@ -277,7 +277,7 @@ func TestDemoClaimSeedWaitsForAccountLock(t *testing.T) {
 		}
 	}()
 	done := make(chan error, 1)
-	go func() { _, err := s.createDemoClaimSeed(t.Context(), op); done <- err }()
+	go func() { _, err := s.createDemoClaimSeed(t.Context(), testSigninHold(s), op); done <- err }()
 	select {
 	case err := <-done:
 		t.Fatalf("seed creator passed a held account lock: %v", err)

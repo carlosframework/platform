@@ -114,7 +114,7 @@ BEGIN SELECT RAISE(ABORT, 'test: the retirement update is refused'); END`); err 
 // retireOn runs the retirement core on srv in a unit admitted on.
 func retireOn(t *testing.T, srv *Server, host string, expect provision.RetireExpectation) error {
 	t.Helper()
-	return srv.retireRecordWithLifetime(onCtx(t, srv), "bab", ltApp, host, expect)
+	return srv.retireRecordWithLifetime(onCtx(t, srv), testSigninHold(srv), "bab", ltApp, host, expect)
 }
 
 // quarantined is every quarantine copy of bab/shop/host.
@@ -382,7 +382,7 @@ func TestSeedFinishRetiresThroughTheTombstone(t *testing.T) {
 	if _, _, err := provision.WriteRecord(context.Background(), l.fx.rel, recKey(ltApp, ltOne), raw, body, etag); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.fx.srv.finishSeed(onCtx(t, l.fx.srv), "bab", ltApp, ltOne, id); err != nil {
+	if err := l.fx.srv.finishSeed(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), "bab", ltApp, ltOne, id); err != nil {
 		t.Fatalf("finish = %v", err)
 	}
 	requireRetired(t, l.fx.rel, ltApp, ltOne, 1)
@@ -690,7 +690,7 @@ func TestDelayedDeleteCannotEraseASuccessor(t *testing.T) {
 	recoverOn(t, second)
 	life, _ := l.fx.st.AppLife(OpsAccountID, ltApp)
 	rec := provision.Record{Schema: 1, Host: ltOne, App: ltApp, Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
-	if _, err := second.createRecordWithLifetime(onCtx(t, second), rec, life.Lifetime); err != nil {
+	if _, err := second.createRecordWithLifetime(onCtx(t, second), testSigninHold(second), rec, life.Lifetime); err != nil {
 		t.Fatalf("the successor's create = %v", err)
 	}
 	_, succ := rawOf(t, l.fx.rel, ltApp, ltOne)
@@ -1151,7 +1151,7 @@ func TestDetachMapsLifetimeErrors(t *testing.T) {
 						t.Fatalf("detach = %d %s, want 409 %q", code, body, c.msg)
 					}
 				} else {
-					ref := l.fx.srv.detachDomain(onCtx(t, l.fx.srv), l.acct(t), ltApp, ltDomain, "alice@keymail.dev")
+					ref := l.fx.srv.detachDomain(onCtx(t, l.fx.srv), testSigninHold(l.fx.srv), l.acct(t), ltApp, ltDomain, "alice@keymail.dev")
 					if ref == nil || ref.Status != http.StatusConflict || ref.Msg != c.msg {
 						t.Fatalf("detach = %+v, want 409 %q", ref, c.msg)
 					}

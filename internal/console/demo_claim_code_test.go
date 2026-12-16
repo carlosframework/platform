@@ -177,7 +177,7 @@ func TestDemoClaimCodeLegacyLinks(t *testing.T) {
 			if reason == "expired" {
 				now = time.Unix(d.CreatedAt+86400, 0)
 			}
-			if err := s.retireDemoLocked(t.Context(), d, now, reason); err != nil {
+			if err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, now, reason); err != nil {
 				t.Fatal(err)
 			}
 			var kind string
@@ -258,7 +258,7 @@ func TestDemoClaimCodeNeverLogged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.retireDemoLocked(t.Context(), d, time.Now(), "operator"); err != nil {
+	if err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator"); err != nil {
 		t.Fatal(err)
 	}
 	if out := logs.String(); strings.Contains(out, bearer) || strings.Contains(out, code) {

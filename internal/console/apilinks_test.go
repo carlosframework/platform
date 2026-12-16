@@ -621,7 +621,7 @@ func TestBodyAppDoorsRefuseLinkedApps(t *testing.T) {
 		if status, out := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", buyToken(t, f), buyBody()); status != http.StatusOK {
 			t.Fatalf("purchase for an ordinary app = %d %s", status, out)
 		}
-		_, ref := f.srv.attachDomain(context.Background(), f.acct, "blog", "www.shop.com", "", "", "owner@example.com")
+		_, ref := f.srv.attachDomain(context.Background(), testSigninHold(f.srv), f.acct, "blog", "www.shop.com", "", "", "owner@example.com")
 		if ref == nil || ref.Status != http.StatusConflict || ref.Msg != copyLD12 {
 			t.Fatalf("attach to a linked app = %+v; want 409 %q", ref, copyLD12)
 		}
@@ -1093,7 +1093,7 @@ func TestEveryAppDeleteRespectsLinked(t *testing.T) {
 		if err := MaterializeApps(ctx, fx.rel, fx.st); err != nil {
 			t.Fatal(err)
 		}
-		if err := fx.srv.settleApp(ctx, OpsAccountID, fx.sqid, "shop", now, always(true)); err != nil {
+		if err := fx.srv.settleApp(ctx, testSigninHold(fx.srv), OpsAccountID, fx.sqid, "shop", now, always(true)); err != nil {
 			t.Fatal(err)
 		}
 		fx.srv.sweepTrashedApp(ctx, release.TrashedApp{Account: fx.sqid, App: "shop"}, now)

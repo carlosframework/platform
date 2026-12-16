@@ -61,7 +61,8 @@ func (s *Server) systemFloorGate(ctx context.Context, component, channel, target
 // regional floors on it again under fleetFloorMu, replicaFloorMu and
 // regionalMu just before it publishes (fleetFloorPublish,
 // replicaFloorPublish, regionalFloorPublish). The stateless replicas floor
-// (replicaFloorJudge, no override) judges both a pointer and a first
+// (replicaFloorJudge, no override) and the sign-in floor
+// (signinChannelJudge, no override) judge both a pointer and a first
 // publication.
 func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, target string, allowRootfs, allowRegional, allowFleet bool) (*release.SystemPointer, string, error) {
 	cur, etag, err := release.GetSystemPointer(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key).RootPublicKey(), component, channel)
@@ -71,7 +72,10 @@ func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, ta
 		if err := s.fleetForwardFloorJudge(ctx, channel, nil, target, allowFleet); err != nil {
 			return nil, etag, err
 		}
-		return nil, etag, s.replicaFloorJudge(ctx, channel, nil, target)
+		if err := s.replicaFloorJudge(ctx, channel, nil, target); err != nil {
+			return nil, etag, err
+		}
+		return nil, etag, s.signinChannelJudge(ctx, channel, target)
 	}
 	if err != nil {
 		return nil, "", err
@@ -85,7 +89,13 @@ func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, ta
 	if err := s.fleetForwardFloorJudge(ctx, channel, cur, target, allowFleet); err != nil {
 		return cur, etag, err
 	}
-	return cur, etag, s.replicaFloorJudge(ctx, channel, cur, target)
+	if err := s.replicaFloorJudge(ctx, channel, cur, target); err != nil {
+		return cur, etag, err
+	}
+	// The sign-in floor's judge, early and unlocked, so a refused move
+	// reserves no activation; fleetFloorPublish judges again under
+	// signinFloorMu.
+	return cur, etag, s.signinChannelJudge(ctx, channel, target)
 }
 
 // rootfsFloorJudge is the rootfs half of systemFloorGate's decision, on a

@@ -178,7 +178,7 @@ func TestDemoClaimCommitRecoveryAbort(t *testing.T) {
 			claimLocalLeaseServer(t, s)
 			if mode == "operator" {
 				d, _ := s.store.demoByID(t.Context(), op.DemoID)
-				if err := s.retireDemoLocked(t.Context(), d, time.Now(), "operator"); !errors.Is(err, ErrDemoBusy) {
+				if err := s.retireDemoLocked(t.Context(), testSigninHold(s), d, time.Now(), "operator"); !errors.Is(err, ErrDemoBusy) {
 					t.Fatalf("operator bypass: %v", err)
 				}
 			} else if err := s.abortDemoClaim(t.Context(), op.ID, "test"); err != nil {

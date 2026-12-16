@@ -18,14 +18,14 @@ func TestClaimRecoveryAndRetirementAreInert(t *testing.T) {
 	}
 	s.StartClaimRecoveryPass(ctx) // Must return without a ticker or store reads.
 	ref := provision.RetireRef{Family: "instance", Account: "bab", App: "jam", Host: "shop.bab.example.com"}
-	if err := s.retireHostRecord(ctx, ref); err != nil {
+	if err := s.retireHostRecord(ctx, testSigninHold(s), ref); err != nil {
 		t.Fatal(err)
 	}
 	s.cfg.HostClaim = true
 	if err := s.claimRecoveryPass(ctx); !errors.Is(err, hostops.ErrContract) {
 		t.Fatal(err)
 	}
-	if err := s.retireHostRecord(ctx, ref); !errors.Is(err, provision.ErrClaimRetirer) {
+	if err := s.retireHostRecord(ctx, testSigninHold(s), ref); !errors.Is(err, provision.ErrClaimRetirer) {
 		t.Fatal(err)
 	}
 }

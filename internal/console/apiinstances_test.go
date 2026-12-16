@@ -949,8 +949,11 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 		// settings from one that never asked for any.
 		// "region_name" joined them with the region labels (spec §4): the
 		// record's region as a place and a code, from the cached name map.
-		if !slices.Equal(extra, []string{"gated", "health", "region_name", "settings_default", "staged_version"}) {
-			t.Errorf("%s carries extra keys %v, want exactly gated, health, region_name, settings_default and staged_version", rec.Host, extra)
+		// "gate_kind" and "signin_state" joined them with the sign-in gate
+		// (spec §22 item 3): which gate the record enforces, and what
+		// signin_gates says the owner asked for.
+		if !slices.Equal(extra, []string{"gate_kind", "gated", "health", "region_name", "settings_default", "signin_state", "staged_version"}) {
+			t.Errorf("%s carries extra keys %v, want exactly gate_kind, gated, health, region_name, settings_default, signin_state and staged_version", rec.Host, extra)
 		}
 	}
 }
