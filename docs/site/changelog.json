@@ -3,6 +3,326 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.62.0",
+      "date": "2026-12-16",
+      "sha": "1dba7a7ec193d9768725aa2da7401cdc4a67f761",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.62.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Fleet changes ask first when an instance has no saved copy.** An instance that is tied to a box, or moved to another one, needs a saved copy of its database to start there. CARLOS now checks before you tie an instance, add, drain, detach or remove a box, or start or end maintenance. If it doesn't know of a copy, it lists the instances and asks. Say no and nothing changes. Say yes and those instances may stay stopped. Scripts can name them with `--accept-no-saved-copy`.\n- **Stopped instances say why, and what to do.** If a box won't start an instance because its database has no saved copy, `carlos instances list` and the instance's page now say so. If the app keeps nothing on its box, make a new version of a release you already shipped with `carlos ship --from-release v12 --app shop --version v12-stateless --stateless`, then promote it. Nothing is rebuilt, and the stopped instance can start again. If the app keeps a database, contact support.\n- **Apps come back sooner when a box is updated.** An update used to start every running app on the box again, then stop them one by one before any could answer. That no longer happens. In a test with 15 running apps, the first one answered after 3 seconds instead of 49.\n- **Static sites go live everywhere within seconds.** Servers in a far region could keep the old release for several minutes after you promoted a new one.\n- **Apps shipped as a whole image start faster after the first time.** This covers `carlos console`, `carlos run` and ordinary starts. `carlos run` on one Rails app went from 62 seconds to 21.\n- **Capital letters in an address now work everywhere.** Some clients send `Shop.Example.com` with its capitals, and used to get a 404. Browsers never did.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes.\n- **Finish the roll before you tie or move instances.** A box on an older release can't tell the console which saved copies it has, so the new question can name instances that are fine. It can also name one whose first copy was made in the last hour.\n- **Expect the shorter interruption from the next update, not this one.** The old release still runs part of the update that installs this one.\n- **The nightly backup check now covers sleeping apps.** It compares a sleeping app's database with its restored backup. If they differ, the check fails and raises the same alert as a backup that has fallen behind. The first run can find differences that were already there.\n- **Names starting with `carlos-instance` are reserved.** If you route a hostname to your own systemd unit, that unit can't have such a name.\n- **Don't use image resizing yet.** The `carlos images` commands and the `--image-sizes` flag are in this release as groundwork, but no server resizes images.\n- **Rolling back.** You can roll back to v0.61.1 or v0.61.0. You lose the new question about saved copies, and updates interrupt apps for longer again."
+      },
+      "changes": [
+        {
+          "sha": "1dba7a7ec193d9768725aa2da7401cdc4a67f761",
+          "date": "2026-12-16",
+          "subject": "tests: stop the interrupted question outliving its test (#1969)",
+          "branch": "ask-interrupt-test-race",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ask-interrupt-test-race",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 1969,
+              "title": "Tied or moved fleet instances with no saved copy refuse to start",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "f8855891d48281065a0cccdcc2cbbd6f2374663c",
+          "date": "2026-12-15",
+          "subject": "host: edge restart no longer relaunches every instance (#1981)",
+          "branch": "hub-restart-1981",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/hub-restart-1981",
+          "commits": 10,
+          "discussions": [
+            {
+              "id": 1981,
+              "title": "Agent restart brings every awake instance back, then stops them one by one (33-60 s gap)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a4ce5dadab169391abcc880c2530ae3ae2335d41",
+          "date": "2026-12-15",
+          "subject": "edge: end local holds when shutdown begins; 256 held per host",
+          "branch": "hub-drain-1388",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/hub-drain-1388",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 1388,
+              "title": "Fleet apps go down whenever the hub's edge restarts",
+              "state": "open"
+            },
+            {
+              "id": 1718,
+              "title": "Instances on a hub box drop for ~20 s when the hub's edge restarts",
+              "state": "open"
+            },
+            {
+              "id": 1943,
+              "title": "Planned fleet box restart: ~1 s of 503s as its copy stops, with other copies healthy",
+              "state": "open"
+            },
+            {
+              "id": 1981,
+              "title": "Agent restart brings every awake instance back, then stops them one by one (33-60 s gap)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "4c0dcc2ef22e6dab8743f03a1d05e7ae86880ad6",
+          "date": "2026-12-15",
+          "subject": "fleets: ask the owner before a move leaves no saved copy (#1969)",
+          "branch": "never-saved-start-1969",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/never-saved-start-1969",
+          "commits": 20,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1969,
+              "title": "Tied or moved fleet instances with no saved copy refuse to start",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-ship",
+            "/docs/cli#carlos-instances",
+            "/docs/cli#carlos-instances-label",
+            "/docs/cli#instances-with-no-saved-copy"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "9c088cc1063649816e3ba164c1b083f1552c6878",
+          "date": "2026-12-14",
+          "subject": "Clear the two staticcheck findings on main (#1976)",
+          "branch": "host-case-lint",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/host-case-lint",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1976,
+              "title": "main is red: staticcheck SA4006 in internal/dbverify/dbverify.go:227",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "362386e155d51f974b60685bc6a8e9766b2cb1a2",
+          "date": "2026-12-14",
+          "subject": "edge: match a served host whatever its letter case (#1971)",
+          "branch": "edge-host-case",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/edge-host-case",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1971,
+              "title": "Edge answers 404 when the Host header has capitals",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "34434d3a007be9ed77219d350d68229a50ad39f0",
+          "date": "2026-12-14",
+          "subject": "edge: resize images at the edge, behind a stub helper (plan 1)",
+          "branch": "edge-image-resize-1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/edge-image-resize-1",
+          "commits": 41,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-ship",
+            "/docs/cli#carlos-deploy",
+            "/docs/cli#carlos-images"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a0c73058b46a48dfdb9dc79f1a9317994f326a36",
+          "date": "2026-12-14",
+          "subject": "changelog: add v0.61.1 (release step 11b)",
+          "branch": "changelog-v0.61.1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.61.1",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "ca6f19fffc4b9bb5a737399376e082247f89f8b6",
+          "date": "2026-12-14",
+          "subject": "The nightly backup check now compares a sleeping site's database with its",
+          "branch": "sleeping-backup-image",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/sleeping-backup-image",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 290,
+              "title": "#284 slice B design: replica freshness for both replicators, and where it shows",
+              "state": "open"
+            },
+            {
+              "id": 1935,
+              "title": "Nightly restore checks label unknown freshness as ok",
+              "state": "closed"
+            },
+            {
+              "id": 1946,
+              "title": "Cover expired leases and alert on persistent unknown backup freshness",
+              "state": "open"
+            },
+            {
+              "id": 1966,
+              "title": "Track inconclusive sleeping backup checks and dropped first-night evidence",
+              "state": "open"
+            },
+            {
+              "id": 1967,
+              "title": "Skip checkpointIfNeeded during Litestream’s final DB.Close sync",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d2a3f247515ec4da694a524da27038a9f3f6bb42",
+          "date": "2026-12-14",
+          "subject": "host: read rootfs images through the page cache (#1965)",
+          "branch": "rootfs-image-cache",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/rootfs-image-cache",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 1965,
+              "title": "Rootfs images are read cold on every mount: a Rails console takes about a minute",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "83624b6c6177d6053210fbd03bd7cc31e74ab602",
+          "date": "2026-12-14",
+          "subject": "edge: a static release goes live in seconds, everywhere (#1964)",
+          "branch": "static-live-in-seconds",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/static-live-in-seconds",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 1964,
+              "title": "Static deploys take minutes to reach far regions, and deploy says they are live everywhere",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.61.1",
       "date": "2026-12-14",
       "sha": "d61f492217b7f0bfc8bc8f3d783f2aef8b4c0494",
