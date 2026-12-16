@@ -36,7 +36,7 @@ func TestADelayedStartAcceptedBeforeTheFenceIsRefusedWhenItRegisters(t *testing.
 // A start after a stop, from the same keep-alive client, runs.
 func TestAKeepAliveClientsStartAfterAStopRuns(t *testing.T) {
 	host := "reuse.example.com"
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv1\n"}}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("inv1")}}
 	_, sock := serveOnSocket(t, ctl)
 	var dials int
 	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -64,7 +64,7 @@ func TestAKeepAliveClientsStartAfterAStopRuns(t *testing.T) {
 // of a fence outlives the server: a restarted instance-control has none.
 func TestTheFenceCoversOnlyStartsAcceptedBeforeTheStop(t *testing.T) {
 	host := "after.example.com"
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv1\n"}}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("inv1")}}
 	s, c := newServer(t, ctl)
 	stop := post(t, c, "/stop?host="+host+"&role=run")
 	stop.Body.Close()
@@ -83,7 +83,7 @@ func TestTheFenceCoversOnlyStartsAcceptedBeforeTheStop(t *testing.T) {
 		t.Fatalf("the stop's refusal of new starts outlived it (%d)", stopping)
 	}
 	// A restarted service: the fence lived in memory only.
-	_, c2 := newServer(t, &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv2\n"}})
+	_, c2 := newServer(t, &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("inv2")}})
 	again := post(t, c2, "/start?host="+host+"&role=run&memory_max=536870912")
 	again.Body.Close()
 	if again.StatusCode != http.StatusOK {
@@ -119,7 +119,7 @@ func heldStart(t *testing.T, ctl *fakeCtl, c *http.Client, host string) (release
 // Liveness 2: the join is per host. Host A's attempt will not join; /start
 // and /stop of host B answer at once while A's /stop is still joining.
 func TestAStuckJoinDelaysNoOtherHost(t *testing.T) {
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv1\n"}}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("inv1")}}
 	_, c := newServer(t, ctl)
 	gate := heldStart(t, ctl, c, "stuck.example.com")
 	stopA := postAsync(c, "/stop?host=stuck.example.com&role=run")
@@ -148,7 +148,7 @@ func TestAStuckJoinDelaysNoOtherHost(t *testing.T) {
 // same error within the bound, and joins it once it returns.
 func TestAStuckStopAnswersAndTheNextStopDoesNotHang(t *testing.T) {
 	host := "wedged.example.com"
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv1\n"}}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("inv1")}}
 	_, c := newServer(t, ctl, func(s *Server) { s.legacyJoin = 200 * time.Millisecond })
 	gate := heldStart(t, ctl, c, host)
 	stopOnce := func() (int, string, time.Duration) {
@@ -179,7 +179,7 @@ func TestAStuckStopAnswersAndTheNextStopDoesNotHang(t *testing.T) {
 // /start and seed /stop answer at once.
 func TestOtherVerbsPassThroughDuringALegacyStop(t *testing.T) {
 	host := "verbs.example.com"
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv1\n"}}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("inv1")}}
 	_, c := newServer(t, ctl)
 	gate := heldStart(t, ctl, c, host)
 	stop := postAsync(c, "/stop?host="+host+"&role=run")

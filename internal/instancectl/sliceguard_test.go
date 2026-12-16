@@ -688,7 +688,7 @@ var sliceUses = map[string]sliceUse{
 
 	// Units that never run in a worker slice.
 	"instancectl.Server.killGen":           {classes: classConstruct, copyOnly: roleReason},
-	"instancectl.Server.handleSeed":        {classes: classConstruct, copyOnly: roleReason},
+	"instancectl.Server.stopSeed":          {classes: classConstruct, copyOnly: roleReason + ": handleSeed's cgroup wait, moved here whole (binary jit #405)"},
 	"activator.ExecBackend.newUnitProcFor": {classes: classConstruct, copyOnly: roleReason + "; a rootfs unit's events bypass p.slice through unitEvents (C3)"},
 
 	// gVisor, demo, probe and claim-unit paths.
@@ -745,6 +745,9 @@ var sliceUses = map[string]sliceUse{
 	"instancectl.isHostSliceName":                 {classes: classConstruct, copyOnly: egressSliceReason + ": a name test that admits worker slices; due files are one per physical slice (spec §6.5)"},
 	"instancectl.EgressAsserter.dischargeIdle":    {classes: classConstruct, copyOnly: egressSliceReason + ": what that slice owes, under its copy's lock (spec §6.5)"},
 	"instancectl.EgressAsserter.closeUnnamed":     {classes: classConstruct, copyOnly: egressSliceReason + ": a slice no host is known for is closed, under its copy's lock (spec §6.5)"},
+	// Binary jit's egress gate (#405 decision 5): restartGate keys its
+	// owner registration by the instance ID of the slice reach hands it.
+	"instancectl.sliceInstanceID": {classes: classConstruct, copyOnly: "one physical slice, a copy's or a worker's, as reach hands it to restartGate (from assert's HostSlices or the sweep's walk): CopySliceOf maps a worker's slice to its copy's, so either names the copy's one instance ID, the key every owner registration of that copy uses (spec §6.5, one identity per copy)"},
 
 	// A capped worker's start (task 2). The start builds the slice and
 	// hands it to rootfsView and rootfsPlaced, which are consumers

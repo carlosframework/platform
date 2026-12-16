@@ -51,7 +51,7 @@ func TestFleetSizeRootValidator(t *testing.T) {
 		}
 	})
 	t.Run("fleet gate 8 GiB", func(t *testing.T) {
-		ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+		ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("abc123")}}
 		_, c := newServer(t, ctl, fleetGate(8*fleetGiB))
 		six := strconv.FormatInt(6*fleetGiB, 10)
 		resp := post(t, c, "/start?host="+host+"&role=run&memory_max="+six)

@@ -19,6 +19,20 @@ func ValidateStateless(m *Manifest) error {
 	return nil
 }
 
+// ErrJITKind refuses jit on a release that runs nothing: a static site.
+//
+// COPY: BJ-C3
+var ErrJITKind = errors.New("jit belongs to binary and rootfs releases only")
+
+// ValidateJIT accepts the additive jit declaration only on executable
+// releases, as ValidateStateless does stateless.
+func ValidateJIT(m *Manifest) error {
+	if m.JIT && m.Kind != "binary" && m.Kind != KindRootfs {
+		return ErrJITKind
+	}
+	return nil
+}
+
 func putImmutableManifest(ctx context.Context, s Store, acct string, m *Manifest, raw []byte) error {
 	err := putImmutable(ctx, s, ManifestKey(acct, m.App, m.Version), raw)
 	if err == nil {

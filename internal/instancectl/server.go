@@ -46,6 +46,22 @@ import (
 // source; nothing from a request reaches systemctl as a string.
 type Server struct {
 	removeSandbox func(string) error // private unprivileged cleanup seam
+	// readStagedManifest is resolveBinaryJIT's manifest read; nil is
+	// release.ReadStagedManifest. Tests count the reads (#405).
+	readStagedManifest func(optDir, acct, ver, app string) (*release.Manifest, error)
+	// jitGateHook, when set, runs as jitOwnerGate begins: tests pause a
+	// start there to interleave another (#405 P1-1).
+	jitGateHook func(host, unit string)
+	// jitRemovalHook, when set, runs as soon as a jit drop-in removal has
+	// been attempted (jitRemoved), before anything after it: tests suspend
+	// a removal at the point where its reload debt must already be
+	// published (#405, Astra branch review R3 P1-1).
+	jitRemovalHook func(unit string)
+	// hostClaims are the owner registrations of the starts and egress
+	// restarts in flight, keyed by instance ID (provision.InstanceID; see
+	// claimOwner), never by host name.
+	hostClaimsMu sync.Mutex
+	hostClaims   map[string]*hostClaim
 
 	// Rechecked on bundle construction; starts retain these under the host fence.
 	gvisorStaged                   sync.Map
@@ -242,6 +258,10 @@ type Server struct {
 
 	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
 	cgroupWaitBudget time.Duration
+	// seedCleanupBudget bounds each of handleSeed's detached stretches
+	// (the reads, checks and cleanup around its submissions); 0 is 30s.
+	// Tests shorten it.
+	seedCleanupBudget time.Duration
 
 	// genMu guards genStarting, the BINARY generation units a start is
 	// preparing now. The leftover sweep never removes the files of one of
@@ -318,9 +338,12 @@ type Server struct {
 	// jitReloadedThrough is the count a successful daemon-reload began
 	// after, and jitReloadedOnce is false until this service's first
 	// successful reload, because a restarted service cannot know what
-	// systemd has loaded.
+	// systemd has loaded. jitRemovalsPending counts the removals in
+	// progress (beginJITRemoval): each owes a reload from before its file
+	// goes until its outcome is recorded.
 	jitRemovals, jitReloadedThrough uint64
 	jitReloadedOnce                 bool
+	jitRemovalsPending              int
 
 	// imageDigests caches validateStagedImage's hashes by file identity.
 	imageDigests imageDigests
@@ -1048,13 +1071,44 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		s.startRootfs(w, r, req)
 		return
 	}
-	if req.gen != 0 {
-		s.startGen(w, r, req)
+	unit := UnitName(req.role, req.host)
+	switch {
+	case req.gen != 0:
+		unit = GenUnitName(req.host, req.gen)
+	case family == execsandbox.FamilyGVisor:
+		unit = GVisorUnitName(req.host)
+	}
+	// The host's owner, read once for this start and registered until it
+	// returns: its staged-exe check, its jit decision and its drop-in's
+	// stamp all use it (#405 decision 2), and a different owner's start or
+	// egress restart meanwhile is refused (P1-1 ruling).
+	owner, ownerErr, release, err := s.claimHostOwner(req.host)
+	if err != nil {
+		http.Error(w, "not starting "+unit+": "+err.Error(), http.StatusConflict)
 		return
 	}
-	unit := UnitName(req.role, req.host)
-	if family == execsandbox.FamilyGVisor {
-		unit = GVisorUnitName(req.host)
+	defer release()
+	// A generation naming the serving build, a sidecar naming its
+	// generation's staged build, or a run unit naming the build its cold
+	// wake recorded, is validated against that owner (validateStagedExeFor:
+	// the owner's own VersionPath, the attempt's digest) before root reads
+	// any manifest the request's version selects, and before anything is
+	// laid out (Astra branch review R3 P2-7). Only then is jit decided, from
+	// that validated build alone (rule 6). A demo box refuses a jit release
+	// here, before the generation dispatch and before any gVisor
+	// preparation (decision 7).
+	exeAt := time.Now()
+	if s.refuseStagedExe(w, req, unit, owner, ownerErr) {
+		return
+	}
+	exeCheck := time.Since(exeAt)
+	version, jit := s.resolveBinaryJIT(owner, req.host, req.exe)
+	if s.refuseJIT(w, req.host, unit, jit) {
+		return
+	}
+	if req.gen != 0 {
+		s.startGen(w, r, req, owner, version, jit, exeCheck)
+		return
 	}
 	if unit == "" {
 		// Only a worker has no binary unit, and parseRequest refused it
@@ -1078,12 +1132,6 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 
 	}
 
-	// A sidecar naming its generation's staged build, or a run unit naming
-	// the build its cold wake recorded, is validated before anything is
-	// laid out, under the generation rule (validateStagedExe).
-	if s.refuseStagedExe(w, req, unit) {
-		return
-	}
 	if req.role == RoleRun {
 		if err := s.clearLegacyClaimLaunch(ctx, req.host); err != nil {
 			http.Error(w, "start: "+err.Error(), http.StatusBadGateway)
@@ -1091,6 +1139,14 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExeAt(req.host, req.exe) }) {
+		return
+	}
+	// The jit drop-in agrees with this start's owner and decision before
+	// systemd may start the unit (rule 4). A gVisor unit has no drop-in of
+	// this kind, so the gate does nothing for it; its jit was refused above
+	// on the demo box it runs on.
+	if _, err := s.jitOwnerGate(ctx, req.host, unit, owner, wantOf(jit), false); err != nil {
+		http.Error(w, "not starting "+unit+": "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	// A sidecar start names its instance's staged build with generations
@@ -1153,13 +1209,28 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
-	if err != nil {
-		http.Error(w, "show: "+err.Error(), http.StatusBadGateway)
+	if family == execsandbox.FamilyGVisor {
+		// A gVisor unit is not a binary jit unit: its show is unchanged.
+		inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
+		if err != nil {
+			http.Error(w, "show: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
+		writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: strings.TrimSpace(inv)})
 		return
 	}
-	s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
-	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: strings.TrimSpace(inv)})
+	// The unit must run with the MemoryDenyWriteExecute this start decided
+	// (#405 decision 8); otherwise it is stopped, its drop-in kept for the
+	// next start's gate, and the reload owed.
+	inv, ok := s.binaryPlaced(ctx, w, req.host, unit, jit, func(msg string) {
+		s.abandonUnit(ctx, w, req.host, unit, msg, func(...string) error { return nil })
+	})
+	if !ok {
+		return
+	}
+	s.logf("instance-control: %s: started %s%s memory.max=%d%s", req.host, unit, fromVersion(version), req.tier.MemoryMax, jitNote(jit))
+	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv})
 }
 
 // parseShow reads systemctl show's KEY=value lines.
@@ -1213,10 +1284,25 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	unit := UnitName(RoleSeed, req.host)
-	if s.refuseStagedExe(w, req, unit) {
+	owner, ownerErr, release, err := s.claimHostOwner(req.host)
+	if err != nil {
+		http.Error(w, "not starting "+unit+": "+err.Error(), http.StatusConflict)
+		return
+	}
+	defer release()
+	if s.refuseStagedExe(w, req, unit, owner, ownerErr) {
+		return
+	}
+	version, jit := s.resolveBinaryJIT(owner, req.host, req.exe)
+	if s.refuseJIT(w, req.host, unit, jit) {
 		return
 	}
 	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExeAt(req.host, req.exe) }) {
+		return
+	}
+	// Both submissions below run on the drop-in this gate leaves (rule 4).
+	if _, err := s.jitOwnerGate(ctx, req.host, unit, owner, wantOf(jit), false); err != nil {
+		http.Error(w, "not starting "+unit+": "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	if err := s.setTier(ctx, req.host, req.tier); err != nil {
@@ -1229,14 +1315,24 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A oneshot's start job completes when ExecStart exits; RemainAfterExit
-	// keeps the unit loaded with its result until the stop below.
-	invBefore := s.showValue(ctx, "InvocationID", unit)
+	// keeps the unit loaded with its result until the stop below. The
+	// start blocks for the whole seed, so the unit is checked before each
+	// submission (#405 decision 8): systemd must hold it loaded with the
+	// MemoryDenyWriteExecute this start decided.
+	// A failed invocation lookup is not proof that none exists (Astra
+	// Task 4 review P2-2): a refusal then stops and waits as for one that
+	// does.
+	invBefore, invErr := s.showValueErr(ctx, "InvocationID", unit)
+	if err := checkMDWE(unit, s.showValue(ctx, "MemoryDenyWriteExecute", unit), jit); err != nil {
+		s.refuseSeed(ctx, w, req.host, unit, err.Error(), invBefore != "" || invErr != nil)
+		return
+	}
 	startOut, startErr := s.Systemctl(ctx, "start", unit)
 
 	// See the handler doc comment: everything past this point belongs to
 	// the server, not the client, so it runs on a context of the server's
 	// own rather than one the client's disconnect can cancel.
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.seedCleanup())
 	defer cancel()
 
 	invAfter := s.showValue(dctx, "InvocationID", unit)
@@ -1246,27 +1342,56 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, execsandbox.ErrRole.Error(), 503)
 			return
 		}
-		startOut, startErr = s.Systemctl(dctx, "start", unit)
-		if retry := s.showValue(dctx, "InvocationID", unit); retry == "" || retry == invAfter {
-			// Still this server's unit to clean up even though the request
-			// is about to fail: leaving it running would strand the NEXT
-			// /seed on this same stale-invocation guard forever.
-			s.stopUnit(dctx, unit)
-			http.Error(w, "seed: "+unit+" would not leave its stale invocation "+invAfter, http.StatusBadGateway)
+		if err := checkMDWE(unit, s.showValue(dctx, "MemoryDenyWriteExecute", unit), jit); err != nil {
+			s.refuseSeed(dctx, w, req.host, unit, err.Error(), true)
+			return
+		}
+		// The retry is a whole seed run, which systemd lets take up to the
+		// unit's TimeoutStartSec, so it runs on a detached context of its
+		// own (seedStartBudget), and everything after it on a fresh
+		// cleanup context (Astra Task 4 review P1-1).
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), seedStartBudget)
+		startOut, startErr = s.Systemctl(rctx, "start", unit)
+		rcancel()
+		cancel()
+		dctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), s.seedCleanup())
+		defer cancel()
+		// A retry whose invocation cannot be read, or is still the stale
+		// one, was submitted and never verified: it is stopped and waited
+		// on, and the reload owed, before the refusal. Leaving it running
+		// would also strand the NEXT /seed on this same guard forever.
+		retry, err := s.showValueErr(dctx, "InvocationID", unit)
+		if err != nil {
+			s.refuseSeed(dctx, w, req.host, unit, "seed: "+unit+"'s invocation after the retry: "+err.Error(), true)
+			return
+		}
+		if retry == "" || retry == invAfter {
+			s.refuseSeed(dctx, w, req.host, unit, "seed: "+unit+" would not leave its stale invocation "+invAfter, true)
 			return
 		}
 	}
 
-	out, err := s.Systemctl(dctx, "show", "-p", "InvocationID,Result,ExecMainStatus,ExecMainCode", unit)
+	// The result, and the MemoryDenyWriteExecute the seed ran with. A
+	// failed show or a disagreeing one is cleaned up as a refused
+	// submission is: the reload owed, the unit stopped and waited on.
+	out, err := s.Systemctl(dctx, "show", "-p", "InvocationID,Result,ExecMainStatus,ExecMainCode,MemoryDenyWriteExecute", unit)
 	if err != nil {
-		http.Error(w, "show: "+err.Error(), http.StatusBadGateway)
+		s.refuseSeed(dctx, w, req.host, unit, "show: "+err.Error(), true)
 		return
 	}
 	m := parseShow(out)
-	s.stopUnit(dctx, unit)
-	wctx, waitCancel := context.WithTimeout(dctx, s.waitBudget())
-	defer waitCancel()
-	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(req.host), unit, 50*time.Millisecond); err != nil {
+	if err := checkMDWE(unit, m["MemoryDenyWriteExecute"], jit); err != nil {
+		msg := err.Error()
+		if startErr != nil {
+			// A unit systemd could not load shows its defaults, so the
+			// start's own failure is kept beside the refusal (Astra Task 4
+			// review P3-5).
+			msg += "; start: " + strings.TrimSpace(startOut+" "+startErr.Error())
+		}
+		s.refuseSeed(dctx, w, req.host, unit, msg, true)
+		return
+	}
+	if err := s.stopSeed(dctx, req.host, unit); err != nil {
 		http.Error(w, "seed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1274,7 +1399,60 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "start: "+strings.TrimSpace(startOut+" "+startErr.Error()), http.StatusBadGateway)
 		return
 	}
+	s.logf("instance-control: %s: started %s%s memory.max=%d%s", req.host, unit, fromVersion(version), req.tier.MemoryMax, jitNote(jit))
 	writeJSON(w, http.StatusOK, SeedResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: m["InvocationID"], Result: m["Result"], Status: m["ExecMainStatus"], Code: m["ExecMainCode"]})
+}
+
+// seedStartBudget bounds a seed's stale-invocation retry start: above the
+// seed unit's TimeoutStartSec=120 (internal/host/units/
+// carlos-instance-seed@.service), so systemd, not this context, ends a
+// run that overstays.
+const seedStartBudget = 150 * time.Second
+
+// seedCleanup is seedCleanupBudget, or 30s.
+func (s *Server) seedCleanup() time.Duration {
+	if s.seedCleanupBudget > 0 {
+		return s.seedCleanupBudget
+	}
+	return 30 * time.Second
+}
+
+// stopSeed stops the seed unit and waits until its cgroup is empty, on
+// ctx (handleSeed's detached one). A populated cgroup after the wait is
+// the error.
+func (s *Server) stopSeed(ctx context.Context, host, unit string) error {
+	s.stopUnit(ctx, unit)
+	wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
+	defer cancel()
+	return WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(host), unit, 50*time.Millisecond)
+}
+
+// refuseSeed answers a seed refused on its MemoryDenyWriteExecute, or on a
+// final show that could not be read (#405 decision 8): the reload is owed,
+// and when the unit has an invocation (stop) it is stopped and its cgroup
+// waited on, on a context the client's hang-up cannot cancel, before the
+// 502. A wait that fails is named in the answer beside msg.
+func (s *Server) refuseSeed(ctx context.Context, w http.ResponseWriter, host, unit, msg string, stop bool) {
+	s.markJITReloadOwed()
+	if stop {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := s.stopSeed(dctx, host, unit); err != nil {
+			msg += "; seed: " + err.Error()
+		}
+	}
+	s.logf("instance-control: %s: %s", host, msg)
+	http.Error(w, msg, http.StatusBadGateway)
+}
+
+// showValueErr is showValue that keeps the failure: "" with a nil error is
+// a value systemd showed as empty, which a failed read is not.
+func (s *Server) showValueErr(ctx context.Context, prop, unit string) (string, error) {
+	out, err := s.Systemctl(ctx, "show", "-p", prop, "--value", unit)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // showValue reads one systemd property's --value for unit, returning "" on

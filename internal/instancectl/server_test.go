@@ -105,6 +105,18 @@ func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
 	return out, nil
 }
 
+// binaryPostStartAnswer is a fake systemd's answer to binaryPostStartShow
+// for a binary unit started without jit: its invocation, and the
+// MemoryDenyWriteExecute=yes the post-start check requires (#405 Task 4).
+func binaryPostStartAnswer(inv string) string {
+	return "InvocationID=" + inv + "\nMemoryDenyWriteExecute=yes\n"
+}
+
+// mdweShow is the single-property show the seed makes before each
+// submission, and a cmd or tty start makes once its invocation appears
+// (#405 Task 4). A start without jit needs it to answer "yes".
+const mdweShow = "show -p MemoryDenyWriteExecute --value"
+
 // longestPrefix returns the longest key of m that is a prefix of line.
 func longestPrefix[V any](m map[string]V, line string) (string, bool) {
 	var best string
@@ -166,6 +178,9 @@ func serveOnSocket(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Ser
 		// The same binary as the Client this test process is, as in
 		// production, where both are /opt/carlos/carlos.
 		Build: version.Build,
+		// Warmed, as a service that has reloaded systemd once: a start
+		// owes no jit reload (#405). The binaryjit tests build a fresh one.
+		jitReloadedOnce: true,
 	}
 	for _, configure := range configure {
 		configure(s)
@@ -197,7 +212,7 @@ func post(t *testing.T, c *http.Client, path string) *http.Response {
 }
 
 func TestStartSetsTheTierThenStartsThenReadsTheInvocation(t *testing.T) {
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("abc123")}}
 	_, c := newServer(t, ctl)
 	resp := post(t, c, "/start?host=bill-2.example.com&role=run&memory_max=536870912")
 	if resp.StatusCode != 200 {
@@ -209,7 +224,7 @@ func TestStartSetsTheTierThenStartsThenReadsTheInvocation(t *testing.T) {
 	}
 	want := "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183819 MemorySwapMax=536870912 CPUWeight=100 CPUQuota=100% IOWeight=100\n" +
 		"start carlos-instance@bill\\x2d2.example.com.service\n" +
-		"show -p InvocationID --value carlos-instance@bill\\x2d2.example.com.service"
+		binaryPostStartShow + " carlos-instance@bill\\x2d2.example.com.service"
 	if got := ctl.joined(); got != want {
 		t.Errorf("systemctl calls:\n%s\nwant:\n%s", got, want)
 	}
@@ -224,7 +239,7 @@ func TestStartTakesEverySize(t *testing.T) {
 		{"1073741824", "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=1073741824 MemoryHigh=966367638 MemorySwapMax=1073741824 CPUWeight=100 CPUQuota=200% IOWeight=100"},
 		{"2147483648", "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=2147483648 MemoryHigh=1932735276 MemorySwapMax=2147483648 CPUWeight=200 CPUQuota=400% IOWeight=200"},
 	} {
-		ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+		ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("abc123")}}
 		_, c := newServer(t, ctl)
 		resp := post(t, c, "/start?host=bill-2.example.com&role=run&memory_max="+tc.max)
 		if resp.StatusCode != 200 {
@@ -272,7 +287,8 @@ func TestStartReportsSystemctlFailureAs502(t *testing.T) {
 
 func TestSeedBlocksReadsTheRetainedResultWaitsAndStops(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{
-		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\nMemoryDenyWriteExecute=yes\n",
+		mdweShow: "yes\n",
 	}}
 	s, c := newServer(t, ctl)
 	// An empty cgroup: cgroup.events says populated 0.
@@ -292,7 +308,7 @@ func TestSeedBlocksReadsTheRetainedResultWaitsAndStops(t *testing.T) {
 		t.Errorf("response = %+v, %v", out, err)
 	}
 	calls := ctl.joined()
-	for _, want := range []string{"set-property --runtime carlos-instances-h.example.com.slice", "start carlos-instance-seed@h.example.com.service", "show -p InvocationID,Result,ExecMainStatus,ExecMainCode carlos-instance-seed@h.example.com.service", "stop carlos-instance-seed@h.example.com.service"} {
+	for _, want := range []string{"set-property --runtime carlos-instances-h.example.com.slice", "start carlos-instance-seed@h.example.com.service", "show -p InvocationID,Result,ExecMainStatus,ExecMainCode,MemoryDenyWriteExecute carlos-instance-seed@h.example.com.service", "stop carlos-instance-seed@h.example.com.service"} {
 		if !strings.Contains(calls, want) {
 			t.Errorf("missing %q in\n%s", want, calls)
 		}
@@ -303,7 +319,7 @@ func TestSeedBlocksReadsTheRetainedResultWaitsAndStops(t *testing.T) {
 }
 
 func TestSeedFailsWhenTheCgroupStaysPopulated(t *testing.T) {
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID,Result": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n"}}
+	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID,Result": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\nMemoryDenyWriteExecute=yes\n", mdweShow: "yes\n"}}
 	s, c := newServer(t, ctl)
 	s.cgroupWaitBudget = 200 * time.Millisecond
 	ev := filepath.Join(s.CgroupRoot, "carlos.slice", "carlos-instances.slice", "carlos-instances-h.example.com.slice", "carlos-instance-seed@h.example.com.service", "cgroup.events")
@@ -343,7 +359,8 @@ func TestSeedStopRunsDespiteACancelledClientContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ctl := &fakeCtl{
 		answers: map[string]string{
-			"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+			"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\nMemoryDenyWriteExecute=yes\n",
+			mdweShow: "yes\n",
 		},
 		onStart: cancel,
 	}
@@ -406,7 +423,11 @@ func TestSeedStopsAndRestartsAStaleInvocation(t *testing.T) {
 			if len(args) >= 3 && args[2] == "InvocationID" {
 				return invocation + "\n", nil
 			}
-			return "InvocationID=" + invocation + "\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n", nil
+			// The pre-start check before each submission (#405 Task 4).
+			if len(args) >= 3 && args[2] == "MemoryDenyWriteExecute" {
+				return "yes\n", nil
+			}
+			return "InvocationID=" + invocation + "\nResult=success\nExecMainStatus=0\nExecMainCode=exited\nMemoryDenyWriteExecute=yes\n", nil
 		default:
 			return "", nil
 		}

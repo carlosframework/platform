@@ -209,8 +209,21 @@ func (s *Server) removeGenFiles(unit string, sandbox ...gvisorRemoval) (removed 
 		return false, nil
 	}
 	var errs []error
+	// The generation's jit drop-in first, by the binary remover, whether or
+	// not the number is reused: having removed one it owes the next start a
+	// reload, as systemd may hold the unit loaded with it (#405 decision 8).
+	// The directory's removal below could take a jit drop-in written since
+	// (a start of this generation's gate), so it is a jit removal too: it
+	// owes the reload from before it begins, and having taken the
+	// directory it owes one after (beginJITRemoval; Astra branch review R3
+	// P1-1).
+	took, err := s.clearBinaryJITDropIn(unit)
+	removed, errs = removed || took, append(errs, err)
 	if s.DropInDir != "" {
+		end := s.beginJITRemoval(unit)
 		took, err := removeTree(filepath.Join(s.DropInDir, unit+".d"))
+		s.jitRemoved(unit)
+		end(took)
 		removed, errs = removed || took, append(errs, err)
 	}
 	if s.StartMarks != "" {
@@ -337,9 +350,12 @@ func (s *Server) slicePopulated(host string) bool {
 // (Astra review: a reused, still-loaded generation and a clock that went
 // back). tierSet reports whether the slice already carries every value
 // setTier would give it, so a cold start can skip that call (wake latency,
-// pass 2c). Any failure to answer is a no to both.
-func (s *Server) genView(ctx context.Context, host, unit string, tier cgroup.Limit) (slice string, applied, tierSet bool) {
-	out, err := s.Systemctl(ctx, "show", "-p", "Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight", unit, SliceName(host))
+// pass 2c). Any failure to answer is a no to both. applied also needs
+// MemoryDenyWriteExecute to be what the start decided (no with jit, yes
+// without; #405 decision 8): a unit still loaded with another value is
+// reloaded before the start, even when no file changed.
+func (s *Server) genView(ctx context.Context, host, unit string, tier cgroup.Limit, jit bool) (slice string, applied, tierSet bool) {
+	out, err := s.Systemctl(ctx, "show", "-p", "Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight,MemoryDenyWriteExecute", unit, SliceName(host))
 	if err != nil {
 		return "", false, false
 	}
@@ -348,7 +364,8 @@ func (s *Server) genView(ctx context.Context, host, unit string, tier cgroup.Lim
 	max := strconv.FormatInt(tier.MemoryMax, 10)
 	high := strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
 	applied = m["Slice"] == SliceName(host) && m["NeedDaemonReload"] == "no" &&
-		m["MemoryMax"] == max && m["MemorySwapMax"] == max && m["MemoryHigh"] == high
+		m["MemoryMax"] == max && m["MemorySwapMax"] == max && m["MemoryHigh"] == high &&
+		m["MemoryDenyWriteExecute"] == mdweFor(jit)
 	if len(blocks) == 2 {
 		tierSet = sliceAtTier(parseShow(blocks[1]), tier)
 	}
@@ -410,7 +427,14 @@ func cpuQuotaShown(pct int) string {
 // §7.3): a cold start sets it to the tier. A start that finds the slice
 // populated leaves it alone, because a swap raised it with /parent before
 // the successor's start.
-func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
+//
+// owner, version and jit are handleStart's: the host's owner as this start
+// read it, and the version and jit it decided from that owner's staged
+// manifest. handleStart has already validated a staged executable the
+// request names (refuseStagedExe, before any manifest read and before
+// anything is laid out; Astra branch review R3 P2-7), in exeCheck, which
+// the start's log line counts.
+func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request, owner jitOwner, version string, jit bool, exeCheck time.Duration) {
 	if s.SandboxEffective == execsandbox.EffectiveGVisor {
 		http.Error(w, execsandbox.ErrRole.Error(), http.StatusServiceUnavailable)
 		return
@@ -423,16 +447,14 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	}
 	s.markGenStarting(unit, true)
 	defer s.markGenStarting(unit, false)
-	// Timed for the start's log line: a wake waits on all of this.
-	began, reload := time.Now(), "skipped"
+	// Timed for the start's log line: a wake waits on all of this, the
+	// staged executable's validation in handleStart included.
+	checked := time.Now()
+	began, reload := checked.Add(-exeCheck), "skipped"
 	// A refusal for the disk writes nothing. An exe layout that fails
 	// half-way may have made its directory, so that failure cleans up too.
-	// A staged executable is validated before anything is laid out
-	// (zero-downtime plan 3, Task 9).
-	if s.refuseStagedExe(w, req, unit) {
-		return
-	}
-	checked := time.Now()
+	// A staged executable was validated before anything is laid out
+	// (zero-downtime plan 3, Task 9), by handleStart.
 	if s.refuseStart(w, req.host, unit, func() error {
 		err := s.ensureGenExeAt(req.host, req.gen, req.exe)
 		if err != nil {
@@ -466,19 +488,23 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	// straight away, so the next reference reads the drop-in fresh: the
 	// common case needs no reload, which on a small box was a third of the
 	// whole wake. The check is the same either way (genDropInApplied).
-	_, applied, tierSet := s.genView(ctx, req.host, unit, req.tier)
-	if !applied {
-		reloadStart := time.Now()
-		if out, err := s.Systemctl(ctx, "daemon-reload"); err != nil {
-			fail(http.StatusBadGateway, "daemon-reload: "+strings.TrimSpace(out+" "+err.Error()))
-			return
-		}
-		var slice string
-		if slice, applied, tierSet = s.genView(ctx, req.host, unit, req.tier); !applied {
-			fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(slice)+")")
-			return
-		}
+	// The jit drop-in goes through the owner gate (rule 4), which makes the
+	// one reload when the view did not apply, its file changed, or a reload
+	// is owed; the view is then read again.
+	slice, applied, tierSet := s.genView(ctx, req.host, unit, req.tier, jit)
+	reloadStart := time.Now()
+	reloaded, err := s.jitOwnerGate(ctx, req.host, unit, owner, wantOf(jit), !applied)
+	if err != nil {
+		fail(http.StatusBadGateway, "not starting "+unit+": "+err.Error())
+		return
+	}
+	if reloaded {
+		slice, applied, tierSet = s.genView(ctx, req.host, unit, req.tier, jit)
 		reload = time.Since(reloadStart).Round(time.Millisecond).String()
+	}
+	if !applied {
+		fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(slice)+")")
+		return
 	}
 	if !s.slicePopulated(req.host) && !tierSet {
 		if err := s.setTier(ctx, req.host, req.tier); err != nil {
@@ -508,15 +534,18 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 		s.abandonGen(ctx, w, req.host, unit, err.Error())
 		return
 	}
-	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
-	if err != nil {
-		s.abandonGen(ctx, w, req.host, unit, "show: "+err.Error())
+	// The generation must run with the MemoryDenyWriteExecute this start
+	// decided (#405 decision 8). Otherwise the reload is owed and it is
+	// abandoned: a proven kill takes its files, the drop-in included; an
+	// unproven one keeps them (statusGenUnproven).
+	inv, ok := s.binaryPlaced(ctx, w, req.host, unit, jit, func(msg string) { s.abandonGen(ctx, w, req.host, unit, msg) })
+	if !ok {
 		return
 	}
 	ms := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
-	s.logf("instance-control: %s: started %s memory.max=%d (prepared in %s: staged exe %s, layout %s, drop-in %s, check and tier %s; reload %s, start %s)", req.host, unit, req.tier.MemoryMax,
+	s.logf("instance-control: %s: started %s%s memory.max=%d%s (prepared in %s: staged exe %s, layout %s, drop-in %s, check and tier %s; reload %s, start %s)", req.host, unit, fromVersion(version), req.tier.MemoryMax, jitNote(jit),
 		ms(startAt.Sub(began)), ms(checked.Sub(began)), ms(laidOut.Sub(checked)), ms(written.Sub(laidOut)), ms(startAt.Sub(written)), reload, ms(time.Since(startAt)))
-	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: strings.TrimSpace(inv)})
+	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv})
 }
 
 // abandonGen answers a generation start that failed after systemctl start

@@ -89,16 +89,18 @@ var (
 	// and the claim launch path's owners of its own files (prepareExecGate:
 	// the old exec socket once the old unit is proven stopped; clearLaunch:
 	// the claim launch drop-in, launch.json, permit.json and exec.sock once
-	// the unit is proven empty), which the safefile rule reaches, and the
+	// the unit is proven empty), which the safefile rule reaches, the
 	// egress policy's owner of its own files (#328: persistDueLocked, a host
-	// slice's egress due file and its empty directory).
+	// slice's egress due file and its empty directory), and the binary
+	// units' jit drop-in remover (#405: clearBinaryJITDropIn, strict, which
+	// refuses every rootfs unit name).
 	rawRemovalOwners = map[string]bool{
 		"removeRootfsExe": true, "removeWorkerFiles": true, "removeRootfsGenFiles": true, "removeJITDropIn": true,
 		"removeGenFiles": true, "removeSharedKeyDir": true, "removeEntry": true, "removeTree": true,
 		"removeCmdExe": true, "ensureExeAs": true, "replaceLink": true,
 		"writeFileExcl": true, "BuildProbeImage": true, "bindControlSocket": true,
 		"prepareExecGate": true, "clearLaunch": true,
-		"persistDueLocked": true,
+		"persistDueLocked": true, "clearBinaryJITDropIn": true,
 	}
 	// rawRemovals: import path -> the functions of that package that remove.
 	rawRemovals = map[string]map[string]bool{
@@ -161,6 +163,7 @@ func TestRootfsRemovalGuardFixtures(t *testing.T) {
 		"varonce.go":     {"fail after systemctl start", "cleanup after systemctl start", "later after systemctl start"},
 		"nostartonce.go": {"calls removeRootfsUnitFilesOnce but has no systemctl start"},
 		"gostmt.go":      {"go statement inside a proof literal", "go statement in a removal owner", "removeRootfsUnitFiles after a release of the hold"},
+		"binaryjit.go":   {"removeJITDropIn outside the removal owners"},
 	} {
 		t.Run(file, func(t *testing.T) {
 			got := scanRemovalGuard(t, filepath.Join("testdata", "removal_guard", file), map[string]bool{})

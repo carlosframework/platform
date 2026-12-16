@@ -84,7 +84,7 @@
   <tbody>
   {{range .Versions}}
   <tr id="version-{{.Version}}"{{if .Live}} class="is-live"{{end}}>
-    <td><div class="verline"><code>{{.Version}}</code>{{if .Tag}}<span class="chip chip-env">{{.Tag}}</span>{{end}}{{if $.Detail.OneChannelPipeline}}{{if .Live}}<span class="chip chip-canary">Live</span>{{end}}{{else}}{{range .LiveOn}}<span class="chip chip-canary">Live on {{.}}</span>{{end}}{{end}}{{if .Previous}}<span class="chip chip-env">Before</span>{{end}}{{if .Proposed}}<span class="chip chip-stale">Proposed</span>{{end}}</div>
+    <td><div class="verline"><code>{{.Version}}</code>{{if .Tag}}<span class="chip chip-env">{{.Tag}}</span>{{end}}{{if $.Detail.OneChannelPipeline}}{{if .Live}}<span class="chip chip-canary">Live</span>{{end}}{{else}}{{range .LiveOn}}<span class="chip chip-canary">Live on {{.}}</span>{{end}}{{end}}{{if .Previous}}<span class="chip chip-env">Before</span>{{end}}{{if .Proposed}}<span class="chip chip-stale">Proposed</span>{{end}}{{/* COPY: BJ-C7 */}}{{if .JIT}}<span class="chip chip-env">JIT</span>{{end}}</div>
     {{if .Err}}<p class="error">{{.Err}}</p>{{else}}{{if and .Label (not .LabelRepeats)}}<p class="small">{{.Label}}</p>{{end}}{{if .Notes}}
       <details><summary class="small">notes</summary><pre class="changelog">{{.Notes}}</pre></details>{{end}}{{end}}</td>
     {{if $.VersionsShowKind}}<td>{{.Kind}}</td>{{end}}

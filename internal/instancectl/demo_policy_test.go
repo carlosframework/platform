@@ -117,10 +117,13 @@ func TestDemoPolicyStartReadback(t *testing.T) {
 						return "", nil
 					}
 					if strings.HasPrefix(line, "show -p Slice,NeedDaemonReload") {
-						return "Slice=" + SliceName(host) + "\nNeedDaemonReload=no\nMemoryMax=268435456\nMemoryHigh=" + strconv.FormatInt(cgroup.HighOf(small.Limit.MemoryMax), 10) + "\nMemorySwapMax=268435456\n", nil
+						return "Slice=" + SliceName(host) + "\nNeedDaemonReload=no\nMemoryMax=268435456\nMemoryHigh=" + strconv.FormatInt(cgroup.HighOf(small.Limit.MemoryMax), 10) + "\nMemorySwapMax=268435456\nMemoryDenyWriteExecute=yes\n", nil
 					}
 					if strings.Contains(line, "PrivateNetwork") && failure == "network" {
 						return strings.ReplaceAll(good, "PrivateNetwork=yes", "PrivateNetwork=no"), nil
+					}
+					if strings.HasPrefix(line, binaryPostStartShow) {
+						return binaryPostStartAnswer("inv"), nil
 					}
 					if strings.Contains(line, "InvocationID") {
 						return "inv", nil

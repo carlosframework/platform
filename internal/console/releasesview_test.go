@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -147,6 +148,37 @@ func TestReleasesTabMarksLiveBeforeAndProposed(t *testing.T) {
 	}
 	if strings.Contains(body, `<th scope="col">Kind</th>`) {
 		t.Error("Kind column shown for an app with one kind")
+	}
+}
+
+// TestAppReleasesShowsTheJITChip: a release shipped with --jit carries a JIT
+// chip in its version cell, on an app with one kind too (no Kind column to
+// say it in); a release shipped without it carries none (#405).
+func TestAppReleasesShowsTheJITChip(t *testing.T) {
+	fx := newConsoleFixture(t)
+	pipelinedApp(t, fx, "shop", "v1", release.PipelineChannel{Name: "edge"})
+	m := release.Manifest{
+		Schema: 1, App: "shop", Version: "v2", Kind: "binary", JIT: true,
+		BuiltAt:   "2026-07-03T10:00:00Z",
+		Artifacts: map[string]release.Artifact{"linux-amd64": {File: "shop"}},
+	}
+	if err := release.Ship(context.Background(), fx.rel, release.OpsAccount, m,
+		map[string][]byte{"linux-amd64": []byte("binary v2")}); err != nil {
+		t.Fatal(err)
+	}
+	c := signInPaul(t, fx)
+	_, _, body := get(t, c, fx.u("/apps/shop/releases"))
+
+	if strings.Contains(body, `<th scope="col">Kind</th>`) {
+		t.Fatal("Kind column shown for an app with one kind; the chip must not lean on it")
+	}
+	v2 := section(t, body, `<tr id="version-v2"`, "</tr>")
+	if !strings.Contains(v2, `<span class="chip chip-env">JIT</span>`) {
+		t.Errorf("jit release has no JIT chip:\n%s", v2)
+	}
+	v1 := section(t, body, `<tr id="version-v1"`, "</tr>")
+	if strings.Contains(v1, ">JIT</span>") {
+		t.Errorf("release shipped without --jit shows a JIT chip:\n%s", v1)
 	}
 }
 

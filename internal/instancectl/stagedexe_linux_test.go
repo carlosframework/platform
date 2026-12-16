@@ -104,7 +104,7 @@ func TestSidecarStartMountsTheValidatedStagedExe(t *testing.T) {
 	opt, exeRoot, cgroupRoot := t.TempDir(), t.TempDir(), t.TempDir()
 	staged := release.VersionPath(opt, release.OpsAccount, "v2", "blog")
 	digest := writeStaged(t, staged, "build v2")
-	ctl := &fakeCtl{}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("")}}
 	_, sock := serveOnSocket(t, ctl, func(s *Server) {
 		s.DropInDir, s.ExeRoot, s.OptDir, s.CgroupRoot = t.TempDir(), exeRoot, opt, cgroupRoot
 		s.HostApp = func(string) (string, string, error) { return release.OpsAccount, "blog", nil }
@@ -183,7 +183,9 @@ func originalTemplateServer(t *testing.T) (*Client, *fakeCtl, StagedExe, string,
 	writeStaged(t, release.VersionPath(opt, release.OpsAccount, "v3", "blog"), "build v3")
 	repointLiveLink(t, opt, genHost, staged)
 	ctl := &fakeCtl{answers: map[string]string{
-		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\nMemoryDenyWriteExecute=yes\n",
+		binaryPostStartShow: binaryPostStartAnswer(""),
+		mdweShow:            "yes\n",
 	}}
 	_, sock := serveOnSocket(t, ctl, func(s *Server) {
 		s.DropInDir, s.ExeRoot, s.OptDir = t.TempDir(), exeRoot, opt

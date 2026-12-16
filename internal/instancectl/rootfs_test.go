@@ -2200,7 +2200,7 @@ StandardOutput=file:/run/carlos/logs/bill-2.example.com@jobs.worker.sock
 			t.Errorf("drop-in has not exactly one Slice= line, or an allow:\n%s", body)
 		}
 	}
-	if JITDropIn != "# Written by carlos instance-control for one start of a release that declares jit (rootfs apps design §5.11); removed when the unit stops.\n[Service]\nMemoryDenyWriteExecute=no\n" {
+	if JITDropIn != "# Written by carlos instance-control for one start of a release that declares jit (rootfs apps design §5.11); every start rewrites or removes it.\n[Service]\nMemoryDenyWriteExecute=no\n" {
 		t.Errorf("JITDropIn = %q", JITDropIn)
 	}
 }

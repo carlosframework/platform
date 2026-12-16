@@ -32,7 +32,7 @@ func TestEgressAssertedBeforeStartStagedSidecar(t *testing.T) {
 			opt := t.TempDir()
 			staged := release.VersionPath(opt, release.OpsAccount, "v2", "blog")
 			digest := writeStaged(t, staged, "build v2")
-			ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+			ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("abc123")}}
 			layer := &egressLayer{next: ctl.run, failSet: failSet}
 			_, c := newServer(t, ctl, func(s *Server) {
 				s.DropInDir, s.ExeRoot, s.OptDir = t.TempDir(), t.TempDir(), opt

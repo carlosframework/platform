@@ -222,10 +222,16 @@ func (s *Server) handleAPIReleasesList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(versions))
 	for _, v := range versions {
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"version": v.Version, "kind": v.Kind, "built_at": v.BuiltAt,
 			"label": v.Label, "tag": byRelease[v.Version],
-		})
+		}
+		// jit only when set (#405): a row from a release without it reads
+		// exactly as it did before the field existed.
+		if v.JIT {
+			row["jit"] = true
+		}
+		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"releases": out})
 }

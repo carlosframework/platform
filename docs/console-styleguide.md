@@ -516,7 +516,8 @@ in the title, and nothing in a version or time cell wraps.
 ```
 
 Use `.chip-canary` for Live (one "Live on <channel>" chip per channel on
-an app with several), `.chip-env` for Before and `.chip-stale` for
+an app with several), `.chip-env` for Before and for JIT (a release
+shipped with `--jit`, after the other chips), and `.chip-stale` for
 Proposed. Hide a label that only repeats the version, and show a Kind
 column only when the page holds more than one kind.
 

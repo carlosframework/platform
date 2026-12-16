@@ -159,8 +159,10 @@ var rootfsCopyIDs = []string{
 // R7), and RFS-6-C62 says so; it was never built. RFS-4-C100 on 2026-11-06
 // (rails-guide-run-console): Plan 6 brought carlos run to rootfs rows, and
 // RFS-4-C148 to C154 replace it. RFS-1-C15 is live until
-// Plan 5 Task 2a strikes it.
-var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25", "RFS-3-C28", "RFS-4-C03", "RFS-4-C04", "RFS-4-C100"}
+// Plan 5 Task 2a strikes it. RFS-1-C13 and RFS-1-C84 on 2026-12-15 (binary
+// jit #405 Task 2): jit is no longer rootfs-only, and BJ-C2 and BJ-C1
+// replace them.
+var rootfsCopyStruck = []string{"RFS-1-C13", "RFS-1-C84", "RFS-3-C13", "RFS-3-C25", "RFS-3-C28", "RFS-4-C03", "RFS-4-C04", "RFS-4-C100"}
 
 // rootfsCopyStatuses are the statuses the deck may carry. struck is the
 // rootfs deck's own: a struck row is never reviewed, never built and never
@@ -172,7 +174,7 @@ var rootfsCopyStatuses = []string{"pending", "approved", "struck"}
 // has approved the row.
 var rootfsCopyBuilt = []string{
 	// Task 2: the manifest's rootfs kind (internal/release/rootfs.go)
-	"RFS-1-C01", "RFS-1-C02", "RFS-1-C03", "RFS-1-C04", "RFS-1-C05", "RFS-1-C06", "RFS-1-C07", "RFS-1-C08", "RFS-1-C09", "RFS-1-C10", "RFS-1-C11", "RFS-1-C12", "RFS-1-C13", "RFS-1-C14", "RFS-1-C15", "RFS-1-C16", "RFS-1-C17",
+	"RFS-1-C01", "RFS-1-C02", "RFS-1-C03", "RFS-1-C04", "RFS-1-C05", "RFS-1-C06", "RFS-1-C07", "RFS-1-C08", "RFS-1-C09", "RFS-1-C10", "RFS-1-C11", "RFS-1-C12", "RFS-1-C14", "RFS-1-C15", "RFS-1-C16", "RFS-1-C17",
 	// Task 3: kind and hibernation fixed at ship (internal/release/rootfs_ship.go)
 	"RFS-1-C18", "RFS-1-C19", "RFS-1-C20", "RFS-1-C21", "RFS-1-C80", "RFS-1-C81", "RFS-1-C82", "RFS-1-C83",
 	// Task 4: image sources and flattening (internal/rootfsimage/errors.go)
@@ -186,7 +188,7 @@ var rootfsCopyBuilt = []string{
 	// Task 8: the console's ship door takes rootfs (internal/console/apicli.go, apiship_rootfs.go)
 	"RFS-1-C22", "RFS-1-C23", "RFS-1-C24", "RFS-1-C25", "RFS-1-C26", "RFS-1-C27", "RFS-1-C28", "RFS-1-C29", "RFS-1-C79",
 	// Task 9: carlos ship --rootfs (cli.go, ship_rootfs.go, apimode_rootfs.go)
-	"RFS-1-C30", "RFS-1-C31", "RFS-1-C32", "RFS-1-C33", "RFS-1-C34", "RFS-1-C35", "RFS-1-C36", "RFS-1-C37", "RFS-1-C38", "RFS-1-C39", "RFS-1-C40", "RFS-1-C41", "RFS-1-C42", "RFS-1-C43", "RFS-1-C44", "RFS-1-C84",
+	"RFS-1-C30", "RFS-1-C31", "RFS-1-C32", "RFS-1-C33", "RFS-1-C34", "RFS-1-C35", "RFS-1-C36", "RFS-1-C37", "RFS-1-C38", "RFS-1-C39", "RFS-1-C40", "RFS-1-C41", "RFS-1-C42", "RFS-1-C43", "RFS-1-C44",
 	// Task 10: the local container runtime (ship_runtime.go)
 	"RFS-1-C49", "RFS-1-C57", "RFS-1-C58", "RFS-1-C59", "RFS-1-C88",
 	// Task 11: carlos ship --check (ship_check.go, ship_check_probe.go, ship_rootfs.go)

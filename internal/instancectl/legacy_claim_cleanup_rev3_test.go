@@ -258,8 +258,10 @@ func TestRev3LegacyClaimCleanupFailsClosed(t *testing.T) {
 }
 
 func TestRev3LegacyStartWithoutClaimArtifactsKeepsOldPath(t *testing.T) {
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID": "new\n"}}
-	s := &Server{Systemctl: ctl.run}
+	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID": "new\n", binaryPostStartShow: binaryPostStartAnswer("new")}}
+	// Warmed (#405): a service that has reloaded once owes the start no
+	// jit reload, so a daemon-reload here could only be claim cleanup's.
+	s := &Server{Systemctl: ctl.run, jitReloadedOnce: true}
 	rec := legacyRequest(t, s, "/start?host=shop.example&role=run&memory_max="+legacyTier())
 	if rec.Code != http.StatusOK {
 		t.Fatalf("start=%d: %s", rec.Code, rec.Body.String())

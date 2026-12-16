@@ -406,3 +406,4 @@ plan14-root-reads-host-case-lint.tsv	25d1091dd253431235dd5112478a314a5c37600113d
 plan14-root-reads-never-saved-start-1969.tsv	78b5a2b2ab573f5e9ea18b83b22c4db439e97f29ce5ac8ecc67109837f713da7
 plan14-root-reads-hub-drain-1388.tsv	211375b66a7137e30aa30e30c78e75e4a54023c543bfdbd78465ec35157706ac
 plan14-root-reads-hub-restart-1981.tsv	93b985afe7204da3e76211ec04d3c9f6f4f30b5c28f7c7a5d8044cf24124c460
+plan14-root-reads-binary-jit-405.tsv	c357c44571ac9e8f9a7e79d96949ece10d2ef1598fa4a687409a6663a1a1ffa0

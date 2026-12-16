@@ -42,19 +42,37 @@ var ErrStagedExe = errors.New("instancectl: staged executable refused")
 //   - Its sha256 must be the attempt's digest.
 //
 // The version store is written by root alone, so what is checked here is
-// what the bind will find.
+// what the bind will find. It reads the host's owner itself; a binary start,
+// which reads the owner once for its jit decision too, calls
+// validateStagedExeFor with that owner (#405 decision 2).
 func (s *Server) validateStagedExe(host string, x StagedExe) error {
 	if s.HostApp == nil || s.OptDir == "" {
-		return fmt.Errorf("%w: this service has no registry view", ErrStagedExe)
+		return fmt.Errorf("%w: %v", ErrStagedExe, errNoRegistryView)
 	}
 	if !release.ValidVersion(x.Version) || len(x.Digest) != 2*sha256.Size {
 		return fmt.Errorf("%w: version %q, digest %q", ErrStagedExe, x.Version, x.Digest)
 	}
-	acct, app, err := s.HostApp(host)
-	if err != nil || app == "" {
-		return fmt.Errorf("%w: %s has no app on this box (%v)", ErrStagedExe, host, err)
+	o, err := s.hostOwner(host)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStagedExe, err)
 	}
-	want := release.VersionPath(s.OptDir, release.RouteAccount(registry.Route{Account: acct}), x.Version, app)
+	return s.validateStagedExeFor(host, o, x)
+}
+
+// validateStagedExeFor is validateStagedExe against owner o, the host's
+// owner as the start already read it: the path must be exactly o's
+// VersionPath at the attempt's version.
+func (s *Server) validateStagedExeFor(host string, o jitOwner, x StagedExe) error {
+	if s.HostApp == nil || s.OptDir == "" {
+		return fmt.Errorf("%w: %v", ErrStagedExe, errNoRegistryView)
+	}
+	if !release.ValidVersion(x.Version) || len(x.Digest) != 2*sha256.Size {
+		return fmt.Errorf("%w: version %q, digest %q", ErrStagedExe, x.Version, x.Digest)
+	}
+	if o.App == "" {
+		return fmt.Errorf("%w: %s has no app on this box", ErrStagedExe, host)
+	}
+	want := release.VersionPath(s.OptDir, release.RouteAccount(registry.Route{Account: o.Acct}), x.Version, o.App)
 	if x.Path != want {
 		return fmt.Errorf("%w: %q is not %s's staged %s (%q)", ErrStagedExe, x.Path, host, x.Version, want)
 	}
@@ -87,12 +105,18 @@ func (s *Server) ValidateStagedExe(host string, x StagedExe) error {
 // cannot vouch for, and reports whether it did. A request that names none
 // is not refused here. It is the one place every path that binds a staged
 // build validates (a generation's start; the original run, seed and
-// sidecar units), before anything is laid out.
-func (s *Server) refuseStagedExe(w http.ResponseWriter, req request, unit string) bool {
+// sidecar units), before anything is laid out. o and oerr are the host's
+// owner as the start read it (hostOwner): the check is against that owner,
+// so a start never validates against one owner and decides jit for another.
+func (s *Server) refuseStagedExe(w http.ResponseWriter, req request, unit string, o jitOwner, oerr error) bool {
 	if req.exe.Path == "" {
 		return false
 	}
-	if err := s.validateStagedExe(req.host, req.exe); err != nil {
+	err := fmt.Errorf("%w: %v", ErrStagedExe, oerr)
+	if oerr == nil {
+		err = s.validateStagedExeFor(req.host, o, req.exe)
+	}
+	if err != nil {
 		s.logf("instance-control: %s: not starting %s: %v", req.host, unit, err)
 		http.Error(w, "not starting "+unit+": "+err.Error(), http.StatusForbidden)
 		return true

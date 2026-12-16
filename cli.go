@@ -2586,7 +2586,8 @@ func runShip(args []string) {
 	rootfs := fs.String("rootfs", "", "an OCI image (a layout directory, a docker save archive or a local image name) or a directory, shipped as a rootfs release")
 	processes := fs.String("processes", "", "JSON file holding the rootfs release's processes: web, any workers, release and console")
 	hibernate := fs.Bool("hibernate", false, "let this rootfs app hibernate when idle. rootfs apps are always on unless their first release opts in")
-	jit := fs.Bool("jit", false, "let this rootfs release's processes run a JIT compiler, as Node, Bun, Deno, the JVM and Ruby's YJIT need. without it a box never lets memory be writable and executable at once")
+	// COPY: BJ-C1
+	jit := fs.Bool("jit", false, "let this release run a JIT compiler or a WebAssembly engine that compiles, as Node, Bun, Deno, the JVM, Ruby's YJIT and wazero need. without it a box never lets memory be writable and executable at once")
 	check := fs.Bool("check", false, "run the rootfs image here with Docker or Podman, the way a box would, and ship nothing")
 	var envVars shipCheckEnvFlag
 	fs.Var(&envVars, "env", shipEnvFlagHelp)
@@ -2632,12 +2633,13 @@ func runShip(args []string) {
 	// the target (release versioning spec, 2026-08-08). Everything else about
 	// this check is unchanged — an app and at least one file are still the
 	// minimum a ship can mean.
-	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] [--swap hold] [--mail submit] [--assets <folder>]... <files-or-site-dir>"
+	// COPY: BJ-C5
+	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] [--jit] [--swap hold] [--mail submit] [--assets <folder>]... <files-or-site-dir>"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
 
-	if err := shipStatelessRefusal(*kind, *stateless); err != nil {
+	if err := shipKindRefusal(*kind, *stateless, *jit); err != nil {
 		log.Fatal(err)
 	}
 	if err := validShipMail(*mail); err != nil {
@@ -2712,7 +2714,7 @@ func runShip(args []string) {
 				log.Fatal(err)
 			}
 		}
-		sess.shipStateless = *stateless
+		sess.shipStateless, sess.shipJIT = *stateless, *jit
 		sess.shipMail = *mail
 		sess.shipSwap = *swap
 		sess.shipAssets, sess.shipImageSizes = assets, imageSizes
@@ -2782,6 +2784,8 @@ func runShip(args []string) {
 		Capabilities: capsSet,
 		// "" when --swap was not given: omitempty keeps the bytes as before.
 		Stateless: *stateless, Swap: *swap,
+		// false when --jit was not given: omitempty keeps the bytes as before.
+		JIT: *jit,
 		// "" when --mail was not given: omitempty keeps the bytes as before.
 		Mail: *mail,
 		// nil when --assets was not given: omitempty keeps the bytes as before.
@@ -3410,9 +3414,21 @@ func runVersionTarget(args []string) {
 // them here, but both arrive at the same five columns so the table renders
 // once below. Err is not a column — it is the direct-mode "this manifest
 // would not read" row, printed in the LABEL cell the way runChannels prints
-// an unverifiable pointer.
+// an unverifiable pointer. JIT is the manifest's jit (#405), said in the
+// KIND cell (releaseKind).
 type releaseRow struct {
 	Version, Label, Kind, BuiltAt, Tag, Err string
+	JIT                                     bool
+}
+
+// releaseKind is the KIND cell: the manifest's kind, with jit beside it for
+// a release shipped with --jit (#405), since every process of its instances
+// runs without the write-xor-execute protection.
+func releaseKind(r releaseRow) string {
+	if r.JIT {
+		return r.Kind + " jit" // COPY: BJ-C6
+	}
+	return r.Kind
 }
 
 // releasesCap bounds the list, matching the console's own versionsCap: a
@@ -3454,7 +3470,7 @@ func localReleases(ctx context.Context, s release.Store, acct, app string) ([]re
 			continue
 		}
 		out = append(out, releaseRow{
-			Version: v, Label: m.Label, Kind: m.Kind, BuiltAt: m.BuiltAt, Tag: byRelease[v],
+			Version: v, Label: m.Label, Kind: m.Kind, BuiltAt: m.BuiltAt, Tag: byRelease[v], JIT: m.JIT,
 		})
 	}
 	// Newest first by build time, version-descending within a tie — the same
@@ -3506,7 +3522,7 @@ func runReleases(args []string) {
 			log.Fatal(err)
 		}
 		for _, r := range rels {
-			rows = append(rows, releaseRow{Version: r.Version, Label: r.Label, Kind: r.Kind, BuiltAt: r.BuiltAt, Tag: r.Tag})
+			rows = append(rows, releaseRow{Version: r.Version, Label: r.Label, Kind: r.Kind, BuiltAt: r.BuiltAt, Tag: r.Tag, JIT: r.JIT})
 		}
 	} else {
 		if appName == "" {
@@ -3529,7 +3545,7 @@ func runReleases(args []string) {
 			fmt.Fprintf(w, "%s\tERROR: %s\t\t\t%s\n", r.Version, r.Err, r.Tag)
 			continue
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Version, r.Label, r.Kind, r.BuiltAt, r.Tag)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Version, r.Label, releaseKind(r), r.BuiltAt, r.Tag)
 	}
 	w.Flush()
 }

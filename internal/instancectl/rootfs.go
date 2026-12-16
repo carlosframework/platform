@@ -79,11 +79,13 @@ const (
 )
 
 // The jit opt-in (R11, spec §5.11): a second per-start drop-in, by unit
-// name, for every rootfs role. Present only when the root-staged manifest
-// declares jit; removed when the unit stops.
+// name, for every rootfs role, and (#405) for every binary instance unit,
+// whose drop-in is these bytes plus an owner line (JITDropInFor). Present
+// only when the root-staged manifest declares jit; every start rewrites or
+// removes it.
 const (
 	JITDropInName = "50-carlos-jit.conf"
-	JITDropIn     = "# Written by carlos instance-control for one start of a release that declares jit (rootfs apps design §5.11); removed when the unit stops.\n[Service]\nMemoryDenyWriteExecute=no\n"
+	JITDropIn     = "# Written by carlos instance-control for one start of a release that declares jit (rootfs apps design §5.11); every start rewrites or removes it.\n[Service]\nMemoryDenyWriteExecute=no\n"
 )
 
 // systemdImageRoot is where systemd mounts a RootImage= while it sets the
@@ -526,17 +528,20 @@ func (s *Server) writeJITDropIn(unit string, jit bool) (changed bool, err error)
 // starts: systemd may still hold the unit loaded with
 // MemoryDenyWriteExecute=no (systemd.unit(5): a loaded unit's
 // configuration changes only on reload). It reports whether it deleted.
-func (s *Server) removeJITDropIn(unit string) bool {
+func (s *Server) removeJITDropIn(unit string) (removed bool) {
 	if s.DropInDir == "" || unit == "" {
 		return false
 	}
-	if err := os.Remove(filepath.Join(s.DropInDir, unit+".d", JITDropInName)); err != nil {
+	end := s.beginJITRemoval(unit)
+	defer func() { end(removed) }()
+	err := os.Remove(filepath.Join(s.DropInDir, unit+".d", JITDropInName))
+	s.jitRemoved(unit)
+	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			s.logf("instance-control: %s: jit drop-in: %v", unit, err)
 		}
 		return false
 	}
-	s.markJITReloadOwed()
 	return true
 }
 
@@ -548,14 +553,47 @@ func (s *Server) markJITReloadOwed() {
 	s.mu.Unlock()
 }
 
+// beginJITRemoval publishes a jit drop-in removal BEFORE its file goes, so
+// the removal and the reload it owes are one step to every decision that
+// can skip a reload (jitReloadOwed: a start's gate, restartGate's
+// absent-file shortcut, a rootfs start; Astra branch review R3 P1-1).
+// Until end runs, the removal in progress owes a reload: a decision that
+// sees the file gone always sees the debt too. end records the outcome:
+// removed marks the reload owed (markJITReloadOwed) and a removal that
+// deleted nothing owes nothing more, so a start with no drop-in costs no
+// reload. A reload that begins while the removal is in progress does not
+// pay its debt: the removal is counted only at end, after the snapshot
+// that reload took (jitDaemonReload). end must run on every path.
+func (s *Server) beginJITRemoval(unit string) (end func(removed bool)) {
+	s.mu.Lock()
+	s.jitRemovalsPending++
+	s.mu.Unlock()
+	return func(removed bool) {
+		s.mu.Lock()
+		s.jitRemovalsPending--
+		if removed {
+			s.jitRemovals++
+		}
+		s.mu.Unlock()
+	}
+}
+
+// jitRemoved runs as soon as a jit drop-in removal of unit has been
+// attempted, whatever its outcome: the test seam jitRemovalHook.
+func (s *Server) jitRemoved(unit string) {
+	if s.jitRemovalHook != nil {
+		s.jitRemovalHook(unit)
+	}
+}
+
 // jitReloadOwed reports whether the next rootfs start must daemon-reload
 // first: this service has never reloaded (a restarted service cannot know
-// what systemd has loaded), or a removal has landed since the last
-// successful reload began.
+// what systemd has loaded), a removal has landed since the last
+// successful reload began, or a removal is in progress (beginJITRemoval).
 func (s *Server) jitReloadOwed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.jitReloadedOnce || s.jitRemovals != s.jitReloadedThrough
+	return !s.jitReloadedOnce || s.jitRemovals != s.jitReloadedThrough || s.jitRemovalsPending > 0
 }
 
 // jitDaemonReload reloads systemd and, on success, records the removals
@@ -937,12 +975,8 @@ func (s *Server) rootfsPlaced(ctx context.Context, w http.ResponseWriter, host, 
 	if cg := m["ControlGroup"]; cg != "" && cg != own || cg == "" && m["Slice"] != slice {
 		return end("not serving " + unit + ": its control group is " + strconv.Quote(cg) + " in slice " + strconv.Quote(m["Slice"]) + ", not " + own)
 	}
-	want := "yes"
-	if jit {
-		want = "no"
-	}
-	if got := m["MemoryDenyWriteExecute"]; got != want {
-		return end(fmt.Sprintf("not serving %s: MemoryDenyWriteExecute is %q, the release's jit is %v", unit, got, jit))
+	if err := checkMDWE(unit, m["MemoryDenyWriteExecute"], jit); err != nil {
+		return end(err.Error())
 	}
 	return m["InvocationID"], true
 }

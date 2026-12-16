@@ -33,6 +33,7 @@ func TestCmdStartsWithoutBlockingAndAnswersTheNewInvocation(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{
 		"show -p ActiveState --value":  "inactive\n",
 		"show -p InvocationID --value": "old\n",
+		mdweShow:                       "yes\n",
 	}}
 	ctl.onStart = func() { ctl.set("show -p InvocationID --value", "new\n") }
 	_, c := newServer(t, ctl, fastCmd)
@@ -76,6 +77,7 @@ func TestCmdConcurrentStartsForOneHostAreOneStartAndOneRefusal(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{
 		"show -p ActiveState --value":  "inactive\n",
 		"show -p InvocationID --value": "old\n",
+		mdweShow:                       "yes\n",
 	}}
 	// The start loads the unit and gives it a new invocation, as systemd does.
 	ctl.onStart = func() {
@@ -114,6 +116,7 @@ func TestCmdResetsAFailedUnitBeforeTheStart(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{
 		"show -p ActiveState --value":  "failed\n",
 		"show -p InvocationID --value": "old\n",
+		mdweShow:                       "yes\n",
 	}}
 	ctl.onStart = func() { ctl.set("show -p InvocationID --value", "new\n") }
 	_, c := newServer(t, ctl, fastCmd)
@@ -234,6 +237,7 @@ func TestClientCmdAndCmdStatus(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{
 		"show -p ActiveState --value":  "inactive\n",
 		"show -p InvocationID --value": "old\n",
+		mdweShow:                       "yes\n",
 		cmdShowAll:                     "InvocationID=new\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=2\nExecMainCode=1\n",
 	}}
 	ctl.onStart = func() { ctl.set("show -p InvocationID --value", "new\n") }
@@ -289,6 +293,12 @@ func (m *unitModel) run(args []string) (string, bool) {
 		return "", true
 	case strings.HasPrefix(line, "show -p InvocationID --value "):
 		return m.inv[unit] + "\n", true
+	case strings.HasPrefix(line, binaryPostStartShow+" "):
+		// A run or sidecar start's check after the start (#405 Task 4).
+		return binaryPostStartAnswer(m.inv[unit]), true
+	case strings.HasPrefix(line, mdweShow+" "):
+		// A one-shot start's check once its invocation appears (#405 Task 4).
+		return "yes\n", true
 	case strings.HasPrefix(line, "show -p ActiveState --value "):
 		if m.active[unit] {
 			return "active\n", true

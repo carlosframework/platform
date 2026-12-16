@@ -95,6 +95,9 @@ type apiSession struct {
 	// reason: ship has many callers and only those two take the flag.
 	shipSwap      string
 	shipStateless bool
+	// shipJIT is the release's --jit (#405), set by runShip and carried as
+	// shipStateless is. false sends no jit key (ship_meta.go).
+	shipJIT bool
 	// shipMail is the release's mail declaration for ship (--mail), set by
 	// runShip, runDeploy and runCanaryDeploy and carried exactly as
 	// shipSwap is. "" sends no mail key.
@@ -1758,34 +1761,6 @@ func (s *apiSession) tags(ctx context.Context, a apiAcct, app string) ([]apiTag,
 		return nil, fmt.Errorf("tags: unreadable response: %w", err)
 	}
 	return res.Tags, nil
-}
-
-// apiRelease is one row of GET .../releases: what `carlos releases` prints,
-// already joined against the tags server-side (handleAPIReleasesList), so
-// this client never issues a second call to fill the TAG column.
-type apiRelease struct {
-	Version string `json:"version"`
-	Kind    string `json:"kind"`
-	BuiltAt string `json:"built_at"`
-	Label   string `json:"label"`
-	Tag     string `json:"tag"`
-}
-
-func (s *apiSession) releases(ctx context.Context, a apiAcct, app string) ([]apiRelease, error) {
-	status, body, err := s.getJSON(ctx, apiPath(a, app, "/releases"))
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
-	}
-	var res struct {
-		Releases []apiRelease `json:"releases"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("releases: unreadable response: %w", err)
-	}
-	return res.Releases, nil
 }
 
 // apiTrashResult is handleAPITrashApp's success shape: the confirmed cooloff
@@ -5151,27 +5126,7 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 	sort.Strings(names)
 
 	status, body, err := s.c.doMultipart(ctx, apiPath(a, app, "/releases"), func(mw *multipart.Writer) error {
-		var capsRaw json.RawMessage
-		if capsSet != nil {
-			b, err := json.Marshal(capsSet)
-			if err != nil {
-				return err
-			}
-			capsRaw = b
-		}
-		metaJSON, err := json.Marshal(struct {
-			Version       string          `json:"version"`
-			Kind          string          `json:"kind"`
-			Label         string          `json:"label,omitempty"`
-			Notes         string          `json:"notes,omitempty"`
-			Message       string          `json:"message,omitempty"`
-			Capabilities  json.RawMessage `json:"capabilities,omitempty"`
-			ProgramChange bool            `json:"program_change,omitempty"`
-			Swap          string          `json:"swap,omitempty"`
-			Stateless     bool            `json:"stateless,omitempty"`
-			Assets        *release.Assets `json:"assets,omitempty"`
-			Mail          string          `json:"mail,omitempty"`
-		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, s.shipStateless, shipAssetsBlock(s.shipAssets, s.shipImageSizes), s.shipMail})
+		metaJSON, err := s.binaryShipMetaJSON(version, kind, label, notes, message, capsSet, programChange)
 		if err != nil {
 			return err
 		}

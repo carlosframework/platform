@@ -74,6 +74,17 @@ func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role)
 	defer lock.Unlock()
 	ctx := r.Context()
 	unit := UnitName(role, req.host)
+	// The host's owner is read once, under the role's lock, and registered
+	// until this start returns: the check, the jit decision and the
+	// drop-in's stamp use it (#405), and a different owner's start or
+	// egress restart meanwhile is refused, as this one is before it touches
+	// anything while another owner's is in flight (P1-1 ruling).
+	owner, ownerErr, release, err := s.claimHostOwner(req.host)
+	if err != nil {
+		http.Error(w, "not starting "+unit+": "+err.Error(), http.StatusConflict)
+		return
+	}
+	defer release()
 	switch state := s.showValue(ctx, "ActiveState", unit); state {
 	case "active", "activating", "deactivating", "reloading", "refreshing":
 		http.Error(w, string(role)+": "+unit+" is "+state, http.StatusConflict)
@@ -88,7 +99,11 @@ func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role)
 	// build, which root validates before it lays out the mount, as for the
 	// legacy sidecar (zero-downtime spec §7.5). Without one, the live link,
 	// as the seed.
-	if s.refuseStagedExe(w, req, unit) {
+	if s.refuseStagedExe(w, req, unit, owner, ownerErr) {
+		return
+	}
+	version, jit := s.resolveBinaryJIT(owner, req.host, req.exe)
+	if s.refuseJIT(w, req.host, unit, jit) {
 		return
 	}
 	// The command's executable is laid out at its role's own source (merge
@@ -96,6 +111,10 @@ func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role)
 	// start may be rewriting for a different build at this moment, nor at
 	// the other one-shot role's.
 	if s.refuseStart(w, req.host, unit, func() error { return s.ensureCmdExeAt(role, req.host, req.exe) }) {
+		return
+	}
+	if _, err := s.jitOwnerGate(ctx, req.host, unit, owner, wantOf(jit), false); err != nil {
+		http.Error(w, "not starting "+unit+": "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	// A command runs beside an awake instance, whose own start set the
@@ -125,7 +144,18 @@ func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role)
 	deadline := time.Now().Add(s.cmdStartWait())
 	for {
 		if inv := s.showValue(ctx, "InvocationID", unit); inv != "" && inv != before {
-			s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
+			// The command must run with the MemoryDenyWriteExecute this
+			// start decided (#405 decision 8). Otherwise the reload is owed
+			// and the unit is stopped and waited on, on a context the
+			// client cannot cancel; its drop-in stays for the next start's
+			// gate. A failed reading reads as "" and is refused the same.
+			if err := checkMDWE(unit, s.showValue(ctx, "MemoryDenyWriteExecute", unit), jit); err != nil {
+				s.markJITReloadOwed()
+				s.logf("instance-control: %s: %v; stopping it", req.host, err)
+				s.abandonUnit(ctx, w, req.host, unit, err.Error(), func(...string) error { return nil })
+				return
+			}
+			s.logf("instance-control: %s: started %s%s memory.max=%d%s", req.host, unit, fromVersion(version), req.tier.MemoryMax, jitNote(jit))
 			writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv})
 			return
 		}

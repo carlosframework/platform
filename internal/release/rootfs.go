@@ -55,9 +55,11 @@ type Process struct {
 	TimeoutSec int               `json:"timeout_sec,omitempty"` // release only
 }
 
-// ErrRootfsFieldsOnly refuses processes, hibernate or jit on a release that
-// is not a rootfs release.
-var ErrRootfsFieldsOnly = errors.New("processes, hibernate and jit belong to rootfs releases only")
+// ErrRootfsFieldsOnly refuses processes or hibernate on a release that is
+// not a rootfs release. jit is ValidateJIT's.
+//
+// COPY: BJ-C2
+var ErrRootfsFieldsOnly = errors.New("processes and hibernate belong to rootfs releases only")
 
 // ErrRootfsCapabilities refuses a capability block on a rootfs release. The
 // ship door answers it before the image is read.
@@ -205,7 +207,7 @@ func ProcessesEqual(a, b map[string]Process) bool {
 // has.
 func validateRootfsShape(m *Manifest) error {
 	if m.Kind != KindRootfs {
-		if m.Processes != nil || m.Hibernate || m.JIT {
+		if m.Processes != nil || m.Hibernate {
 			return ErrRootfsFieldsOnly
 		}
 		return nil

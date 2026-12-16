@@ -113,7 +113,6 @@ func TestShipRootfsFlagRefusals(t *testing.T) {
 	}{
 		{"check without rootfs", []string{"-app", "shop", "--check"}, "--check works only with --rootfs"},
 		{"hibernate without rootfs", []string{"-app", "shop", "--hibernate", "x"}, "--hibernate works only with --rootfs"},
-		{"jit without rootfs", []string{"-app", "shop", "--jit", "x"}, "--jit works only with --rootfs"},
 		{"processes without rootfs", []string{"-app", "shop", "--processes", procs, "x"}, "--processes works only with --rootfs"},
 		{"rootfs with kind", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "--kind", "static"}, "--rootfs cannot be combined with --kind"},
 		{"rootfs with target", []string{"-app", "shop", "--rootfs", dir, "--processes", procs, "--target", "linux-arm64"}, "--rootfs cannot be combined with --target"},
@@ -144,7 +143,7 @@ func TestShipRootfsFlagRefusals(t *testing.T) {
 	}
 
 	out, _ := run("ship", "-h")
-	if want := "let this rootfs release's processes run a JIT compiler, as Node, Bun, Deno, the JVM and Ruby's YJIT need. without it a box never lets memory be writable and executable at once"; !strings.Contains(out, want) {
+	if want := "let this release run a JIT compiler or a WebAssembly engine that compiles, as Node, Bun, Deno, the JVM, Ruby's YJIT and wazero need. without it a box never lets memory be writable and executable at once"; !strings.Contains(out, want) {
 		t.Errorf("ship -h does not give --jit's help:\n%s", out)
 	}
 }

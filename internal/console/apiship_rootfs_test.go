@@ -645,13 +645,13 @@ func TestAPIShipRootfsWithoutASizeIsRefused(t *testing.T) {
 	fx.assertNothingWritten(t, "shop")
 }
 
-// Preflight 2.8: rootfs_size on a binary meta is C13 too.
+// Preflight 2.8: rootfs_size on a binary meta is C13 too. jit is not
+// refused here: a binary release takes it (#405, apiship_jit_test.go).
 func TestAPIShipBinaryWithProcessesIsRefused(t *testing.T) {
 	fx := rootfsShipFixture(t)
 	for name, extra := range map[string]any{
 		"processes":   map[string]any{"web": map[string]any{"command": []string{"bin/web"}}},
 		"hibernate":   true,
-		"jit":         true,
 		"rootfs_size": 1024,
 	} {
 		fields := map[string]any{"version": "0.1.0-1", "kind": "binary", name: extra}

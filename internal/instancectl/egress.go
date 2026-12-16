@@ -120,6 +120,19 @@ type EgressAsserter struct {
 	CgroupRoot     string                   // /sys/fs/cgroup; Sweep lists the populated host slices under it
 	Hosts          func() ([]string, error) // names for slices, read once when Loop starts
 	Logf           func(string, ...any)
+	// RestartGate runs before each try-restart of a unit running in host's
+	// slice (#405 rule 4, decision 5): the control service's restartGate,
+	// which registers host's current owner, keeps a binary unit's jit
+	// drop-in only when it is that owner's stamp and reloads systemd after
+	// removing anything else. The registration is held until release is
+	// called, once the try-restart has returned (P1-1 ruling, condition
+	// 2). The registration is keyed by slice's instance ID; host is "" for
+	// a slice no host is known for, which registers the unknown owner and
+	// so conflicts with any start of that instance. On an error nothing
+	// is held, the unit is not restarted and the revoke stays due, as for a
+	// failed try-restart (a different owner's start in flight on the host,
+	// say). Nil gates nothing.
+	RestartGate func(ctx context.Context, host, slice, unit string) (release func(), err error)
 	// UnderClaims is set when host claims are on: every revoke then
 	// restarts the slice's running services and nothing is nudged (reach),
 	// the sweep's reset of a slice it cannot name included, where there is
@@ -351,7 +364,7 @@ func (e *EgressAsserter) assertCopyLocked(ctx context.Context, host string, mode
 		var err error
 		if i == 0 {
 			var seen sliceSeen
-			err = e.assertSliceLocked(ctx, slice, want, claims, mode, false, &seen, &sub)
+			err = e.assertSliceLocked(ctx, host, slice, want, claims, mode, false, &seen, &sub)
 			rep = sub
 			if len(all) > 1 {
 				var why string
@@ -365,7 +378,7 @@ func (e *EgressAsserter) assertCopyLocked(ctx context.Context, host string, mode
 			// never waits on its own read-back (branch review R1). The
 			// slice a capped worker is about to start in keeps the
 			// mandatory read-back (spec §6.3 step 2).
-			err = e.assertSliceLocked(ctx, slice, workerWant, claims, mode, slice != starting, nil, &sub)
+			err = e.assertSliceLocked(ctx, host, slice, workerWant, claims, mode, slice != starting, nil, &sub)
 			mergeSliceReport(&rep, slice, sub)
 		}
 		if first == nil {
@@ -551,7 +564,7 @@ func (e *EgressAsserter) policyFor(ctx context.Context, host string, mode assert
 // always proceed on every slice). The read after the write still
 // decides, so a slice that cannot be read back is never reported as
 // asserted, and a capped start is refused on it.
-func (e *EgressAsserter) assertSliceLocked(ctx context.Context, slice string, want []netip.Prefix, claims bool, mode assertMode, blind bool, seen *sliceSeen, rep *EgressReport) error {
+func (e *EgressAsserter) assertSliceLocked(ctx context.Context, host, slice string, want []netip.Prefix, claims bool, mode assertMode, blind bool, seen *sliceSeen, rep *EgressReport) error {
 	if seen == nil {
 		seen = &sliceSeen{}
 	}
@@ -567,7 +580,7 @@ func (e *EgressAsserter) assertSliceLocked(ctx context.Context, slice string, wa
 			// services yet is retried here.
 			if d := e.dueOf(slice); d != dueNone {
 				revoke := d == dueRevoke
-				if err := e.reach(ctx, slice, revoke, revoke && len(want) == 0, claims, rep); err != nil {
+				if err := e.reach(ctx, host, slice, revoke, revoke && len(want) == 0, claims, rep); err != nil {
 					rep.State, rep.Detail = EgressFailing, err.Error()
 					e.logf("egress: %s: %v", slice, err)
 					return fmt.Errorf("%s: %v", slice, err)
@@ -679,7 +692,7 @@ func (e *EgressAsserter) assertSliceLocked(ctx context.Context, slice string, wa
 	}
 	e.logf("egress: %s: allow is now %s", slice, prefixesText(want))
 	revoke := e.dueOf(slice) == dueRevoke
-	if err := e.reach(ctx, slice, revoke, revoke && len(want) == 0, claims, rep); err != nil {
+	if err := e.reach(ctx, host, slice, revoke, revoke && len(want) == 0, claims, rep); err != nil {
 		return fail(err.Error())
 	}
 	return nil
@@ -695,9 +708,9 @@ func (e *EgressAsserter) assertSliceLocked(ctx context.Context, slice string, wa
 //     the running services (restartRunning);
 //   - every other change nudges them (nudgeRunning); a revoke whose nudge
 //     fails is closed by restart, a grant whose nudge fails stays owed.
-func (e *EgressAsserter) reach(ctx context.Context, slice string, revoke, emptied, claims bool, rep *EgressReport) error {
+func (e *EgressAsserter) reach(ctx context.Context, host, slice string, revoke, emptied, claims bool, rep *EgressReport) error {
 	if revoke && claims {
-		return e.restartRunning(ctx, slice, rep)
+		return e.restartRunning(ctx, host, slice, rep)
 	}
 	if emptied {
 		parent, err := e.readBack(ctx, InstancesSlice)
@@ -705,7 +718,7 @@ func (e *EgressAsserter) reach(ctx context.Context, slice string, revoke, emptie
 			e.logf("egress: %s: %s: read back: %v; restarting the slice's units to close its revoke", slice, InstancesSlice, err)
 		}
 		if err != nil || parent.equal(nil) {
-			return e.restartRunning(ctx, slice, rep)
+			return e.restartRunning(ctx, host, slice, rep)
 		}
 	}
 	err := e.nudgeRunning(ctx, slice)
@@ -715,7 +728,7 @@ func (e *EgressAsserter) reach(ctx context.Context, slice string, revoke, emptie
 	}
 	if revoke {
 		e.logf("egress: %s: %v; restarting the slice's units to close its revoke", slice, err)
-		return e.restartRunning(ctx, slice, rep)
+		return e.restartRunning(ctx, host, slice, rep)
 	}
 	return fmt.Errorf("granted, but %v", err)
 }
@@ -779,7 +792,7 @@ func (e *EgressAsserter) nudgeRunning(ctx context.Context, slice string) error {
 // (the sweep's reset of a slice it cannot name): reach, as a revoke to
 // empty, under claims when the asserter is (UnderClaims).
 func (e *EgressAsserter) closeByRestart(ctx context.Context, slice string, rep *EgressReport) error {
-	return e.reach(ctx, slice, true, true, e.UnderClaims, rep)
+	return e.reach(ctx, "", slice, true, true, e.UnderClaims, rep)
 }
 
 // restartRunning closes a revoke by restarting each service running in
@@ -796,7 +809,10 @@ func (e *EgressAsserter) closeByRestart(ctx context.Context, slice string, rep *
 // running, is an error and keeps the restart due for the next Assert of
 // the slice: a revoke is never reported done while something may still
 // run under the old filter.
-func (e *EgressAsserter) restartRunning(ctx context.Context, slice string, rep *EgressReport) error {
+//
+// host is the slice's copy's host ("" when no host is known), for
+// RestartGate, which runs before each unit's try-restart.
+func (e *EgressAsserter) restartRunning(ctx context.Context, host, slice string, rep *EgressReport) error {
 	keepDue := func(err error) error {
 		e.keepDueRevoke(slice)
 		return err
@@ -826,8 +842,17 @@ func (e *EgressAsserter) restartRunning(ctx context.Context, slice string, rep *
 				return keepDue(err)
 			}
 		}
+		// The gate's owner registration is held across the try-restart and
+		// released as soon as it returns, on every path (P1-1 ruling).
+		release, err := e.restartGate(ctx, host, slice, unit)
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s: not restarted: %v", unit, err))
+			continue
+		}
 		inv, invErr := e.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
-		if out, err := e.Systemctl(ctx, "try-restart", unit); err != nil {
+		out, err := e.Systemctl(ctx, "try-restart", unit)
+		release()
+		if err != nil {
 			// A restart whose start fails (a claim unit's start without a
 			// reservation, say) still ended the old invocation, and that
 			// is what closes the address. Only readings prove it: both
@@ -857,6 +882,22 @@ func (e *EgressAsserter) restartRunning(ctx context.Context, slice string, rep *
 		rep.Detail += "; " + egressRestarted
 	}
 	return nil
+}
+
+// restartGate is RestartGate before a try-restart of unit, or nothing when
+// none is wired: an asserter with no control service behind it (tests;
+// production's is wired by bindEgressFence). Called on every restart, so
+// TestBinaryUnitStartsPassTheJITOwnerGate sees it precede each one.
+// release is never nil.
+func (e *EgressAsserter) restartGate(ctx context.Context, host, slice, unit string) (release func(), err error) {
+	if e.RestartGate == nil {
+		return func() {}, nil
+	}
+	release, err = e.RestartGate(ctx, host, slice, unit)
+	if release == nil {
+		release = func() {}
+	}
+	return release, err
 }
 
 // isRestartDue says whether slice still owes a revoke to its running

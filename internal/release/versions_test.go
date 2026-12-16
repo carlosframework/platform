@@ -493,3 +493,45 @@ func TestVersionCandidatesPage(t *testing.T) {
 		t.Errorf("VersionCandidates = %v, want %s", cands, want)
 	}
 }
+
+// LiveVersion is the version a host's live link's target names. A version
+// whose name merely begins with two dots ("..v2", which ValidVersion
+// accepts) is a version; a parent component ("..", "../x") is not, so a target that leaves the version
+// store names none (Astra plan round 2, P1-4).
+func TestLiveVersionAcceptsDotDotVersionsAndRejectsTraversal(t *testing.T) {
+	opt := t.TempDir()
+	vdir := filepath.Join(opt, "versions")
+	if err := os.MkdirAll(filepath.Join(opt, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !ValidVersion("..v2") {
+		t.Fatal(`ValidVersion("..v2") is false; this test's premise is gone`)
+	}
+	link := func(t *testing.T, target string) {
+		t.Helper()
+		l := LiveLink(opt, "blog.example.com")
+		_ = os.Remove(l)
+		if err := os.Symlink(target, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, tc := range map[string]struct{ target, ver string }{
+		"a dot-dot version":           {VersionPath(opt, "acme", "..v2", "blog"), "..v2"},
+		"an ordinary version":         {VersionPath(opt, "acme", "v2", "blog"), "v2"},
+		"an ops target":               {VersionPath(opt, OpsAccount, "v2", "blog"), "v2"},
+		"a parent component":          {vdir + "/../x/acme/blog", ""},
+		"the store's parent":          {vdir + "/..", ""},
+		"a relative target":           {"../versions/v2/acme/blog", ""},
+		"the version directory alone": {vdir + "/v2", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			link(t, tc.target)
+			if lv, err := LiveVersion(opt, "blog.example.com"); err != nil || lv != tc.ver {
+				t.Fatalf("LiveVersion = %q, %v; want %q", lv, err, tc.ver)
+			}
+		})
+	}
+	if lv, err := LiveVersion(opt, "none.example.com"); err != nil || lv != "" {
+		t.Fatalf("an absent link: LiveVersion = %q, %v; want nothing, no error", lv, err)
+	}
+}

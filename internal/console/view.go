@@ -498,6 +498,10 @@ type VersionView struct {
 	// against tagByRelease's map itself (the CLI API's releases handler in
 	// apiversion.go, and the console releases page in handleAppReleases).
 	Tag string
+	// JIT is the manifest's jit (`carlos ship --jit`, #405): every process
+	// of this release runs without MemoryDenyWriteExecute. The releases API
+	// row carries it only when true; the Releases tab shows it as a chip.
+	JIT bool
 
 	// The Releases tab's row state (releasesview.go, #1776), display only
 	// and never on any wire: LiveOn names the channels serving this build,
@@ -1181,7 +1185,7 @@ func versionsPage(ctx context.Context, s release.Store, acct, app string, page i
 			out = append(out, VersionView{Version: v, Err: err.Error()})
 			continue
 		}
-		out = append(out, VersionView{Version: v, Kind: m.Kind, BuiltAt: m.BuiltAt, Label: m.Label, Notes: m.Notes})
+		out = append(out, VersionView{Version: v, Kind: m.Kind, BuiltAt: m.BuiltAt, Label: m.Label, Notes: m.Notes, JIT: m.JIT})
 	}
 	parse := func(s string) time.Time {
 		t, _ := time.Parse(time.RFC3339, s)

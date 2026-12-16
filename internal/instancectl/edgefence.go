@@ -225,7 +225,9 @@ func (s *Server) guardStarts(raw func(context.Context, ...string) (string, error
 
 // bindEgressFence puts fenceBeforeStart in front of the egress asserter's
 // restarts (#328): it restarts instance units with a systemctl of its own,
-// which guardStarts does not wrap, after asking RestartAllowed.
+// which guardStarts does not wrap, after asking RestartAllowed. It also
+// hands the asserter restartGate (RestartGate), the jit owner gate for a
+// restart.
 func (s *Server) bindEgressFence() {
 	if s.Egress == nil {
 		return
@@ -235,6 +237,10 @@ func (s *Server) bindEgressFence() {
 	if raw := s.Egress.Systemctl; raw != nil {
 		s.Egress.Systemctl = MarkingSystemctl(s.StartMarks, raw)
 	}
+	// Each restart of a binary unit passes the jit owner gate first (#405
+	// rule 4): a drop-in stamped for anyone but the host's current owner
+	// is removed and systemd reloaded before the try-restart.
+	s.Egress.RestartGate = s.restartGate
 	previous := s.Egress.RestartAllowed
 	s.Egress.RestartAllowed = func(ctx context.Context) error {
 		if err := s.fenceBeforeStart(ctx); err != nil {

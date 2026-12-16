@@ -77,6 +77,10 @@ func (u *unitCtl) run(ctx context.Context, args ...string) (string, error) {
 				out = append(out, "MainPID="+strconv.Itoa(u.pid))
 			case "ControlGroup":
 				out = append(out, "ControlGroup="+u.group)
+			case "MemoryDenyWriteExecute":
+				// The run unit's template value; a binary start without
+				// jit checks it after the start (#405 Task 4).
+				out = append(out, "MemoryDenyWriteExecute=yes")
 			}
 		}
 		return strings.Join(out, "\n") + "\n", nil

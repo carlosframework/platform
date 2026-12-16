@@ -328,6 +328,13 @@ carlos apps interactive shop
 
 Ship with --stateless when your app keeps its data outside its box. The release gets no local database, CARLOS_DB or Litestream. You provide and operate its database and other data services.
 
+<!-- COPY: BJ-C9 -->
+Ship with --jit when your app compiles code while it runs: a JIT compiler, or a WebAssembly engine such as wazero. Without it, memory is never writable and executable at once. The setting belongs to the release: every process of its instances runs without that protection, and a later release shipped without --jit turns it back on. carlos releases shows jit beside the release.
+
+```sh
+carlos ship --app ocr --jit ocr-linux-arm64
+```
+
 If the box running the release command disappears, its result may be unknown. The deploy stops and the previous build keeps serving. Deploying again runs the command again, so release commands must be safe to repeat. Rails migrations record completed migrations in schema_migrations.
 
 Publishes a release. The artifact is hashed, stored under its content

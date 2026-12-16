@@ -81,8 +81,9 @@ func shipEnvRefusal(fs *flag.FlagSet, check bool, args []string) (map[string]str
 }
 
 // shipRootfsOnlyFlags are the flags that mean something only with --rootfs,
-// in the order their refusal names them (RFS-1-C38).
-var shipRootfsOnlyFlags = []string{"check", "hibernate", "jit", "processes"}
+// in the order their refusal names them (RFS-1-C38). --jit is not one: a
+// binary release takes it too (#405).
+var shipRootfsOnlyFlags = []string{"check", "hibernate", "processes"}
 
 // shipRootfsExcludedFlags are ship's binary and static flags, which a
 // rootfs release has no use for, in the order their refusal names them

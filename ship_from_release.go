@@ -261,6 +261,8 @@ func fromReleaseMetaFor(m *release.Manifest, programChange bool, message string)
 		Version: m.Version, Kind: m.Kind, Label: m.Label, Notes: m.Notes, Message: message,
 		ProgramChange: m.ProgramChange || programChange,
 		Swap:          m.Swap, Stateless: m.Stateless, Mail: m.Mail, Assets: m.Assets,
+		// Every kind: a binary release carries jit too (#405).
+		JIT:             m.JIT,
 		ExpectArtifacts: make(map[string]shippedArtifact, len(m.Artifacts)),
 	}
 	for k, a := range m.Artifacts {
@@ -279,7 +281,7 @@ func fromReleaseMetaFor(m *release.Manifest, programChange bool, message string)
 			return meta, err
 		}
 		meta.Processes = b
-		meta.Hibernate, meta.JIT = m.Hibernate, m.JIT
+		meta.Hibernate = m.Hibernate
 		meta.RootfsSize = m.Artifacts[release.RootfsArtifactKey].Size
 	}
 	return meta, nil

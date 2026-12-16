@@ -33,6 +33,7 @@ func TestCmdStartMountsTheServingStagedExe(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{
 		"show -p ActiveState --value":  "inactive\n",
 		"show -p InvocationID --value": "old\n",
+		mdweShow:                       "yes\n",
 	}}
 	arm := func(inv string) {
 		ctl.onStart = func() { ctl.set("show -p InvocationID --value", inv+"\n") }
@@ -134,6 +135,14 @@ func (r *bindRecorder) run(_ context.Context, args ...string) (string, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		return fmt.Sprintf("inv-%d\n", r.inv), nil
+	case strings.HasPrefix(line, binaryPostStartShow):
+		// The sidecar's combined check after its start (#405 Task 4).
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return binaryPostStartAnswer(fmt.Sprintf("inv-%d", r.inv)), nil
+	case strings.HasPrefix(line, mdweShow):
+		// The command's single-property check (#405 Task 4).
+		return "yes\n", nil
 	case strings.HasPrefix(line, "show -p ActiveState --value"):
 		return "inactive\n", nil
 	}

@@ -85,8 +85,9 @@ const (
 	identicalGenUnit     = `carlos-instance-gen@shop\x2da.example.com:3.service`
 	identicalSlice       = `carlos-instances-shop\x2da.example.com.slice`
 	// identicalGenShow is main's startGen look at systemd, genView (236753a7,
-	// as at 953b9fda).
-	identicalGenShow = "show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight " + identicalGenUnit + " " + identicalSlice
+	// as at 953b9fda), with the MemoryDenyWriteExecute #405 reads too: the
+	// one property jit adds to the show, nothing about the size.
+	identicalGenShow = "show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight,MemoryDenyWriteExecute " + identicalGenUnit + " " + identicalSlice
 )
 
 func TestNoSizeColumnIsByteIdenticalToMain(t *testing.T) {
@@ -109,9 +110,11 @@ func TestNoSizeColumnIsByteIdenticalToMain(t *testing.T) {
 			}
 
 			// A run and a sidecar start: main's /start (953b9fda) is the tier,
-			// the start and the invocation read, nothing else.
+			// the start and the invocation read, nothing else. The read's
+			// one added property, MemoryDenyWriteExecute, is jit's post-start
+			// check (#405 Task 4), not size's.
 			for role, unit := range map[string]string{"run": identicalRunUnit, "sidecar": identicalSidecarUnit} {
-				ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+				ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("abc123")}}
 				_, c := newServer(t, ctl)
 				resp := post(t, c, "/start?host="+identicalHost+"&role="+role+"&memory_max="+memoryMax)
 				resp.Body.Close()
@@ -121,7 +124,7 @@ func TestNoSizeColumnIsByteIdenticalToMain(t *testing.T) {
 				// 953b9fda: the systemctl calls of POST /start?role=<role>.
 				want := tc.sliceTier + "\n" +
 					"start " + unit + "\n" +
-					"show -p InvocationID --value " + unit
+					binaryPostStartShow + " " + unit
 				if got := ctl.joined(); got != want {
 					t.Errorf("%s start calls =\n%s\nmain (953b9fda) =\n%s", role, got, want)
 				}
@@ -130,7 +133,7 @@ func TestNoSizeColumnIsByteIdenticalToMain(t *testing.T) {
 			// A generation start on each of main's two paths (236753a7 genView,
 			// as at 953b9fda): the slice is cold and gets the tier, or it
 			// already carries the tier and set-property is skipped.
-			unitShow := "Slice=" + identicalSlice + "\nNeedDaemonReload=no\nMemoryMax=" + tc.max + "\nMemoryHigh=" + tc.high + "\nMemorySwapMax=" + tc.max + "\n"
+			unitShow := "Slice=" + identicalSlice + "\nNeedDaemonReload=no\nMemoryMax=" + tc.max + "\nMemoryHigh=" + tc.high + "\nMemorySwapMax=" + tc.max + "\nMemoryDenyWriteExecute=yes\n"
 			sliceAtTier := "\nSlice=carlos.slice\nNeedDaemonReload=no\nMemoryMax=" + tc.max + "\nMemoryHigh=" + tc.high + "\nMemorySwapMax=" + tc.max +
 				"\nCPUWeight=100\nCPUQuotaPerSecUSec=" + tc.cpuShown + "\nIOWeight=100\n"
 			for _, path := range []struct {
@@ -140,11 +143,11 @@ func TestNoSizeColumnIsByteIdenticalToMain(t *testing.T) {
 				{"cold slice", unitShow, identicalGenShow + "\n" +
 					tc.sliceTier + "\n" +
 					"start " + identicalGenUnit + "\n" +
-					"show -p InvocationID --value " + identicalGenUnit},
+					binaryPostStartShow + " " + identicalGenUnit},
 				// 953b9fda: StartGen on a slice already at the tier.
 				{"slice at the tier", unitShow + sliceAtTier, identicalGenShow + "\n" +
 					"start " + identicalGenUnit + "\n" +
-					"show -p InvocationID --value " + identicalGenUnit},
+					binaryPostStartShow + " " + identicalGenUnit},
 			} {
 				ctl := genCtl()
 				ctl.answers["show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax"] = path.show

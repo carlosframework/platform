@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,4 +77,76 @@ func TestLocalReleasesBoundsManifestReads(t *testing.T) {
 	if store.manifestGets != releasesCap {
 		t.Fatalf("read %d manifests for %d shipped versions, want %d", store.manifestGets, shipped, releasesCap)
 	}
+}
+
+// TestReleasesTableMarksJIT: `carlos releases` says jit in the KIND cell of
+// a release shipped with --jit, through a console and straight from the
+// bucket alike; any other release keeps its bare kind (#405).
+func TestReleasesTableMarksJIT(t *testing.T) {
+	// rowFor finds the table line for one version.
+	rowFor := func(t *testing.T, out, version string) string {
+		t.Helper()
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, version+" ") {
+				return line
+			}
+		}
+		t.Fatalf("no row for %s:\n%s", version, out)
+		return ""
+	}
+
+	t.Run("api", func(t *testing.T) {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"releases": []map[string]any{
+				{"version": "0.5.0-3", "kind": "rootfs", "built_at": "2026-08-09T10:00:00Z", "jit": true},
+				{"version": "0.5.0-2", "kind": "binary", "built_at": "2026-08-08T10:00:00Z", "jit": true},
+				{"version": "0.5.0-1", "kind": "binary", "built_at": "2026-08-07T10:00:00Z"},
+			}})
+		}))
+		defer ts.Close()
+		loginTo(t, ts.URL, "vicky@keymail.dev")
+		buf := captureStdout(t)
+		runReleases([]string{"-app", "titogo", "-account", apiTestAccount})
+		out := buf.String()
+		if row := rowFor(t, out, "0.5.0-3"); !strings.Contains(row, "rootfs jit") {
+			t.Errorf("rootfs jit row = %q, want KIND rootfs jit", row)
+		}
+		if row := rowFor(t, out, "0.5.0-2"); !strings.Contains(row, "binary jit") {
+			t.Errorf("binary jit row = %q, want KIND binary jit", row)
+		}
+		if row := rowFor(t, out, "0.5.0-1"); !strings.Contains(row, "binary") || strings.Contains(row, "jit") {
+			t.Errorf("plain row = %q, want KIND binary and no jit", row)
+		}
+	})
+
+	t.Run("direct", func(t *testing.T) {
+		useTempCredentials(t)
+		clearDeploymentEnv(t)
+		dir := t.TempDir()
+		t.Setenv("CARLOS_DEPLOYMENT_DIR", dir)
+		s := release.NewDirStore(dir)
+		for _, r := range []struct {
+			version, builtAt string
+			jit              bool
+		}{{"0.5.0-1", "2026-08-07T10:00:00Z", false}, {"0.5.0-2", "2026-08-08T10:00:00Z", true}} {
+			m := release.Manifest{
+				Schema: 1, App: "kass", Version: r.version, Kind: "binary", BuiltAt: r.builtAt, JIT: r.jit,
+				Artifacts: map[string]release.Artifact{"linux-amd64": {File: "kass"}},
+			}
+			if err := release.Ship(context.Background(), s, release.OpsAccount, m, map[string][]byte{"linux-amd64": []byte("bin " + r.version)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		buf := captureStdout(t)
+		runReleases([]string{"-app", "kass", "-account-id", release.OpsAccount})
+		out := buf.String()
+		if row := rowFor(t, out, "0.5.0-2"); !strings.Contains(row, "binary jit") {
+			t.Errorf("jit row = %q, want KIND binary jit", row)
+		}
+		if row := rowFor(t, out, "0.5.0-1"); !strings.Contains(row, "binary") || strings.Contains(row, "jit") {
+			t.Errorf("plain row = %q, want KIND binary and no jit", row)
+		}
+	})
 }

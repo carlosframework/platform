@@ -51,7 +51,7 @@ func TestEnsureExeLaysOutOneBuild(t *testing.T) {
 // still named for the host, the path the trampoline execs.
 func TestStartWritesTheHostsExeBeforeStarting(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "exe")
-	ctl := &fakeCtl{}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("")}}
 	_, c := newServer(t, ctl, func(s *Server) { s.ExeRoot = exe })
 	host := "a-very-long-hostname-that-gets-hashed.bdm.oncarlos.com"
 	resp := post(t, c, "/start?host="+host+"&role=run&memory_max=536870912")

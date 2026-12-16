@@ -294,6 +294,50 @@ func TestAPIReleasesList(t *testing.T) {
 	}
 }
 
+// TestAPIReleasesListMarksJIT: a release shipped with --jit carries
+// "jit": true on its row; any other row carries no jit key at all, so an
+// older client and a newer one read the same rows the same way (#405).
+func TestAPIReleasesListMarksJIT(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "km", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-releases-list-jit")
+	ctx := context.Background()
+	for _, r := range []struct {
+		version, builtAt string
+		jit              bool
+	}{{"0.5.0-1", "2026-08-08T10:00:00Z", false}, {"0.5.0-2", "2026-08-09T10:00:00Z", true}} {
+		if err := release.Ship(ctx, fx.rel, release.OpsAccount, release.Manifest{
+			Schema: 1, App: "km", Version: r.version, Kind: "binary", BuiltAt: r.builtAt, JIT: r.jit,
+			Artifacts: map[string]release.Artifact{"linux-amd64": {File: "km"}},
+		}, map[string][]byte{"linux-amd64": []byte("bin " + r.version)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	status, out := getJSON(t, fx.ts.URL+"/api/cli/apps/bab/km/releases", token)
+	if status != http.StatusOK {
+		t.Fatalf("list releases = %d, want 200", status)
+	}
+	rows, _ := out["releases"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("releases = %d rows, want 2: %v", len(rows), out)
+	}
+	byVersion := map[string]map[string]any{}
+	for _, r := range rows {
+		row, _ := r.(map[string]any)
+		byVersion[row["version"].(string)] = row
+	}
+	if got := byVersion["0.5.0-2"]["jit"]; got != true {
+		t.Fatalf("jit row's jit = %v, want true: %v", got, byVersion["0.5.0-2"])
+	}
+	if _, has := byVersion["0.5.0-1"]["jit"]; has {
+		t.Fatalf("a release shipped without --jit carries a jit key: %v", byVersion["0.5.0-1"])
+	}
+}
+
 // brokenTagsListStore fails every List against a tags/ prefix — a bucket
 // outage on the tag read specifically, not on the releases read ListTags's
 // caller already succeeded at.

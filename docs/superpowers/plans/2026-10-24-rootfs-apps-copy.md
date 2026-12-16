@@ -64,7 +64,7 @@ From the plan: Placeholders: `<app>` an app name; `<name>` a process name; `<var
 | RFS-1-C10 | internal/release/rootfs.go | the release process's timeout_sec must be between 1 and <max> seconds | approved |
 | RFS-1-C11 | internal/release/rootfs.go | the <name> process contains a NUL byte, which no command or variable can hold | approved |
 | RFS-1-C12 | internal/release/rootfs.go | the processes are <n> bytes, over the limit of <max> | approved |
-| RFS-1-C13 | internal/release/rootfs.go | processes, hibernate and jit belong to rootfs releases only | approved |
+| RFS-1-C13 | internal/release/rootfs.go (struck 2026-12-15 by binary jit #405 Task 2: jit is no longer rootfs-only, and BJ-C2 replaces it) | processes, hibernate and jit belong to rootfs releases only | struck |
 | RFS-1-C14 | internal/release/rootfs.go | a rootfs release carries one artifact, rootfs-linux-arm64, and nothing else | approved |
 | RFS-1-C15 | internal/release/rootfs.go (live until Plan 5 Task 2a strikes it, replaced by RFS-5-C43) | a rootfs release cannot declare capabilities | approved |
 | RFS-1-C16 | internal/release/rootfs.go | malformed processes block. want the processes object: web, any workers, release and console | approved |
@@ -135,7 +135,7 @@ From the plan: Placeholders: `<app>` an app name; `<name>` a process name; `<var
 | RFS-1-C81 | internal/release/rootfs_ship.go | <app>'s first ship, <version>, made it an app for rootfs releases, so it cannot take a <kind> release. ship that release to another app | approved |
 | RFS-1-C82 | internal/release/rootfs_ship.go | <app>'s first ship, <version>, made its rootfs releases always on, so this release cannot opt into hibernation. ship it without --hibernate, or use a new app | approved |
 | RFS-1-C83 | internal/release/rootfs_ship.go | <app>'s first ship, <version>, made its rootfs releases hibernate, so this release must too. ship it with --hibernate, or use a new app | approved |
-| RFS-1-C84 | cli.go | let this rootfs release's processes run a JIT compiler, as Node, Bun, Deno, the JVM and Ruby's YJIT need. without it a box never lets memory be writable and executable at once | approved |
+| RFS-1-C84 | cli.go (struck 2026-12-15 by binary jit #405 Task 2: --jit also takes binary releases, and BJ-C1 replaces it) | let this rootfs release's processes run a JIT compiler, as Node, Bun, Deno, the JVM and Ruby's YJIT need. without it a box never lets memory be writable and executable at once | struck |
 | RFS-1-C85 | ship_check.go | the <name> process runs <program>, which needs a JIT, and this release does not declare one. it passes here but stops at start on a box. ship it with --jit | approved |
 | RFS-1-C86 | internal/rootfsimage/errors.go | the rootfs image is over 2 GiB, the most one release can carry. make the image smaller and ship again | approved |
 | RFS-1-C87 | internal/rootfsimage/errors.go | <path> is over 2 GiB, the largest file a rootfs image can hold. make it smaller and ship again | approved |

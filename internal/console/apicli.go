@@ -2489,8 +2489,8 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		}
 		upload.lower(apiShipMetaMaxBytes + meta.RootfsSize + apiShipFramingBytes)
 	} else {
-		if len(meta.Processes) > 0 || meta.Hibernate || meta.JIT || meta.RootfsSize != 0 {
-			jsonError(w, http.StatusBadRequest, release.ErrRootfsFieldsOnly.Error())
+		if ref := binaryMetaRefusal(meta); ref != nil {
+			writeDoorRefusal(w, ref)
 			return
 		}
 		upload.lower(apiShipMaxBytes)
@@ -2666,6 +2666,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		Stateless:    meta.Stateless, Swap: meta.Swap,
 		Mail:   meta.Mail,   // "" when the meta part carried no key
 		Assets: meta.Assets, // nil when the meta part carried no key
+		JIT:    meta.JIT,    // false when the meta part carried no key
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -2708,19 +2709,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 				"version "+ver+" was already shipped with different capabilities — versions are immutable; ship under a new version")
 			return
 		}
-		if existing.Stateless != meta.Stateless {
-			jsonError(w, http.StatusConflict, release.ErrStorageDeclarationConflict.Error())
-			return
-		}
-		if existing.Mail != meta.Mail {
-			jsonError(w, http.StatusConflict,
-				fmt.Sprintf(submissionCopy.ReshipMailDiffers, ver))
-			return
-		}
-		if refuseSwapConflict(w, existing.Swap, meta.Swap, ver) {
-			return
-		}
-		if refuseAssetsConflict(w, existing.Assets, meta.Assets, ver) {
+		if refuseReshipSettings(w, existing, meta, ver) {
 			return
 		}
 		// Identical content already shipped: answer success without
@@ -2734,18 +2723,10 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 		}
 		body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
-		// The stored block, not `declared` — they are equal by the check just
-		// above, and echoing what is ON RECORD is the honest answer to "what
-		// did this version end up declaring".
-		addCapabilitiesEcho(body, existing.Capabilities)
-		if existing.Stateless {
-			body["stateless"] = true
-		}
-		if existing.Mail != "" {
-			body["mail"] = existing.Mail
-		}
-		addSwapEcho(body, existing.Swap)
-		addAssetsEcho(body, existing.Assets)
+		// The stored settings, not the request's — they are equal by the
+		// checks just above, and echoing what is ON RECORD is the honest
+		// answer to "what did this version end up declaring".
+		addReleaseSettingsEcho(body, existing)
 		addBuildProbe(body, probe)
 		if !s.mintShippedAssets(ctx, w, acct.Sqid, app, existing.Assets) {
 			return
@@ -2806,15 +2787,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
-	addCapabilitiesEcho(body, m.Capabilities)
-	if m.Stateless {
-		body["stateless"] = true
-	}
-	if m.Mail != "" {
-		body["mail"] = m.Mail
-	}
-	addSwapEcho(body, m.Swap)
-	addAssetsEcho(body, m.Assets)
+	addReleaseSettingsEcho(body, &m)
 	addBuildProbe(body, probe)
 	if !s.mintShippedAssets(ctx, w, acct.Sqid, app, m.Assets) {
 		return

@@ -201,7 +201,6 @@ func TestValidateManifestRootfsRules(t *testing.T) {
 	for name, mut := range map[string]func(*Manifest){
 		"processes": func(m *Manifest) { m.Processes = rootfsManifest().Processes },
 		"hibernate": func(m *Manifest) { m.Hibernate = true },
-		"jit":       func(m *Manifest) { m.JIT = true },
 	} {
 		m := *bin
 		mut(&m)
@@ -211,6 +210,12 @@ func TestValidateManifestRootfsRules(t *testing.T) {
 	}
 	if err := validateManifest(bin); err != nil {
 		t.Errorf("a plain binary manifest refused: %v", err)
+	}
+	// jit is no longer rootfs-only (#405): a binary may carry it.
+	binJIT := *bin
+	binJIT.JIT = true
+	if err := validateManifest(&binJIT); err != nil {
+		t.Errorf("a binary manifest with jit refused: %v", err)
 	}
 	if err := validateManifest(&Manifest{Schema: 1, App: "shop", Version: "0.1.0-1", Kind: "oci", Artifacts: bin.Artifacts}); err == nil {
 		t.Error("an unknown kind accepted")

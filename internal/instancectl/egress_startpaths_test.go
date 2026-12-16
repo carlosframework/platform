@@ -102,6 +102,7 @@ func cmdStartCtl() *fakeCtl {
 	ctl := &fakeCtl{answers: map[string]string{
 		"show -p ActiveState --value":  "inactive\n",
 		"show -p InvocationID --value": "old\n",
+		mdweShow:                       "yes\n",
 	}}
 	ctl.onStart = func() { ctl.set("show -p InvocationID --value", "new\n") }
 	return ctl
@@ -112,11 +113,12 @@ func genStartSetup(t *testing.T, s *Server) { s.DropInDir, s.ExeRoot = t.TempDir
 func startPathCases() []startPathCase {
 	q := "host=" + genHost + "&memory_max=" + startPathTier
 	runCtl := func() *fakeCtl {
-		return &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+		return &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("abc123")}}
 	}
 	seedCtl := func() *fakeCtl {
 		return &fakeCtl{answers: map[string]string{
-			"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+			"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\nMemoryDenyWriteExecute=yes\n",
+			mdweShow: "yes\n",
 		}}
 	}
 	none := func(*testing.T, *Server) {}

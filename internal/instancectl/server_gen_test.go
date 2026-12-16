@@ -19,16 +19,21 @@ const genHost = "bill-2.example.com"
 
 var genUnit = GenUnitName(genHost, 7)
 
-// genShow is startGen's one look at systemd: the unit's drop-in lines and
-// its host slice's tier, in one call.
-var genShow = "show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight " + genUnit + " " + SliceName(genHost)
+// genShow is startGen's one look at systemd: the unit's drop-in lines,
+// its MemoryDenyWriteExecute (#405) and its host slice's tier, in one call.
+var genShow = "show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight,MemoryDenyWriteExecute " + genUnit + " " + SliceName(genHost)
 
 // genSliceAtTier is that call's second block for a slice already at the
 // default tier.
 const genSliceAtTier = "\nSlice=carlos.slice\nNeedDaemonReload=no\nMemoryMax=536870912\nMemoryHigh=483183819\nMemorySwapMax=536870912\nCPUWeight=100\nCPUQuotaPerSecUSec=1s\nIOWeight=100\n"
 
-// genTierShow is systemd's answer for the default tier's memory lines.
-const genTierShow = "MemoryMax=536870912\nMemoryHigh=483183819\nMemorySwapMax=536870912\n"
+// genMemoryShow is systemd's answer for the default tier's memory lines.
+const genMemoryShow = "MemoryMax=536870912\nMemoryHigh=483183819\nMemorySwapMax=536870912\n"
+
+// genTierShow is genMemoryShow and the MemoryDenyWriteExecute=yes a start
+// without jit needs to see (#405: genView requires it to match the
+// decision).
+const genTierShow = genMemoryShow + "MemoryDenyWriteExecute=yes\n"
 
 func genServer(t *testing.T, ctl *fakeCtl) (*Server, string, string) {
 	t.Helper()
@@ -41,6 +46,7 @@ func genCtl() *fakeCtl {
 	return &fakeCtl{answers: map[string]string{
 		"show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax": "Slice=" + SliceName(genHost) + "\nNeedDaemonReload=no\n" + genTierShow,
 		"show -p InvocationID --value":                                      "abc123\n",
+		binaryPostStartShow:                                                 binaryPostStartAnswer("abc123"),
 		"list-units":                                                        "",
 		"list-jobs":                                                         "",
 		"show -p ActiveState --value":                                       "inactive\n",
@@ -85,7 +91,7 @@ func TestGenStartWritesTheDropInChecksItThenStartsWithoutAReload(t *testing.T) {
 		genShow,
 		`set-property --runtime carlos-instances-bill\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183819 MemorySwapMax=536870912 CPUWeight=100 CPUQuota=100% IOWeight=100`,
 		"start " + genUnit,
-		"show -p InvocationID --value " + genUnit,
+		binaryPostStartShow + " " + genUnit,
 	}, "\n")
 	if got := ctl.joined(); got != want {
 		t.Errorf("calls =\n%s\nwant\n%s", got, want)
@@ -137,7 +143,9 @@ func TestGenStartReloadsWhenSystemdHoldsAStaleCopy(t *testing.T) {
 // from the unit's name; its memory lines are checked against the tier.
 func TestGenStartReloadsWhenSystemdHoldsAnotherTier(t *testing.T) {
 	ctl := genCtl()
-	staleUntilReload(ctl, "Slice="+SliceName(genHost)+"\nNeedDaemonReload=no\nMemoryMax=1073741824\nMemoryHigh=966367641\nMemorySwapMax=1073741824\n")
+	// MemoryDenyWriteExecute=yes is what this start without jit wants
+	// (#405), so the tier is the only reason to reload.
+	staleUntilReload(ctl, "Slice="+SliceName(genHost)+"\nNeedDaemonReload=no\nMemoryMax=1073741824\nMemoryHigh=966367641\nMemorySwapMax=1073741824\nMemoryDenyWriteExecute=yes\n")
 	_, sock, _ := genServer(t, ctl)
 	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err != nil {
 		t.Fatal(err)
@@ -425,7 +433,7 @@ func TestGenStartWhoseInvocationLookupFailsIsKilledBeforeItsFilesGo(t *testing.T
 	if err == nil || errors.Is(err, ErrGenUnproven) {
 		t.Fatalf("StartGen = %v, want an ordinary start failure", err)
 	}
-	if want := "start " + genUnit + "\nshow -p InvocationID --value " + genUnit + "\nkill --signal=SIGKILL " + genUnit + "\nstop " + genUnit + "\nreset-failed " + genUnit; !strings.HasSuffix(ctl.joined(), want) {
+	if want := "start " + genUnit + "\n" + binaryPostStartShow + " " + genUnit + "\nkill --signal=SIGKILL " + genUnit + "\nstop " + genUnit + "\nreset-failed " + genUnit; !strings.HasSuffix(ctl.joined(), want) {
 		t.Errorf("calls =\n%s\nwant them to end\n%s", ctl.joined(), want)
 	}
 	if dropIn, exe := genFilesPresent(t, s, dropins); dropIn || exe {

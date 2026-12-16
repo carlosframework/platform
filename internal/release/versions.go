@@ -400,10 +400,13 @@ func versionOfTarget(optDir, target string) string {
 }
 
 // versionUnder is versionOfTarget against a given versions dir: the first
-// segment of target under vdir, or "" when target is not below it.
+// segment of target under vdir, or "" when target is not below it. Only a
+// parent component leaves vdir: ".." itself or a "../" prefix. A version
+// whose name merely begins with two dots ("..v2", which ValidVersion
+// accepts) is below it (#405, Astra plan round 2 P1-4).
 func versionUnder(vdir, target string) string {
 	rel, err := filepath.Rel(vdir, target)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return ""
 	}
 	ver, _, ok := strings.Cut(filepath.ToSlash(rel), "/")

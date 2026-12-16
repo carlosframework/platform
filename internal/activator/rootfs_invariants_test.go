@@ -927,6 +927,14 @@ var (
 			// Main's #328 egress policy, merged in before Task 7: the owner of
 			// its own due file. Not a Plan 3 addition.
 			"persistDueLocked",
+			// #405 binary jit, not a Plan 3 addition and no rootfs removal:
+			// the binary units' own jit drop-in remover. It refuses every
+			// unit binaryJITUnit does not name (every rootfs, worker, gVisor
+			// and probe unit; TestClearBinaryJITDropInRefusesRootfsUnits),
+			// removes only <unit>.d/50-carlos-jit.conf, strictly, and owes
+			// the reload. A rootfs unit's drop-in still goes only through
+			// the rootfs proof (removeJITDropIn under rootfsRemovers).
+			"clearBinaryJITDropIn",
 		},
 	}
 	removalDetectorPins = map[string][]string{
@@ -1497,6 +1505,10 @@ var (
 			// Main's #328 egress policy, merged in before Task 7: the owner of
 			// its own due file. Not a Plan 3 addition.
 			"persistDueLocked",
+			// #405 binary jit's binary-only remover (see removalAllowPins):
+			// raised here once, by the branch that added it, so the ceiling
+			// still names every allowance the guard holds and no more.
+			"clearBinaryJITDropIn",
 		},
 	}
 	removalDetectorFloor = map[string][]string{

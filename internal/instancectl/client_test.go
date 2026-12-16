@@ -23,7 +23,7 @@ func newClient(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Server,
 }
 
 func TestClientStartCarriesTierAndReturnsInvocation(t *testing.T) {
-	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv1\n"}}
+	ctl := &fakeCtl{answers: map[string]string{binaryPostStartShow: binaryPostStartAnswer("inv1")}}
 	_, c := newClient(t, ctl)
 	inv, err := c.Start(context.Background(), "h.example.com", RoleRun, 536870912)
 	if err != nil || inv.InvocationID != "inv1" || inv.Unit != UnitName(RoleRun, "h.example.com") || inv.Sandbox != "systemd" {
@@ -39,7 +39,8 @@ func TestClientStartCarriesTierAndReturnsInvocation(t *testing.T) {
 
 func TestClientSeedStopResetSweep(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{
-		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=s1\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=s1\nResult=success\nExecMainStatus=0\nExecMainCode=exited\nMemoryDenyWriteExecute=yes\n",
+		mdweShow: "yes\n",
 	}}
 	_, c := newClient(t, ctl)
 	res, err := c.Seed(context.Background(), "h.example.com", 536870912)

@@ -129,14 +129,15 @@ type Manifest struct {
 	// (signed pointer -> immutable manifest -> sha256).
 	Assets *Assets `json:"assets,omitempty"`
 
-	// Processes, Hibernate and JIT are the rootfs kind's fields (rootfs apps
-	// Plan 1, spec §5): valid only when Kind is "rootfs" and absent from every
+	// Processes and Hibernate are the rootfs kind's fields (rootfs apps Plan
+	// 1, spec §5): valid only when Kind is "rootfs" and absent from every
 	// binary and static manifest, which marshal byte for byte as before
 	// (omitempty). Processes names what the release runs (web, workers,
 	// release, console). Hibernate is the app's opt-in to sleeping when idle
 	// (default always on). JIT lifts MemoryDenyWriteExecute for every process
-	// of the release, for runtimes that compile at run time; Plan 2 reads it
-	// from the root-staged manifest.
+	// of a rootfs or binary release (#405), for runtimes that compile at run
+	// time; root reads it from the root-staged manifest. A static manifest
+	// never carries it (ValidateJIT), and absent means no (omitempty).
 	Processes map[string]Process `json:"processes,omitempty"`
 	Hibernate bool               `json:"hibernate,omitempty"`
 	JIT       bool               `json:"jit,omitempty"`
@@ -454,6 +455,9 @@ func validateManifest(m *Manifest) error {
 		return fmt.Errorf("invalid kind %q (binary | static | rootfs)", m.Kind)
 	}
 	if err := ValidateStateless(m); err != nil {
+		return err
+	}
+	if err := ValidateJIT(m); err != nil {
 		return err
 	}
 	if err := ValidateMail(m.Mail); err != nil {
