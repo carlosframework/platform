@@ -321,14 +321,15 @@ func TestDemoSpentTokenBrowserHeadless(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.String(), token) || strings.Contains(r.Header.Get("Referer"), token) {
 			t.Error("token leaked in URL or referrer")
 		}
 		s.mux.ServeHTTP(w, r)
 	}))
 	defer ts.Close()
-	s.cfg.Origin = ts.URL
+	s.cfg.Origin = "http://" + ts.Listener.Addr().String()
+	ts.Start()
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	expected := "This demo has expired and been deleted. Nothing can be recovered. Ask your agent to build it again. The new demo will have a new link."

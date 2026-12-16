@@ -32,7 +32,7 @@ func TestManagedCloudInitScriptRun(t *testing.T) {
 			s.cli = newCLILimits()
 			var mu sync.Mutex
 			var bodies []string
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/api/fleet/enrol/seed" || r.Method != http.MethodPost {
 					http.NotFound(w, r)
 					return
@@ -50,7 +50,8 @@ func TestManagedCloudInitScriptRun(t *testing.T) {
 				s.handleManagedSeed(w, r)
 			}))
 			defer srv.Close()
-			s.cfg.Origin = srv.URL
+			s.cfg.Origin = "https://" + srv.Listener.Addr().String()
+			srv.StartTLS()
 			b := workerStep(t, s, now)
 			if b.Boot.IsZero() {
 				t.Fatalf("not launched: %+v", b)

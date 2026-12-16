@@ -29,7 +29,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 	fk := claimStepUpStub(t, s)
 	s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
 	var polls, mode atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/demo/claim" && r.URL.Query().Has("testProgress") {
 			polls.Store(0)
 			mode.Store(1)
@@ -129,8 +129,8 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 		s.mux.ServeHTTP(w, r)
 	}))
 	defer ts.Close()
-	s.cfg.Origin = ts.URL
-	s.km.origin = ts.URL
+	s.cfg.Origin = "http://" + ts.Listener.Addr().String()
+	s.km.origin = s.cfg.Origin
 	b := newClaimBrowser(t, s, token)
 	b.login("claimant@example.com", MethodKeymail, false)
 	first := claimAccount(t, s, 501, "claimant@example.com", RoleOwner)
@@ -143,6 +143,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.cfg.PlanCatalog = examplePlanCatalog(t)
+	ts.Start()
 	if _, err := s.store.SetAccountPlan(a.ID, "personal", nil, PlanSourceSponsored, nil, "test", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +152,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 	// multi-account flow used for the keyboard and fresh-auth round trip.
 	single, _, singleToken := claimTestServer(t)
 	single.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, single.handleStatic)
-	singleServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	singleServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("long") {
 			if _, err := single.store.db.Exec(`UPDATE accounts SET name=? WHERE id=601`, strings.Repeat("LongAccountName", 10)); err != nil {
 				t.Error(err)
@@ -165,17 +166,19 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 		single.mux.ServeHTTP(w, r)
 	}))
 	defer singleServer.Close()
-	single.cfg.Origin = singleServer.URL
+	single.cfg.Origin = "http://" + singleServer.Listener.Addr().String()
 	one := newClaimBrowser(t, single, singleToken)
 	one.login("shop@example.com", MethodEmail, true)
 	claimAccount(t, single, 601, "shop@example.com", RoleOwner)
 	single.cfg.PlanCatalog = examplePlanCatalog(t)
+	singleServer.Start()
 	capacity, _, capacityToken := claimTestServer(t)
 	capacity.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, capacity.handleStatic)
-	capacityServer := httptest.NewServer(capacity.mux)
+	capacityServer := httptest.NewUnstartedServer(capacity.mux)
 	defer capacityServer.Close()
-	capacity.cfg.Origin = capacityServer.URL
+	capacity.cfg.Origin = "http://" + capacityServer.Listener.Addr().String()
 	capacity.cfg.PlanCatalog = examplePlanCatalog(t)
+	capacityServer.Start()
 	room := newClaimBrowser(t, capacity, capacityToken)
 	room.login("shop@example.com", MethodEmail, true)
 	for i, name := range []string{"Full account", "Over-full account"} {
@@ -196,10 +199,11 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 	// capped with room, full and view-only rows.
 	picker, _, pickerToken := claimTestServer(t)
 	picker.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, picker.handleStatic)
-	pickerServer := httptest.NewServer(picker.mux)
+	pickerServer := httptest.NewUnstartedServer(picker.mux)
 	defer pickerServer.Close()
-	picker.cfg.Origin = pickerServer.URL
+	picker.cfg.Origin = "http://" + pickerServer.Listener.Addr().String()
 	picker.cfg.PlanCatalog = examplePlanCatalog(t)
+	pickerServer.Start()
 	many := newClaimBrowser(t, picker, pickerToken)
 	many.login("shop@example.com", MethodEmail, true)
 	unlimited := sponsorUnlimited()

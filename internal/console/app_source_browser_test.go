@@ -71,9 +71,10 @@ func TestAppSourceHeadless(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, op, cookie, session := sourceDoneFixture(t)
-	ts := httptest.NewServer(s)
+	ts := httptest.NewUnstartedServer(s)
 	defer ts.Close()
-	s.cfg.Origin = ts.URL
+	s.cfg.Origin = "http://" + ts.Listener.Addr().String()
+	ts.Start()
 	shots := os.Getenv("CARLOS_CLAIM_SOURCE_SCREENSHOTS")
 	if shots != "" {
 		if err = os.MkdirAll(shots, 0700); err != nil {

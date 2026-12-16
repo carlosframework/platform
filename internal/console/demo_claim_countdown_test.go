@@ -107,9 +107,10 @@ func TestDemoClaimCountdownBrowser(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
-		ts := httptest.NewServer(s.mux)
+		ts := httptest.NewUnstartedServer(s.mux)
 		defer ts.Close()
-		s.cfg.Origin = ts.URL
+		s.cfg.Origin = "http://" + ts.Listener.Addr().String()
+		ts.Start()
 		visible, accessible := demoClaimCountdown(remaining)
 		name := "ticket-hours"
 		if remaining < 300 {

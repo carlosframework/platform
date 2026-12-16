@@ -845,20 +845,20 @@ func (sim *channelSim) createAroundSwitchOn() string {
 	sim.nextID++
 	host := fmt.Sprintf("sim%d.go.tito.io", sim.nextID)
 	var switched string
+	var late chan string // the answer of a switch-on still waiting
 	hook := func(stage, h string) {
 		if stage != instanceCreateAfterChannelCheck || h != host {
 			return
 		}
-		done := make(chan struct{})
+		answer := make(chan string, 1)
 		go func() {
-			defer close(done)
 			st, out := sim.w.submit(sim.t, true)
-			switched = short(st, out)
+			answer <- short(st, out)
 		}()
 		select {
-		case <-done:
+		case switched = <-answer:
 		case <-time.After(simRaceWait):
-			switched = "still waiting"
+			late = answer
 		}
 	}
 	instanceCreateHook.Store(&hook)
@@ -869,8 +869,12 @@ func (sim *channelSim) createAroundSwitchOn() string {
 	}
 	// A switch-on still waiting on the app lock finishes once the create
 	// lets it go.
-	for i := 0; i < 100 && switched == "still waiting"; i++ {
-		time.Sleep(20 * time.Millisecond)
+	if late != nil {
+		select {
+		case switched = <-late:
+		case <-time.After(30 * time.Second):
+			switched = "still waiting"
+		}
 	}
 	return short(st, out) + " | switch-on in between: " + switched
 }

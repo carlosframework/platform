@@ -183,7 +183,7 @@ func TestDemoClaimBrowserHeadless(t *testing.T) {
 	var leaked bool
 	var exchange int
 	var requests []string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		requests = append(requests, r.Method+" "+r.URL.Path)
 		if strings.Contains(r.URL.String(), token) || strings.Contains(r.Header.Get("Referer"), token) {
@@ -196,7 +196,8 @@ func TestDemoClaimBrowserHeadless(t *testing.T) {
 		s.mux.ServeHTTP(w, r)
 	}))
 	defer ts.Close()
-	s.cfg.Origin = ts.URL
+	s.cfg.Origin = "http://" + ts.Listener.Addr().String()
+	ts.Start()
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, node, "testdata/demo_claim_browser.mjs", chromium, t.TempDir(), ts.URL+"/demo/claim#"+token, os.Getenv("CARLOS_DEMO_CLAIM_SCREENSHOTS"))

@@ -243,7 +243,7 @@ func runDemoClaimUXHeadless(t *testing.T, names []string, widths []int, themes [
 			state = "missing"
 		}
 		fast := name == "fast"
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if name == "motion" && r.Method == http.MethodPost && r.URL.Path == "/__test_claim_phase" {
 				phase := r.URL.Query().Get("phase")
 				switch phase {
@@ -273,7 +273,8 @@ func runDemoClaimUXHeadless(t *testing.T, names []string, widths []int, themes [
 			s.mux.ServeHTTP(w, r)
 		}))
 		t.Cleanup(ts.Close)
-		s.cfg.Origin = ts.URL
+		s.cfg.Origin = "http://" + ts.Listener.Addr().String()
+		ts.Start()
 		scenes = append(scenes, scene{name, ts.URL + "/demo/claim" + suffix, b.cookie, b.session, state, message, widths, themes})
 	}
 	encoded, err := json.Marshal(scenes)

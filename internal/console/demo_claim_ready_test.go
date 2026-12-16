@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,7 +161,7 @@ func TestDemoClaimReadinessAvailabilityResponse(t *testing.T) {
 type claimDeadlineStore struct {
 	release.Store
 	t       *testing.T
-	checked bool
+	checked atomic.Bool // Get runs on several goroutines
 }
 
 func (s *claimDeadlineStore) Get(ctx context.Context, key string) ([]byte, string, error) {
@@ -169,7 +170,7 @@ func (s *claimDeadlineStore) Get(ctx context.Context, key string) ([]byte, strin
 	if !ok || time.Until(deadline) > 10*time.Second || time.Until(deadline) < 9*time.Second || ctx.Err() != nil {
 		s.t.Fatal("readiness did not receive its own ten-second context")
 	}
-	s.checked = true
+	s.checked.Store(true)
 	return s.Store.Get(ctx, key)
 }
 func TestDemoClaimReadinessDeadline(t *testing.T) {
@@ -182,7 +183,7 @@ func TestDemoClaimReadinessDeadline(t *testing.T) {
 	if err := s.demoClaimReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !store.checked {
+	if !store.checked.Load() {
 		t.Fatal("readiness did not check the deployment store")
 	}
 }

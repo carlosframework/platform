@@ -34,7 +34,7 @@ func TestDemoClaimKeptHeadless(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/__test_complete" {
 						if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase='done' WHERE id=?`, op.ID); err != nil {
 							t.Error(err)
@@ -45,7 +45,8 @@ func TestDemoClaimKeptHeadless(t *testing.T) {
 					s.mux.ServeHTTP(w, r)
 				}))
 				t.Cleanup(ts.Close)
-				s.cfg.Origin = ts.URL
+				s.cfg.Origin = "http://" + ts.Listener.Addr().String()
+				ts.Start()
 				scenes = append(scenes, scene{ts.URL + "/demo/claim/kept#k=" + token, mode, theme, width})
 			}
 		}
