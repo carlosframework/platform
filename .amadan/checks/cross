@@ -109,7 +109,13 @@ GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build ./...
 # client in an interface beyond the inherent S3, STS and the SDK's own
 # sign-in clients. Section alignment moves the size in 64 KiB steps, so a
 # 5 KB change crossed the line. 70 MB leaves about 6 MB and still fails a
-# repeat of #275. It is a
+# repeat of #275. Raised to
+# 80 MB on 2026-12-16 (Paul, #1999): branch builds measured 69,992,610
+# bytes, 7,390 bytes under 70 MB, after ordinary growth; the -dumpdep check
+# found only the inherent S3, STS and sign-in clients. 80 MB leaves about
+# 10 MB and still fails a repeat of #275 (about 14 MB on top of today's
+# size). Boxes refuse a binary over 96 MiB (systemArtifactLimit), which this
+# does not change. It is a
 # ceiling and not an equality on purpose. If you are here because it fired, look for an SDK client stored in
 # an interface, which html/template's method retention then drags in whole:
 #
@@ -121,7 +127,7 @@ GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build ./...
 # and STS stay whole whatever this repo does. Raise the number only for
 # growth you meant, and say why in the commit.
 if [ "$GOOS/$GOARCH" = "linux/arm64" ]; then
-	max_bytes=70000000
+	max_bytes=80000000
 	size_dir=$(mktemp -d)
 	trap 'rm -rf "$size_dir"' EXIT
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags "-s -w" -o "$size_dir/carlos" .
