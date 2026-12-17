@@ -23,9 +23,8 @@ import (
 // still admitted and woke socket-backed shared-pool instances in its region.
 // Its config sync loops are off without the key, and ExecBackend.instanceEnv
 // treats a missing <host>.config.env as optional, so the instance started
-// without its secrets or store config. kpmg was down 1h54m on 2026-10-01
-// because the UK box had no key. The console cannot prove what reconcile will
-// admit, so the invariant lives here, at admission.
+// without its secrets or store config. An app went down that way.
+// The console cannot prove what reconcile will admit, so the invariant lives here, at admission.
 //
 // One guard per process, built from CARLOS_SECRETS_KEY and the deploy store,
 // and asked through Gate from three places, each BEFORE the side effect it

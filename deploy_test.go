@@ -513,7 +513,7 @@ func TestWatchVersionTimeoutCarriesWakeReasonAndLogsHint(t *testing.T) {
 			asked = append(asked, host)
 			return "wake failed: nothing is promoted for this instance's channel"
 		},
-		logsHint: "carlos logs --app ledgerpay --account bde --stream platform",
+		logsHint: "carlos logs --app ledger --account bde --stream platform",
 	}
 	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "new5678",
 		50*time.Millisecond, 10*time.Millisecond, diag)
@@ -522,7 +522,7 @@ func TestWatchVersionTimeoutCarriesWakeReasonAndLogsHint(t *testing.T) {
 	}
 	for _, want := range []string{
 		"wake failed: nothing is promoted",
-		"full timeline: carlos logs --app ledgerpay --account bde --stream platform",
+		"full timeline: carlos logs --app ledger --account bde --stream platform",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("timeout report missing %q:\n%v", want, err)

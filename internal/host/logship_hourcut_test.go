@@ -13,7 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-var hourCutApp = applog.AppKey{Acct: "bde", App: "ledgerpay"}
+var hourCutApp = applog.AppKey{Acct: "bde", App: "ledger"}
 
 var turn = time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
 

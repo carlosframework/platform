@@ -41,19 +41,19 @@ func TestKeysAndHourFormat(t *testing.T) {
 	if got := HourOf(at); got != "2026-08-10-21" {
 		t.Fatalf("HourOf = %q", got) // same vocabulary as metrics' hourFormat
 	}
-	if got := must(t)(Prefix("bde", "ledgerpay")); got != "apps/bde/ledgerpay/logs/" {
+	if got := must(t)(Prefix("bde", "ledger")); got != "apps/bde/ledger/logs/" {
 		t.Fatalf("Prefix = %q", got)
 	}
-	if got := must(t)(BoxPrefix("bde", "ledgerpay", "box1")); got != "apps/bde/ledgerpay/logs/box1/" {
+	if got := must(t)(BoxPrefix("bde", "ledger", "box1")); got != "apps/bde/ledger/logs/box1/" {
 		t.Fatalf("BoxPrefix = %q", got)
 	}
-	if got := must(t)(HourPrefix("bde", "ledgerpay", "box1", "2026-08-10-21")); got != "apps/bde/ledgerpay/logs/box1/2026-08-10-21/" {
+	if got := must(t)(HourPrefix("bde", "ledger", "box1", "2026-08-10-21")); got != "apps/bde/ledger/logs/box1/2026-08-10-21/" {
 		t.Fatalf("HourPrefix = %q", got)
 	}
 	// Zero-padded so lexical order is numeric order; the byte size rides in
 	// the key so retention can count without a Store interface change.
-	key := must(t)(ChunkKey("bde", "ledgerpay", "box1", "2026-08-10-21", 41822, 8123))
-	if key != "apps/bde/ledgerpay/logs/box1/2026-08-10-21/0000000000041822-8123.jsonl.gz" {
+	key := must(t)(ChunkKey("bde", "ledger", "box1", "2026-08-10-21", 41822, 8123))
+	if key != "apps/bde/ledger/logs/box1/2026-08-10-21/0000000000041822-8123.jsonl.gz" {
 		t.Fatalf("ChunkKey = %q", key)
 	}
 	if n, ok := ChunkKeySize(key); !ok || n != 8123 {

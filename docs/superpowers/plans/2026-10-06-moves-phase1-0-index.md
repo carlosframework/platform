@@ -186,7 +186,7 @@ Plans 1, 2 and 3 each carry the import rule at the definition site.
 - Cold only (P7, D14) and the operator-off switch (D13) in every plan.
 - CPU policy: tests serial (`-p 1` when the whole tree runs), niced, no deep simulations. No new sweep of `internal/sim/hostlife` runs in these plans.
 - Copy: every user-facing string goes through the copy-review gate before it ships; no em dashes anywhere (a full stop and a new sentence instead). Plan 6 Task 7 is the gate.
-- Nothing rolls to production without Paul's go. Rehearsal order is M12's: the probe app, a disposable instance, kpmg (Plan 7).
+- Nothing rolls to production without Paul's go. Rehearsal order is M12's: the probe app, a disposable instance, customer-a (Plan 7).
 - A new `carlos` command is not done until `docs/site/cli.md` names it (the `internal/docsite` gate).
 - Wire shapes are additive: every new record field is `omitempty`, every new registry column has a default, every new claim journal key is a string.
 

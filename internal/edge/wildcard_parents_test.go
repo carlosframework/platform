@@ -36,12 +36,12 @@ func waitWoke(t *testing.T, woke *atomic.Int32, want int32) {
 func TestHomeMapHostsAndWakeOnChange(t *testing.T) {
 	s := meshTestStore(t)
 	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"own.acct.apps.test":{"role":"home","platform":true}}}`)
-	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"cribado.bad.apps.test":{"role":"home","platform":true},"*.catch.test":{"role":"home","platform":true},"stray.foo.apps.test":{"role":"home"}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"cards.bad.apps.test":{"role":"home","platform":true},"*.catch.test":{"role":"home","platform":true},"stray.foo.apps.test":{"role":"home"}}}`)
 	m := newHomeMap(s, "annie")
 	var woke atomic.Int32
 	m.setHostsWake(func() { woke.Add(1) })
 	refreshHomeMap(t, m)
-	if got, want := m.Hosts(), []string{"cribado.bad.apps.test"}; !reflect.DeepEqual(got, want) {
+	if got, want := m.Hosts(), []string{"cards.bad.apps.test"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Hosts = %v; want %v (own box, catch-all and unclassed rows excluded)", got, want)
 	}
 	waitWoke(t, &woke, 1)
@@ -51,7 +51,7 @@ func TestHomeMapHostsAndWakeOnChange(t *testing.T) {
 		t.Fatalf("an unchanged refresh woke the manager (%d)", woke.Load())
 	}
 	// Home moved, and an UNCLASSED name came and went: still no wake.
-	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"3.3.3.3","hosts":{"cribado.bad.apps.test":{"role":"home","platform":true},"*.catch.test":{"role":"home","platform":true},"other.foo.apps.test":{"role":"home"}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"3.3.3.3","hosts":{"cards.bad.apps.test":{"role":"home","platform":true},"*.catch.test":{"role":"home","platform":true},"other.foo.apps.test":{"role":"home"}}}`)
 	refreshHomeMap(t, m)
 	time.Sleep(20 * time.Millisecond)
 	if woke.Load() != 1 {
@@ -105,13 +105,13 @@ func TestHomeMapHostsAndWakeOnChange(t *testing.T) {
 // in it derives a parent until its box republishes. Fail closed.
 func TestHomeMapHostsIgnoresPreMarkFiles(t *testing.T) {
 	s := meshTestStore(t)
-	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"cribado.bad.apps.test":{"role":"home"}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"cards.bad.apps.test":{"role":"home"}}}`)
 	m := newHomeMap(s, "annie")
 	refreshHomeMap(t, m)
 	if got := m.Hosts(); len(got) != 0 {
 		t.Fatalf("pre-mark file contributed %v", got)
 	}
-	if _, _, ok := m.Home("cribado.bad.apps.test"); !ok {
+	if _, _, ok := m.Home("cards.bad.apps.test"); !ok {
 		t.Fatal("the class mark must not affect backhaul")
 	}
 }
@@ -132,10 +132,10 @@ func platformHomedOn(t *testing.T, m *homeMap, box, eip string, hosts ...string)
 // deploymentHosts is this box's routes plus the home map's names, deduped.
 func TestDeploymentHostsUnionsTheHomeMap(t *testing.T) {
 	e, _, _ := remoteHomedEdge(t, []string{"own.acct.apps.test"})
-	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "cribado.bad.apps.test", "own.acct.apps.test")
+	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "cards.bad.apps.test", "own.acct.apps.test")
 	got := e.deploymentHosts()
 	sort.Strings(got)
-	if want := []string{"cribado.bad.apps.test", "own.acct.apps.test"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"cards.bad.apps.test", "own.acct.apps.test"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("deploymentHosts = %v; want %v", got, want)
 	}
 	// No deployment store, no home map: a single-box deployment is its own.
@@ -152,7 +152,7 @@ func TestDeploymentHostsUnionsTheHomeMap(t *testing.T) {
 // backhauls to — the region-edge shape that failed on tito stage 6.
 func TestWildcardParentsIncludeRemoteHomedAccounts(t *testing.T) {
 	e, _, _ := remoteHomedEdge(t, []string{"static.bdj.apps.test"})
-	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "cribado.bad.apps.test", "foreign.report")
+	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "cards.bad.apps.test", "foreign.report")
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +198,7 @@ func TestHomeMapWakeReachesTheWildcardManager(t *testing.T) {
 	if got := w.currentParents(); !reflect.DeepEqual(got, []string{"bdj.apps.test"}) {
 		t.Fatalf("seed parents = %v", got)
 	}
-	putJSON(t, base, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"cribado.bad.apps.test":{"role":"home","platform":true}}}`)
+	putJSON(t, base, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"4.4.4.4","hosts":{"cards.bad.apps.test":{"role":"home","platform":true}}}`)
 	refreshHomeMap(t, hm)
 	waitParents(t, w, []string{"bad.apps.test", "bdj.apps.test"})
 	if err := base.Delete(context.Background(), "control/edges/carol.json"); err != nil {

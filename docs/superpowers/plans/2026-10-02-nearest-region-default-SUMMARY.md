@@ -79,7 +79,7 @@ wording confirmed.
 ## Risks
 
 - **A placed instance on a box without the secrets key runs with no config,
-  secrets or store** (R9, the kpmg outage). Automatic choices need the key on
+  secrets or store** (R9, the customer-a outage). Automatic choices need the key on
   one box and explicit creates are refused when it is provably absent.
   Rollout step 3 checks the fingerprints. The flagship now has the key
   everywhere.

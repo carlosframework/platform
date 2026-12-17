@@ -2265,9 +2265,9 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 	ctx, s, reg, dd, priv, _ := execKit(t)
 	pk, _ := ParsePrivateKey(priv, "test")
 	if err := reg.Upsert(registry.Route{
-		Host: "birthday-alarm.bde.oncarlos.test", Kind: "instance", App: "birthday-alarm",
+		Host: "remind-me.bde.oncarlos.test", Kind: "instance", App: "remind-me",
 		Account: "bab", // the mis-stamp
-		Status:  "ready", Socket: "/run/carlos/birthday.sock",
+		Status:  "ready", Socket: "/run/carlos/remind-me.sock",
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
@@ -2282,8 +2282,8 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"A": "1"}); err != nil {
 		t.Fatalf("SetEnv: %v", err)
 	}
-	path := filepath.Join(dd, "birthday-alarm.bde.oncarlos.test.config.env")
-	if err := os.WriteFile(path, []byte("BIRTHDAYALARM_INSTANCE_KEY=deadbeef\n"), 0o600); err != nil {
+	path := filepath.Join(dd, "remind-me.bde.oncarlos.test.config.env")
+	if err := os.WriteFile(path, []byte("REMINDME_INSTANCE_KEY=deadbeef\n"), 0o600); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	var bounced []string
@@ -2297,19 +2297,19 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 		t.Fatalf("delivered config removed under a mis-stamped account: %v", err)
 	}
 	for _, h := range bounced {
-		if h == "birthday-alarm.bde.oncarlos.test" {
+		if h == "remind-me.bde.oncarlos.test" {
 			t.Fatalf("held route was bounced: %v", bounced)
 		}
 	}
 	// And the guard steps aside when the row and the host agree: the same
 	// absent manifest under the RIGHT account is a real deletion.
 	if err := reg.Upsert(registry.Route{
-		Host: "birthday-alarm.bab.oncarlos.test", Kind: "instance", App: "birthday-alarm",
-		Account: "bab", Status: "ready", Socket: "/run/carlos/birthday2.sock",
+		Host: "remind-me.bab.oncarlos.test", Kind: "instance", App: "remind-me",
+		Account: "bab", Status: "ready", Socket: "/run/carlos/remind-me2.sock",
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	agreed := filepath.Join(dd, "birthday-alarm.bab.oncarlos.test.config.env")
+	agreed := filepath.Join(dd, "remind-me.bab.oncarlos.test.config.env")
 	if err := os.WriteFile(agreed, []byte("OLD=1\n"), 0o600); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
@@ -2338,17 +2338,17 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccountEvenWithAnOverlay(t *t
 		t.Fatalf("ParsePrivateKey: %v", err)
 	}
 	if err := reg.Upsert(registry.Route{
-		Host: "birthday-alarm.bde.oncarlos.test", Kind: "instance", App: "birthday-alarm",
+		Host: "remind-me.bde.oncarlos.test", Kind: "instance", App: "remind-me",
 		Account: "bab", // the mis-stamp
-		Status:  "ready", Socket: "/run/carlos/birthday.sock",
+		Status:  "ready", Socket: "/run/carlos/remind-me.sock",
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	// The overlay lands at apps/bab/birthday-alarm/instances-config/ — the
+	// The overlay lands at apps/bab/remind-me/instances-config/ — the
 	// SAME mis-stamped prefix the group's absent default bundle was looked
 	// up under, which is the whole point: a mangled account column mangles
 	// both.
-	if _, _, err := ApplyInstance(ctx, s, "bab", "birthday-alarm", "birthday-alarm.bde.oncarlos.test",
+	if _, _, err := ApplyInstance(ctx, s, "bab", "remind-me", "remind-me.bde.oncarlos.test",
 		map[string]Var{"TENANT": {Kind: "env", Value: "mis-stamped"}}, nil); err != nil {
 		t.Fatalf("ApplyInstance: %v", err)
 	}
@@ -2363,8 +2363,8 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccountEvenWithAnOverlay(t *t
 	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"A": "1"}); err != nil {
 		t.Fatalf("SetEnv: %v", err)
 	}
-	path := filepath.Join(dd, "birthday-alarm.bde.oncarlos.test.config.env")
-	if err := os.WriteFile(path, []byte("BIRTHDAYALARM_INSTANCE_KEY=deadbeef\n"), 0o600); err != nil {
+	path := filepath.Join(dd, "remind-me.bde.oncarlos.test.config.env")
+	if err := os.WriteFile(path, []byte("REMINDME_INSTANCE_KEY=deadbeef\n"), 0o600); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
 	var bounced []string
@@ -2377,15 +2377,15 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccountEvenWithAnOverlay(t *t
 		}
 	})
 	cur, err := os.ReadFile(path)
-	if err != nil || string(cur) != "BIRTHDAYALARM_INSTANCE_KEY=deadbeef\n" {
+	if err != nil || string(cur) != "REMINDME_INSTANCE_KEY=deadbeef\n" {
 		t.Fatalf("delivered config was replaced by the overlay under a mis-stamped account: %q %v", cur, err)
 	}
 	for _, h := range bounced {
-		if h == "birthday-alarm.bde.oncarlos.test" {
+		if h == "remind-me.bde.oncarlos.test" {
 			t.Fatalf("held route was bounced: %v", bounced)
 		}
 	}
-	if !strings.Contains(out, "birthday-alarm.bde.oncarlos.test") || !strings.Contains(out, "#344") {
+	if !strings.Contains(out, "remind-me.bde.oncarlos.test") || !strings.Contains(out, "#344") {
 		t.Fatalf("the #344 hold did not fire for a route that has an overlay:\n%s", out)
 	}
 }

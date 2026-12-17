@@ -580,7 +580,7 @@ Carloku maps its plans to this (H6). Apps with no setting get
 **Always continuous, whatever the setting:** `instance.key`,
 `report.token`, `<host>.env`, `<host>-sidecar.env`, and the host's wake
 state (§5.7: timer rows, the route's `NextDue` and `Replication`). They
-are small, and losing them is what kept kpmg down for 1h54m (moves §1.2).
+are small, and losing them is what kept customer-a down for 1h54m (moves §1.2).
 
 **Ordering (A1-4).** Object versions do not say which update wins, so
 nothing is ever overwritten and one manifest decides. §18 records how

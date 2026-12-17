@@ -31,7 +31,7 @@ func TestAMailEventSignatureVerifiesAndNothingElseDoes(t *testing.T) {
 	}
 	pub := mailEventsPublicKey(key)
 	now := time.Date(2026, 9, 15, 9, 0, 0, 0, time.UTC)
-	body := []byte(`{"id":"n1","account":"beb","app":"jb-book","type":"Bounce"}`)
+	body := []byte(`{"id":"n1","account":"beb","app":"my-book","type":"Bounce"}`)
 	header := signMailEvent(key, now, body)
 
 	if err := VerifyMailEvent(pub, header, body, now.Add(time.Minute), 5*time.Minute); err != nil {
@@ -43,7 +43,7 @@ func TestAMailEventSignatureVerifiesAndNothingElseDoes(t *testing.T) {
 		body        []byte
 		at          time.Time
 	}{
-		"a changed body":              {pub, header, []byte(strings.Replace(string(body), "jb-book", "jb-site", 1)), now},
+		"a changed body":              {pub, header, []byte(strings.Replace(string(body), "my-book", "my-site", 1)), now},
 		"another deployment's key":    {mailEventsPublicKey(other), header, body, now},
 		"a replay long after":         {pub, header, body, now.Add(10 * time.Minute)},
 		"a timestamp from the future": {pub, header, body, now.Add(-10 * time.Minute)},
@@ -63,13 +63,13 @@ func pushFixture(t *testing.T, handler http.HandlerFunc) (*consoleFixture, *http
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	now := time.Now()
-	for _, app := range []string{"jb-book", "jb-site"} {
+	for _, app := range []string{"my-book", "my-site"} {
 		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rec := &mail.DomainRecord{
-		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"jb-book", "jb-site"},
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"my-book", "my-site"},
 		Regions: map[string]*mail.RegionState{"eu-west-1": {
 			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", MailFrom: "mail-eu-west-1.lgc.li", Status: mail.StatusVerified,
 		}},
@@ -78,7 +78,7 @@ func pushFixture(t *testing.T, handler http.HandlerFunc) (*consoleFixture, *http
 	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
 		t.Fatal(err)
 	}
-	for _, app := range []string{"jb-book", "jb-site"} {
+	for _, app := range []string{"my-book", "my-site"} {
 		if err := fx.st.SetMailEventHook(ctx, release.OpsAccount, app, "/mail/events", "bill@tito.io", now); err != nil {
 			t.Fatal(err)
 		}
@@ -111,36 +111,36 @@ func TestOnlyTheSendersOwnOutcomesAreQueued(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	bounce := sentBy("jb-book", bounceTo("ann@example.com", "m-ann", now))
+	bounce := sentBy("my-book", bounceTo("ann@example.com", "m-ann", now))
 	fx.srv.recordAndEnforceMail(ctx, bounce, "sns-1")
 	fx.srv.recordAndEnforceMail(ctx, bounce, "sns-1")
-	if n := queued(t, fx, "jb-book"); n != 1 {
-		t.Errorf("jb-book queued %d, want 1 — a redelivered notification is one delivery", n)
+	if n := queued(t, fx, "my-book"); n != 1 {
+		t.Errorf("my-book queued %d, want 1 — a redelivered notification is one delivery", n)
 	}
-	if n := queued(t, fx, "jb-site"); n != 0 {
-		t.Errorf("jb-site was queued another app's recipient: %d", n)
+	if n := queued(t, fx, "my-site"); n != 0 {
+		t.Errorf("my-site was queued another app's recipient: %d", n)
 	}
 
 	// Attributed only by the shared domain: kept in both logs, pushed to
 	// neither.
 	fx.srv.recordAndEnforceMail(ctx, bounceTo("bob@example.com", "m-bob", now), "sns-2")
-	if n := queued(t, fx, "jb-book") + queued(t, fx, "jb-site"); n != 1 {
+	if n := queued(t, fx, "my-book") + queued(t, fx, "my-site"); n != 1 {
 		t.Errorf("a domain-attributed event was queued (%d rows in all)", n-1)
 	}
 
 	// A Send is not news to the app that sent it.
-	send := sentBy("jb-book", mail.Event{Type: mail.EventSend, Domain: "lgc.li", MessageID: "m-cat", At: now, Destination: []string{"cat@example.com"}})
+	send := sentBy("my-book", mail.Event{Type: mail.EventSend, Domain: "lgc.li", MessageID: "m-cat", At: now, Destination: []string{"cat@example.com"}})
 	fx.srv.recordAndEnforceMail(ctx, send, "sns-3")
-	if n := queued(t, fx, "jb-book"); n != 1 {
+	if n := queued(t, fx, "my-book"); n != 1 {
 		t.Errorf("a Send was queued")
 	}
 
 	// And an app that has not asked is not queued anything.
-	if _, err := fx.st.DeleteMailEventHook(ctx, release.OpsAccount, "jb-book", now); err != nil {
+	if _, err := fx.st.DeleteMailEventHook(ctx, release.OpsAccount, "my-book", now); err != nil {
 		t.Fatal(err)
 	}
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("dan@example.com", "m-dan", now)), "sns-4")
-	if n := queued(t, fx, "jb-book"); n != 1 {
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("dan@example.com", "m-dan", now)), "sns-4")
+	if n := queued(t, fx, "my-book"); n != 1 {
 		t.Errorf("an app with no hook was queued")
 	}
 }
@@ -161,14 +161,14 @@ func TestADeliveryReachesTheAppSigned(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := time.Now()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", now)), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-ann", now)), "sns-1")
 
 	if err := fx.srv.mailPushPass(ctx, time.Now); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if gotPath != "/mail/events?app=jb-book" {
+	if gotPath != "/mail/events?app=my-book" {
 		t.Fatalf("delivered to %q", gotPath)
 	}
 	key, _ := fx.st.MailEventsSigningKey()
@@ -179,14 +179,14 @@ func TestADeliveryReachesTheAppSigned(t *testing.T) {
 	if err := json.Unmarshal(gotBody, &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.ID != "sns-1" || p.Account != release.OpsAccount || p.App != "jb-book" || p.Type != mail.EventBounce ||
+	if p.ID != "sns-1" || p.Account != release.OpsAccount || p.App != "my-book" || p.Type != mail.EventBounce ||
 		p.MessageID != "m-ann" || p.Detail != "Permanent/NoEmail" {
 		t.Errorf("payload = %+v", p)
 	}
 	if len(p.Recipients) != 1 || p.Recipients[0].Address != "ann@example.com" || p.Recipients[0].Status != "5.1.1" {
 		t.Errorf("recipients = %+v", p.Recipients)
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{})
 	if st.Delivered != 1 || st.Pending != 0 || st.LastDelivered.IsZero() {
 		t.Errorf("status after delivery = %+v", st)
 	}
@@ -215,7 +215,7 @@ func TestAFailedDeliveryBacksOffAndIsGivenUpOn(t *testing.T) {
 	})
 	ctx := context.Background()
 	now := time.Date(2026, 9, 15, 9, 0, 0, 0, time.UTC)
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", now)), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-ann", now)), "sns-1")
 	// Queued by the real clock; start the fake one there.
 	var created int64
 	fx.st.db.QueryRow(`SELECT created_at FROM mail_event_deliveries`).Scan(&created)
@@ -223,7 +223,7 @@ func TestAFailedDeliveryBacksOffAndIsGivenUpOn(t *testing.T) {
 	tick := func() time.Time { return clock }
 
 	fx.srv.mailPushPass(ctx, tick)
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{})
 	if st.Pending != 1 || st.LastStatus != 503 || !strings.Contains(st.LastError, "503") || !st.LastFailedAt.Equal(clock) {
 		t.Fatalf("after one failure: %+v — the failure should be dated when it happened, %s", st, clock.UTC())
 	}
@@ -240,7 +240,7 @@ func TestAFailedDeliveryBacksOffAndIsGivenUpOn(t *testing.T) {
 	if hits != len(mailPushBackoff)+1 {
 		t.Errorf("attempts = %d, want %d", hits, len(mailPushBackoff)+1)
 	}
-	st, _ = fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
+	st, _ = fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{})
 	if st.Abandoned != 1 || st.Pending != 0 {
 		t.Errorf("after the schedule is spent: %+v", st)
 	}
@@ -253,7 +253,7 @@ func TestAFailedDeliveryBacksOffAndIsGivenUpOn(t *testing.T) {
 	// And the row is gone once the retention window has passed.
 	clock = time.Unix(created, 0).Add(mailEventsRetention + time.Hour)
 	fx.srv.mailPushPass(ctx, tick)
-	if n := queued(t, fx, "jb-book"); n != 0 {
+	if n := queued(t, fx, "my-book"); n != 0 {
 		t.Errorf("a queued payload outlived the retention window")
 	}
 }
@@ -267,9 +267,9 @@ func TestADeliveryDoesNotFollowARedirect(t *testing.T) {
 		http.Redirect(w, r, elsewhere.URL+"/steal", http.StatusTemporaryRedirect)
 	})
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
 	fx.srv.mailPushPass(ctx, time.Now)
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{})
 	if st.Delivered != 0 || !strings.Contains(st.LastError, "redirect") {
 		t.Errorf("a redirect counted as delivered, or went unexplained: %+v", st)
 	}
@@ -281,8 +281,8 @@ func TestTurningThePushOffStopsTheQueue(t *testing.T) {
 	hits := 0
 	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { hits++ })
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
-	if _, err := fx.st.DeleteMailEventHook(ctx, release.OpsAccount, "jb-book", time.Now()); err != nil {
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
+	if _, err := fx.st.DeleteMailEventHook(ctx, release.OpsAccount, "my-book", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	fx.srv.mailPushPass(ctx, time.Now)
@@ -295,12 +295,12 @@ func TestTurningThePushOffStopsTheQueue(t *testing.T) {
 func TestThePushGoesOnlyToTheAppsOwnHost(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.AppsDomain = "OnCarlos.com"
-	got, err := fx.srv.mailPushURL("beb", "jb-book", "/mail/events")
-	if err != nil || got != "https://jb-book.beb.oncarlos.com/mail/events" {
+	got, err := fx.srv.mailPushURL("beb", "my-book", "/mail/events")
+	if err != nil || got != "https://my-book.beb.oncarlos.com/mail/events" {
 		t.Errorf("target = %q, %v", got, err)
 	}
 	fx.srv.cfg.AppsDomain = ""
-	if _, err := fx.srv.mailPushURL("beb", "jb-book", "/mail/events"); err == nil {
+	if _, err := fx.srv.mailPushURL("beb", "my-book", "/mail/events"); err == nil {
 		t.Error("a deployment with no apps domain should have nowhere to send, not a guess")
 	}
 }
@@ -317,7 +317,7 @@ func TestAHungAppDoesNotHoldUpAnotherApp(t *testing.T) {
 	defer close(unblock)
 	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		if r.URL.Query().Get("app") == "jb-book" {
+		if r.URL.Query().Get("app") == "my-book" {
 			hungHits++
 			mu.Unlock()
 			select {
@@ -333,9 +333,9 @@ func TestAHungAppDoesNotHoldUpAnotherApp(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	for i := 0; i < 5; i++ {
-		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-hung-"+string(rune('a'+i)), now)), "sns-hung-"+string(rune('a'+i)))
+		fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-hung-"+string(rune('a'+i)), now)), "sns-hung-"+string(rune('a'+i)))
 	}
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("bob@example.com", "m-site", now)), "sns-site")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-site", bounceTo("bob@example.com", "m-site", now)), "sns-site")
 
 	started := time.Now()
 	if err := fx.srv.mailPushPass(ctx, time.Now); err != nil {
@@ -352,7 +352,7 @@ func TestAHungAppDoesNotHoldUpAnotherApp(t *testing.T) {
 	if hungHits != 1 {
 		t.Errorf("the hung app was tried %d times in one pass, want 1 — its turn ends at the first silence", hungHits)
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{})
 	if st.Pending != 5 {
 		t.Errorf("the hung app's deliveries should all still be waiting: %+v", st)
 	}
@@ -373,16 +373,16 @@ func TestABacklogIsItsOwnAppsToWaitBehind(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < 3*mailPushPerApp; i++ {
 		id := "m-busy-" + strconv.Itoa(i)
-		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", id, now)), "sns-"+id)
+		fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", id, now)), "sns-"+id)
 	}
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("bob@example.com", "m-quiet", now)), "sns-quiet")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-site", bounceTo("bob@example.com", "m-quiet", now)), "sns-quiet")
 	if err := fx.srv.mailPushPass(ctx, time.Now); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if sent["jb-site"] != 1 || sent["jb-book"] != mailPushPerApp {
-		t.Errorf("sent %v, want jb-site 1 and jb-book %d", sent, mailPushPerApp)
+	if sent["my-site"] != 1 || sent["my-book"] != mailPushPerApp {
+		t.Errorf("sent %v, want my-site 1 and my-book %d", sent, mailPushPerApp)
 	}
 }
 
@@ -392,20 +392,20 @@ func TestNothingIsPushedForATrashedApp(t *testing.T) {
 	hits := 0
 	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { hits++ })
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
-	if err := fx.st.TrashAppRow(OpsAccountID, "jb-book", time.Now()); err != nil {
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
+	if err := fx.st.TrashAppRow(OpsAccountID, "my-book", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	fx.srv.mailPushPass(ctx, time.Now)
 	if hits != 0 {
 		t.Error("a delivery went to a trashed app's host")
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{})
 	if st.Abandoned != 1 || st.Pending != 0 {
 		t.Errorf("a trashed app's delivery should be given up on: %+v", st)
 	}
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("bob@example.com", "m-bob", time.Now())), "sns-2")
-	if n := queued(t, fx, "jb-book"); n != 1 {
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("bob@example.com", "m-bob", time.Now())), "sns-2")
+	if n := queued(t, fx, "my-book"); n != 1 {
 		t.Errorf("a trashed app was queued something new")
 	}
 }
@@ -415,31 +415,31 @@ func TestNothingIsPushedForATrashedApp(t *testing.T) {
 func TestThePushFollowsTheAppAndNotItsName(t *testing.T) {
 	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {})
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-site", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
 
-	if err := fx.st.RenameAppIn(OpsAccountID, "jb-site", "jb-web"); err != nil {
+	if err := fx.st.RenameAppIn(OpsAccountID, "my-site", "my-web"); err != nil {
 		t.Fatal(err)
 	}
-	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-web"); hook == nil {
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-web"); hook == nil {
 		t.Error("the renamed app lost its push")
 	}
-	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-site"); hook != nil {
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-site"); hook != nil {
 		t.Error("the old name kept a push for whoever claims it next")
 	}
-	if n := queued(t, fx, "jb-web") + queued(t, fx, "jb-site"); n != 0 {
+	if n := queued(t, fx, "my-web") + queued(t, fx, "my-site"); n != 0 {
 		t.Errorf("a rename carried %d queued deliveries whose bodies name the old app", n)
 	}
 
-	if err := fx.st.TrashAppRow(OpsAccountID, "jb-web", time.Now()); err != nil {
+	if err := fx.st.TrashAppRow(OpsAccountID, "my-web", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.PurgeAppRow(OpsAccountID, "jb-web"); err != nil {
+	if err := fx.st.PurgeAppRow(OpsAccountID, "my-web"); err != nil {
 		t.Fatal(err)
 	}
-	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-web"); hook != nil {
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-web"); hook != nil {
 		t.Error("a purged app's push survived for its name")
 	}
-	if n := queued(t, fx, "jb-web") + queued(t, fx, "jb-site"); n != 0 {
+	if n := queued(t, fx, "my-web") + queued(t, fx, "my-site"); n != 0 {
 		t.Errorf("a purged app's queue survived: %d rows", n)
 	}
 }
@@ -459,7 +459,7 @@ func TestAFailingAppEndsItsTurnAtTheFirstFailure(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < mailPushPerApp; i++ {
 		id := "m-" + strconv.Itoa(i)
-		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", id, now)), "sns-"+id)
+		fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", id, now)), "sns-"+id)
 	}
 	fx.srv.mailPushPass(ctx, time.Now)
 	mu.Lock()
@@ -481,7 +481,7 @@ func TestADayOfFailuresSuspendsThePush(t *testing.T) {
 	})
 	ctx := context.Background()
 	send := func(id string, at time.Time) {
-		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", id, at)), "sns-"+id)
+		fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", id, at)), "sns-"+id)
 	}
 	clock := time.Now()
 	tick := func() time.Time { return clock }
@@ -489,7 +489,7 @@ func TestADayOfFailuresSuspendsThePush(t *testing.T) {
 		send("m-"+strconv.Itoa(i), clock)
 	}
 	fx.srv.mailPushPass(ctx, tick)
-	hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book")
+	hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-book")
 	if hook.FailingSince.IsZero() || hook.Suspended() {
 		t.Fatalf("after the first failure: %+v", hook)
 	}
@@ -497,24 +497,24 @@ func TestADayOfFailuresSuspendsThePush(t *testing.T) {
 	// Most of a day of failing is not a day.
 	clock = clock.Add(23 * time.Hour)
 	fx.srv.mailPushPass(ctx, tick)
-	if hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book"); hook.Suspended() {
+	if hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-book"); hook.Suspended() {
 		t.Fatal("suspended before a day had passed")
 	}
 
 	clock = clock.Add(2 * time.Hour)
 	fx.srv.mailPushPass(ctx, tick)
-	hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book")
+	hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-book")
 	if !hook.Suspended() || !strings.Contains(hook.SuspendedWhy, "404") {
 		t.Fatalf("a day of failures should suspend, saying what the app answered: %+v", hook)
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", hook.SetAt)
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", hook.SetAt)
 	if st.Pending != 0 || st.Abandoned != 20 {
 		t.Errorf("a suspension should give up on the whole queue: %+v", st)
 	}
 
 	// Suspended: nothing new is queued, and a pass sends nothing.
 	send("m-late", clock)
-	if n := queued(t, fx, "jb-book"); n != 20 {
+	if n := queued(t, fx, "my-book"); n != 20 {
 		t.Errorf("a suspended push queued more (%d rows)", n)
 	}
 	before := hits
@@ -525,15 +525,15 @@ func TestADayOfFailuresSuspendsThePush(t *testing.T) {
 	}
 
 	// Turning it on again lifts the suspension and starts clean.
-	if err := fx.st.SetMailEventHook(ctx, release.OpsAccount, "jb-book", "/mail/events", "bill@tito.io", clock); err != nil {
+	if err := fx.st.SetMailEventHook(ctx, release.OpsAccount, "my-book", "/mail/events", "bill@tito.io", clock); err != nil {
 		t.Fatal(err)
 	}
-	hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book")
+	hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-book")
 	if hook.Suspended() || !hook.FailingSince.IsZero() {
 		t.Errorf("turning it on again should lift the suspension: %+v", hook)
 	}
 	send("m-after", clock)
-	if n := queued(t, fx, "jb-book"); n != 21 {
+	if n := queued(t, fx, "my-book"); n != 21 {
 		t.Errorf("after turning it on again, events should queue: %d rows", n)
 	}
 }
@@ -544,7 +544,7 @@ func TestADayOfFailuresSuspendsThePush(t *testing.T) {
 func TestAnOldFailureWithNothingWaitingDoesNotSuspend(t *testing.T) {
 	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
 	var created int64
 	fx.st.db.QueryRow(`SELECT created_at FROM mail_event_deliveries`).Scan(&created)
 	clock := time.Unix(created, 0)
@@ -554,15 +554,15 @@ func TestAnOldFailureWithNothingWaitingDoesNotSuspend(t *testing.T) {
 		clock = clock.Add(wait)
 		fx.srv.mailPushPass(ctx, tick)
 	}
-	if st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{}); st.Pending != 0 || st.Abandoned != 1 {
+	if st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{}); st.Pending != 0 || st.Abandoned != 1 {
 		t.Fatalf("the one delivery should have run out of retries by now: %+v", st)
 	}
 	clock = clock.Add(3 * 24 * time.Hour)
 	fx.srv.mailPushPass(ctx, tick) // nothing waiting: the run ends here
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("bob@example.com", "m-2", clock)), "sns-2")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("bob@example.com", "m-2", clock)), "sns-2")
 	fx.st.db.Exec(`UPDATE mail_event_deliveries SET next_at = ?, created_at = ? WHERE notice = 'sns-2'`, clock.Unix(), clock.Unix())
 	fx.srv.mailPushPass(ctx, tick)
-	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book"); hook.Suspended() {
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "my-book"); hook.Suspended() {
 		t.Errorf("one miss after days of quiet suspended the push: %+v", hook)
 	}
 }
@@ -572,7 +572,7 @@ func TestAnOldFailureWithNothingWaitingDoesNotSuspend(t *testing.T) {
 // the size of anyone's backlog.
 func TestAPassDoesNotSortAnAppsBacklog(t *testing.T) {
 	fx := newConsoleFixture(t)
-	rows, err := fx.st.db.Query(`EXPLAIN QUERY PLAN `+mailPushDueSQL, "beb", "jb-book", time.Now().Unix(), mailPushPerApp)
+	rows, err := fx.st.db.Query(`EXPLAIN QUERY PLAN `+mailPushDueSQL, "beb", "my-book", time.Now().Unix(), mailPushPerApp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -595,7 +595,7 @@ func TestAPassDoesNotSortAnAppsBacklog(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	for i := 0; i < 2000; i++ {
-		if err := fx2.st.EnqueueMailEventDelivery(ctx, release.OpsAccount, "jb-book", "bulk-"+strconv.Itoa(i), []byte(`{}`), now); err != nil {
+		if err := fx2.st.EnqueueMailEventDelivery(ctx, release.OpsAccount, "my-book", "bulk-"+strconv.Itoa(i), []byte(`{}`), now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -610,16 +610,16 @@ func TestAPassDoesNotSortAnAppsBacklog(t *testing.T) {
 func TestTheStatusForgetsFailuresFromBeforeThePushWasTurnedOn(t *testing.T) {
 	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
 	fx.srv.mailPushPass(ctx, time.Now)
-	if _, err := fx.st.DeleteMailEventHook(ctx, release.OpsAccount, "jb-book", time.Now()); err != nil {
+	if _, err := fx.st.DeleteMailEventHook(ctx, release.OpsAccount, "my-book", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	later := time.Now().Add(time.Minute)
-	if err := fx.st.SetMailEventHook(ctx, release.OpsAccount, "jb-book", "/mail/events", "bill@tito.io", later); err != nil {
+	if err := fx.st.SetMailEventHook(ctx, release.OpsAccount, "my-book", "/mail/events", "bill@tito.io", later); err != nil {
 		t.Fatal(err)
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", later)
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", later)
 	if st.LastError != "" || st.LastStatus != 0 {
 		t.Errorf("a failure from before the push was turned on again was reported: %+v", st)
 	}
@@ -635,19 +635,19 @@ func TestTheStatusForgetsFailuresFromBeforeThePushWasTurnedOn(t *testing.T) {
 func TestAMoveDropsTheQueue(t *testing.T) {
 	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {})
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-site", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
 	if err := fx.st.CreateAccount(99, "dest", "Destination", "bill@tito.io", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := fx.st.MoveApp("jb-site", OpsAccountID, 99); err != nil {
+	if err := fx.st.MoveApp("my-site", OpsAccountID, 99); err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	fx.st.db.QueryRow(`SELECT count(*) FROM mail_event_deliveries WHERE app = 'jb-site'`).Scan(&n)
+	fx.st.db.QueryRow(`SELECT count(*) FROM mail_event_deliveries WHERE app = 'my-site'`).Scan(&n)
 	if n != 0 {
 		t.Errorf("a move carried %d queued deliveries naming the old account", n)
 	}
-	if hook, _ := fx.st.MailEventHookFor(ctx, "dest", "jb-site"); hook == nil {
+	if hook, _ := fx.st.MailEventHookFor(ctx, "dest", "my-site"); hook == nil {
 		t.Error("the push itself should move with the app")
 	}
 }

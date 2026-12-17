@@ -865,7 +865,7 @@ func TestAttachNeverAliasesOntoASidecar(t *testing.T) {
 	}
 }
 
-// TestAttachAliasesARouteThatLivesOnAnotherBox is feed.grove.dev
+// TestAttachAliasesARouteThatLivesOnAnotherBox is feed.example.dev
 // (2026-12-10): the app's one instance runs in another region, so its route
 // is minted only on that region's box and the console's own registry has no
 // row for it. The instance RECORD is deployment-wide, though, and it is what
@@ -889,7 +889,7 @@ func TestAttachAliasesARouteThatLivesOnAnotherBox(t *testing.T) {
 			Account: fx.sqid, Channel: "edge", Status: "ready"},
 	)
 
-	const host = "feed.grove.dev"
+	const host = "feed.example.dev"
 	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "feed", host, "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
@@ -919,7 +919,7 @@ func TestAttachSkipsReplicaRecords(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "feed", "feed.grove.dev", "", "", "paul@keymail.dev")
+	res, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "feed", "feed.example.dev", "", "", "paul@keymail.dev")
 	if ref != nil {
 		t.Fatalf("attach: refused %+v", ref)
 	}
@@ -930,7 +930,7 @@ func TestAttachSkipsReplicaRecords(t *testing.T) {
 
 // TestAttachRefusesWhenAnInstanceRecordCannotBeRead: the record the
 // listing could not read may be the app's one instance, and "no instances"
-// is what declares a static first route — the feed.grove.dev bug. With no
+// is what declares a static first route — the feed.example.dev bug. With no
 // alias target among what did read, the attach refuses, retryably, and
 // writes nothing.
 func TestAttachRefusesWhenAnInstanceRecordCannotBeRead(t *testing.T) {
@@ -941,7 +941,7 @@ func TestAttachRefusesWhenAnInstanceRecordCannotBeRead(t *testing.T) {
 	if _, err := fx.rel.Put(context.Background(), key, []byte("{not json"), ""); err != nil {
 		t.Fatal(err)
 	}
-	const host = "feed.grove.dev"
+	const host = "feed.example.dev"
 	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "feed", host, "", "", "paul@keymail.dev")
 	if ref == nil || ref.Status != 500 {
 		t.Fatalf("refusal = %+v, want a retryable 500", ref)

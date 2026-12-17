@@ -10,7 +10,7 @@ func at(sec int) time.Time { return time.Date(2026, 8, 10, 12, 0, sec, 0, time.U
 
 func TestFilterMatch(t *testing.T) {
 	rec := Record{
-		TS: at(30), Box: "b1", Host: "ledgerpay.bde.oncarlos.com",
+		TS: at(30), Box: "b1", Host: "ledger.bde.oncarlos.com",
 		Stream: StreamApp, Level: LevelWarn, Msg: "slow query on /checkout",
 		Fields: map[string]string{"request_id": "r1"},
 	}
@@ -25,7 +25,7 @@ func TestFilterMatch(t *testing.T) {
 		{"until excludes newer", Filter{Until: at(29)}, false},
 		{"stream match", Filter{Stream: StreamApp}, true},
 		{"stream mismatch", Filter{Stream: StreamPlatform}, false},
-		{"host match", Filter{Host: "ledgerpay.bde.oncarlos.com"}, true},
+		{"host match", Filter{Host: "ledger.bde.oncarlos.com"}, true},
 		{"host mismatch", Filter{Host: "other"}, false},
 		{"level threshold met", Filter{Level: LevelWarn}, true},
 		{"level below threshold", Filter{Level: LevelError}, false},

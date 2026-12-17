@@ -29,11 +29,11 @@ func TestTheMailLogKeepsEachRecipientsOutcomeOnce(t *testing.T) {
 	ev := bounceTo("ann@example.com", "0102-ann", now.Add(-time.Minute))
 
 	for i := 0; i < 2; i++ {
-		if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-1", ev, true, now); err != nil {
+		if err := fx.st.RecordMailMessageEvent(ctx, "beb", "my-book", "sns-1", ev, true, now); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got, err := fx.st.MailEvents(ctx, "beb", "jb-book", MailEventQuery{}, now)
+	got, err := fx.st.MailEvents(ctx, "beb", "my-book", MailEventQuery{}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestTheMailLogFindsAMessageOrAnAddress(t *testing.T) {
 		{"ann@example.com", "m-ann"}, {"bob@example.com", "m-bob"}, {"ann@example.com", "m-ann-2"},
 	} {
 		ev := bounceTo(c.to, c.id, now.Add(-time.Duration(3-i)*time.Hour))
-		if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-"+c.id, ev, true, now); err != nil {
+		if err := fx.st.RecordMailMessageEvent(ctx, "beb", "my-book", "sns-"+c.id, ev, true, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -74,7 +74,7 @@ func TestTheMailLogFindsAMessageOrAnAddress(t *testing.T) {
 		{"a limit", MailEventQuery{Limit: 1}, []string{"m-ann-2"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := fx.st.MailEvents(ctx, "beb", "jb-book", c.q, now)
+			got, err := fx.st.MailEvents(ctx, "beb", "my-book", c.q, now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -98,15 +98,15 @@ func TestTheMailLogForgetsAfterThirtyDays(t *testing.T) {
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	then := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
-	if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-old", bounceTo("ann@example.com", "m-old", then), true, then); err != nil {
+	if err := fx.st.RecordMailMessageEvent(ctx, "beb", "my-book", "sns-old", bounceTo("ann@example.com", "m-old", then), true, then); err != nil {
 		t.Fatal(err)
 	}
 	now := then.Add(mailEventsRetention + time.Hour)
-	if got, _ := fx.st.MailEvents(ctx, "beb", "jb-book", MailEventQuery{}, now); len(got) != 0 {
+	if got, _ := fx.st.MailEvents(ctx, "beb", "my-book", MailEventQuery{}, now); len(got) != 0 {
 		t.Errorf("a row past the window was shown: %+v", got)
 	}
 	// The next notification prunes it for good.
-	if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-new", bounceTo("bob@example.com", "m-new", now), true, now); err != nil {
+	if err := fx.st.RecordMailMessageEvent(ctx, "beb", "my-book", "sns-new", bounceTo("bob@example.com", "m-new", now), true, now); err != nil {
 		t.Fatal(err)
 	}
 	var n int
@@ -127,13 +127,13 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	now := time.Now()
-	for _, app := range []string{"jb-book", "jb-site"} {
+	for _, app := range []string{"my-book", "my-site"} {
 		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rec := &mail.DomainRecord{
-		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"jb-book", "jb-site"},
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"my-book", "my-site"},
 		Regions: map[string]*mail.RegionState{"eu-west-1": {
 			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", MailFrom: "mail-eu-west-1.lgc.li", Status: mail.StatusVerified,
 		}},
@@ -152,13 +152,13 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	}
 
 	named := bounceTo("ann@example.com", "m-named", now)
-	named.Caller = mail.UserName(release.OpsAccount, "jb-book")
+	named.Caller = mail.UserName(release.OpsAccount, "my-book")
 	fx.srv.recordAndEnforceMail(ctx, named, "sns-named")
 
-	if got := logOf("jb-book"); len(got) != 1 || !got[0].BySender {
+	if got := logOf("my-book"); len(got) != 1 || !got[0].BySender {
 		t.Errorf("the app SES named should have the row, marked as its own: %+v", got)
 	}
-	if got := logOf("jb-site"); len(got) != 0 {
+	if got := logOf("my-site"); len(got) != 0 {
 		t.Errorf("the other app on the domain was shown another app's recipient: %+v", got)
 	}
 	// THE VISIBLE CHANGE, and it belongs in the roll note (design §8).
@@ -166,11 +166,11 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	// event on that domain. Now only the app SES named is charged, so a
 	// sibling's cap stops being consumed by another app's sends.
 	day := now.UTC().Format("2006-01-02")
-	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "", day); c.Bounces != 1 {
-		t.Errorf("jb-book bounces = %d, want the 1 SES attributed to it", c.Bounces)
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "my-book", "", day); c.Bounces != 1 {
+		t.Errorf("my-book bounces = %d, want the 1 SES attributed to it", c.Bounces)
 	}
-	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-site", "", day); c.Bounces != 0 {
-		t.Errorf("jb-site bounces = %d, want 0 — a sibling on the same domain is no longer charged", c.Bounces)
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "my-site", "", day); c.Bounces != 0 {
+		t.Errorf("my-site bounces = %d, want 0 — a sibling on the same domain is no longer charged", c.Bounces)
 	}
 
 	// SES naming one of CARLOS's own identities that is not a live app gives
@@ -179,7 +179,7 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	stray := bounceTo("eve@example.com", "m-stray", now)
 	stray.Caller = mail.UserName(release.OpsAccount, "not-an-app")
 	fx.srv.recordAndEnforceMail(ctx, stray, "sns-stray")
-	for _, app := range []string{"jb-book", "jb-site"} {
+	for _, app := range []string{"my-book", "my-site"} {
 		for _, e := range logOf(app) {
 			if e.MessageID == "m-stray" {
 				t.Errorf("%s was given a row SES attributed to another CARLOS app: %+v", app, e)
@@ -194,7 +194,7 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 		ev.Caller = caller
 		fx.srv.recordAndEnforceMail(ctx, ev, "sns-unnamed-"+string(rune('a'+i)))
 	}
-	for _, app := range []string{"jb-book", "jb-site"} {
+	for _, app := range []string{"my-book", "my-site"} {
 		var unnamed []MailEvent
 		for _, e := range logOf(app) {
 			if e.MessageID == "m-unnamed" {
@@ -213,7 +213,7 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 
 	// An unknown caller keeps today's behaviour exactly: the domain is all
 	// there is to go on, so every app on it is charged.
-	for _, app := range []string{"jb-book", "jb-site"} {
+	for _, app := range []string{"my-book", "my-site"} {
 		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, "", day); c.Bounces < 2 {
 			t.Errorf("%s bounces = %d, want the two domain-attributed ones", app, c.Bounces)
 		}
@@ -233,14 +233,14 @@ func TestAnIndexedCallerIsChargedToItsOwnSender(t *testing.T) {
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
-	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "my-book", "bill@tito.io", now); err != nil {
 		t.Fatal(err)
 	}
-	names, err := mail.SenderNames(release.OpsAccount, "jb-book", "book.example.com", "")
+	names, err := mail.SenderNames(release.OpsAccount, "my-book", "book.example.com", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mail.PutCallerIndex(ctx, fx.rel, names.IAMUser, release.OpsAccount, "jb-book", "book.example.com", now); err != nil {
+	if err := mail.PutCallerIndex(ctx, fx.rel, names.IAMUser, release.OpsAccount, "my-book", "book.example.com", now); err != nil {
 		t.Fatal(err)
 	}
 	ev := bounceTo("ann@example.com", "m-instance", now)
@@ -253,11 +253,11 @@ func TestAnIndexedCallerIsChargedToItsOwnSender(t *testing.T) {
 	fx.srv.recordAndEnforceMail(ctx, ev, "sns-instance")
 
 	day := now.UTC().Format("2006-01-02")
-	one, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "book.example.com", day)
+	one, _ := fx.st.MailCounts(ctx, release.OpsAccount, "my-book", "book.example.com", day)
 	if one.Bounces != 1 {
 		t.Fatalf("the named sender's counts = %+v, want 1 bounce", one)
 	}
-	appSender, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", mail.SenderAppID, day)
+	appSender, _ := fx.st.MailCounts(ctx, release.OpsAccount, "my-book", mail.SenderAppID, day)
 	if appSender.Bounces != 0 {
 		t.Fatalf("the app sender was charged for an instance sender's bounce: %+v", appSender)
 	}
@@ -486,11 +486,11 @@ func TestANotificationThroughTheDoorLandsInTheLog(t *testing.T) {
 	fx.srv.snsVerify = func(_ snsEnvelope) error { return nil }
 	ctx := context.Background()
 	now := time.Now()
-	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "my-book", "bill@tito.io", now); err != nil {
 		t.Fatal(err)
 	}
 	rec := &mail.DomainRecord{
-		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"jb-book"},
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"my-book"},
 		Regions: map[string]*mail.RegionState{"eu-west-1": {
 			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", Status: mail.StatusVerified,
 		}},
@@ -502,7 +502,7 @@ func TestANotificationThroughTheDoorLandsInTheLog(t *testing.T) {
 	message, _ := json.Marshal(map[string]any{
 		"eventType": "Bounce",
 		"mail": map[string]any{"source": "bookings@lgc.li", "messageId": "0102-door", "timestamp": now.UTC().Format(time.RFC3339),
-			"tags": map[string][]string{"ses:caller-identity": {mail.UserName(release.OpsAccount, "jb-book")}}},
+			"tags": map[string][]string{"ses:caller-identity": {mail.UserName(release.OpsAccount, "my-book")}}},
 		"bounce": map[string]any{"bounceType": "Permanent", "bounceSubType": "NoEmail", "timestamp": now.UTC().Format("2006-01-02T15:04:05.000Z"),
 			"bouncedRecipients": []map[string]string{{"emailAddress": "ann@example.com", "status": "5.1.1", "diagnosticCode": "550 no such user"}}},
 	})
@@ -517,7 +517,7 @@ func TestANotificationThroughTheDoorLandsInTheLog(t *testing.T) {
 			t.Fatalf("status = %d", resp.StatusCode)
 		}
 	}
-	got, err := fx.st.MailEvents(ctx, release.OpsAccount, "jb-book", MailEventQuery{}, time.Now())
+	got, err := fx.st.MailEvents(ctx, release.OpsAccount, "my-book", MailEventQuery{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,30 +562,30 @@ func TestSenderCountsFollowTheAppAndDieWithIt(t *testing.T) {
 		return n
 	}
 
-	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "my-book", "bill@tito.io", now); err != nil {
 		t.Fatal(err)
 	}
-	seed("jb-book", mail.SenderAppID, today)
-	seed("jb-book", "book.example.com", today)
+	seed("my-book", mail.SenderAppID, today)
+	seed("my-book", "book.example.com", today)
 	// A row from BEFORE the app row was created belongs to a predecessor of
 	// the name and must not travel, the rule RenameAppIn already applies to
 	// audit rows.
-	seed("jb-book", mail.SenderAppID, yesterday)
+	seed("my-book", mail.SenderAppID, yesterday)
 
 	tx, err := fx.st.db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := carryMailApp(ctx, tx, release.OpsAccount, "jb-book", release.OpsAccount, "jb-reader", now.Unix()); err != nil {
+	if err := carryMailApp(ctx, tx, release.OpsAccount, "my-book", release.OpsAccount, "my-reader", now.Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if got := countRows("jb-reader"); got != 2 {
+	if got := countRows("my-reader"); got != 2 {
 		t.Fatalf("the rename carried %d rows, want the 2 from today", got)
 	}
-	if got := countRows("jb-book"); got != 0 {
+	if got := countRows("my-book"); got != 0 {
 		t.Fatalf("%d rows were left under the old name", got)
 	}
 
@@ -593,17 +593,17 @@ func TestSenderCountsFollowTheAppAndDieWithIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := forgetMailApp(ctx, tx, release.OpsAccount, "jb-reader"); err != nil {
+	if err := forgetMailApp(ctx, tx, release.OpsAccount, "my-reader"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if got := countRows("jb-reader"); got != 0 {
+	if got := countRows("my-reader"); got != 0 {
 		t.Fatalf("a purge left %d rows for the next app of that name", got)
 	}
 
-	seed("jb-reader", mail.SenderAppID, today)
+	seed("my-reader", mail.SenderAppID, today)
 	tx, err = fx.st.db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -614,7 +614,7 @@ func TestSenderCountsFollowTheAppAndDieWithIt(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if got := countRows("jb-reader"); got != 0 {
+	if got := countRows("my-reader"); got != 0 {
 		t.Fatalf("the account reap left %d rows", got)
 	}
 }

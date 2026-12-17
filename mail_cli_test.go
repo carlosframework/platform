@@ -1280,7 +1280,7 @@ func TestPrintEmailStatusDoesNotWarnOnAnUnverifiedDomain(t *testing.T) {
 func TestPrintEmailEventsSaysWhatHappenedAndWhy(t *testing.T) {
 	var buf bytes.Buffer
 	at := time.Date(2026, 9, 15, 8, 0, 2, 0, time.UTC)
-	printEmailEvents(&buf, "jb-book", apiEmailEventsReply{RetentionDays: 30, Events: []apiEmailEvent{
+	printEmailEvents(&buf, "my-book", apiEmailEventsReply{RetentionDays: 30, Events: []apiEmailEvent{
 		{MessageID: "0102-ann", Type: "Bounce", Recipient: "ann@example.com", Status: "5.1.1",
 			Diagnostic: "smtp; 550 5.1.1 Recipient address rejected", Detail: "Permanent/NoEmail", At: at},
 		{MessageID: "0102-bob", Type: "Delivery", Recipient: "bob@example.com", Diagnostic: "250 2.0.0 OK", At: at.Add(-time.Minute)},
@@ -1304,8 +1304,8 @@ func TestPrintEmailEventsSaysWhatHappenedAndWhy(t *testing.T) {
 	}
 
 	buf.Reset()
-	printEmailEvents(&buf, "jb-book", apiEmailEventsReply{RetentionDays: 30})
-	if !strings.Contains(buf.String(), "no email events for jb-book") {
+	printEmailEvents(&buf, "my-book", apiEmailEventsReply{RetentionDays: 30})
+	if !strings.Contains(buf.String(), "no email events for my-book") {
 		t.Errorf("an empty log should say so, and why it might be empty:\n%s", buf.String())
 	}
 }
@@ -1333,17 +1333,17 @@ func TestSinceParamTakesADurationOrATime(t *testing.T) {
 // the fix: nothing at the path yet, or a gate in the way.
 func TestPrintEmailPushPointsAtTheFix(t *testing.T) {
 	var buf bytes.Buffer
-	printEmailPush(&buf, "jb-book", apiEmailPushReply{}, false)
+	printEmailPush(&buf, "my-book", apiEmailPushReply{}, false)
 	if !strings.Contains(buf.String(), "not told") || !strings.Contains(buf.String(), "--path /mail/events") {
 		t.Errorf("off should say how to turn it on:\n%s", buf.String())
 	}
 
-	on := apiEmailPushReply{On: true, Path: "/mail/events", URL: "https://jb-book.beb.oncarlos.com/mail/events",
+	on := apiEmailPushReply{On: true, Path: "/mail/events", URL: "https://my-book.beb.oncarlos.com/mail/events",
 		KeyEnv: "CARLOS_MAIL_EVENTS_KEY", Status: apiEmailPushDelivery{Delivered: 3, Pending: 1}}
 	buf.Reset()
-	printEmailPush(&buf, "jb-book", on, true)
+	printEmailPush(&buf, "my-book", on, true)
 	out := buf.String()
-	for _, want := range []string{"https://jb-book.beb.oncarlos.com/mail/events", "CARLOS_MAIL_EVENTS_KEY", "carlos restart --app jb-book", "3 delivered, 1 waiting"} {
+	for _, want := range []string{"https://my-book.beb.oncarlos.com/mail/events", "CARLOS_MAIL_EVENTS_KEY", "carlos restart --app my-book", "3 delivered, 1 waiting"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
@@ -1355,7 +1355,7 @@ func TestPrintEmailPushPointsAtTheFix(t *testing.T) {
 		failing.Status = apiEmailPushDelivery{Pending: 1, LastDelivered: delivered, LastFailedAt: delivered.Add(time.Hour),
 			LastStatus: status, LastError: fmt.Sprintf("answered %d", status)}
 		buf.Reset()
-		printEmailPush(&buf, "jb-book", failing, false)
+		printEmailPush(&buf, "my-book", failing, false)
 		if !strings.Contains(buf.String(), fmt.Sprintf("answered %d", status)) || !strings.Contains(buf.String(), hint) {
 			t.Errorf("a %d should point at %q:\n%s", status, hint, buf.String())
 		}
@@ -1369,7 +1369,7 @@ func TestPrintEmailPushPointsAtTheFix(t *testing.T) {
 	recovered.Status = apiEmailPushDelivery{Delivered: 4, LastDelivered: delivered.Add(2 * time.Hour),
 		LastFailedAt: delivered, LastStatus: 404, LastError: "answered 404"}
 	buf.Reset()
-	printEmailPush(&buf, "jb-book", recovered, false)
+	printEmailPush(&buf, "my-book", recovered, false)
 	if strings.Contains(buf.String(), "failed") {
 		t.Errorf("an old failure was reported after a later delivery landed:\n%s", buf.String())
 	}
@@ -1378,13 +1378,13 @@ func TestPrintEmailPushPointsAtTheFix(t *testing.T) {
 // A suspended push says so first, says why, and says how to turn it back on.
 func TestPrintEmailPushSaysItIsSuspended(t *testing.T) {
 	var buf bytes.Buffer
-	printEmailPush(&buf, "jb-book", apiEmailPushReply{
-		On: true, Path: "/mail/events", URL: "https://jb-book.beb.oncarlos.com/mail/events", KeyEnv: "CARLOS_MAIL_EVENTS_KEY",
+	printEmailPush(&buf, "my-book", apiEmailPushReply{
+		On: true, Path: "/mail/events", URL: "https://my-book.beb.oncarlos.com/mail/events", KeyEnv: "CARLOS_MAIL_EVENTS_KEY",
 		SuspendedAt:  time.Date(2026, 9, 15, 9, 0, 0, 0, time.UTC),
 		SuspendedWhy: "nothing was accepted for a day — the last attempt answered 404",
 	}, false)
 	out := buf.String()
-	for _, want := range []string{"SUSPENDED", "answered 404", "given up on", "carlos email events push --app jb-book --path /mail/events"} {
+	for _, want := range []string{"SUSPENDED", "answered 404", "given up on", "carlos email events push --app my-book --path /mail/events"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}

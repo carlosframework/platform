@@ -470,7 +470,7 @@ func runAdd(args []string) {
 	//
 	// An upsert over an existing host is a rewrite, not a creation, and the
 	// verb the operator reads back must say which one happened (issue #69):
-	// "added" printed over a rewrite is how vitogo's operator was left
+	// "added" printed over a rewrite is how one app's operator was left
 	// believing a fresh row existed while a running edge kept the old one.
 	if err := refuseAddRootfs(host, existing); err != nil {
 		log.Fatalf("%v", err)

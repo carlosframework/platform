@@ -189,7 +189,7 @@ const bounceEvent = `{
     "messageId": "0102019abc-7c8d-000000",
     "destination": ["ann@example.com"],
     "tags": {
-      "ses:caller-identity": ["carlos-mail-beb-jb-book"],
+      "ses:caller-identity": ["carlos-mail-beb-my-book"],
       "ses:from-domain": ["lgc.li"]
     }
   }
@@ -200,7 +200,7 @@ func TestParseEventReadsWhoBouncedAndWhy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev.MessageID != "0102019abc-7c8d-000000" || ev.Caller != "carlos-mail-beb-jb-book" {
+	if ev.MessageID != "0102019abc-7c8d-000000" || ev.Caller != "carlos-mail-beb-my-book" {
 		t.Errorf("message %q, caller %q", ev.MessageID, ev.Caller)
 	}
 	if len(ev.Outcomes) != 1 {
@@ -303,15 +303,15 @@ func TestAppOfCallerReadsBackTheDeliveredIdentity(t *testing.T) {
 		caller, acct, app string
 		ok                bool
 	}{
-		{UserName("beb", "jb-book"), "beb", "jb-book", true},
-		{StandaloneUserName("beb", "jb-book", "laptop"), "beb", "jb-book", true},
-		{"arn:aws:iam::123456789012:user/carlos/mail/carlos-mail-beb-jb-book", "beb", "jb-book", true},
-		{"arn:aws:sts::123456789012:assumed-role/x/carlos-mail-beb-jb-book", "", "", false}, // a role session names itself
-		{"arn:aws:iam::123456789012:role/carlos-mail-beb-jb-book", "", "", false},           // not a user
-		{"carlos/mail/carlos-mail-beb-jb-book", "", "", false},                              // a path with no ARN
-		{"carlos-mail-beb-jb-book+s+", "", "", false},                                       // a standalone with no name
+		{UserName("beb", "my-book"), "beb", "my-book", true},
+		{StandaloneUserName("beb", "my-book", "laptop"), "beb", "my-book", true},
+		{"arn:aws:iam::123456789012:user/carlos/mail/carlos-mail-beb-my-book", "beb", "my-book", true},
+		{"arn:aws:sts::123456789012:assumed-role/x/carlos-mail-beb-my-book", "", "", false}, // a role session names itself
+		{"arn:aws:iam::123456789012:role/carlos-mail-beb-my-book", "", "", false},           // not a user
+		{"carlos/mail/carlos-mail-beb-my-book", "", "", false},                              // a path with no ARN
+		{"carlos-mail-beb-my-book+s+", "", "", false},                                       // a standalone with no name
 		{"carlos-mail-beb", "", "", false},                                                  // no app
-		{"carlos-mail-BEB-jb-book", "", "", false},                                          // not an account sqid
+		{"carlos-mail-BEB-my-book", "", "", false},                                          // not an account sqid
 		{"someone-else-entirely", "", "", false},                                            // not ours
 		{"", "", "", false},
 	} {
@@ -373,7 +373,7 @@ func TestAMisshapedLogFieldDoesNotCostTheEvent(t *testing.T) {
 		"destination as a string": `{"eventType":"Send","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z","destination":"ann@example.com"}}`,
 		"recipients as objects":   `{"eventType":"Delivery","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z"},"delivery":{"recipients":[{"a":1}]}}`,
 		"reason as an object":     `{"eventType":"Reject","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z"},"reject":{"reason":{"x":1}}}`,
-		"bounce type as a number": `{"eventType":"Bounce","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z","tags":{"ses:caller-identity":["carlos-mail-beb-jb-book"]}},"bounce":{"bounceType":7}}`,
+		"bounce type as a number": `{"eventType":"Bounce","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z","tags":{"ses:caller-identity":["carlos-mail-beb-my-book"]}},"bounce":{"bounceType":7}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			ev, err := ParseEvent([]byte(body))
@@ -389,8 +389,8 @@ func TestAMisshapedLogFieldDoesNotCostTheEvent(t *testing.T) {
 		})
 	}
 	// A malformed type block does not also cost the envelope beside it.
-	ev, _ := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li","tags":{"ses:caller-identity":["carlos-mail-beb-jb-book"]}},"bounce":{"bounceType":7}}`))
-	if ev.Caller != "carlos-mail-beb-jb-book" {
+	ev, _ := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li","tags":{"ses:caller-identity":["carlos-mail-beb-my-book"]}},"bounce":{"bounceType":7}}`))
+	if ev.Caller != "carlos-mail-beb-my-book" {
 		t.Errorf("a malformed bounce block cost the sender: %q", ev.Caller)
 	}
 	good, _ := ParseEvent([]byte(bounceEvent))
@@ -462,7 +462,7 @@ func TestParseEventKeepsTags(t *testing.T) {
 		}
 	}
 
-	plain, err := ParseEvent([]byte(`{"eventType":"Send","mail":{"source":"a@lgc.li","tags":{"ses:caller-identity":["carlos-mail-beb-jb-book"]}}}`))
+	plain, err := ParseEvent([]byte(`{"eventType":"Send","mail":{"source":"a@lgc.li","tags":{"ses:caller-identity":["carlos-mail-beb-my-book"]}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

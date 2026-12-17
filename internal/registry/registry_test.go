@@ -443,7 +443,7 @@ func TestFingerprintChangesOnWrite(t *testing.T) {
 	}
 	// db_path rewrites must reload the edge too: a re-`carlos add` that only
 	// fixes -db otherwise leaves the running activator waking the host with
-	// the stale cached path forever — the exact vitogo incident (issue #69):
+	// the stale cached path forever — the exact trattoria incident (issue #69):
 	// `add` reported success, the row was updated, and wakes still died on
 	// the old path minutes later because this poll never moved.
 	rt, err = reg.Get("c.example.com")

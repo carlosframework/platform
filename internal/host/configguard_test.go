@@ -189,7 +189,7 @@ func TestGuardKeylessBoxRefusesSealedInstanceAndPublishesIt(t *testing.T) {
 	logs := captureLogBuffer(t)
 	g := e.guard("")
 
-	err := g.Gate(context.Background(), guardRoute("kpmg.example.com"))
+	err := g.Gate(context.Background(), guardRoute("customer-a.example.com"))
 	if got := reasonOfGate(t, err); got != appconfig.ReasonNoKey {
 		t.Fatalf("reason = %q, want no_key", got)
 	}
@@ -198,10 +198,10 @@ func TestGuardKeylessBoxRefusesSealedInstanceAndPublishesIt(t *testing.T) {
 		t.Fatalf("refusals = %v (%d)", list, total)
 	}
 	r := list[0]
-	if r.Host != "kpmg.example.com" || r.Reason != "no_key" || r.Count != 1 || !r.Since.Equal(e.clock.now()) {
+	if r.Host != "customer-a.example.com" || r.Reason != "no_key" || r.Count != 1 || !r.Since.Equal(e.clock.now()) {
 		t.Errorf("refusal = %+v", r)
 	}
-	if n := strings.Count(logs.String(), "kpmg.example.com"); n != 1 {
+	if n := strings.Count(logs.String(), "customer-a.example.com"); n != 1 {
 		t.Errorf("log mentions the host %d times, want once:\n%s", n, logs.String())
 	}
 }

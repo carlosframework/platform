@@ -624,7 +624,7 @@ func (h *moveHarness) moveRound(t *testing.T, host string) string {
 
 // An AWAKE instance never stops writing: litestream lands a new L0 file
 // between every two listings, so no round ever copies nothing. Production
-// (#175, kpmg.bdn.oncarlos.com) sat in preparing for 80 minutes that way.
+// (#175, customer-a.bdn.oncarlos.com) sat in preparing for 80 minutes that way.
 // The bar is bytes, not zero: once the initial bulk has moved, a round
 // that copied only the small new files is ready.
 func TestMovesPassBusySourceReachesReady(t *testing.T) {
@@ -775,10 +775,10 @@ func assertStagedExact(t *testing.T, h *moveHarness, host string) {
 	}
 }
 
-// kpmgShape stocks a source like kpmg.bdn.oncarlos.com's (#175): a
+// customerShape stocks a source like customer-a.bdn.oncarlos.com's (#175): a
 // multipart snapshot and six multipart 138 MB level files, all of which
 // land in staging with a DIFFERENT ETag than the source lists.
-func kpmgShape(h *moveHarness, host string) {
+func customerShape(h *moveHarness, host string) {
 	gen := "instances/" + host + "/ltx/"
 	h.f.putMultipart("data-ie", gen+"9/snapshot.ltx", "snap", 293<<20)
 	for i := 0; i < 6; i++ {
@@ -794,9 +794,9 @@ func kpmgShape(h *moveHarness, host string) {
 // first round after the bulk.
 func TestMovesPassBusyMultipartInstanceReachesReady(t *testing.T) {
 	h := newMoveHarness(t)
-	host := "kpmg.bdn.example.com"
+	host := "customer-a.bdn.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()))
-	kpmgShape(h, host)
+	customerShape(h, host)
 	if st := h.moveRound(t, host); st != provision.MovePreparing {
 		t.Fatalf("after the bulk round: %s, want preparing", st)
 	}
@@ -829,7 +829,7 @@ func TestMovesPassDeferredBytesCountAgainstTheBar(t *testing.T) {
 	h := newMoveHarness(t)
 	host := "a.go.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()))
-	kpmgShape(h, host)
+	customerShape(h, host)
 	h.moveRound(t, host)
 	big := "instances/" + host + "/ltx/1/0.ltx"
 	h.f.putMultipart("data-ie", big, "level-0b", 138<<20)
@@ -854,9 +854,9 @@ func TestMovesPassDeferredBytesCountAgainstTheBar(t *testing.T) {
 // move's receipts are cleared once the record has flipped.
 func TestMovesPassCutWithMultipartSourcesLandsExact(t *testing.T) {
 	h := newMoveHarness(t)
-	host := "kpmg.bdn.example.com"
+	host := "customer-a.bdn.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()))
-	kpmgShape(h, host)
+	customerShape(h, host)
 	h.moveRound(t, host)
 	if st := h.moveRound(t, host); st != provision.MoveReady {
 		t.Fatalf("state %s, want ready", st)
@@ -887,7 +887,7 @@ func TestMovesPassCutStopsOnADeferredCopy(t *testing.T) {
 	h := newMoveHarness(t)
 	host := "a.go.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
-	kpmgShape(h, host)
+	customerShape(h, host)
 	db := filepath.Join(h.cfg.DataDir, host+".db")
 	if err := writeFileForTest(db, "warm"); err != nil {
 		t.Fatal(err)
@@ -1051,7 +1051,7 @@ func TestMovesPassAbortClearsReceipts(t *testing.T) {
 	h := newMoveHarness(t)
 	host := "a.go.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()))
-	kpmgShape(h, host)
+	customerShape(h, host)
 	h.moveRound(t, host)
 	if _, ok := h.f.buckets["data-ie"][activator.MoveReceiptsKey(host)]; !ok {
 		t.Fatal("no receipts after the bulk round")

@@ -634,7 +634,7 @@ func (s *Server) readyRouteHost(sqid, app, attaching string) (alias, selfChannel
 // on its own box alone (provision's inScope), so an app running anywhere
 // but here looked route-less and its domain was declared a static first
 // route — on a channel holding binary builds, so every edge answered
-// "static site unavailable" (feed.grove.dev, 2026-12-10). The app's
+// "static site unavailable" (feed.example.dev, 2026-12-10). The app's
 // instance records are deployment-wide; the first home instance among
 // them, in host order, is the alias target. The box that holds that route
 // materializes the alias (domains.ReconcileAliases); the others skip it.

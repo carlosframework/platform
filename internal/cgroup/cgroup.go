@@ -890,7 +890,7 @@ func (m *Manager) biasOOM(host string, cmd *exec.Cmd) {
 	if err := os.WriteFile(oomScoreAdjPath(cmd.Process.Pid), []byte(ExecOOMScoreAdj), 0o644); err != nil {
 		// A child that crashed in its first milliseconds is a zombie by the
 		// time this write lands, and a zombie's oom_score_adj refuses the
-		// write (seen live: birthday-alarm's crash loop logged one of these
+		// write (seen live: one app's crash loop logged one of these
 		// per wake). A dead child needs no bias — say nothing.
 		if procGone(cmd.Process.Pid) {
 			return

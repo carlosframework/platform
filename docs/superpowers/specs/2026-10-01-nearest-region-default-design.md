@@ -27,7 +27,7 @@
   treats a missing `<host>.config.env` as empty
   (`internal/activator/backend_exec.go:1146-1149`). An instance placed there
   runs with no config, no secrets and no store binding. That was part of the
-  kpmg outage. Changes are marked "(R9)".
+  customer-a outage. Changes are marked "(R9)".
 - **Rev 6.1 records ruling R9a** (Paul, 2026-10-02): `app_default` gains
   `region_known` and `placement_known`. They are additive, and absent
   knowledge fails closed. They came out of the implementation plan's review
@@ -678,7 +678,7 @@ addr-backed records need no config on the box and are unaffected.
   as it would today. Roll order therefore never refuses a working region.
 - **Why refuse, and not keep today's behaviour.** The record this would
   write is an instance that starts, answers health checks, and runs with no
-  config, no secrets and no store, which is the kpmg outage. It belongs with
+  config, no secrets and no store, which is the customer-a outage. It belongs with
   the existing "reachable but cannot host" refusal (`apiinstances.go:827-852`,
   #110). That one also refuses an explicit request the box would accept but
   could never serve. A person who named the region learns why at the door,

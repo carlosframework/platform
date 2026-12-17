@@ -1362,7 +1362,7 @@ func TestPickPromoteChannel(t *testing.T) {
 	// pipeline, so it must not turn an ordinary promote into an ambiguity.
 	got, err := pickPromoteChannel(apiChannelsResult{Channels: []apiChannel{
 		{Channel: "canary"}, {Channel: "edge"},
-	}}, "techarena")
+	}}, "customer-b")
 	if err != nil || got != "edge" {
 		t.Fatalf("canary beside edge: %q %v — a canary must not make the real channel ambiguous", got, err)
 	}

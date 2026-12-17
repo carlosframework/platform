@@ -229,7 +229,7 @@ func TestAPanickingMailDeliveryFailsTheRunNotTheConsole(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	ctx := context.Background()
-	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
+	fx.srv.recordAndEnforceMail(ctx, sentBy("my-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
 	target := fx.srv.mailPushTarget
 	fx.srv.mailPushTarget = func(string, string, string) string { panic("boom in a delivery") }
 	pass := func(ctx context.Context) error { return fx.srv.mailPushPass(ctx, time.Now) }
@@ -238,10 +238,10 @@ func TestAPanickingMailDeliveryFailsTheRunNotTheConsole(t *testing.T) {
 		t.Fatalf("Run returned %v; the panic is a delivery child's, recorded on the run, not the pass's error", err)
 	}
 	st, _ := jobStatusOf(fx.srv, "StartMailEventPush")
-	if st.State != JobFailed || !strings.Contains(st.Err, "jb-book: panic: boom in a delivery") || st.LastRan.IsZero() {
+	if st.State != JobFailed || !strings.Contains(st.Err, "my-book: panic: boom in a delivery") || st.LastRan.IsZero() {
 		t.Fatalf("after a panicking delivery: %+v, want Failed with the panic", st)
 	}
-	if ps, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{}); ps.Pending != 1 || ps.Delivered != 0 {
+	if ps, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{}); ps.Pending != 1 || ps.Delivered != 0 {
 		t.Fatalf("after the panic the push status = %+v, want the row still pending", ps)
 	}
 
@@ -254,7 +254,7 @@ func TestAPanickingMailDeliveryFailsTheRunNotTheConsole(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if ps, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{}); hits != 1 || ps.Delivered != 1 {
+	if ps, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "my-book", time.Time{}); hits != 1 || ps.Delivered != 1 {
 		t.Fatalf("the next pass sent %d and the status is %+v, want the row delivered once", hits, ps)
 	}
 }

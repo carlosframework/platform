@@ -939,7 +939,7 @@ func TestScheduleLsSaysNothingForAnOrdinaryRow(t *testing.T) {
 	var b bytes.Buffer
 	now := time.Unix(1788126000, 0).UTC()
 	inst := schedule.Status{
-		Schema: 1, Host: "seapointish.bag.oncarlos.com", Box: "annie-welding",
+		Schema: 1, Host: "tides.bag.oncarlos.com", Box: "annie-welding",
 		ReportedAt: now.Format(time.RFC3339),
 		Timers: []schedule.TimerStatus{{
 			Name: "sync", Kind: schedule.KindSchedule, Spec: "every 6h",
@@ -1005,7 +1005,7 @@ git push amadan HEAD:james-hogging
 
 - [ ] **Step 3: Confirm the change is inert, on paper**
 
-Before opening the PR, state in its body what the flagship will do after the roll and why nothing should visibly change: idle 15m, tightest schedule 5m, guard holds. Name the two apps to watch — `jam.bac.oncarlos.com` must stay resident, `seapointish.bag.oncarlos.com` must keep doing ~10 wake/sleep cycles a day. A change in either is a bug.
+Before opening the PR, state in its body what the flagship will do after the roll and why nothing should visibly change: idle 15m, tightest schedule 5m, guard holds. Name the two apps to watch — `jam.bac.oncarlos.com` must stay resident, `tides.bag.oncarlos.com` must keep doing ~10 wake/sleep cycles a day. A change in either is a bug.
 
 - [ ] **Step 4: Open the PR**
 

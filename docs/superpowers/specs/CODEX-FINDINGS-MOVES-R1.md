@@ -121,7 +121,7 @@ The simulation needs independent application/background work, surviving or stall
 | Q6 | **(a)** Hold all store consumers, with a durable barrier covering concurrent creates. |
 | Q7 | **(a)** Refuse until sidecar moves exist. |
 | Q8 | **(a)** Defer prewarming, but gate eligibility on measured restore/cut duration. |
-| Q9 | **(a)** Moveprobe, disposable ips, then kpmg with scoped approval. |
+| Q9 | **(a)** Moveprobe, disposable ips, then customer-a with scoped approval. |
 | Q10 | **(a)** Owners only, closing the member-to-instance-token bypass. |
 | Q11 | **(a)** Require #199’s epoch; remove the pre-epoch landing path. |
 | Q12 | **(b)** Copy into `instances/`, with durable, non-replaying installation. |

@@ -16,7 +16,7 @@ no — and the way the answer was reached turned up a bug underneath it.
 answers `204` in **1 millisecond**. From the moment that schedule landed
 (2026-08-29 21:25Z) the instance has been resident **continuously** — present
 in every 60-second metrics sample since, 24 hours and counting, where the
-comparable tenant `seapointish` sleeps and wakes ten times a day.
+comparable tenant `tides` sleeps and wakes ten times a day.
 
 It is not the app's fault and it is not the schedule's fault. It is one line
 of accounting.
@@ -303,7 +303,7 @@ and nowhere else — see §4, this is not a blanket "confirm inert". Two checks:
 
 - **`jam`-shaped hosts — schedule interval shorter than the box's idle
   window — must not move at all.** `jam` itself must still be resident
-  afterwards, and `seapointish` (no schedule) must still be doing its ten
+  afterwards, and `tides` (no schedule) must still be doing its ten
   wake/sleep cycles a day. A change to either here is a bug, not a win.
 - **Before rolling, enumerate hosts whose schedule interval is longer than
   the idle window.** Expect their wake/sleep cycle counts to rise slightly —

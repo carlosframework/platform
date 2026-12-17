@@ -2335,7 +2335,7 @@ index a4f337d..545acad 100644
 --- a/internal/sim/hostlife/rules_test.go
 +++ b/internal/sim/hostlife/rules_test.go
 @@ -145,5 +145,27 @@ var allRules = []string{
- 	"config-before-probe",       // L3 (the kpmg outage)
+ 	"config-before-probe",       // L3 (the customer-a outage)
  	"recovery-current-inputs",   // rev 6 §7.7 (J2-R2-5): a recovery probe is not bound to the move's pinned inputs
  	// region HA (two boxes per region, L18)
 -	"create-choice-once", // region HA §5.2, claim P5-D2/P5-D6: the create's executor is chosen once and recorded in the intent; recovery never substitutes, it cancels a create whose box is gone

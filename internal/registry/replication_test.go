@@ -24,8 +24,8 @@ import (
 // the shape any future full-row caller will have too.
 func TestUpsertPreservesReplication(t *testing.T) {
 	r := openTestRegistry(t)
-	host := "seapointish.example.com"
-	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "seapointish", Hibernate: true}); err != nil {
+	host := "tides.example.com"
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "tides", Hibernate: true}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 	if err := r.SetReplication(host, ReplicationDaily); err != nil {
@@ -34,7 +34,7 @@ func TestUpsertPreservesReplication(t *testing.T) {
 
 	// A full-row Upsert built by a caller that knows nothing about this
 	// column — `carlos add`'s shape, and the reconciler's mint's shape.
-	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "seapointish", Hibernate: true, Channel: "edge"}); err != nil {
+	if err := r.Upsert(Route{Host: host, Kind: "instance", App: "tides", Hibernate: true, Channel: "edge"}); err != nil {
 		t.Fatalf("re-upsert: %v", err)
 	}
 	rt, err := r.Get(host)

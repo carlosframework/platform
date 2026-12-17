@@ -147,31 +147,31 @@ func TestRouteReplicationSetsAndClearsTheRung(t *testing.T) {
 	// A hibernating instance as one exists on a box today: a large database,
 	// low write volume, on the every-second default because nothing could say
 	// otherwise.
-	if out, err := run("add", "-registry", regPath, "-app", "seapointish",
-		"-socket", filepath.Join(tmp, "s.sock"), "-hibernate", "seapointish.example.com"); err != nil {
+	if out, err := run("add", "-registry", regPath, "-app", "tides",
+		"-socket", filepath.Join(tmp, "s.sock"), "-hibernate", "tides.example.com"); err != nil {
 		t.Fatalf("add route: %v\n%s", err, out)
 	}
-	if got := replicationOf("seapointish.example.com"); got != "" {
+	if got := replicationOf("tides.example.com"); got != "" {
 		t.Fatalf("a fresh route already carries a rung: %q", got)
 	}
 
 	// A typo must cost nothing and reach nothing.
-	out, err := run("route", "-registry", regPath, "-host", "seapointish.example.com", "-replication", "dayly")
+	out, err := run("route", "-registry", regPath, "-host", "tides.example.com", "-replication", "dayly")
 	if err == nil {
 		t.Fatalf("route --replication dayly: want non-zero exit, got 0\n%s", out)
 	}
-	if got := replicationOf("seapointish.example.com"); got != "" {
+	if got := replicationOf("tides.example.com"); got != "" {
 		t.Fatalf("a refused --replication still wrote %q", got)
 	}
 
 	// A bare "" is refused rather than silently treated as a clear: the doors
 	// that clear say so out loud.
-	if out, err := run("route", "-registry", regPath, "-host", "seapointish.example.com", "-replication", ""); err == nil {
+	if out, err := run("route", "-registry", regPath, "-host", "tides.example.com", "-replication", ""); err == nil {
 		t.Fatalf("route --replication \"\": want non-zero exit, got 0\n%s", out)
 	}
 
 	// -dry-run runs the rail and prints the plan, writing nothing.
-	out, err = run("route", "-registry", regPath, "-host", "seapointish.example.com",
+	out, err = run("route", "-registry", regPath, "-host", "tides.example.com",
 		"-replication", "daily", "-dry-run")
 	if err != nil {
 		t.Fatalf("route --replication --dry-run: %v\n%s", err, out)
@@ -179,31 +179,31 @@ func TestRouteReplicationSetsAndClearsTheRung(t *testing.T) {
 	if !strings.Contains(out, "daily") {
 		t.Errorf("dry run output = %q, want it to name the rung", out)
 	}
-	if got := replicationOf("seapointish.example.com"); got != "" {
+	if got := replicationOf("tides.example.com"); got != "" {
 		t.Fatalf("--dry-run wrote %q", got)
 	}
 
 	// The real write.
-	if out, err := run("route", "-registry", regPath, "-host", "seapointish.example.com",
+	if out, err := run("route", "-registry", regPath, "-host", "tides.example.com",
 		"-replication", "daily"); err != nil {
 		t.Fatalf("route --replication daily: %v\n%s", err, out)
 	}
-	if got := replicationOf("seapointish.example.com"); got != registry.ReplicationDaily {
+	if got := replicationOf("tides.example.com"); got != registry.ReplicationDaily {
 		t.Fatalf("replication = %q, want %q", got, registry.ReplicationDaily)
 	}
 
 	// And the way back, which is the sentinel rather than a name to type.
-	if out, err := run("route", "-registry", regPath, "-host", "seapointish.example.com",
+	if out, err := run("route", "-registry", regPath, "-host", "tides.example.com",
 		"-replication", "-"); err != nil {
 		t.Fatalf("route --replication -: %v\n%s", err, out)
 	}
-	if got := replicationOf("seapointish.example.com"); got != "" {
+	if got := replicationOf("tides.example.com"); got != "" {
 		t.Fatalf("--replication - left %q, want the default", got)
 	}
 
 	// The listing has to answer the question the setter just decided, or an
 	// operator cannot see what they set — which was half of #10's complaint.
-	if out, err := run("route", "-registry", regPath, "-host", "seapointish.example.com",
+	if out, err := run("route", "-registry", regPath, "-host", "tides.example.com",
 		"-replication", "batched"); err != nil {
 		t.Fatalf("route --replication batched: %v\n%s", err, out)
 	}
@@ -295,8 +295,8 @@ func TestRouteHibernateOffClearsTheRung(t *testing.T) {
 		return rt.Replication, rt.Hibernate
 	}
 
-	host := "seapointish.example.com"
-	if out, err := run("add", "-registry", regPath, "-app", "seapointish",
+	host := "tides.example.com"
+	if out, err := run("add", "-registry", regPath, "-app", "tides",
 		"-socket", filepath.Join(tmp, "s.sock"), "-hibernate", host); err != nil {
 		t.Fatalf("add route: %v\n%s", err, out)
 	}

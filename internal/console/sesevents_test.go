@@ -275,17 +275,17 @@ func TestSESEventsCountsADelivery(t *testing.T) {
 	fx.srv.snsVerify = func(_ snsEnvelope) error { return nil }
 	ctx := context.Background()
 	now := time.Now()
-	if _, err := fx.st.CreateAppIn(OpsAccountID, "seapointish", "paul@keymail.dev", now); err != nil {
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "tides", "paul@keymail.dev", now); err != nil {
 		t.Fatal(err)
 	}
 	rec := &mail.DomainRecord{
-		Domain: "seapointish.bag.oncarlos.com",
+		Domain: "tides.bag.oncarlos.com",
 		Kind:   mail.KindPlatform,
-		Apps:   []string{"seapointish"},
+		Apps:   []string{"tides"},
 		Regions: map[string]*mail.RegionState{
 			"eu-west-1": {
-				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/seapointish.bag.oncarlos.com",
-				MailFrom:    "mail-eu-west-1.seapointish.bag.oncarlos.com",
+				IdentityARN: "arn:aws:ses:eu-west-1:1:identity/tides.bag.oncarlos.com",
+				MailFrom:    "mail-eu-west-1.tides.bag.oncarlos.com",
 				Status:      mail.StatusVerified,
 			},
 		},
@@ -296,7 +296,7 @@ func TestSESEventsCountsADelivery(t *testing.T) {
 	}
 
 	resp := sesPost(t, fx, `{"Type":"Notification","TopicArn":"arn:aws:sns:eu-west-1:1:carlos-mail",`+
-		`"Message":"{\"eventType\":\"Delivery\",\"mail\":{\"source\":\"noreply@seapointish.bag.oncarlos.com\"}}",`+
+		`"Message":"{\"eventType\":\"Delivery\",\"mail\":{\"source\":\"noreply@tides.bag.oncarlos.com\"}}",`+
 		`"SigningCertURL":"https://sns.eu-west-1.amazonaws.com/x.pem","Signature":"x"}`)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -304,7 +304,7 @@ func TestSESEventsCountsADelivery(t *testing.T) {
 	}
 
 	day := now.UTC().Format("2006-01-02")
-	c, err := fx.st.MailCounts(ctx, release.OpsAccount, "seapointish", "", day)
+	c, err := fx.st.MailCounts(ctx, release.OpsAccount, "tides", "", day)
 	if err != nil {
 		t.Fatalf("MailCounts: %v", err)
 	}
@@ -1185,13 +1185,13 @@ func TestRecordAndEnforceMailSkipsAPerInstanceAppInTheDomainFallback(t *testing.
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
 	now := time.Now()
-	for _, app := range []string{"jb-book", "jb-site"} {
+	for _, app := range []string{"my-book", "my-site"} {
 		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rec := &mail.DomainRecord{
-		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"jb-book", "jb-site"},
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"my-book", "my-site"},
 		Regions: map[string]*mail.RegionState{"eu-west-1": {
 			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", MailFrom: "mail-eu-west-1.lgc.li", Status: mail.StatusVerified,
 		}},
@@ -1200,11 +1200,11 @@ func TestRecordAndEnforceMailSkipsAPerInstanceAppInTheDomainFallback(t *testing.
 	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
 		t.Fatal(err)
 	}
-	// Hand-set jb-site's app sender to per-instance mode: nothing in this
+	// Hand-set my-site's app sender to per-instance mode: nothing in this
 	// release writes PerInstance itself, so the only way to exercise the
 	// skip is to put the sender record directly.
 	perInstance := &mail.Sender{ID: mail.SenderAppID, Scope: mail.ScopeApp, Source: mail.SourceDomain, PerInstance: true}
-	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "jb-site", perInstance, ""); err != nil {
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "my-site", perInstance, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1214,14 +1214,14 @@ func TestRecordAndEnforceMailSkipsAPerInstanceAppInTheDomainFallback(t *testing.
 	fx.srv.recordAndEnforceMail(ctx, ev, "sns-fallback")
 
 	day := now.UTC().Format("2006-01-02")
-	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "", day); c.Bounces != 1 {
-		t.Errorf("jb-book bounces = %d, want 1 — it has no PerInstance app sender", c.Bounces)
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "my-book", "", day); c.Bounces != 1 {
+		t.Errorf("my-book bounces = %d, want 1 — it has no PerInstance app sender", c.Bounces)
 	}
-	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-site", "", day); c.Bounces != 0 {
-		t.Errorf("jb-site bounces = %d, want 0 — its app sender is in per-instance mode and must not be charged", c.Bounces)
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "my-site", "", day); c.Bounces != 0 {
+		t.Errorf("my-site bounces = %d, want 0 — its app sender is in per-instance mode and must not be charged", c.Bounces)
 	}
-	if got, _ := fx.st.MailEvents(ctx, release.OpsAccount, "jb-site", MailEventQuery{}, now); len(got) != 0 {
-		t.Errorf("jb-site's log got a row from a per-instance app sender's skipped domain fallback: %+v", got)
+	if got, _ := fx.st.MailEvents(ctx, release.OpsAccount, "my-site", MailEventQuery{}, now); len(got) != 0 {
+		t.Errorf("my-site's log got a row from a per-instance app sender's skipped domain fallback: %+v", got)
 	}
 }
 

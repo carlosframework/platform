@@ -26,7 +26,7 @@ func TestExecBackendAcquireRefusesBeforeTheLease(t *testing.T) {
 		asked = append(asked, rt)
 		return boom
 	}}
-	rt := registry.Route{Host: "kpmg.example.com", Kind: "instance", App: "shop", Hibernate: true}
+	rt := registry.Route{Host: "customer-a.example.com", Kind: "instance", App: "shop", Hibernate: true}
 
 	lease, err := b.Acquire(context.Background(), rt)
 	if lease != nil {

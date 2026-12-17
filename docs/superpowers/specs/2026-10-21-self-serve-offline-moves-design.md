@@ -40,7 +40,7 @@ A Tito customer opens Account settings, Data residency, in Tito's dashboard, see
 - Raising the archive's files limit (M5, 256 MiB): a separate change; here it is a refusal before confirming (§6.3).
 
 **Anti-goals** (a failure even if it technically works).
-- A move that completes with data the app cannot read, or without its config or key (the kpmg outage class). The manifest and the landing checks are the guard, unchanged.
+- A move that completes with data the app cannot read, or without its config or key (the customer-a outage class). The manifest and the landing checks are the guard, unchanged.
 - A customer write lost to a return. The platform returns an account on its own only while the source still holds every copy and the target has never run (§7.5); after that a return is a move an operator decides on, never a guess.
 - A customer left offline with nothing happening. Every wait has a deadline and a recovery (§7.2); the only state with no automatic action pages operators and says so in the view.
 - A credential that can move an instance without an account owner having said so.

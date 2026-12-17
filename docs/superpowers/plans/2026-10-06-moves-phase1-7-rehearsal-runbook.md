@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. **Nothing in this plan runs against production without Paul's go**, and every rehearsal gates the next (§15 step 7).
 
-**Goal:** Prove Phase 1 on a probe app that exercises every carried state, then on a disposable real instance, then on kpmg, in M12's order, with a written runbook an operator follows and a pass criterion the run must meet.
+**Goal:** Prove Phase 1 on a probe app that exercises every carried state, then on a disposable real instance, then on customer-a, in M12's order, with a written runbook an operator follows and a pass criterion the run must meet.
 
 **Architecture:** `moveprobe` is a small Go app in `cmd/moveprobe` shaped like ips (§14.4): `instance.key` written at first boot and verified every boot; a required store binding and a sealed secret; a declared schedule and a once-timer; a background loop writing rows; a forked worker that outlives the main process; a switch to fail its readiness path in a named region before or after writing. The runbook is `docs/superpowers/plans/2026-10-06-moves-phase1-rehearsal.md`, a checklist per run with the commands, the expected log events, and the checks. Cross-version tests pin the door and the floor against pre-floor binaries.
 
@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Gate, cross-compile, the default Go build cache; tests serial and niced.
-- Rollout order (§15): the dormant release first (consoles, then every box), M17's `sibling_staging_arns` and the versioned-object grants (§15 step 5) applied by Paul, then `control/moves-protocol.json` written create-only **before** any protected production rehearsal (§11, joint N12), then the rehearsals in order: dev IE to uk done; dev forced clean rollback; dev forced dirty rollback; dev declare-lost; the same on the flagship with scoped approval; a disposable ips instance in `bdn`; kpmg with Paul's approval.
+- Rollout order (§15): the dormant release first (consoles, then every box), M17's `sibling_staging_arns` and the versioned-object grants (§15 step 5) applied by Paul, then `control/moves-protocol.json` written create-only **before** any protected production rehearsal (§11, joint N12), then the rehearsals in order: dev IE to uk done; dev forced clean rollback; dev forced dirty rollback; dev declare-lost; the same on the flagship with scoped approval; a disposable ips instance in `bdn`; customer-a with Paul's approval.
 - A run passes only if: the key verifies, the object reads back, the secret is present, every timer ran exactly once around the cut, no background row is missing, and no copy remains in a live namespace of the region that lost (§14.4).
 - `moveprobe`'s readiness-failure switch is an environment variable (`MOVEPROBE_FAIL_READY_IN=<region>[,after-write]`) delivered through the config bundle, so a rehearsal flips it with `carlos env set`, never a rebuild.
 
@@ -106,7 +106,7 @@ The runbook has one section per run in §14.4's order; each section is a checkli
 
 **Run 6, a disposable ips instance in `bdn`:** `carlos instances create` of an ips instance Tony designates, run 1 only, with Tony's check that the instance serves after the open.
 
-**Run 7, kpmg:** run 1 only, with Paul's approval, in a window agreed with the customer; the cut budget stays 120 s; the runbook's `offline_s` from the `done` event is the number reported back.
+**Run 7, customer-a:** run 1 only, with Paul's approval, in a window agreed with the customer; the cut budget stays 120 s; the runbook's `offline_s` from the `done` event is the number reported back.
 
 **After every run:** attach the `done`/`rolled_back` log event's timings, `/report`, and the bucket listings to the discussion; a failed check stops the series until its cause is fixed and the run repeated.
 

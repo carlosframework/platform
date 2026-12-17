@@ -909,7 +909,7 @@ or repo.
 | M9 | An app store's final copy holds every consumer at 503, behind a durable barrier covering concurrent creates. | F4, F5 |
 | M10 | An app with sidecars is refused an app move until sidecar moves exist. | F5 |
 | M11 | Target pre-warming is deferred; eligibility is gated on the measured duration of the whole cut. | §7.3 (T11) |
-| M12 | Rehearsal order: a probe app, then a disposable ips instance, then kpmg, each with scoped approval. | §14.4 |
+| M12 | Rehearsal order: a probe app, then a disposable ips instance, then customer-a, each with scoped approval. | §14.4 |
 | M13 | Owners only, not members; the member-minted instance-token bypass is closed. | §12; F1 |
 | M14 | One landing path in production. | §7.6 |
 | M15 | A landed copy is installed into the target's `instances/`, never served from `moves/`. | §5.1, §7.6 |
@@ -1043,7 +1043,7 @@ Multipart ETags never matched after `CopyObject`. Fixed in 2cbf6196 and
 
 ### 1.2 Finding 2: a completed move could not start for 1h54m
 
-`kpmg.bdn.oncarlos.com` (account bdn, app ips) moved IE (home) to uk, and
+`customer-a.bdn.oncarlos.com` (account bdn, app ips) moved IE (home) to uk, and
 every wake on the UK box then failed with `instance not healthy within 30s`
 (`backend_exec.go:1443`). Both causes are confirmed.
 
@@ -6302,7 +6302,7 @@ writing rows and **a forked worker that outlives the main process**; a
 switch to fail its readiness path in a named region, before or after
 writing. Runs: dev IE to uk, done; dev forced clean rollback; dev forced
 dirty rollback; dev declare-lost; then the same on the flagship with scoped
-approval; then a disposable ips instance in `bdn`; then kpmg with Paul's
+approval; then a disposable ips instance in `bdn`; then customer-a with Paul's
 approval. A run passes only if the key verifies, the object reads back, the
 secret is present, every timer ran exactly once around the cut, no
 background row is missing, and no copy remains in a live namespace of the

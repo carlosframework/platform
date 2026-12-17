@@ -176,23 +176,23 @@ func TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet(t *testing.T) {
 	// enabled with no configuration set anywhere — the ordinary shape
 	// before event ingest is armed.
 	noSNS := Deployment{Region: "eu-west-1", PlatformSuffix: "oncarlos.com"}
-	if _, err := Declare(ctx, s, "bag", "seapointish", "SEAPOINTISH_SMTP",
-		"noreply@seapointish.bag.oncarlos.com", "paul@rslw.com", now); err != nil {
+	if _, err := Declare(ctx, s, "bag", "tides", "TIDES_SMTP",
+		"noreply@tides.bag.oncarlos.com", "paul@rslw.com", now); err != nil {
 		t.Fatalf("Declare: %v", err)
 	}
 	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), noSNS,
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		"bag", "tides", "tides.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("EnsureDomain: %v", err)
 	}
-	p.SetIdentityStatus("eu-west-1", "seapointish.bag.oncarlos.com",
+	p.SetIdentityStatus("eu-west-1", "tides.bag.oncarlos.com",
 		Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"})
-	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now); err != nil {
+	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "tides.bag.oncarlos.com", "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
-	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "seapointish"), noSNS, "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "tides"), noSNS, "bag", "tides", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	if _, err := CreateStandalone(ctx, s, p, noSNS, "bag", "seapointish", "smoke", "paul@rslw.com", now); err != nil {
+	if _, err := CreateStandalone(ctx, s, p, noSNS, "bag", "tides", "smoke", "paul@rslw.com", now); err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
 	}
 
@@ -200,11 +200,11 @@ func TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet(t *testing.T) {
 	// status warning prints.
 	withSNS := testDeployment()
 	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), withSNS,
-		"bag", "seapointish", "seapointish.bag.oncarlos.com", now); err != nil {
+		"bag", "tides", "tides.bag.oncarlos.com", now); err != nil {
 		t.Fatalf("EnsureDomain (with SNS): %v", err)
 	}
 
-	dom, _, err := GetDomain(ctx, s, "bag", "seapointish.bag.oncarlos.com")
+	dom, _, err := GetDomain(ctx, s, "bag", "tides.bag.oncarlos.com")
 	if err != nil {
 		t.Fatalf("GetDomain: %v", err)
 	}
@@ -212,7 +212,7 @@ func TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet(t *testing.T) {
 	if len(want) == 0 {
 		t.Fatal("no configuration set was bound, so this test proves nothing")
 	}
-	for _, u := range []string{UserName("bag", "seapointish"), StandaloneUserName("bag", "seapointish", "smoke")} {
+	for _, u := range []string{UserName("bag", "tides"), StandaloneUserName("bag", "tides", "smoke")} {
 		mu, ok := p.Users[u]
 		if !ok {
 			t.Fatalf("user %s does not exist", u)

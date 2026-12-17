@@ -140,7 +140,7 @@ There is **no §23 in rev 2**. Its former questions are now rulings M4–M15; th
 | Q6 Store barrier | Retain a durable barrier covering every consumer and concurrent creates. |
 | Q7 Sidecars | Retain refusal until sidecar moves exist. |
 | Q8 Prewarming | Defer it; correct the complete cut-duration admission estimate. |
-| Q9 Rehearsals | Retain moveprobe → disposable ips → kpmg, each within scoped approval. |
+| Q9 Rehearsals | Retain moveprobe → disposable ips → customer-a, each within scoped approval. |
 | Q10 Authority | Retain owners-only delegation in F1 and operator-only Phase 1. |
 | Q11 Landing prerequisite | Retain one landing protocol; #199 rev 3 has no epoch to require. |
 | Q12 Live replica location | Retain installation into `instances/`, with durable completion and replay protection. |

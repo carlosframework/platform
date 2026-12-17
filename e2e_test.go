@@ -1371,7 +1371,7 @@ func TestAddUnitBackingRequiresDBForHibernate(t *testing.T) {
 // verbatim (Restore, Seed, Start --db, Replicate) — so a relative path
 // resolves against an unwritable cwd and every wake dies as an edge 503,
 // discoverable only by correlating 503s with child stderr in the journal
-// (issue #70, vitogo's first deploy).
+// (issue #70, trattoria's first deploy).
 func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 	tmp := t.TempDir()
 	carlosBin := sharedCarlos(t)
@@ -1385,10 +1385,10 @@ func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 		return string(out), err
 	}
 
-	// The vitogo add, verbatim shape: exec backing (the default), relative -db.
-	out, err := run("add", "-registry", regPath, "-app", "vitogo",
+	// The trattoria add, verbatim shape: exec backing (the default), relative -db.
+	out, err := run("add", "-registry", regPath, "-app", "trattoria",
 		"-kind", "instance", "-db", "vito.db", "-hibernate",
-		"-channel", "canary/vitogo", "vito.example.com")
+		"-channel", "canary/trattoria", "vito.example.com")
 	if err == nil {
 		t.Fatalf("add with relative --db on an exec route: want non-zero exit, got 0\n%s", out)
 	}
@@ -1413,7 +1413,7 @@ func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 	// A unit tenant keeps the contract: StateDirectory= is real there, a
 	// relative -db is the documented convention, and this guard must not
 	// take it away.
-	out, err = run("add", "-registry", regPath, "-app", "vitogo",
+	out, err = run("add", "-registry", regPath, "-app", "trattoria",
 		"-kind", "instance", "-backing", "unit", "-db", "vito.db",
 		"unit.example.com")
 	if err != nil {
@@ -1421,7 +1421,7 @@ func TestAddRefusesRelativeDBOnExecRoutes(t *testing.T) {
 	}
 
 	// An absolute -db on an exec route is untouched by the guard.
-	out, err = run("add", "-registry", regPath, "-app", "vitogo",
+	out, err = run("add", "-registry", regPath, "-app", "trattoria",
 		"-kind", "instance", "-db", "/data/vito.example.com.db",
 		"vito.example.com")
 	if err != nil {
@@ -1504,7 +1504,7 @@ func TestAddAccountIDRefusesAName(t *testing.T) {
 	}
 }
 
-// carlos add on an existing host is an update and must say so — the vitogo
+// carlos add on an existing host is an update and must say so — the trattoria
 // incident (issue #69) started with `added vito.platform.tito.io` printed
 // over what was actually a rewrite of an existing row.
 func TestAddOnExistingRouteSaysUpdated(t *testing.T) {
@@ -1520,7 +1520,7 @@ func TestAddOnExistingRouteSaysUpdated(t *testing.T) {
 		return string(out), err
 	}
 
-	out, err := run("add", "-registry", regPath, "-app", "vitogo",
+	out, err := run("add", "-registry", regPath, "-app", "trattoria",
 		"-db", "/data/first.db", "vito.example.com")
 	if err != nil {
 		t.Fatalf("first add: %v\n%s", err, out)
@@ -1529,7 +1529,7 @@ func TestAddOnExistingRouteSaysUpdated(t *testing.T) {
 		t.Errorf("first add output = %q, want %q", out, "added vito.example.com")
 	}
 
-	out, err = run("add", "-registry", regPath, "-app", "vitogo",
+	out, err = run("add", "-registry", regPath, "-app", "trattoria",
 		"-db", "/data/second.db", "vito.example.com")
 	if err != nil {
 		t.Fatalf("re-add: %v\n%s", err, out)

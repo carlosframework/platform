@@ -5,9 +5,39 @@ canonical agent-instructions file — tool-specific files (`CLAUDE.md`)
 are pointers to it, so keep it current *here*.
 
 CARLOS platform — bucket-as-control-plane deployment platform. Design specs and plans
-(`docs/superpowers/{specs,plans}/`, referenced by path throughout the code
-comments) live in the private `platform-infrastructure` repo alongside the
-deployment roots; read the spec behind whatever you touch.
+are in `docs/superpowers/{specs,plans}/` here, referenced by path throughout the
+code comments; read the spec behind whatever you touch. The deployment roots
+live in the private `platform-infrastructure` repo.
+
+## We build in the open (Paul's rule, 2026-12-17)
+
+This repository is public on amadan, and so is everything around it: the
+code and its full history, branches before they merge, plans and specs,
+discussions, CI logs and the prompt ledger. That is on purpose. Work as if a
+stranger is reading, because one can, and deleting something later does not
+take it back.
+
+Being open is not a reason to publish what is not ours, or what would hurt
+someone. Keep these out of commits, branch descriptions, discussions, test
+fixtures, logs and prompts:
+
+- **Secrets**: keys, tokens, passwords, private keys, signed URLs, claim
+  links. If one gets out, tell Paul privately at once, and revoke it straight
+  away if you are allowed to; removing the text is not a fix.
+- **Customers**: their names, hosts, data, usage, outages and commercial
+  terms. Say what happened without saying to whom ("a customer's app on a
+  box with no key") and use `shop` and `example.com` in fixtures.
+- **Other people's personal details**: private email addresses, phone
+  numbers, messages they sent us.
+- **Security holes that are still open** on a released version. They go in
+  the private repo `carlos/security` (`amadan discuss new carlos/security
+  ...`), never in a discussion, branch description or commit message here.
+  Publish the write-up once the fix has rolled.
+- **Business details** that are Paul's to announce: contracts, revenue,
+  costs, plans for other companies.
+
+Account IDs, box names and instance IDs are not secrets, but new examples
+use placeholders. When you are not sure, ask Paul before you push, not after.
 
 ## Delegation policy (Paul's rule, 2026-08-02)
 

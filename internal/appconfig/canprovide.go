@@ -10,7 +10,7 @@ import (
 // The admission question (amadan #213): can THIS box provide this instance's
 // config? A box that cannot must not take the instance's lease or mint its
 // record, because the instance would start without its secrets. That is what
-// a keyless UK box did to kpmg for 1h54m on 2026-10-01: the config sync loop
+// a box with no key once did to an app: the config sync loop
 // is gated on CARLOS_SECRETS_KEY, instanceEnv treats a missing
 // <host>.config.env as optional, and the instance booted with nothing.
 //

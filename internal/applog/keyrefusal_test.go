@@ -70,12 +70,12 @@ func TestFamilyKeysByteIdentical(t *testing.T) {
 		{m(FamilyBoxPrefix(FamilyErrors, "bab", "web", "leo-climbing")), "apps/bab/web/errors/leo-climbing/"},
 		{m(FamilyHourPrefix(FamilyErrors, "bab", "web", "leo-climbing", "2026-10-16-06")), "apps/bab/web/errors/leo-climbing/2026-10-16-06/"},
 		{m(FamilyChunkKey(FamilyErrors, "bab", "web", "leo-climbing", "2026-10-16-06", 1792015319229, 257)), "apps/bab/web/errors/leo-climbing/2026-10-16-06/0001792015319229-257.jsonl.gz"},
-		{m(FamilyPrefix(FamilyAnalytics, "bde", "ledgerpay")), "apps/bde/ledgerpay/analytics/"},
-		{m(FamilyBoxPrefix(FamilyAnalytics, "bde", "ledgerpay", "box-a")), "apps/bde/ledgerpay/analytics/box-a/"},
-		{m(Prefix("bde", "ledgerpay")), "apps/bde/ledgerpay/logs/"},
-		{m(BoxPrefix("bde", "ledgerpay", "box1")), "apps/bde/ledgerpay/logs/box1/"},
-		{m(HourPrefix("bde", "ledgerpay", "box1", "2026-08-10-21")), "apps/bde/ledgerpay/logs/box1/2026-08-10-21/"},
-		{m(ChunkKey("bde", "ledgerpay", "box1", "2026-08-10-21", 41822, 8123)), "apps/bde/ledgerpay/logs/box1/2026-08-10-21/0000000000041822-8123.jsonl.gz"},
+		{m(FamilyPrefix(FamilyAnalytics, "bde", "ledger")), "apps/bde/ledger/analytics/"},
+		{m(FamilyBoxPrefix(FamilyAnalytics, "bde", "ledger", "box-a")), "apps/bde/ledger/analytics/box-a/"},
+		{m(Prefix("bde", "ledger")), "apps/bde/ledger/logs/"},
+		{m(BoxPrefix("bde", "ledger", "box1")), "apps/bde/ledger/logs/box1/"},
+		{m(HourPrefix("bde", "ledger", "box1", "2026-08-10-21")), "apps/bde/ledger/logs/box1/2026-08-10-21/"},
+		{m(ChunkKey("bde", "ledger", "box1", "2026-08-10-21", 41822, 8123)), "apps/bde/ledger/logs/box1/2026-08-10-21/0000000000041822-8123.jsonl.gz"},
 	} {
 		if c.got != c.want {
 			t.Errorf("key = %q, want %q", c.got, c.want)

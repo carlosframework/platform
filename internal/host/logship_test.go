@@ -45,7 +45,7 @@ func TestLogshipFlushDropsDemoApps(t *testing.T) {
 func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 	frozen := logshipFrozen{}
 	s, sink := logshipFixture(t)
-	sink.App("bde", "ledgerpay", "ledgerpay.bde.oncarlos.com", "hello")
+	sink.App("bde", "ledger", "ledger.bde.oncarlos.com", "hello")
 	sink.Event("bab", "kass", "kass.example.com", applog.LevelInfo, "instance woke")
 
 	pending := make(map[applog.AppKey][]applog.Record)
@@ -55,7 +55,7 @@ func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 		t.Fatalf("flushed apps still pending: %v", pending)
 	}
 
-	for _, app := range []applog.AppKey{{Acct: "bde", App: "ledgerpay"}, {Acct: "bab", App: "kass"}} {
+	for _, app := range []applog.AppKey{{Acct: "bde", App: "ledger"}, {Acct: "bab", App: "kass"}} {
 		keys, err := s.List(context.Background(), mustKey(t)(applog.Prefix(app.Acct, app.App)))
 		if err != nil || len(keys) != 1 {
 			t.Fatalf("chunks for %v: %v (%v)", app, keys, err)
@@ -81,11 +81,11 @@ func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {
 func TestLogshipFlushKeepsRecordsWhenTheBucketRefuses(t *testing.T) {
 	frozen := logshipFrozen{}
 	_, sink := logshipFixture(t)
-	sink.App("bde", "ledgerpay", "h", "precious")
+	sink.App("bde", "ledger", "h", "precious")
 	pending := make(map[applog.AppKey][]applog.Record)
 	logshipGather(sink, pending, frozen)
 	logshipFlush(context.Background(), failingStore{}, pending, nil, frozen)
-	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	k := applog.AppKey{Acct: "bde", App: "ledger"}
 	if len(pending[k]) != 1 || pending[k][0].Msg != "precious" {
 		t.Fatalf("records lost on failed flush: %v", pending)
 	}
@@ -93,7 +93,7 @@ func TestLogshipFlushKeepsRecordsWhenTheBucketRefuses(t *testing.T) {
 	// and keeps the freshest tail; the frozen record itself stays at the
 	// head, since its PUT may have landed.
 	for i := 0; i < logshipMaxPending+10; i++ {
-		sink.App("bde", "ledgerpay", "h", "line")
+		sink.App("bde", "ledger", "h", "line")
 	}
 	logshipGather(sink, pending, frozen)
 	if len(pending[k]) != 1+logshipMaxPending {
@@ -112,7 +112,7 @@ func TestLogshipPrune(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
-	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	k := applog.AppKey{Acct: "bde", App: "ledger"}
 
 	put := func(box, hour string, seq uint64, size int) string {
 		key := mustKey(t)(applog.ChunkKey(k.Acct, k.App, box, hour, seq, size))
@@ -148,7 +148,7 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
-	k := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	k := applog.AppKey{Acct: "bde", App: "ledger"}
 	key := mustKey(t)(applog.ChunkKey(k.Acct, k.App, "box1", "2026-08-10-11", 1, 10))
 	if _, err := s.Put(ctx, key, make([]byte, 10), ""); err != nil {
 		t.Fatal(err)
@@ -157,7 +157,7 @@ func TestLogshipPruneKeepsRecentUnderCap(t *testing.T) {
 	if _, _, err := s.Get(ctx, key); err != nil {
 		t.Fatalf("live chunk pruned: %v", err)
 	}
-	if !strings.HasPrefix(key, "apps/bde/ledgerpay/logs/") {
+	if !strings.HasPrefix(key, "apps/bde/ledger/logs/") {
 		t.Fatalf("key layout drifted: %s", key)
 	}
 }
@@ -193,7 +193,7 @@ func worstCaseRecords() []applog.Record {
 func TestLogshipWorstCaseEscapingReadsBackWhole(t *testing.T) {
 	frozen := logshipFrozen{}
 	s := release.NewDirStore(t.TempDir())
-	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	app := applog.AppKey{Acct: "bde", App: "ledger"}
 	recs := worstCaseRecords()
 	pending := map[applog.AppKey][]applog.Record{app: recs}
 	logshipFlush(context.Background(), s, pending, nil, frozen)
@@ -238,7 +238,7 @@ func (p *putOnce) Put(ctx context.Context, key string, body []byte, ifMatch stri
 func TestLogshipFlushHoldsFromTheFirstUnwrittenChunk(t *testing.T) {
 	frozen := logshipFrozen{}
 	dir := release.NewDirStore(t.TempDir())
-	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	app := applog.AppKey{Acct: "bde", App: "ledger"}
 	recs := worstCaseRecords()
 	runs, _, err := applog.EncodeChunks(recs)
 	if err != nil || len(runs) < 2 {
@@ -284,7 +284,7 @@ func (l *lostAckStore) Put(ctx context.Context, key string, body []byte, ifMatch
 func TestLogshipLostAckDoesNotStrandLaterChunks(t *testing.T) {
 	frozen := logshipFrozen{}
 	dir := release.NewDirStore(t.TempDir())
-	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	app := applog.AppKey{Acct: "bde", App: "ledger"}
 	recs := worstCaseRecords()
 	runs, _, err := applog.EncodeChunks(recs)
 	if err != nil || len(runs) < 2 {
@@ -331,7 +331,7 @@ func TestLogshipLostAckDoesNotStrandLaterChunks(t *testing.T) {
 func TestLogshipConflictWithOtherContentHolds(t *testing.T) {
 	frozen := logshipFrozen{}
 	dir := release.NewDirStore(t.TempDir())
-	app := applog.AppKey{Acct: "bde", App: "ledgerpay"}
+	app := applog.AppKey{Acct: "bde", App: "ledger"}
 	recs := worstCaseRecords()
 	runs, bodies, err := applog.EncodeChunks(recs)
 	if err != nil || len(runs) < 2 {

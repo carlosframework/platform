@@ -95,9 +95,9 @@ func TestRUAIsOmittedWhenUnset(t *testing.T) {
 			t.Fatalf("unset rua still emitted: %q", r.Values[0])
 		}
 	}
-	for _, r := range RecordSet("x.com", "eu-west-1", []string{"t"}, "reports@cribado.report") {
+	for _, r := range RecordSet("x.com", "eu-west-1", []string{"t"}, "reports@reports.example") {
 		if r.Name == "_dmarc.x.com" {
-			if !contains(r.Values[0], "rua=mailto:reports@cribado.report") {
+			if !contains(r.Values[0], "rua=mailto:reports@reports.example") {
 				t.Fatalf("rua not rendered: %q", r.Values[0])
 			}
 		}

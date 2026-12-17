@@ -340,7 +340,7 @@ func TestScheduleLsSaysNothingForAnOrdinaryRow(t *testing.T) {
 	var b bytes.Buffer
 	now := time.Unix(1788126000, 0).UTC()
 	inst := schedule.Status{
-		Schema: 1, Host: "seapointish.bag.oncarlos.com", Box: "annie-welding",
+		Schema: 1, Host: "tides.bag.oncarlos.com", Box: "annie-welding",
 		ReportedAt: now.Format(time.RFC3339),
 		Timers: []schedule.TimerStatus{{
 			Name: "sync", Kind: schedule.KindSchedule, Spec: "every 6h",
