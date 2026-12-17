@@ -742,6 +742,15 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	// The apps domain as the DNS sweep reads it (domainsLoop): a name outside
 	// it is a custom name and carries a dns_pointing mark (#724).
 	appsDomain := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
+	// A route's own verdict needs a stamper, and none runs on a region HA
+	// group member (#1091: domainsLoopArms). Its route rows never read
+	// "pointing", so marking them would hold every custom name it homes to
+	// false for good; it leaves them unmarked, as it did before it carried
+	// the apps domain (custom names on members: #1894).
+	routeMarkDomain := appsDomain
+	if roleSourceGroupMember(ident.RoleSource) {
+		routeMarkDomain = ""
+	}
 	for _, r := range routes {
 		// edge.Reload (internal/edge/edge.go) is the deployment's own
 		// definition of "serves": it skips any row whose Status != "ready"
@@ -812,7 +821,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// fingerprint, so the flip to "pointing" reaches the file on the
 		// timer's pass, as an alias's does: the body differs from the last
 		// one written, and the gate below writes it.
-		h.DNSPointing = dnsPointingMark(appsDomain, r.Host, r.DNSStatus == "pointing")
+		h.DNSPointing = dnsPointingMark(routeMarkDomain, r.Host, r.DNSStatus == "pointing")
 		if lifetimes {
 			// The row's lifetime pair (self-serve moves plan 1, design
 			// §6.4): the edge orders two unstamped entries by it.

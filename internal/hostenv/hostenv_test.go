@@ -26,6 +26,9 @@ type fakeParams struct {
 	sets       []string
 	failPrefix string
 	staleOnce  string
+	// refuseEmpty fails an empty SetNew as SSM does for a SecureString:
+	// KMS Encrypt takes at least one byte of plaintext.
+	refuseEmpty bool
 }
 
 func (f *fakeParams) ByPath(_ context.Context, prefix string) (map[string]string, error) {
@@ -54,6 +57,9 @@ func (f *fakeParams) Set(_ context.Context, name, value string) error {
 func (f *fakeParams) SetNew(_ context.Context, name, value string) error {
 	if _, ok := f.vals[name]; ok {
 		return ErrExists
+	}
+	if f.refuseEmpty && value == "" {
+		return errors.New("ValidationException: plaintext is empty")
 	}
 	f.vals[name] = value
 	f.sets = append(f.sets, name)
@@ -85,7 +91,7 @@ func TestSeedThenFetchIsTodaysFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Shared != len(SharedKeys) || s.Regional != len(today())-len(SharedKeys) || s.SharedPrefix != "/carlos/flagship/shared/" || s.RegionPrefix != "/carlos/flagship/ie/" {
+	if s.Shared != 5 || s.Regional != 7 || s.SharedPrefix != "/carlos/flagship/shared/" || s.RegionPrefix != "/carlos/flagship/ie/" {
 		t.Fatalf("seeded %+v", s)
 	}
 	if p.vals["/carlos/flagship/shared/CARLOS_RELEASE_PUBKEY"] != today()["CARLOS_RELEASE_PUBKEY"] || p.vals["/carlos/flagship/ie/CARLOS_REGION"] != "ie" {
@@ -222,7 +228,7 @@ func TestSeedRacesForASharedValueAndOnlyOneWins(t *testing.T) {
 	uk["CARLOS_REGION"] = "uk"
 	p.staleOnce, p.sets = "/carlos/flagship/shared/", nil
 	s, err := Seed(ctx, p, "flagship", "uk", uk)
-	if err != nil || s.Shared != 0 || s.Regional != len(today())-len(SharedKeys) {
+	if err != nil || s.Shared != 0 || s.Regional != 7 {
 		t.Fatalf("same values: %+v %v, wrote %v", s, err, p.sets)
 	}
 	// A different secrets key: refused, naming the variable and never

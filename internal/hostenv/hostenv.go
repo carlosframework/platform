@@ -74,6 +74,14 @@ var Required = []string{
 // where the agent uses them (internal/host's mode selection). Adding a
 // variable is a code change, reviewed.
 //
+// PLATFORM_APPS_DOMAIN is the deployment's public apps domain, the same
+// value every fixed box carries (#1091). A group member derives the
+// per-account wildcard parents (<sqid>.<apps>, <name>.<apps>) from it and
+// serves the certificates the mirror has already put on its disk. It
+// selects no box authority, and a member orders nothing with it: a member
+// never contends for the issuer lease. validateAppsDomain refuses a value
+// the edge could misread.
+//
 // CARLOS_MAIL_REGION and CARLOS_DEPLOYMENT_REGION are the box-local
 // mailer's two AWS regions, SES's and the deployment bucket's (platform
 // mail submission plan, Task 5). They select no box authority: they name
@@ -123,6 +131,7 @@ var Optional = []string{
 	"CARLOS_UNIT_SETTLE",
 	"CARLOS_VERSIONS_GRACE",
 	"CARLOS_WILDCARD_DOMAINS",
+	"PLATFORM_APPS_DOMAIN",
 	"STATUS_BOX_REGION",
 	"STATUS_NAME_REGION",
 }
@@ -154,6 +163,7 @@ var SharedKeys = []string{
 	"CARLOS_HOST_CLAIM_ORIGINS",
 	"CARLOS_RELEASE_PUBKEY",
 	"CARLOS_SECRETS_KEY",
+	"PLATFORM_APPS_DOMAIN",
 }
 
 // BoxReference and GroupReference are the one line host.env carries that
@@ -253,6 +263,9 @@ func Assemble(shared, regional map[string]string) (map[string]string, error) {
 		return nil, err
 	}
 	if err := validateGenerationsSwitch(env); err != nil {
+		return nil, err
+	}
+	if err := validateAppsDomain(env); err != nil {
 		return nil, err
 	}
 	return env, nil
@@ -359,6 +372,48 @@ func validateGenerationsSwitch(env map[string]string) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %s", ErrValue, generationsSwitch)
+}
+
+// appsDomainKey is the deployment's public apps domain.
+const appsDomainKey = "PLATFORM_APPS_DOMAIN"
+
+// validateAppsDomain refuses, at write, seed and group assembly, a
+// PLATFORM_APPS_DOMAIN that is not empty and not a lower-case dotted host
+// name: two or more labels of 1 to 63 letters, digits or hyphens, no label
+// starting or ending with a hyphen, at most 253 bytes, no trailing dot.
+// The edge's readers do not all trim a trailing dot (wildcard.go's
+// steering parent), so one is refused here rather than trimmed. The error
+// is ErrValue naming the variable only.
+func validateAppsDomain(env map[string]string) error {
+	v, ok := env[appsDomainKey]
+	if !ok || v == "" {
+		return nil
+	}
+	refused := fmt.Errorf("%w: %s", ErrValue, appsDomainKey)
+	if len(v) > 253 {
+		return refused
+	}
+	labels := strings.Split(v, ".")
+	if len(labels) < 2 {
+		return refused
+	}
+	for _, l := range labels {
+		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return refused
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return refused
+			}
+		}
+	}
+	// A top-level label is never all digits, so an IPv4 address or "10.0"
+	// is not an apps domain.
+	if strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return refused
+	}
+	return nil
 }
 
 // validateProxySources refuses, at write and seed, a
@@ -557,6 +612,9 @@ func Seed(ctx context.Context, p Params, deployment, region string, env map[stri
 	if err := validateGenerationsSwitch(env); err != nil {
 		return Seeded{}, err
 	}
+	if err := validateAppsDomain(env); err != nil {
+		return Seeded{}, err
+	}
 	shared, regional := Split(env)
 	delete(regional, BoxReference)
 	existing, err := p.ByPath(ctx, sharedPrefix)
@@ -576,6 +634,13 @@ func Seed(ctx context.Context, p Params, deployment, region string, env map[stri
 	out := Seeded{SharedPrefix: sharedPrefix, RegionPrefix: regionPrefix}
 	for _, k := range sortedKeys(shared) {
 		if _, ok := existing[k]; ok {
+			continue
+		}
+		// An empty apps domain means "not set" (validateAppsDomain), and SSM
+		// cannot hold an empty SecureString: write no parameter, so the
+		// region's other keys still land. A different existing value was
+		// refused as a conflict above.
+		if k == appsDomainKey && shared[k] == "" {
 			continue
 		}
 		err := p.SetNew(ctx, sharedPrefix+k, shared[k])

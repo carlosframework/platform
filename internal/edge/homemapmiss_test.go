@@ -129,7 +129,7 @@ func TestPendingHostNudgesTheHomeMap(t *testing.T) {
 	m := newHomeMap(release.NewDirStore(t.TempDir()), "box-a")
 	e := &Edge{}
 	e.homes.Store(m)
-	e.pendingHost(httptest.NewRecorder(), httptest.NewRequest("GET", "https://new.patrix.site/", nil))
+	e.pendingHost(httptest.NewRecorder(), httptest.NewRequest("GET", "https://new.patrix.site/", nil), "new.patrix.site")
 	select {
 	case <-m.miss:
 	default:
