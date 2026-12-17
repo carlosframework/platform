@@ -1368,6 +1368,9 @@ var routeDecls = []routeDecl{
 	// /fleet/backups as JSON (fleetbackups_page.go): apiSystemRoller,
 	// the status door's gate (member backups 2b, B-2).
 	{Pattern: "GET /api/cli/system/backups", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemBackups},
+	// The fleet's alert incidents as JSON (apisystemincidents.go):
+	// apiSystemRoller, the status door's gate.
+	{Pattern: "GET /api/cli/system/incidents", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemIncidents},
 	{Pattern: "POST /api/cli/system/update", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpdate},
 	{Pattern: "GET /api/cli/system/jobs/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemJob},
 	{Pattern: "PUT /api/cli/system/upload", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpload},

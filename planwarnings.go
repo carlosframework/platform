@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 )
 
@@ -45,6 +46,10 @@ func (t *planWarningTransport) RoundTrip(req *http.Request) (*http.Response, err
 			continue
 		}
 		t.seen[w] = true
+		// Preserve the full notice, escaping terminal controls only when needed.
+		if cleanConsoleText(w, len(w)) == "" {
+			w = strconv.Quote(w)
+		}
 		fmt.Fprintf(t.out, "warning: %s\n", w)
 	}
 	return resp, nil

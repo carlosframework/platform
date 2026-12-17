@@ -1401,6 +1401,32 @@ func alertUnsubscribedMarker(id int64) string {
 
 // ---- the pages ---------------------------------------------------------------
 
+// OpenAlertIncidents is every open incident in scope, oldest first, with
+// the LastSeenAt that says whether a flapping one is quiet.
+func (s *Store) OpenAlertIncidents(ctx context.Context, scope string) ([]alertIncident, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, rule, level, opened_at, last_seen_at, members, flapping
+ FROM alert_incidents WHERE scope = ? AND closed_at IS NULL ORDER BY id`, scope)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []alertIncident
+	for rows.Next() {
+		in := alertIncident{Scope: scope}
+		var opened, seen int64
+		var members string
+		if err := rows.Scan(&in.ID, &in.Rule, &in.Level, &opened, &seen, &members, &in.Flapping); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(members), &in.Members); err != nil {
+			return nil, fmt.Errorf("alert incident %d members: %w", in.ID, err)
+		}
+		in.OpenedAt, in.LastSeenAt = alertTime(opened), alertTime(seen)
+		out = append(out, in)
+	}
+	return out, rows.Err()
+}
+
 // RecentAlertIncidents is scope's newest limit incidents, open and closed,
 // newest first, for the History page.
 func (s *Store) RecentAlertIncidents(scope string, limit int) ([]alertIncident, error) {
