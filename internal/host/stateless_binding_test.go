@@ -52,8 +52,16 @@ func TestStatelessBindingOnlyCoordinator(t *testing.T) {
 	if count.gets != 0 || count.puts != 0 {
 		t.Fatal("non-coordinator attempted binding I/O")
 	}
+	rec.Coordinator.ExpiresAt = time.Now().Add(replicas.CoordinatorTTL)
 	if _, err := coordinator.Acquire(ctx, id); err != nil {
 		t.Fatal(err)
+	}
+	// #1784: even holding the lease, the untied box offers the label
+	// door no binding. Once tied, the same publisher can write one.
+	untied := rec
+	untied.FleetBox = ""
+	if published, err := publisher.publishCurrent(ctx, untied, rt); err != nil || published || count.gets != 0 || count.puts != 0 {
+		t.Fatalf("untied coordinator: published=%v err=%v gets=%d puts=%d", published, err, count.gets, count.puts)
 	}
 	if err := publisher.publish(ctx, rec, rt); err != nil {
 		t.Fatal(err)

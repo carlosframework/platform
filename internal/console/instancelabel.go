@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -21,12 +22,12 @@ import (
 // unlabelled fleet record gets its first label: the relabel worker writes
 // none (D2), and create labels only new records.
 //
-// The owner may tie a record only to the box the evidence names as serving
-// it now: the box's binding (written for this fleet and host after the
+// Normally the box's binding (written for this fleet and host after the
 // record's CreatedAt) and the hub's forward-row stamp must name the same
-// box. The evidence is not proof (spec §2); if it is wrong, R1 and R2 make
-// the label a safe move, which is why every active box of the fleet and the
-// console must be at release.FleetRecordLabelFloor (R4).
+// box. With no binding, a stateless release can also be tied to the only
+// box allowed to coordinate it (#1784). The evidence is not proof (spec
+// §2). R1 and R2 make a wrong label a safe move, which is why every active
+// box and the console must be at release.FleetRecordLabelFloor (R4).
 //
 // Every answer past the gate has one shape, instanceLabelAnswer, with a 200:
 // applied is true only after the record write committed. why_not is a code
@@ -51,7 +52,7 @@ type labelBinding struct {
 // the record's box label ("" when unlabelled; after a write, the label
 // written; after a competing write, the label that won). Binding is nil when
 // there is none for this fleet and host. ServingBox is set only when Agree.
-// Box is the named box, or with none named the serving box the door would
+// Box is the named box, or with none named the box the door would
 // accept. Eligible is true exactly when WhyNot is "".
 type instanceLabelAnswer struct {
 	Host       string        `json:"host"`
@@ -388,6 +389,14 @@ func (s *Server) judgeLabel(ctx context.Context, reg consoleRegistry, rec provis
 	case v.HasSidecars:
 		a.WhyNot = labelWhySidecars
 		return
+	}
+
+	// Offer a destination without claiming that the instance has run.
+	sole := !bok && len(v.Boxes) == 1 && s.soleStatelessTarget(ctx, rec, rt, v.Boxes[0].Label)
+	if sole && a.Box == "" {
+		a.Box = v.Boxes[0].Label
+	}
+	switch {
 	case a.Box == "" && !evidence:
 		a.WhyNot = labelWhyNoEvidence
 		return
@@ -440,6 +449,24 @@ func (s *Server) judgeLabel(ctx context.Context, reg consoleRegistry, rec provis
 	}
 
 	switch {
+	case sole: // box is the sole active member of the complete view above
+		if box.LastSeen.Unix() < row.AddedAt || box.LastSeen.After(now.Add(status.SnapshotPeriod)) {
+			a.WhyNot = labelWhyStale
+			return
+		}
+		// Check ownership and managed status under the fleet lock too.
+		f, err := reg.GetFleet(fleet)
+		if err != nil || f == nil || f.Account != rec.Account {
+			a.WhyNot = labelWhyIncomplete
+			return
+		}
+		if f.Managed {
+			boxes, err := managedLoadBoxes(ctx, s.store.db, `WHERE fleet=? AND label=?`, fleet, a.Box)
+			if err != nil || len(boxes) != 1 || !managedSuspectable(boxes[0]) {
+				a.WhyNot = labelWhyIncomplete
+				return
+			}
+		}
 	case !evidence:
 		a.WhyNot = labelWhyNoEvidence
 		return
@@ -460,7 +487,7 @@ func (s *Server) judgeLabel(ctx context.Context, reg consoleRegistry, rec provis
 	case !ok:
 		a.WhyNot = labelWhyUnmovable + unmovableReason(rec)
 		return
-	case stateless && !atStatelessRuntimeFloor(box.Release):
+	case (stateless || sole) && !atStatelessRuntimeFloor(box.Release):
 		a.WhyNot = labelWhyRuntime
 		return
 	}
@@ -468,6 +495,23 @@ func (s *Server) judgeLabel(ctx context.Context, reg consoleRegistry, rec provis
 		a.WhyNot = labelWhyCoordinated
 		a.CoordinatorBox = c.Box
 	}
+}
+
+// soleStatelessTarget is only for a complete one-active-box view and an
+// absent binding. For an untied record without an assignment this is the
+// only box replicaFleetRecord lets coordinate, even before the first wake.
+// The fresh heartbeat is the evidence, never a possibly released lease.
+// Refuse conflicting reports and verify the selected build even for rootfs
+// and hibernating instances, where movableVerified need not read it.
+func (s *Server) soleStatelessTarget(ctx context.Context, rec provision.Record, rt *registry.Route, box string) bool {
+	if rt != nil && (!rt.IsForward() || rt.Region != rec.Region || (rt.FleetBox != "" && rt.FleetBox != box)) {
+		return false
+	}
+	if rec.Coordinator != nil && rec.Coordinator.Box != box {
+		return false
+	}
+	m, err := s.replicaSelected(ctx, rec)
+	return err == nil && m != nil && m.Stateless
 }
 
 // labelFloorBox names what failed the floor check for the answer, in the
