@@ -199,6 +199,8 @@ func TestAnalyticsLiveFailedRead(t *testing.T) {
 
 func TestOverviewTrafficSitsUnderStatus(t *testing.T) {
 	s := newShopFixture(t)
+	// A fresh app without any traffic omits the empty dashboard.
+	seedAppAnalytics(t, s.fx, s.sqid, "web", seedTime())
 	status, _, body := get(t, s.c, s.u("/apps/web"))
 	if status != 200 {
 		t.Fatalf("status %d", status)

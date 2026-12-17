@@ -69,8 +69,8 @@ func TestCreateAppRefusedAtTheRunningThingsCap(t *testing.T) {
 		t.Fatalf("CLI create at the cap = %d %v, want 409 cap", status, out)
 	}
 	c, csrf := signInAs(t, fx, "paul@keymail.dev", "code-cap-create-web")
-	if st, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"webmore"}}); st != http.StatusSeeOther {
-		t.Fatalf("browser create at the cap = %d, want the flash redirect", st)
+	if st, _, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"webmore"}}); st != http.StatusConflict || !strings.Contains(body, journeyCopy["operator"]) || !strings.Contains(body, "3 of 3 apps") {
+		t.Fatalf("browser create at the cap = %d, want the full plan with usage and operator help", st)
 	}
 	for _, app := range []string{"onemore", "webmore"} {
 		if has, _ := fx.st.HasAppIn(acct.ID, app); has {

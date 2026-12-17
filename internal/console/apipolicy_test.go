@@ -1304,11 +1304,13 @@ func (w *policyCreateWorld) createTemporary(t *testing.T, name string) (int, str
 	return st, out
 }
 
-// createForm posts the browser's New app form and returns the page its
-// redirect lands on, where the flash is shown.
+// createForm returns the inline refusal or the redirected app page.
 func (w *policyCreateWorld) createForm(t *testing.T, name string) (string, string) {
 	t.Helper()
 	st, loc, body := postForm(t, w.browser, w.u("/apps/new"), url.Values{"csrf": {w.csrf}, "name": {name}})
+	if st == http.StatusServiceUnavailable && loc == "" && strings.Contains(body, `id="create-error"`) {
+		return w.path("/apps/new"), body
+	}
 	if st != http.StatusSeeOther {
 		t.Fatalf("form create %s = %d %s", name, st, body)
 	}

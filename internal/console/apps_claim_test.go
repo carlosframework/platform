@@ -199,12 +199,12 @@ func TestBrowserDoorMemberRefusedOverExistingObjects(t *testing.T) {
 	}
 	c, csrf := signInAs(t, fx, "sam@keymail.dev", "code-claim-member")
 
-	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"console"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
-		t.Fatalf("member claim over existing objects = %d -> %q, want 303 -> the create form", status, loc)
+	status, loc, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"console"}})
+	if status != http.StatusUnprocessableEntity || loc != "" {
+		t.Fatalf("member claim over existing objects = %d -> %q, want inline refusal", status, loc)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "That name is taken.") {
-		t.Fatal("member claim over existing objects: no taken flash")
+	if !strings.Contains(body, "is taken in this account") {
+		t.Fatal("member claim over existing objects: no taken error")
 	}
 	if has, err := fx.st.HasAppIn(OpsAccountID, "console"); err != nil || has {
 		t.Fatalf("HasAppIn after a member claim = %v %v, want false", has, err)

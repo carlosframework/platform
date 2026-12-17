@@ -1,4 +1,5 @@
 {{define "appnav"}}
+{{if .Journey.Stage}}{{template "journey_header" .}}{{else}}
 <div class="pagehead">
   <p class="eyebrow">App · {{.Account.Name}}</p>
   <h1>{{.AppName}}</h1>
@@ -13,6 +14,7 @@
   </form>
   {{end}}
 </div>
+{{end}}
 <nav class="tabs" aria-label="App sections">
   {{range .AppLinks}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>
   {{end}}

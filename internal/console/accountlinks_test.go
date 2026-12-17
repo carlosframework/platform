@@ -493,7 +493,7 @@ func TestLinkedAppOverview(t *testing.T) {
 		base + `/instances"`, base + `/releases"`, base + `/logs"`,
 		base + `/errors"`, base + `/availability"`, base + `/activity"`,
 		base + `/settings"`, base + `/settings/domains"`, base + `/settings/index"`,
-		"Safety delay", "Web addresses", "Resources", esc(regionCopy.PickerLabel), esc(deploymentsCopy.Title),
+		journeyCopy["how"], journeyCopy["ready"], "carlos deploy --console", "Safety delay", "Web addresses", "Resources", esc(regionCopy.PickerLabel), esc(deploymentsCopy.Title),
 	}
 	status, _, page := get(t, browser, fx.u("/apps/shop"))
 	if status != http.StatusOK {
@@ -526,6 +526,6 @@ func TestLinkedAppOverview(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, page = get(t, browser, fx.u("/apps/blog"))
-	pageHas(t, "an ordinary overview", page, `/apps/blog/releases"`, `/apps/blog/settings"`, "Web addresses")
+	pageHas(t, "an ordinary overview", page, `/apps/blog/releases"`, `/apps/blog/settings"`, journeyCopy["ready"])
 	pageLacks(t, "an ordinary overview", page, esc(copyLinkedOverviewAddress))
 }

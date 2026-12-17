@@ -59,11 +59,11 @@ func TestCreateWhileRegionsPending(t *testing.T) {
 	browser := func(form url.Values) func() (bool, string) {
 		return func() (bool, string) {
 			form.Set("csrf", csrf)
-			status, loc, _ := postForm(t, c, fx.u("/apps/new"), form)
+			status, loc, body := postForm(t, c, fx.u("/apps/new"), form)
 			if status == http.StatusSeeOther && loc != fx.path("/apps/new") {
 				return true, ""
 			}
-			if _, _, body := get(t, c, fx.u("/apps/new")); has(body, sentenceCase(msgAppRegionsPending)) {
+			if status == http.StatusServiceUnavailable && has(body, sentenceCase(msgAppRegionsPending)) {
 				return false, msgAppRegionsPending
 			}
 			return false, "no message on the form"
@@ -111,10 +111,11 @@ func TestHACreateWhileRegionsPending(t *testing.T) {
 		if status, res := postJSON(t, newAppURL(w.consoleFixture), map[string]any{"name": "hacli", "region": region, "ha": true}, w.token); status != http.StatusServiceUnavailable || errOf(res) != msgAppRegionsPending {
 			t.Errorf("%s: cli = %d %v, want 503 msgAppRegionsPending", region, status, res)
 		}
-		if _, loc, _ := postForm(t, c, w.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"haweb"}, "region": {region}, "ha": {"1"}}); loc != w.path("/apps/new") {
+		st, loc, body := postForm(t, c, w.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"haweb"}, "region": {region}, "ha": {"1"}})
+		if st != http.StatusServiceUnavailable || loc != "" {
 			t.Errorf("%s: browser went to %q, want back to the form", region, loc)
 		}
-		if _, _, body := get(t, c, w.u("/apps/new")); !has(body, sentenceCase(msgAppRegionsPending)) {
+		if !has(body, sentenceCase(msgAppRegionsPending)) {
 			t.Errorf("%s: the form does not say why", region)
 		}
 		assertNoApp(t, w.consoleFixture, "hacli")

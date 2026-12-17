@@ -13,19 +13,19 @@ import (
 
 // The digests are the claim page with no footer, retaken when the page itself,
 // its script or the console chrome's CSS changes (the script tag carries the
-// asset hash; last: the Apps rows and the week chart on narrow screens). With
+// asset hash; last: the create-app journey). With
 // neither item configured (or both invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-F85mpXyR0/imHSsoSzzjlvoXJXD4L5W9dkaQ2m5yEqY='"
+const demoClaimFooterBaseStyleHash = "'sha256-71NXevHyElLo9RcKGYlOhOeb4ER6fNmFm+yKDCGBfgA='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "d6fb696cea12889a927fd05c2170c2a8ec241fc143b339c932c1e996d7d007df",
-	"template-missing": "c58643b24c532c66ecc3df76a62f79ecdfdb9ddf4a12162addc026fde185b1f8",
-	"template-error":   "c737697f4f5e0c50cc7b2dabcbd0e50867bec3bf06073cc705a5b6cc5cbdcd75",
-	"template-claimed": "3293beed76cde0140449acde6ce210614e760648b651c081398fb44a37759038",
-	"template-proof":   "bb8b0cb9f70c78022417f70dbe3879c7507b02869147ea122d4fdd9849db9600",
-	"error-page":       "72de140c9077091882d8ae148b9ca192cf4a245f11346f7fa0353fde7a2e5eff",
-	"get-claim":        "f3453372513f5689e2910bdc89b12c186180e8f006c86afd7677290e6a307409",
-	"get-kept":         "6c1e2ac960f5c77edbf20eeb8e93ec6f3dbd1c1f5f5b1d69f677bd6a047f5457",
+	"template-zero":    "0ce0fcff67b509a2a6f26d2315c4356845b53930e944d26363361540f0dd5fb1",
+	"template-missing": "5254abf940e04f3c1e481de8f90659d2ed248ea1883acb520f318c86abe433c5",
+	"template-error":   "689ab5c75a175a5f9d8afa66544bdda70c42ebd81ac81cdc5dcdcbbd6d11e13f",
+	"template-claimed": "8096e76c7d7f70eddf89678bf21af41cdd23e023d19f8c26ccdf2e26ff0cd91b",
+	"template-proof":   "a533c521f5c47c3b75852fe0dc4a0f105b359ca05ae56c113d744d709017c740",
+	"error-page":       "66a96c744c283ec11bb80672ad29d02fb287f7c9b538100e59f9272970962242",
+	"get-claim":        "8a13bce0feb9e3bef30b05aef306c2be78b26e080db70049f020bdf158d47613",
+	"get-kept":         "e904c43c740487838fd106c986d70103681bd640fa43033815f40e9f0026e463",
 }
 
 const (

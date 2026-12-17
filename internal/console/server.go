@@ -2353,6 +2353,9 @@ func normalizeHost(host string) string {
 
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
+	Create           createView
+	Journey          deployJourney
+	ReleasesListed   bool
 	HasClaimedSource bool
 	RegionPicker     *regionPickerView // new-app page: nil = no picker
 	// NewAppAnalytics is the new-app page's analytics checkbox: nil = no
@@ -4152,6 +4155,12 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 		log.Printf("console: set last account: %v", err)
 	}
 	end()
+	return s.accountFrame(w, r, addr, raw, acct, role)
+}
+
+// accountFrame also serves inline refusals, which must not change the
+// person's last account just to show the form again.
+func (s *Server) accountFrame(w http.ResponseWriter, r *http.Request, addr, raw string, acct *Account, role string) page {
 	p := page{
 		Address: addr, CSRF: csrfToken(raw),
 		Account: acct, Role: role, Base: "/a/" + url.PathEscape(acct.Sqid),
@@ -4159,7 +4168,7 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, addr, raw s
 		BillingNav: s.billing != nil,
 	}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	end = perf.Span(r, "db")
+	end := perf.Span(r, "db")
 	accts, err := s.store.AccountsForContext(r.Context(), addr)
 	end()
 	if err != nil {
@@ -4459,6 +4468,8 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("console: versions %s: %v", app, err)
 			p.FlashErr = "Could not list this app's releases."
+		} else {
+			p.ReleasesListed = true
 		}
 		p.Versions = versions
 	}
@@ -4472,9 +4483,11 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	p.Overview = assembleOverview(p.Detail, acct.Sqid, metrics, versions, dbJoin)
 	// The copy counts read the records this page view already holds
 	// (pageRecords' held read) and the hub's live table: no bucket cadence.
+	recordsOK := false
 	if recs, err := s.pageRecords(r.Context(), acct.Sqid, app); err != nil {
 		log.Printf("console: overview copies %s/%s: %v", acct.Sqid, app, err)
 	} else {
+		recordsOK = true
 		p.Overview.countCopies(s.replicaViewsLogged(r.Context(), recs))
 	}
 	// The diagram is drawn from the SAME tenant-filtered rows the Running tab
@@ -4519,6 +4532,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	wait.Stop()
 	end()
 	p.TrafficLive = trafficCardLive(p.Traffic, p.TrafficSlow, p.AppName, p.Nav, time.Now())
+	p.Journey = s.deploymentGuide(r, &p, recordsOK)
 	s.render(w, http.StatusOK, "app_overview", p)
 }
 
@@ -4570,6 +4584,8 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("console: versions %s: %v", p.AppName, err)
 			p.FlashErr = "Could not list this app's releases."
+		} else {
+			p.ReleasesListed = true
 		}
 		p.VersionsMore = more
 		p.CanaryVersions = newest
@@ -5555,173 +5571,6 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 // policy object at the name's key is still there (or may be), so the create
 // inserts no row (spec §3 "before the name is usable").
 var errAppPolicyClear = errors.New("console: an earlier app's policy could not be cleared")
-
-// handleNewAppForm is the create-app page; the claim itself stays on
-// POST /a/{sqid}/apps/new (handleNewApp).
-func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, role, ok := s.account(w, r)
-	if !ok {
-		return
-	}
-	p := s.accountPage(w, r, addr, raw, acct, role)
-	p.Title = "Create an app"
-	p.ActiveNav = "apps"
-	p.mobileParentSection("apps")
-	p.RegionPicker = s.newAppPicker(r.Context(), s.personIP(r))
-	p.NewAppAnalytics = s.newAppAnalytics(r.Context(), acct.Sqid)
-	if s.haPoolListed(acct) {
-		switch {
-		case p.RegionPicker != nil:
-			p.NewAppHA = slices.ContainsFunc(p.RegionPicker.Options, func(o regionOption) bool { return o.HA })
-		case s.haPoolFor("") != "":
-			// No picker (dev's shape): the home is the one region a
-			// create can land in, so the form names it for the HA choice.
-			p.NewAppHA, p.NewAppHAHomeRegion = true, s.homeRegionOut("")
-		}
-	}
-	s.render(w, http.StatusOK, "app_new", p)
-}
-
-// handleNewApp is the browser door onto claimApp: the account page's New app
-// form. Any member may claim a FREE name — creation grants nothing promotion
-// doesn't already gate — and unlike the CLI door it carries no rate limit: a
-// session behind CSRF is not the stolen-credential shape the API budget
-// exists for, and this form is the escape hatch when that budget is honestly
-// spent.
-//
-// An OWNER may additionally claim a name whose objects already exist under
-// this account's own prefix (#79, claimApp's ownerClaim). A plain member
-// cannot: adopting existing release history is an ownership act.
-func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
-	addr, raw, acct, role, ok := s.account(w, r)
-	if !ok {
-		return
-	}
-	if !csrfFormOK(r, raw) {
-		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
-		return
-	}
-	home := "/a/" + url.PathEscape(acct.Sqid) + "/"
-	formPage := home + "apps/new"
-	fail := func(msg string) {
-		s.setFlash(w, "err", msg)
-		http.Redirect(w, r, formPage, http.StatusSeeOther)
-	}
-	name := normalizeAppName(r.FormValue("name"))
-	// The region is resolved inside claimApp, once it knows the claim is not
-	// an adoption; the timezone and the address only ever feed that guess.
-	// The high availability checkbox (G6) asks for HA with any value; an
-	// older form never posts it. With no picker the form names the home in
-	// ha_region, which counts only for an HA create: a plain create's
-	// region (and its stored source) is what the form posted before G6.
-	ha := r.FormValue("ha") != ""
-	region := r.FormValue("region")
-	if ha && strings.TrimSpace(region) == "" {
-		region = r.FormValue("ha_region")
-	}
-	rq, regionOK := s.pickedRegion(r.Context(), r, region)
-	if !regionOK {
-		fail(regionCopy.Unavailable)
-		return
-	}
-	// The HA choice is the API door's "ha", for the person this session
-	// is, before anything is written.
-	if ha {
-		pool, haRegion, ref := s.haCreateChoice(r.Context(), Principal{Kind: PrincipalUser, Address: addr}, acct, name, region, "")
-		if ref != nil {
-			fail(sentenceCase(ref.Msg))
-			return
-		}
-		rq.haPool, rq.haRegion = pool, haRegion
-	}
-	// The analytics checkbox (the on-ramp): "count" is edge or off from an
-	// owner's form, absent from a member's (whose checkbox is disabled) and
-	// from any older form, which then follows the account. A member's
-	// hand-written choice that differs from the account is refused here,
-	// before the claim, rather than silently dropped.
-	owner := role == RoleOwner
-	choice := r.FormValue("count")
-	if choice != "" && !validCount(choice) {
-		fail("Choose edge or off for counting.")
-		return
-	}
-	if err := s.checkNewAppAnalytics(r.Context(), acct.Sqid, choice, owner); err != nil {
-		if errors.Is(err, errAnalyticsNotOwner) {
-			fail(newAppAnalyticsNotOwnerFlash)
-			return
-		}
-		log.Printf("console: create %s/%s: read analytics default: %v", acct.Sqid, name, err)
-		fail("Could not create the app. Please try again.")
-		return
-	}
-	// The browser door never places at create time, so the second return
-	// (what actually stuck) is "" here and there is nothing to echo it to —
-	// this form has no placement concept at all. With
-	// claimPolicyWriterRefused it is the refusal's message instead.
-	defer s.planLock(acct)()
-	if err := s.checkCreateApp(r.Context(), acct, name); err != nil {
-		var planCap *planCapError
-		if errors.As(err, &planCap) {
-			fail(planCap.Browser())
-			return
-		}
-		log.Printf("console: create %s/%s: plan cap: %v", acct.Sqid, name, err)
-		fail("Could not create the app. Please try again.")
-		return
-	}
-	outcome, msg, held := s.claimApp(r.Context(), acct, name, addr, "", owner, rq)
-	switch outcome {
-	case claimInvalid:
-		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
-	case claimReserved:
-		fail("That name is reserved.")
-	case claimTemporaryReserved:
-		fail("Names starting with tmp- are kept for temporary sites. Choose another name.")
-	case claimTaken:
-		fail("That name is taken.")
-	case claimApexHeld:
-		fail("That name is not free: " + apexHeldSentence(s.apexHost(acct.Sqid, name), held) + ".")
-	case claimCheckFailed:
-		fail("Could not check that name. Please try again.")
-	case claimStoreFailed:
-		fail("Could not check the release store. Please try again.")
-	case claimCreateFailed:
-		fail("Could not create the app. Please try again.")
-	case claimPolicyClearFailed:
-		fail(appCreatePolicyClearFlash)
-	case claimRegionsPending:
-		fail(sentenceCase(msgAppRegionsPending))
-	case claimPolicyWriterRefused:
-		fail(msg)
-	case claimOK:
-		detail := "created app " + name
-		if s.appRegionsOn() {
-			region, _, _ := s.store.AppRegion(acct.ID, name)
-			detail = fmt.Sprintf(regionCopy.AuditCreated, name, regionlabel.ForCode(region, s.regionHome(), s.regionNames()).Text)
-		}
-		s.audit(acct, name, addr, "create", detail)
-		// After the claim, like the CLI door's flags: a failed write leaves the
-		// app created and following the account, and says so.
-		kind, flash := "ok", "Created app "+name+" — it's yours."
-		if err := s.applyNewAppAnalytics(r.Context(), acct, name, addr, choice, owner); err != nil {
-			log.Printf("console: create %s/%s: analytics setting: %v", acct.Sqid, name, err)
-			kind, flash = "err", newAppAnalyticsSaveFailedFlash(name)
-		}
-		// A born-HA app gets its instance manifest in the same request, so
-		// it is ready to deploy. A refusal leaves the app created, its row
-		// born HA and no manifest yet (the enable door writes it later), and
-		// the app page says why; it outranks the analytics notice, since
-		// the page shows one flash.
-		if rq.haPool != "" {
-			if ref := s.enableHAManifest(r.Context(), acct, name, addr); ref != nil {
-				log.Printf("console: create %s/%s: enable high availability: %d %s", acct.Sqid, name, ref.Status, ref.Msg)
-				kind, flash = "err", sentenceCase(ref.Msg)
-			}
-		}
-		s.setFlash(w, kind, flash)
-		http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
-	}
-}
 
 // tagSuffix names what a stable promotion's tag ended up as, or why it
 // carries none (release versioning spec, 2026-08-08) — shared between the

@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"reflect"
 	"strings"
@@ -68,10 +69,11 @@ const (
 )
 
 type gsStep struct {
-	Key   string // connect | deploy | secrets | domain
-	State gsStepState
-	Title string
-	Body  string
+	ResumeApp, ResumeLabel string
+	Key                    string // connect | deploy | secrets | domain
+	State                  gsStepState
+	Title                  string
+	Body                   string
 	// Prompt is the text to paste to an agent; CLI is the command to run.
 	Prompt string
 	CLI    string
@@ -176,6 +178,23 @@ func (s *Server) fillGettingStarted(ctx context.Context, p *page, acct *Account,
 	}
 	if view != nil && appLive {
 		view.SecretsURL = appSettingsURL(acct.Sqid, app, "environments")
+	}
+	// A person with an unfinished local app can resume on its own
+	// Overview. A token says nothing about the terminal in front of them.
+	if view != nil && !anyLive && view.CanCreate {
+		for _, row := range filterApps(p.Apps, p.AppFilter) {
+			if row.Verdict != "notdeployed" || row.ServedFrom != "" || !row.ExpiresAt.IsZero() {
+				continue
+			}
+			for i := range view.Steps {
+				step := &view.Steps[i]
+				if step.State == gsStateOpen && (step.Key == "connect" || step.Key == "deploy") {
+					step.ResumeApp = row.App
+					step.ResumeLabel = fmt.Sprintf(journeyCopy["resume"], row.App)
+				}
+			}
+			break
+		}
 	}
 	p.GettingStarted = view
 	p.ShowGettingStarted = view == nil

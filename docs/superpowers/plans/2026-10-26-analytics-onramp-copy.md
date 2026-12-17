@@ -11,6 +11,10 @@ Luna changed 7 rows (AN-C02, C04, C06, C15, C21, C22, C40), flagged none, and
 left 21 alone. A round with nothing flagged ends the review (AGENTS.md,
 stopping rule 1). The text below is Luna's, verbatim.
 
+The create-app journey (2026-12-17) moved AN-C10, C11 and C16 into
+`journeycopy.go`, shortened C10, and replaced C12 to C15 with one link to
+Account settings. The owner approved that design and Luna reviewed its copy.
+
 AN-C42 was added after round 1 and reviewed alone
 (LUNA-COPY-BRIEF-ANALYTICS-ONRAMP-C42.md, answer appended to the review
 file): Luna added one sentence, flagged nothing.
@@ -60,13 +64,13 @@ What the strings are for:
 | AN-C04 | templates/app_analytics.html (analytics off, what a member sees instead of the button) | (new) | An account owner can turn on analytics. | gate | approved |
 | AN-C05 | templates/app_analytics.html (analytics off, the pointer to Settings; was NAV-C44) | Turn it on for this app in `<a>`Settings, under Errors and analytics`</a>`, or for the whole account in the account's `<a>`Settings`</a>`. | (removed) | TestAnalyticsTabOffStateOwner | removed |
 | AN-C06 | analyticsview.go (flash on the Analytics tab after Turn on analytics) | (new) | Analytics is on for this app. Page views appear here as they are counted. | gate | approved |
-| AN-C10 | templates/app_new.html (checkbox label) | (new) | Count page views and visitors with analytics | gate | approved |
-| AN-C11 | templates/app_new.html (under the checkbox) | (new) | No JavaScript, no cookie, no stored IP. | gate | approved |
-| AN-C12 | templates/app_new.html (under the checkbox, the account's default is on) | (new) | This account's default is on. | gate | approved |
-| AN-C13 | templates/app_new.html (under the checkbox, the account's default is off) | (new) | This account's default is off. | gate | approved |
-| AN-C14 | templates/app_new.html (owner's button under the checkbox) | (new) | Make this the account default | gate | approved |
-| AN-C15 | templates/app_new.html (owner's note beside the button) | (new) | The account default also applies to every existing app without its own setting. | gate | approved |
-| AN-C16 | templates/app_new.html (member's note; the checkbox is shown but cannot be changed) | (new) | Only an owner can change this. | gate | approved |
+| AN-C10 | journeycopy.go (checkbox label) | Count page views and visitors with analytics | Count page views and visitors | gate | approved |
+| AN-C11 | journeycopy.go (under the checkbox) | (new) | No JavaScript, no cookie, no stored IP. | gate | approved |
+| AN-C12 | templates/app_new.html (under the checkbox, the account's default is on) | This account's default is on. | (removed) | TestNewAppFormAnalyticsFollowsAccount | removed |
+| AN-C13 | templates/app_new.html (under the checkbox, the account's default is off) | This account's default is off. | (removed) | TestNewAppFormAnalyticsFollowsAccount | removed |
+| AN-C14 | templates/app_new.html (owner's button under the checkbox) | Make this the account default | (removed) | TestNewAppFormAnalyticsFollowsAccount | removed |
+| AN-C15 | templates/app_new.html (owner's note beside the button) | The account default also applies to every existing app without its own setting. | (removed) | TestNewAppFormAnalyticsFollowsAccount | removed |
+| AN-C16 | journeycopy.go (member's note; the checkbox is shown but cannot be changed) | (new) | Only an owner can change this. | gate | approved |
 | AN-C17 | analyticsonramp.go (flash: a member's form chose differently from the account default) | (new) | Only an owner can change analytics for a new app. Nothing was created. | gate | approved |
 | AN-C18 | analyticsonramp.go (flash: the app was created but its analytics setting failed to save) | (new) | Created app `<app>`, but its analytics setting could not be saved. Set it in Settings, under Errors and analytics. | TestNewAppAnalyticsWriteFailureSaysSo | approved |
 | AN-C19 | analyticsview.go (flash on the create form after Make this the account default, on) | (new) | Analytics is now on for every app in this account without its own setting. | gate | approved |

@@ -114,11 +114,9 @@
 </div>
 {{else if gt .VersionsPageNum 1}}
 <p>No versions on this page.</p>
-{{else}}
-<p>Nothing shipped yet. Ship your first release from your repo:</p>
-<pre><code>carlos ship --app {{.Detail.App}} --version $(git rev-parse --short HEAD) --target linux-arm64 &lt;binary&gt;
-carlos ship --app {{.Detail.App}} --kind static --version v1 &lt;site-dir&gt;</code></pre>
-<p class="small">Releases appear here once shipped, and get promoted to channels from this page.</p>
+{{else if .ReleasesListed}}
+<p>{{.JourneyCopy.shipped}} {{if not .LinkedApp}}<a href="{{.Nav}}/apps/{{.AppName}}?guide=1#deploy">{{.JourneyCopy.first}}</a>{{end}}</p>
+{{else if not .FlashErr}}<p>{{.JourneyCopy.unavailable}}</p>
 {{end}}
 {{if or .VersionsOlderLink (gt .VersionsPageNum 1)}}<p class="small">
 {{if gt .VersionsPageNum 1}}<a href="{{.Nav}}/apps/{{.AppName}}/releases{{if gt .VersionsNewerPage 1}}?page={{.VersionsNewerPage}}{{end}}#versions" rel="prev">Newer versions</a>{{end}}

@@ -1,24 +1,60 @@
 {{define "app_new"}}{{template "top" .}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-<div class="pagehead">
-  <p class="eyebrow">Account · {{.Account.Name}}</p>
-  <h1>Create an app</h1>
-  <p class="lede">Claim a name here; ship a release to it from your terminal.</p>
-</div>
-<form class="signin" method="post" action="{{.Base}}/apps/new">
-  <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label class="visually-hidden" for="app-name">App name</label>
-  <input id="app-name" type="text" name="name" placeholder="my-app" autofocus
-    required pattern="[A-Za-z][A-Za-z0-9-]{0,31}" maxlength="32">{{with .RegionPicker}}
-  <label for="app-region">{{$.RegionCopy.PickerLabel}}</label>
-  <select id="app-region" name="region">
-    <option value="@auto" selected>{{.Auto}}</option>
-    {{range .Options}}<option value="{{.Value}}"{{if and .HA $.NewAppHA}} data-ha{{end}}>{{.Label}}</option>{{end}}
-  </select>
-  <input type="hidden" name="tz" value="">
-  <p class="small">{{$.RegionCopy.PickerHelp}}</p>
-  {{if .Attribution}}<p class="small"><a href="{{.AttributionURL}}">{{.AttributionText}}</a></p>{{end}}
+{{$c := .JourneyCopy}}{{$v := .Create}}
+{{if $v.Cap}}
+<section class="scene" data-stage="set">
+  <div class="sky">
+    <div class="sky-text"><h1 class="sky-title">{{$v.Heading}}</h1><p class="lede">{{$v.Usage}}</p></div>
+    {{template "journey_sun"}}
+  </div>
+  <div class="ground go">
+    {{if $v.Action}}<a class="btn" href="{{.Nav}}/billing">{{$v.Action}}</a>{{else}}<p>{{$v.Help}}</p>{{end}}
+    <a class="quiet" href="{{.Nav}}/">{{$c.back}}</a>
+  </div>
+</section>
+{{else}}
+<section class="scene" data-stage="name">
+  <div class="sky">
+    <div class="sky-text"><h1 class="sky-title">{{$c.start}}</h1><p class="lede">{{if $v.Suffix}}{{$c.address}}{{else}}{{$c.nameOnly}}{{end}}</p></div>
+    {{template "journey_sun"}}
+  </div>
+  <form class="begin ground" method="post" action="{{.Base}}/apps/new">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    {{if $v.Repeat}}<input type="hidden" name="repeat" value="1">{{end}}
+    {{if and $v.Error (ne $v.Field "name")}}<p class="banner error" id="create-error" role="alert">{{$v.Error}}</p>{{end}}
+    <label class="field-label" for="app-name">{{$c.name}}</label>
+    <div class="address"><input id="app-name" type="text" name="name" value="{{$v.Name}}" placeholder="{{$c.example}}"
+      autocapitalize="none" spellcheck="false" autocomplete="off" required maxlength="32" pattern="[A-Za-z][A-Za-z0-9\-]{0,31}"
+      title="{{$c.invalid}}" aria-describedby="name-error{{if $v.Suffix}} app-suffix{{end}}"{{if eq $v.Field "name"}} aria-invalid="true"{{end}}{{if or (not $v.Error) (eq $v.Field "name")}} autofocus{{end}}>{{if $v.Suffix}}<span class="rest" id="app-suffix">{{$v.Suffix}}</span>{{end}}</div>
+    <p class="error" id="name-error" aria-live="polite"{{if ne $v.Field "name"}} hidden{{end}}>{{if eq $v.Field "name"}}{{$v.Error}}{{end}}</p>
+    <script>
+    (function () {
+      var input = document.getElementById("app-name"), error = document.getElementById("name-error");
+      input.addEventListener("invalid", function () {
+        error.textContent = input.validity.valueMissing ? {{$c.empty}} : input.title;
+        error.hidden = false;
+        input.setAttribute("aria-invalid", "true");
+      });
+      input.addEventListener("input", function () {
+        input.removeAttribute("aria-invalid");
+        error.textContent = "";
+        error.hidden = true;
+      });
+    })();
+    </script>
+    {{if or .RegionPicker .NewAppAnalytics .NewAppHA}}
+    <div class="choices">
+    {{with .RegionPicker}}
+      <div class="choice">
+        <label for="app-region">{{$c.region}}</label>
+        <span class="pick"><select id="app-region" name="region"{{if eq $v.Field "region"}} aria-invalid="true" aria-describedby="create-error" autofocus{{end}}>
+          <option value="@auto"{{if eq $v.Region "@auto"}} selected{{end}}>{{.Auto}}</option>
+          {{range .Options}}<option value="{{.Value}}"{{if and .HA $.NewAppHA}} data-ha{{end}}{{if eq $v.Region .Value}} selected{{end}}>{{.Label}}</option>{{end}}
+        </select>{{icon "chevron-down"}}</span>
+        <input type="hidden" name="tz" value="">
+        {{if .Attribution}}<p class="small"><a href="{{.AttributionURL}}">{{.AttributionText}}</a></p>{{end}}
+      </div>
   <script>
   // Enhancement only: with JS off the server's IP-or-home guess stands.
   // Fills the tz hint and relabels ONLY the @auto option; its value stays
@@ -38,59 +74,44 @@
       })
       .catch(function () {});
   })();
-  </script>{{end}}
-  {{- /* High availability (G6): server-rendered enabled. With the picker,
-       a small script disables it while the picked region has no data-ha
-       and enables it on change; with JS off it stays enabled and the
-       server's refusal answers. With no picker, the hidden ha_region names
-       the home, the one region this create can land in; the server reads
-       it only with ha set, so an unticked form posts what it always did. */}}
-  {{- if .NewAppHA}}
-  {{- with .NewAppHAHomeRegion}}
-  <input type="hidden" name="ha_region" value="{{.}}">
-  {{- end}}
-  <label><input type="checkbox" name="ha" value="1">
-    {{.HAPoolCopy.Label}}</label>
-  <p class="small">{{.HAPoolCopy.Explainer}}
-    <a href="{{.HAPoolCopy.DocsURL}}">{{.HAPoolCopy.DocsLink}}</a></p>
-  {{- if .RegionPicker}}
+  </script>
+    {{end}}
+    {{with .NewAppAnalytics}}
+      <div class="choice">
+        <span class="choice-label">{{$c.analytics}}</span>
+        <label class="toggle"><input type="checkbox" name="count" value="edge" role="switch"{{if .On}} checked{{end}}{{if not $.IsOwner}} disabled{{end}}{{if eq $v.Field "count"}} aria-describedby="create-error" aria-invalid="true"{{end}}><span>{{$c.count}}</span></label>
+        {{/* The checked value must come before the hidden fallback for FormValue. */}}
+        {{if $.IsOwner}}<input type="hidden" name="count" value="off">{{end}}
+        <p class="small">{{$c.privacy}} {{if $.IsOwner}}{{$c.default}} <a href="{{$.Nav}}/settings#analytics">{{$c.settings}}</a>.{{else}}{{$c.owner}}{{end}}</p>
+      </div>
+    {{end}}
+    {{if .NewAppHA}}
+      <div class="choice ha-choice">
+        {{with .NewAppHAHomeRegion}}<input type="hidden" name="ha_region" value="{{.}}">{{end}}
+        <label class="toggle"><input type="checkbox" name="ha" value="1" role="switch"{{if $v.HA}} checked{{end}}{{if eq $v.Field "ha"}} aria-describedby="create-error" aria-invalid="true"{{end}}><span>{{.HAPoolCopy.Label}}</span></label>
+        <p class="small">{{.HAPoolCopy.Explainer}} <a href="{{.HAPoolCopy.DocsURL}}">{{.HAPoolCopy.DocsLink}}</a></p>
+      </div>
+      {{if .RegionPicker}}
   <script>
   (function () {
     var f = document.currentScript.closest("form"), sel = f.elements.region, ha = f.elements.ha;
     function sync() {
       var o = sel.options[sel.selectedIndex];
       ha.disabled = !(o && o.hasAttribute("data-ha"));
-      if (ha.disabled) ha.checked = false;
+      if (ha.disabled && !ha.defaultChecked) ha.checked = false;
     }
     sel.addEventListener("change", sync);
+    window.addEventListener("pageshow", sync);
     sync();
   })();
   </script>
-  {{- end}}
-  {{- end}}
-  {{- /* The checkbox comes before the hidden "off": a ticked box posts
-       count=edge first, and FormValue reads the first value. A member's box
-       is disabled and posts nothing, so the app follows the account. */}}
-  {{- with .NewAppAnalytics}}
-  <label><input type="checkbox" name="count" value="edge"{{if .On}} checked{{end}}{{if not $.IsOwner}} disabled{{end}}>
-    Count page views and visitors with analytics</label>
-  {{- if $.IsOwner}}
-  <input type="hidden" name="count" value="off">
-  {{- end}}
-  <p class="small">No JavaScript, no cookie, no stored IP.
-    {{if .On}}This account's default is on.{{else}}This account's default is off.{{end}}
-    {{- if not $.IsOwner}} Only an owner can change this.{{end}}</p>
-  {{- end}}
-  <button type="submit">Create app</button>
-  {{- /* After Create app on purpose: Enter in the name field presses the
-       form's first submit button, and that must create the app, never
-       change the account default. This one posts the same form to the
-       account's analytics door, which comes back here (back=new-app). */}}
-  {{- if and .NewAppAnalytics .IsOwner}}
-  <input type="hidden" name="back" value="new-app">
-  <button type="submit" class="btn-sm" formaction="{{.Base}}/analytics/setting" formnovalidate>Make this the account default</button>
-  <p class="small">The account default also applies to every existing app without its own setting.</p>
-  {{- end}}
-</form>
-<p class="small">Names are lowercase letters, digits, and dashes, starting with a letter — unique within this account, not across the platform.</p>
+      {{end}}
+    {{end}}
+    </div>
+    {{end}}
+    {{if $v.Fleet}}<p class="small">{{$c.fleet}} <a href="https://carlosframework.com/docs/rootfs">{{$c.rootGuide}}</a>.</p>{{end}}
+    <div class="go"><button type="submit" data-busy>{{$c.submit}}</button>{{if not $v.Repeat}}<p class="small">{{$c.next}}</p>{{end}}</div>
+  </form>
+</section>
+{{end}}
 {{template "bottom" .}}{{end}}

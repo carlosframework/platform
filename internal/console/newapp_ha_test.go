@@ -64,25 +64,17 @@ func postNewApp(t *testing.T, w *haRegionWorld, c *http.Client, csrf string, for
 	return status, loc
 }
 
-// browserRefused runs a browser create of name through w.refused (nothing
-// written, no row), then wants a 303 back to the form whose flash is msg.
+// browserRefused checks both the inline response and the untouched stores.
 func browserRefused(t *testing.T, w *haRegionWorld, c *http.Client, csrf, name string, allow haAllow, form url.Values, msg string) {
 	t.Helper()
-	var loc string
 	w.refused(t, name, allow, func() (int, map[string]any) {
-		var status int
-		status, loc = postNewApp(t, w, c, csrf, form)
-		if status != http.StatusSeeOther {
-			t.Errorf("%s: refused create = %d, want 303", name, status)
+		form.Set("csrf", csrf)
+		status, loc, body := postForm(t, c, w.u("/apps/new"), form)
+		if status != http.StatusUnprocessableEntity || loc != "" || !has(body, msg) || !strings.Contains(body, `value="`+name+`"`) {
+			t.Errorf("%s: refused create = %d -> %q, want inline %q and retained name", name, status, loc, msg)
 		}
 		return status, nil
 	})
-	if loc != w.path("/apps/new") {
-		t.Errorf("%s: refused create went to %q, want the form", name, loc)
-	}
-	if _, _, body := get(t, c, w.u("/apps/new")); !has(body, msg) {
-		t.Errorf("%s: the form's flash is not %q", name, msg)
-	}
 }
 
 // wantCreated wants a 303 to name's app page and a live row.
@@ -211,7 +203,9 @@ func TestNewAppHANeedsRegion(t *testing.T) {
 		if region != "" {
 			form.Set("region", region)
 		}
-		browserRefused(t, w, c, csrf, "noregion", haAllow{}, form, sentenceCase(haCopyNeedsRegion))
+		// Rebuilding the picker for the inline error reads the edges
+		// and box reports once. An explicit region already read both.
+		browserRefused(t, w, c, csrf, "noregion", haAllow{Ops: []string{"list control/edges/", "listmod status/boxes/"}}, form, sentenceCase(haCopyNeedsRegion))
 	}
 	// Control: the same POST naming us.
 	status, loc := postNewApp(t, w, c, csrf, url.Values{"name": {"noregion"}, "region": {"us"}, "ha": {"1"}})
@@ -251,8 +245,8 @@ func TestNewAppHACreatesAndEnables(t *testing.T) {
 		status, loc := postNewApp(t, w, c, csrf, url.Values{"name": {"shop"}, "region": {"us"}, "ha": {"1"}})
 		wantCreated(t, w, "ha in us", "shop", status, loc)
 		wantHAApp(t, w, "shop", "us")
-		if _, _, body := get(t, c, w.u("/apps/shop")); !has(body, "Created app shop") {
-			t.Errorf("no success flash on the app page")
+		if _, _, body := get(t, c, w.u("/apps/shop")); !has(body, journeyCopy["unsigned"]) || has(body, "Created app shop") {
+			t.Errorf("want the unsigned console notice without a success flash")
 		}
 	})
 

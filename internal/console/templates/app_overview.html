@@ -20,7 +20,17 @@
 {{if .HasClaimedSource}}<section class="card"><p><a class="btn btn-secondary" href="/a/{{.Account.Sqid}}/apps/{{.AppName}}/source">Download source</a></p><p>Download the source saved when you kept this app. Later deployments do not update it.</p></section>{{end}}
 
 {{template "accountreviewbanner" .}}
-{{with .Overview}}
+{{with .Journey.Candidate}}<p class="banner">{{.}} <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">{{$.JourneyCopy.review}}</a></p>{{end}}
+{{$live := eq .Journey.Stage "live"}}
+{{if $live}}
+<section class="tiles stat-tiles" aria-label="Vital statistics">
+  {{template "overview_running" .}}
+  {{template "overview_region_releases" .}}
+</section>
+{{end}}
+{{template "deploy_guide" .}}
+{{if not .Journey.Compact}}
+{{if or (not $live) .Overview.Deployment.HasReportable}}{{with .Overview}}
 <section class="pagehead" aria-label="App status">
   <p><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></p>
   <h2>{{$.StatusCopy.ObservedLabel}}</h2>
@@ -36,25 +46,12 @@
   {{if .Deployment.UnknownCount}}<p>{{$.StatusCopy.Partial}}</p>{{end}}
   {{end}}
 </section>
-{{end}}
+{{end}}{{end}}
 {{template "overviewtraffic" .}}
 {{template "flow" .}}
 {{with .Overview}}
-<section class="tiles stat-tiles" aria-label="Vital statistics">
-  {{/* "Running" answers health, not headcount: the count this tile used to
-       show was byte-for-byte the Web addresses count beside it, under a name
-       ("Machines") that also implied one computer per row when several rows
-       routinely share a box. */}}
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>Running</h2>
-    <p class="tile-value">{{if eq .InstanceTotal 0}}—{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}Served{{else if .MetricsUnavailable}}?{{else if eq .InstanceCounted 0}}?{{else}}{{.InstanceReporting}} of {{.InstanceCounted}}{{end}}</p>
-    <p class="tile-detail">{{if eq .InstanceTotal 0}}nothing running yet{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}static — the platform serves it, nothing to run{{else if or .MetricsUnavailable (and (eq .InstanceCounted 0) .InstanceUnknown)}}no data right now{{else if eq .InstanceCounted 0}}no readings for {{.InstanceNoReadings}} copies — stamp their units to see health{{else}}copies reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{if .InstanceNoReadings}} · {{.InstanceNoReadings}} no readings{{end}}{{end}}</p>
-    {{/* The hub's live count of an app whose instances run more than one
-         copy: SR-4-C01 when every copy has a reading, SR-4-C54 when any
-         does not, so a copy nobody can vouch for is never counted as
-         stopped. */}}
-    {{if .CopiesDesired}}<p class="tile-detail">{{if .CopiesUnknown}}{{.CopiesUnknown}} of {{.CopiesDesired}} copies have unknown status; {{.CopiesRunning}} are known to be running{{else}}{{.CopiesRunning}} of {{.CopiesDesired}} copies running{{end}}</p>{{end}}
-  </a>
+<div class="tiles stat-tiles"{{if not $live}} role="region" aria-label="Vital statistics"{{end}}>
+  {{if not $live}}{{template "overview_running" $}}{{end}}
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
     <h2>Resources</h2>
     <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
@@ -74,17 +71,9 @@
     <p class="tile-value">{{.DomainTotal}}</p>
     <p class="tile-detail">{{if eq .DomainTotal 0}}one appears after your first deploy{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need{{if eq .DomainAttention 1}}s{{end}} attention</span>{{else if .DomainUnknown}}no data right now{{else}}DNS &amp; certs OK{{end}}</p>
   </a>
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
-    <h2>{{$.RegionCopy.PickerLabel}}</h2>
-    <p class="tile-value">{{if $.StoredRegion.Known}}{{$.StoredRegion.Text}}{{else}}—{{end}}</p>
-    <p class="tile-detail">{{range $i, $c := $.StoredElsewhere}}{{if $i}} · {{end}}{{$c.Line}}{{end}}</p>
-  </a>
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
-    <h2>{{$.DeploymentsCopy.Title}}</h2>
-    <p class="tile-value">{{.ReleaseCount}}{{if .ReleasesCapped}}+{{end}}</p>
-    <p class="tile-detail">{{if .LatestVersion}}latest <code>{{.LatestVersion}}</code>{{else}}nothing shipped yet{{end}}</p>
-  </a>
-</section>
+  {{if not $live}}{{template "overview_region_releases" $}}{{end}}
+</div>
+{{end}}
 {{end}}
 {{/* The legacy safety-delay flag: legacy-path-only, exactly as ladder.html
      skips this same block in pipeline mode. A pipelined app's bake story is
@@ -114,7 +103,7 @@
 </ul>
 <p class="small"><a href="{{.Nav}}/apps/{{.AppName}}/activity">All activity</a></p>
 {{end}}
-{{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
+{{if not .CanPromote}}<p class="small">{{.JourneyCopy.unsigned}}</p>{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}
 
@@ -131,3 +120,34 @@
   {{template "analyticsscript"}}{{end}}
 </section>
 {{end}}
+
+
+{{define "overview_running"}}{{with .Overview}}
+  {{/* "Running" answers health, not headcount: the count this tile used to
+       show was byte-for-byte the Web addresses count beside it, under a name
+       ("Machines") that also implied one computer per row when several rows
+       routinely share a box. */}}
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
+    <h2>Running</h2>
+    <p class="tile-value">{{if eq .InstanceTotal 0}}—{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}Served{{else if .MetricsUnavailable}}?{{else if eq .InstanceCounted 0}}?{{else}}{{.InstanceReporting}} of {{.InstanceCounted}}{{end}}</p>
+    <p class="tile-detail">{{if eq .InstanceTotal 0}}nothing running yet{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}{{if eq $.Journey.Stage "live"}}{{$.JourneyCopy.static}}{{else}}static — the platform serves it, nothing to run{{end}}{{else if or .MetricsUnavailable (and (eq .InstanceCounted 0) .InstanceUnknown)}}no data right now{{else if eq .InstanceCounted 0}}no readings for {{.InstanceNoReadings}} copies — stamp their units to see health{{else}}copies reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{if .InstanceNoReadings}} · {{.InstanceNoReadings}} no readings{{end}}{{end}}</p>
+    {{/* The hub's live count of an app whose instances run more than one
+         copy: SR-4-C01 when every copy has a reading, SR-4-C54 when any
+         does not, so a copy nobody can vouch for is never counted as
+         stopped. */}}
+    {{if .CopiesDesired}}<p class="tile-detail">{{if .CopiesUnknown}}{{.CopiesUnknown}} of {{.CopiesDesired}} copies have unknown status; {{.CopiesRunning}} are known to be running{{else}}{{.CopiesRunning}} of {{.CopiesDesired}} copies running{{end}}</p>{{end}}
+  </a>
+{{end}}{{end}}
+
+{{define "overview_region_releases"}}{{with .Overview}}
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
+    <h2>{{$.RegionCopy.PickerLabel}}</h2>
+    <p class="tile-value">{{if $.StoredRegion.Known}}{{$.StoredRegion.Text}}{{else}}—{{end}}</p>
+    <p class="tile-detail">{{range $i, $c := $.StoredElsewhere}}{{if $i}} · {{end}}{{$c.Line}}{{end}}</p>
+  </a>
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
+    <h2>{{$.DeploymentsCopy.Title}}</h2>
+    <p class="tile-value">{{.ReleaseCount}}{{if .ReleasesCapped}}+{{end}}</p>
+    <p class="tile-detail">{{if .LatestVersion}}latest <code>{{.LatestVersion}}</code>{{else}}nothing shipped yet{{end}}</p>
+  </a>
+{{end}}{{end}}

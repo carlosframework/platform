@@ -17,31 +17,10 @@ import (
 
 func has(body, plain string) bool { return strings.Contains(body, html.EscapeString(plain)) }
 
-// newAppFormGolden is the base tree's own rendering of the create-app form
-// (the branch base, switch off), with the session's CSRF value blanked, plus
-// the analytics on-ramp's checkbox block as an owner sees it on an account
-// whose default is off (analyticsonramp.go): the picker's absence is what
-// this pins, and the analytics block sits where the picker would.
-const newAppFormGolden = `<form class="signin" method="post" action="/a/bab/apps/new">
-  <input type="hidden" name="csrf" value="CSRF">
-  <label class="visually-hidden" for="app-name">App name</label>
-  <input id="app-name" type="text" name="name" placeholder="my-app" autofocus
-    required pattern="[A-Za-z][A-Za-z0-9-]{0,31}" maxlength="32">
-  <label><input type="checkbox" name="count" value="edge">
-    Count page views and visitors with analytics</label>
-  <input type="hidden" name="count" value="off">
-  <p class="small">No JavaScript, no cookie, no stored IP.
-    This account's default is off.</p>
-  <button type="submit">Create app</button>
-  <input type="hidden" name="back" value="new-app">
-  <button type="submit" class="btn-sm" formaction="/a/bab/analytics/setting" formnovalidate>Make this the account default</button>
-  <p class="small">The account default also applies to every existing app without its own setting.</p>
-</form>`
-
 // newAppForm is the rendered <form>…</form>, CSRF value blanked.
 func newAppForm(t *testing.T, body string) string {
 	t.Helper()
-	i := strings.Index(body, `<form class="signin"`)
+	i := strings.Index(body, `<form class="begin ground"`)
 	if i < 0 {
 		t.Fatalf("no create-app form in %s", body)
 	}
@@ -49,18 +28,19 @@ func newAppForm(t *testing.T, body string) string {
 	return regexp.MustCompile(`name="csrf" value="[^"]*"`).ReplaceAllString(body[i:j], `name="csrf" value="CSRF"`)
 }
 
-// codex plan-R4 3, spec §10 and §16: whenever there is no picker, the form
-// is today's form byte for byte: with the switch off, and with the switch
-// on but only one eligible region.
+// The same form without a guess, credit or picker in either case.
 func TestNewAppPageWithoutPickerIsUnchanged(t *testing.T) {
 	off := newConsoleFixture(t)
 	one, _ := regionFixture(t)
 	setEdges(t, one, map[string]string{"uk-box": ukNoKey}) // the home alone is eligible
+	var baseline string
 	for name, fx := range map[string]*consoleFixture{"switch off": off, "one eligible region": one} {
 		_, _, body := get(t, signInPaul(t, fx), fx.u("/apps/new"))
-		if got := newAppForm(t, body); got != newAppFormGolden {
-			t.Errorf("%s: form =\n%q\nwant\n%q", name, got, newAppFormGolden)
+		got := newAppForm(t, body)
+		if strings.Contains(got, "app-region") || strings.Contains(got, "@auto") || strings.Contains(got, attributionURL) || (baseline != "" && baseline != got) {
+			t.Errorf("%s: unexpected form without a picker: %s", name, got)
 		}
+		baseline = got
 	}
 }
 
@@ -73,7 +53,7 @@ func TestNewAppPickerAndAutoChoice(t *testing.T) {
 			t.Fatalf("picker missing %q", want)
 		}
 	}
-	if !has(body, ukPlace) || !has(body, regionCopy.PickerLabel) || !has(body, regionCopy.PickerHelp) {
+	if !has(body, ukPlace) || !has(body, journeyCopy["region"]) {
 		t.Fatal("picker missing its copy")
 	}
 	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"auto1"}, "region": {"@auto"}, "tz": {"Europe/London"}}); status != http.StatusSeeOther {
@@ -107,12 +87,12 @@ func TestNewAppPostWithANoLongerEligibleRegion(t *testing.T) {
 		t.Fatal("precondition: uk offered")
 	}
 	setEdges(t, fx, map[string]string{"uk-box": ukNoKey})
-	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"stale"}, "region": {"uk"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
+	status, loc, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"stale"}, "region": {"uk"}})
+	if status != http.StatusUnprocessableEntity || loc != "" {
 		t.Fatalf("stale region = %d %q, want back to the form", status, loc)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/new")); !has(body, regionCopy.Unavailable) {
-		t.Fatal("no C5 flash")
+	if !has(body, regionCopy.Unavailable) {
+		t.Fatal("no C5 error")
 	}
 	if exists, _ := fx.st.HasAppIn(OpsAccountID, "stale"); exists {
 		t.Fatal("a refused region still created the app")
@@ -162,12 +142,12 @@ func TestNewAppExplicitRegionSkippedWithSwitchOff(t *testing.T) {
 func TestNewAppUnknownRegionIsRefused(t *testing.T) {
 	fx, _ := regionFixture(t)
 	c, csrf := signInAs(t, fx, "paul@keymail.dev", "code-unknown")
-	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"nowhere"}, "region": {"mars!"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
+	status, loc, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"nowhere"}, "region": {"mars!"}})
+	if status != http.StatusUnprocessableEntity || loc != "" {
 		t.Fatalf("unknown region = %d %q", status, loc)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/new")); !has(body, regionCopy.Unavailable) {
-		t.Fatal("no C5 flash")
+	if !has(body, regionCopy.Unavailable) {
+		t.Fatal("no C5 error")
 	}
 	if exists, _ := fx.st.HasAppIn(OpsAccountID, "nowhere"); exists {
 		t.Fatal("an unknown region still created the app")

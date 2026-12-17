@@ -215,8 +215,6 @@ const (
 	onrampCheckbox      = `<input type="checkbox" name="count" value="edge"`
 	onrampHiddenOff     = `<input type="hidden" name="count" value="off">`
 	onrampMakeDefault   = "Make this the account default"
-	onrampDefaultOn     = "This account's default is on."
-	onrampDefaultOff    = "This account's default is off."
 	onrampOnlyOwnerNote = "Only an owner can change this."
 )
 
@@ -239,25 +237,17 @@ func TestNewAppFormAnalyticsFollowsAccount(t *testing.T) {
 	if tag := checkbox(body); strings.Contains(tag, "checked") || strings.Contains(tag, "disabled") {
 		t.Errorf("default off: owner's checkbox = %s, want unticked and enabled", tag)
 	}
-	for _, want := range []string{onrampDefaultOff, onrampHiddenOff, onrampMakeDefault,
-		`formaction="/a/` + fx.sqid + `/analytics/setting"`, `name="back" value="new-app"`,
-		"The account default also applies to every existing app without its own setting."} {
-		if !strings.Contains(body, want) {
-			t.Errorf("owner's create form missing %q", want)
-		}
-	}
-	// Enter in the name field presses the first submit button: Create app.
-	if strings.Index(body, ">Create app</button>") > strings.Index(body, onrampMakeDefault) {
-		t.Error("Make this the account default comes before Create app, so Enter would press it")
+	form := newAppForm(t, body)
+	pageHas(t, "owner form", form, onrampHiddenOff, "/settings#analytics", ">Create app</button>")
+	pageLacks(t, "owner form", form, onrampMakeDefault, "formaction=", `name="back"`)
+	if strings.Index(form, onrampCheckbox) > strings.Index(form, onrampHiddenOff) || strings.Count(form, `type="submit"`) != 1 {
+		t.Error("checked value must come first and Enter must only create the app")
 	}
 
 	setAccountAnalytics(t, fx, telemetry.CountEdge)
 	_, _, body = get(t, c, fx.u("/apps/new"))
 	if tag := checkbox(body); !strings.Contains(tag, "checked") {
 		t.Errorf("default on: owner's checkbox = %s, want ticked", tag)
-	}
-	if !strings.Contains(body, onrampDefaultOn) {
-		t.Errorf("default on: form missing %q", onrampDefaultOn)
 	}
 
 	// A member sees the account's choice and cannot change it.
@@ -271,7 +261,7 @@ func TestNewAppFormAnalyticsFollowsAccount(t *testing.T) {
 	if !strings.Contains(body, onrampOnlyOwnerNote) {
 		t.Errorf("member's form missing %q", onrampOnlyOwnerNote)
 	}
-	for _, gone := range []string{onrampHiddenOff, onrampMakeDefault, "formaction="} {
+	for _, gone := range []string{onrampHiddenOff, onrampMakeDefault, "formaction=", "/settings#analytics"} {
 		if strings.Contains(body, gone) {
 			t.Errorf("member's form shows %q", gone)
 		}
@@ -343,14 +333,14 @@ func TestNewAppAnalyticsChoice(t *testing.T) {
 			t.Errorf("member create %s wrote an app setting", tc.name)
 		}
 	}
-	st, loc := create(m, mcsrf, "member-other", "off")
-	if st != http.StatusSeeOther || loc != fx.path("/apps/new") {
-		t.Fatalf("member create with a different choice = %d -> %q, want 303 back to the form", st, loc)
+	st, loc, body := postForm(t, m, fx.u("/apps/new"), url.Values{"csrf": {mcsrf}, "name": {"member-other"}, "count": {"off"}})
+	if st != http.StatusUnprocessableEntity || loc != "" {
+		t.Fatalf("member create with a different choice = %d -> %q, want inline refusal", st, loc)
 	}
 	if created("member-other") {
 		t.Fatal("a member's different analytics choice still created the app")
 	}
-	if _, _, body := get(t, m, fx.ts.URL+loc); !strings.Contains(body, newAppAnalyticsNotOwnerFlash) {
+	if !strings.Contains(body, newAppAnalyticsNotOwnerFlash) {
 		t.Errorf("the form does not show %q", newAppAnalyticsNotOwnerFlash)
 	}
 }

@@ -33,12 +33,12 @@ func TestPermanentClaimsRefuseTheTmpNamespace(t *testing.T) {
 
 	// The browser door.
 	c, csrf := signInAs(t, fx, "paul@keymail.dev", "code-tmp-form")
-	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"tmp-docs"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
-		t.Fatalf("browser create tmp-docs = %d -> %q, want 303 back to the form", status, loc)
+	status, loc, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"tmp-docs"}})
+	if status != http.StatusUnprocessableEntity || loc != "" {
+		t.Fatalf("browser create tmp-docs = %d -> %q, want inline refusal", status, loc)
 	}
-	if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "tmp-") {
-		t.Fatal("browser create tmp-docs: the flash does not name the tmp- reservation")
+	if !strings.Contains(body, journeyCopy["temporary"]) {
+		t.Fatal("browser create tmp-docs: the error does not name the tmp- reservation")
 	}
 	if accts, _ := fx.st.AppAccounts("tmp-docs"); len(accts) != 0 {
 		t.Fatalf("a permanent door created tmp-docs in %v", accts)

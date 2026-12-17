@@ -176,6 +176,11 @@ func TestRunningTileSettingUpIsNotAsleep(t *testing.T) {
 	if row := instanceRow(t, tb.page(t, "/apps/shop/instances"), remoteHost); !strings.Contains(row, "Setting up") {
 		t.Fatalf("Running row for an unminted remote instance = %s", row)
 	}
+	// For its first 15 minutes the Overview says only that it is on its way.
+	if ov := tb.page(t, "/apps/shop"); !strings.Contains(ov, journeyCopy["rising"]) || strings.Contains(ov, "<h2>Running</h2>") {
+		t.Fatal("a first release no box reports yet is not shown as on its way")
+	}
+	tb.fx.srv.opNow = func() time.Time { return time.Now().Add(16 * time.Minute) }
 	tile := runningTile(t, tb.page(t, "/apps/shop"))
 	if !strings.Contains(tile, `<p class="tile-value">?</p>`) || !strings.Contains(tile, "no data right now") || strings.Contains(tile, "asleep") {
 		t.Fatalf("Running tile for an instance no box reports yet:\n%s", tile)

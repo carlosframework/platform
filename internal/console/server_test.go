@@ -590,7 +590,7 @@ func TestCreateApp(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("/apps/zephyr = %d", status)
 	}
-	for _, want := range []string{"Created app zephyr", "nothing shipped yet"} {
+	for _, want := range []string{journeyCopy["ready"], journeyCopy["agent"], journeyCopy["manual"]} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
 		}
@@ -601,9 +601,7 @@ func TestCreateApp(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Nothing shipped yet",
-		"carlos ship --app zephyr --version $(git rev-parse --short HEAD) --target linux-arm64",
-		"carlos ship --app zephyr --kind static --version v1",
-		"promoted to channels from this page",
+		"/apps/zephyr?guide=1#deploy", journeyCopy["first"],
 	} {
 		if !strings.Contains(rbody, want) {
 			t.Fatalf("/apps/zephyr/releases missing %q in:\n%s", want, rbody)
@@ -632,11 +630,12 @@ func TestCreateApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"zephyr", "kass", "cligranted"} {
-		if status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}}); status != http.StatusSeeOther || loc != fx.path("/apps/new") {
-			t.Fatalf("claim %s = %d -> %q, want 303 -> the create form", name, status, loc)
+		status, loc, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {name}})
+		if status != http.StatusUnprocessableEntity || loc != "" {
+			t.Fatalf("claim %s = %d -> %q, want inline refusal", name, status, loc)
 		}
-		if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "That name is taken.") {
-			t.Fatalf("claim %s: no taken flash", name)
+		if !strings.Contains(body, "is taken in this account") {
+			t.Fatalf("claim %s: no taken error", name)
 		}
 	}
 
@@ -648,11 +647,8 @@ func TestCreateApp(t *testing.T) {
 	}
 
 	// Invalid names refused; CSRF enforced.
-	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"Bad Name!"}}); status != http.StatusSeeOther {
-		t.Fatalf("invalid name = %d, want redirect with flash", status)
-	}
-	if _, _, body := get(t, c, fx.u("/apps/new")); !strings.Contains(body, "Invalid app name") {
-		t.Fatal("no invalid-name flash")
+	if status, _, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"Bad Name!"}}); status != http.StatusUnprocessableEntity || !strings.Contains(body, journeyCopy["invalid"]) {
+		t.Fatalf("invalid name = %d, want inline error", status)
 	}
 	if status, _, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {"wrong"}, "name": {"fine-name"}}); status != http.StatusForbidden {
 		t.Fatalf("bad csrf claim = %d, want 403", status)
@@ -848,7 +844,7 @@ func TestCreateAppPage(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Create an app", `action="` + fx.path("/apps/new") + `"`,
-		"lowercase letters, digits, and dashes",
+		journeyCopy["invalid"],
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("create-app page missing %q", want)
@@ -856,7 +852,7 @@ func TestCreateAppPage(t *testing.T) {
 	}
 	// The account home now links here instead of embedding the form.
 	_, _, home := get(t, c, fx.u("/"))
-	if !strings.Contains(home, `/apps/new"`) {
+	if !strings.Contains(home, `/apps/new?repeat=1"`) {
 		t.Fatal("account home does not link to /apps/new")
 	}
 	if strings.Contains(home, `action="`+fx.path("/apps/new")+`"`) {
@@ -970,9 +966,9 @@ func TestAppNamedNewIsRefused(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
-	status, loc, _ := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"new"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/new") {
-		t.Fatalf("claiming 'new' = %d -> %q, want 303 back to the form", status, loc)
+	status, loc, body := postForm(t, c, fx.u("/apps/new"), url.Values{"csrf": {csrf}, "name": {"new"}})
+	if status != http.StatusUnprocessableEntity || loc != "" || !strings.Contains(body, journeyCopy["reserved"]) {
+		t.Fatalf("claiming 'new' = %d -> %q, want inline refusal", status, loc)
 	}
 	if apps, _ := fx.st.AppsIn(OpsAccountID); slices.Contains(apps, "new") {
 		t.Fatal("reserved name 'new' was claimed")
@@ -1547,7 +1543,7 @@ func TestPromotionsDisabledWithoutKey(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "Deploys are unavailable on this console — it has no signing key.") {
+	if !strings.Contains(body, journeyCopy["unsigned"]) {
 		t.Fatal("keyless console is missing the disabled note")
 	}
 	// The Domains section is a read — keyless (read-only) mode still renders it.

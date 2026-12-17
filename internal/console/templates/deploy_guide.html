@@ -1,0 +1,78 @@
+{{define "journey_sun"}}
+<div class="sunbox" aria-hidden="true">
+  <svg class="sun" viewBox="0 0 400 400" aria-hidden="true">
+    <circle class="s4" cx="200" cy="200" r="198"/>
+    <circle class="s3" cx="200" cy="200" r="160"/>
+    <circle class="s2" cx="200" cy="200" r="124"/>
+    <circle class="s1" cx="200" cy="200" r="90"/>
+  </svg>
+</div>
+{{end}}
+
+{{define "journey_header"}}{{with .Journey}}
+<section class="scene" data-stage="{{.Stage}}">
+  <div class="sky">
+    <div class="sky-text"><p class="sky-title">{{.Title}}</p>
+      <p class="lede">{{.Line}} {{if eq .Stage "rising"}}<a href="{{$.Nav}}/apps/{{$.AppName}}">{{$.JourneyCopy.again}}</a>{{end}}</p>
+    </div>
+    {{template "journey_sun"}}
+  </div>
+  <div class="ground">
+    <h1 class="address">{{if .URL}}<a href="{{.URL}}">{{template "journey_address" .}}</a>{{else}}{{template "journey_address" .}}{{end}}</h1>
+    {{if .URL}}{{with $.AppPermanentURL}}<p class="small">{{$.SqidURLLabel}}: <a href="https://{{.}}">{{.}}</a></p>{{end}}{{end}}
+  </div>
+</section>
+{{end}}{{end}}
+{{define "journey_address"}}<span class="name">{{.Name}}</span>{{with .Suffix}}<span class="rest">{{.}}</span>{{end}}{{end}}
+
+{{define "deploy_guide"}}{{$c := .JourneyCopy}}{{$j := .Journey}}
+{{if not $j.First}}<details class="more" id="deploy"{{if $j.Open}} open{{end}}>
+  <summary><span>{{$c.how}}</span>{{icon "chevron-down"}}</summary>
+{{end}}
+{{if $j.Unavailable}}<p>{{$j.Unavailable}}</p>{{else}}
+<div class="guide" {{if $j.First}}id="deploy"{{end}}>
+  <fieldset class="routes"><legend class="visually-hidden">{{$c.choice}}</legend>
+    <label class="route-card"><input id="agent" type="radio" name="route"{{if not $j.Manual}} checked{{end}}><span class="route-name">{{$c.agent}}</span><span class="small">{{$c.agentHint}}</span></label>
+    <label class="route-card"><input id="manual" type="radio" name="route"{{if $j.Manual}} checked{{end}}><span class="route-name">{{$c.manual}}</span><span class="small">{{$c.manualHint}}</span></label>
+  </fieldset>
+  <section class="agent" aria-label="{{$c.agent}}">
+    <div class="sheet">
+      <div class="sheet-head"><h2>{{$c.paste}}</h2><button type="button" data-copy-target="prompt" data-copy="{{$c.copyPrompt}}" data-copied="{{$c.copied}}" aria-live="polite" hidden>{{$c.copyPrompt}}</button></div>
+      <div class="prompt" id="prompt"><p>{{printf $c.project .AppName .Account.Name .Brand}} <code>{{$c.skills}}</code>.</p>
+
+<p>{{$c.signedOut}} <code>{{$j.Login}} --no-wait</code>. {{$c.wait}} <code>{{$j.Login}} --wait</code>.</p>
+
+<p>{{$c.build}} <code>{{$j.Deploy}}</code> {{$c.go}}</p></div>
+    </div>
+    <p class="small note">{{$c.approval}}</p>
+  </section>
+  <section class="manual" aria-label="{{$c.manual}}">
+    <ol class="steps">
+      <li><h2>{{$c.install}}</h2>{{template "guide_command" (.GuideCommand "install" $c.brew)}}
+        <p class="small">{{$c.other}} <a href="https://github.com/carlosframework/releases/releases">{{$c.download}}</a> {{$c.path}}</p></li>
+      <li><h2>{{$c.signIn}}</h2>{{template "guide_command" (.GuideCommand "login" $j.Login)}}
+        <p class="small">{{$c.approve}}</p></li>
+      <li><h2>{{$c.deploy}}</h2>
+        <fieldset class="kinds"><legend class="visually-hidden">{{$c.kind}}</legend>
+          {{if or $j.Static $j.HostHint}}<label><input type="radio" name="kind" id="k-static" checked><span>{{$c.static}}</span></label>{{end}}
+          {{if or $j.Binary $j.HostHint}}<label><input type="radio" name="kind" id="k-binary"{{if and (not $j.Static) (not $j.HostHint)}} checked{{end}}><span>{{$c.binary}}</span></label>{{end}}
+          <label><input type="radio" name="kind" id="k-rootfs"><span>{{$c.rootfs}}</span></label>
+        </fieldset>
+        {{if $j.HostHint}}
+        <div class="kind k-static k-binary"><p class="small">{{$j.HostHint}}{{if $j.ChooseHost}} <code>--host</code>.{{end}} <a href="{{.Nav}}/apps/{{.AppName}}/instances">{{$c.runningLink}}</a></p></div>
+        {{else}}
+        {{if $j.Static}}<div class="kind k-static">{{template "guide_command" (.GuideCommand "static" $j.Static)}}<p class="small">{{$c.folder}} <code>./public</code>.</p></div>{{end}}
+        {{if $j.Binary}}<div class="kind k-binary">{{template "guide_command" (.GuideCommand "binary" $j.Binary)}}<p class="small">{{$c.artifact}} <code>./app-linux-arm64</code>.</p></div>{{end}}
+        {{if not $j.First}}<p class="small kind k-static k-binary">{{$c.later}} <code>--version</code>.</p>{{end}}
+        {{end}}
+        <div class="kind k-rootfs"><p class="small">{{$c.placement}} <a href="https://carlosframework.com/docs/rootfs">{{$c.rootGuide}}</a>.</p></div>
+      </li>
+    </ol>
+  </section>
+</div>
+{{template "copy_buttons" "deploy"}}
+{{end}}
+{{if not $j.First}}</details>{{end}}
+{{end}}
+
+{{define "guide_command"}}<div class="cmd"><pre><code id="guide-{{.ID}}">{{.Text}}</code></pre><button type="button" class="btn-sm btn-secondary" data-copy-target="guide-{{.ID}}" data-copy="{{.Copy}}" data-copied="{{.Copied}}" aria-live="polite" hidden>{{.Copy}}</button></div>{{end}}

@@ -27,7 +27,10 @@ import (
 
 // planCapError carries the CLI wording (Error) and, where a browser door can
 // meet it, the browser wording (Browser).
-type planCapError struct{ msg, browser string }
+type planCapError struct {
+	msg, browser string
+	used, limit  int // running things before the proposed change, under the same lock
+}
 
 func (e *planCapError) Error() string { return e.msg }
 
@@ -148,9 +151,10 @@ func (s *Server) checkRunningThings(ctx context.Context, acct *Account, adding f
 	if err != nil {
 		return err
 	}
+	used := placesUsed(apps)
 	adding(apps)
 	if placesUsed(apps) > l.RunningThings {
-		return &planCapError{msg: capMessage("cli.cap.running_things", l.RunningThings), browser: capMessage("browser.cap.running_things", l.RunningThings)}
+		return &planCapError{used: used, limit: l.RunningThings, msg: capMessage("cli.cap.running_things", l.RunningThings), browser: capMessage("browser.cap.running_things", l.RunningThings)}
 	}
 	return nil
 }

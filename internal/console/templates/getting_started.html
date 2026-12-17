@@ -8,17 +8,18 @@
 {{else if eq .State "skipped"}}<span class="chip chip-env">{{$c.Skipped}}</span> <span class="gs-title">{{.Title}}</span>
 {{else if eq .State "muted"}}<span class="gs-title small">{{.Title}}</span>
 {{else}}<strong class="gs-title">{{.Title}}</strong>
-<p>{{.Body}}</p>
+{{if .ResumeApp}}<p><a class="btn btn-sm btn-secondary" href="{{$.Nav}}/apps/{{.ResumeApp}}">{{.ResumeLabel}}</a></p>
+{{else}}<p>{{.Body}}</p>
 {{if .Prompt}}<div class="gs-paste"><code id="gs-prompt-{{.Key}}">{{.Prompt}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="gs-prompt-{{.Key}}" data-copy="{{$c.Copy}}" data-copied="{{$c.Copied}}" aria-live="polite" hidden>{{$c.Copy}}</button></div>{{end}}
 {{if .CLI}}<div class="gs-paste"><code id="gs-cli-{{.Key}}">{{.CLI}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="gs-cli-{{.Key}}" data-copy="{{$c.Copy}}" data-copied="{{$c.Copied}}" aria-live="polite" hidden>{{$c.Copy}}</button></div>{{end}}
 {{if or (and (eq .Key "deploy") $.GettingStarted.CanCreate) (eq .Key "secrets") (eq .Key "domain")}}<div class="gs-actions">
-{{if and (eq .Key "deploy") $.GettingStarted.CanCreate}}<a class="btn btn-sm btn-secondary" href="{{$.Nav}}/apps/new">{{$c.DeployCreate}}</a>{{end}}
+{{if and (eq .Key "deploy") $.GettingStarted.CanCreate}}<a class="btn btn-sm btn-secondary" href="{{$.Nav}}/apps/new{{if $.Apps}}?repeat=1{{end}}">{{$c.DeployCreate}}</a>{{end}}
 {{if and (eq .Key "secrets") $.GettingStarted.SecretsURL}}<a class="btn btn-sm btn-secondary" href="{{$.GettingStarted.SecretsURL}}">{{$c.SecretsLink}}</a>{{end}}
 {{if and (eq .Key "domain") $.GettingStarted.IsOwner $.GettingStarted.DomainApp}}<a class="btn btn-sm btn-secondary" href="{{$.Base}}/apps/{{$.GettingStarted.DomainApp}}/settings/domains">{{$c.DomainLink}}</a>{{end}}
 {{if or (eq .Key "secrets") (eq .Key "domain")}}<form method="post" action="{{$.Base}}/getting-started/done"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="step" value="{{.Key}}"><button class="btn-sm" type="submit">{{$c.MarkDone}}</button></form>
 <form method="post" action="{{$.Base}}/getting-started/skip"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="step" value="{{.Key}}"><button class="btn-sm btn-secondary" type="submit">{{$c.Skip}}</button></form>{{end}}
 </div>{{end}}
-{{end}}</li>
+{{end}}{{end}}</li>
 {{end}}</ol>
 </section>
 <style>
@@ -45,12 +46,18 @@
 .gs-paste button { justify-self: start; }
 }
 </style>
-<script>
+{{template "copy_buttons" "getting-started"}}
+{{end}}{{end}}
+
+{{define "getting_started_show"}}{{if .ShowGettingStarted}}<form class="gs-show small" method="post" action="{{.Base}}/getting-started/show"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="linkish" type="submit">{{.GettingStartedCopy.Show}}</button></form>
+<style>.gs-show { margin: 0 0 1rem; }.gs-show button.linkish { min-height: 40px; }</style>{{end}}{{end}}
+
+{{define "copy_buttons"}}<script>
 // The card's Copy buttons: hidden until this runs, so with JavaScript off
 // the prompt is plain, selectable text and no dead button shows.
 (function () {
   "use strict";
-  var card = document.getElementById("getting-started");
+  var card = document.getElementById({{.}});
   if (!card || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") return;
   card.querySelectorAll("[data-copy-target]").forEach(function (copy) {
     var command = document.getElementById(copy.dataset.copyTarget);
@@ -66,8 +73,4 @@
     });
   });
 })();
-</script>
-{{end}}{{end}}
-
-{{define "getting_started_show"}}{{if .ShowGettingStarted}}<form class="gs-show small" method="post" action="{{.Base}}/getting-started/show"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="linkish" type="submit">{{.GettingStartedCopy.Show}}</button></form>
-<style>.gs-show { margin: 0 0 1rem; }.gs-show button.linkish { min-height: 40px; }</style>{{end}}{{end}}
+</script>{{end}}
