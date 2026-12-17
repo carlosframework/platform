@@ -353,7 +353,7 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	// Decide and reserve against the same peer state. A concurrent failure
 	// cannot turn a selected peer suspect between the rule and admission.
 	a.peers.mu.Lock()
-	pv := a.peers.snapshotForLocked(now, s.Serving)
+	pv := a.peers.snapshotForLocked(now, rt.Host, s.Serving)
 	local := a.LocalEligible(rt)
 	if resolved.View != nil && resolved.View.Generations() {
 		// #1767: a box that takes no generations lock (a fixed box, or
@@ -417,6 +417,15 @@ func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 	if res.Outcome == edge.ForwardCanceled {
 		return
+	}
+	if res.Outcome == edge.ForwardNameRefused {
+		a.noteNameRefused(host, res)
+		return
+	}
+	if res.Outcome == edge.ForwardDone && res.Ref != "" && (res.Status == 101 || res.Status >= 200 && res.Status < 400) {
+		// The box served host: any exclusion of it from host's placement
+		// is over.
+		a.peers.clearNameRefused(host, res.Ref)
 	}
 	// §25.5 "Silence": a held hop is silent by design, so silence from a
 	// box in the drain state costs no lock re-read and no placement
@@ -658,4 +667,31 @@ func (a *Service) leaseHeldRetryAfter(rt registry.Route, held *errLeaseHeld) int
 		retry = otherHolderRetryAfter
 	}
 	return retry
+}
+
+// noteNameRefused follows a box that refused host's name in the TLS
+// handshake (edge.ForwardNameRefused). The box answered, so nothing is
+// marked against it: not holders.failed, not its placement peer, and no
+// departure check. What is marked is host's alone: the box is left out of
+// host's placement for holderSuspectTTL, and a holder that refused is
+// suspect for host as an unreachable one is (holderResult), so host's
+// lock is read again before it is forwarded there.
+//
+// Only a refusal about host's entry as it stands counts
+// (holderCache.nameRefusalCurrent): one a newer answer has superseded is
+// dropped, as a superseded failure is.
+func (a *Service) noteNameRefused(host string, res edge.ForwardResult) {
+	gen, ok := a.holders.nameRefusalCurrent(host, res)
+	if !ok {
+		return
+	}
+	a.peers.noteNameRefused(host, res.Ref, a.holders.clock())
+	if res.Kind != edge.Holder {
+		return
+	}
+	self, _ := boxSelfRef(a.backend)
+	hostOnly := res
+	hostOnly.Outcome = edge.ForwardUnreachable
+	hostOnly.Gen = gen
+	a.holders.holderResult(host, self, hostOnly, func() {})
 }

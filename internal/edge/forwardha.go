@@ -104,6 +104,12 @@ const (
 	// ForwardSilent: a connected holder sent no final headers within
 	// holderHeaderSuspectAfter. The original request is still running.
 	ForwardSilent
+	// ForwardNameRefused: the named box was connected to, but the TLS
+	// handshake ended in a verdict (tlsNameRefusal): the box sent an
+	// alert, or its certificate did not verify for the name. It is noted
+	// against the host alone, never against the box or its other hosts.
+	// This box answered 503, Retry-After: 10 (answerHolderNameRefused).
+	ForwardNameRefused
 )
 
 // ForwardResult is what NoteForward is told. Ref and Gen are the decision's:
@@ -168,6 +174,37 @@ type forwardConnectError struct{ err error }
 
 func (e *forwardConnectError) Error() string { return "connect: " + e.err.Error() }
 func (e *forwardConnectError) Unwrap() error { return e.err }
+
+// forwardNameError is a TLS handshake with the holder that failed for the
+// request's name (tlsNameRefusal): the holder answered, so it is not a
+// failure to connect, and it says nothing about the holder's other names.
+type forwardNameError struct{ err error }
+
+func (e *forwardNameError) Error() string { return "tls name: " + e.err.Error() }
+func (e *forwardNameError) Unwrap() error { return e.err }
+
+// tlsNameRefusal reports whether err, from a client TLS handshake, is one
+// the far end completed with a verdict rather than one it failed to
+// answer: an alert it sent (crypto/tls reports one as a net.OpError
+// "remote error"), or a certificate it presented that does not verify
+// (for the name, or at all: expired, untrusted). Most often that is a name
+// the box holds no certificate for, but TLS does not prove it: an internal
+// error, a protocol mismatch or an empty certificate store look the same,
+// for every name. Treating them all as the request's own failure, marking
+// nothing against the box, is the policy. A timeout, a reset or an EOF
+// part-way through is not one: those are what a stopped or dying box
+// looks like.
+func tlsNameRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	var verify *tls.CertificateVerificationError
+	if errors.As(err, &verify) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "remote error"
+}
 
 // errForwardDialQueued is a request whose deadline passed while it waited
 // behind another request's dial to the holder. It never dialled, so it says
@@ -464,16 +501,29 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		if errors.Is(err, errHandoverFollow) {
 			return // consumed for a second attempt; nothing is written
 		}
-		if res.Status == 0 && (r.Context().Err() != nil || errors.Is(err, errForwardDialQueued)) {
+		// One reading of the client's cancellation for every branch below,
+		// so a cancellation that lands part-way through cannot leave the
+		// outcome unclassified (ForwardDone, Status 0).
+		canceled := r.Context().Err() != nil
+		if res.Status == 0 && (canceled || errors.Is(err, errForwardDialQueued)) {
 			res.Outcome = ForwardCanceled
 		}
 		var connect *forwardConnectError
-		if errors.Is(err, errForwardDialQueued) && r.Context().Err() == nil {
+		if errors.Is(err, errForwardDialQueued) && !canceled {
 			e.logThrottled("forward-queued "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
 			answerHolderUnreachable(w, r)
 			return
 		}
-		if errors.As(err, &connect) && r.Context().Err() == nil {
+		var refused *forwardNameError
+		if errors.As(err, &refused) && !canceled {
+			// The holder answered and refused this name: nothing is
+			// marked against it, its other names or its address.
+			e.logThrottled("forward-name-refused "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
+			res.Outcome = ForwardNameRefused
+			answerHolderNameRefused(w, r)
+			return
+		}
+		if errors.As(err, &connect) && !canceled {
 			e.logThrottled("forward-unreachable "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
 			res.Outcome = ForwardUnreachable
 			answerHolderUnreachable(w, r)
@@ -599,6 +649,14 @@ func answerHolderUnreachable(w http.ResponseWriter, r *http.Request) {
 	Unavailable(w, "holder-unreachable", "instance is waking elsewhere; retry shortly", 10)
 }
 
+// answerHolderNameRefused is the answer to a request whose holder refused
+// its name in the TLS handshake (ForwardNameRefused): the same 503 and
+// Retry-After as answerHolderUnreachable, under its own answer site.
+func answerHolderNameRefused(w http.ResponseWriter, r *http.Request) {
+	MarkAnswered(r)
+	Unavailable(w, "holder-name-refused", "instance is waking elsewhere; retry shortly", 10)
+}
+
 // forwardTransport is the cached transport to the holder at dial, as
 // backhaulTransport is per EIP and for the same reasons, with one difference:
 // connecting (TCP and TLS) has forwardDialTimeout in all, and a failure there
@@ -610,7 +668,8 @@ func answerHolderUnreachable(w http.ResponseWriter, r *http.Request) {
 // requests need a connection and whatever the holder cache believes.
 //
 // It does the TLS itself (DialTLSContext) so that the deadline and the error
-// mark cover the handshake too. Verification is backhaulTransport's: the
+// mark cover the handshake too. A handshake the holder refuses for the
+// name (tlsNameRefusal) is a forwardNameError instead, and marks nothing. Verification is backhaulTransport's: the
 // system roots (backhaulRootCAs) and the host from the outbound URL's
 // authority. No ALPN is offered, so the hop speaks HTTP/1.1 and an upgrade
 // passes through.
@@ -649,6 +708,10 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 			conn := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS12})
 			if err := conn.HandshakeContext(hctx); err != nil {
 				raw.Close()
+				if tlsNameRefusal(err) {
+					// Not the address's failure: no dial observation.
+					return nil, &forwardNameError{err}
+				}
 				if observation, ok := ctx.Value(forwardDialObservationKey{}).(*forwardDialObservation); ok {
 					observation.update(true, false)
 				}

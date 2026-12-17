@@ -624,3 +624,32 @@ func (c *holderCache) holderResult(host, self string, res edge.ForwardResult, ac
 		}
 	}
 }
+
+// nameRefusalCurrent reports whether res, a name refusal for host, is about
+// host's entry as it stands, and the generation to note it under: for a
+// holder, the entry names res.Ref under res.Gen; for a placement or
+// recovery, the entry is that attempt's hint under res.Gen. A handover's
+// second attempt carries no generation (Gen 0): its refusal counts for the
+// entry that names its box, which the first attempt's answer set.
+func (c *holderCache) nameRefusalCurrent(host string, res edge.ForwardResult) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el := c.holders[host]
+	if el == nil {
+		return 0, false
+	}
+	e := el.Value.(*holderEntry)
+	if !c.clock().Before(e.expires) {
+		return 0, false
+	}
+	if res.Kind == edge.Holder {
+		if e.ref == res.Ref && (res.Gen == 0 || res.Gen == e.gen) {
+			return e.gen, true
+		}
+		return 0, false
+	}
+	if e.ref == "" && e.attempt == res.Ref && e.kind == res.Kind && res.Gen != 0 && res.Gen == e.gen {
+		return e.gen, true
+	}
+	return 0, false
+}

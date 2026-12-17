@@ -230,7 +230,10 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 	// connected follows the last acquisition only: a GET the transport
 	// moved off a pooled connection the far end closed, onto a fresh dial
 	// that failed, never connected (backhaul_hold.go, withGotConn).
-	var connectFailed, connected atomic.Bool
+	// nameRefused is a handshake the box answered by refusing this name
+	// (tlsNameRefusal): it disproves the hint for this host, but says
+	// nothing about the box, which is not marked suspect for it.
+	var connectFailed, connected, nameRefused atomic.Bool
 	r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
 		GetConn: func(string) { connected.Store(false) },
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
@@ -240,7 +243,11 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 			}
 		},
 		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
-			if err != nil {
+			switch {
+			case err == nil:
+			case tlsNameRefusal(err):
+				nameRefused.Store(true)
+			default:
 				connectFailed.Store(true)
 			}
 		},
@@ -316,11 +323,14 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 			return
 		}
 		var dialErr *forwardConnectError
-		if !connected.Load() && (connectFailed.Load() || errors.As(err, &dialErr)) && r.Context().Err() == nil {
+		boxFailed := connectFailed.Load() || errors.As(err, &dialErr)
+		if !connected.Load() && (boxFailed || nameRefused.Load()) && r.Context().Err() == nil {
 			e.dropBackhaulHolder(routeHost, box, "connect failure", owner)
 			m := e.homes.Load()
 			now := time.Now()
-			m.markBackhaulSuspect(box, now)
+			if boxFailed {
+				m.markBackhaulSuspect(box, now)
+			}
 			if retry {
 				if addr, ref, ok := m.backhaulAlternative(routeHost, box, owner, now); ok {
 					nextDial, nextRef, nextReason = addr, ref, "connect fallback"

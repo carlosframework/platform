@@ -152,3 +152,8 @@ func (s *BackhaulHolderScene) FailBackhaulAfterWrite(t *testing.T) (*atomic.Int6
 // one test; 0 turns the hold off, for a test of what follows a refused
 // destination with no hold.
 func SetBackhaulHoldFor(t *testing.T, d time.Duration) { setBackhaulHoldFor(t, d) }
+
+// BackhaulSuspect reports whether the sender holds the box at ip suspect.
+func (s *BackhaulHolderScene) BackhaulSuspect(ref string) bool {
+	return s.sender.homes.backhaulSuspect(ref, time.Now())
+}
