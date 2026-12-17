@@ -3,6 +3,414 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.63.0",
+      "date": "2026-12-17",
+      "sha": "ef5b37f0ef53e45e8a2a709761f6a8c6118012ba",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.63.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Binary apps can now run a JIT compiler.** Ship with `--jit` when your app compiles code while it runs: a JIT compiler, or a WebAssembly engine such as wazero. For example, `carlos ship --app ocr --jit ocr-linux-arm64`. Until now `--jit` worked only for apps shipped as a whole image. The setting belongs to the release: every process of its instances runs without the protection that stops memory being writable and executable at once, and a later release shipped without `--jit` turns it back on. `carlos releases` and the app's releases page show jit beside the release. It works once your deployment's console and every box run v0.63.0.\n\n- **Limit an app to members of your account.** Once the app has had the same password gate for 65 minutes, run `carlos gate set --app shop --signin`. Members sign in with their console account. The app must have one instance and use only its default address. Clearing the gate makes the app public.\n- **Check open incidents from the CLI.** Run `carlos system incidents` to see which boxes are affected and what to do next. Add `--json` for a scheduled check. Check that `checks.state` is `ok` before treating an empty list as an all clear.\n\n#### For operators\n\n- **Roll order.** Roll your development deployment first, then production. Within each, roll the console first, then the boxes, as for v0.62.0.\n- **Don't ship a binary app with `--jit` until every box runs v0.63.0.** A box on an older release refuses that release, won't stage it and keeps running the build it has. That includes ships straight to the bucket, which skip the console.\n- **Before enabling sign-in gates**, update every box and every CLI that deploys or runs canaries for the app to v0.63.0 or later. Older CLIs can time out waiting for a deployment. Password-protected apps now bypass the response cache. See “Sign-in gates” in `docs/fleet-runbook.md`.\n- **Before rolling back below v0.63.0**, clear every sign-in gate. Older boxes cannot enforce it. Clearing a gate makes the app public, so arrange another way to restrict access first if it needs to stay private.\n- **Rolling back.** You can roll back to v0.62.0. If anyone has shipped a binary app with `--jit`, an older instance-control would start it without checking which release the setting belongs to. On each box that runs such an app, roll back in a maintenance window: hold `carlos-instance-control` and stop it, delete every `/run/systemd/system/<unit>.d/50-carlos-jit.conf` that contains a `# owner ` line, install the older release, then lift the hold. Or hold, install and reboot. The steps are in `docs/superpowers/plans/2026-12-15-binary-jit.md`, under \"Before handing off\"."
+      },
+      "changes": [
+        {
+          "sha": "ef5b37f0ef53e45e8a2a709761f6a8c6118012ba",
+          "date": "2026-12-17",
+          "subject": "List fleet incidents and alert engine health with carlos system incidents",
+          "branch": "system-incidents",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/system-incidents",
+          "commits": 6,
+          "docs": [
+            "/docs/cli#carlos-system-incidents"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "9ce083cc14da6192e980ab9fcedab15f83faff4f",
+          "date": "2026-12-17",
+          "subject": "Use neutral names in place of customer names; note we build in the open",
+          "branch": "neutral-customer-names",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/neutral-customer-names",
+          "commits": 3,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "c8e3c21e86456e3859c2eef35327adb5f614be20",
+          "date": "2026-12-17",
+          "subject": "tests: wait for the right event in four flaky tests (#2001, #1250)",
+          "branch": "fix-ci-flakes",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fix-ci-flakes",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 1250,
+              "title": "Flake: TestConsoleStopClosesUpgradedConnections reads the log before the close line lands",
+              "state": "open"
+            },
+            {
+              "id": 2001,
+              "title": "Flaky: activator respawn/generations tests leave a child or files behind",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "64866f4f215fc3fe9ee2e6197a34ad3dad8f8d57",
+          "date": "2026-12-16",
+          "subject": "Sign-in gate: apps open only to their account's members (#852)",
+          "branch": "signin-gate",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/signin-gate",
+          "commits": 144,
+          "discussions": [
+            {
+              "id": 1,
+              "title": "Flagship went fully dark on memory pressure (2026-08-28): one tenant can take the box, and nothing notices",
+              "state": "open"
+            },
+            {
+              "id": 2,
+              "title": "Managed email identities: many senders per app",
+              "state": "open"
+            },
+            {
+              "id": 3,
+              "title": "CARLOS apps do not have to be written in Go",
+              "state": "open"
+            },
+            {
+              "id": 4,
+              "title": "No machine credential for programmatic instance provisioning",
+              "state": "closed"
+            },
+            {
+              "id": 6,
+              "title": "Timing at the platform boundary: activator wake and edge round-trip are invisible to an app",
+              "state": "open"
+            },
+            {
+              "id": 7,
+              "title": "Multi-region is a copy-paste exercise: the platform ships a host module but no shape around it",
+              "state": "open"
+            },
+            {
+              "id": 8,
+              "title": "carlos adopt runs as root and carlos agent as carlos, on one SQLite registry — a fresh box can end up unstartable",
+              "state": "open"
+            },
+            {
+              "id": 9,
+              "title": "/fleet/architecture: the box layer is off-screen at every width, box names truncate to a single string, and the diagram draws a path that does not exist",
+              "state": "open"
+            },
+            {
+              "id": 171,
+              "title": "A region box's IAM role can write any account's records, and no pass can defend against it",
+              "state": "closed"
+            },
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 421,
+              "title": "Region HA without claims: review budget (stopping rules 1-2)",
+              "state": "open"
+            },
+            {
+              "id": 852,
+              "title": "Identity gate: carlos gate signs people in (Google, Tailscale, Keymail)",
+              "state": "open"
+            },
+            {
+              "id": 1734,
+              "title": "Bound every pre-bind startup step under the 20 s release gate",
+              "state": "open"
+            },
+            {
+              "id": 1836,
+              "title": "T1 UX pass and copy review",
+              "state": "closed"
+            },
+            {
+              "id": 1837,
+              "title": "T2 Record fields, shape and WriteRecord rule",
+              "state": "closed"
+            },
+            {
+              "id": 1838,
+              "title": "T3 BumpChangeIndexPast and SigninGateFloor",
+              "state": "closed"
+            },
+            {
+              "id": 1839,
+              "title": "T4 Registry signin column, pair rule, Gated()",
+              "state": "closed"
+            },
+            {
+              "id": 1840,
+              "title": "T5 internal/signin formats",
+              "state": "closed"
+            },
+            {
+              "id": 1841,
+              "title": "T6 Edge legs, admission, Sign-in page, cookie rules",
+              "state": "closed"
+            },
+            {
+              "id": 1842,
+              "title": "T7 Edge revocation mirror and refresh worker",
+              "state": "closed"
+            },
+            {
+              "id": 1843,
+              "title": "T8 Console fixture, tables, secret, queueing, reap, purge",
+              "state": "closed"
+            },
+            {
+              "id": 1844,
+              "title": "T9 Shape lock, refusals, recovery, account moves",
+              "state": "closed"
+            },
+            {
+              "id": 1845,
+              "title": "T10 Touch and password-gate precondition",
+              "state": "closed"
+            },
+            {
+              "id": 1846,
+              "title": "T11 Floor, serving set, cap, channel judge",
+              "state": "closed"
+            },
+            {
+              "id": 1847,
+              "title": "T12 List publisher, drain, renewal",
+              "state": "closed"
+            },
+            {
+              "id": 1848,
+              "title": "T13 Set, clear, converge, finisher, legacy pass door",
+              "state": "closed"
+            },
+            {
+              "id": 1849,
+              "title": "T14 Begin, authorize, watch door",
+              "state": "open"
+            },
+            {
+              "id": 1850,
+              "title": "T15 Record-to-CLI contract, settings section",
+              "state": "open"
+            },
+            {
+              "id": 1851,
+              "title": "T16 Deploy watch for sign-in apps (CLI half)",
+              "state": "open"
+            },
+            {
+              "id": 1852,
+              "title": "T17 CLI gate -signin, list, cli.md",
+              "state": "open"
+            },
+            {
+              "id": 1853,
+              "title": "T18 End-to-end browser witness",
+              "state": "open"
+            },
+            {
+              "id": 1854,
+              "title": "(superseded by 1862)",
+              "state": "closed"
+            },
+            {
+              "id": 1860,
+              "title": "T19 Runbook rules (fleet-runbook.md)",
+              "state": "open"
+            },
+            {
+              "id": 1861,
+              "title": "T20 Census card, overlay, B8, Astra verdict",
+              "state": "open"
+            },
+            {
+              "id": 1862,
+              "title": "T21 Full gate, cross-compile, whole-branch review, CI, merge",
+              "state": "open"
+            },
+            {
+              "id": 1971,
+              "title": "Edge answers 404 when the Host header has capitals",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-gate"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "82611dc1e7d335fb733c2a428e099c7a37d60478",
+          "date": "2026-12-16",
+          "subject": "ci: raise the linux/arm64 binary ceiling to 80 MB (#1999)",
+          "branch": "cross-ceiling-80mb",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/cross-ceiling-80mb",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 275,
+              "title": "carlos binary doubled to 74.5 MB: the EC2 SDK client via internal/awsinv",
+              "state": "closed"
+            },
+            {
+              "id": 1999,
+              "title": "CI's 70 MB ceiling on the linux/arm64 binary is about to fail ordinary changes",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "bf061a3edd54db855331f727cb77929d9067825c",
+          "date": "2026-12-16",
+          "subject": "instancectl: per-release jit opt-in for binary apps (#405)",
+          "branch": "binary-jit-405",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/binary-jit-405",
+          "commits": 48,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 405,
+              "title": "Binary size: main is about 0.5 MB under the ceiling again",
+              "state": "open"
+            },
+            {
+              "id": 1984,
+              "title": "Binary-app jit opt-in (GitHub #405)",
+              "state": "open"
+            },
+            {
+              "id": 1986,
+              "title": "binary jit: T1 copy review (Paul)",
+              "state": "closed"
+            },
+            {
+              "id": 1987,
+              "title": "binary jit: T2 manifest, CLI and console door",
+              "state": "closed"
+            },
+            {
+              "id": 1988,
+              "title": "binary jit: T3 owner, decision and gate (root)",
+              "state": "closed"
+            },
+            {
+              "id": 1989,
+              "title": "binary jit: T4 post-start check, seed, start line",
+              "state": "closed"
+            },
+            {
+              "id": 1990,
+              "title": "binary jit: T5 releases show jit; docs",
+              "state": "closed"
+            },
+            {
+              "id": 1991,
+              "title": "binary jit: T6 census card and branch brief",
+              "state": "closed"
+            },
+            {
+              "id": 1992,
+              "title": "binary jit: Astra branch review round 3",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-ship"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e92770543c37e3ede79df4e8e82cf0ff58e39197",
+          "date": "2026-12-16",
+          "subject": "changelog: add v0.62.0 (release step 11b)",
+          "branch": "changelog-v0.62.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.62.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "697620fe3eeef685315d335b93e225fbe44e120b",
+          "date": "2026-12-16",
+          "subject": "console tests: fix the races -race found in test code",
+          "branch": "claim-ux-test-origin-race",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/claim-ux-test-origin-race",
+          "commits": 2,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.62.0",
       "date": "2026-12-16",
       "sha": "1dba7a7ec193d9768725aa2da7401cdc4a67f761",
