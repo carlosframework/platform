@@ -4216,6 +4216,24 @@ func readPlacementRegion() string {
 // CARLOS_AWS_REGION override edgesFileRegion applies.
 func ReadPlacementRegion() string { return readPlacementRegion() }
 
+// domainsLoopArms is domainsLoop's gate, checked before any IMDS or store
+// call. No apps domain: the loop is inert, as it always was. A region HA
+// group member (#1091) carries the apps domain only so its edge derives
+// every account's wildcard parent and serves the mirrored certificates; its
+// DNS and TLS health stamps stay off, exactly as before it carried the
+// domain. Stamping there needs an address set a member could judge against
+// without a bucket read, which nothing gives it yet (discussion #1894).
+// groupReferenced, so a managed box keeps the ordinary path.
+func domainsLoopArms(getenv func(string) string) (bool, string) {
+	if strings.TrimSpace(getenv("PLATFORM_APPS_DOMAIN")) == "" {
+		return false, "PLATFORM_APPS_DOMAIN is not set"
+	}
+	if groupReferenced(getenv) {
+		return false, "group member: DNS and TLS health stamps stay on fixed boxes; the apps domain only selects wildcard parents here"
+	}
+	return true, ""
+}
+
 // domainsLoop runs the domains reconcile pass forever on the STATUS tick's
 // cadence (5min + jitter), not the adopt loop's hour: the console's
 // custom-domain guidance promises "Checks run every few minutes", and a DNS
@@ -4232,8 +4250,8 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 	// that is switched off). Inert means inert — no network, not just no
 	// writes. domainsTickConfig re-checks the same variable; that's the
 	// authoritative gate, this is the "don't pay for it first" one.
-	if strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")) == "" {
-		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
+	if arms, reason := domainsLoopArms(os.Getenv); !arms {
+		log.Printf("agent: domains loop disabled: %s", reason)
 		return
 	}
 	cfg, envIPs, keyErr := domainsTickConfig(os.Getenv, readPublicIP())

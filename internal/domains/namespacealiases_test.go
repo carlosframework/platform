@@ -672,3 +672,68 @@ func TestNamespaceClaimOnRefusedLabelDerivesNothing(t *testing.T) {
 		})
 	}
 }
+
+// #1091 Task 3 (D4): on a region HA group member the HA route is a local
+// registry row (Provisioned, HA) and the HA ingress projection names it too.
+// With the apps domain set and the account's name held, the member's alias
+// pass writes the derived <prefix>.<name>.<apps> row on that route's host,
+// "pointing" by the pass itself (no DNS stamp is involved: members never
+// arm the domains loop), and also records the name in the HA ingress alias
+// projection, so the member's edge and every fixed box agree on it.
+func TestNamespaceAliasForLocalHARoute(t *testing.T) {
+	const apps = "apps.example.test"
+	sq := Sqid(2)
+	host := "a." + sq + "." + apps
+	derived := "a.shopname." + apps
+	s := release.NewDirStore(t.TempDir())
+	if _, created, err := AttachAccountNamespace(context.Background(), s, "shopname", apps, sq, "2026-12-11T00:00:00Z", "ops@example.test"); err != nil || !created {
+		t.Fatalf("hold shopname: created=%v err=%v", created, err)
+	}
+	reg := aliasRegWith(t, registry.Route{Host: host, Slug: "a", App: "a", Account: sq, Kind: "instance", Status: "ready", Pool: "ha"})
+	if err := reg.SetProvisioned(host, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetHA(host); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil || !rt.Provisioned || !rt.HA {
+		t.Fatalf("setup: route = %+v, %v; want a provisioned HA route", rt, err)
+	}
+	rep := &AliasReport{AppsDomain: apps, HAIngressRoutes: map[string]registry.Route{host: *rt}}
+	if err := ReconcileAliasesReport(context.Background(), s, reg, aliasNow(), map[string]bool{}, &ClaimCache{}, rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Complete {
+		t.Fatal("pass incomplete")
+	}
+	a, ok := aliasMap(t, reg)[derived]
+	if !ok {
+		t.Fatalf("no derived row %s; rows %v", derived, aliasTargets(aliasMap(t, reg)))
+	}
+	if a.Host != host || a.Account != sq || a.App != "a" {
+		t.Errorf("derived row = %+v; want -> %s owned by %s/a", a, host, sq)
+	}
+	if a.DNSStatus != "pointing" {
+		t.Errorf("derived row dns_status = %q; want pointing", a.DNSStatus)
+	}
+	if got, ok := rep.AliasIngress[derived]; !ok || got != *rt {
+		t.Errorf("AliasIngress[%s] = %+v (present %v); want the HA route %+v", derived, got, ok, *rt)
+	}
+	if got := namespaces(t, reg); fmt.Sprint(got) != fmt.Sprint(map[string]string{"shopname": sq}) {
+		t.Errorf("account_namespaces = %v; want shopname:%s", got, sq)
+	}
+
+	// Without the apps domain nothing is derived, in either place.
+	reg2 := aliasRegWith(t, *rt)
+	rep2 := &AliasReport{AppsDomain: "", HAIngressRoutes: map[string]registry.Route{host: *rt}}
+	if err := ReconcileAliasesReport(context.Background(), s, reg2, aliasNow(), map[string]bool{}, &ClaimCache{}, rep2); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := aliasMap(t, reg2)[derived]; ok {
+		t.Error("no apps domain: derived row written")
+	}
+	if _, ok := rep2.AliasIngress[derived]; ok {
+		t.Error("no apps domain: derived name in AliasIngress")
+	}
+}

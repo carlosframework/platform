@@ -53,6 +53,34 @@ edge: wildcard certs on, serve only (%s); this box cannot order wildcards
 
 With neither provider nor token configured, `%s` is `CARLOS_DNSIMPLE_TOKEN missing`.
 
+### Group members: the apps domain
+
+Group members read `PLATFORM_APPS_DOMAIN` from `/carlos/<env>/shared/PLATFORM_APPS_DOMAIN`. With it, a member serves the wildcard certificate of every account in the deployment, so adding an account to `CONSOLE_HA_POOL_ACCOUNTS` needs no `CARLOS_WILDCARD_DOMAINS` entry and no member replacement. Use the same value as the fixed boxes' `host.env`.
+
+Members do not check DNS health. Their domains loop stays off, and each member logs `agent: domains loop disabled: group member: ...` once at startup. Custom domains on HA apps are not supported on members yet.
+
+#### Seeding it
+
+A member on an older release refuses the parameter and fails to boot. Seed it only after every group of the deployment runs a release that allows it:
+
+1. Roll the release onto every group with `carlos system group roll`. Do not change a group's pins any other way.
+2. For every group, in every AWS region, check that the bootstrap object, `boot/bootstrap-sha256`, the launch template's expected release and the channel artifact all name the release; that no instance is in `Pending` or waiting on a lifecycle hook; and that `CARLOS_STEERING_ZONE_ID` is not set for the group. If any group fails a check, stop and seed nothing.
+3. In each AWS region that runs a group, write `/carlos/<env>/shared/PLATFORM_APPS_DOMAIN` as a SecureString under the deployment's configuration key, without overwriting an existing value, and read it back. The value is lower case with no trailing dot, for example `oncarlos.com`.
+4. Replace members one at a time. Each new member logs `edge: wildcard certs on (static [...], apps domain "<apps>", ...)`. If the first replacement in a region does not come up, delete that region's parameter and stop.
+5. Leave `CARLOS_WILDCARD_DOMAINS` as it is, including any `<sqid>.<apps>` entries. Removing those entries is a separate change.
+
+#### Rolling it back
+
+Before you delete the parameter, list the URLs of every HA app on the members. If any app serves on an account subdomain (`<app>.<name>.<apps>`), or on a `<sqid>.<apps>` parent that is not in the region's `CARLOS_WILDCARD_DOMAINS`, do not roll back: those URLs stop working without the parameter. Fix forward instead. Otherwise, delete the parameter in each region, then replace the members.
+
+#### Later changes
+
+Before you pin any group in a region to an older release, delete the parameter in that region. When you add a group in a new AWS region, seed the parameter there before its first member boots.
+
+`carlos system host-env seed` now writes `PLATFORM_APPS_DOMAIN` to the shared scope when the file carries it. Until every check in step 2 passes, seed from files without it.
+
+A new app of an account with no `CARLOS_WILDCARD_DOMAINS` entry can take up to 30 seconds to reach a member that has not heard of it yet. Until then the member shows the "still being set up" page.
+
 ## Replacing, resizing or removing a group member
 
 `carlos system group` changes one group member at a time. Before it rolls, replaces or removes a member, it drains it: each awake host moves to another member, and requests for that host wait a few seconds instead of failing. A member that dies without warning is different. Its hosts still answer 503 with `Retry-After: 10` until their leases expire.

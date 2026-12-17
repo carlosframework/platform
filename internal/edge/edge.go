@@ -209,6 +209,10 @@ type Edge struct {
 	// set) keep the old answer for every host.
 	platformDomains []string
 	pendingBody     []byte
+	// staticParents is the static wildcard parents alone (pending.go's
+	// pendingNudges): on a group member, the names whose pending answer may
+	// still wake the home map's early look.
+	staticParents []string
 	// steeringHost is this deployment's DNS-steering hostname
 	// (edge.<apps-domain>), or "" when the deployment does not steer — which
 	// is every deployment today. Set once at construction from the
@@ -4020,7 +4024,7 @@ func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
 		host = h
 	}
 	if e.underPlatformDomain(host) {
-		e.pendingHost(w, r)
+		e.pendingHost(w, r, host)
 		return
 	}
 	if e.fallbackURL != "" {
@@ -5866,7 +5870,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	}
 	e.preBind.record("registry and first reload", time.Since(setupBegan))
 	e.fallbackURL = *fallbackURL
-	e.setPlatformDomains(platformDomainsFromEnv(os.Getenv))
+	e.armPendingFromEnv(os.Getenv)
 	e.EnableCache(cache)
 
 	// Static serving lights up when the environment carries a deployment

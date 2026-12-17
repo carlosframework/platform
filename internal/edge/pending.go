@@ -179,6 +179,29 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
+// staticParentsFromEnv is the static wildcard parents alone, normalized as
+// platformDomainsFromEnv normalizes them: on a group member, the names the
+// pending page may still look early for (pendingNudges).
+func staticParentsFromEnv(getenv func(string) string) []string {
+	var out []string
+	for _, d := range demoWildcardDomains(getenv) {
+		d = strings.TrimSuffix(d, ".")
+		if d != "" && !containsString(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// armPendingFromEnv arms the pending answer from the edge's environment:
+// the domains it answers for, and the static parents a group member may
+// still look early for (pendingNudges). One call sets both, so neither is
+// left behind.
+func (e *Edge) armPendingFromEnv(getenv func(string) string) {
+	e.setPlatformDomains(platformDomainsFromEnv(getenv))
+	e.staticParents = staticParentsFromEnv(getenv)
+}
+
 // setPlatformDomains arms the pending answer for hosts under domains, and
 // renders its page against the fallback URL, which must already be set.
 func (e *Edge) setPlatformDomains(domains []string) {
@@ -204,11 +227,34 @@ func (e *Edge) underPlatformDomain(host string) bool {
 	return false
 }
 
-// pendingHost writes the 503 answer. HEAD gets the headers alone.
-func (e *Edge) pendingHost(w http.ResponseWriter, r *http.Request) {
+// pendingNudges reports whether a pending answer for host may wake the home
+// map's early look. Every box but a region HA group member: yes. A member
+// (#1091) answers every name under the apps domain with the pending page
+// once it carries that domain, and an early look is a bucket read a
+// stranger's request could then drive for any invented name; so on a
+// member it stays limited to the names it covered before, those under a
+// static wildcard parent. The 30s poll still finds the rest.
+func (e *Edge) pendingNudges(host string) bool {
+	g, ok := e.tenantAdmission().(interface{ GroupMember() bool })
+	if !ok || !g.GroupMember() {
+		return true
+	}
+	for _, d := range e.staticParents {
+		if strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingHost writes the 503 answer for host, unknownHost's normalized
+// r.Host. HEAD gets the headers alone.
+func (e *Edge) pendingHost(w http.ResponseWriter, r *http.Request, host string) {
 	// The host may have been created a moment ago: look for it now rather
 	// than at the next 30s poll, so the page's retry finds it (#1582).
-	e.homes.Load().nudgeMiss()
+	if e.pendingNudges(host) {
+		e.homes.Load().nudgeMiss()
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	// no-store: this answer is about a moment, and a cache holding it would
