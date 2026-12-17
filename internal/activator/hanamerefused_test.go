@@ -7,6 +7,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -59,26 +60,80 @@ func TestHolderUnreachableMarksPeer(t *testing.T) {
 	}
 }
 
-// TestHolderNameRefusalMarksNothing: a holder that refused one request's
-// name in the TLS handshake was reached. Nothing is marked: not the host,
-// not the box, not the placement peer, and no departure check.
-func TestHolderNameRefusalMarksNothing(t *testing.T) {
+// TestHolderNameRefusalMarksOnlyTheHost: a holder that refused one
+// request's name in the TLS handshake was reached. Nothing is marked
+// against the box: not holders.failed, not the placement peer, and no
+// departure check, so another host is still placed on it. The refused host
+// alone is suspect, and is not forwarded there again unread.
+func TestHolderNameRefusalMarksOnlyTheHost(t *testing.T) {
 	s, snap, d, suspects := nameRefusalScene(t)
 	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardNameRefused, Ref: d.Ref, Kind: d.Kind, Gen: d.Gen, PeerGen: d.PeerGen})
-	if again := s.a.ForwardTarget(context.Background(), s.rt, snap); again.Refuse || again.Unavailable || again.Ref != "b" || again.Kind != edge.Holder {
-		t.Fatalf("host after a name refusal: %+v, want the holder b", again)
-	}
 	if s.a.holders.failed.recent("b", time.Now()) {
 		t.Fatal("a name refusal marked the box failed")
 	}
 	if s.a.peers.snapshot(time.Now()).Suspect["b"] {
 		t.Fatal("a name refusal marked the placement peer")
 	}
-	if cold := s.a.ForwardTarget(context.Background(), coldRoute(s), snap); cold.Ref != "b" || cold.Unavailable {
-		t.Fatalf("a cold route after a name refusal: %+v, want placement on b", cold)
-	}
 	if len(*suspects) != 0 {
 		t.Fatalf("departure suspects = %v, want none", *suspects)
+	}
+	if cold := s.a.ForwardTarget(context.Background(), coldRoute(s), snap); cold.Ref != "b" || cold.Unavailable {
+		t.Fatalf("another host after a name refusal: %+v, want placement on b", cold)
+	}
+	if _, positive, _ := s.a.holders.get(s.rt.Host); positive {
+		t.Fatal("the refused host's holder entry is still a plain positive")
+	}
+}
+
+// TestPlacementNameRefusalPlacesTheHostElsewhere: a placement target that
+// refused the host's name is left out of that host's next placement, which
+// goes to another eligible box, while another host is still placed on it.
+func TestPlacementNameRefusalPlacesTheHostElsewhere(t *testing.T) {
+	s := haService(t, "shop.example.com")
+	s.rt.HA = true
+	snap := func() boxchoice.WakeSnapshot {
+		v := placementSnapshot(time.Now())
+		v.LocalDenied = true
+		c := v.Serving[1]
+		c.BoxID, c.MemFreeMiB = "c", 60
+		v.Serving = append(v.Serving, c)
+		return v
+	}
+	d := s.a.ForwardTarget(context.Background(), s.rt, snap)
+	if d.Ref != "b" || d.Kind != edge.Placement {
+		t.Fatalf("first placement %+v, want b", d)
+	}
+	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardNameRefused, Ref: d.Ref, Kind: d.Kind, Gen: d.Gen, PeerGen: d.PeerGen})
+	if next := s.a.ForwardTarget(context.Background(), s.rt, snap); next.Ref != "c" || next.Kind != edge.Placement {
+		t.Fatalf("the refused host's next placement %+v, want c", next)
+	}
+	if cold := s.a.ForwardTarget(context.Background(), coldRoute(s), snap); cold.Ref != "b" {
+		t.Fatalf("another host's placement %+v, want b", cold)
+	}
+}
+
+// TestCachedHolderNameRefusalRereadsTheLock: a cached holder that refused
+// the host's name is read again; a release found by that read is placed
+// on another box, even the clean releaser that refused it.
+func TestCachedHolderNameRefusalRereadsTheLock(t *testing.T) {
+	s, snap, d, _ := nameRefusalScene(t)
+	// b released the host after it was cached as the holder.
+	released, err := hafresh.MarkerBody(9, hafresh.Marker{V: 1, Box: "b", Clean: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putLockFor(t, s.b, s.rt, released)
+	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardNameRefused, Ref: d.Ref, Kind: d.Kind, Gen: d.Gen, PeerGen: d.PeerGen})
+	wide := func() boxchoice.WakeSnapshot {
+		v := snap()
+		c := v.Serving[1]
+		c.BoxID = "c"
+		v.Serving = append(v.Serving, c)
+		return v
+	}
+	next := s.a.ForwardTarget(context.Background(), s.rt, wide)
+	if next.Ref == "b" || next.Refuse || next.Unavailable {
+		t.Fatalf("after the refusal and a release: %+v, want another box", next)
 	}
 }
 

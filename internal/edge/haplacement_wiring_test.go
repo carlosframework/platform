@@ -405,7 +405,7 @@ func TestForwardTLSFailureIsHostLocalRealWiring(t *testing.T) {
 // TestForwardNameRefusalLeavesSiblingServingRealWiring: the holder refuses
 // one host's name in the TLS handshake. That request gets its 503; a request
 // that follows for another host on the same holder is forwarded to it, and
-// the holder stays a placement peer.
+// the holder stays a placement peer. Only the refused host is suspect.
 func TestForwardNameRefusalLeavesSiblingServingRealWiring(t *testing.T) {
 	fx := locktest.NewLockFixture(t)
 	cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return hafresh.Self{Ref: "annie", IID: "i-a"} }}
@@ -436,12 +436,12 @@ func TestForwardNameRefusalLeavesSiblingServingRealWiring(t *testing.T) {
 	if err != nil || status != 200 || body != "betty|"+edge.HAForwardHost+"|/sibling" {
 		t.Fatalf("sibling after a refused name: %d %q %v, want betty's 200", status, body, err)
 	}
-	// The refused host itself is not held suspect: its next request is
-	// forwarded again (and refused again by name), not refused here.
+	// The refused host alone is suspect: its lock, read again, still names
+	// the holder, so its next request is answered here without a dial.
 	before := x.Dials()
 	status, _, _, err = x.GetHostContext(t.Context(), edge.HAForwardOtherHost, "/again")
-	if err != nil || status != 503 || x.Dials() == before {
-		t.Fatalf("refused name again: %d %v dials %d -> %d, want a new forward", status, err, before, x.Dials())
+	if err != nil || status != 503 || x.Dials() != before {
+		t.Fatalf("refused name again: %d %v dials %d -> %d, want 503 with no dial", status, err, before, x.Dials())
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()

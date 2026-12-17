@@ -184,6 +184,11 @@ func TestBackhaulTLSConnectFallback(t *testing.T) {
 	if a, b := s.Counts(); a != 0 || b != 1 {
 		t.Fatalf("requests=%d/%d", a, b)
 	}
+	// A certificate that does not verify is the box's verdict on this
+	// name, not a failure to reach it: the box is not held suspect.
+	if s.BackhaulSuspect("annie") {
+		t.Fatal("a TLS verification failure marked the box backhaul-suspect")
+	}
 }
 
 func TestBackhaulFallbackViewRefusals(t *testing.T) {

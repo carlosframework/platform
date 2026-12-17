@@ -467,7 +467,7 @@ func (a *Service) readMoveHolder(ctx context.Context, rt registry.Route, r holde
 	// This box is draining: it is never its own placement choice.
 	s.LocalDenied = true
 	a.peers.mu.Lock()
-	pv := a.peers.snapshotForLocked(now, s.Serving)
+	pv := a.peers.snapshotForLocked(now, rt.Host, s.Serving)
 	a.peers.mu.Unlock()
 	d := DecidePlacement(rt, self, &v, s, a.LocalEligible(rt), pv, now)
 	if (d.Kind == Place || d.Kind == Recovery) && d.Ref != "" && d.Ref != self.Ref && d.Ref != s.Self {

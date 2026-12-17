@@ -353,7 +353,7 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	// Decide and reserve against the same peer state. A concurrent failure
 	// cannot turn a selected peer suspect between the rule and admission.
 	a.peers.mu.Lock()
-	pv := a.peers.snapshotForLocked(now, s.Serving)
+	pv := a.peers.snapshotForLocked(now, rt.Host, s.Serving)
 	local := a.LocalEligible(rt)
 	if resolved.View != nil && resolved.View.Generations() {
 		// #1767: a box that takes no generations lock (a fixed box, or
@@ -415,9 +415,11 @@ func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
 // older than the entry's; any other answer from a box clears a suspect
 // entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
-	// A name refusal came from a box that answered, about one name: it is
-	// no evidence about the box, its other hosts, or this host's holder.
-	if res.Outcome == edge.ForwardCanceled || res.Outcome == edge.ForwardNameRefused {
+	if res.Outcome == edge.ForwardCanceled {
+		return
+	}
+	if res.Outcome == edge.ForwardNameRefused {
+		a.noteNameRefused(host, res)
 		return
 	}
 	// §25.5 "Silence": a held hop is silent by design, so silence from a
@@ -660,4 +662,22 @@ func (a *Service) leaseHeldRetryAfter(rt registry.Route, held *errLeaseHeld) int
 		retry = otherHolderRetryAfter
 	}
 	return retry
+}
+
+// noteNameRefused follows a box that refused host's name in the TLS
+// handshake (edge.ForwardNameRefused). The box answered, so nothing is
+// marked against it: not holders.failed, not its placement peer, and no
+// departure check. What is marked is host's alone: the box is left out of
+// host's placement for holderSuspectTTL, and a holder that refused is
+// suspect for host as an unreachable one is (holderResult), so host's
+// lock is read again before it is forwarded there.
+func (a *Service) noteNameRefused(host string, res edge.ForwardResult) {
+	a.peers.noteNameRefused(host, res.Ref, a.holders.clock())
+	if res.Kind != edge.Holder {
+		return
+	}
+	self, _ := boxSelfRef(a.backend)
+	hostOnly := res
+	hostOnly.Outcome = edge.ForwardUnreachable
+	a.holders.holderResult(host, self, hostOnly, func() {})
 }

@@ -105,10 +105,10 @@ const (
 	// holderHeaderSuspectAfter. The original request is still running.
 	ForwardSilent
 	// ForwardNameRefused: the named box was connected to, but the TLS
-	// handshake failed for the request's name: the box sent an alert, or
-	// its certificate did not verify for the name. It says nothing about
-	// the box, which answered, nor about any other name on it. This box
-	// answered 503, Retry-After: 10 (answerHolderNameRefused).
+	// handshake ended in a verdict (tlsNameRefusal): the box sent an
+	// alert, or its certificate did not verify for the name. It is noted
+	// against the host alone, never against the box or its other hosts.
+	// This box answered 503, Retry-After: 10 (answerHolderNameRefused).
 	ForwardNameRefused
 )
 
@@ -183,12 +183,17 @@ type forwardNameError struct{ err error }
 func (e *forwardNameError) Error() string { return "tls name: " + e.err.Error() }
 func (e *forwardNameError) Unwrap() error { return e.err }
 
-// tlsNameRefusal reports whether err, from a client TLS handshake, is the
-// far end refusing the name asked for rather than failing to answer: an
-// alert it sent (crypto/tls reports one as a net.OpError "remote error"),
-// or a certificate it presented that does not verify for the name. A
-// timeout, a reset or an EOF part-way through is not one: those are what a
-// stopped or dying box looks like.
+// tlsNameRefusal reports whether err, from a client TLS handshake, is one
+// the far end completed with a verdict rather than one it failed to
+// answer: an alert it sent (crypto/tls reports one as a net.OpError
+// "remote error"), or a certificate it presented that does not verify
+// (for the name, or at all: expired, untrusted). Most often that is a name
+// the box holds no certificate for, but TLS does not prove it: an internal
+// error, a protocol mismatch or an empty certificate store look the same,
+// for every name. Treating them all as the request's own failure, marking
+// nothing against the box, is the policy. A timeout, a reset or an EOF
+// part-way through is not one: those are what a stopped or dying box
+// looks like.
 func tlsNameRefusal(err error) bool {
 	if err == nil {
 		return false
@@ -496,17 +501,21 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		if errors.Is(err, errHandoverFollow) {
 			return // consumed for a second attempt; nothing is written
 		}
-		if res.Status == 0 && (r.Context().Err() != nil || errors.Is(err, errForwardDialQueued)) {
+		// One reading of the client's cancellation for every branch below,
+		// so a cancellation that lands part-way through cannot leave the
+		// outcome unclassified (ForwardDone, Status 0).
+		canceled := r.Context().Err() != nil
+		if res.Status == 0 && (canceled || errors.Is(err, errForwardDialQueued)) {
 			res.Outcome = ForwardCanceled
 		}
 		var connect *forwardConnectError
-		if errors.Is(err, errForwardDialQueued) && r.Context().Err() == nil {
+		if errors.Is(err, errForwardDialQueued) && !canceled {
 			e.logThrottled("forward-queued "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
 			answerHolderUnreachable(w, r)
 			return
 		}
 		var refused *forwardNameError
-		if errors.As(err, &refused) && r.Context().Err() == nil {
+		if errors.As(err, &refused) && !canceled {
 			// The holder answered and refused this name: nothing is
 			// marked against it, its other names or its address.
 			e.logThrottled("forward-name-refused "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
@@ -514,7 +523,7 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 			answerHolderNameRefused(w, r)
 			return
 		}
-		if errors.As(err, &connect) && r.Context().Err() == nil {
+		if errors.As(err, &connect) && !canceled {
 			e.logThrottled("forward-unreachable "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", name, ref, dial, err))
 			res.Outcome = ForwardUnreachable
 			answerHolderUnreachable(w, r)
