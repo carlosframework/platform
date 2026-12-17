@@ -174,18 +174,29 @@ func (s *Server) alertAttention(group []FiringAlert, boxes []dashBox, now time.T
 	return out
 }
 
-// verifyRefs is the account and the app a restore-test rule's subject host
-// names: <app>.<sqid>.<apps domain>.
-func (s *Server) verifyRefs(rule string) []attentionRef {
+// verifyHost is the app and the account sqid a restore-test rule's subject
+// host names: <app>.<sqid>.<apps domain>. ok is false for a rule with no
+// host, or one whose host does not read that way.
+func (s *Server) verifyHost(rule string) (app, sqid string, ok bool) {
 	_, host := metrics.SplitRule(rule)
 	domain := strings.TrimSpace(s.cfg.AppsDomain)
 	rest, ok := strings.CutSuffix(host, "."+domain)
 	if !ok || domain == "" {
-		return nil
+		return "", "", false
 	}
-	app, _, _ := strings.Cut(rest, ".")
-	sqid := rest[strings.LastIndex(rest, ".")+1:]
+	app, _, _ = strings.Cut(rest, ".")
+	sqid = rest[strings.LastIndex(rest, ".")+1:]
 	if app == "" || sqid == "" || app == rest {
+		return "", "", false
+	}
+	return app, sqid, true
+}
+
+// verifyRefs is the account and the app a restore-test rule's subject host
+// names (verifyHost).
+func (s *Server) verifyRefs(rule string) []attentionRef {
+	app, sqid, ok := s.verifyHost(rule)
+	if !ok {
 		return nil
 	}
 	var refs []attentionRef

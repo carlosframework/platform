@@ -4460,6 +4460,19 @@ Before starting claim-enabled services on a box with legacy journals, stop the e
 
 The migration census reads the backfill plan `backfill-collect` wrote. It reports each ordinary instance route on the box as that box's installation, so `backfill-adopt` can give the host to this box. If the window masks units by moving each unit file aside and linking `/dev/null` in its place, pass `--window DIR`, the window's directory, with the originals in `DIR/held`. The census then accepts those masks and no others.
 
+#### carlos system incidents
+
+```sh
+carlos system incidents
+carlos system incidents --closed --json
+```
+
+For platform operators. It lists the incidents the dashboard shows: what is wrong, what it affects, how long it has been open and what to do.
+
+`--closed` adds recent incidents that have closed. `--json` prints the console's answer for a script, with each incident's id, rule and link.
+
+In a script, read `checks.state` before you trust an empty list. Any value other than `ok` means the alert checks are failing, late, off or haven't run yet.
+
 #### carlos system pdf status
 
 ```sh

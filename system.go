@@ -85,6 +85,7 @@ func systemCommand() *clireg.Node {
 			rawErr("hold", op, runSystemHold),
 			rawErr("release", op, runSystemRelease),
 			raw("status", op, runSystemStatus),
+			rawErr("incidents", op, runSystemIncidents),
 			raw("rollback", op, runSystemRollback),
 			raw("cancel-activation", op, runSystemCancelActivation),
 			raw("apply", box, host.RunSystemApply),
@@ -232,6 +233,7 @@ func systemUsage() {
        carlos system legacy-routes assign --name <name> --to <account>/<app>
        carlos system lifetimes cutover [--no-wait]
        carlos system hosts-used status
+       carlos system incidents [--closed] [--json]
        carlos system named-units install <file>
        carlos system named-units <put|show> --instance <id> [flags]
        carlos system box role <box> <default|legacy|platform>
@@ -243,6 +245,7 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
 
   update    promote a platform release to a channel; every box on it rolls itself
   status    every box: platform, channel, running build, channel target, last apply outcome
+  incidents `+systemIncidentsCopy["usage.desc"]+`
   rollback  point a channel back at the release before this one
   hold      keep boxes on the release they run: they start no platform
             update until released or the hold ends (--for, 2h by default)

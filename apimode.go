@@ -238,7 +238,9 @@ func consoleMoved(from string, status int, location string) *consoleMovedError {
 		return nil
 	}
 	origin, err := normalizeConsole(u.Scheme + "://" + u.Host)
-	if err != nil || origin == from {
+	// Refuse an unprintable origin before offering it for login. Never
+	// display a cleaned name that differs from the actual destination.
+	if err != nil || origin == from || cleanConsoleText(origin, len(origin)) == "" || cleanConsoleText(from, len(from)) == "" {
 		return nil
 	}
 	return &consoleMovedError{From: from, To: origin}
