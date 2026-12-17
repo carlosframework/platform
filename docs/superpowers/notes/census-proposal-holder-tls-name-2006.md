@@ -4,7 +4,7 @@ Ruling `census-ruling-holder-tls-name-2006`. The independent reviewer approves o
 
 | unit | change | read sites | what changed |
 |---|---|---|---|
-| `internal/activator/haforward.go` `Service.NoteForward` | body | unchanged (3) | ForwardNameRefused goes to noteNameRefused (in-memory placement exclusion for the host, and the holder cache host entry made suspect); no new reads |
+| `internal/activator/haforward.go` `Service.NoteForward` | body | unchanged (3) | ForwardNameRefused goes to noteNameRefused (an in-memory placement exclusion for the host and the holder cache host entry made suspect, both only for a refusal about the host's current entry); a served answer clears the host exclusion in memory; no new reads |
 | `internal/edge/forwardha.go` `Edge.forwardHAObserved` | body | unchanged (3) | onError answers a forwardNameError with answerHolderNameRefused and ForwardNameRefused, reading cancellation once; no new reads |
 | `internal/activator/haforward.go` `Service.decideForward` | sites | +registry:Host | passes rt.Host (the supplied route, in memory) to snapshotForLocked for the host-scoped name-refusal exclusion; no external read |
 
@@ -22,6 +22,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 
 - reads `internal/activator/handover.go:Service.readMoveHolder`: +registry:Host; keeps legacy, task accepted-legacy
 
-Seal: `0e3f84d429950807ccf650876f0f2539f0197ece397b5f87606fa7bc070128d1` → `ae7892001aceafe1562a5140da06db0783ba6b39cf42ed2818dcc9f78d186c30`.
+Seal: `0e3f84d429950807ccf650876f0f2539f0197ece397b5f87606fa7bc070128d1` → `19ea72d32429d779b54b918588e5a08c9a03b3ed81191fe6a4120340404d164f`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-holder-tls-name-2006.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

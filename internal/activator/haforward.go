@@ -422,6 +422,11 @@ func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 		a.noteNameRefused(host, res)
 		return
 	}
+	if res.Outcome == edge.ForwardDone && res.Ref != "" && (res.Status == 101 || res.Status >= 200 && res.Status < 400) {
+		// The box served host: any exclusion of it from host's placement
+		// is over.
+		a.peers.clearNameRefused(host, res.Ref)
+	}
 	// §25.5 "Silence": a held hop is silent by design, so silence from a
 	// box in the drain state costs no lock re-read and no placement
 	// suspicion. Every other outcome from it, and silence from any other
@@ -671,7 +676,15 @@ func (a *Service) leaseHeldRetryAfter(rt registry.Route, held *errLeaseHeld) int
 // host's placement for holderSuspectTTL, and a holder that refused is
 // suspect for host as an unreachable one is (holderResult), so host's
 // lock is read again before it is forwarded there.
+//
+// Only a refusal about host's entry as it stands counts
+// (holderCache.nameRefusalCurrent): one a newer answer has superseded is
+// dropped, as a superseded failure is.
 func (a *Service) noteNameRefused(host string, res edge.ForwardResult) {
+	gen, ok := a.holders.nameRefusalCurrent(host, res)
+	if !ok {
+		return
+	}
 	a.peers.noteNameRefused(host, res.Ref, a.holders.clock())
 	if res.Kind != edge.Holder {
 		return
@@ -679,5 +692,6 @@ func (a *Service) noteNameRefused(host string, res edge.ForwardResult) {
 	self, _ := boxSelfRef(a.backend)
 	hostOnly := res
 	hostOnly.Outcome = edge.ForwardUnreachable
+	hostOnly.Gen = gen
 	a.holders.holderResult(host, self, hostOnly, func() {})
 }

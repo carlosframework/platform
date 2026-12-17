@@ -30,6 +30,8 @@ const refusedLimit = holderCacheMax
 func refusedKey(host, ref string) string { return host + "\x00" + ref }
 
 // noteNameRefused excludes ref from host's placement for holderSuspectTTL.
+// At the bound, expired exclusions are reclaimed first; a live one is never
+// evicted for a new one, which is then not admitted.
 func (p *placementPeers) noteNameRefused(host, ref string, now time.Time) {
 	if host == "" || ref == "" {
 		return
@@ -41,17 +43,23 @@ func (p *placementPeers) noteNameRefused(host, ref string, now time.Time) {
 	}
 	key := refusedKey(host, ref)
 	if _, ok := p.refused[key]; !ok && len(p.refused) >= refusedLimit {
-		// Evict the earliest expiry, an expired one included.
-		var oldest string
-		var until time.Time
-		for k, t := range p.refused {
-			if oldest == "" || t.Before(until) {
-				oldest, until = k, t
+		for k, until := range p.refused {
+			if !now.Before(until) {
+				delete(p.refused, k)
 			}
 		}
-		delete(p.refused, oldest)
+		if len(p.refused) >= refusedLimit {
+			return
+		}
 	}
 	p.refused[key] = now.Add(holderSuspectTTL)
+}
+
+// clearNameRefused ends host's exclusion of ref: ref has served host.
+func (p *placementPeers) clearNameRefused(host, ref string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.refused, refusedKey(host, ref))
 }
 
 func (p *placementPeers) reclaim(now time.Time) {

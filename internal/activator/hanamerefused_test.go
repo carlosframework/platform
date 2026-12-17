@@ -2,6 +2,7 @@ package activator
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -148,5 +149,102 @@ func TestPlacementNameRefusalIsNotEvidence(t *testing.T) {
 		if p.snapshot(now).Suspect["b"] {
 			t.Fatalf("kind %d: a name refusal marked the peer", kind)
 		}
+	}
+}
+
+// threeBoxes is the placement snapshot with a third eligible box, c, less
+// roomy than b, at an entry that may not wake the host itself.
+func threeBoxes() boxchoice.WakeSnapshot {
+	v := placementSnapshot(time.Now())
+	v.LocalDenied = true
+	c := v.Serving[1]
+	c.BoxID, c.MemFreeMiB = "c", 60
+	v.Serving = append(v.Serving, c)
+	return v
+}
+
+// TestPlacementNameRefusalOrdering: a refusal that a newer answer for the
+// host has superseded excludes nothing, and an answer from the box ends an
+// exclusion of it for that host alone.
+func TestPlacementNameRefusalOrdering(t *testing.T) {
+	refused := func(d edge.ForwardDecision) edge.ForwardResult {
+		return edge.ForwardResult{Outcome: edge.ForwardNameRefused, Ref: d.Ref, Kind: d.Kind, Gen: d.Gen, PeerGen: d.PeerGen}
+	}
+	t.Run("success then stale refusal", func(t *testing.T) {
+		s := haService(t, "shop.example.com")
+		s.rt.HA = true
+		d := s.a.ForwardTarget(context.Background(), s.rt, threeBoxes)
+		if d.Ref != "b" || d.Kind != edge.Placement {
+			t.Fatalf("placement %+v", d)
+		}
+		s.a.NoteForward(s.rt.Host, placementResult(d, 200, ""))
+		s.a.NoteForward(s.rt.Host, refused(d))
+		if next := s.a.ForwardTarget(context.Background(), s.rt, threeBoxes); next.Ref != "b" {
+			t.Fatalf("after a stale refusal: %+v, want b", next)
+		}
+	})
+	t.Run("refusal then success", func(t *testing.T) {
+		s := haService(t, "shop.example.com")
+		s.rt.HA = true
+		d := s.a.ForwardTarget(context.Background(), s.rt, threeBoxes)
+		s.a.NoteForward(s.rt.Host, refused(d))
+		next := s.a.ForwardTarget(context.Background(), s.rt, threeBoxes)
+		if next.Ref != "c" {
+			t.Fatalf("after a refusal: %+v, want c", next)
+		}
+		// b serves the host after all (an answer for an earlier attempt):
+		// its exclusion for this host ends; another host's is untouched.
+		other := coldRoute(s)
+		s.a.peers.noteNameRefused(other.Host, "b", time.Now())
+		s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardDone, Ref: "b", Kind: edge.Placement, Status: 200})
+		if s.a.peers.snapshotForLocked(time.Now(), s.rt.Host, threeBoxes().Serving).Suspect["b"] {
+			t.Fatal("b's answer did not end its exclusion for the host")
+		}
+		if !s.a.peers.snapshotForLocked(time.Now(), other.Host, threeBoxes().Serving).Suspect["b"] {
+			t.Fatal("b's answer for one host ended its exclusion for another")
+		}
+	})
+}
+
+// TestHandoverHolderNameRefusal: a handover's second attempt carries no
+// generation. Its holder refusing the name still makes the host suspect,
+// so the next request reads the lock before forwarding there.
+func TestHandoverHolderNameRefusal(t *testing.T) {
+	s := haService(t, "shop.example.com")
+	s.rt.HA = true
+	s.a.holders.set(s.rt.Host, "c")
+	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardNameRefused, Ref: "c", Kind: edge.Holder})
+	if ref, positive, _ := s.a.holders.get(s.rt.Host); ref != "c" || positive {
+		t.Fatalf("after the handover holder refused: %q positive=%v, want c suspect", ref, positive)
+	}
+	// A refusal from a box the entry does not name changes nothing.
+	s.a.holders.set(s.rt.Host, "c")
+	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardNameRefused, Ref: "d", Kind: edge.Holder})
+	if _, positive, _ := s.a.holders.get(s.rt.Host); !positive {
+		t.Fatal("a refusal from another box made the host suspect")
+	}
+}
+
+// TestNameRefusalExclusionsAreBounded: at the bound, expired exclusions are
+// reclaimed, and a live one is never evicted for a new one.
+func TestNameRefusalExclusionsAreBounded(t *testing.T) {
+	var p placementPeers
+	now := time.Now()
+	for i := 0; i < refusedLimit; i++ {
+		p.noteNameRefused(fmt.Sprintf("h%d", i), "b", now)
+	}
+	p.noteNameRefused("late", "b", now.Add(time.Second))
+	if len(p.refused) != refusedLimit {
+		t.Fatalf("%d exclusions, want %d", len(p.refused), refusedLimit)
+	}
+	if _, ok := p.refused[refusedKey("h0", "b")]; !ok {
+		t.Fatal("a live exclusion was evicted")
+	}
+	if _, ok := p.refused[refusedKey("late", "b")]; ok {
+		t.Fatal("a new exclusion was admitted over the bound")
+	}
+	p.noteNameRefused("later", "b", now.Add(holderSuspectTTL))
+	if _, ok := p.refused[refusedKey("later", "b")]; !ok || len(p.refused) != 1 {
+		t.Fatalf("expired exclusions not reclaimed: %d left", len(p.refused))
 	}
 }
