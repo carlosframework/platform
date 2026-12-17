@@ -415,7 +415,9 @@ func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
 // older than the entry's; any other answer from a box clears a suspect
 // entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
-	if res.Outcome == edge.ForwardCanceled {
+	// A name refusal came from a box that answered, about one name: it is
+	// no evidence about the box, its other hosts, or this host's holder.
+	if res.Outcome == edge.ForwardCanceled || res.Outcome == edge.ForwardNameRefused {
 		return
 	}
 	// §25.5 "Silence": a held hop is silent by design, so silence from a

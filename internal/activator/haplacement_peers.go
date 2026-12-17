@@ -87,7 +87,7 @@ func (p *placementPeers) beginLocked(ref string, now time.Time) (uint64, bool) {
 
 // note is the sole classifier for reference-level wake failures (N-HA12).
 func (p *placementPeers) note(res edge.ForwardResult, now time.Time) {
-	if res.Outcome == edge.ForwardCanceled {
+	if res.Outcome == edge.ForwardCanceled || res.Outcome == edge.ForwardNameRefused {
 		return
 	}
 	p.mu.Lock()

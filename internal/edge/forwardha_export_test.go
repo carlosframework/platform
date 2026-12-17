@@ -233,6 +233,27 @@ func (s *HAForwardScene) HoldBadHostHandshake(t *testing.T) (<-chan struct{}, fu
 	return started, resume
 }
 
+// RefuseOtherHostHandshake is the holder refusing HAForwardOtherHost in the
+// TLS handshake, with an alert, while it serves every other name.
+func (s *HAForwardScene) RefuseOtherHostHandshake(t *testing.T) {
+	t.Helper()
+	server := httptest.NewUnstartedServer(s.x.b.edge)
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if hello.ServerName == HAForwardOtherHost {
+			return nil, errors.New("no certificate for this name")
+		}
+		return s.x.b.live.Load().getCert(hello)
+	}}
+	server.StartTLS()
+	old := forwardDial
+	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		s.dials.Add(1)
+		var d net.Dialer
+		return d.DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	t.Cleanup(func() { s.CloseIdleForwards(); server.Close(); forwardDial = old })
+}
+
 func (s *HAForwardScene) Ingress(t *testing.T, lookup func(string) (registry.Route, bool), mode string) {
 	t.Helper()
 	s.x.a.edge.SetHAIngressLookup(lookup)

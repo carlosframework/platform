@@ -401,3 +401,51 @@ func TestForwardTLSFailureIsHostLocalRealWiring(t *testing.T) {
 		t.Fatalf("B notes = %d, want 2", n)
 	}
 }
+
+// TestForwardNameRefusalLeavesSiblingServingRealWiring: the holder refuses
+// one host's name in the TLS handshake. That request gets its 503; a request
+// that follows for another host on the same holder is forwarded to it, and
+// the holder stays a placement peer.
+func TestForwardNameRefusalLeavesSiblingServingRealWiring(t *testing.T) {
+	fx := locktest.NewLockFixture(t)
+	cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return hafresh.Self{Ref: "annie", IID: "i-a"} }}
+	a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg}, nil)}
+	t.Cleanup(func() { a.Service.Shutdown(context.Background()) })
+	held, err := json.Marshal(hafresh.Lock{Generation: 9, ExpiresAt: time.Now().Add(time.Minute), Owner: hafresh.OwnerFor(hafresh.Self{Ref: "betty", IID: "i-b"}, 7, true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.PutLock(activator.HibernatePrefix("", edge.HAForwardOtherHost), held)
+	marker, err := hafresh.MarkerBody(145, hafresh.Marker{V: 1, Box: "betty", IID: "i-b", Clean: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.PutLock(activator.HibernatePrefix("", edge.HAForwardHost), marker)
+	x := edge.NewHAForwardScene(t, a)
+	x.EnablePlacement(t, edge.HAForwardOtherHost)
+	x.RefuseOtherHostHandshake(t)
+
+	status, retry, _, err := x.GetHostContext(t.Context(), edge.HAForwardOtherHost, "/refused")
+	if err != nil || status != 503 || retry != "10" {
+		t.Fatalf("refused name: %d Retry-After %q %v, want 503 + 10", status, retry, err)
+	}
+	if next := x.PlacementDecision(t); next.Ref != edge.HAForwardHolder || next.Kind != edge.Placement {
+		t.Fatalf("the holder is no longer a placement peer: %+v", next)
+	}
+	status, _, body, err := x.GetHostContext(t.Context(), edge.HAForwardHost, "/sibling")
+	if err != nil || status != 200 || body != "betty|"+edge.HAForwardHost+"|/sibling" {
+		t.Fatalf("sibling after a refused name: %d %q %v, want betty's 200", status, body, err)
+	}
+	// The refused host itself is not held suspect: its next request is
+	// forwarded again (and refused again by name), not refused here.
+	before := x.Dials()
+	status, _, _, err = x.GetHostContext(t.Context(), edge.HAForwardOtherHost, "/again")
+	if err != nil || status != 503 || x.Dials() == before {
+		t.Fatalf("refused name again: %d %v dials %d -> %d, want a new forward", status, err, before, x.Dials())
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.acquires != 0 {
+		t.Fatalf("annie acquired %d leases, want 0", a.acquires)
+	}
+}
