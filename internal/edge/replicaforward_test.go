@@ -234,14 +234,17 @@ func TestReplicaReloadAndBindingRace(t *testing.T) {
 	if err := e.reg.Upsert(rt); err != nil {
 		t.Fatal(err)
 	}
+	// The work takes seconds of CPU under -race, so a busy machine needs far
+	// longer than an idle one (#2001): only a real deadlock reaches this.
+	const stuck = time.Minute
+	const reloads = 8
+	reloadErrs := make(chan error, reloads) // not t.Error: one may outlast a failed test
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < reloads; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := e.Reload(); err != nil {
-				t.Error(err)
-			}
+			reloadErrs <- e.Reload()
 		}()
 	}
 	wg.Add(1)
@@ -256,12 +259,17 @@ func TestReplicaReloadAndBindingRace(t *testing.T) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(stuck):
 		t.Fatal("Reload deadlock")
+	}
+	for i := 0; i < reloads; i++ {
+		if err := <-reloadErrs; err != nil {
+			t.Error(err)
+		}
 	}
 	select {
 	case <-removed.done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(stuck):
 		t.Fatal("removed job leaked")
 	}
 	p.mu.Lock()
@@ -287,7 +295,7 @@ func TestReplicaReloadAndBindingRace(t *testing.T) {
 	}
 	select {
 	case <-survivor.done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(stuck):
 		t.Fatal("old lifetime job leaked")
 	}
 	e.stopReplicaProbes()

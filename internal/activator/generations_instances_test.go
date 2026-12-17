@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -115,6 +116,8 @@ func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
 	a, b, evs := planActivator(t, WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good})
 	a.GenerationsFile = filepath.Join(dir, "zdd", "generations.json")
 	b.gate = make(chan struct{})
+	openGate := sync.OnceFunc(func() { close(b.gate) })
+	t.Cleanup(openGate) // a failed wait below must not leave the spawn held
 	woke := make(chan error, 1)
 	go func() {
 		done, err := a.beginRequest(context.Background(), genTestRoute(t, "one.example.com"))
@@ -126,7 +129,7 @@ func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
 	waitFor(t, "the spawning build and its fallback pinned before the spawn", func() bool {
 		return len(b.started()) == 0 && slices.Equal(hostsOf(a.GenerationsFile)["one.example.com"], []string{"v1", "v2"})
 	})
-	close(b.gate)
+	openGate()
 	if err := <-woke; err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +138,9 @@ func TestTheGenerationsFileNamesThePlannedBuildBeforeItSpawns(t *testing.T) {
 	// observation is ended by a stop rather than outlasting the test.
 	a.BounceFor("one.example.com", CauseConfig)
 	evs.wait(t, GenCancelled)
+	// The stop publishes once more after that event, and the write would
+	// race the TempDir's removal (#2001).
+	waitForPublications(t, a.GenerationsFile, 3)
 }
 
 // Spec §7.4, §8.1: a planned build the selection gate refuses after the

@@ -259,6 +259,14 @@ func TestConsoleStopCutsStuckHandlerAtBound(t *testing.T) {
 // its bound.
 func TestConsoleStopClosesUpgradedConnections(t *testing.T) {
 	r := newStopRig(t, time.Hour, time.Hour, time.Minute)
+	closedLogged := make(chan struct{})
+	logf := r.stop.logf
+	r.stop.logf = func(format string, a ...any) {
+		logf(format, a...)
+		if strings.Contains(format, "upgraded connection(s)") {
+			close(closedLogged)
+		}
+	}
 	upgraded := make(chan struct{})
 	addr, _, result := r.serve(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		c, buf, err := http.NewResponseController(w).Hijack()
@@ -291,6 +299,10 @@ func TestConsoleStopClosesUpgradedConnections(t *testing.T) {
 	if indexOf(t, ev, "session returned") > indexOf(t, ev, "lease released") {
 		t.Errorf("the session handler returned after the lease release: %v", ev)
 	}
+	// Shutdown runs its hooks on their own goroutines and does not wait for
+	// them, and this one logs after it has closed the connection: serve can
+	// return before the line is written (#1250).
+	guard(t, closedLogged, "the log line for the closed session")
 	if !strings.Contains(r.log(), "closed 1 upgraded connection(s)") {
 		t.Errorf("the closed session is not logged:\n%s", r.log())
 	}

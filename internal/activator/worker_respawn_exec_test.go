@@ -59,7 +59,7 @@ func TestWorkerRespawnRechecksOwnershipAtTheExecAndTheInstall(t *testing.T) {
 				<-entered // past the first ownership check, inside the preparation
 				rep.setErr(errors.New("renewal failed"))
 				close(release)
-				waitFor(t, "the respawn to finish", func() bool { return !r.a.entryRespawning(rt.Host) })
+				waitFor(t, "the respawn to finish", func() bool { return r.a.entryRespawnDone(rt.Host) })
 				if got := r.b.workerEnters(); got != 1 {
 					t.Fatalf("worker spawns begun = %d: the respawn exec'd after its lease was lost", got)
 				}
@@ -88,7 +88,7 @@ func TestWorkerRespawnRechecksOwnershipAtTheExecAndTheInstall(t *testing.T) {
 				r.a.mu.Lock()
 				r.a.respawnWorkerLocked(r.a.entries[rt.Host], nil, "test: the lease fails at the exec", nil)
 				r.a.mu.Unlock()
-				waitFor(t, "the respawn to finish", func() bool { return !r.a.entryRespawning(rt.Host) })
+				waitFor(t, "the respawn to finish", func() bool { return r.a.entryRespawnDone(rt.Host) })
 				if got := r.b.workerStarts(); got != 2 {
 					t.Fatalf("worker starts = %d, want 2 (the wake and the respawn's exec)", got)
 				}
@@ -105,6 +105,16 @@ func TestWorkerRespawnRechecksOwnershipAtTheExecAndTheInstall(t *testing.T) {
 			})
 		}
 	}
+}
+
+// entryRespawnDone reports whether host's respawn has finished with every
+// child it made and left the operation set. entryRespawning is not that:
+// workerRespawning is cleared before a shed child is stopped (#2001).
+func (a *Service) entryRespawnDone(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[host]
+	return e != nil && respawnDoneLocked(e)
 }
 
 // entryPendingStop reports whether host's entry is a stop held pending with
