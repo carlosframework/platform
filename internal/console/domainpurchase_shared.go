@@ -61,9 +61,6 @@ func (s *Server) admitDomainDoor(ctx context.Context, acct *Account, name string
 		return domainAdmission{}, &doorRefusal{Status: http.StatusNotFound}
 	}
 	if ref := s.customDomainRefusal(acct, name); ref != nil {
-		if ref.Status == http.StatusConflict {
-			return domainAdmission{}, domainBuyStateRefusal("plan", http.StatusConflict)
-		}
 		return domainAdmission{}, ref
 	}
 	name, err := domainreg.Normalize(name)

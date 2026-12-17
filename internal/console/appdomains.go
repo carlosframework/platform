@@ -15,6 +15,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -166,5 +167,20 @@ func (s *Server) renderDoorRefusal(w http.ResponseWriter, r *http.Request, ref *
 		return
 	}
 	setNoCapacityRetryAfter(w, ref)
+	// A plan cap answers in the browser's words, with the way to a plan
+	// that lifts it when billing is on (plangate.go).
+	var capErr *planCapError
+	if errors.As(ref.cause, &capErr) {
+		p := s.basePage(r)
+		p.Title, p.Msg = "Refused", capErr.Browser()
+		switch {
+		case capErr.upgrade != "":
+			p.MsgLink, p.MsgLinkText = capErr.upgrade, capMessage("browser.gate.upgrade")
+		case capErr.operator:
+			p.Msg += " " + capMessage("browser.gate.operator")
+		}
+		s.render(w, ref.Status, "message", p)
+		return
+	}
 	s.renderMessage(w, r, ref.Status, "Refused", ref.Msg)
 }

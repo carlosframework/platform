@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/regionlabel"
@@ -117,6 +118,15 @@ type DomainView struct {
 	// form belongs beside the row. A plain domainView row (no claim looked
 	// up) always carries the zero value.
 	Claimed bool
+	// claim is the claim a Settings row was derived from (settingsDomains),
+	// for Check now (domaincheck.go); nil on every other row. backoff is
+	// its issuer rate limit (issuerBackoff), read apart from State.
+	claim   *domains.Claim
+	backoff bool
+	// mixedDNS is set when this page's Check now found the host partly
+	// pointing here: the state's sentence (it may say the DNS is correct)
+	// is left out so the row does not contradict the check.
+	mixedDNS bool
 }
 
 // Status is the one word the Domains table shows: the derived lifecycle
@@ -147,6 +157,9 @@ func (d DomainView) Explain() string {
 	}
 	if d.State == StateLive || d.Detail == "" {
 		return ""
+	}
+	if d.mixedDNS {
+		return d.Guidance
 	}
 	if d.Guidance == "" {
 		return d.Detail

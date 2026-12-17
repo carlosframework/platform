@@ -15,17 +15,17 @@ import (
 // its script or the console chrome's CSS changes (the script tag carries the
 // asset hash; last: the create-app journey). With
 // neither item configured (or both invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-71NXevHyElLo9RcKGYlOhOeb4ER6fNmFm+yKDCGBfgA='"
+const demoClaimFooterBaseStyleHash = "'sha256-KgxygIPBGH8UxDjfsN61LaFQ9tFQttXt0nbxJqwSkSg='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "0ce0fcff67b509a2a6f26d2315c4356845b53930e944d26363361540f0dd5fb1",
-	"template-missing": "5254abf940e04f3c1e481de8f90659d2ed248ea1883acb520f318c86abe433c5",
-	"template-error":   "689ab5c75a175a5f9d8afa66544bdda70c42ebd81ac81cdc5dcdcbbd6d11e13f",
-	"template-claimed": "8096e76c7d7f70eddf89678bf21af41cdd23e023d19f8c26ccdf2e26ff0cd91b",
-	"template-proof":   "a533c521f5c47c3b75852fe0dc4a0f105b359ca05ae56c113d744d709017c740",
-	"error-page":       "66a96c744c283ec11bb80672ad29d02fb287f7c9b538100e59f9272970962242",
-	"get-claim":        "8a13bce0feb9e3bef30b05aef306c2be78b26e080db70049f020bdf158d47613",
-	"get-kept":         "e904c43c740487838fd106c986d70103681bd640fa43033815f40e9f0026e463",
+	"template-zero":    "3b89be66d8b1ec9bb5a7bd97426c505aed4b9448cc2406b14d5e9387dbff0ed9",
+	"template-missing": "807426700730546a5c8aeb9b5c993d29bc490be58922770f664276c135b44a4e",
+	"template-error":   "2a029131e6d2fce965d4b70a16b18c133e0cc0b43710e568b04fa26158527282",
+	"template-claimed": "8c8a4bdc25c51a714ca2bf76d61a4dc7d8a2e918abba505e6bd65c57d6d3da80",
+	"template-proof":   "5760401b1a27374d8fedd1fc75eb1467a308d2245befe2dc4c575c0feceb39d0",
+	"error-page":       "58047b4085879b4654fb819a884509c6e23761e5027b0b1dba4356381b09bfb5",
+	"get-claim":        "026f53222dff6441c5aad5cb95623baea74884edbe26f56cd9b7d0b1966611d2",
+	"get-kept":         "2e9657a0b6ef922734f03f1953bf302ae1290a6faf5d0e5dcbb37c6f2f12d3ab",
 }
 
 const (

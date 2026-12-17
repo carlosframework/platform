@@ -14,8 +14,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | partial | 10 |
 | gap | 82 |
 | cli-only | 22 |
-| console-only | 21 |
-| Total | 184 |
+| console-only | 22 |
+| Total | 185 |
 
 ## account
 
@@ -107,6 +107,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | domains-list | both | `domains list [--app]` | `GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | domains-account | both | `domains list [--all]` | `GET /a/{sqid}/domains` |  | The account's domains, bought here and registered elsewhere, each with its addresses; list shows them too when no app resolves. |
 | domains-account-page | console-only |  | `GET /a/{sqid}/domains/{domain}` |  | One domain's addresses, expiry and the records to set; the CLI list shows the addresses and expiry, and domains list --app the records. |
+| domains-check-now | console-only |  | `POST /a/{sqid}/domains/check/{domain}` |  | Check now on a domain's page looks at its addresses' DNS at once; the CLI list shows the boxes' last reading and has no on-demand check. |
 | domains-attach | both | `domains attach`<br>`domains detach` | `POST /a/{sqid}/apps/{app}/domains/attach`<br>`POST /a/{sqid}/apps/{app}/domains/detach` |  |  |
 | domains-verify | partial | `domains verify` | `POST /a/{sqid}/apps/{app}/domains/attach` |  | There is no Verify button; attaching again verifies. |
 | domains-buy | both | `domains check`<br>`domains buy` | `GET /a/{sqid}/domains/buy`<br>`POST /a/{sqid}/domains/buy/check`<br>`POST /a/{sqid}/domains/buy`<br>`GET /a/{sqid}/domains/purchases/{id}`<br>`GET /a/{sqid}/domains/purchases/{id}/status`<br>`GET /a/{sqid}/apps/{app}/domains/buy`<br>`POST /a/{sqid}/apps/{app}/domains/check`<br>`POST /a/{sqid}/apps/{app}/domains/buy`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}`<br>`GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status` |  | The app-scoped routes only redirect to the account's. |

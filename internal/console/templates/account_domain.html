@@ -92,6 +92,22 @@
 {{range $v.Guidance}}<p class="small">{{.}}</p>{{end}}
 {{end}}
 
+{{with $v.Check}}{{$k := .Copy}}{{$c := .}}{{/* Check now (domaincheck.go): a plain POST back to this
+     page; the answers are kept a few minutes and judged again on each view. */}}
+<section id="check" aria-labelledby="check-title">
+<div class="sectionhead">
+  <h2 id="check-title">{{index $k "title"}}</h2>
+  {{with .Action}}<div class="listctl"><form method="post" action="{{.}}">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <button type="submit" class="btn-sm btn-secondary" data-busy{{with $c.AgainIn}} aria-describedby="check-again"{{end}}>{{index $k "button"}}</button>
+  </form></div>{{end}}
+</div>
+{{with .AgainIn}}<p class="small" id="check-again">{{.}}</p>{{end}}
+{{with .Result}}{{template "domain_check_result" .}}
+{{else}}<p class="small">{{index $k "lede"}}</p>{{end}}
+</section>
+{{end}}
+
 {{with $d.MoveHref}}
 <div class="sectionhead">
   <h2>{{$m.Title}}</h2>
@@ -100,3 +116,17 @@
 <p class="small">{{$m.Note}}</p>
 {{end}}
 {{template "bottom" .}}{{end}}
+
+{{define "domain_check_result"}}{{/* One page's last Check now press (domaincheck.go):
+     the success line only when it holds, each row with its own time. */}}
+{{if .Unavailable}}<p class="small">{{.Unavailable}}</p>{{else}}
+{{with .Pass}}<p class="banner">{{.}}</p>{{end}}
+<div class="tablewrap">
+  <ul class="envvars outcomes">
+    {{range .Rows}}<li><div class="envvar-row"><code class="envvar-name">{{.Host}}</code><span class="envvar-value"><span class="chip {{.Chip}}">{{.Label}}</span></span></div>
+      <p class="envvar-panel small">{{.Detail}}{{if .AtISO}} <time datetime="{{.AtISO}}">{{.AtLine}}</time>{{end}}</p></li>
+    {{end}}
+  </ul>
+</div>
+{{range .Notes}}<p class="small">{{.}}</p>{{end}}
+{{end}}{{end}}

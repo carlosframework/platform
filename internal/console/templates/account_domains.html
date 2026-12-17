@@ -44,10 +44,14 @@
   <h2>{{$c.EmptyTitle}}</h2>
   {{with $v.BuyHref}}<div class="listctl"><a class="btn btn-sm" href="{{.}}">{{$c.Buy}}</a></div>{{end}}
 </div>
-{{if $v.CanAdd}}<p class="small">{{if $v.BuyHref}}{{$c.EmptyLede}}{{else}}{{$c.EmptyLedeAdd}}{{end}}</p>{{end}}
+{{if and $v.CanAdd (not $v.Gate)}}<p class="small">{{if $v.BuyHref}}{{$c.EmptyLede}}{{else}}{{$c.EmptyLedeAdd}}{{end}}</p>{{end}}
 {{end}}
 
-{{if $v.CanAdd}}
+{{if $v.CanAdd}}{{$gate := $v.Gate}}
+{{/* A plan without custom domains (plangate.go): above the add row, a
+     line says so with the way to a plan that has them, and the row's form
+     is switched off. */}}
+{{with $gate}}<p class="small" id="add-gate">{{.Hint}}{{with .UpgradeURL}} <a href="{{.}}">{{$gate.UpgradeText}}</a>{{end}}{{with .Operator}} {{.}}{{end}}</p>{{end}}
 <div class="tablewrap">
   <ul class="envvars">
     <li><details class="envvar" id="add"><summary><span class="envvar-name">{{$c.AddOwn}}</span><span class="envvar-value"></span><span class="envvar-edit"><span class="envvar-when-closed">{{$c.Add}}</span><span class="envvar-when-open">{{$c.Close}}</span></span></summary>
@@ -56,11 +60,11 @@
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <div class="settings-row">
           <label for="add-host">{{$c.AddHost}}</label>
-          <input type="text" id="add-host" name="host" placeholder="{{$c.AddHostPlaceholder}}" autocomplete="off" required>
+          <input type="text" id="add-host" name="host" placeholder="{{$c.AddHostPlaceholder}}" autocomplete="off" required{{if $gate}} disabled aria-describedby="add-gate"{{end}}>
         </div>
         <div class="settings-row">
           <span class="small">{{$c.AttachTo}}</span>
-          {{range $v.AttachApps}}<button type="submit" class="btn-sm btn-secondary" formaction="{{.Action}}" aria-label="{{.Label}}">{{.App}}</button>{{end}}
+          {{range $v.AttachApps}}<button type="submit" class="btn-sm btn-secondary" formaction="{{.Action}}" aria-label="{{.Label}}"{{if $gate}} disabled{{end}}>{{.App}}</button>{{end}}
         </div>
       </form>
       {{else}}<p class="envvar-panel small">{{$c.NoApps}}</p>{{end}}

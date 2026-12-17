@@ -377,6 +377,16 @@
     border: 1px solid var(--rule); border-radius: var(--rst-radius); box-shadow: var(--shadow-module);
   }
   .tablewrap > table:not(.packs) { margin: 0; }
+  /* Settings > Domains & TLS on a phone (app_settings.html): each row's
+     cells stack under their column's name, so status, certificate and
+     guidance read without scrolling sideways. */
+  @media (max-width: 40rem) {
+    table.domains-tls tr:has(> th) { display: none; }
+    table.domains-tls, table.domains-tls tbody, table.domains-tls tr, table.domains-tls td { display: block; width: auto; }
+    table.domains-tls td { padding-top: 0.25rem; padding-bottom: 0.25rem; border-bottom: 0; }
+    table.domains-tls tr:has(> td[data-label]) { border-top: 1px solid var(--rule); padding-top: 0.4rem; }
+    table.domains-tls td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); }
+  }
   .tablewrap > table:not(.packs) :is(th, td):first-child { padding-left: 0.9rem; }
   .tablewrap > table:not(.packs) > :last-child > tr:last-child > :is(th, td) { border-bottom: 0; }
   .tablewrap > table:not(.packs) tr:not(.instance-group) > th { background-color: var(--panel-cool); }

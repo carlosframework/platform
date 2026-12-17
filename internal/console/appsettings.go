@@ -179,6 +179,13 @@ type SettingsView struct {
 	// filter (view.go), and a claim-only row has no route to pair with.
 	Domains  []DomainView
 	BuyReady bool
+	// DomainGate is set when the account's plan does not include custom
+	// domains (plangate.go): the attach form is shown switched off with its
+	// hint, and the buy link is not offered.
+	DomainGate *planGate
+	// DomainCheck is Check now on the Domains rows (domaincheck.go); nil
+	// hides it.
+	DomainCheck *settingsCheckView
 	// OnlyPlatformDomain is true when Domains holds rows but none of them
 	// is a custom one — the state the attach form's empty-state line
 	// ("this app already answers at its platform domain…") is written for.
@@ -398,6 +405,11 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account, r
 	}
 	if reads.domains {
 		sv.Domains = s.settingsDomains(ctx, acct, p.AppName, p.Detail.Domains)
+		sv.DomainGate = s.withPlatformAddresses(ctx, s.customDomainGate(acct), acct)
+		sv.DomainCheck = s.settingsDomainCheck(ctx, acct, p.AppName, sv.Domains)
+		for i := range sv.Domains {
+			sv.Domains[i].mixedDNS = sv.DomainCheck.mixed(strings.ToLower(sv.Domains[i].Domain))
+		}
 	}
 	sv.OnlyPlatformDomain = len(sv.Domains) > 0
 	for _, d := range sv.Domains {
@@ -824,13 +836,22 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 		if c.Account != acct.Sqid || c.App != app {
 			continue
 		}
+		claim := c
 		if c.Instances {
-			out = append(out, s.catchallDomainViews(ctx, acct, app, c, claimed, readings, warm, now)...)
+			// The parent row carries its claim, so Check now lists it as
+			// left out here as on the domain's page (checkExcluded).
+			for _, dv := range s.catchallDomainViews(ctx, acct, app, c, claimed, readings, warm, now) {
+				if dv.Claimed {
+					dv.claim = &claim
+				}
+				out = append(out, dv)
+			}
 			continue
 		}
 		if i, ok := have[strings.ToLower(c.Host)]; ok {
-			out[i].Claimed = true
+			out[i].Claimed, out[i].claim = true, &claim
 			out[i].State, out[i].Reason, out[i].Detail = state(c)
+			out[i].backoff = issuerBackoff(warm[c.Host], now)
 			if c.Regional() && len(s.cfg.RegionIngress) > 0 {
 				out[i].Guidance, out[i].Detail = s.configuredRegionalGuidance(ctx, c)
 			}
@@ -845,7 +866,9 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 			continue
 		}
 		dv := claimDomainView(c.Host, s.dnsTargets(ctx))
+		dv.claim = &claim
 		dv.State, dv.Reason, dv.Detail = state(c)
+		dv.backoff = issuerBackoff(warm[c.Host], now)
 		if c.Regional() {
 			dv.Guidance, dv.Detail = s.configuredRegionalGuidance(ctx, c)
 		}

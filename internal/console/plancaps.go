@@ -25,11 +25,13 @@ import (
 // flash it. Creation refusals have no grace: the cap refuses what is new and
 // never touches what already runs.
 
-// planCapError carries the CLI wording (Error) and, where a browser door can
-// meet it, the browser wording (Browser).
+// planCapError is a plan refusal: the CLI's words, the browser's, and the
+// way to a plan that lifts it (upgrade, the billing page's path) or, for a
+// plan an operator assigned or sponsored, that the operator changes it.
 type planCapError struct {
-	msg, browser string
-	used, limit  int // running things before the proposed change, under the same lock
+	msg, browser, upgrade string
+	operator              bool
+	used, limit           int // running things before the proposed change, under the same lock
 }
 
 func (e *planCapError) Error() string { return e.msg }
@@ -272,7 +274,17 @@ func (s *Server) checkCustomDomains(acct *Account) error {
 	if err != nil || l == nil || l.CustomDomains {
 		return err
 	}
-	return &planCapError{msg: capMessage("cli.cap.custom_domain"), browser: capMessage("browser.cap.custom_domain")}
+	e := &planCapError{msg: capMessage("cli.cap.custom_domain"), browser: capMessage("browser.cap.custom_domain")}
+	e.upgrade, e.operator = s.planChange(acct)
+	// The CLI reader has no link to follow, so the words name the page. A
+	// console with no Origin configured cannot name it, and says only no.
+	if origin := strings.TrimRight(s.cfg.Origin, "/"); e.upgrade != "" && origin != "" {
+		e.msg += ". " + capMessage("cli.cap.upgrade", origin+e.upgrade)
+	}
+	if e.operator {
+		e.msg += ". " + capMessage("cli.cap.operator")
+	}
+	return e
 }
 
 func isPlanCap(err error) bool {
@@ -317,7 +329,7 @@ func (s *Server) customDomainRefusal(acct *Account, host string) *doorRefusal {
 	}
 	if err := s.checkCustomDomains(acct); err != nil {
 		if isPlanCap(err) {
-			return &doorRefusal{Status: http.StatusConflict, Msg: err.Error()}
+			return &doorRefusal{Status: http.StatusConflict, Msg: err.Error(), cause: err}
 		}
 		return &doorRefusal{Status: http.StatusBadGateway, Msg: planCheckFailedCopy}
 	}
@@ -328,7 +340,7 @@ func (s *Server) customDomainRefusal(acct *Account, host string) *doorRefusal {
 // a plan cap (the only 409 customDomainRefusal returns).
 func capOrError(ref *doorRefusal) map[string]any {
 	body := map[string]any{"error": ref.Msg}
-	if ref.Status == http.StatusConflict {
+	if ref.Status == http.StatusConflict || isPlanCap(ref.cause) {
 		body["code"] = "cap"
 	}
 	return body

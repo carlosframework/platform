@@ -168,6 +168,11 @@ func (s *Server) pointBoughtDomain(ctx context.Context, h signinHold, acct *Acco
 	if live != nil {
 		return false, &doorRefusal{Status: http.StatusConflict, Msg: domainPointCopy.Buying}
 	}
+	// A plan without custom domains: refused here, before the zone is
+	// written or a purged app's claim released, not by the attach after.
+	if ref := s.customDomainRefusal(acct, domain); ref != nil {
+		return false, ref
+	}
 	m, err := s.pointedManagedSet(ctx, domain, acct.Sqid)
 	if err == nil {
 		err = s.cfg.ZoneHost.SetManaged(ctx, zonehost.Zone{ID: reg.ZoneID, Domain: reg.Domain}, m)

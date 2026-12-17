@@ -30,6 +30,19 @@ var capCopy = map[string]string{
 	"browser.cap.members_join": "This account is full on its plan. Ask an owner to move it to a paid plan.",
 	"cli.cap.members":          "this plan has room for %d people. move to a paid plan to add more",
 	"cli.cap.members_join":     "this account is full on its plan. ask an owner to move it to a paid plan",
+	// DRAFT, pending Paul's copy review (branch console-plan-gates): the
+	// custom-domain gate beside a switched-off control (plangate.go), the
+	// link to the billing page from that gate and from a browser refusal,
+	// and the CLI refusal's pointer to the same page (%s: its full URL).
+	"browser.gate.custom_domain": "This account's plan does not include custom domains.",
+	"browser.gate.unread":        "This account's plan can't be read right now, so custom domains can't be added. Try again later.",
+	"browser.gate.upgrade":       "Upgrade plan",
+	"cli.cap.upgrade":            "to upgrade, open %s",
+	// Same review: a plan an operator assigned or sponsored (no upgrade
+	// to buy), and the Settings form left on for platform addresses.
+	"browser.gate.operator":      "Ask your operator to change this account's plan.",
+	"cli.cap.operator":           "ask your operator to change this account's plan",
+	"browser.gate.platform_only": "You can still attach a platform name ending in",
 }
 
 // planCheckFailedCopy is the approved answer when an account's plan could

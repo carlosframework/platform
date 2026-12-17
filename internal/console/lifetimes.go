@@ -320,6 +320,10 @@ func writeDoorRefusalJSON(w http.ResponseWriter, r *http.Request, ref *doorRefus
 		http.NotFound(w, r)
 		return
 	}
+	if isPlanCap(ref.cause) {
+		jsonErrorCode(w, ref.Status, "cap", ref.Msg)
+		return
+	}
 	jsonError(w, ref.Status, ref.Msg)
 }
 

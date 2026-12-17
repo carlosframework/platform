@@ -364,6 +364,10 @@ type cliLimits struct {
 	// regardless of person or service: the exemption never depended on
 	// which kind of caller it was, so neither does this ceiling.
 	domainsCeiling *rateLimiter
+	// checkNow is the domain page's Check now button: its per-domain and
+	// console-wide limits, and the results waiting for their page
+	// (domaincheck.go).
+	checkNow *domainCheckNow
 }
 
 func newCLILimits() *cliLimits {
@@ -407,6 +411,7 @@ func newCLILimits() *cliLimits {
 		wildFail:  newRateLimiter(wildFailBurst, cliRateWindow),
 
 		domainsCeiling: newRateLimiter(domainsCeilingBurst, cliRateWindow),
+		checkNow:       newDomainCheckNow(),
 	}
 }
 

@@ -80,20 +80,35 @@ bucket keys and stays.</p>
 {{if eq .SettingsSection "domains"}}
 <h2>Domains &amp; TLS</h2>
 <p class="small"><a href="{{.Base}}/domains">{{.DomainsCopy.AllDomains}}</a></p>
+{{with .Settings.DomainCheck}}{{with .Results}}<div id="domains-check">
+{{range .}}<h3>{{$.Settings.DomainCheck.Copy.title}}: {{.Domain}}</h3>
+{{template "domain_check_result" .Result}}
+{{end}}</div>{{end}}{{end}}
 {{if .Settings.Domains}}
 <div class="tablewrap">
-<table>
+<table class="domains-tls">
   <tr><th>Domain</th><th>Type</th><th>Status</th><th>Certificate</th></tr>
   {{range $i, $d := .Settings.Domains}}
   <tr>
-    <td><code>{{$d.Domain}}</code></td>
-    <td>{{$d.Type}}</td>
-    <td>{{with $d.Status}}{{.}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
-    <td>{{if $d.TLS}}{{$d.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
+    <td data-label="Domain"><code>{{$d.Domain}}</code></td>
+    <td data-label="Type">{{$d.Type}}</td>
+    <td data-label="Status">{{with $d.Status}}{{.}}{{else}}<span title="unknown — not checked yet">—</span>{{end}}</td>
+    <td data-label="Certificate">{{if $d.TLS}}{{$d.TLS}}{{else}}<span title="unknown">—</span>{{end}}</td>
   </tr>
   {{with $d.Explain}}
   <tr><td colspan="4" class="small">{{.}}</td></tr>
   {{end}}
+  {{with $.Settings.DomainCheck}}{{with index .Actions $d.Domain}}
+  <tr><td colspan="4" class="small">
+    <form method="post" action="{{.}}" class="settings-row">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="back" value="{{$.Settings.DomainCheck.Back}}">
+      <input type="hidden" name="host" value="{{$d.Domain}}">
+      <button type="submit" class="btn-sm btn-secondary" data-busy>{{index $.Settings.DomainCheck.Copy "button"}}</button>
+      {{with index $.Settings.DomainCheck.AgainIn $d.Domain}}<span class="small">{{.}}</span>{{end}}
+    </form>
+  </td></tr>
+  {{end}}{{end}}
   {{if and $.IsOwner $d.Claimed}}
   <tr><td colspan="4" class="small">
     <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/domains/detach" class="settings-row">
@@ -111,20 +126,28 @@ bucket keys and stays.</p>
 </div>
 {{else}}<p class="small">No domains yet — the first shipped route brings one.</p>{{end}}
 {{if .IsOwner}}
-{{if .Settings.BuyReady}}<p><a href="{{.Base}}/domains/buy?app={{.Detail.App}}">{{.DomainBuyCopy.title}}</a></p>{{end}}
+{{/* A plan without custom domains (plangate.go): the form stays in view,
+     switched off, with why and the way to a plan that has them; or, where
+     names under the account's own address may still be attached, on for
+     those names only. */}}
+{{$gate := .Settings.DomainGate}}{{$off := false}}{{with $gate}}{{if not .PlatformSuffixes}}{{$off = true}}{{end}}{{end}}
+{{if and .Settings.BuyReady (not $gate)}}<p><a href="{{.Base}}/domains/buy?app={{.Detail.App}}">{{.DomainBuyCopy.title}}</a></p>{{end}}
 <h3>Attach a custom domain</h3>
-{{if .Settings.OnlyPlatformDomain}}<p class="small">This app already answers
-at its platform domain; attaching adds addresses, it never removes one.</p>{{end}}
+{{with $gate}}<p class="small" id="attach-gate">{{.Hint}}{{with .PlatformLine}} {{.}} {{range $i, $x := $gate.PlatformSuffixes}}{{if $i}}, {{end}}<code>{{$x}}</code>{{end}}.{{end}}{{with .UpgradeURL}} <a href="{{.}}">{{$gate.UpgradeText}}</a>{{end}}{{with .Operator}} {{.}}{{end}}</p>
+{{else}}{{if .Settings.OnlyPlatformDomain}}<p class="small">This app already answers
+at its platform domain; attaching adds addresses, it never removes one.</p>{{end}}{{end}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/domains/attach" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label for="attach-host">Domain</label>
-  <input type="text" id="attach-host" name="host" value="{{.SettingsDomain}}" placeholder="www.example.com" required>
+  {{if and $gate (not $off)}}<input type="text" id="attach-host" name="host" value="{{.SettingsDomain}}" placeholder="shop.{{index $gate.PlatformSuffixes 0}}" pattern="{{$gate.Pattern}}" required aria-describedby="attach-gate">
+  {{else}}<input type="text" id="attach-host" name="host" value="{{.SettingsDomain}}" placeholder="www.example.com" required{{if $off}} disabled aria-describedby="attach-gate"{{end}}>{{end}}
   {{if .Settings.NeedsChannel}}
   <label for="attach-channel">Channel</label>
-  <input type="text" id="attach-channel" name="channel" value="{{.SettingsChannel}}" placeholder="channel (e.g. stable)">
+  <input type="text" id="attach-channel" name="channel" value="{{.SettingsChannel}}" placeholder="channel (e.g. stable)"{{if $off}} disabled{{end}}>
   {{end}}
-  <button type="submit" class="btn-sm">Attach domain</button>
+  <button type="submit" class="btn-sm"{{if $off}} disabled{{end}}>Attach domain</button>
 </form>
+{{if not $gate}}
 <p class="small">Point the domain's DNS at this deployment — once it is
 attached, the row above says exactly what to create. The platform obtains the
 certificate itself and renews it, so nothing has to visit the domain
@@ -134,6 +157,7 @@ makes each instance also answer at <code>&lt;label&gt;.example.com</code>, where
 the label is the first part of its own hostname. <code>example.com</code> must
 already be attached to an app in this account, and a wildcard DNS record
 (<code>*</code>) must point here.</p>
+{{end}}
 {{end}}
 
 {{with .Settings.Signin}}{{/* The words are the approved sign-in gate copy: settings.heading,

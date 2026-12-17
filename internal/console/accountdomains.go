@@ -17,10 +17,12 @@ type domainAddress struct {
 	Host, App  string
 	AppInTrash bool
 	State      string // the attach state (live, pending-dns, ...), as the app's Domains tab shows it
+	Detail     string // the state's sentence (domainState), which Check now repeats for a failing certificate
 	// Wildcard and Regional are the claim's: a wildcard needs its
 	// certificate's delegation record, a regional claim points per region.
 	Wildcard, Regional bool
 	claim              domains.Claim // the claim the address is, for its DNS advice (claimDNSAdvice)
+	backoff            bool          // its issuer rate limit, for Check now (issuerBackoff)
 }
 
 // domainCard is one registrable domain the account uses (spec §11.3): bought
@@ -184,13 +186,13 @@ func (s *Server) domainCardAddresses(ctx context.Context, acct *Account, only st
 	for app, rows := range byApp {
 		// nil routed: the state of a claim-backed row does not depend on
 		// the app's registry routes, and the routes cost a full app view.
-		states := map[string]string{}
+		states := map[string]DomainView{}
 		for _, dv := range s.settingsDomains(ctx, acct, app, nil) {
-			states[strings.ToLower(dv.Domain)] = dv.State
+			states[strings.ToLower(dv.Domain)] = dv
 		}
 		for _, r := range rows {
 			a := &r.card.Addresses[r.i]
-			a.State = states[a.Host]
+			a.State, a.Detail, a.backoff = states[a.Host].State, states[a.Host].Detail, states[a.Host].backoff
 		}
 	}
 	return nil

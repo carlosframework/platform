@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"fmt"
+	"html"
 	"net/url"
 	"strings"
 	"testing"
@@ -97,6 +98,9 @@ func TestBuyAdmissionNeutralityGuard(t *testing.T) {
 					wantMessage = f.srv.customDomainRefusal(f.acct, unheld).Msg
 				}
 				for _, transport := range []string{"cli", "browser"} {
+					if tc.name == "plan" && transport == "browser" {
+						wantMessage = html.EscapeString(capMessage("browser.cap.custom_domain") + " " + capMessage("browser.gate.operator"))
+					}
 					var wantBody string
 					for _, door := range []string{"check", "purchases"} {
 						for _, name := range []string{unheld, held} {

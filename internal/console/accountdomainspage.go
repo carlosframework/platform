@@ -110,13 +110,17 @@ type domainTile struct {
 }
 
 type accountDomainsView struct {
-	Eyebrow      string
-	Tiles        []domainTile
-	Count        string
-	Cards        []domainCardView
-	BuyHref      string            // owners, when buying is configured
-	AttachApps   []domainAppAction // owners: the add form's apps
-	CanAdd       bool
+	Eyebrow    string
+	Tiles      []domainTile
+	Count      string
+	Cards      []domainCardView
+	BuyHref    string            // owners, when buying is configured
+	AttachApps []domainAppAction // owners: the add form's apps
+	CanAdd     bool
+	// Gate is set for an owner whose plan does not include custom domains
+	// (plangate.go): the add form is shown switched off and nothing to buy
+	// is offered.
+	Gate         *planGate
 	ShowContacts bool
 	Contacts     []domainContactRow
 	// ContactsAction is the add form's door and AddFields its fields, set
@@ -147,6 +151,8 @@ type domainPageView struct {
 	// PathRoutes is every address's published prefix map (#1722), sorted
 	// by address and then prefix; shown to every member, as the CLI read is.
 	PathRoutes []domainPathRow
+	// Check is the Check DNS section (domaincheck.go); nil hides it.
+	Check *domainCheckView
 }
 
 // domainPathRow is one prefix of an address's published map.
@@ -290,7 +296,11 @@ func (s *Server) domainCurrency(acct *Account) string {
 
 // domainCardFor is the card's view. owner and ready decide the owner's
 // actions; detachable is the apps whose detach door the viewer may use.
-func (s *Server) domainCardFor(acct *Account, c domainCard, currency string, owner, ready bool, detachable map[string]bool) domainCardView {
+// entitled is whether the account's plan includes custom domains
+// (customDomainGate nil): pointing a bought domain and moving one in start
+// a custom domain, so they are offered only then. A purchase's status and
+// detach stay whatever the plan.
+func (s *Server) domainCardFor(acct *Account, c domainCard, currency string, owner, ready, entitled bool, detachable map[string]bool) domainCardView {
 	v := domainCardView{Domain: c.Domain, Href: domainPageURL(acct, c.Domain), Bought: c.Registration != nil}
 	base := domainsBase(acct)
 	for _, a := range c.Addresses {
@@ -328,10 +338,10 @@ func (s *Server) domainCardFor(acct *Account, c domainCard, currency string, own
 		v.ExpiresText, v.ExpiresISO = v.expires.Format("2 Jan 2006"), v.expires.Format("2006-01-02")
 		v.Price = s.domainRenewPrice(c.Domain, currency)
 		v.DNSElsewhere = r.ZoneID == ""
-		if owner && ready && !v.Buying && !v.DNSElsewhere && len(v.Addresses) == 0 {
+		if owner && ready && entitled && !v.Buying && !v.DNSElsewhere && len(v.Addresses) == 0 {
 			v.PointHref = v.Href + "#point"
 		}
-	} else if owner && ready && !v.Buying && domainRegistrable(c.Domain) != "" {
+	} else if owner && ready && entitled && !v.Buying && domainRegistrable(c.Domain) != "" {
 		// Registered elsewhere, nothing in flight: Task 9's transfer form.
 		v.MoveHref = domainTransferURL(acct, c.Domain)
 	}
@@ -393,7 +403,8 @@ func (s *Server) domainsOverview(ctx context.Context, acct *Account, owner bool,
 	if owner {
 		apps = s.domainActionApps(ctx, acct)
 		v.AttachApps = domainAppActions(acct, apps, "attach", domainsPageCopy.AttachToApp)
-		if ready {
+		v.Gate = s.customDomainGate(acct)
+		if ready && v.Gate == nil {
 			v.BuyHref = domainBuyURL(acct.Sqid, "")
 		}
 	}
@@ -401,7 +412,7 @@ func (s *Server) domainsOverview(ctx context.Context, acct *Account, owner bool,
 	detachable := detachableApps(apps)
 	live, total, next := 0, 0, -1
 	for _, c := range cards {
-		cv := s.domainCardFor(acct, c, currency, owner, ready, detachable)
+		cv := s.domainCardFor(acct, c, currency, owner, ready, v.Gate == nil, detachable)
 		live, total = live+cv.live, total+cv.total
 		if cv.Bought && (next < 0 || cv.expires.Before(v.Cards[next].expires)) {
 			next = len(v.Cards)
@@ -487,6 +498,7 @@ func (s *Server) handleAccountDomain(w http.ResponseWriter, r *http.Request) {
 	p.ActiveNav = "domains"
 	p.MobileParent = &navLink{Label: domainsPageCopy.Title, Href: p.Nav + "/domains"}
 	p.DomainPage = s.domainPage(ctx, acct, role == RoleOwner, *card)
+	p.DomainPage.Check = s.domainCheckFor(r, acct, *card)
 	s.render(w, http.StatusOK, "account_domain", p)
 }
 
@@ -496,7 +508,8 @@ func (s *Server) domainPage(ctx context.Context, acct *Account, owner bool, c do
 	if owner {
 		apps = s.domainActionApps(ctx, acct)
 	}
-	cv := s.domainCardFor(acct, c, s.domainCurrency(acct), owner, ready, detachableApps(apps))
+	entitled := owner && s.customDomainGate(acct) == nil
+	cv := s.domainCardFor(acct, c, s.domainCurrency(acct), owner, ready, entitled, detachableApps(apps))
 	v := &domainPageView{Eyebrow: domainsFill(domainsPageCopy.PageEyebrow, "{account}", acct.Name), Card: cv,
 		PathRoutes: domainPathRows(c)}
 	if !cv.Bought {
@@ -512,12 +525,12 @@ func (s *Server) domainPage(ctx context.Context, acct *Account, owner bool, c do
 		v.Tiles = append(v.Tiles, domainTile{Label: domainsPageCopy.TilePrice, Value: cv.Price})
 	}
 	if cv.DNSElsewhere {
-		s.domainPageDNSElsewhere(ctx, acct, owner, c, v)
+		s.domainPageDNSElsewhere(ctx, acct, owner, entitled, c, v)
 		return v
 	}
 	// Moving a bought domain is detach, then point: say so beside Detach
 	// where pointing is possible.
-	if owner && ready && !cv.Buying {
+	if owner && ready && entitled && !cv.Buying {
 		for _, a := range cv.Addresses {
 			v.MoveHint = v.MoveHint || a.DetachAction != ""
 		}
@@ -526,7 +539,7 @@ func (s *Server) domainPage(ctx context.Context, acct *Account, owner bool, c do
 		v.PointTitle = domainsPageCopy.PointAtApp
 		v.PointApps = domainAppActions(acct, apps, "point", domainsPageCopy.PointToApp)
 		v.PointNote = domainsFill(domainsPageCopy.PointNote, "{domain}", c.Domain)
-	} else if app := pointRetryApp(c); owner && ready && !cv.Buying && app != "" && detachableApps(apps)[app] {
+	} else if app := pointRetryApp(c); owner && ready && entitled && !cv.Buying && app != "" && detachableApps(apps)[app] {
 		// Pointing is not finished: the point door, again at the same app,
 		// completes a partial or pending attach.
 		v.PointTitle = domainPointRetryCopy.Title
@@ -543,12 +556,12 @@ func (s *Server) domainPage(ctx context.Context, acct *Account, owner bool, c do
 // at its DNS host (the registered-elsewhere advice), the line saying where
 // its DNS is, and for owners the way to attach an address. No Point, no
 // pointing retry, no move hint, and nothing says its records are managed.
-func (s *Server) domainPageDNSElsewhere(ctx context.Context, acct *Account, owner bool, c domainCard, v *domainPageView) {
+func (s *Server) domainPageDNSElsewhere(ctx context.Context, acct *Account, owner, entitled bool, c domainCard, v *domainPageView) {
 	v.Registrant = domainRegistrant(c.Registration.Registrant, owner)
 	v.Records, v.Guidance = s.domainRecordsToSet(ctx, c.Addresses)
 	v.RecordsNote = domainsFill(domainDNSElsewhereCopy.RecordsNote, "{domain}", c.Domain)
 	v.DNSElsewhereLine = domainsFill(domainDNSElsewhereCopy.Line, "{domain}", c.Domain)
-	if owner {
+	if entitled {
 		v.AddAddressHref = domainsBase(acct) + "/domains#add"
 	}
 }

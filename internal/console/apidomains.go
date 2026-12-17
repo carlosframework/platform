@@ -427,6 +427,10 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		}
 		created, ref := s.attachInstanceCatchall(ctx, acct, app, parent, principal, message)
 		if ref != nil {
+			if isPlanCap(ref.cause) {
+				jsonErrorCode(w, ref.Status, "cap", ref.Msg)
+				return
+			}
 			jsonError(w, ref.Status, ref.Msg)
 			return
 		}

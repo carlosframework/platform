@@ -217,6 +217,12 @@ var routeDecls = []routeDecl{
 	// configured.
 	{Pattern: "GET /a/{sqid}/domains", Handler: (*Server).handleAccountDomains},
 	{Pattern: "GET /a/{sqid}/domains/{domain}", Handler: (*Server).handleAccountDomain},
+	// Check now on a domain's page (domaincheck.go): a member looks at its
+	// addresses' DNS at once. Under /domains/check/, not
+	// /domains/{domain}/check, which the mux refuses beside
+	// /domains/contacts/{id}. Not registered on a host-claim console, as the
+	// buy doors beside it are not (domainCheckFor offers no button there).
+	{Pattern: "POST /a/{sqid}/domains/check/{domain}", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainCheck},
 	// Buying at the account (accountdomainbuy.go, Plan 2a Task 9): the
 	// three-step page, its search and its purchase, the purchase card
 	// Checkout returns to and its poll, and the saved contacts' forms.

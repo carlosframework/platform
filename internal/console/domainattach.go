@@ -82,7 +82,9 @@ type doorRefusal struct {
 	haCapacityRetryAfter int
 	// cause is the error behind the refusal, when a caller needs more than
 	// Msg: policyWriter's *lease.HeldError, which inference's doors answer
-	// in their own words (inferenceLeaseRefusal). No writer answers it.
+	// in their own words (inferenceLeaseRefusal), and customDomainRefusal's
+	// *planCapError, which renderDoorRefusal answers in the browser's words
+	// with its upgrade link. No JSON writer answers it.
 	cause error
 }
 
