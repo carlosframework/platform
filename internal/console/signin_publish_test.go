@@ -1211,9 +1211,20 @@ func (w *signinRenewWorld) open(t *testing.T) *Store {
 // returned stop is called.
 func (w *signinRenewWorld) console(t *testing.T) (srv *Server, stop func()) {
 	t.Helper()
+	return w.consoleWithStage(t, nil)
+}
+
+// Install the hook with its server before the renewal goroutine starts.
+func (w *signinRenewWorld) consoleWithStage(t *testing.T, hook func(*Server, context.Context, string, string) error) (srv *Server, stop func()) {
+	t.Helper()
 	srv, err := NewServer(Config{Releases: w.store, Key: w.priv, ReleasePub: w.pub}, w.open(t))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if hook != nil {
+		useSigninStage(t, func(ctx context.Context, sqid, stage string) error {
+			return hook(srv, ctx, sqid, stage)
+		})
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -1416,8 +1427,7 @@ func signinRenewRun(t *testing.T, sc signinRenewScenario, edgeStart time.Duratio
 	end := start.Add(560 * time.Second)
 	var mu sync.Mutex
 	attempt := -1
-	var srv *Server
-	useSigninStage(t, func(ctx context.Context, s, stage string) error {
+	hook := func(srv *Server, ctx context.Context, s, stage string) error {
 		mu.Lock()
 		if stage == "slot" {
 			attempt++
@@ -1453,13 +1463,12 @@ func signinRenewRun(t *testing.T, sc signinRenewScenario, edgeStart time.Duratio
 		}
 		<-ctx.Done()
 		return ctx.Err()
-	})
+	}
 	var e *signinEdgeWatch
 	if edgeStart >= 0 {
 		e = startSigninEdgeWatch(t, w, accts, edgeStart, end)
 	}
-	var stop func()
-	srv, stop = w.console(t)
+	_, stop := w.consoleWithStage(t, hook)
 	signinBubbleWait(time.Until(end))
 	stop()
 	synctest.Wait()
@@ -1632,8 +1641,7 @@ func TestSigninRenewalBookkeepingFailureRetries(t *testing.T) {
 		var mu sync.Mutex
 		attempt := -1
 		failedAt := time.Time{}
-		var srv *Server
-		useSigninStage(t, func(ctx context.Context, _, stage string) error {
+		hook := func(srv *Server, ctx context.Context, _, stage string) error {
 			mu.Lock()
 			if stage == "slot" {
 				attempt++
@@ -1654,11 +1662,10 @@ func TestSigninRenewalBookkeepingFailureRetries(t *testing.T) {
 				}()
 			}
 			return nil
-		})
+		}
 		end := start.Add(300 * time.Second)
 		e := startSigninEdgeWatch(t, w, accts, 0, end)
-		var stop func()
-		srv, stop = w.console(t)
+		_, stop := w.consoleWithStage(t, hook)
 		signinBubbleWait(200 * time.Second)
 		// The failed attempt's list is valid on the edge, published_at did
 		// not advance, and the retry has not yet come.
