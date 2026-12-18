@@ -121,7 +121,28 @@ func TestSigninPassSignVerify(t *testing.T) {
 	parts := strings.Split(raw, ".")
 	refuse("padded", parts[0]+"=."+parts[1], testNow)
 	refuse("three parts", raw+".x", testNow)
-	refuse("std alphabet", strings.NewReplacer("-", "+", "_", "/").Replace(raw), testNow)
+	// Std alphabet: the same pass, both parts re-encoded with + and /. A
+	// wire with no - or _ (about one random pass in fifteen) re-encodes to
+	// itself, so walk fixed sids until one does not. Signing is
+	// deterministic, so every run picks the same sid.
+	for i := 0; ; i++ {
+		if i == 256 {
+			t.Fatal("std alphabet: no sid in 256 gives a wire with - or _")
+		}
+		q := p
+		q.SID = hex.EncodeToString(append(make([]byte, 15), byte(i)))
+		w, err := SignPass(testRoot, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if std := stdAlphabet(t, w); std != w {
+			if _, err := VerifyPass(pub, w, target(), testNow); err != nil {
+				t.Fatalf("std alphabet control: %v", err)
+			}
+			refuse("std alphabet", std, testNow)
+			break
+		}
+	}
 	refuse("empty", "", testNow)
 	refuse("huge", strings.Repeat("a", 5000)+"."+parts[1], testNow)
 	refuse("tampered", tamperAt(parts[0], 10)+"."+parts[1], testNow)
@@ -938,6 +959,18 @@ func TestSigninCutoffsStandAlone(t *testing.T) {
 	if !c.Voids(tSub, 1_799_999_000) || !c.Voids(strings.Repeat("b", 64), 1_799_990_000) {
 		t.Fatal("the index followed its list")
 	}
+}
+
+// stdAlphabet re-encodes a base64url payload.signature wire in the
+// standard alphabet, still unpadded.
+func stdAlphabet(t *testing.T, wire string) string {
+	t.Helper()
+	a, b, ok := strings.Cut(wire, ".")
+	if !ok {
+		t.Fatalf("no dot in %q", wire)
+	}
+	return base64.RawStdEncoding.EncodeToString(mustB64URL(t, a)) + "." +
+		base64.RawStdEncoding.EncodeToString(mustB64URL(t, b))
 }
 
 // tamperAt returns s with the character at i replaced by a different one.

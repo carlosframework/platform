@@ -263,8 +263,10 @@ func (w mediaWitness) boot(t *testing.T, extra ...string) *runningConsole {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	started := time.Now()
 	listening := make(chan struct{})
 	drained := make(chan struct{})
+	var readErr error // the scanner's, set before drained closes
 	go func() {
 		defer close(drained)
 		var once sync.Once
@@ -282,25 +284,71 @@ func (w mediaWitness) boot(t *testing.T, extra ...string) *runningConsole {
 				once.Do(func() { close(listening) })
 			}
 		}
+		readErr = sc.Err()
 	}()
+	// wait reaps serve once, after its stderr is drained (StderrPipe's
+	// rule), and answers how it ended.
+	var waitOnce sync.Once
+	var waitErr error
+	wait := func() error {
+		<-drained
+		waitOnce.Do(func() { waitErr = cmd.Wait() })
+		return waitErr
+	}
+	// waitWithin reaps serve, killing it first if it has not ended within
+	// d: a serve that closed its stderr but kept running would otherwise
+	// hold the test past its own timeouts. After the kill it also closes
+	// the stderr pipe, so the reader ends even when a grandchild that
+	// inherited stderr keeps it open. killed says the test ended it.
+	waitWithin := func(d time.Duration) (killed bool, err error) {
+		done := make(chan error, 1)
+		go func() { done <- wait() }()
+		select {
+		case err = <-done:
+			return false, err
+		case <-time.After(d):
+			_ = cmd.Process.Kill()
+			_ = stderr.Close()
+			return true, <-done
+		}
+	}
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-drained:
-		case <-time.After(30 * time.Second):
-			_ = cmd.Process.Kill()
-			<-drained
-		}
-		_ = cmd.Wait()
+		_, _ = waitWithin(30 * time.Second)
 	})
 	select {
 	case <-listening:
 	case <-drained:
-		t.Fatalf("serve exited before listening:\n%s", c.output())
+		// Say how it ended: an exit status, a signal, or (with the process
+		// still running) a stderr the test could not read.
+		if readErr != nil {
+			t.Fatalf("serve's stderr could not be read before it listened: %v\n%s", readErr, c.output())
+		}
+		// The time is for matching against the machine's log (an OOM kill).
+		killed, err := waitWithin(10 * time.Second)
+		how := exitDescription(err, cmd.ProcessState)
+		if killed {
+			how = "stderr closed but it kept running, so the test killed it"
+		}
+		t.Fatalf("serve exited before listening (%s, %v after its start at %s):\n%s",
+			how, time.Since(started).Round(time.Millisecond),
+			started.UTC().Format(time.RFC3339Nano), c.output())
 	case <-time.After(90 * time.Second):
 		t.Fatalf("serve did not reach its listener:\n%s", c.output())
 	}
 	return c
+}
+
+// exitDescription says how a reaped process ended, with the signal named
+// when one ended it.
+func exitDescription(err error, ps *os.ProcessState) string {
+	if ps == nil {
+		return fmt.Sprintf("not reaped: %v", err)
+	}
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return fmt.Sprintf("killed by signal %d (%v), pid %d", ws.Signal(), ws.Signal(), ps.Pid())
+	}
+	return fmt.Sprintf("%v, pid %d", ps, ps.Pid())
 }
 
 // mediaStatus is the part of GET /api/cli/system/media the wiring decides.
