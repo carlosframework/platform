@@ -287,12 +287,13 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 			subject = c.host
 		}
 		return s.dataTransferRefusal(ctx, dataTransfer{
-			logTag: c.logTag,
-			recs:   []transferRec{{c.host, c.pool}},
-			to:     c.region,
-			what:   func(place string) string { return subject + " can't be created in " + place },
-			taken:  func(string) string { return c.taken },
-			unsure: c.unsure,
+			creating: true,
+			logTag:   c.logTag,
+			recs:     []transferRec{{c.host, c.pool}},
+			to:       c.region,
+			what:     func(place string) string { return subject + " can't be created in " + place },
+			taken:    func(string) string { return c.taken },
+			unsure:   c.unsure,
 		})
 	}
 	kind := "instance"

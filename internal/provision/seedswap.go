@@ -238,7 +238,21 @@ func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cf
 		}
 		owners = o
 	}
-	if reason := importRefusal(rec, existing, cfg, owners, isNested); reason != "" {
+	reason := importRefusal(rec, existing, cfg, owners, isNested)
+	if reason == "" && rec.Seed.CheckStorage {
+		if cfg.Seeds.CheckImport == nil {
+			return
+		}
+		clear, err := cfg.Seeds.CheckImport(ctx, cfg.DataDir, rec.Host, rec.Seed.ID)
+		if err != nil {
+			log.Printf("provision: %s: import deferred: storage check: %v", rec.Host, err)
+			return
+		}
+		if !clear {
+			reason = "The box found other data for this hostname. Ask a system operator to check it."
+		}
+	}
+	if reason != "" {
 		if _, err := SetRecordSeed(ctx, s, rec.Account, rec.App, rec.Host, SeedRefuse(rec.Seed.ID, reason)); err != nil {
 			log.Printf("provision: %s: record the import's refusal (%s): %v", rec.Host, reason, err)
 			return

@@ -30,7 +30,11 @@ import (
 //
 // 4 adds fleet file seeds: a box that places, and rolls back, a file seed on
 // a customer fleet (fleet seeded create design §3.4).
-const ProtocolVersion = 4
+//
+// 5 checks import storage on the box before swapping a reused hostname.
+const ProtocolVersion = 5
+
+const ImportReuseProtocol = 5
 
 // FileSeedProtocol is the protocol a region file seed needs of every box in
 // its region (fleet seeded create plan D1). A fleet file seed needs a higher

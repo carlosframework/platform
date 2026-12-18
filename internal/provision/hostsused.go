@@ -46,15 +46,27 @@ const (
 var ErrKindChange = errors.New("provision: a record's kind cannot change")
 
 // HostUse is a mark's body. It records who first marked the hostname and
-// why; nothing reads it back as authority, since the mark's presence alone
-// is the fact.
+// why. A released name stays marked. Only import can use its additional
+// binding, and only after checking storage again.
 type HostUse struct {
-	Host    string    `json:"host"`
-	Account string    `json:"account"`
-	App     string    `json:"app"`
-	Kind    string    `json:"kind"`
-	Source  string    `json:"source"`
-	At      time.Time `json:"at"`
+	Host    string     `json:"host"`
+	Account string     `json:"account"`
+	App     string     `json:"app"`
+	Kind    string     `json:"kind"`
+	Source  string     `json:"source"`
+	At      time.Time  `json:"at"`
+	Import  *ImportUse `json:"import,omitempty"`
+}
+
+// ImportUse binds a single attempt to the exact input and app lifetime.
+// Only the finish of a rolled-back seed can make this binding retryable.
+type ImportUse struct {
+	ID          string     `json:"id"`
+	Fingerprint string     `json:"fingerprint"`
+	RolledBack  bool       `json:"rolled_back,omitempty"`
+	Evidence    string     `json:"evidence,omitempty"`
+	ReleasedBy  string     `json:"released_by,omitempty"`
+	ReleasedAt  *time.Time `json:"released_at,omitempty"`
 }
 
 // HostsUsedKey is host's mark key, or "" for a host that fails

@@ -28,9 +28,10 @@ import (
 //     is still covered: hostsTargetRefusal (examined, not closed) and
 //     hostsCoverageRefusal (no box or bucket added since), the facts a
 //     create already meets. Every host that ever held data in an examined
-//     target was marked. A record CREATED under an active history holds its
-//     host only because the mark was new (S1), so nothing else ever held
-//     data under it. A record created before activation is not proved so:
+//     target was marked. New names and retries of their own imports
+//     have no earlier owner. An operator release proves only home storage
+//     clean, so a released name cannot move out of sight (#2002).
+//     A record created before activation is not proved clean:
 //     marks are first-wins and pass while incomplete, and activation marks
 //     a host once whether a live record, a leftover, or both named it. Such
 //     a never-woken record moved to a target holding another owner's
@@ -55,6 +56,9 @@ type dataTransfer struct {
 	// recs are the data-kind records the door binds at to. A create
 	// passes the record it would write.
 	recs []transferRec
+	// A create still has to win its mark. Moves and placement bind
+	// existing records whose history must already be readable.
+	creating bool
 	// to is the destination in the record's Region form ("" home,
 	// "fleet/<name>").
 	to string
@@ -87,6 +91,7 @@ const (
 	transferUnsure                       // 503: in sight, the bucket could not be read
 	transferUnchecked                    // 409: out of sight, history not active
 	transferNeverChecked                 // 409: out of sight, claims or Phase 1 on
+	transferReleased                     // 409: import release only checked home storage
 	transferUncovered                    // 409: out of sight, not examined or not covered
 	transferUnreadable                   // 503: out of sight, history or roster unreadable, or the history's check still running
 )
@@ -157,6 +162,24 @@ func (s *Server) dataTransferVerdict(ctx context.Context, t dataTransfer) transf
 			return transferOutcome{transferUncovered, outOfSight, place}
 		}
 	}
+	if !t.creating {
+		// Activation keeps only the first source for a name. Even a mark
+		// naming the home box cannot rule out a second copy elsewhere.
+		for _, rec := range t.recs {
+			if !s.leftoverOutOfSight(t.to, rec.pool) {
+				continue
+			}
+			mark, err := readHostMark(ctx, s, rec.host)
+			if err != nil || mark == nil || mark.Host != rec.host {
+				log.Printf("console: %s: missing or unreadable hostname history for %s", t.logTag, rec.host)
+				return transferOutcome{transferUnreadable, rec.host, place}
+			}
+			if mark.Import != nil && mark.Import.Evidence != "" {
+				log.Printf("console: %s: refused: import release for %s does not cover %q (H3-M6)", t.logTag, rec.host, t.to)
+				return transferOutcome{transferReleased, rec.host, place}
+			}
+		}
+	}
 	return transferOutcome{}
 }
 
@@ -186,6 +209,8 @@ func (s *Server) dataTransferRefusal(ctx context.Context, t dataTransfer) *doorR
 		return &doorRefusal{Status: http.StatusConflict, Msg: msgTransferUnchecked(what, o.place, o.host)}
 	case transferNeverChecked:
 		return &doorRefusal{Status: http.StatusConflict, Msg: msgTransferNeverChecked(what, o.place, o.host)}
+	case transferReleased:
+		return &doorRefusal{Status: http.StatusConflict, Msg: what + ". The import release for " + o.host + " covers only the home region."}
 	case transferUncovered:
 		return &doorRefusal{Status: http.StatusConflict, Msg: msgTransferUncovered(what, o.place)}
 	default:

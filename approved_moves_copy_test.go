@@ -114,7 +114,7 @@ var movesCopyIDs = []string{
 	// #339: refused while the instance still serves, and status after an
 	// abort from staging.
 	"MV-O200", "MV-O202", "MV-O203", "MV-O204",
-	"MV-O205", "MV-O206", "MV-O207", "MV-O208", "MV-O209", "MV-O210", "MV-O211",
+	"MV-O205", "MV-O206", "MV-O207", "MV-O208", "MV-O209", "MV-O210", "MV-O211", "MV-O212",
 	// carlos move offline run (plans/2026-11-15-offline-move-run.md, Task 5;
 	// deck docs/drafts/offline-move-run/copy-review/strings.json).
 	"OR01", "OR02", "OR03", "OR04", "OR05", "OR06", "OR07",

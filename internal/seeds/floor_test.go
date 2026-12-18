@@ -120,8 +120,8 @@ func TestProtocolMeetsWhatTheConsoleRequires(t *testing.T) {
 }
 
 func TestFileSeedProtocol(t *testing.T) {
-	if FileSeedProtocol != 3 || FleetFileSeedProtocol != 4 || ProtocolVersion != 4 {
-		t.Fatalf("FileSeedProtocol = %d, FleetFileSeedProtocol = %d, ProtocolVersion = %d; want 3, 4 and 4", FileSeedProtocol, FleetFileSeedProtocol, ProtocolVersion)
+	if FileSeedProtocol != 3 || FleetFileSeedProtocol != 4 || ProtocolVersion != ImportReuseProtocol {
+		t.Fatalf("FileSeedProtocol = %d, FleetFileSeedProtocol = %d, ProtocolVersion = %d; want 3, 4 and 5", FileSeedProtocol, FleetFileSeedProtocol, ProtocolVersion)
 	}
 	if ProtocolVersion < FileSeedProtocol {
 		t.Fatal("a build that places file seeds must report at least FileSeedProtocol")

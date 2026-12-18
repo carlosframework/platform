@@ -455,6 +455,9 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/console.Server).signinOneRecord": 1,
 	},
 	"whole": {
+		// none: markImport copies the proposed record for the retry fingerprint
+		// and admission checks. It never writes the instance record.
+		"(*internal/console.Server).markImport": 1,
 		// none: judgediff's fixture records (test-only harness, see field):
 		// the record a fixture spec builds, and its copy for a wrong-path
 		// body, written only into a fresh test store.

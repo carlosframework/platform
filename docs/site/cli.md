@@ -1606,6 +1606,20 @@ carlos instances import commit --app shop --host main.shop.example.com
 carlos instances import abort --app shop --host main.shop.example.com
 ```
 
+If the hostname is already in the history, a system operator can release it for one import. First confirm who owns the hostname outside CARLOS. Give --release-for a reference to that evidence, such as a ticket number.
+
+```sh
+carlos instances import --app shop --host main.shop.example.com --file main.db --replaces 127.0.0.1:8401 --release-for ticket:OPS-42
+```
+
+CARLOS records the reference. Use up to 128 letters or digits (ASCII), starting with a letter or digit. You can also use `.`, `_`, `:`, `/` and `-` after the first character. Keep secrets out of the reference.
+
+A release or retry requires seeds protocol 5. The console checks the home bucket for replicas, staged copies, keys and other files. The box checks again and looks for local files before replacing the route. If it finds anything left over, the old route stays in place. Ordinary creates still refuse the hostname.
+
+After an abort, wait for rollback and cleanup to finish. To retry with the same app, hostname, environment, snapshot and --replaces address, omit --release-for. If the source has changed, take a new snapshot. A system operator can confirm ownership again and use --release-for with the new snapshot. CARLOS repeats the storage checks in both cases. Deleting a committed import does not permit a retry.
+
+A release covers only the home region. CARLOS refuses to move a released hostname to a region where the console cannot check for leftover data. This restriction also applies after a retry.
+
 #### What an instance is started with
 
 A hibernating instance is started by the box when a request arrives for it,

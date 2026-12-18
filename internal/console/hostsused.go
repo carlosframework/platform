@@ -740,6 +740,9 @@ func (s *Server) markHost(ctx context.Context, u provision.HostUse) (markObserva
 	if u.At.IsZero() {
 		u.At = time.Now().UTC()
 	}
+	if a, ok := ctx.Value(importAdmissionKey{}).(importAdmission); ok && a.rec.Host == u.Host && mode == provision.HostsModeActive {
+		return s.markImport(ctx, u, a)
+	}
 	fresh, err := provision.MarkHostUsed(ctx, s.cfg.Releases, u)
 	if err != nil {
 		log.Printf("console: hosts used: mark %s: %v", u.Host, err)

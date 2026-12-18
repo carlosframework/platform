@@ -1090,3 +1090,22 @@ func TestPurgeSeedTargetRemovesEarlierSeedsLeftover(t *testing.T) {
 		}
 	}
 }
+
+func TestImportRefusesReplicaAppearingAfterSwap(t *testing.T) {
+	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
+	rt, objs, _ := seededRoute(t, b, rt, seeds.StateSwapped)
+	src, err := seeds.ParseRowSeed(rt.SeedSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Kind = seeds.KindImport
+	rt.SeedSource = src.Encode()
+	countOwnReplicaLists(t, true)
+	setKnob(t, &restoreReplica, func(context.Context, string, string, string, string) (bool, error) {
+		t.Fatal("restored a replica without evidence this import placed it")
+		return false, nil
+	})
+	if _, err := b.Restore(t.Context(), rt); err == nil || objs.opens != 0 {
+		t.Fatalf("restore = %v, opens = %d", err, objs.opens)
+	}
+}

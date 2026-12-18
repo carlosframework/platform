@@ -168,11 +168,14 @@ func TestImportClientCallsTheDoor(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 	a := apiAcct{Seg: "bab"}
-	rec, tok, err := s.importBegin(context.Background(), a, "shop", "old.shop.example.com", "staging", "aa", 3, "127.0.0.1:8401", "moving the shop")
+	rec, tok, err := s.importBegin(context.Background(), importJob{acct: a, app: "shop", host: "old.shop.example.com", environment: "staging", replaces: "127.0.0.1:8401", message: "moving the shop"}, "aa", 3)
 	if err != nil || tok != "tok" || rec.Seed == nil || rec.Seed.ID != "sd_imp" {
 		t.Fatalf("begin: %q %+v %v", tok, rec, err)
 	}
 	imp, _ := begin["import"].(map[string]any)
+	if _, ok := imp["release_for"]; ok {
+		t.Fatal("unexpected operator release")
+	}
 	if begin["host"] != "old.shop.example.com" || begin["environment"] != "staging" || begin["message"] != "moving the shop" ||
 		imp["sha256"] != "aa" || imp["bytes"] != float64(3) || imp["replaces"] != "127.0.0.1:8401" {
 		t.Fatalf("begin body = %v", begin)
@@ -195,6 +198,33 @@ func TestImportClientCallsTheDoor(t *testing.T) {
 	}
 }
 
+// runImport carries the job's release_for to begin.
+func TestRunImportSendsReleaseFor(t *testing.T) {
+	var begin map[string]any
+	c := newImportConsole(importRecord("uploaded", ""), importRecord("swapped", ""))
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/instances") {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &begin)
+		}
+		c.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	j := importJob{acct: apiAcct{Seg: "bab"}, app: "shop", host: "main.shop.example.com", file: filepath.Join(t.TempDir(), "main.db"),
+		replaces: "127.0.0.1:8401", releaseFor: "ticket:OPS-42"}
+	if err := os.WriteFile(j.file, []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := newTestSession(ts.URL).runImport(context.Background(), &out, j); err != nil {
+		t.Fatal(err)
+	}
+	imp, _ := begin["import"].(map[string]any)
+	if imp["release_for"] != "ticket:OPS-42" {
+		t.Fatalf("begin body = %v", begin)
+	}
+}
+
 func TestImportBeginRefusalAndUnreadableAnswer(t *testing.T) {
 	for _, c := range []struct {
 		status  int
@@ -209,7 +239,7 @@ func TestImportBeginRefusalAndUnreadableAnswer(t *testing.T) {
 			w.WriteHeader(c.status)
 			io.WriteString(w, c.body)
 		}))
-		_, tok, err := newTestSession(ts.URL).importBegin(context.Background(), apiAcct{Seg: "bab"}, "shop", "old.shop.example.com", "", "aa", 3, "127.0.0.1:8401")
+		_, tok, err := newTestSession(ts.URL).importBegin(context.Background(), importJob{acct: apiAcct{Seg: "bab"}, app: "shop", host: "old.shop.example.com", replaces: "127.0.0.1:8401"}, "aa", 3)
 		ts.Close()
 		if err == nil || !strings.HasPrefix(err.Error(), c.wantErr) || tok != "" {
 			t.Errorf("%d %s: token %q err %v", c.status, c.body, tok, err)
@@ -230,7 +260,7 @@ func TestImportBeginOutlastsTheJSONClient(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 	s.c.httpc.Timeout = 20 * time.Millisecond
-	if _, tok, err := s.importBegin(context.Background(), apiAcct{Seg: "bab"}, "shop", "old.shop.example.com", "", "aa", 3, "127.0.0.1:8401"); err != nil || tok != "tok" {
+	if _, tok, err := s.importBegin(context.Background(), importJob{acct: apiAcct{Seg: "bab"}, app: "shop", host: "old.shop.example.com", replaces: "127.0.0.1:8401"}, "aa", 3); err != nil || tok != "tok" {
 		t.Fatalf("token %q err %v", tok, err)
 	}
 	if s.c.httpc.Timeout != 20*time.Millisecond {
@@ -670,11 +700,11 @@ func TestImportCheckDeadline(t *testing.T) {
 // The usage block of carlos instances import, byte for byte.
 func TestImportUsageIsTheApprovedBlock(t *testing.T) {
 	const want = "usage: carlos instances import --app <a> --host <h> --file <snapshot> --replaces <host:port>\n" +
-		"                              [--verify <path>] [--environment <e>]\n" +
+		"                              [--verify <path>] [--environment <e>] [--release-for <evidence>]\n" +
 		"       carlos instances import commit --app <a> --host <h>\n" +
 		"       carlos instances import abort  --app <a> --host <h>\n" +
 		"\n" +
-		"carlos instances import moves an instance the platform never ran onto the platform."
+		"carlos instances import moves an instance the platform never ran onto the platform.\nFor a recorded hostname, a system operator can use --release-for."
 	if got := importUsage(); got != want {
 		t.Fatalf("usage = %q, want %q", got, want)
 	}

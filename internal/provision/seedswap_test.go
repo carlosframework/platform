@@ -681,3 +681,47 @@ func TestImportRefusalOrder(t *testing.T) {
 		t.Fatalf("the record's own row: %q", got)
 	}
 }
+
+func TestImportSwapRequiresStorageEvidence(t *testing.T) {
+	for _, step := range []string{"missing", "unreadable", "held", "clean"} {
+		t.Run(step, func(t *testing.T) {
+			s, sqid := shopSetup(t)
+			rec := newImport(sqid)
+			rec.Seed.CheckStorage = true
+			if err := CreateRecord(ctx, s, rec); err != nil {
+				t.Fatal(err)
+			}
+			reg := regWith(t, addrRow(rec, sqid))
+			before := mustGet(t, reg, rec.Host)
+			cfg := importCfg(t, nil)
+			if step != "missing" {
+				cfg.Seeds.CheckImport = func(_ context.Context, dir, host, id string) (bool, error) {
+					if dir != cfg.DataDir || host != rec.Host || id != rec.Seed.ID {
+						t.Fatal("checked wrong import")
+					}
+					if step == "unreadable" {
+						return false, errors.New("listing failed")
+					}
+					return step == "clean", nil
+				}
+			}
+			if err := Reconcile(ctx, s, reg, cfg); err != nil {
+				t.Fatal(err)
+			}
+			got := seedState(t, s, rec)
+			switch step {
+			case "missing", "unreadable":
+				wantUntouched(t, s, reg, rec, before)
+			case "held":
+				j, err := reg.ImportJournal(rec.Host)
+				if err != nil || j != nil || got.State != seeds.StateRefused || !reflect.DeepEqual(before, mustGet(t, reg, rec.Host)) {
+					t.Fatal("changed route or journal despite leftovers", got.State, err)
+				}
+			case "clean":
+				if got.State != seeds.StateSwapped {
+					t.Fatal(got.State)
+				}
+			}
+		})
+	}
+}

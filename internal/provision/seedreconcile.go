@@ -18,6 +18,8 @@ import (
 type SeedHooks struct {
 	// Data is this region's data bucket (seeds/ lives there).
 	Data release.Store
+	// CheckImport verifies the box's own bucket and local paths before swap.
+	CheckImport func(ctx context.Context, dataDir, host, id string) (bool, error)
 	// LegacyOwners reads the operator assignment of legacy route names
 	// (spec §6.4): the swap's only authority over a row filed under the
 	// operator account. Nil, or an error, defers such a swap.

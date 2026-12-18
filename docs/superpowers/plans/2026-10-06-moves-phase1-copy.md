@@ -839,3 +839,4 @@ The move doors' refusals from the shared data-transfer rule (`internal/console/m
 | MV-O209 | internal/console/moveleftovers.go | <host> can't move to <to>: <to> was not scanned when the hostname history was completed, or the boxes or data bucket there have changed since. An operator can allow it by completing the history again with <to> scanned. | approved |
 | MV-O210 | internal/console/moveleftovers.go | <host> can't move to <to>: the hostname history, or the boxes or data bucket in <to>, could not be read. Try again. | approved |
 | MV-O211 | internal/console/moveleftovers.go | <host> was staged for <to> before this console checked <to> for data left under it. Abort the move and stage it again. | approved |
+| MV-O212 | internal/console/moveleftovers.go | <host> can't move to <to>. The hostname was released for import in the home region only. | pending |

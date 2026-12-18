@@ -189,7 +189,7 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 	// An unplaced fleet file seed never reads staging (R3-2): its restore
 	// runs with staging promotion off.
 	restoreOwn := func() (bool, error) {
-		fresh, err := b.restorePlainStaging(ctx, rt, !fleet)
+		fresh, err := b.restorePlainStaging(ctx, rt, !fleet && (src.Kind != seeds.KindImport || ownsReplica(src)))
 		if err != nil {
 			return false, err
 		}
@@ -256,6 +256,16 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		// obligation is answered first, and a labelled row's copy that is
 		// not kept under its current assignment is set aside before it can
 		// count as proof. restoreOwn then asks startAllowed for the copy.
+		if src.Kind == seeds.KindImport {
+			// Until placement is recorded, only this seed's marked database
+			// proves an interrupted first upload. Never take an old replica.
+			if placed, err := seedPlacedAt(dir, base, src.ID); err != nil || !placed {
+				if err != nil {
+					return fail(seedPlaceFailed(host, err))
+				}
+				return fail(seedOverUnattributedData(host, paths.dbPath))
+			}
+		}
 		if fleet {
 			if err := b.settleSeedObligation(ctx, rt, paths.dbPath); err != nil {
 				return fail(err)

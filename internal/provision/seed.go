@@ -31,6 +31,8 @@ type SeedSource struct {
 	Held string    `json:"held,omitempty"`
 	By   string    `json:"by"` // the caller
 	At   time.Time `json:"at"`
+	// CheckStorage requires a last check on the importing box before swap.
+	CheckStorage bool `json:"check_storage,omitempty"`
 	// Replaces is import-only. VerifyHash also gates a fresh demo claim.
 	Replaces   string `json:"replaces,omitempty"`    // the addr the swap replaces
 	VerifyHash string `json:"verify_hash,omitempty"` // sha256 of the verify token (§5.4)

@@ -625,3 +625,47 @@ func TestDeleteReplicaDeletesOnlyTheHostsReplica(t *testing.T) {
 		t.Fatalf("nothing there: %v", err)
 	}
 }
+
+func TestImportStorageBeforeSwap(t *testing.T) {
+	const host = "shop.example.com"
+	id, err := seeds.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := release.NewDirStore(t.TempDir())
+	h := wiredSeedHooks(t, &fakeFence{gens: map[string]uint64{}}, restartTestRegistry(t), data, release.NewDirStore(t.TempDir()))
+	dir := t.TempDir()
+	check := func(want bool) {
+		t.Helper()
+		ok, err := h.CheckImport(t.Context(), dir, host, id)
+		if err != nil || ok != want {
+			t.Fatalf("storage clear = %t %v, want %t", ok, err, want)
+		}
+	}
+	check(false)
+	putSnapshot(t, data, host, id)
+	check(true)
+	for _, key := range []string{"instances/" + host + "/files/0/manifest.json", "instances/" + host + "/0000/old.ltx", "moves/" + host + "/db", "moves/@offline/" + host + "/op/files.sealed", "seeds/" + host + "/other/snapshot.db"} {
+		if _, err := data.Put(t.Context(), key, []byte("held"), ""); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+		if err := data.Delete(t.Context(), key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{host + ".env", host + ".db-wal", "instances/" + host + "/instance.key", "instances/" + host + "/unknown", ".instances/" + host + "/secret", ".offline-moves/" + host + "/copy"} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("held"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(false)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		check(true)
+	}
+}

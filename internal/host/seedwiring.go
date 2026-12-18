@@ -192,6 +192,14 @@ func wireSeedPlacement(eb *activator.ExecBackend, claimArmed bool, openData, ope
 			return o, err
 		}
 		h.EnvBefore = activator.SeedEnvBefore
+		h.CheckImport = func(ctx context.Context, dataDir, host, id string) (bool, error) {
+			bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if clear, err := provision.ImportStorageClear(bounded, data, box.Prefix, host, id); err != nil || !clear {
+				return false, err
+			}
+			return layout.ImportPathsClear(dataDir, host)
+		}
 		if box.Fence != nil && box.Swept != nil && box.NextFenceGen != nil {
 			fence := box.Fence
 			h.FenceForRollback = fenceForRollback(fence, box.Swept)
@@ -199,7 +207,10 @@ func wireSeedPlacement(eb *activator.ExecBackend, claimArmed bool, openData, ope
 			h.RemoveLocal = func(rt registry.Route) error { return eb.PurgeSeedLocalFor(rt) }
 			h.LocalSeedID = activator.ReadSeedMarker
 			h.RetireKey = activator.RetireSeedKey
-			h.DeleteReplica = deleteReplica(data, box.Prefix)
+			removeReplica := deleteReplica(data, box.Prefix)
+			h.DeleteReplica = func(ctx context.Context, host string) error {
+				return eb.PurgeSeedEscrow(ctx, host, removeReplica)
+			}
 			h.NextFenceGen = box.NextFenceGen
 		}
 	}

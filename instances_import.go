@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -40,7 +41,7 @@ const (
 // continuation lines are indented when the block is put together.
 const (
 	importUsageSynopsis    = "usage: carlos instances import --app <a> --host <h> --file <snapshot> --replaces <host:port>"
-	importUsageOptions     = "[--verify <path>] [--environment <e>]"
+	importUsageOptions     = "[--verify <path>] [--environment <e>] [--release-for <evidence>]"
 	importUsageCommit      = "carlos instances import commit --app <a> --host <h>"
 	importUsageAbort       = "carlos instances import abort  --app <a> --host <h>"
 	importUsageDescription = "carlos instances import moves an instance the platform never ran onto the platform."
@@ -58,6 +59,7 @@ func importUsage() string {
 		verbIndent + importUsageAbort,
 		"",
 		importUsageDescription,
+		"For a recorded hostname, a system operator can use --release-for.",
 	}, "\n")
 }
 
@@ -111,6 +113,7 @@ var importStopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHU
 type importJob struct {
 	acct                                                    apiAcct
 	app, host, file, replaces, environment, verify, message string
+	releaseFor                                              string
 	verifyClient                                            *http.Client // nil: a client with a 2-minute timeout
 }
 
@@ -141,6 +144,7 @@ func runInstancesImport(args []string) {
 	replaces := fs.String("replaces", "", "the address of the route this import takes over, as host:port")
 	environment := fs.String("environment", "", "named config bundle this route binds to (default: the app's default bundle) — carlos env environments lists them")
 	verify := fs.String("verify", "", "a path to request with the verify token once swapped. A 2xx commits the import, anything else aborts it")
+	releaseFor := fs.String("release-for", "", "Release a recorded hostname for this import after confirming ownership externally (system operators only).")
 	consoleFlag := consoleOption(fs, "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
@@ -172,7 +176,7 @@ func runInstancesImport(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), importStopSignals...)
 	defer stop()
 	err := sess.runImport(ctx, stdout, importJob{acct: acct, app: app2, host: strings.TrimSpace(*host), file: *file,
-		replaces: strings.TrimSpace(*replaces), environment: strings.TrimSpace(*environment), verify: strings.TrimSpace(*verify), message: message})
+		replaces: strings.TrimSpace(*replaces), environment: strings.TrimSpace(*environment), verify: strings.TrimSpace(*verify), message: message, releaseFor: strings.TrimSpace(*releaseFor)})
 	switch {
 	case errors.Is(err, errImportFailed):
 		stop()
@@ -201,7 +205,7 @@ func (s *apiSession) runImport(ctx context.Context, w io.Writer, j importJob) er
 		return err
 	}
 	fmt.Fprintln(w, fmt.Sprintf("uploading %s (%s)", j.file, humanBytes(&size)))
-	rec, token, err := s.importBegin(ctx, j.acct, j.app, j.host, j.environment, hex.EncodeToString(h.Sum(nil)), size, j.replaces, j.message)
+	rec, token, err := s.importBegin(ctx, j, hex.EncodeToString(h.Sum(nil)), size)
 	if err != nil {
 		return err
 	}
@@ -241,6 +245,51 @@ func (s *apiSession) runImport(ctx context.Context, w io.Writer, j importJob) er
 		return errImportFailed
 	}
 	return err
+}
+
+// importBegin is the import door's begin (seeded-instances spec §5.1): the
+// ordinary create body plus "import". The verify token comes back once and
+// is returned, never stored or logged. Begin may provision a private store,
+// which can take the console up to a minute, so it gets storeProvision's
+// scoped client rather than the session's 30-second one (a cut begin would
+// lose the only copy of the token).
+func (s *apiSession) importBegin(ctx context.Context, j importJob, sha string, bytes int64) (apiInstanceRecord, string, error) {
+	in := struct {
+		Host        string `json:"host"`
+		Environment string `json:"environment,omitempty"`
+		Message     string `json:"message,omitempty"`
+		Import      struct {
+			SHA256     string `json:"sha256"`
+			Bytes      int64  `json:"bytes"`
+			Replaces   string `json:"replaces"`
+			ReleaseFor string `json:"release_for,omitempty"`
+		} `json:"import"`
+	}{Host: j.host, Environment: j.environment, Message: j.message}
+	in.Import.SHA256, in.Import.Bytes, in.Import.Replaces, in.Import.ReleaseFor = sha, bytes, j.replaces, j.releaseFor
+	clone := *s
+	client := *s.c
+	httpc := *s.c.httpc
+	httpc.Timeout = storeProvisionHTTPTimeout
+	client.httpc = &httpc
+	clone.c = &client
+	status, body, err := clone.postJSON(ctx, apiPath(j.acct, j.app, "/instances"), in)
+	if err != nil {
+		return apiInstanceRecord{}, "", err
+	}
+	if status != http.StatusCreated {
+		return apiInstanceRecord{}, "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		apiInstanceRecord
+		VerifyToken string `json:"verify_token"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, "", fmt.Errorf("instances import: unreadable response: %w", err)
+	}
+	if out.VerifyToken == "" {
+		return apiInstanceRecord{}, "", errors.New("instances import: unreadable response")
+	}
+	return out.apiInstanceRecord, out.VerifyToken, nil
 }
 
 // driveImport is everything after begin: upload, wait for the check,

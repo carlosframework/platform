@@ -35,9 +35,10 @@ import (
 // length and hash, which the upload must match, and the address of the
 // addr-backed row the box swaps out.
 type seedImportReq struct {
-	SHA256   string `json:"sha256"`
-	Bytes    int64  `json:"bytes"`
-	Replaces string `json:"replaces"`
+	SHA256     string `json:"sha256"`
+	Bytes      int64  `json:"bytes"`
+	Replaces   string `json:"replaces"`
+	ReleaseFor string `json:"release_for,omitempty"`
 	// Kind is "" for an import and seeds.KindFile for a file seed (fleet
 	// seeded create, Decision D2): the begin rides this object so that an
 	// old console, which drops the field, refuses the body on its missing
@@ -102,6 +103,19 @@ func validReplaces(addr string) bool {
 // A body whose kind is "file" is a file seed's begin (seedfile.go), and
 // any other kind is refused before anything is written.
 func (s *Server) createImport(w http.ResponseWriter, r *http.Request, c seedCreate, imp seedImportReq) {
+	if imp.ReleaseFor != "" {
+		if _, _, ok := s.apiSystemRoller(w, r); !ok {
+			return
+		}
+		if imp.Kind != "" || !releaseEvidence.MatchString(imp.ReleaseFor) {
+			jsonError(w, http.StatusBadRequest, "Give an ownership evidence reference of up to 128 characters.")
+			return
+		}
+		if !s.hostsActive() {
+			jsonError(w, http.StatusConflict, msgHostsInvalidated)
+			return
+		}
+	}
 	switch imp.Kind {
 	case "":
 	case seeds.KindFile:
@@ -193,6 +207,8 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	// Not the request's cancellation: a client leaving now must not turn a
 	// write that landed into an error.
 	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), instanceStoreTimeout)
+	rec.Seed.CheckStorage = s.hostsActive()
+	writeCtx = context.WithValue(writeCtx, importAdmissionKey{}, importAdmission{accountID: acct.ID, evidence: imp.ReleaseFor, rec: rec})
 	err = s.createSeedRecord(writeCtx, c.hold, c, rec)
 	writeCancel()
 	if err != nil {
@@ -279,7 +295,16 @@ func (s *Server) unbeginImport(ctx context.Context, h signinHold, c seedCreate, 
 	_, err := provision.SetRecordSeed(rbCtx, s.cfg.Releases, sqid, app, host, provision.SeedRolledBackBeforeSwap(id))
 	rbCancel()
 	if errors.Is(err, os.ErrNotExist) {
-		return // the record was never written
+		// The history write may have succeeded before the record write
+		// failed. Only this seed's binding may become retryable.
+		if s.hostsActive() {
+			markCtx, cancel := context.WithTimeout(bg, instanceStoreTimeout)
+			defer cancel()
+			if err := s.noteImportRollback(markCtx, host, id); err != nil {
+				log.Printf("console: import %s: could not record rollback after %s", host, why)
+			}
+		}
+		return
 	}
 	if err != nil {
 		log.Printf("console: import %s: roll back seed %s after %s: %v", host, id, why, err)

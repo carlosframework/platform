@@ -4395,50 +4395,6 @@ func (s *apiSession) instanceGet(ctx context.Context, a apiAcct, app, host strin
 	return out, true, nil
 }
 
-// importBegin is the import door's begin (seeded-instances spec §5.1): the
-// ordinary create body plus "import". The verify token comes back once and
-// is returned, never stored or logged. Begin may provision a private store,
-// which can take the console up to a minute, so it gets storeProvision's
-// scoped client rather than the session's 30-second one (a cut begin would
-// lose the only copy of the token).
-func (s *apiSession) importBegin(ctx context.Context, a apiAcct, app, host, environment, sha string, bytes int64, replaces string, messages ...string) (apiInstanceRecord, string, error) {
-	in := struct {
-		Host        string `json:"host"`
-		Environment string `json:"environment,omitempty"`
-		Message     string `json:"message,omitempty"`
-		Import      struct {
-			SHA256   string `json:"sha256"`
-			Bytes    int64  `json:"bytes"`
-			Replaces string `json:"replaces"`
-		} `json:"import"`
-	}{Host: host, Environment: environment, Message: firstMutationMessage(messages)}
-	in.Import.SHA256, in.Import.Bytes, in.Import.Replaces = sha, bytes, replaces
-	clone := *s
-	client := *s.c
-	httpc := *s.c.httpc
-	httpc.Timeout = storeProvisionHTTPTimeout
-	client.httpc = &httpc
-	clone.c = &client
-	status, body, err := clone.postJSON(ctx, apiPath(a, app, "/instances"), in)
-	if err != nil {
-		return apiInstanceRecord{}, "", err
-	}
-	if status != http.StatusCreated {
-		return apiInstanceRecord{}, "", apiErrorFromBody(status, body)
-	}
-	var out struct {
-		apiInstanceRecord
-		VerifyToken string `json:"verify_token"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return apiInstanceRecord{}, "", fmt.Errorf("instances import: unreadable response: %w", err)
-	}
-	if out.VerifyToken == "" {
-		return apiInstanceRecord{}, "", errors.New("instances import: unreadable response")
-	}
-	return out.apiInstanceRecord, out.VerifyToken, nil
-}
-
 // importUploadDeadline bounds the upload: the console reads the body for
 // up to 60 minutes and answers 202 straight after the last byte.
 const importUploadDeadline = 65 * time.Minute

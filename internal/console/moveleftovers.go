@@ -67,6 +67,8 @@ func (s *Server) moveTransferRefusal(ctx context.Context, logTag string, rec *pr
 		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s can't move to %s: this console can't check %s for data a deleted record left under %s. An operator can allow it by completing the hostname history (console hosts-used) with %s scanned.", host, p, p, host, p)}
 	case transferNeverChecked:
 		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s can't move to %s: this console can't check %s for data a deleted record left under %s, and its hostname history can't be completed while host claims or Phase 1 moves are on.", host, p, p, host)}
+	case transferReleased:
+		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s can't move to %s. The hostname was released for import in the home region only.", host, p)}
 	case transferUncovered:
 		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s can't move to %s: %s was not scanned when the hostname history was completed, or the boxes or data bucket there have changed since. An operator can allow it by completing the history again with %s scanned.", host, p, p, p)}
 	default:

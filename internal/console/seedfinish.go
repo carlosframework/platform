@@ -140,6 +140,13 @@ func (s *Server) finishSeedOnce(ctx context.Context, h signinHold, sqid, app, ho
 			return nil // another finish deleted the record
 		}
 	}
+	// While the rolled-back record still excludes a new attempt, make
+	// its own mark retryable. A repeated finish cannot free a later seed.
+	if rec.Seed.Import() && rec.Seed.CheckStorage {
+		if err := s.noteImportRollback(ctx, rec.Host, rec.Seed.ID); err != nil {
+			return err
+		}
+	}
 	// Off the lifetimes, the guarded delete begins the deletion itself
 	// (beginRecordDeletion), so it is not begun here too.
 	key := provision.RecordKey(sqid, app, host)
