@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/clireg"
 )
@@ -19,9 +20,13 @@ const systemManagedPath = "/api/cli/system/managed-fleets"
 // COPY: help, errors and display in this file await controller copy review.
 const systemManagedUsage = `usage: carlos system managed-fleets show
        carlos system managed-fleets set --file f.json
+       carlos system managed-fleets set --allow-accounts id,id
+       carlos system managed-fleets set --clear-allow-accounts
        carlos system managed-fleets confirm-gone <fleet> <label>
 
 show or replace managed fleet settings. requires a configured system operator.
+--file replaces all settings. omitting allow_accounts removes the account restriction.
+--allow-accounts limits new fleets and boxes to the listed account IDs. --clear-allow-accounts removes that restriction.
 confirm-gone records that a lost managed box's machine is gone, after you checked the cloud account. the box is then removed and stops counting toward the limit.
 `
 
@@ -55,14 +60,24 @@ func systemManagedFleetsCommand() *clireg.Node {
 func runSystemManagedFleets(verb string, args []string) {
 	fs := flag.NewFlagSet("system managed-fleets "+verb, flag.ExitOnError)
 	console := consoleOption(fs, "console origin (default: the only logged-in one)")
-	file := fs.String("file", "", "JSON settings file (required for set)")
+	file := fs.String("file", "", "replace all settings with a JSON file")
+	allow := fs.String("allow-accounts", "", "comma-separated account IDs")
+	clearList := fs.Bool("clear-allow-accounts", false, "remove the account restriction")
 	fs.Usage = flagUsage(fs, systemManagedUsage)
 	fs.Parse(args)
-	if fs.NArg() != 0 || (verb == "set" && *file == "") || (verb == "show" && *file != "") {
+	changes := 0
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "file", "allow-accounts", "clear-allow-accounts":
+			changes++
+		}
+	})
+	validSet := changes == 1 && (*file != "" || *allow != "" || *clearList)
+	if fs.NArg() != 0 || verb == "show" && changes != 0 || verb == "set" && !validSet {
 		log.Fatal(systemManagedUsage)
 	}
 	var config json.RawMessage
-	if verb == "set" {
+	if *file != "" {
 		b, err := os.ReadFile(*file)
 		if err != nil {
 			log.Fatal(err)
@@ -72,18 +87,45 @@ func runSystemManagedFleets(verb string, args []string) {
 		}
 		config = b
 	}
+	var accounts []string
+	if *allow != "" {
+		accounts = strings.Split(*allow, ",")
+		for i := range accounts {
+			accounts[i] = strings.TrimSpace(accounts[i])
+		}
+	} else if *clearList {
+		accounts = []string{}
+	}
 	s := requireDeployAPISession(*console)
-	if err := s.systemManagedFleets(context.Background(), config, stdout); err != nil {
+	if err := s.systemManagedFleets(context.Background(), config, accounts, stdout); err != nil {
 		log.Fatal(err)
 	}
 }
-func (s *apiSession) systemManagedFleets(ctx context.Context, config json.RawMessage, w io.Writer) error {
+func (s *apiSession) systemManagedFleets(ctx context.Context, config json.RawMessage, accounts []string, w io.Writer) error {
 	st, h, b, err := s.sendJSONHeader(ctx, http.MethodGet, systemManagedPath, nil, nil)
 	if err != nil {
 		return err
 	}
 	if st != 200 {
 		return apiErrorFromBody(st, b)
+	}
+	// A list-only edit uses the settings and ETag from the same read.
+	// Preserve unrelated fields, including integer limits.
+	if accounts != nil {
+		var settings map[string]json.RawMessage
+		if err := json.Unmarshal(b, &settings); err != nil || settings == nil {
+			return errors.New("could not read managed fleet settings")
+		}
+		delete(settings, "account_names")
+		if len(accounts) == 0 {
+			delete(settings, "allow_accounts")
+		} else {
+			settings["allow_accounts"], _ = json.Marshal(accounts)
+		}
+		config, err = json.Marshal(settings)
+		if err != nil {
+			return err
+		}
 	}
 	if config != nil {
 		hdr := make(http.Header)

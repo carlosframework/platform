@@ -95,6 +95,18 @@ func (s *Server) managedAPIEntitlement(w http.ResponseWriter, acct *Account) boo
 	}
 	return true
 }
+
+// Check before rate limits, operation joins and growth prompts. The
+// reservation checks again under the fleet lock. If settings are unavailable,
+// frozen replays still work, but new reservations and previews fail closed.
+func (s *Server) managedAPIAccount(w http.ResponseWriter, r *http.Request, acct *Account) bool {
+	if snap, err := s.managedSnapshot(r.Context()); err == nil && !snap.allowsAccount(acct.Sqid) {
+		jsonError(w, http.StatusForbidden, managedAccountDenied)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleAPIManagedFleetCreate(w http.ResponseWriter, r *http.Request) {
 	addr, acct, ok := s.apiAccount(w, r)
 	if !ok {
@@ -115,6 +127,9 @@ func (s *Server) handleAPIManagedFleetCreate(w http.ResponseWriter, r *http.Requ
 	req := managedRequest{RequestID: in.RequestID, Account: acct.Sqid, Fleet: strings.TrimSpace(in.Name), Kind: "create", Region: in.Region, Size: in.Size, Boxes: in.Boxes, CreatedBy: addr}
 	if !validManagedRequest(req) {
 		s.managedAPIError(w, managedRefusal(400, "invalid managed fleet request", ""))
+		return
+	}
+	if !s.managedAPIAccount(w, r, acct) {
 		return
 	}
 	if op, _, found, err := s.store.lookupManagedRequest(r.Context(), req); found || err != nil {
@@ -168,6 +183,9 @@ func (s *Server) handleAPIManagedFleetAdd(w http.ResponseWriter, r *http.Request
 	}
 	if !validManagedRequest(req) {
 		s.managedAPIError(w, managedRefusal(400, "invalid managed fleet request", ""))
+		return
+	}
+	if !s.managedAPIAccount(w, r, acct) {
 		return
 	}
 	if op, _, found, err := s.store.lookupManagedRequest(r.Context(), req); found || err != nil {
@@ -244,7 +262,7 @@ func (s *Server) handleAPIManagedFleetPlan(w http.ResponseWriter, r *http.Reques
 		jsonError(w, 409, errManagedHostClaim.Error())
 		return
 	}
-	if !s.managedAPIEntitlement(w, acct) {
+	if !s.managedAPIAccount(w, r, acct) || !s.managedAPIEntitlement(w, acct) {
 		return
 	}
 	var in struct {
@@ -296,6 +314,10 @@ func (s *Server) handleAPIManagedFleetPlan(w http.ResponseWriter, r *http.Reques
 	snap, err := s.managedSnapshot(r.Context())
 	if err != nil {
 		s.managedAPIError(w, err)
+		return
+	}
+	if !snap.allowsAccount(req.Account) {
+		jsonError(w, http.StatusForbidden, managedAccountDenied)
 		return
 	}
 	resolved, err := resolveManagedConfig(snap, req.Region, req.Size, 1)

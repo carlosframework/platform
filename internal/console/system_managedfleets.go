@@ -19,6 +19,31 @@ func (s *Server) managedOperator(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+type managedSettingsView struct {
+	*managedConfig
+	AccountNames map[string]string `json:"account_names,omitempty"`
+}
+
+func (s *Server) managedSettingsView(w http.ResponseWriter, r *http.Request, c *managedConfig, writing bool) (managedSettingsView, bool) {
+	view := managedSettingsView{managedConfig: c, AccountNames: make(map[string]string)}
+	for _, id := range c.AllowAccounts {
+		account, err := s.store.AccountBySqidContext(r.Context(), id)
+		if err != nil {
+			jsonError(w, 503, "could not read the accounts in allow_accounts")
+			return view, false
+		}
+		if account == nil {
+			if writing {
+				jsonError(w, 400, "no account has the ID "+id)
+				return view, false
+			}
+			continue
+		}
+		view.AccountNames[id] = account.Name
+	}
+	return view, true
+}
+
 // COPY: operator errors in this file await controller copy review.
 func (s *Server) handleAPISystemManagedGet(w http.ResponseWriter, r *http.Request) {
 	if !s.managedOperator(w, r) {
@@ -39,9 +64,13 @@ func (s *Server) handleAPISystemManagedGet(w http.ResponseWriter, r *http.Reques
 		jsonError(w, 503, "could not read managed fleet settings")
 		return
 	}
+	view, ok := s.managedSettingsView(w, r, &c, false)
+	if !ok {
+		return
+	}
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(c)
+	json.NewEncoder(w).Encode(view)
 }
 func (s *Server) handleAPISystemManagedSet(w http.ResponseWriter, r *http.Request) {
 	if !s.managedOperator(w, r) {
@@ -52,9 +81,13 @@ func (s *Server) handleAPISystemManagedSet(w http.ResponseWriter, r *http.Reques
 		jsonError(w, 400, "managed fleet settings are too large or unreadable")
 		return
 	}
-	c, err := decodeManagedConfig(b)
+	c, err := decodeManagedSettings(b, true)
 	if err != nil {
 		jsonError(w, 400, err.Error())
+		return
+	}
+	view, ok := s.managedSettingsView(w, r, &c, true)
+	if !ok {
 		return
 	}
 	st := &s.managed
@@ -94,5 +127,5 @@ func (s *Server) handleAPISystemManagedSet(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(c)
+	json.NewEncoder(w).Encode(view)
 }

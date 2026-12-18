@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -50,8 +51,22 @@ var managedARMFamilies = map[string]bool{
 	"x2gd": true, "im4gn": true, "is4gen": true, "i4g": true,
 }
 
+const managedAccountDenied = "this account cannot create managed fleets or add boxes. existing boxes keep running. ask a system operator for access"
+
+func (snap managedConfigSnapshot) allowsAccount(sqid string) bool {
+	ids := snap.Config.AllowAccounts
+	return ids == nil || slices.Contains(ids, sqid)
+}
+
 // COPY: validation errors in this file await controller copy review.
 func validateManagedConfig(c managedConfig) error {
+	seen := make(map[string]bool, len(c.AllowAccounts))
+	for _, id := range c.AllowAccounts {
+		if !release.ValidAccount(id) || seen[id] {
+			return errors.New("list each account ID once in allow_accounts")
+		}
+		seen[id] = true
+	}
 	if c.Ceiling < 0 || c.AccountLimit < 0 {
 		return errors.New("managed fleet limits cannot be negative")
 	}
@@ -77,10 +92,20 @@ func validateManagedConfig(c managedConfig) error {
 	return nil
 }
 func decodeManagedConfig(b []byte) (managedConfig, error) {
+	return decodeManagedSettings(b, false)
+}
+
+// Only the operator's input may contain the display names returned by show.
+// They never enter storage or influence account selection.
+func decodeManagedSettings(b []byte, fromOperator bool) (managedConfig, error) {
 	var c managedConfig
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
-	if err := d.Decode(&c); err != nil {
+	var target any = &c
+	if fromOperator {
+		target = &managedSettingsView{managedConfig: &c}
+	}
+	if err := d.Decode(target); err != nil {
 		return c, err
 	}
 	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
@@ -94,6 +119,7 @@ func decodeManagedConfig(b []byte) (managedConfig, error) {
 }
 func cloneManagedConfig(c managedConfig) managedConfig {
 	out := c
+	out.AllowAccounts = slices.Clone(c.AllowAccounts)
 	out.Regions = make(map[string]managedRegion, len(c.Regions))
 	for k, r := range c.Regions {
 		r.Subnets = append([]string(nil), r.Subnets...)
@@ -166,8 +192,31 @@ func (s *Server) readManagedConfigLocked(ctx context.Context, generation uint64)
 	}
 }
 
-// managedSnapshot is the admission/active-pass seam. Workers keep using their
-// frozen reservations even when this refuses a new admission.
+// Only account permission is live for a frozen launch. A worker recovering
+// without a usable change watch can still check the settings object directly.
+// Never grant a new reservation this way.
+func (s *Server) managedLaunchAllowed(ctx context.Context, account string) (bool, error) {
+	snap, err := s.managedSnapshot(ctx)
+	if err != nil {
+		if s.cfg.Releases == nil {
+			return false, err
+		}
+		b, _, err := s.cfg.Releases.Get(ctx, managedConfigKey)
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		snap.Config, err = decodeManagedConfig(b)
+		if err != nil {
+			return false, err
+		}
+	}
+	return snap.allowsAccount(account), nil
+}
+
+// managedSnapshot is the admission/active-pass seam.
 func (s *Server) managedSnapshot(ctx context.Context) (managedConfigSnapshot, error) {
 	st := &s.managed
 	for {

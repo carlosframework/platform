@@ -4286,11 +4286,29 @@ Replace the settings with a JSON file:
 carlos system managed-fleets set --file f.json
 ```
 
-The file contains `enabled`, `ceiling`, `account_limit` and `regions`. Each region
+The file contains `enabled`, `ceiling`, `account_limit`, `regions` and an optional
+`allow_accounts` array of account IDs. Each region
 has `image`, `subnets`, `security_groups`, `root_gb` and a `sizes` map from names
 such as `large` to approved ARM instance types such as `m7g.large`.
 `account_limit: 0` uses the deployment ceiling; otherwise both limits apply.
 Unknown fields and invalid values are refused before anything is written.
+
+To change only which accounts can create managed fleets and add boxes, use
+account IDs from `carlos accounts list`. Replace the example IDs with your own.
+
+```sh
+carlos system managed-fleets set --allow-accounts abc,def
+carlos system managed-fleets show
+```
+
+`show` lists the IDs in `allow_accounts` and their current names in
+`account_names`. Renaming an account leaves its access unchanged. A settings
+file can include the names from `show`. The console ignores them on input.
+
+An empty list (`"allow_accounts": []`) blocks all accounts. Omitting the field
+from a replacement file removes the restriction. To remove it without changing
+other settings, run `carlos system managed-fleets set --clear-allow-accounts`.
+All other limits still apply. Removing an account leaves its boxes running.
 
 The command reads the current revision before writing. If another operator
 changes it meanwhile, the write is refused: run `show`, check the settings,

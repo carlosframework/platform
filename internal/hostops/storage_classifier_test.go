@@ -108,6 +108,10 @@ func TestManagedConfigClassification(t *testing.T) {
 		ok                bool
 	}{
 		{"system/managed-fleets.json", `{"enabled":false,"ceiling":3,"account_limit":0,"regions":{}}`, "Put", true},
+		{"system/managed-fleets.json", `{"allow_accounts":["abc"]}`, "Put", true},
+		{"system/managed-fleets.json", `{"allow_accounts":[]}`, "Put", true},
+		{"system/managed-fleets.json", `{"allow_accounts":null}`, "Put", false},
+		{"system/managed-fleets.json", `{"account_names":{"abc":"shop"}}`, "Put", false},
 		{"system/managed-fleets.json", `{"enabled":false,"app":"shop"}`, "Put", false},
 		{"system/managed-fleets.json/extra", `{}`, "Put", false},
 		{"system/managed-fleets.jsonx", `{}`, "Put", false},

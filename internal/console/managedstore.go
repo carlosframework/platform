@@ -252,6 +252,9 @@ func (s *Store) ReserveManaged(ctx context.Context, r managedRequest, snap manag
 		}
 		return op, boxes, true, nil
 	}
+	if !snap.allowsAccount(r.Account) {
+		return managedOp{}, nil, false, managedRefusal(403, managedAccountDenied, "")
+	}
 	reg, err := s.managedRegistrySnapshot(ctx, r.Fleet, r.Account)
 	if errors.Is(err, errManagedRegistryOwner) {
 		return managedOp{}, nil, false, managedRefusal(409, "fleet name is unavailable", "")
@@ -337,6 +340,10 @@ func managedAlias(ctx context.Context, c *sql.Conn, r managedRequest, id string)
 }
 func managedAllocate(ctx context.Context, c *sql.Conn, op managedOp, snap managedConfigSnapshot, deployment string, now time.Time, enrolHash func(string) (string, error), labels []string) ([]managedBox, error) {
 	var total, owned int
+	// Also covers an add that had to prepare storage before allocation.
+	if !snap.allowsAccount(op.Account) {
+		return nil, managedRefusal(403, managedAccountDenied, "")
+	}
 	// A box whose loss is confirmed no longer counts: its machine is
 	// proven gone, so a fleet with no surviving box can add one at its
 	// limit (managed fleets 2c-lite Task 7). An unconfirmed one still does.
@@ -739,7 +746,11 @@ func (s *Store) AllocatePreparedManaged(ctx context.Context, id string, snap man
 			if _, e = c.ExecContext(ctx, "ROLLBACK TO managed_batch"); e != nil {
 				return e
 			}
-			_, e = c.ExecContext(ctx, `UPDATE managed_ops SET state='failed',error=?,updated_at=? WHERE id=? AND state='open'`, "could not allocate managed boxes", managedStamp(now), id)
+			reason := "could not allocate managed boxes"
+			if !snap.allowsAccount(op.Account) {
+				reason = managedAccountDenied
+			}
+			_, e = c.ExecContext(ctx, `UPDATE managed_ops SET state='failed',error=?,updated_at=? WHERE id=? AND state='open'`, reason, managedStamp(now), id)
 			if e != nil {
 				return e
 			}

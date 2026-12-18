@@ -51,7 +51,7 @@ func TestSystemManagedConditionalWrite(t *testing.T) {
 			defer ts.Close()
 			sess := &apiSession{c: newConsoleClient(ts.URL, "cli-token")}
 			var out bytes.Buffer
-			err := sess.systemManagedFleets(context.Background(), json.RawMessage(`{"enabled":true}`), &out)
+			err := sess.systemManagedFleets(context.Background(), json.RawMessage(`{"enabled":true}`), nil, &out)
 			if calls != 2 || (err != nil) != conflict {
 				t.Fatalf("calls=%d err=%v", calls, err)
 			}
@@ -117,5 +117,38 @@ func TestSystemManagedFleetsConfirmGoneCLI(t *testing.T) {
 	var ee *exitError
 	if err := runSystemManagedConfirmGone([]string{"--zz", "production", "box-2"}); !errors.As(err, &ee) || ee.code != 2 {
 		t.Fatal("unknown flag:", err)
+	}
+}
+
+func TestSystemManagedAllowAccounts(t *testing.T) {
+	fleetsCLIFixture(t)
+	var puts []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != systemManagedPath {
+			t.Error(r.URL)
+		}
+		if r.Method == "GET" {
+			w.Header().Set("ETag", "revision")
+			fmt.Fprint(w, `{"enabled":true,"ceiling":7,"allow_accounts":["old"],"account_names":{"old":"old name"}}`)
+			return
+		}
+		if r.Method != "PUT" || r.Header.Get("If-Match") != "revision" {
+			t.Error("not a conditional PUT")
+		}
+		body, _ := io.ReadAll(r.Body)
+		puts = append(puts, strings.TrimSpace(string(body)))
+		w.Write(body)
+	}))
+	defer ts.Close()
+	writeTestCredential(t, os.Getenv("CARLOS_CREDENTIALS"), ts.URL)
+	out := captureStdout(t)
+	runSystemManagedFleets("show", nil)
+	if !strings.Contains(out.String(), `"old": "old name"`) || !strings.Contains(out.String(), `"allow_accounts"`) {
+		t.Fatal(out)
+	}
+	runSystemManagedFleets("set", []string{"--allow-accounts", "abc, def"})
+	runSystemManagedFleets("set", []string{"--clear-allow-accounts"})
+	if len(puts) != 2 || puts[0] != `{"allow_accounts":["abc","def"],"ceiling":7,"enabled":true}` || puts[1] != `{"ceiling":7,"enabled":true}` {
+		t.Fatalf("PUTs: %v", puts)
 	}
 }

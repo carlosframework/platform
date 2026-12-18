@@ -599,10 +599,33 @@ func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Ti
 	}
 	var a compute.Instance
 	var launchErr error
-	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { a, launchErr = s.cfg.ManagedCompute.Launch(c, spec) }); err != nil {
+	var denied bool
+	if err = s.managedOutsideLock(ctx, b, func(c context.Context) {
+		// Check at dispatch, even on restart after the launching commit.
+		// A recovery Find that discovers a machine never reaches this point.
+		allowed, checkErr := s.managedLaunchAllowed(c, b.Account)
+		if checkErr != nil {
+			launchErr = compute.ErrLaunchNotSent
+			return
+		}
+		if !allowed {
+			denied = true
+			return
+		}
+		a, launchErr = s.cfg.ManagedCompute.Launch(c, spec)
+	}); err != nil {
 		return err
 	}
 	switch {
+	case denied && firstDispatch:
+		next := b
+		next.State = "terminated"
+		next.LastError = managedAccountDenied
+		return s.saveManagedBox(ctx, b, next, now)
+	case denied:
+		// An earlier attempt may have landed. Keep looking under the
+		// original readiness deadline without releasing its quota.
+		return s.managedRetry(ctx, b, managedAccountDenied, now, false)
 	case errors.Is(launchErr, compute.ErrLaunchConflict):
 		return s.failManagedBoxHeld(ctx, b, "managed_launch_conflict", now)
 	case errors.Is(launchErr, compute.ErrLaunchRejected) && firstDispatch:

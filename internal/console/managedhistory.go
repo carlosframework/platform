@@ -142,6 +142,13 @@ func (s *Server) reserveManagedFleetChecked(ctx context.Context, r managedReques
 	if op, bs, found, e := s.store.lookupManagedRequest(ctx, r); found || e != nil {
 		return op, bs, found, e
 	}
+	snap, e := s.managedSnapshot(ctx)
+	if e != nil {
+		return managedOp{}, nil, false, managedRefusal(503, "managed configuration is unavailable", "")
+	}
+	if !snap.allowsAccount(r.Account) {
+		return managedOp{}, nil, false, managedRefusal(403, managedAccountDenied, "")
+	}
 	if check != nil {
 		if e := check(); e != nil {
 			return managedOp{}, nil, false, e
@@ -197,7 +204,7 @@ func (s *Server) reserveManagedFleetChecked(ctx context.Context, r managedReques
 		cleanup()
 		return managedOp{}, nil, false, e
 	}
-	snap, e := s.managedSnapshot(ctx)
+	snap, e = s.managedSnapshot(ctx)
 	if e != nil {
 		cleanup()
 		return managedOp{}, nil, false, managedRefusal(503, "managed configuration is unavailable", "")

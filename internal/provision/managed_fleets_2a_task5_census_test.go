@@ -22,7 +22,9 @@ func managedFleets2aTask5WriteCensusInventory() []censusEntry {
 		{"internal/console/managedworker.go", "Server.verifyManagedPublication", "nonrecord", "sel:Put", "4d27f1b21aca865ac079b7327765997f088b8f93aa84350856019d8aa8c04e20"},
 		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "89e219e0c3fa5006a7848d6acb809a6b4ae4f53cc2483b4fadae67a6d9538761"},
 		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "4a26d98e0f1519a0f186c6a75a2d2a1713fe01cbb9713728b6eec67ee3d04472"},
-		{"internal/console/system_managedfleets.go", "Server.handleAPISystemManagedSet", "nonrecord", "sel:Put", "04aebc0fdfc4188115300388f521be58eaa399f034bb8ebf2d2f38ec2bd36e87"},
+		// #2010 checks account IDs and returns current names. The same
+		// operator-only CAS writes just settings, without the names.
+		{"internal/console/system_managedfleets.go", "Server.handleAPISystemManagedSet", "nonrecord", "sel:Put", "80b9c9537cfb2faf694585064709fd94bb6ae004072f27a885aadfcd38c4f454"},
 	} {
 		replaced := false
 		for i, old := range entries {

@@ -8,6 +8,38 @@ Most console evidence is in its log (`journalctl -u console.service`) on the con
 managed box's logs from outside because it has no SSH or SSM. Find each box's newest heartbeat in the deployment
 bucket at `fleets/<fleet>/status/boxes/<label>.json`.
 
+## Limit managed fleets to selected accounts
+
+A system operator can choose which accounts may create managed fleets and add boxes.
+Use the IDs from `carlos accounts list`. Replace the example IDs below. Each change replaces the entire list.
+
+```sh
+carlos system managed-fleets set --allow-accounts abc,def
+carlos system managed-fleets show
+```
+
+Check the IDs in `allow_accounts` against the current names in `account_names`. If a listed account no longer
+exists, its ID stays on the list without a name. Remove that ID on the next settings change.
+
+Removing an account blocks new launches. Existing boxes keep running. A launch already sent to the provider
+can still finish. The console keeps checking for a machine if the provider lost the reply.
+The deployment must still be enabled for new requests. Region, size and box limits still apply.
+
+To block every account, put `"allow_accounts": []` in the complete settings file and run
+`carlos system managed-fleets set --file f.json`. Leaving the field out of that file allows every account
+again. To allow every account without replacing other settings, run
+`carlos system managed-fleets set --clear-allow-accounts`.
+
+### Rolling back the console
+
+Upgrade every console before setting the list. Older consoles reject the field in
+`system/managed-fleets.json`. They cannot show the settings or accept new reservations with the field
+present, but their workers can still launch boxes reserved earlier.
+
+Before rolling back, set `enabled` to `false` in the complete settings file and keep the list in place.
+Wait for open operations to finish. Then clear the list, check that `show` still reports `"enabled": false`
+and roll back. Leave managed fleets disabled until the console can enforce the list again.
+
 ## A machine was terminated in the cloud account
 
 `carlos fleets show <fleet>` first says the box is not reporting and the console is checking its machine. Once the
