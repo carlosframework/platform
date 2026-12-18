@@ -186,9 +186,8 @@ func TestSealKeyForSealsForTheRegionsTheAppNames(t *testing.T) {
 	}
 
 	// A manifest that cannot be read refuses the seal: never "no regions".
-	if _, err := fx.rel.Put(ctx, provision.ManifestKey(fx.sqid, "shop"), []byte("{not json"), ""); err == nil {
-		// create-only may refuse over the existing object; overwrite below.
-	}
+	// Create-only may refuse over the existing object; it is overwritten below.
+	_, _ = fx.rel.Put(ctx, provision.ManifestKey(fx.sqid, "shop"), []byte("{not json"), "")
 	if _, etag, err := fx.rel.Get(ctx, provision.ManifestKey(fx.sqid, "shop")); err == nil {
 		if _, err := fx.rel.Put(ctx, provision.ManifestKey(fx.sqid, "shop"), []byte("{not json"), etag); err != nil {
 			t.Fatal(err)
