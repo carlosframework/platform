@@ -215,6 +215,27 @@ func configApp() (app, source, fileConsole string, err error) {
 	return cfg.App, src, cfg.Console, nil
 }
 
+// configuredApp is the part of defaultApp that never guesses: the app
+// this session already settled on, else the config default when its
+// file's console pairs with this session. "" when neither names one.
+// `domains list` stops here: with no app named, it shows the account's
+// domains rather than guessing an app.
+func (s *apiSession) configuredApp() (string, error) {
+	if s.defApp != "" {
+		return s.defApp, nil
+	}
+	name, src, fileConsole, err := configApp()
+	if err != nil {
+		return "", err
+	}
+	if name != "" && fileConsole == s.console {
+		mutedf(stdout, "app: %s (the default from %s)", name, src)
+		s.defApp = name
+		return name, nil
+	}
+	return "", nil
+}
+
 // configDestination names the destination block the configured console
 // came from, when the session is using that console ("" otherwise: a
 // --console to somewhere else is not "destination X").

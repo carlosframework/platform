@@ -622,17 +622,8 @@ func (e *noAppsError) Error() string {
 // the pre-spec behavior. offerSave=false lets zero-arg deploy fold the
 // answer into its one combined save instead of prompting twice.
 func (s *apiSession) defaultApp(ctx context.Context, acct apiAcct, offerSave bool) (string, error) {
-	if s.defApp != "" {
-		return s.defApp, nil
-	}
-	name, src, fileConsole, err := configApp()
-	if err != nil {
-		return "", err
-	}
-	if name != "" && fileConsole == s.console {
-		mutedf(stdout, "app: %s (the default from %s)", name, src)
-		s.defApp = name
-		return name, nil
+	if name, err := s.configuredApp(); err != nil || name != "" {
+		return name, err
 	}
 	accts, supported, err := s.listAccounts(ctx)
 	if err != nil {

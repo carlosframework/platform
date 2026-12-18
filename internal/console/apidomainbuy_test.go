@@ -532,6 +532,19 @@ func TestAPIDomainsListGroups(t *testing.T) {
 	if status, b := buyRequest(t, f, "GET", buyAPIPath(f), otherTok, ""); status != 404 {
 		t.Fatalf("stranger: %d %s", status, b)
 	}
+	// Another account's domain never appears on this account's list, and
+	// this account's never on theirs (#2011).
+	if _, err := f.st.CreateAppIn(other.ID, "theirs", "owner"+other.Sqid+"@example.com", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	adClaim(t, f.consoleFixture, other, "theirs", "theirs.example")
+	if got := readDomainsList(t, f, buyToken(t, f)); len(got.Domains) != 2 || got.Domains[0].Domain != "shop.com" || got.Domains[1].Domain != "shop.example" {
+		t.Fatalf("after another account's claim: %+v", got)
+	}
+	status, b := buyRequest(t, f, "GET", "/api/cli/accounts/"+other.Sqid+"/domains", otherTok, "")
+	if status != 200 || !strings.Contains(b, `"domain":"theirs.example"`) || strings.Contains(b, "shop.") {
+		t.Fatalf("other account's own list: %d %s", status, b)
+	}
 	svc := serviceToken(t, f.st, f.acct.ID, "list-service", "kass", svcrole.Publish)
 	if status, b := buyRequest(t, f, "GET", buyAPIPath(f), svc, ""); status != 401 && status != 403 && status != 404 {
 		t.Fatalf("service: %d %s", status, b)

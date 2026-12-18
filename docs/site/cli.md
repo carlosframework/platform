@@ -1995,12 +1995,11 @@ answer. You can stop waiting: the move carries on, and
 hold is released or your payment is refunded in full. It takes the same
 contact flags as `buy`.
 
-`carlos domains list --all` shows every domain the account uses, whether
-bought here, still being bought or registered elsewhere, with each address
-under its domain. Any member of the account can run it. Without `--all`,
-`list` shows one app’s hostnames, as below: the app you name with `--app`,
-else your configured app or the account’s only app. When there is no app
-to show, it lists every domain, as `--all` does.
+`carlos domains list` shows every domain the account uses, whether bought
+here, still being bought or registered elsewhere, with each address under
+its domain. Any member of the account can run it. With `--app`, or with an
+app set in `.carlos/config`, it shows that app’s hostnames instead, as
+below. `--all` shows every domain even when an app is set.
 
 Attaches your hostname to one of the app’s routes, or detaches it.
 

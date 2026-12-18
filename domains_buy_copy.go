@@ -128,14 +128,16 @@ var domainsBuyCopy = map[string]string{
 
 // Approved by delegation (Luna), 2026-11-19:
 // docs/superpowers/specs/LUNA-COPY-RESULT-DOMAINS-2A.md. The account-wide
-// list, point, saved contacts, and buying for no app.
+// list, point, saved contacts, and buying for no app. The list entry was
+// rewritten for #2011 (list without --app is the account's domains) and
+// waits on copy review.
 const domainsAccountHelp = `  list   [--app <a> | --all] [flags]
-                  an app's hostname claims, joined to the fleet's own
+                  every domain the account uses: bought here, being
+                  bought, or registered elsewhere, each with its
+                  addresses. with --app, or an app set in .carlos/config,
+                  that app's hostname claims, joined to the fleet's own
                   readings sweep (DNS/CERT-EXPIRES/WILDCARD/CATCHALL/DELEGATION).
-                  without --app, the configured app or the account's only
-                  app. with --all, or when no app is found, every domain
-                  the account uses: bought here, being bought, or
-                  registered elsewhere, each with its addresses
+                  --all lists every domain even when an app is set
   point  <domain> --app <a> [flags]
                   point a domain bought here at an app. its domain and its
                   www serve the app. owners only

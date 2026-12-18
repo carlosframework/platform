@@ -369,21 +369,28 @@ func runDomainsList(args []string) {
 	}
 }
 
-// domainsList is `domains list`. An omitted --app resolves as it always
-// has (the configured app, else the account's only app, else the chooser
-// or the naming refusal), and that app's claims are listed. When no app
-// resolves (the account has none, or the console cannot say), or with
-// --all, it is the account's domains (Plan 2a): one block per domain, its
-// addresses indented.
+// domainsList is `domains list`. With --app, or with an app configured
+// for this console (.carlos/config), it lists that app's claims. Otherwise,
+// or with --all, it is the account's domains (Plan 2a, #2011): one block
+// per domain, its addresses indented. An omitted --app is never guessed
+// (the account's only app, the chooser, the several-apps refusal): a
+// domain bought with --not-yet belongs to no app, so only the account's
+// list can show it. A service credential (CARLOS_SERVICE_TOKEN) is the
+// exception: the account's list is a person's door and refuses it, so it
+// keeps the old resolution, and an app-scoped one lists its bound app.
 func domainsList(ctx context.Context, sess *apiSession, acct apiAcct, app string, all bool) error {
 	if all && app != "" {
 		return errors.New(domainsListUsage)
 	}
 	if !all && app == "" {
 		var err error
-		app, err = sess.defaultApp(ctx, acct, true)
-		var none *noAppsError
-		if err != nil && !errors.As(err, &none) {
+		if sess.address == serviceSessionLabel {
+			app, err = sess.defaultApp(ctx, acct, true)
+			var none *noAppsError
+			if err != nil && !errors.As(err, &none) {
+				return err
+			}
+		} else if app, err = sess.configuredApp(); err != nil {
 			return err
 		}
 	}

@@ -18,9 +18,16 @@ import (
 
 // listTestServer answers the account overview, one app's claims and the
 // memberships listing (apps, nil: a console without it). It counts the
-// two list doors.
+// two list doors and the memberships listing.
 func listTestServer(t *testing.T, apps []string, overview, perApp *int) *httptest.Server {
 	t.Helper()
+	ts, _ := listTestServerCounting(t, apps, overview, perApp)
+	return ts
+}
+
+func listTestServerCounting(t *testing.T, apps []string, overview, perApp *int) (*httptest.Server, *int) {
+	t.Helper()
+	memberships := 0
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+buyTestPath, func(w http.ResponseWriter, r *http.Request) {
 		*overview++
@@ -38,60 +45,149 @@ func listTestServer(t *testing.T, apps []string, overview, perApp *int) *httptes
 	})
 	if apps != nil {
 		mux.HandleFunc("GET /api/cli/apps", func(w http.ResponseWriter, r *http.Request) {
+			memberships++
 			json.NewEncoder(w).Encode(map[string]any{"accounts": []map[string]any{{"name": "bab", "sqid": "bab", "role": "owner", "apps": apps}}})
 		})
 	}
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
-	return ts
+	return ts, &memberships
 }
 
-// TestDomainsListKeepsConfiguredAppDefault: without --app, list resolves
-// the app as it always has (the configured one, else the only one) and
-// prints that app's claims. Only when no app resolves does it show the
-// account overview. Several apps in a script is still the naming refusal.
-func TestDomainsListKeepsConfiguredAppDefault(t *testing.T) {
+// TestDomainsListAppOnlyWhenNamedOrConfigured (#2011): without --app, list
+// shows that app's claims only when an app is configured for this console.
+// Otherwise it is the account overview, whatever the account holds: it
+// never guesses the only app, never asks which in a terminal and never
+// refuses over several apps, so it never needs the memberships listing.
+func TestDomainsListAppOnlyWhenNamedOrConfigured(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		apps       []string
 		configured bool
+		tty        bool
 		wantPerApp bool
-		wantErr    bool
 	}{
 		{name: "configured", apps: []string{"kass", "other"}, configured: true, wantPerApp: true},
-		{name: "only app", apps: []string{"kass"}, wantPerApp: true},
+		{name: "only app", apps: []string{"kass"}},
 		{name: "no apps", apps: []string{}},
 		{name: "console cannot answer"},
-		{name: "several apps in a script", apps: []string{"kass", "other"}, wantErr: true},
+		{name: "several apps in a script", apps: []string{"kass", "other"}},
+		{name: "several apps in a terminal", apps: []string{"kass", "other"}, tty: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useIsolatedConfig(t)
-			forceTerminal(t, false)
+			forceTerminal(t, tc.tty)
+			oldIn := chooserIn
+			chooserIn = strings.NewReader("1\nn\n")
+			t.Cleanup(func() { chooserIn = oldIn })
 			overview, perApp := 0, 0
-			ts := listTestServer(t, tc.apps, &overview, &perApp)
+			ts, memberships := listTestServerCounting(t, tc.apps, &overview, &perApp)
 			if tc.configured {
 				if err := os.WriteFile(os.Getenv("CARLOS_CONFIG"), []byte(`{"console":"`+ts.URL+`","app":"kass"}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
 			out := captureStdout(t)
-			err := domainsList(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "", false)
-			if (err != nil) != tc.wantErr {
+			if err := domainsList(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "", false); err != nil {
 				t.Fatalf("err=%v output:\n%s", err, out)
-			}
-			if tc.wantErr {
-				if overview+perApp != 0 {
-					t.Fatalf("listed after the refusal: overview=%d perApp=%d", overview, perApp)
-				}
-				return
 			}
 			if tc.wantPerApp != (perApp == 1) || tc.wantPerApp == (overview == 1) {
 				t.Fatalf("overview=%d perApp=%d output:\n%s", overview, perApp, out)
 			}
+			if *memberships != 0 {
+				t.Fatalf("asked the memberships listing %d times: list guessed an app", *memberships)
+			}
+			if strings.Contains(out.String(), "several apps") {
+				t.Fatalf("offered or refused over several apps:\n%s", out)
+			}
 			if tc.wantPerApp && !strings.Contains(out.String(), "HOST") {
 				t.Fatalf("no claims table:\n%s", out)
 			}
+			if !tc.wantPerApp && !strings.Contains(out.String(), "new.com") {
+				t.Fatalf("no overview:\n%s", out)
+			}
 		})
+	}
+}
+
+// TestDomainsListServiceCredentialKeepsBoundApp: a service credential
+// cannot read the account's list (a person's door), so with no --app and
+// no configured app it keeps the old resolution. An app-scoped token in a
+// multi-app account sees only its bound app in the memberships listing,
+// and list prints that app's claims.
+func TestDomainsListServiceCredentialKeepsBoundApp(t *testing.T) {
+	useIsolatedConfig(t)
+	forceTerminal(t, false)
+	overview, perApp := 0, 0
+	// The memberships listing as an app-scoped token sees it: one app.
+	ts, memberships := listTestServerCounting(t, []string{"kass"}, &overview, &perApp)
+	sess := &apiSession{c: newConsoleClient(ts.URL, "svc-secret"), console: ts.URL, address: serviceSessionLabel}
+	out := captureStdout(t)
+	if err := domainsList(context.Background(), sess, apiAcct{Seg: "bab"}, "", false); err != nil {
+		t.Fatalf("err=%v output:\n%s", err, out)
+	}
+	if perApp != 1 || overview != 0 || *memberships != 1 || !strings.Contains(out.String(), "HOST") {
+		t.Fatalf("overview=%d perApp=%d memberships=%d output:\n%s", overview, perApp, *memberships, out)
+	}
+}
+
+// TestDomainsListExplicitAppBeatsConfigured: --app wins over the app set
+// in .carlos/config.
+func TestDomainsListExplicitAppBeatsConfigured(t *testing.T) {
+	useIsolatedConfig(t)
+	overview, perApp := 0, 0
+	ts, _ := listTestServerCounting(t, []string{"kass", "other"}, &overview, &perApp)
+	if err := os.WriteFile(os.Getenv("CARLOS_CONFIG"), []byte(`{"console":"`+ts.URL+`","app":"other"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t)
+	// The fake answers only kass's claims: a request for other's is a 404
+	// and fails the list.
+	if err := domainsList(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "kass", false); err != nil {
+		t.Fatalf("err=%v output:\n%s", err, out)
+	}
+	if perApp != 1 || overview != 0 || strings.Contains(out.String(), "other") {
+		t.Fatalf("overview=%d perApp=%d output:\n%s", overview, perApp, out)
+	}
+}
+
+// TestRunDomainsListAccountWithSeveralApps (#2011): the reported command,
+// `carlos domains list --account bab`, through the verb itself, on an
+// account with several apps: the account's domains, including one bought
+// with --not-yet that no app owns. With --app it is that app's claims.
+func TestRunDomainsListAccountWithSeveralApps(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CARLOS_CONSOLE", "")
+	t.Setenv("CARLOS_CONFIG", "")
+	t.Setenv("CARLOS_DESTINATION", "")
+	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
+	t.Chdir(t.TempDir())
+	forceTerminal(t, false)
+	creds := filepath.Join(home, "carlos-credentials")
+	t.Setenv("CARLOS_CREDENTIALS", creds)
+	overview, perApp := 0, 0
+	ts := listTestServer(t, []string{"kass", "other"}, &overview, &perApp)
+	writeTestCredential(t, creds, ts.URL)
+
+	buf := captureStdout(t)
+	runDomains([]string{"list", "--account", "bab"})
+	out := buf.String()
+	if overview != 1 || perApp != 0 {
+		t.Fatalf("overview=%d perApp=%d output:\n%s", overview, perApp, out)
+	}
+	for _, want := range []string{"new.com", "being bought: awaiting_payment", "shop.com", "bought here, expires 2027-11-19",
+		"not pointed at an app. point it with: carlos domains point shop.com --app <app>", "shop.example", "registered elsewhere"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q:\n%s", want, out)
+		}
+	}
+
+	buf.Reset()
+	runDomains([]string{"list", "--account", "bab", "--app", "kass"})
+	if overview != 1 || perApp != 1 || !strings.Contains(buf.String(), "HOST") {
+		t.Fatalf("--app: overview=%d perApp=%d output:\n%s", overview, perApp, buf)
 	}
 }
 
