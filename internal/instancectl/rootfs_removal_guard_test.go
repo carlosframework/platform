@@ -82,7 +82,7 @@ var (
 	// rawRemovalOwners: the functions that may call a raw removal, each
 	// for its own files: the rootfs removers (called only behind the
 	// proof), the binary layout's owners (removeGenFiles and its
-	// removeSharedKeyDir, removeCmdExe, ensureExeAs, replaceLink), the two
+	// removePlainGenDropIn, removeSharedKeyDir, removeCmdExe, ensureExeAs, replaceLink), the two
 	// removal helpers that report what they removed (removeEntry,
 	// removeTree), the writers that clean up their own temp files
 	// (writeFileExcl, BuildProbeImage, bindControlSocket's stale socket),
@@ -96,7 +96,7 @@ var (
 	// refuses every rootfs unit name).
 	rawRemovalOwners = map[string]bool{
 		"removeRootfsExe": true, "removeWorkerFiles": true, "removeRootfsGenFiles": true, "removeJITDropIn": true,
-		"removeGenFiles": true, "removeSharedKeyDir": true, "removeEntry": true, "removeTree": true,
+		"removeGenFiles": true, "removePlainGenDropIn": true, "removeSharedKeyDir": true, "removeEntry": true, "removeTree": true,
 		"removeCmdExe": true, "ensureExeAs": true, "replaceLink": true,
 		"writeFileExcl": true, "BuildProbeImage": true, "bindControlSocket": true,
 		"prepareExecGate": true, "clearLaunch": true,
@@ -110,7 +110,7 @@ var (
 		"github.com/carlosframework/platform/internal/safefile": {"Remove": true},
 	}
 	// localRawRemovals: this package's own removing helpers, counted as raw.
-	localRawRemovals = map[string]bool{"removeEntry": true, "removeTree": true}
+	localRawRemovals = map[string]bool{"removeEntry": true, "removeTree": true, "removePlainGenDropIn": true}
 )
 
 const onceProof = "removeRootfsUnitFilesOnce"

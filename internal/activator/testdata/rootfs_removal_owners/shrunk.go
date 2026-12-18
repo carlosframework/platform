@@ -30,7 +30,7 @@ var (
 		"golang.org/x/sys/unix": {"Unlink": true, "Unlinkat": true, "Rmdir": true},
 		"github.com/carlosframework/platform/internal/safefile": {"Remove": true},
 	}
-	localRawRemovals = map[string]bool{"removeEntry": true, "removeTree": true}
+	localRawRemovals = map[string]bool{"removeEntry": true, "removeTree": true, "removePlainGenDropIn": true}
 )
 
 const onceProof = "removeRootfsUnitFilesOnce"
