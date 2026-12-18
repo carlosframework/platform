@@ -693,6 +693,10 @@ func (s *Server) recordedRouteHost(ctx context.Context, sqid, app, attaching str
 // naming any other channel would REPOINT a running route the member did not
 // ask to move, and an app with two channels would otherwise be refused as
 // ambiguous for a domain whose channel was never in question.
+// attachNothingDeployed is attachChannel's refusal for an app with no
+// channel yet.
+const attachNothingDeployed = "nothing is deployed yet. run carlos deploy, or carlos promote a version you shipped"
+
 func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag, selfChannel string) (string, *doorRefusal) {
 	// Shape only, never existence: a channel a member is about to ship is a
 	// legitimate target, but a malformed one becomes a bucket key segment
@@ -725,8 +729,12 @@ func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag, self
 	sort.Strings(names)
 	switch len(names) {
 	case 0:
+		// No channel pointer: nothing was ever promoted. A release may
+		// have been shipped and never promoted (#2012), and telling the
+		// two apart would mean listing releases too, so the refusal is
+		// worded true for both.
 		return "", &doorRefusal{Status: http.StatusUnprocessableEntity,
-			Msg: "nothing shipped yet — carlos ship first"}
+			Msg: attachNothingDeployed}
 	case 1:
 		return names[0], nil
 	}

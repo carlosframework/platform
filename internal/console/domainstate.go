@@ -2,12 +2,14 @@ package console
 
 import (
 	"context"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/status"
+	"golang.org/x/net/publicsuffix"
 )
 
 // One state per custom domain (#299 §2a), DERIVED on read and never stored.
@@ -184,6 +186,53 @@ func claimState(c domains.Claim, reading status.AliasReading, seen bool, warm *c
 		return StateRegional, "per-region", regionalStateDetail
 	}
 	return domainState(reading, seen, warm, now)
+}
+
+// zoneHostedHere reports whether c's records are the platform's to write,
+// and the registered domain they belong to: c is the apex or www of a
+// domain its own account registered here with a zone here, the two names
+// the point door and the purchase engine write (zonehost.ManagedFor). The
+// registrable domain is found first, so www.<suffix> registered as a
+// domain is an apex. A domain moved in with its DNS elsewhere has no zone
+// here and is the member's to point; another account's registration of
+// the name is not this claim's. A failed read answers false, so the member
+// keeps the ordinary advice.
+func (s *Server) zoneHostedHere(ctx context.Context, c domains.Claim) (string, bool) {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Host), "."))
+	domain, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil || (host != domain && host != "www."+domain) || c.Account == "" {
+		return "", false
+	}
+	acct, err := s.store.AccountBySqidContext(ctx, c.Account)
+	if err != nil || acct == nil {
+		return "", false
+	}
+	reg, err := s.store.DomainRegistrationFor(ctx, acct.ID, domain)
+	if err != nil {
+		log.Printf("console: domain %s: registration: %v", host, err)
+		return "", false
+	}
+	if reg == nil || reg.ZoneID == "" {
+		return "", false
+	}
+	return domain, true
+}
+
+// hostedStateDetail is the detail for a state of an address of app on
+// domain whose records the platform writes (zoneHostedHere), or "" where
+// the derived detail already holds: only these states tell the member to
+// create something.
+func hostedStateDetail(state, domain, app string) string {
+	msg := ""
+	switch state {
+	case StateChecking:
+		msg = domainHostedCopy.Checking
+	case StatePendingDNS, StateMisdirected:
+		msg = domainHostedCopy.Pending
+	case StateUnverified:
+		msg = domainHostedCopy.Unverified
+	}
+	return strings.NewReplacer("{domain}", domain, "{app}", app).Replace(msg)
 }
 
 // dnsRecord is one record a customer must create. Structured so an app does

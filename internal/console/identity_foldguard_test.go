@@ -463,6 +463,7 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/domainpoint.go: normalizePointDomain: strings.ToLower(strings.TrimSpace(domain))":                                                      {1, whyHost},
 	"internal/console/domainpolicy.go: (*Server).directAppsDomainHost: strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))":                                 {1, whyHost},
 	"internal/console/domainpolicy.go: (*Server).domainHostPolicy: strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))":                                     {1, whyHost},
+	"internal/console/domainstate.go: (*Server).zoneHostedHere: strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Host), \".\"))":                       {1, whyHost},
 	"internal/console/econlistquery.go: pageEconAccounts: strings.ToLower(q.Q)":                                                                              {1, whySearch},
 	"internal/console/econlistquery.go: pageEconAccounts: strings.ToLower(r.Account)":                                                                        {1, whySearch},
 	"internal/console/econlistquery.go: pageEconAccounts: strings.ToLower(r.Name)":                                                                           {1, whySearch},

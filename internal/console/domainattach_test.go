@@ -531,8 +531,25 @@ func TestAttachWithNothingShippedRefused(t *testing.T) {
 	fx, acct := attachFixture(t)
 	const host = "story.carlosframework.com"
 	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
-	if ref == nil || ref.Status != 422 || ref.Msg != "nothing shipped yet — carlos ship first" {
-		t.Fatalf("refusal = %+v, want 422 \"nothing shipped yet — carlos ship first\"", ref)
+	const want = "nothing is deployed yet. run carlos deploy, or carlos promote a version you shipped"
+	if ref == nil || ref.Status != 422 || ref.Msg != want {
+		t.Fatalf("refusal = %+v, want 422 %q", ref, want)
+	}
+	claimAbsent(t, fx, host)
+}
+
+// TestAttachWithShippedButUnpromotedRefused is #2012: a release that was
+// shipped and never promoted is not "nothing shipped".
+func TestAttachWithShippedButUnpromotedRefused(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	const host = "story.carlosframework.com"
+	_, ref := fx.srv.attachDomain(context.Background(), testSigninHold(fx.srv), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 422 || ref.Msg != attachNothingDeployed {
+		t.Fatalf("refusal = %+v, want 422 %q", ref, attachNothingDeployed)
+	}
+	if strings.Contains(ref.Msg, "shipped yet") {
+		t.Errorf("a shipped release must not read as nothing shipped: %q", ref.Msg)
 	}
 	claimAbsent(t, fx, host)
 }

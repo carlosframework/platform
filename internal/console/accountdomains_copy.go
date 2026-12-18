@@ -260,3 +260,20 @@ var domainPathsCopy = struct {
 	ServedBy: "Goes to",
 	Note:     "This is the published map. A request whose path starts with one of these segments goes to the app beside it, if that app can take it here. Everything else stays with the address’s own app. Change the map with carlos domains paths.",
 }
+
+// domainHostedCopy is the state detail of a domain's apex or www address
+// when its zone is hosted here (bought here, not moved in): the member has
+// nothing to create, and the point door is what writes those records
+// (zonehost.ManagedFor), so the address lists none and says so instead
+// (#2012). Nothing records whether the zone was pointed (a domain bought
+// with no app and attached directly has a zone with no records), so the
+// copy names the point command rather than saying the records are set.
+// Checking replaces the no-edge-yet detail, Pending the no-record and
+// points-elsewhere details, Unverified the add-the-TXT detail. {domain}
+// is the registered domain and {app} the claim's app: a bare point would
+// pick the app a project's .carlos/config names, which may not be it.
+var domainHostedCopy = struct{ Checking, Pending, Unverified string }{
+	Checking:   "We host the DNS for this domain, so there is nothing to create. Running carlos domains point {domain} --app {app} sets the records for this hostname. No edge has reported on it yet. Checks run every few minutes.",
+	Pending:    "We host the DNS for this domain, so there is nothing to create. Running carlos domains point {domain} --app {app} sets the records for this hostname. DNS can take a few minutes to show them.",
+	Unverified: "We host the DNS for this domain, so there is nothing to add. Running carlos domains point {domain} --app {app} sets the proof record for this hostname. Nothing is served for it until DNS shows the record. Then point the domain again to finish.",
+}

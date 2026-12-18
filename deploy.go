@@ -2066,6 +2066,7 @@ func checkTarget(client *http.Client, t watchTarget, ver string, n int64) (live 
 	if err != nil {
 		return false, "unreachable: " + err.Error()
 	}
+	req = watchProbe(req, t)
 	if t.Cookie != "" {
 		req.Header.Set("Cookie", t.Cookie)
 	}
@@ -2101,6 +2102,16 @@ func checkTarget(client *http.Client, t watchTarget, ver string, n int64) (live 
 			return false, "probe unreadable: " + rerr.Error()
 		}
 		got := strings.TrimSpace(string(b))
+		if resp.StatusCode/100 == 3 {
+			// The watch follows a probe's redirect only on its own
+			// host (watchRedirect): another site's body says nothing
+			// about this build. A redirect's body is never quoted,
+			// since it carries the URL it points at, query and all.
+			if loc, lerr := resp.Location(); lerr == nil && !sameOrigin(loc, resp.Request.URL) {
+				return false, fmt.Sprintf("%s redirects to another site (%s)", path, loc.Hostname())
+			}
+			return false, watchRedirectFailed
+		}
 		if resp.StatusCode/100 != 2 {
 			// Same rule as the header leg's 502 case: the right
 			// build in a crash loop is not a live deploy.
@@ -2126,7 +2137,10 @@ func checkTarget(client *http.Client, t watchTarget, ver string, n int64) (live 
 	resp.Body.Close()
 	got := resp.Header.Get("X-Carlos-Version")
 	switch {
-	case got == ver && resp.StatusCode/100 == 2:
+	case got == ver && (resp.StatusCode/100 == 2 || resp.StatusCode/100 == 3):
+		// A redirect is the watch's first answer, never followed
+		// (watchRedirect): a site of nothing but redirects is live
+		// when its redirect carries this version.
 		return true, ""
 	case got == ver:
 		// The edge stamps X-Carlos-Version before proxying to the

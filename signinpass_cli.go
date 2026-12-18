@@ -381,7 +381,10 @@ func watchRequestError(reqURL string, err error) string {
 	if !errors.As(err, &ue) {
 		return "unreachable: " + err.Error()
 	}
-	if ue.URL != reqURL || strings.Contains(ue.Err.Error(), "Location") {
+	// The hop limit is a redirect failure whatever URL it stopped at: a
+	// redirect back to the very URL asked, cache-buster and all, stops
+	// with ue.URL equal to reqURL.
+	if errors.Is(err, errWatchHopLimit) || ue.URL != reqURL || strings.Contains(ue.Err.Error(), "Location") {
 		return watchRedirectFailed
 	}
 	return "unreachable: " + ue.Err.Error()
@@ -425,7 +428,8 @@ func passSigninTarget(w io.Writer, t watchTarget, passes *gatePasses, ver, chann
 // newWatchClient is the watch's HTTP client, for both watches. Transport is
 // left nil, so it is http.DefaultTransport, the transport the console
 // client's planWarningTransport wraps too. A request for a sign-in target
-// (signinProbe) gets the sign-in redirect rule; any other keeps Go's default.
+// (signinProbe) gets the sign-in redirect rule, a request for any other
+// target (watchProbe) the plain one; an unmarked request keeps Go's default.
 func newWatchClient() *http.Client {
 	return &http.Client{Timeout: 10 * time.Second, CheckRedirect: watchRedirect}
 }
@@ -439,19 +443,67 @@ func signinProbe(req *http.Request, t watchTarget) *http.Request {
 	return req.WithContext(context.WithValue(req.Context(), signinProbeKey{}, t.Probe == ""))
 }
 
+// errWatchHopLimit is watchRedirect's refusal of an eleventh hop.
+var errWatchHopLimit = errors.New("stopped after 10 redirects")
+
+// watchProbeKey marks a poll of a target that is not a sign-in host; its
+// value is true in header mode.
+type watchProbeKey struct{}
+
+// watchProbe is req marked as the poll of a target that is not a sign-in
+// host.
+func watchProbe(req *http.Request, t watchTarget) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), watchProbeKey{}, t.Probe == ""))
+}
+
 // watchRedirect is the watch client's redirect rule. A sign-in poll in
 // header mode always stops at the first redirect; in path mode it follows
-// only a redirect to the exact original https origin. Any other poll is
-// Go's default (at most 10).
+// only a redirect to the exact original https origin. Any other poll does
+// the same with its own origin, whatever the scheme: in header mode the
+// version is the first answer's, a redirect included, since following one
+// reads whatever site it points at (a redirect-only static site sending
+// every path to another CARLOS app timed its deploy out on that app's
+// version, #2012); in path mode it follows only redirects on the host it
+// asked, and a loop on that host is an error at the hop limit, never the
+// last redirect handed back (its body quotes the URL it points at, query
+// and all, and the probe leg would print it). An unmarked request is Go's
+// default (at most 10).
 func watchRedirect(req *http.Request, via []*http.Request) error {
-	header, signin := req.Context().Value(signinProbeKey{}).(bool)
+	ctx := req.Context()
+	header, signin := ctx.Value(signinProbeKey{}).(bool)
+	plainHeader, plain := ctx.Value(watchProbeKey{}).(bool)
 	switch {
 	case signin && (header || len(via) >= 10 || !sameHTTPSOrigin(req.URL, via[0].URL)):
 		return http.ErrUseLastResponse
+	case plain && (plainHeader || !sameOrigin(req.URL, via[0].URL)):
+		return http.ErrUseLastResponse
 	case len(via) >= 10:
-		return errors.New("stopped after 10 redirects")
+		return errWatchHopLimit
 	}
 	return nil
+}
+
+// sameOrigin reports whether a and b have the same scheme, host name and
+// port: case-insensitive, and with a missing port read as the scheme's
+// default, so HOST.test and host.test:443 on https are one site.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+// effectivePort is u's port, or its scheme's default when it names none.
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
 }
 
 // sameHTTPSOrigin reports whether a and b are both https and on exactly the

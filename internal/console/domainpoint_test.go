@@ -652,3 +652,204 @@ func TestPointRefusesDomainWithoutZone(t *testing.T) {
 	}
 	f.assertNoClaims(t, pointOwnerDomain)
 }
+
+// TestPointShippedButUnpromotedSaysDeploy is #2012 through the CLI door: an
+// app with a shipped release and no channel is refused with the next step,
+// not told nothing was shipped.
+func TestPointShippedButUnpromotedSaysDeploy(t *testing.T) {
+	f := newPurchaseFixture(t)
+	f.boughtUnpointed(t)
+	if _, err := f.st.CreateAppIn(f.acct.ID, "fresh", pointOwner(f), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	m := release.Manifest{Schema: 1, App: "fresh", Version: "redirect1", Kind: "binary",
+		BuiltAt: "2026-12-17T10:00:00Z", Artifacts: map[string]release.Artifact{"linux-amd64": {File: "fresh"}}}
+	if err := release.Ship(context.Background(), f.rel, f.acct.Sqid, m,
+		map[string][]byte{"linux-amd64": []byte("binary redirect1")}); err != nil {
+		t.Fatal(err)
+	}
+	owner := cliToken(t, f.consoleFixture, pointOwner(f), "point-owner")
+	status, b := buyRequest(t, f, http.MethodPost, "/api/cli/apps/"+f.acct.Sqid+"/fresh/domains/point", owner, `{"domain":"shop.com"}`)
+	if status != http.StatusUnprocessableEntity || !strings.Contains(b, attachNothingDeployed) {
+		t.Fatalf("point = %d %s, want 422 %q", status, b, attachNothingDeployed)
+	}
+}
+
+// TestDomainListHostedZoneHasNothingToCreate is #2012: a domain bought here,
+// its zone hosted here and pointed at an app, lists its apex and www with
+// no records to create and a detail that says the platform set them, through
+// the CLI's list door. A domain whose DNS is the member's keeps its records.
+func TestDomainListHostedZoneHasNothingToCreate(t *testing.T) {
+	type item struct {
+		Host     string            `json:"host"`
+		State    string            `json:"state"`
+		Detail   string            `json:"detail"`
+		Guidance string            `json:"guidance"`
+		CNAME    string            `json:"cname_target"`
+		Records  []json.RawMessage `json:"records"`
+	}
+	list := func(t *testing.T, f *purchaseFixture, owner string) map[string]item {
+		t.Helper()
+		status, b := buyRequest(t, f, http.MethodGet, "/api/cli/apps/"+f.acct.Sqid+"/kass/domains", owner, "")
+		if status != http.StatusOK {
+			t.Fatalf("list: %d %s", status, b)
+		}
+		var res struct {
+			Domains []item `json:"domains"`
+		}
+		if err := json.Unmarshal([]byte(b), &res); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]item{}
+		for _, d := range res.Domains {
+			out[d.Host] = d
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name   string
+		proof  bool
+		state  string
+		detail string
+	}{
+		{"pointed", false, StateChecking, hostedStateDetail(StateChecking, "shop.com", "kass")},
+		{"proof not visible yet", true, StateUnverified, hostedStateDetail(StateUnverified, "shop.com", "kass")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPurchaseFixture(t)
+			f.srv.cfg.DomainProof = tc.proof
+			f.srv.lookupTXT = txtForPoint(f)
+			p := f.boughtUnpointed(t)
+			owner := cliToken(t, f.consoleFixture, pointOwner(f), "point-owner")
+			status, b := buyRequest(t, f, http.MethodPost, "/api/cli/apps/"+f.acct.Sqid+"/kass/domains/point", owner, `{"domain":"shop.com"}`)
+			if status != http.StatusOK {
+				t.Fatalf("point: %d %s", status, b)
+			}
+			// The member's own domain, on the same app.
+			if _, ref := f.srv.attachDomain(context.Background(), testSigninHold(f.srv), f.acct, "kass", "other.org", "", "", pointOwner(f)); ref != nil {
+				t.Fatalf("attach other.org: %+v", ref)
+			}
+			got := list(t, f, owner)
+			for _, host := range []string{p.Domain, "www." + p.Domain} {
+				d, ok := got[host]
+				if !ok {
+					t.Fatalf("%s missing from %+v", host, got)
+				}
+				if !strings.Contains(d.Detail, "carlos domains point shop.com --app kass sets") {
+					t.Errorf("%s: the point command must name the claim's app: %q", host, d.Detail)
+				}
+				if d.State != tc.state || d.Detail != tc.detail {
+					t.Errorf("%s: state %q detail %q, want %q %q", host, d.State, d.Detail, tc.state, tc.detail)
+				}
+				if d.Guidance != "" || d.CNAME != "" || len(d.Records) != 0 {
+					t.Errorf("%s: a zone hosted here has nothing to create, got guidance %q cname %q records %s", host, d.Guidance, d.CNAME, d.Records)
+				}
+			}
+			mine := got["other.org"]
+			if mine.Guidance == "" || len(mine.Records) == 0 || strings.Contains(mine.Detail, "We host the DNS") {
+				t.Errorf("other.org: the member's own DNS keeps its advice, got %+v", mine)
+			}
+		})
+	}
+}
+
+// TestDomainListHostedZoneNotPointedNamesPoint is Astra round 1's P1b: a
+// domain bought with no app has a zone here with no records in it, and an
+// address attached to it directly (not pointed) must not be told its
+// records, or its proof, were set. It is told the point command that sets
+// them.
+func TestDomainListHostedZoneNotPointedNamesPoint(t *testing.T) {
+	f := newPurchaseFixture(t)
+	f.srv.cfg.DomainProof = true
+	f.srv.lookupTXT = txtForPoint(f)
+	p := f.boughtUnpointed(t)
+	if _, ref := f.srv.attachDomain(context.Background(), testSigninHold(f.srv), f.acct, "kass", p.Domain, "", "", pointOwner(f)); ref != nil {
+		t.Fatalf("attach: %+v", ref)
+	}
+	f.assertUnpointed(t, p.Domain) // the platform wrote nothing
+	owner := cliToken(t, f.consoleFixture, pointOwner(f), "point-owner")
+	status, b := buyRequest(t, f, http.MethodGet, "/api/cli/apps/"+f.acct.Sqid+"/kass/domains", owner, "")
+	if status != http.StatusOK {
+		t.Fatalf("list: %d %s", status, b)
+	}
+	var res struct {
+		Domains []struct {
+			Host, State, Detail, Guidance string
+			Records                       []json.RawMessage
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(b), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Domains) != 1 || res.Domains[0].Host != p.Domain {
+		t.Fatalf("domains: %+v", res.Domains)
+	}
+	d := res.Domains[0]
+	if d.State != StateUnverified || !strings.Contains(d.Detail, "carlos domains point shop.com --app kass ") ||
+		strings.Contains(d.Detail, "set the") || strings.Contains(d.Detail, "we set") {
+		t.Fatalf("detail must name the point command, never say the records were set: %+v", d)
+	}
+	if d.Guidance != "" || len(d.Records) != 0 {
+		t.Fatalf("nothing to create in a zone hosted here: %+v", d)
+	}
+}
+
+// TestZoneHostedHereOnlyForThisAccountsZoneApexAndWWW is Astra round 1's
+// P2b and P2c: only the apex and www of a domain this claim's account
+// registered here with a zone here count, the registrable domain decides
+// which name is the apex, and a wildcard keeps its delegation record.
+func TestZoneHostedHereOnlyForThisAccountsZoneApexAndWWW(t *testing.T) {
+	f := newPurchaseFixture(t)
+	ctx := context.Background()
+	p := f.boughtUnpointed(t)
+	if err := f.st.CreateAccount(990001, "zhother", "Other", "other@example.com", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.st.AccountBySqid("zhother")
+	if err != nil || other == nil {
+		t.Fatalf("other account: %+v %v", other, err)
+	}
+	for _, r := range []DomainRegistration{
+		{Domain: "theirs.com", AccountID: other.ID, RegistrarID: "reg-theirs", ZoneID: "zone-theirs"},
+		{Domain: "moved.com", AccountID: f.acct.ID, RegistrarID: "reg-moved", ZoneID: ""},
+		{Domain: "www.com", AccountID: f.acct.ID, RegistrarID: "reg-www", ZoneID: "zone-www"},
+	} {
+		r.Expires, r.Registrant = time.Now().AddDate(1, 0, 0), purchaseContact()
+		if err := f.st.AddDomainRegistration(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		host, domain string
+		hosted       bool
+	}{
+		{p.Domain, p.Domain, true},
+		{"www." + p.Domain, p.Domain, true},
+		{"WWW.Shop.com.", p.Domain, true},
+		{"blog." + p.Domain, "", false},     // an ordinary subdomain: not in the managed set
+		{"www.blog." + p.Domain, "", false}, // nor www of one
+		{"theirs.com", "", false},           // another account's registration
+		{"moved.com", "", false},            // moved in, DNS hosted elsewhere
+		{"www.com", "www.com", true},        // a registrable www.<suffix> is an apex
+		{"www.www.com", "www.com", true},    // and its www
+		{"never.com", "", false},            // registered nowhere
+	} {
+		domain, hosted := f.srv.zoneHostedHere(ctx, domains.Claim{Host: c.host, Account: f.acct.Sqid})
+		if hosted != c.hosted || domain != c.domain {
+			t.Errorf("zoneHostedHere(%s) = %q %v, want %q %v", c.host, domain, hosted, c.domain, c.hosted)
+		}
+		item := f.srv.domainItem(ctx, domains.Claim{Host: c.host, Account: f.acct.Sqid, App: "kass"}, nil, nil, f.srv.dnsTargets(ctx), time.Now(), false)
+		if c.hosted == (len(item.Records) != 0) {
+			t.Errorf("%s: hosted %v but records %+v", c.host, c.hosted, item.Records)
+		}
+	}
+
+	// A wildcard keeps its _acme-challenge delegation: the managed set does
+	// not write it.
+	f.srv.delegationZone = "acme.carloku.test"
+	item := f.srv.domainItem(ctx, domains.Claim{Host: p.Domain, Account: f.acct.Sqid, App: "kass", Wildcard: true}, nil, nil, f.srv.dnsTargets(ctx), time.Now(), false)
+	want := delegationRecords(p.Domain, true, "acme.carloku.test")
+	if len(want) != 1 || !reflect.DeepEqual(item.Records, want) || item.Guidance != "" {
+		t.Fatalf("wildcard on a hosted apex: records %+v guidance %q, want only %+v", item.Records, item.Guidance, want)
+	}
+}

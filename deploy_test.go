@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2378,5 +2379,148 @@ func TestDeployDNSGuidanceOnAFailedCertificateNeverAsksForRecords(t *testing.T) 
 	}
 	if !strings.Contains(msg, "not been able to obtain a certificate") {
 		t.Errorf("message does not name the actual problem: %q", msg)
+	}
+}
+
+// TestWatchVersionReadsTheRedirectNotWhereItPoints is #2012: a static site
+// whose every path redirects to another CARLOS app. The watch must read the
+// version on the redirect itself, not follow it and read the other app's.
+func TestWatchVersionReadsTheRedirectNotWhereItPoints(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "8a9607f")
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "redirect2")
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "redirect2",
+		500*time.Millisecond, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("a redirect stamped with this release is live: %v", err)
+	}
+	if !strings.Contains(out.String(), "x.test") {
+		t.Fatalf("live line missing: %q", out.String())
+	}
+	// And the other way round: a redirect stamped with the old release is
+	// the old release, whatever the site it points at serves.
+	err = watchVersion(io.Discard, []watchTarget{{Host: "x.test", Origin: srv.URL}}, "8a9607f",
+		50*time.Millisecond, 10*time.Millisecond, nil)
+	if err == nil || !strings.Contains(err.Error(), "still serving redirect2") {
+		t.Fatalf("must report the redirect's own version: %v", err)
+	}
+}
+
+// TestWatchProbeFollowsRedirectsOnlyOnItsHost pins the build-probe leg's
+// redirect rule (#2012): a probe path that redirects on its own host is
+// followed, one that redirects to another site is named, not read.
+func TestWatchProbeFollowsRedirectsOnlyOnItsHost(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok new5678")
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			http.Redirect(w, r, "/healthz/", http.StatusMovedPermanently)
+		case "/healthz/":
+			io.WriteString(w, "ok new5678")
+		case "/away":
+			http.Redirect(w, r, other.URL+"/healthz", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+	err := watchVersion(io.Discard, []watchTarget{{Host: "x.test", Origin: srv.URL, Probe: "/healthz"}}, "new5678",
+		500*time.Millisecond, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("a same-host probe redirect is followed: %v", err)
+	}
+	err = watchVersion(io.Discard, []watchTarget{{Host: "x.test", Origin: srv.URL, Probe: "/away"}}, "new5678",
+		50*time.Millisecond, 10*time.Millisecond, nil)
+	if err == nil || !strings.Contains(err.Error(), "/away redirects to another site") {
+		t.Fatalf("a probe redirect to another site must not be read: %v", err)
+	}
+}
+
+// TestWatchRedirectsNeverEchoTheirURL is the plain watch's twin of the
+// sign-in watch's redirect cases (signin_watch_r2_test.go): a redirect the
+// watch does not follow, or cannot, is reported without the URL it points
+// at, whose query can carry anything. Above all a same-host redirect loop
+// on the probe leg, whose last 3xx body quotes the URL, ends at the hop
+// limit as a failed redirect, not as that body.
+func TestWatchRedirectsNeverEchoTheirURL(t *testing.T) {
+	const secret = "s3cr3t-token-2012"
+	q := "state=" + secret
+	cases := []struct {
+		name, probe, want string
+		serve             func(w http.ResponseWriter, r *http.Request)
+	}{
+		{"probe redirect loop at the hop limit", "/healthz", watchRedirectFailed, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/loop?"+q, http.StatusFound)
+		}},
+		{"probe absolute redirect to the exact URL asked", "/healthz", watchRedirectFailed, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://"+r.Host+r.URL.RequestURI(), http.StatusFound)
+		}},
+		{"probe malformed Location", "/healthz", watchRedirectFailed, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "%zz/begin?"+q)
+			w.WriteHeader(http.StatusFound)
+		}},
+		{"probe cross-origin redirect", "/healthz", "/healthz redirects to another site (elsewhere.test)", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://elsewhere.test/x?"+q, http.StatusFound)
+		}},
+		{"header mode, redirect with no version", "", "not serving (HTTP 302)", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/begin?"+q, http.StatusFound)
+		}},
+		{"header mode, malformed Location", "", watchRedirectFailed, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "%zz/begin?"+q)
+			w.WriteHeader(http.StatusFound)
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var hits atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				c.serve(w, r)
+			}))
+			defer srv.Close()
+			var out bytes.Buffer
+			err := watchVersion(&out, []watchTarget{{Host: "x.test", Origin: srv.URL, Probe: c.probe}}, "new5678",
+				50*time.Millisecond, 10*time.Millisecond, nil)
+			if err == nil {
+				t.Fatal("must time out")
+			}
+			if got := err.Error() + out.String(); strings.Contains(got, secret) || !strings.Contains(got, c.want) || strings.Contains(got, "unreachable") {
+				t.Fatalf("report must say %q and never the redirect's URL:\n%s", c.want, got)
+			}
+			if hits.Load() == 0 {
+				t.Fatal("the watch never polled")
+			}
+		})
+	}
+}
+
+// TestSameOriginReadsHostsAndDefaultPorts pins sameOrigin: host names
+// compare case-insensitively, and a missing port is the scheme's default.
+func TestSameOriginReadsHostsAndDefaultPorts(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		same bool
+	}{
+		{"https://HOST.test/a", "https://host.test/b", true},
+		{"https://host.test:443/a", "https://host.test/b", true},
+		{"http://host.test:80/a", "http://host.test/b", true},
+		{"https://host.test:8443/a", "https://host.test/b", false},
+		{"http://host.test/a", "https://host.test/b", false},
+		{"http://host.test:443/a", "https://host.test/b", false},
+		{"https://other.test/a", "https://host.test/b", false},
+	} {
+		a, _ := url.Parse(c.a)
+		b, _ := url.Parse(c.b)
+		if got := sameOrigin(a, b); got != c.same {
+			t.Errorf("sameOrigin(%s, %s) = %v, want %v", c.a, c.b, got, c.same)
+		}
 	}
 }

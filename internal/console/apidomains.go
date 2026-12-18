@@ -1582,6 +1582,17 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 	item.Guidance, regionalDetail, item.Records, item.CNAMETarget = s.claimDNSAdvice(ctx, c, item.DNSStatus, targets)
 	if c.Regional() {
 		item.Detail = regionalDetail
+	} else if domain, ok := s.zoneHostedHere(ctx, c); ok {
+		// The platform writes this address's records itself when the
+		// domain is pointed (its pointing records and, with proofs on, its
+		// proof): there is nothing for the member to create, and saying
+		// "create" would send them to a zone they cannot edit (#2012). A
+		// wildcard's delegation is not in that set, so it stays.
+		item.Guidance, item.CNAMETarget = "", ""
+		item.Records = delegationRecords(c.Host, c.Wildcard, s.delegationZone)
+		if d := hostedStateDetail(item.State, domain, c.App); d != "" {
+			item.Detail = d
+		}
 	}
 	if delegation {
 		if s.delegationCNAMEDelegated(ctx, c.Host) {
