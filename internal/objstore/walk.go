@@ -237,8 +237,16 @@ func claimRawGrant(ctx context.Context, s release.Store, p Provisioner, d Deploy
 // seed's bucket can leak that way, which is the safe direction. A mark
 // therefore survives only while its own seed is the only one granting.
 // A record with no mark is written exactly as before.
+//
+// place is where the grant asks for the store and what its caller has
+// established about scanning (GrantInRegion; the zero value for every other
+// grant): checkRegionNamed holds a door's grant to the record's region,
+// grantRegion resolves the record's region against the deployment, a
+// store in another region is refused a bucket to adopt, checkRegionScanning
+// refuses a store that must be scanned from going where it cannot be, and
+// every backend call below goes through the provisioner for that region.
 func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	seal appconfig.Sealer, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (*Record, error) {
+	seal appconfig.Sealer, acct, app, env string, place GrantPlace, actor, source, adoptBucket, seed string, now time.Time) (*Record, error) {
 	// trace times each step below on a create's trace (#1653 Step 0); nil
 	// when the context carries none, and then every call is a no-op.
 	trace := TraceFrom(ctx)
@@ -251,6 +259,29 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	}
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
+	}
+	// The region, before anything is claimed or created: a region this
+	// deployment does not make buckets in, or one that contradicts what the
+	// record already says, is refused with nothing written. From here on p
+	// is the provisioner for that region.
+	if err := checkRegionNamed(rec, d, place); err != nil {
+		return nil, err
+	}
+	home := p // the deployment's provisioner, whose list is where buckets may be made
+	region, p, err := grantRegion(p, d, rec, acct, app, env)
+	if err != nil {
+		return nil, err
+	}
+	// The one place a regional store is held to a minted bucket: adoption
+	// is for the deployment's own region only, so a store in another region
+	// always gets a bucket named under the deployment's prefix, which its
+	// IAM boundary covers. Before the scanning guard, so a caller asking
+	// for both hears the refusal that stands.
+	if region != "" && adoptBucket != "" {
+		return nil, fmt.Errorf("%w (%s)", ErrRegionalAdoption, region)
+	}
+	if err := checkRegionScanning(rec, region, place); err != nil {
+		return nil, err
 	}
 	// A store that asks for versioning on a backend that cannot give it is
 	// refused before anything is claimed, created or minted (store
@@ -271,7 +302,14 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	}
 	bucket := adoptBucket
 	if rec.Grant != nil && rec.Grant.Bucket != "" {
-		bucket = rec.Grant.Bucket // a re-run never re-chooses the bucket
+		// A re-run never re-chooses the bucket, and one that names another
+		// is refused, not ignored (invariant: an explicit adoption grants
+		// the named bucket or refuses). Naming the bucket the store has is
+		// the same grant again.
+		if adoptBucket != "" && adoptBucket != rec.Grant.Bucket {
+			return nil, fmt.Errorf("%w: it has %s", ErrStoreBucketFixed, rec.Grant.Bucket)
+		}
+		bucket = rec.Grant.Bucket
 	}
 	if bucket == "" {
 		bucket = MintedBucketIn(d, acct, app, env)
@@ -311,7 +349,7 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	}
 	if rec.Grant == nil || clearMark {
 		if rec.Grant == nil {
-			rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
+			rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Region: region, Source: source, At: now, By: actor}
 		}
 		end = trace.Step("grantblock")
 		etag, err = PutIn(ctx, s, acct, app, env, rec, etag)
@@ -384,13 +422,34 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	} else if healthy {
 		return rec, nil
 	}
-	// 3. the bucket
+	// 3. the bucket. The one place a walk can make a bucket, so the one
+	// place placement is checked for it: EnsureBucket is a CreateBucket, and
+	// only a region this deployment lists may have a bucket made in it. An
+	// existing store is served wherever it is recorded (storeProvisioner),
+	// but a repair that reaches this step (finishing an interrupted grant,
+	// or delivering the store's credentials again) is refused here in a
+	// region that is no longer listed, before any bucket call, its
+	// versioning or a key. The bucket may exist and hold data; it is left
+	// as it is.
+	if region != "" && !RegionAllowed(home, d, region) {
+		return nil, &RegionRefusal{Err: ErrRegionUnlistedBucket, Region: region}
+	}
 	end = trace.Step("bucket")
-	region, err := p.EnsureBucket(ctx, bucket)
+	made, err := p.EnsureBucket(ctx, bucket)
 	end()
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure bucket %s: %w", bucket, err)
 	}
+	// The backend answers where it made the bucket, and that is what is
+	// delivered as <PREFIX>_REGION. A backend that made it somewhere other
+	// than the region resolved above is refused before any key is minted:
+	// the record and the app would otherwise disagree about where the data
+	// is. A store in the deployment's own region (resolved "") takes the
+	// backend's answer, exactly as before regions existed.
+	if region != "" && made != region {
+		return nil, fmt.Errorf("objstore: backend made bucket %s in %q, the store's region is %q", bucket, made, region)
+	}
+	region = made
 	// 3b. versioning, for a new store: after the bucket exists and BEFORE
 	// any key is minted, so the first credential this store delivers opens
 	// a bucket that is already versioned (spec §6.1). A failure here leaves
@@ -509,6 +568,11 @@ func claimRawConvergePolicyIn(ctx context.Context, s release.Store, p Provisione
 		return nil, fmt.Errorf("objstore: store %s/%s names bucket %q in its grant and %q as provisioned; run the grant to repair it",
 			acct, app, rec.Grant.Bucket, rec.Provisioned.Bucket)
 	}
+	// Every backend call below goes through the provisioner for the region
+	// this store's bucket is in (region.go).
+	if p, err = storeProvisioner(p, rec, acct, app, env); err != nil {
+		return nil, err
+	}
 	user := UserNameIn(acct, app, env)
 	if !ValidUserName(user) {
 		return nil, fmt.Errorf("objstore: IAM user name %q is %d characters, over AWS's %d", user, len(user), MaxIAMUserName)
@@ -583,6 +647,11 @@ func claimRawRotateIn(ctx context.Context, s release.Store, p Provisioner, seal 
 	}
 	if rec.Declared == nil {
 		return nil, ErrNotDeclared // no prefix to deliver into
+	}
+	// Every backend call below goes through the provisioner for the region
+	// this store's bucket is in (region.go).
+	if p, err = storeProvisioner(p, rec, acct, app, env); err != nil {
+		return nil, err
 	}
 	pr := rec.Provisioned
 	startKeyID := pr.KeyID // the key the app is holding, and the retry guard
@@ -664,6 +733,11 @@ func claimRawRotateFinishIn(ctx context.Context, s release.Store, p Provisioner,
 	pr := rec.Provisioned
 	if pr.PrevKeyID == "" {
 		return nil, ErrNoPendingFinish
+	}
+	// Every backend call below goes through the provisioner for the region
+	// this store's bucket is in (region.go).
+	if p, err = storeProvisioner(p, rec, acct, app, env); err != nil {
+		return nil, err
 	}
 	if err := p.DeleteKey(ctx, pr.IAMUser, pr.PrevKeyID); err != nil {
 		return nil, fmt.Errorf("objstore: delete pending key %s for %s: %w", pr.PrevKeyID, pr.IAMUser, err)
@@ -748,6 +822,13 @@ func claimRawTeardownIn(ctx context.Context, s release.Store, p Provisioner, sc 
 	// it. The record is left exactly as found, which is what a refusal owes.
 	if p == nil {
 		return fmt.Errorf("objstore: %s/%s has backend estate and this deployment has no storage backend configured", acct, app)
+	}
+	// The bucket steps below must reach the bucket where it is, and the
+	// record names the region (region.go), listed or not. A region this
+	// console cannot act in is a refusal with the record left exactly as
+	// found.
+	if p, err = storeProvisioner(p, rec, acct, app, env); err != nil {
+		return err
 	}
 	// Coordinates: the provisioned block when there is one, since the bucket
 	// an app's data is in is whatever was recorded at provision time. Falling
@@ -1105,8 +1186,15 @@ func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment, 
 // GrantInFor is GrantIn for a seeded create's store: seed is the seed id
 // whose mark the grant keeps. Every other grant is GrantIn, seed "".
 func GrantInFor(ctx context.Context, s release.Store, p Provisioner, d Deployment, seal appconfig.Sealer, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+	return GrantInRegion(ctx, s, p, d, seal, acct, app, env, GrantPlace{}, actor, source, adoptBucket, seed, now)
+}
+
+// GrantInRegion is GrantInFor for a grant that says where its bucket goes
+// and what its caller established about scanning (GrantPlace, region.go).
+// The zero GrantPlace is GrantInFor's grant.
+func GrantInRegion(ctx context.Context, s release.Store, p Provisioner, d Deployment, seal appconfig.Sealer, acct, app, env string, place GrantPlace, actor, source, adoptBucket, seed string, now time.Time) (claimResult0 *Record, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.GrantIn", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, seal, acct, app, env, actor, source, adoptBucket, seed, now)
+		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, seal, acct, app, env, place, actor, source, adoptBucket, seed, now)
 		return claimResult1
 	})
 	return

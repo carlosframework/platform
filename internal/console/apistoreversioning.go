@@ -109,6 +109,46 @@ func (s *Server) storeVersioner() objstore.Versioner {
 	return v
 }
 
+// storeVersionerFor is storeVersioner for the store of sqid/app/env, whose
+// record is rec: the one for the region its bucket is recorded in, listed
+// or not (objstore.StoreProvisioner). A region this console cannot reach,
+// or a record naming no region code, answers every call with that refusal,
+// which the doors report as the backend failing, with nothing changed.
+func (s *Server) storeVersionerFor(sqid, app, env string, rec *objstore.Record) objstore.Versioner {
+	v := s.storeVersioner()
+	if v == nil {
+		return nil
+	}
+	p, err := objstore.StoreProvisioner(s.cfg.StoreProvisioner, rec, sqid, app, env)
+	if err != nil {
+		return refusedVersioner{err}
+	}
+	if rv, ok := p.(objstore.Versioner); ok {
+		return rv
+	}
+	return refusedVersioner{objstore.ErrVersioningUnsupported}
+}
+
+// refusedVersioner answers err to every call.
+type refusedVersioner struct{ err error }
+
+func (r refusedVersioner) EnsureVersioning(context.Context, string, objstore.VersioningWant) error {
+	return r.err
+}
+func (r refusedVersioner) ReadVersioning(context.Context, string) (objstore.BucketVersioning, error) {
+	return objstore.BucketVersioning{}, r.err
+}
+func (r refusedVersioner) ListVersions(context.Context, string, string, string, int) ([]objstore.ObjectVersion, string, error) {
+	return nil, "", r.err
+}
+func (r refusedVersioner) StatVersion(context.Context, string, string, string) (objstore.ObjectVersion, error) {
+	return objstore.ObjectVersion{}, r.err
+}
+func (r refusedVersioner) RestoreVersion(context.Context, string, string, string) (string, error) {
+	return "", r.err
+}
+func (r refusedVersioner) EmptyVersions(context.Context, string) error { return r.err }
+
 // versioningConfiguredOr answers the configuration refusal and false when
 // this console cannot version stores.
 func (s *Server) versioningConfiguredOr(w http.ResponseWriter) bool {
@@ -171,7 +211,7 @@ func versioningState(v *objstore.Versioning) (state string, keepDays int) {
 // versioningAnswerFor reads the bucket of a provisioned store and compares
 // it with the record, which is what status reports: the record says what is
 // wanted, the bucket what is true (spec §5.1).
-func (s *Server) versioningAnswerFor(ctx context.Context, env string, rec *objstore.Record) (versioningAnswer, error) {
+func (s *Server) versioningAnswerFor(ctx context.Context, sqid, app, env string, rec *objstore.Record) (versioningAnswer, error) {
 	state, days := versioningState(rec.Versioning)
 	out := versioningAnswer{Environment: env, Versioning: state, KeepDays: days}
 	if rec.Versioning == nil {
@@ -181,7 +221,7 @@ func (s *Server) versioningAnswerFor(ctx context.Context, env string, rec *objst
 		out.Bucket = versioningBucketPending
 		return out, nil
 	}
-	got, err := s.storeVersioner().ReadVersioning(ctx, rec.Provisioned.Bucket)
+	got, err := s.storeVersionerFor(sqid, app, env, rec).ReadVersioning(ctx, rec.Provisioned.Bucket)
 	if err != nil {
 		return versioningAnswer{}, err
 	}
@@ -229,7 +269,7 @@ func (s *Server) handleAPIStoreVersioningGet(w http.ResponseWriter, r *http.Requ
 		versioningNoStore(w, app)
 		return
 	}
-	out, err := s.versioningAnswerFor(ctx, env, rec)
+	out, err := s.versioningAnswerFor(ctx, acct.Sqid, app, env, rec)
 	if err != nil {
 		versioningInternal(w, "status read bucket "+acct.Sqid+"/"+app, err, "could not read the store's bucket — try again")
 		return
@@ -322,7 +362,7 @@ func (s *Server) handleAPIStoreVersioningSet(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if rec.Provisioned != nil {
-		got, err := s.storeVersioner().ReadVersioning(ctx, rec.Provisioned.Bucket)
+		got, err := s.storeVersionerFor(acct.Sqid, app, env, rec).ReadVersioning(ctx, rec.Provisioned.Bucket)
 		if err != nil {
 			versioningInternal(w, "set read bucket "+acct.Sqid+"/"+app, err, "could not read the store's bucket — nothing was changed; try again")
 			return
@@ -358,7 +398,7 @@ func (s *Server) handleAPIStoreVersioningSet(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	out, err := s.versioningAnswerFor(ctx, env, rec)
+	out, err := s.versioningAnswerFor(ctx, acct.Sqid, app, env, rec)
 	if err != nil {
 		versioningInternal(w, "set read back "+acct.Sqid+"/"+app, err, "versioning is set, but the bucket could not be read back — run carlos store versioning status")
 		return
@@ -433,7 +473,7 @@ func (s *Server) handleAPIStoreVersions(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	versions, next, err := s.storeVersioner().ListVersions(ctx, rec.Provisioned.Bucket, key,
+	versions, next, err := s.storeVersionerFor(acct.Sqid, app, env, rec).ListVersions(ctx, rec.Provisioned.Bucket, key,
 		r.URL.Query().Get("after"), objstore.MaxListedVersions)
 	if err != nil {
 		versioningInternal(w, "list "+acct.Sqid+"/"+app, err, "could not list this object's versions — try again")
@@ -503,7 +543,7 @@ func (s *Server) handleAPIStoreRestore(w http.ResponseWriter, r *http.Request) {
 	// The bucket must really be Enabled: a copy into a bucket that is not
 	// (versioning not applied yet, or suspended by hand) writes a null
 	// version, which replaces the key's current null version for good.
-	state, err := s.storeVersioner().ReadVersioning(ctx, bucket)
+	state, err := s.storeVersionerFor(acct.Sqid, app, env, rec).ReadVersioning(ctx, bucket)
 	if err != nil {
 		versioningInternal(w, "restore read bucket "+acct.Sqid+"/"+app, err, versioningText("restore.failed", body.Key))
 		return
@@ -513,7 +553,7 @@ func (s *Server) handleAPIStoreRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Found by its id, however many newer versions there are.
-	v, err := s.storeVersioner().StatVersion(ctx, bucket, body.Key, body.VersionID)
+	v, err := s.storeVersionerFor(acct.Sqid, app, env, rec).StatVersion(ctx, bucket, body.Key, body.VersionID)
 	if errors.Is(err, objstore.ErrNoSuchVersion) || body.VersionID == "" {
 		jsonErrorCode(w, http.StatusConflict, restoreCodeNoVersion, versioningText("restore.no_version", body.Key, body.VersionID))
 		return
@@ -535,7 +575,7 @@ func (s *Server) handleAPIStoreRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newID, err := claimAppCall(s, ctx, acct, app, "store-restore", func(ctx context.Context) (string, error) {
-		return s.storeVersioner().RestoreVersion(ctx, bucket, body.Key, body.VersionID)
+		return s.storeVersionerFor(acct.Sqid, app, env, rec).RestoreVersion(ctx, bucket, body.Key, body.VersionID)
 	})
 	if err != nil {
 		versioningInternal(w, "restore copy "+acct.Sqid+"/"+app, err, versioningText("restore.failed", body.Key))

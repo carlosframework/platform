@@ -34,6 +34,12 @@ type Declared struct {
 	// Storage, codex R5-1, R6-1): only a retry of that seed may use it, and
 	// only that seed's abort may tear it down. Empty for every other store.
 	Seed string `json:"seed,omitempty"`
+	// Region is the region the member asked for the store's bucket to be
+	// made in (region.go), "" for the deployment's own. A request, like the
+	// prefix: the first grant reads it, and it is fixed once a grant exists.
+	// Additive: a record written before regions parses as the deployment's
+	// own region, which is where every such store is.
+	Region string `json:"region,omitempty"`
 }
 
 // Grant sources (#381). Source records WHY a grant exists, mirroring
@@ -62,11 +68,16 @@ const (
 )
 
 type GrantBlock struct {
-	Backend string    `json:"backend"`
-	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
-	Source  string    `json:"source"`
-	At      time.Time `json:"at"`
-	By      string    `json:"by"`
+	Backend string `json:"backend"`
+	Bucket  string `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
+	// Region is the region the first grant resolved the bucket to
+	// (region.go). A re-run never re-chooses it, as it never re-chooses the
+	// bucket. "" on a grant written before regions existed, whose bucket is
+	// in Provisioned.Region (RecordedRegion).
+	Region string    `json:"region,omitempty"`
+	Source string    `json:"source"`
+	At     time.Time `json:"at"`
+	By     string    `json:"by"`
 }
 
 type Provisioned struct {

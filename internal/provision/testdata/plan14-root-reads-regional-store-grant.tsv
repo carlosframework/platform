@@ -1,0 +1,4 @@
+# Census overlay regional-store-grant, written by census-propose (#369). census-ruling-regional-store-grant, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-regional-store-grant.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	3cb2c03164135bd9717724e4e40bb8b967e379b5ad66df21142aff00b1d2e6cb
+@coverage	internal/objstore	4fd497fd3c131845c19be074677c61ab11031978b8daeefb3cd073a8e0d52a11

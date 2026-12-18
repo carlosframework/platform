@@ -26,8 +26,14 @@ func TestSeedOwnsStore(t *testing.T) {
 		{&objstore.Record{Declared: &objstore.Declared{Seed: "sd_bbbbbbbbbbbbbbbbbbbbbbbbbb"}, Grant: &objstore.GrantBlock{}}, false},
 		{&objstore.Record{Declared: &objstore.Declared{}, Provisioned: &objstore.Provisioned{}}, false},
 		{&objstore.Record{Grant: &objstore.GrantBlock{}}, false}, // estate nobody declared: not this seed's
+		// A declaration in another region is never taken over, even one
+		// marked with this seed; one naming the deployment's own region is
+		// an ordinary declaration.
+		{&objstore.Record{Declared: &objstore.Declared{Region: "eu-west-2"}}, false},
+		{&objstore.Record{Declared: &objstore.Declared{Region: "eu-west-2", Seed: id}}, false},
+		{&objstore.Record{Declared: &objstore.Declared{Region: "eu-west-1"}}, true},
 	} {
-		if got := seedOwnsStore(c.rec, id); got != c.want {
+		if got := seedOwnsStore(c.rec, id, objstore.Deployment{Region: "eu-west-1"}); got != c.want {
 			t.Errorf("seedOwnsStore(%+v) = %v, want %v", c.rec, got, c.want)
 		}
 	}
@@ -141,6 +147,7 @@ func TestInstanceStoreProvisionForRedeclaresADeclaredOnlyRecord(t *testing.T) {
 	for name, decl := range map[string]*objstore.Declared{
 		"another seed's": {EnvPrefix: "CARLOS_STORE", At: time.Now().UTC().Add(-time.Hour), By: "alice@keymail.dev", Seed: seedB},
 		"an ordinary":    {EnvPrefix: "CARLOS_STORE", At: time.Now().UTC().Add(-time.Hour), By: "alice@keymail.dev"},
+		"a home-region":  {EnvPrefix: "CARLOS_STORE", At: time.Now().UTC().Add(-time.Hour), By: "alice@example.com", Region: "eu-west-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fx, _, acct := seededStoreFixture(t, "code-seed-redeclare")

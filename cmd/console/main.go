@@ -1275,6 +1275,10 @@ func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment
 	if err != nil {
 		log.Fatalf("console: %v", err)
 	}
+	regions, err := storeRegionsFrom(os.Getenv)
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
 	backend := strings.TrimSpace(os.Getenv("CARLOS_STORE_BACKEND"))
 	if backend == "" {
 		return nil, objstore.Deployment{}
@@ -1313,7 +1317,7 @@ func storeBackend(rec *perf.Recorder) (objstore.Provisioner, objstore.Deployment
 		log.Fatal("console: CARLOS_STORE_BACKEND is set — also set CARLOS_STORE_USER_BOUNDARY (the permissions-boundary policy ARN store users are created under; infra/modules/region-host outputs it as store_user_boundary_arn)")
 	}
 	endpoint := strings.TrimSpace(os.Getenv("CARLOS_STORE_ENDPOINT"))
-	p, err := objstore.NewAWSProvisionerTimed(context.Background(), region, endpoint, boundary, console.TimeS3HTTP(rec), console.TimeIAMHTTP(rec))
+	p, err := objstore.NewAWSProvisionerRegions(context.Background(), region, regions, endpoint, boundary, console.TimeS3HTTP(rec), console.TimeIAMHTTP(rec))
 	if err != nil {
 		log.Fatal(err)
 	}

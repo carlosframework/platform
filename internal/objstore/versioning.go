@@ -181,6 +181,10 @@ func claimRawConvergeVersioningIn(ctx context.Context, s release.Store, p Provis
 	if rec.Versioning == nil {
 		return rec, nil
 	}
+	// The bucket where it is (region.go).
+	if p, err = storeProvisioner(p, rec, acct, app, env); err != nil {
+		return nil, err
+	}
 	if err := convergeVersioning(ctx, p, bucket, rec.Versioning); err != nil {
 		return nil, err
 	}

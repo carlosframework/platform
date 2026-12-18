@@ -362,13 +362,19 @@ type storeOnRecordWrite struct {
 	release.Store
 	key, env string
 	once     sync.Once
+	// rec, when set, is the store written instead of the granted one.
+	rec *objstore.Record
 }
 
 func (s *storeOnRecordWrite) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	tag, err := s.Store.Put(ctx, key, body, ifMatch)
 	if err == nil && key == s.key && ifMatch == "" {
 		s.once.Do(func() {
-			if _, perr := objstore.PutIn(ctx, s.Store, "bab", fromApp, s.env, grantedStore("carlos-bab-shop-"+s.env), ""); perr != nil {
+			planted := s.rec
+			if planted == nil {
+				planted = grantedStore("carlos-bab-shop-" + s.env)
+			}
+			if _, perr := objstore.PutIn(ctx, s.Store, "bab", fromApp, s.env, planted, ""); perr != nil {
 				panic(perr)
 			}
 		})

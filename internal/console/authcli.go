@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -697,6 +698,39 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any, limit int64
 	return true
 }
 
+// readJSONStrictOne is readJSONStrictLimit for a door that acts on a
+// location (the store doors): the body must also be one JSON value and
+// nothing after it, and a field a door reads with its presence kept
+// (storeField, storeAck) refuses a second occurrence. A body that could be
+// read two ways is refused, not read one of them.
+func readJSONStrictOne(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
+	if !jsonContentType(w, r) {
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		refuseJSONBody(w, err, true)
+		return false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errTrailingJSON
+		}
+		refuseJSONBody(w, err, true)
+		return false
+	}
+	return true
+}
+
+// errDuplicateField is a field given twice in one body, and errTrailingJSON
+// a body with more after its JSON value (readJSONStrictOne).
+var (
+	errDuplicateField = errors.New("console: a field appears more than once in the body")
+	errTrailingJSON   = errors.New("console: more follows the body's JSON value")
+)
+
 // jsonContentType is decodeJSONBody's content-type check: false means the
 // 415 is written.
 func jsonContentType(w http.ResponseWriter, r *http.Request) bool {
@@ -715,6 +749,10 @@ func refuseJSONBody(w http.ResponseWriter, err error, strict bool) {
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
 		jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	if errors.Is(err, errDuplicateField) {
+		jsonError(w, http.StatusBadRequest, "a field appears more than once in the body. send each field once")
 		return
 	}
 	if strict && strings.HasPrefix(err.Error(), "json: unknown field ") {

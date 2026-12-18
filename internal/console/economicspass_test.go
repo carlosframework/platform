@@ -866,3 +866,64 @@ func TestEconomicsCarriesImageMetersUnpriced(t *testing.T) {
 		t.Errorf("image meters changed a price:\n%+v\n%+v", a, b)
 	}
 }
+
+// A store record whose recorded region fails objstore.CheckRecordedRegion
+// (a grant region and a different provisioned one, or a malformed home
+// region) is never sized: no client is built for it, and the day says the
+// store went unswept rather than empty.
+func TestStoragePassReportsAnInconsistentRegionUnswept(t *testing.T) {
+	for name, rec := range map[string]*objstore.Record{
+		"conflicting": {
+			Grant:       &objstore.GrantBlock{Bucket: "test-tenant-bucket", Region: "eu-west-2"},
+			Provisioned: &objstore.Provisioned{Bucket: "test-tenant-bucket", Region: "eu-west-1"},
+		},
+		"malformed": {
+			Grant:       &objstore.GrantBlock{Bucket: "test-tenant-bucket"},
+			Provisioned: &objstore.Provisioned{Bucket: "test-tenant-bucket", Region: "eu west 1"},
+		},
+		"empty, another region": {
+			Grant:       &objstore.GrantBlock{Bucket: "test-tenant-bucket", Region: "eu-west-2"},
+			Provisioned: &objstore.Provisioned{Bucket: "test-tenant-bucket"},
+		},
+		"empty, the home region": {
+			Grant:       &objstore.GrantBlock{Bucket: "test-tenant-bucket"},
+			Provisioned: &objstore.Provisioned{Bucket: "test-tenant-bucket"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			ctx := context.Background()
+			if _, err := objstore.Put(ctx, fx.rel, fixtureAcct, fixtureApp, rec, ""); err != nil {
+				t.Fatal(err)
+			}
+			sized := 0
+			fx.srv.storeSizer = func(context.Context, *objstore.Provisioned, bool) (int64, error) {
+				sized++
+				return 1, nil
+			}
+			if err := fx.srv.storagePass(ctx, "2026-08-12"); err != nil {
+				t.Fatal(err)
+			}
+			raw, _, err := fx.rel.Get(ctx, usage.StorageDayKey("2026-08-12"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var day usage.StorageDay
+			if err := json.Unmarshal(raw, &day); err != nil {
+				t.Fatal(err)
+			}
+			if app := day.Apps[fixtureAcct+"/"+fixtureApp]; sized != 0 || !app.StoreUnswept || app.StoreBytes != 0 {
+				t.Fatalf("sized %d times, day = %+v; want unswept and never sized", sized, app)
+			}
+			// The scan pass's lister refuses the same record.
+			listed := 0
+			fx.srv.storeListerFor = func(context.Context, *objstore.Provisioned) (objstore.ObjectLister, error) {
+				listed++
+				return nil, nil
+			}
+			if _, err := fx.srv.storeLister(ctx, rec, fixtureAcct, fixtureApp); err == nil || !strings.Contains(err.Error(), "repair the record") || listed != 0 {
+				t.Fatalf("scan lister = %v (built %d), want the repair refusal", err, listed)
+			}
+		})
+	}
+}

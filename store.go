@@ -49,13 +49,20 @@ import (
 var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|credential|scan|uploads|versioning|versions|restore> [flags]
 
 
-  create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--versioning [--keep-days <n>]]
+  create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--region <r> [--unscanned]] [--versioning [--keep-days <n>]]
                           declare that this app wants object storage, under
                           an env prefix (default CARLOS_STORE). For an
                           approved account, this also provisions the store.
                           --environment declares a store belonging to one
                           named config bundle, with its own bucket and its
                           own credential, delivered into that bundle.
+                          --region asks for the bucket in a region the
+                          deployment makes stores in, other than its own.
+                          The region is chosen here: every later create
+                          or grant names it again, and it is fixed once
+                          the store is granted. A store in another region
+                          is not virus scanned, and --unscanned accepts
+                          that.
   status --app <a> [--environment <e>]
                           show what's declared, granted and provisioned,
                           which delivered variables have not reached the
@@ -70,12 +77,19 @@ var storeUsage = `usage: carlos store <create|status|apply|approvals|approve|dec
   decline --account <sqid> --reason <text>
                           decline an account application (operator only;
                           an explicit account sqid and reason are required).
-  grant --app <a> [--bucket <name>] [--environment <e>]
+  grant --app <a> [--bucket <name>] [--environment <e>] [--region <r>] [--unscanned]
                           provision the declared store and deliver its
                           credentials. Needs a deployment operator
                           (CARLOS_STORE_OPERATORS) — a 403 for anyone else,
                           member or not. --bucket adopts an existing bucket
-                          instead of minting one.
+                          in the deployment's own region instead of
+                          minting one; a granted store's bucket is fixed.
+                          --region names the store's declared region, and
+                          a store in another region needs it; any other
+                          region is refused. A store in another region
+                          always gets a new bucket. --unscanned accepts
+                          that a store in another region is not virus
+                          scanned.
   rotate --app <a> [--finish] [--environment <e>]
                           mint a fresh credential, leaving the old one live
                           until --finish deletes it. A member verb: spends
@@ -172,6 +186,8 @@ func runStoreCreate(args []string) {
 	app := appFlag(fs, "app to declare a store for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_STORE)")
 	environment := storeEnvironmentFlag(fs, "declare a store for this config environment instead of the app itself")
+	region := storeRegionFlag(fs, "make the store's bucket in this region (one the deployment makes stores in; default: its own)")
+	unscanned := storeUnscannedFlag(fs)
 	versioning := fs.Bool("versioning", false, storeVersioningText("cli.versioning.flag_create"))
 	keepDays := fs.Int("keep-days", 0, storeVersioningText("cli.versioning.flag_create_kd"))
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
@@ -179,7 +195,7 @@ func runStoreCreate(args []string) {
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--versioning [--keep-days <n>]] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--region <r> [--unscanned]] [--versioning [--keep-days <n>]] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	// Client-side gate before the server's, the same one every write verb in
 	// this file applies: a name the console is certain to refuse should cost
 	// a typo nothing.
@@ -187,16 +203,18 @@ func runStoreCreate(args []string) {
 	// --keep-days is checked here too, before any session or default is
 	// resolved (Astra round 2 P2): an explicit value, 0 included, must be 30
 	// to 365, and a bad one must never reach a console.
-	if err := storeCreateFlagsValid(name, flagWasSet(fs, "keep-days"), *keepDays); err != nil {
+	if err := errors.Join(storeCreateFlagsValid(name, flagWasSet(fs, "keep-days"), *keepDays),
+		storeRegionFlagValid(*region, flagWasSet(fs, "region"))); err != nil {
 		log.Fatalf("store create: %v", err)
 	}
+	opt := storePlace{Region: strings.TrimSpace(*region), Unscanned: *unscanned}
 
 	sess := requireStoreAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	if err := storeCreateAndProvisionVersioned(context.Background(), sess, acct, name,
-		strings.TrimSpace(*environment), strings.TrimSpace(*envPrefix),
+	if err := storeCreateAndProvisionIn(context.Background(), sess, acct, name,
+		strings.TrimSpace(*environment), strings.TrimSpace(*envPrefix), opt,
 		*versioning || flagWasSet(fs, "keep-days"), *keepDays, stdout); err != nil {
 		log.Fatalf("store create: %v", err)
 	}
@@ -248,15 +266,30 @@ func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct
 // an enabled versioning block, or nothing is provisioned (round 1 P1): an
 // older console ignores the field and would make an unversioned store.
 func storeCreateAndProvisionVersioned(ctx context.Context, sess *apiSession, acct apiAcct, app, env, envPrefix string, versioned bool, keepDays int, out io.Writer) error {
+	return storeCreateAndProvisionIn(ctx, sess, acct, app, env, envPrefix, storePlace{}, versioned, keepDays, out)
+}
+
+// storeCreateAndProvisionIn is storeCreateAndProvisionVersioned for a store
+// declared where opt says. The declaration's reply must show a console that
+// knows about regions and recorded this one before anything is provisioned
+// (storeRegionDeclared): an older console ignores the field, and its
+// provision would make the bucket in its own region. The provision request
+// then names the region checked, so a declaration moved in between is
+// refused rather than provisioned (invariant: provisioning is bound to the
+// declared region the caller checked). Nothing is inherited: a store in
+// another region is named by --region on every call, and the console
+// refuses one that is not.
+func storeCreateAndProvisionIn(ctx context.Context, sess *apiSession, acct apiAcct, app, env, envPrefix string, opt storePlace, versioned bool, keepDays int, out io.Writer) error {
+	region := opt.Region
 	if versioned && keepDays != 0 && !objstore.ValidKeepDays(keepDays) {
 		return errors.New(storeVersioningText("cli.versioning.bad_keep_days"))
 	}
 	var res apiStoreReply
 	var err error
 	if versioned {
-		res, err = sess.storeCreateVersioned(ctx, acct, app, env, envPrefix, keepDays)
+		res, err = sess.storeCreateVersionedIn(ctx, acct, app, env, envPrefix, opt, keepDays)
 	} else {
-		res, err = sess.storeCreate(ctx, acct, app, env, envPrefix)
+		res, err = sess.storeCreateIn(ctx, acct, app, env, envPrefix, opt)
 	}
 	if err != nil {
 		return err
@@ -266,6 +299,9 @@ func storeCreateAndProvisionVersioned(ctx context.Context, sess *apiSession, acc
 	if err := storeEnvMismatch(res, env); err != nil {
 		return err
 	}
+	if err := storeRegionDeclared(res, region); err != nil {
+		return err
+	}
 	if versioned && (res.Versioning == nil || !res.Versioning.Enabled) {
 		return errors.New(storeVersioningText("cli.versioning.old_console"))
 	}
@@ -273,11 +309,14 @@ func storeCreateAndProvisionVersioned(ctx context.Context, sess *apiSession, acc
 	if res.Backend == "" || !res.mayProvision() {
 		return nil
 	}
-	res, err = sess.storeProvision(ctx, acct, app, env)
+	res, err = sess.storeProvisionIn(ctx, acct, app, env, opt)
 	if err != nil {
 		return err
 	}
 	if err := storeEnvMismatch(res, env); err != nil {
+		return err
+	}
+	if err := storeRegionLanded(res, region); err != nil {
 		return err
 	}
 	printStoreCreate(out, res)
@@ -317,32 +356,34 @@ func runStoreStatus(args []string) {
 func runStoreGrant(args []string) {
 	fs := flag.NewFlagSet("store grant", flag.ExitOnError)
 	app := appFlag(fs, "app to grant a store for")
-	bucket := fs.String("bucket", "", "adopt this existing bucket instead of minting one")
+	bucket := fs.String("bucket", "", "adopt this existing bucket instead of minting one (the deployment's own region only)")
 	environment := storeEnvironmentFlag(fs, "grant this config environment's store instead of the app's own")
+	region := storeRegionFlag(fs, "the store's declared region (needed for a store in another region)")
+	unscanned := storeUnscannedFlag(fs)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to grant through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store grant --app <a> [--bucket <name>] [--environment <e>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store grant --app <a> [--bucket <name>] [--environment <e>] [--region <r>] [--unscanned] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store grant: %v", err)
 		}
+	}
+	if err := errors.Join(storeRegionFlagValid(*region, flagWasSet(fs, "region")),
+		storeBucketFlagValid(*bucket, flagWasSet(fs, "bucket"))); err != nil {
+		log.Fatalf("store grant: %v", err)
 	}
 
 	sess := requireStoreAPISession(*consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*environment), strings.TrimSpace(*bucket))
-	if err != nil {
+	if err := storeGrantIn(context.Background(), sess, acct, name, strings.TrimSpace(*environment),
+		strings.TrimSpace(*bucket), storePlace{Region: strings.TrimSpace(*region), Unscanned: *unscanned}, stdout); err != nil {
 		log.Fatalf("store grant: %v", err)
 	}
-	if err := storeEnvMismatch(res, strings.TrimSpace(*environment)); err != nil {
-		log.Fatalf("store grant: %v", err)
-	}
-	printStoreGrant(stdout, res)
 }
 
 func runStoreRotate(args []string) {
@@ -635,8 +676,12 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		mutedf(w, "not declared — carlos store create --app %s", res.App)
 		return
 	}
-	fmt.Fprintf(w, "  declared: prefix %s, by %s at %s\n",
-		res.Declared.EnvPrefix, res.Declared.By, res.Declared.At.Format(time.RFC3339))
+	region := ""
+	if res.Declared.Region != "" {
+		region = ", region " + res.Declared.Region
+	}
+	fmt.Fprintf(w, "  declared: prefix %s%s, by %s at %s\n",
+		res.Declared.EnvPrefix, region, res.Declared.By, res.Declared.At.Format(time.RFC3339))
 
 	if res.Grant != nil {
 		fmt.Fprintf(w, "  grant: by %s at %s", res.Grant.By, res.Grant.At.Format(time.RFC3339))

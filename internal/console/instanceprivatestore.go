@@ -260,7 +260,7 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 		jsonError(w, http.StatusBadGateway, "could not read this instance's store record — try again")
 		return nil, false, nil
 	}
-	if seedID != "" && !seedOwnsStore(rec, seedID) {
+	if seedID != "" && !seedOwnsStore(rec, seedID, s.cfg.StoreDeployment) {
 		return rec, false, errSeedStoreTaken
 	}
 	// A seed's environment must also be unused (final review F6), checked
@@ -448,11 +448,32 @@ func (s *Server) instanceStorePreflight(ctx context.Context, w http.ResponseWrit
 // seedOwnsStore reports whether a seeded create may use rec (spec §4
 // Storage): there is no store, the record holds no estate yet, or the
 // estate was made by this very seed.
-func seedOwnsStore(rec *objstore.Record, seedID string) bool {
+//
+// A declaration in another region with no grant is never taken over. A
+// seed declares its store again with no region, so taking it over would
+// quietly turn the member's choice of region into the deployment's own.
+// Both checks (before the seed reserves its record, and again under the
+// store lock) go through here, and a refusal leaves the record as it is.
+func seedOwnsStore(rec *objstore.Record, seedID string, d objstore.Deployment) bool {
+	if seedRegionalDeclaration(rec, d) != "" {
+		return false
+	}
 	if rec == nil || (rec.Grant == nil && rec.Provisioned == nil) {
 		return true
 	}
 	return rec.Declared != nil && rec.Declared.Seed == seedID
+}
+
+// seedRegionalDeclaration is the region of rec's declaration when it is
+// in another region and the store is not yet granted, else "".
+func seedRegionalDeclaration(rec *objstore.Record, d objstore.Deployment) string {
+	if rec == nil || rec.Grant != nil {
+		return ""
+	}
+	if r, ok := objstore.ForeignRegion(rec, d); ok {
+		return r
+	}
+	return ""
 }
 
 // storeInheritedPrefix reads the app's own store for the variable-name

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/carlosframework/platform/internal/mediajobs"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -17,7 +18,16 @@ import (
 const (
 	mediaCodeNoStore         = "no_store"
 	mediaCodeStoreUnverified = "store_unverified"
+	// mediaCodeStoreRegion: a store in another region (objstore
+	// ForeignRegion). Its check is the store's region.
+	mediaCodeStoreRegion = "store_in_another_region"
 )
+
+// mediaRefuseStoreRegion answers mediaCodeStoreRegion: browser uploads and
+// conversion are not supported yet for a store in another region.
+func mediaRefuseStoreRegion(w http.ResponseWriter, region string) {
+	mediaRefuse(w, http.StatusConflict, mediaCodeStoreRegion, mediaText("media.store_region", region))
+}
 
 // errStoreBucketsUnset: a console with no way to read bucket settings or
 // tags. A deployment fault, not the member's.
@@ -41,6 +51,11 @@ func (s *Server) mediaStoreEligible(ctx context.Context, acct *Account, app stri
 // first is a network call.
 //
 //   - no record, or no Provisioned block: code no_store.
+//   - a store in another region: code store_in_another_region, check its
+//     region, nothing read from the bucket. The console's bucket settings
+//     client reaches the deployment's own region only, so this is the one
+//     place browser uploads and conversion refuse such a store before any
+//     S3 call; supporting it is later work.
 //   - a versioning block (store versioning spec §7): code store_unverified,
 //     check versioning, nothing read from the bucket.
 //   - the bucket's incarnation tag is read on every call. A Conversion block
@@ -77,6 +92,9 @@ func (s *Server) mediaStoreCheck(ctx context.Context, sqid, app string) (rec *ob
 	// race could still leave behind.
 	if rec.Versioning != nil {
 		return rec, mediaCodeStoreUnverified, storecfg.CheckVersioning, nil
+	}
+	if region, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign {
+		return rec, mediaCodeStoreRegion, region, nil
 	}
 	b := s.mediaCfg().StoreBuckets
 	if b == nil {

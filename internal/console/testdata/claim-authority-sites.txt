@@ -4,7 +4,7 @@
 ../../cmd/console/main.go|claimVersionedReader|lease.NewVersionedS3(context.Background(), buckets)
 ../../cmd/console/main.go|serve|release.NewS3StoreIn(context.Background(), dbBucket, dbRegion)
 ../../cmd/console/main.go|serve|mail.NewAWSProvisioner(ctx, region, mailBoundary)
-../../cmd/console/main.go|storeBackend|objstore.NewAWSProvisionerTimed(context.Background(), region, endpoint, boundary, console.TimeS3HTTP(rec), console.TimeIAMHTTP(rec))
+../../cmd/console/main.go|storeBackend|objstore.NewAWSProvisionerRegions(context.Background(), region, regions, endpoint, boundary, console.TimeS3HTTP(rec), console.TimeIAMHTTP(rec))
 ../../cmd/console/main.go|storeScannerFor|objstore.NewClamAVScanner(context.Background(), d.Region, d.Endpoint, addr, maxBytes, signer)
 ../../cmd/console/media.go|callerAccount|sts.NewFromConfig(cfg)
 ../../cmd/console/media.go|realMediaClients|objstore.S3ClientFor(ctx, region, endpoint)

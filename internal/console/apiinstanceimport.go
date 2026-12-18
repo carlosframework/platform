@@ -246,7 +246,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 			s.unbeginImport(ctx, c.hold, c, id, "store provisioning")
 			switch {
 			case errors.Is(err, errSeedStoreTaken):
-				ref := seedStoreTakenRefusal(rec.Environment, app, storeRec)
+				ref := seedStoreTakenRefusal(rec.Environment, app, storeRec, s.cfg.StoreDeployment)
 				jsonError(w, ref.Status, ref.Msg)
 			case errors.Is(err, errSeedEnvironmentUnread):
 				jsonError(w, http.StatusBadGateway, importFailed)

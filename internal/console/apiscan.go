@@ -284,6 +284,12 @@ func (s *Server) handleAPIScanRequest(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	rec, err := s.writeScanRecord(ctx, acct, app, func(rec *objstore.Record) error {
+		// Asked under the record's own lock, so a store moving to a region
+		// cannot slip past it: no request is recorded for a store the
+		// scanner cannot reach.
+		if _, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign {
+			return errScanForeignRegion
+		}
 		// A store the plan made and requires scanned (#1076) cannot be
 		// attested client-encrypted: that would leave the plan's scanning
 		// nothing it can read.
@@ -306,6 +312,10 @@ func (s *Server) handleAPIScanRequest(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, errScanRequiredEncrypted) {
 		jsonError(w, http.StatusConflict, freeStorageCopy["store.scan_required.encrypted"])
+		return
+	}
+	if errors.Is(err, errScanForeignRegion) {
+		jsonError(w, http.StatusConflict, scanForeignRegionMsg)
 		return
 	}
 	if errors.Is(err, objstore.ErrNotDeclared) {
@@ -366,6 +376,9 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 	if rec.Provisioned == nil {
 		jsonError(w, http.StatusConflict,
 			"this store has not been granted yet — run `carlos store grant` first")
+		return
+	}
+	if s.refuseForeignScan(w, rec) {
 		return
 	}
 	// The member's request is a PRECONDITION, not a formality, and this is
@@ -453,6 +466,16 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(acct, app, addr, "store-scan-grant", "enabled "+engine+" scanning on the store (cli)")
 	s.replyScan(w, r, acct, app, rec)
+}
+
+// refuseForeignScan refuses, on w, scanning a store outside the scanner's
+// region, and reports whether it did.
+func (s *Server) refuseForeignScan(w http.ResponseWriter, rec *objstore.Record) bool {
+	if _, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign {
+		jsonError(w, http.StatusConflict, scanForeignRegionMsg)
+		return true
+	}
+	return false
 }
 
 // handleAPIScanRevoke answers `carlos store scan revoke`: an OPERATOR turning
@@ -849,6 +872,10 @@ func (s *Server) handleAPIScanSweep(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errNoStore) {
 			jsonError(w, http.StatusConflict,
 				"this store has not been granted yet — run `carlos store grant` first")
+			return
+		}
+		if errors.Is(err, errScanForeignRegion) {
+			jsonError(w, http.StatusConflict, scanForeignRegionMsg)
 			return
 		}
 		log.Printf("console: api scan sweep %s/%s: %v", acct.Sqid, app, err)

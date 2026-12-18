@@ -303,7 +303,7 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 					continue
 				}
 				st.StoreProvisioned = true
-				n, serr := s.sizeStore(ctx, rec.Provisioned, rec.Versioning != nil)
+				n, serr := s.sizeStore(ctx, rec, acct, app, env)
 				if serr != nil {
 					log.Printf("console: storage pass: store %s/%s%s: %v", acct, app, storeEnvSuffix(env), serr)
 					jobFailed(ctx, fmt.Errorf("storage pass: store %s/%s%s: %w", acct, app, storeEnvSuffix(env), serr))
@@ -1241,11 +1241,17 @@ func (s *Server) upsertBill(ctx context.Context, bill economics.Bill, manualWins
 	return nil
 }
 
-// sizeStore routes through the test seam or the real S3 sizer. versioned is
-// a store whose record has a versioning block (store versioning spec §6.5):
-// its noncurrent versions are stored bytes too, so it is sized by every
-// version rather than by the current objects alone.
-func (s *Server) sizeStore(ctx context.Context, p *objstore.Provisioned, versioned bool) (int64, error) {
+// sizeStore routes through the test seam or the real S3 sizer. A store
+// whose record has a versioning block (store versioning spec §6.5) has
+// noncurrent versions that are stored bytes too, so it is sized by every
+// version rather than by the current objects alone. The record's region is
+// checked first (objstore.CheckRecordedRegion): a record that fails is
+// never sized, and the sweep reports the store unswept.
+func (s *Server) sizeStore(ctx context.Context, rec *objstore.Record, acct, app, env string) (int64, error) {
+	if _, err := objstore.CheckRecordedRegion(rec, acct, app, env); err != nil {
+		return 0, err
+	}
+	p, versioned := rec.Provisioned, rec.Versioning != nil
 	if s.storeSizer != nil {
 		return s.storeSizer(ctx, p, versioned)
 	}

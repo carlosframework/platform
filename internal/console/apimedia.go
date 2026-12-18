@@ -237,6 +237,9 @@ func (s *Server) handleAPIMediaSubmit(w http.ResponseWriter, r *http.Request) {
 	case mediaCodeStoreUnverified:
 		mediaRefuse(w, http.StatusConflict, mediaCodeStoreUnverified, mediaText("media.store_unverified", mediaText("media.check."+check)))
 		return
+	case mediaCodeStoreRegion:
+		mediaRefuseStoreRegion(w, check)
+		return
 	default:
 		mediaInternal(w, "store check "+acct.Sqid+"/"+app, errors.New("unknown code "+code))
 		return

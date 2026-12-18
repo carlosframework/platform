@@ -184,13 +184,21 @@ func (s *apiSession) storeRestore(ctx context.Context, a apiAcct, app, env, key,
 
 // storeCreateVersioned is storeCreate for a store born versioned.
 func (s *apiSession) storeCreateVersioned(ctx context.Context, a apiAcct, app, env, envPrefix string, keepDays int) (apiStoreReply, error) {
+	return s.storeCreateVersionedIn(ctx, a, app, env, envPrefix, storePlace{}, keepDays)
+}
+
+// storeCreateVersionedIn is storeCreateVersioned for a store declared where
+// place says (the zero storePlace for none).
+func (s *apiSession) storeCreateVersionedIn(ctx context.Context, a apiAcct, app, env, envPrefix string, place storePlace, keepDays int) (apiStoreReply, error) {
 	type versioning struct {
 		KeepDays int `json:"keep_days,omitempty"`
 	}
 	in := struct {
 		EnvPrefix  string     `json:"env_prefix,omitempty"`
+		Region     string     `json:"region,omitempty"`
+		Unscanned  bool       `json:"unscanned,omitempty"`
 		Versioning versioning `json:"versioning"`
-	}{envPrefix, versioning{keepDays}}
+	}{envPrefix, place.Region, place.Unscanned, versioning{keepDays}}
 	var out apiStoreReply
 	err := s.storeVersioningCall(ctx, apiPath(a, app, storeEnvTail("/store", env)), in, &out)
 	return out, err

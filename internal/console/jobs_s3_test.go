@@ -333,7 +333,7 @@ func TestTenantBucketListingsCountOnTheJob(t *testing.T) {
 	// The scan pass's lister: one page, one request, on the scan job.
 	tenant.requests.Store(0)
 	if err := fx.srv.jobs.Run(context.Background(), "StartScanPass", func(ctx context.Context) error {
-		l, err := fx.srv.storeLister(ctx, prov)
+		l, err := fx.srv.storeLister(ctx, &objstore.Record{Provisioned: prov}, fx.sqid, "kass")
 		if err != nil {
 			return err
 		}

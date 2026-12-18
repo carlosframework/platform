@@ -69,10 +69,134 @@ type MemProvisioner struct {
 	// once MintSession returns. WriterWrites counts EnsureWriter calls.
 	SingleUseKeys int
 	WriterWrites  int
+	// BucketCreates counts EnsureBucket calls, each a CreateBucket in the
+	// AWS adapter, whether or not the bucket already existed.
+	BucketCreates int
 	// AfterEnsureWriter, when set, runs after each EnsureWriter write, with
 	// the lock released: the seam for a test that races another writer of
 	// the store's state between a write and its validation.
 	AfterEnsureWriter func(name string)
+
+	// regions is every MemProvisioner AddRegion made alongside this one, by
+	// region, this one included; shared by all of them (region.go). nil
+	// until the first AddRegion.
+	regions *memRegions
+}
+
+type memRegions struct {
+	mu    sync.Mutex
+	by    map[string]*MemProvisioner
+	order []string
+	// unlisted is the regions Unlist took off the list: In and Regions no
+	// longer answer them, Serving still does.
+	unlisted map[string]bool
+}
+
+var _ RegionalProvisioner = (*MemProvisioner)(nil)
+
+// Unlist stops the fake placing new stores in region, as taking it out of
+// CARLOS_STORE_REGIONS does: In refuses it and Regions leaves it out, while
+// Serving still answers its fake, whose users and buckets stay.
+func (p *MemProvisioner) Unlist(region string) {
+	p.mu.Lock()
+	rs := p.regions
+	p.mu.Unlock()
+	if rs == nil {
+		return
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.unlisted == nil {
+		rs.unlisted = map[string]bool{}
+	}
+	rs.unlisted[region] = true
+	out := rs.order[:0:0]
+	for _, r := range rs.order {
+		if r != region {
+			out = append(out, r)
+		}
+	}
+	rs.order = out
+}
+
+// Serving answers the fake for an existing store in region, listed or not:
+// its users and buckets are that region's own in this fake, so a walk
+// routed wrongly finds none.
+func (p *MemProvisioner) Serving(region string) (Provisioner, error) {
+	if region == p.region {
+		return p, nil
+	}
+	p.mu.Lock()
+	rs := p.regions
+	p.mu.Unlock()
+	if rs != nil {
+		rs.mu.Lock()
+		defer rs.mu.Unlock()
+		if r, ok := rs.by[region]; ok {
+			return r, nil
+		}
+	}
+	return nil, ErrRegionNotConfigured
+}
+
+// AddRegion makes, or answers, the fake for another region, reached through
+// In. It is a provisioner of its own, with its own buckets AND its own
+// users: a walk that sends any call for a store to the wrong region's fake
+// finds nothing there, which is what lets a test see the routing.
+func (p *MemProvisioner) AddRegion(region string) *MemProvisioner {
+	p.mu.Lock()
+	if p.regions == nil {
+		p.regions = &memRegions{by: map[string]*MemProvisioner{p.region: p}, order: []string{p.region}}
+	}
+	rs := p.regions
+	p.mu.Unlock()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if r, ok := rs.by[region]; ok {
+		if rs.unlisted[region] {
+			// Listed again after Unlist.
+			delete(rs.unlisted, region)
+			rs.order = append(rs.order, region)
+		}
+		return r
+	}
+	r := NewMemProvisioner(region)
+	r.regions = rs
+	rs.by[region] = r
+	rs.order = append(rs.order, region)
+	return r
+}
+
+// In answers the fake for region: this one for its own, one AddRegion made
+// for another, ErrRegionNotConfigured otherwise.
+func (p *MemProvisioner) In(region string) (Provisioner, error) {
+	if region == p.region {
+		return p, nil
+	}
+	p.mu.Lock()
+	rs := p.regions
+	p.mu.Unlock()
+	if rs != nil {
+		rs.mu.Lock()
+		defer rs.mu.Unlock()
+		if r, ok := rs.by[region]; ok && !rs.unlisted[region] {
+			return r, nil
+		}
+	}
+	return nil, ErrRegionNotConfigured
+}
+
+// Regions lists the regions In answers, the first fake's first.
+func (p *MemProvisioner) Regions() []string {
+	p.mu.Lock()
+	rs := p.regions
+	p.mu.Unlock()
+	if rs == nil {
+		return []string{p.region}
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return append([]string(nil), rs.order...)
 }
 
 // NewMemProvisioner returns an empty fake that answers region for every
@@ -100,6 +224,7 @@ func (p *MemProvisioner) takeFailure(method string) error {
 func (p *MemProvisioner) EnsureBucket(ctx context.Context, name string) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.BucketCreates++
 	if err := p.takeFailure("EnsureBucket"); err != nil {
 		return "", err
 	}

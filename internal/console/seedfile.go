@@ -179,7 +179,7 @@ func (s *Server) beginFileSeed(w http.ResponseWriter, r *http.Request, c seedCre
 		if !ok {
 			switch {
 			case errors.Is(err, errSeedStoreTaken):
-				ref := seedStoreTakenRefusal(rec.Environment, app, storeRec)
+				ref := seedStoreTakenRefusal(rec.Environment, app, storeRec, s.cfg.StoreDeployment)
 				jsonError(inner, ref.Status, ref.Msg)
 			case errors.Is(err, errSeedEnvironmentUnread):
 				jsonError(inner, http.StatusBadGateway, importFailed)

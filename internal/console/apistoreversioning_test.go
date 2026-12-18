@@ -436,11 +436,11 @@ func TestStorageSweepSizesVersionedStoresByVersion(t *testing.T) {
 		asked = append(asked, versioned)
 		return 1, nil
 	}
-	if _, err := v.srv.sizeStore(context.Background(), v.record().Provisioned, v.record().Versioning != nil); err != nil {
+	if _, err := v.srv.sizeStore(context.Background(), v.record(), "bab", "titogo", ""); err != nil {
 		t.Fatal(err)
 	}
 	v.wantOK(v.set(`{"enabled":true}`))
-	if _, err := v.srv.sizeStore(context.Background(), v.record().Provisioned, v.record().Versioning != nil); err != nil {
+	if _, err := v.srv.sizeStore(context.Background(), v.record(), "bab", "titogo", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(asked) != 2 || asked[0] || !asked[1] {

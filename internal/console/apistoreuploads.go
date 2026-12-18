@@ -226,6 +226,8 @@ func (s *Server) uploadsEligible(ctx context.Context, w http.ResponseWriter, acc
 		mediaRefuse(w, http.StatusConflict, mediaCodeNoStore, mediaText("media.no_store", app, app))
 	case mediaCodeStoreUnverified:
 		mediaRefuse(w, http.StatusConflict, mediaCodeStoreUnverified, mediaText("media.store_unverified", mediaText("media.check."+check)))
+	case mediaCodeStoreRegion:
+		mediaRefuseStoreRegion(w, check)
 	default:
 		uploadsInternal(w, "store check "+acct.Sqid+"/"+app, errors.New("unknown code "+code))
 	}
@@ -264,6 +266,12 @@ func (s *Server) handleAPIStoreUploadsGet(w http.ResponseWriter, r *http.Request
 	}
 	if rec == nil || rec.Provisioned == nil {
 		writeJSON(w, http.StatusOK, uploadsOff())
+		return
+	}
+	// The same refusal as mediaStoreCheck's, before the Inspect below
+	// reaches the deployment's own region for a bucket elsewhere.
+	if region, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign {
+		mediaRefuseStoreRegion(w, region)
 		return
 	}
 	facts, err := s.mediaCfg().StoreBuckets.Inspect(ctx, rec.Provisioned.Bucket)

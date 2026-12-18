@@ -2653,6 +2653,77 @@ receives the same 404 as everyone else. `approvals`, `approve` and `decline`
 require both the fleet-operator role and that allowlist entry, but the operator
 does not need membership in the account being reviewed.
 
+#### A store in another region
+
+A store's bucket is made in the deployment's own region unless you ask for
+another. `--region` on `create` or `grant` asks for one of the other regions
+the deployment makes stores in. The store's variables then carry that region,
+so `<PREFIX>_REGION` is where the bucket really is.
+
+Virus scanning runs in the deployment's own region only, so a store in another
+region is not scanned. `--unscanned` says you accept that, and a store in
+another region is not made without it:
+
+```sh
+carlos store create --app hello --environment uk --env-prefix HELLO_S3 --region eu-west-2 --unscanned
+carlos store status --app hello --environment uk
+```
+
+On an account approved for object storage, `create` also makes the bucket.
+Otherwise an operator grants it, naming the same region:
+
+```sh
+carlos store grant --app hello --environment uk --region eu-west-2 --unscanned
+```
+
+The region is chosen at `create`. Until the store is first granted nothing
+has been made, so a `create` naming another region declares the store again
+there. To declare it again in the deployment's own region, name that region.
+Once the store is granted, its region is fixed.
+
+Every later `create`, `grant` or provision names the store's region again.
+Nothing is inherited. A call without `--region` on a store in another region
+is refused, and the refusal names the region to give. A `grant` or provision
+naming any other region is refused, and so is a `create` naming another
+region once the store is granted. Without `--region`, a store in the
+deployment's own region works as it always has.
+
+A region the deployment does not make stores in is refused, and the refusal
+lists the ones it does. So is an empty `--region`, and an empty `--bucket`.
+
+A store in another region always gets a new bucket, named the way the
+deployment names its buckets. `grant --bucket` adopts an existing bucket in
+the deployment's own region only. For a store in another region it is
+refused before anything is recorded or made.
+
+The region is fixed once the store is granted, like the env prefix. A re-run
+of `grant`, `create` or `rotate` acts on the bucket where it is. To move a
+store, destroy it and create it again.
+
+Browser uploads (`carlos store uploads`) and media conversion are not
+supported yet for a store in another region. They are refused before the
+bucket is read or changed.
+
+A store that has to be scanned never goes to another region. On a plan that
+requires scanning, `create` and `grant` refuse another region, and so do
+they for a store that has asked for scanning. `carlos store scan` refuses a
+store in another region.
+
+An operator lists the extra regions in `CARLOS_STORE_REGIONS` on the console,
+comma separated, beside `CARLOS_STORE_REGION`. The console refuses to start
+with a malformed list, or with one set beside `CARLOS_STORE_ENDPOINT`: an
+S3-compatible endpoint is one place, whatever region a request names.
+
+Taking a region out of `CARLOS_STORE_REGIONS` stops new stores there. The
+stores already in it keep working, served in their own region as before:
+`grant`, `rotate`, write credentials, storage limits, versioning and
+destroying the store all go on. Only creating a bucket needs the region
+listed. A `grant` with more to do than refresh the store's policy, such as
+finishing an earlier grant or delivering the store's credentials again,
+reaches the step that creates the bucket. In a region that is no longer
+listed it is refused there, before any bucket call, and an existing bucket
+and its data are left as they are. Listing the region again lets it finish.
+
 #### carlos store credential
 
 ```sh

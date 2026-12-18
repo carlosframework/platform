@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -69,9 +71,121 @@ type awsProvisioner struct {
 	// (aws_writecred.go); nil means the real STS client and a real wait.
 	newSTS  func(id, secret string) stsAPI
 	sleepFn func(context.Context, time.Duration) error
+	// regions is every provisioner built with this one by
+	// NewAWSProvisionerRegions, by region, this one included; shared by all
+	// of them. nil for a provisioner built for one region alone, which In
+	// and Serving answer for its own region only.
+	regions *awsRegions
 }
 
-var _ Provisioner = (*awsProvisioner)(nil)
+// awsRegions is the per-region S3 clients one deployment's provisioners
+// share. IAM is global: every one of them holds the same IAM client,
+// boundary and endpoint.
+type awsRegions struct {
+	mu sync.Mutex
+	// by is every region a provisioner has been built for: the listed
+	// ones at start, and any other a recorded store has needed since.
+	by map[string]*awsProvisioner
+	// listed is the regions new stores are placed in (CARLOS_STORE_REGION
+	// then CARLOS_STORE_REGIONS), the home region first.
+	listed []string
+	// home is the home region's provisioner, the one others are derived
+	// from.
+	home *awsProvisioner
+	// base is the home region's S3 client, wrap applied; a client for
+	// another region is this one with its region changed.
+	base *awss3.Client
+}
+
+var (
+	_ Provisioner         = (*awsProvisioner)(nil)
+	_ RegionalProvisioner = (*awsProvisioner)(nil)
+)
+
+// In answers the provisioner for placing a new store in region (region.go):
+// this one for its own region, the one built for another listed region, and
+// ErrRegionNotConfigured for a region that is not listed.
+func (p *awsProvisioner) In(region string) (Provisioner, error) {
+	if region == p.region {
+		return p, nil
+	}
+	if rs := p.regions; rs != nil && slices.Contains(rs.listed, region) {
+		return p.Serving(region)
+	}
+	return nil, fmt.Errorf("%w: %s", ErrRegionNotConfigured, region)
+}
+
+// Serving answers the provisioner for an existing store whose bucket is in
+// region, listed or not: the shared client for that region, built from the
+// home region's on first use (building one makes no request). The region
+// must be a region code. An S3-compatible endpoint is one place, so with
+// one set only the provisioner's own region is answered.
+func (p *awsProvisioner) Serving(region string) (Provisioner, error) {
+	if region == p.region {
+		return p, nil
+	}
+	rs := p.regions
+	if rs == nil || p.endpoint != "" {
+		return nil, fmt.Errorf("%w: %s", ErrRegionNotConfigured, region)
+	}
+	if !ValidRegion(region) {
+		return nil, fmt.Errorf("%w: %q is not a region code", ErrRegionNotConfigured, region)
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rp, ok := rs.by[region]; ok {
+		return rp, nil
+	}
+	c := awss3.New(rs.base.Options(), func(o *awss3.Options) { o.Region = region })
+	rp := *rs.home
+	rp.s3, rp.s3v, rp.region = c, c, region
+	rs.by[region] = &rp
+	return &rp, nil
+}
+
+// Regions lists the regions new stores are placed in, this deployment's
+// own first.
+func (p *awsProvisioner) Regions() []string {
+	if p.regions == nil {
+		return []string{p.region}
+	}
+	return append([]string(nil), p.regions.listed...)
+}
+
+// NewAWSProvisionerRegions is NewAWSProvisionerTimed for a deployment that
+// makes store buckets in more than one region: home is the deployment's own
+// (CARLOS_STORE_REGION) and others the rest (CARLOS_STORE_REGIONS). Each
+// region gets its own S3 client, since an S3 bucket call must reach the
+// bucket's own region; they share the IAM client, the boundary and the
+// endpoint, as IAM is global. Building a client makes no request, so a
+// region costs nothing until a store is granted in it. A store recorded in a
+// region since taken off the list is still served there (Serving).
+//
+// The answer is the home region's provisioner; In reaches the others.
+func NewAWSProvisionerRegions(ctx context.Context, home string, others []string, endpoint, boundary string,
+	wrap func(awss3.HTTPClient) awss3.HTTPClient, wrapIAM func(iam.HTTPClient) iam.HTTPClient) (Provisioner, error) {
+	base, err := NewAWSProvisionerTimed(ctx, home, endpoint, boundary, wrap, wrapIAM)
+	if err != nil {
+		return nil, err
+	}
+	hp := base.(*awsProvisioner)
+	hc, ok := hp.s3.(*awss3.Client)
+	if !ok {
+		return nil, errors.New("objstore: the home region's S3 client is not an *s3.Client")
+	}
+	rs := &awsRegions{by: map[string]*awsProvisioner{home: hp}, listed: []string{home}, home: hp, base: hc}
+	hp.regions = rs
+	for _, r := range others {
+		if slices.Contains(rs.listed, r) {
+			continue
+		}
+		if !ValidRegion(r) {
+			return nil, fmt.Errorf("objstore: %q is not a region code", r)
+		}
+		rs.listed = append(rs.listed, r)
+	}
+	return hp, nil
+}
 
 // NewAWSProvisioner builds a Provisioner against AWS S3 and IAM in region.
 // The S3 client applies s3compat-style options when endpoint is non-empty

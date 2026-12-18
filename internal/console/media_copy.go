@@ -24,6 +24,7 @@ var mediaCopy = map[string]string{
 	"media.no_store":             "%s has no object store yet. create one with carlos store create --app %s",
 	"media.store_unverified":     "this store cannot be used for conversion or browser uploads: %s. ask this deployment's operator to fix that, then try again",
 	"media.no_engine_in_region":  "conversion runs in %s, but this store is in %s. ask this deployment's operator",
+	"media.store_region":         "browser uploads and conversion are not supported yet for a store in another region. this store is in %s",
 	"media.store_writes_denied":  "this store refuses new objects because the account is past its storage allowance. delete objects or add storage, then try again",
 	"media.source_not_found":     "there is no object at that key",
 	"media.source_unreadable":    "that object cannot be read for conversion. a scan may have found it infected",

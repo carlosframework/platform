@@ -154,7 +154,10 @@ func (s *Server) refuseSeededEnvironment(w http.ResponseWriter) {
 // is not new: SD-N34 naming the store's bucket, or, when the environment
 // has no store with a bucket and is only named by another instance (final
 // review F6), the sentence that says so and what to do.
-func seedStoreTakenRefusal(env, app string, store *objstore.Record) *doorRefusal {
+func seedStoreTakenRefusal(env, app string, store *objstore.Record, d objstore.Deployment) *doorRefusal {
+	if region := seedRegionalDeclaration(store, d); region != "" {
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("environment %s has a store declared in %s. A seeded instance makes its store in this deployment's own region, so choose another host.", env, region)}
+	}
 	if bucket := storeBucketName(store); bucket != "" {
 		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("environment %s already has a store (%s). A seeded instance needs a new, empty one.", env, bucket)}
 	}
@@ -210,8 +213,8 @@ func (s *Server) seedStoreRefusal(ctx context.Context, c seedCreate, seedID, fai
 		log.Printf("console: seed store check %s/%s/%s: %v", c.acct.Sqid, c.app, c.rec.Environment, err)
 		return &doorRefusal{Status: http.StatusBadGateway, Msg: failed}
 	}
-	if !seedOwnsStore(rec, seedID) {
-		return seedStoreTakenRefusal(c.rec.Environment, c.app, rec)
+	if !seedOwnsStore(rec, seedID, s.cfg.StoreDeployment) {
+		return seedStoreTakenRefusal(c.rec.Environment, c.app, rec, s.cfg.StoreDeployment)
 	}
 	user, err := s.seedEnvironmentUser(ctx, c.acct.Sqid, c.app, c.rec.Environment, seedID)
 	if err != nil {
@@ -220,7 +223,7 @@ func (s *Server) seedStoreRefusal(ctx context.Context, c seedCreate, seedID, fai
 	}
 	if user != "" {
 		log.Printf("console: seed store check %s/%s/%s: instance %s already names the environment", c.acct.Sqid, c.app, c.rec.Environment, user)
-		return seedStoreTakenRefusal(c.rec.Environment, c.app, rec)
+		return seedStoreTakenRefusal(c.rec.Environment, c.app, rec, s.cfg.StoreDeployment)
 	}
 	return nil
 }
@@ -488,7 +491,7 @@ func (s *Server) runFrom(j *fromCopy) {
 			reason := held.message(failed)
 			switch {
 			case errors.Is(err, errSeedStoreTaken):
-				reason = seedStoreTakenRefusal(c.rec.Environment, c.app, storeRec).Msg
+				reason = seedStoreTakenRefusal(c.rec.Environment, c.app, storeRec, s.cfg.StoreDeployment).Msg
 			case errors.Is(err, errSeedEnvironmentUnread):
 				reason = failed
 			}

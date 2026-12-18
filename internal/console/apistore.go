@@ -277,7 +277,176 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app, env string,
 		// The bucket's size from the daily storage sweep, absent until a
 		// sweep has measured this store. See storeSize.
 		"size": s.storeSize(ctx, acct, app, rec),
+		// region is where this store's bucket is, or will be made when
+		// granted (objstore.StoreRegion); store_regions every region this
+		// deployment makes stores in, its own first. Always present, [] with
+		// no backend: a CLI asking for a region reads the key's presence as
+		// "this console knows about regions", and an older console, which
+		// would ignore the region and make the bucket in its own, omits it.
+		"region":        objstore.StoreRegion(rec, s.cfg.StoreDeployment),
+		"store_regions": s.storeRegions(),
 	}, nil
+}
+
+// storeRegions lists the regions this console makes stores in, its own
+// first; never nil, so it always encodes as a list.
+func (s *Server) storeRegions() []string {
+	if r := objstore.StoreRegions(s.cfg.StoreProvisioner, s.cfg.StoreDeployment); r != nil {
+		return r
+	}
+	return []string{}
+}
+
+// storeField is a body field the create, grant and provision doors read
+// with its presence kept (invariant: an explicitly requested location or
+// bucket fails closed): Set is true whenever the field is in the body, so
+// a JSON null or a blank string is refused rather than read as the
+// default, while a body without the field keeps its legacy meaning. A
+// second occurrence of the field, in any letter case, is refused before
+// it is read (errDuplicateField), so no body names two locations.
+type storeField struct {
+	Set   bool
+	Value string // "" for null
+}
+
+func (f *storeField) UnmarshalJSON(b []byte) error {
+	if f.Set {
+		return errDuplicateField
+	}
+	f.Set = true
+	if string(b) == "null" {
+		return nil
+	}
+	return json.Unmarshal(b, &f.Value)
+}
+
+// storeAck is the doors' unscanned acknowledgement, held to storeField's
+// rule for a second occurrence. Absent or null acknowledges nothing.
+type storeAck struct {
+	Set   bool
+	Value bool
+}
+
+func (f *storeAck) UnmarshalJSON(b []byte) error {
+	if f.Set {
+		return errDuplicateField
+	}
+	f.Set = true
+	if string(b) == "null" {
+		return nil
+	}
+	return json.Unmarshal(b, &f.Value)
+}
+
+// blank reports a field present but null, empty or only spaces.
+func (f storeField) blank() bool { return f.Set && strings.TrimSpace(f.Value) == "" }
+
+// storeRegionParam checks the region a create, grant or provision body
+// names. Absent is no choice: set is false. Present, null, empty or blank
+// is refused, and so is anything that is not a region code. A placement
+// door (create, provision) also refuses a region this deployment does not
+// place new stores in, with the list, before any record is read. The grant
+// door does not: a re-run of a granted store is served in its recorded
+// region whether or not that is still listed, and the walk refuses an
+// unlisted region for a first grant (objstore grantRegion).
+//
+// The answer is the walk's GrantPlace.Region: the region named, or the
+// deployment's own when that is the one named, so an explicit home region
+// still conflicts with a declaration elsewhere.
+func (s *Server) storeRegionParam(w http.ResponseWriter, raw storeField, placement bool) (region string, set, ok bool) {
+	if !raw.Set {
+		return "", false, true
+	}
+	if raw.blank() {
+		jsonError(w, http.StatusBadRequest, "region is empty. name a region code such as eu-west-2, or leave region out for a store in the deployment's own region")
+		return "", false, false
+	}
+	region = strings.TrimSpace(raw.Value)
+	if !objstore.ValidRegion(region) {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid region %q. want a region code such as eu-west-2", raw.Value))
+		return "", false, false
+	}
+	if placement && !objstore.RegionAllowed(s.cfg.StoreProvisioner, s.cfg.StoreDeployment, region) {
+		storeRegionUnknown(w, region, s.storeRegions())
+		return "", false, false
+	}
+	return region, true, true
+}
+
+// storeForeign reports whether region, as storeRegionParam answers it, is
+// outside the deployment's own region.
+func (s *Server) storeForeign(region string) bool {
+	return region != "" && region != s.cfg.StoreDeployment.Region
+}
+
+// storeRegionUnnamedMsg refuses a call that did not name the region of a
+// store outside the deployment's own: the region is chosen once, at
+// create, and every later call repeats it.
+func storeRegionUnnamedMsg(region string) string {
+	return fmt.Sprintf("this store is in %s. run the command again with --region %s", region, region)
+}
+
+// storeRegionalAdoptionMsg refuses --bucket for a store in another region:
+// its bucket is always one CARLOS makes.
+const storeRegionalAdoptionMsg = "a store in another region cannot adopt a bucket. CARLOS makes its bucket; leave --bucket out. nothing was granted"
+
+// The refusals for a store outside the scanner's region (objstore
+// GrantPlace): scanning runs in the deployment's own region only.
+const (
+	storeRegionUnscannedMsg    = "a store in another region is not virus scanned: this deployment's scanner reads objects in its own region only. run the command again with --unscanned to accept that"
+	storeRegionScanRequiredMsg = "this account's plan requires its stores scanned, and a store in another region cannot be scanned. nothing was created"
+	storeRegionScanningMsg     = "scanning was requested for this store, and a store in another region cannot be scanned. nothing was created"
+)
+
+// storeRegionUnknown refuses a region this deployment does not make stores
+// in, naming the ones it does.
+func storeRegionUnknown(w http.ResponseWriter, region string, regions []string) {
+	if len(regions) == 0 {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf(
+			"this deployment makes no object stores, so none can be made in %s", region))
+		return
+	}
+	jsonError(w, http.StatusBadRequest, fmt.Sprintf(
+		"this deployment does not make object stores in %s. it makes them in %s (CARLOS_STORE_REGIONS)",
+		region, strings.Join(regions, ", ")))
+}
+
+// storeRegionWalkError answers a walk's region refusals (objstore/region.go)
+// and reports whether err was one.
+func (s *Server) storeRegionWalkError(w http.ResponseWriter, err error) bool {
+	var named *objstore.RegionRefusal
+	errors.As(err, &named)
+	switch {
+	case named != nil && errors.Is(err, objstore.ErrStoreRegionUnnamed):
+		jsonError(w, http.StatusConflict, storeRegionUnnamedMsg(named.Region))
+	case named != nil && errors.Is(err, objstore.ErrStoreRegionFixed):
+		jsonError(w, http.StatusConflict, storeRegionFixedMsg(named.Region))
+	case named != nil && errors.Is(err, objstore.ErrStoreRegionConflict):
+		jsonError(w, http.StatusConflict, fmt.Sprintf(
+			"this store was declared in %s. run the command again with --region %s, or declare it again with carlos store create --region before it is granted",
+			named.Region, named.Region))
+	case errors.Is(err, objstore.ErrRegionalAdoption):
+		jsonError(w, http.StatusConflict, storeRegionalAdoptionMsg)
+	case errors.Is(err, objstore.ErrRegionUnscanned):
+		jsonError(w, http.StatusConflict, storeRegionUnscannedMsg)
+	case errors.Is(err, objstore.ErrRegionScanRequired):
+		jsonError(w, http.StatusConflict, storeRegionScanRequiredMsg)
+	case errors.Is(err, objstore.ErrRegionScanning):
+		jsonError(w, http.StatusConflict, storeRegionScanningMsg)
+	case errors.Is(err, objstore.ErrStoreBucketFixed):
+		jsonError(w, http.StatusConflict, "this store is already granted another bucket. its bucket is fixed; run carlos store status to see it, or destroy and re-create the store to adopt another")
+	case named != nil && errors.Is(err, objstore.ErrRegionUnlistedBucket):
+		jsonError(w, http.StatusConflict, fmt.Sprintf(
+			"this repair would have to create a bucket in %s, and this console no longer makes stores there (it makes them in %s). no bucket was created. list %s in CARLOS_STORE_REGIONS again to finish the repair",
+			named.Region, strings.Join(s.storeRegions(), ", "), named.Region))
+	case errors.Is(err, objstore.ErrRegionNotConfigured):
+		jsonError(w, http.StatusConflict, fmt.Sprintf(
+			"this store's region is not one this console makes stores in (it makes them in %s). nothing was created",
+			strings.Join(s.storeRegions(), ", ")))
+	default:
+		return false
+	}
+	return true
 }
 
 // storeSizeLookback is how many UTC days storeSize walks back looking for a
@@ -400,9 +569,25 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 		Versioning *struct {
 			KeepDays int `json:"keep_days"`
 		} `json:"versioning"`
+		// Region asks for the store's bucket to be made in a region other
+		// than the deployment's own (objstore/region.go). Omitted means
+		// the deployment's own: a re-run on a store elsewhere must name
+		// its region, and present but null or empty is refused.
+		Region storeField `json:"region"`
+		// Unscanned acknowledges that a store in another region is not
+		// virus scanned. Declaring one there needs it.
+		Unscanned storeAck `json:"unscanned"`
 	}
-	if !readJSON(w, r, &req) {
+	// Strict: a misspelled field must not drop a location choice.
+	if !readJSONStrictOne(w, r, &req, 8<<10) {
 		return
+	}
+	region, regionSet, ok := s.storeRegionParam(w, req.Region, true)
+	if !ok {
+		return
+	}
+	if region == s.cfg.StoreDeployment.Region {
+		region = "" // the deployment's own is recorded as none, as before regions
 	}
 	if req.Versioning != nil {
 		if !s.versioningConfiguredOr(w) {
@@ -517,10 +702,54 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 			wantVersioning = true
 		}
 	}
-	redeclare := rec.Declared == nil || storeEffectivePrefix(rec) != prefix
+	// THE REGION IS FIXED ONCE A GRANT EXISTS, for the prefix's reason and
+	// more: the bucket is already being made, or already holds data, where
+	// the grant chose. A region asked for that matches is no change.
+	if regionSet && (rec.Grant != nil || rec.Provisioned != nil) &&
+		storeRegionOrHome(region, s.cfg.StoreDeployment) != objstore.StoreRegion(rec, s.cfg.StoreDeployment) {
+		jsonError(w, http.StatusConflict, storeRegionFixedMsg(objstore.StoreRegion(rec, s.cfg.StoreDeployment)))
+		return
+	}
+	// Nothing is inherited: a re-run on a store declared or granted in
+	// another region names that region, or is refused. Omitted is the
+	// deployment's own, as it was before regions.
+	if have, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign && !regionSet {
+		jsonError(w, http.StatusConflict, storeRegionUnnamedMsg(have))
+		return
+	}
+	declaredRegion := ""
+	if rec.Declared != nil {
+		declaredRegion = rec.Declared.Region
+	}
+	// A declaration in another region, not yet granted: never for a store
+	// that must be, or asked to be, scanned, and only with the member's
+	// acknowledgement that it is not (invariant: a store that requires
+	// scanning never becomes an unscanned regional store). The grant walk
+	// checks again from its own read of the record, so a redeclaration
+	// racing this door cannot slip past it.
+	if regionSet && s.storeForeign(region) && rec.Grant == nil && rec.Provisioned == nil {
+		scanRequired, err := s.storeScanRequired(acct)
+		switch {
+		case err != nil:
+			log.Printf("console: api store create %s/%s: plan limits: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not read the account's plan. nothing was declared; try again")
+			return
+		case scanRequired:
+			jsonError(w, http.StatusConflict, storeRegionScanRequiredMsg)
+			return
+		case rec.Scanning != nil:
+			jsonError(w, http.StatusConflict, storeRegionScanningMsg)
+			return
+		case !req.Unscanned.Value:
+			jsonError(w, http.StatusConflict, storeRegionUnscannedMsg)
+			return
+		}
+	}
+	redeclare := rec.Declared == nil || storeEffectivePrefix(rec) != prefix ||
+		(rec.Grant == nil && rec.Provisioned == nil && region != declaredRegion)
 	if redeclare || wantVersioning {
 		if redeclare {
-			rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
+			rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr, Region: region}
 		}
 		if _, err := claimAppCall(s, ctx, acct, app, "store-declare", func(ctx context.Context) (string, error) {
 			return objstore.PutIn(ctx, s.cfg.Releases, acct.Sqid, app, env, rec, etag)
@@ -541,7 +770,7 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 		// spending money in the deployment's own cloud account, so who asked and
 		// under what prefix has to be visible to anyone reading rows.
 		if redeclare {
-			s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+storeEnvSuffix(env)+" (cli)")
+			s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+storeRegionSuffix(region)+storeEnvSuffix(env)+" (cli)")
 		}
 		if wantVersioning {
 			s.audit(acct, app, addr, "store-versioning-on", versioningText("audit.versioning_on", storeEnvSuffix(env), rec.Versioning.KeepDays))
@@ -651,6 +880,28 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 		out["environments"] = envs
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// storeRegionFixedMsg refuses moving a granted store out of region.
+func storeRegionFixedMsg(region string) string {
+	return fmt.Sprintf("this store is already granted in %s. its region is fixed; destroy and re-create it to move it", region)
+}
+
+// storeRegionOrHome is region, or the deployment's own for "".
+func storeRegionOrHome(region string, d objstore.Deployment) string {
+	if region == "" {
+		return d.Region
+	}
+	return region
+}
+
+// storeRegionSuffix names a region in an audit row, or says nothing for the
+// deployment's own, so rows read as they did before regional stores.
+func storeRegionSuffix(region string) string {
+	if region == "" {
+		return ""
+	}
+	return " in region " + region
 }
 
 // storeEnvSuffix names the environment in an audit row, or says nothing at
@@ -799,6 +1050,15 @@ func sealKeyAnswered(w http.ResponseWriter, door string, acct *Account, app stri
 	return false
 }
 
+// storeGrantRegion is the region a grant recorded, "" for the deployment's
+// own, for an audit line.
+func storeGrantRegion(rec *objstore.Record) string {
+	if rec == nil || rec.Grant == nil {
+		return ""
+	}
+	return rec.Grant.Region
+}
+
 // storeBucketName is the bucket a record names, for an audit line: what was
 // provisioned if the walk got that far, otherwise what the grant chose.
 func storeBucketName(rec *objstore.Record) string {
@@ -896,15 +1156,43 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	// The body carries one optional field: a bucket to ADOPT instead of
 	// minting. `{}` is the ordinary request, as on the create door.
 	var req struct {
-		Bucket string `json:"bucket"`
+		// Bucket adopts an existing bucket in the deployment's own region.
+		// Present but null or empty is refused rather than read as a mint.
+		Bucket storeField `json:"bucket"`
+		// Region repeats the store's region exactly (objstore
+		// GrantPlace.Named): required for a store declared or granted in
+		// another region, refused when it names any other. Present but
+		// null or empty is refused.
+		Region storeField `json:"region"`
+		// Unscanned acknowledges that a store in another region is not
+		// virus scanned; a first grant there needs it.
+		Unscanned storeAck `json:"unscanned"`
 	}
-	if !readJSON(w, r, &req) {
+	// Strict: a misspelled field must not drop a location or bucket choice.
+	if !readJSONStrictOne(w, r, &req, 8<<10) {
 		return
 	}
-	bucket := strings.TrimSpace(req.Bucket)
+	region, _, ok := s.storeRegionParam(w, req.Region, false)
+	if !ok {
+		return
+	}
+	// The operator's grant is held to the plan too: a plan that requires
+	// its stores scanned gets none outside the scanner's region, which the
+	// walk refuses from its own read of the record.
+	scanRequired, err := s.storeScanRequired(acct)
+	if err != nil {
+		log.Printf("console: api store grant %s/%s: plan limits: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the account's plan. nothing was granted; try again")
+		return
+	}
+	if req.Bucket.blank() {
+		jsonError(w, http.StatusBadRequest, "bucket is empty. name the bucket to adopt, or leave bucket out to make one")
+		return
+	}
+	bucket := strings.TrimSpace(req.Bucket.Value)
 	if bucket != "" && !objstore.ValidBucketName(bucket) {
 		jsonError(w, http.StatusBadRequest,
-			fmt.Sprintf("invalid bucket name %q — want 3-63 characters of lowercase letters, digits, dots and hyphens, starting and ending alphanumeric", req.Bucket))
+			fmt.Sprintf("invalid bucket name %q — want 3-63 characters of lowercase letters, digits, dots and hyphens, starting and ending alphanumeric", req.Bucket.Value))
 		return
 	}
 	env, ok := s.storeEnvParam(w, r)
@@ -915,10 +1203,14 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	defer s.storeWalks.lock(acct.Sqid, app, env)()
 	rec, err := claimAppCall(s, ctx, acct, app, "store-grant", func(ctx context.Context) (*objstore.Record, error) {
-		return objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-			sealer, acct.Sqid, app, env, addr, objstore.GrantSourceOperator, bucket, time.Now())
+		return objstore.GrantInRegion(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+			sealer, acct.Sqid, app, env, objstore.GrantPlace{Region: region, Unscanned: req.Unscanned.Value, ScanRequired: scanRequired, Named: true},
+			addr, objstore.GrantSourceOperator, bucket, "", time.Now())
 	})
 	switch {
+	case s.storeRegionWalkError(w, err):
+		log.Printf("console: api store grant %s/%s (region %q): %v", acct.Sqid, app, region, err)
+		return
 	case errors.Is(err, objstore.ErrNotDeclared):
 		// The operator's verb never invents the member's half: the env prefix
 		// is the member's choice and there is nothing to deliver into.
@@ -943,7 +1235,7 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 			"could not provision the store — nothing unrecorded was left behind; re-run the grant to resume")
 		return
 	}
-	s.audit(acct, app, addr, "store-grant", "granted a store in bucket "+storeBucketName(rec)+storeEnvSuffix(env)+" (cli)")
+	s.audit(acct, app, addr, "store-grant", "granted a store in bucket "+storeBucketName(rec)+storeRegionSuffix(storeGrantRegion(rec))+storeEnvSuffix(env)+" (cli)")
 	// The app's config bundle changed: boxes read config only when the serial
 	// moves, so without this the credentials sit in the bucket until the hourly
 	// pass and the app keeps failing to reach a store it has been given.

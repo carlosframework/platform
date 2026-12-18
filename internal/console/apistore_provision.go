@@ -42,8 +42,20 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	var req struct{}
-	if !readJSON(w, r, &req) {
+	// Region repeats the store's region exactly (objstore
+	// GrantPlace.Named): the walk refuses a declaration elsewhere that it
+	// does not name, or one that has since moved. Unscanned acknowledges
+	// that a store in another region is not virus scanned. `{}` is the
+	// ordinary request for a store in the deployment's own region.
+	var req struct {
+		Region    storeField `json:"region"`
+		Unscanned storeAck   `json:"unscanned"`
+	}
+	if !readJSONStrictOne(w, r, &req, 8<<10) {
+		return
+	}
+	region, _, ok := s.storeRegionParam(w, req.Region, true)
+	if !ok {
 		return
 	}
 	env, ok := s.storeEnvParam(w, r)
@@ -68,10 +80,14 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	rec, err := claimAppCall(s, ctx, acct, app, "store-provision", func(ctx context.Context) (*objstore.Record, error) {
-		return objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-			sealer, acct.Sqid, app, env, auth.by, auth.source, "", time.Now())
+		return objstore.GrantInRegion(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+			sealer, acct.Sqid, app, env, objstore.GrantPlace{Region: region, Unscanned: req.Unscanned.Value, ScanRequired: auth.scanRequired, Named: true},
+			auth.by, auth.source, "", "", time.Now())
 	})
 	switch {
+	case s.storeRegionWalkError(w, err):
+		log.Printf("console: api store provision %s/%s: %v", acct.Sqid, app, err)
+		return
 	case errors.Is(err, objstore.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no store is declared for this app. run `carlos store create` first")
 		return
@@ -84,7 +100,7 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not provision the store. re-run `carlos store create` to resume; after destroying a store, its bucket name may take time to become available again")
 		return
 	}
-	s.audit(acct, app, actor, "store-provision", "provisioned a store in bucket "+storeBucketName(rec)+storeEnvSuffix(env)+" (cli)")
+	s.audit(acct, app, actor, "store-provision", "provisioned a store in bucket "+storeBucketName(rec)+storeRegionSuffix(storeGrantRegion(rec))+storeEnvSuffix(env)+" (cli)")
 	if auth.scanRequired {
 		// The plan requires the store scanned (#1076). The store exists
 		// now; if scanning does not come on, the member is told and

@@ -195,6 +195,13 @@ func (s *Server) scanOneApp(ctx context.Context, acct, app string, budget, inter
 	if rec == nil || rec.Provisioned == nil || rec.Scanning == nil || rec.Scanning.Enabled == nil {
 		return nil
 	}
+	// No door enables scanning on a store outside the scanner's region; a
+	// record that says otherwise is skipped, never swept through a client
+	// in the wrong region.
+	if region, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign {
+		log.Printf("console: scan pass: %s/%s: store is in %s, outside the scanner's region; not swept", acct, app, region)
+		return nil
+	}
 
 	due, err := s.storeIsDue(ctx, rec, acct, app, interval)
 	if err != nil {
@@ -204,7 +211,7 @@ func (s *Server) scanOneApp(ctx context.Context, acct, app string, budget, inter
 		return nil
 	}
 
-	lister, err := s.storeLister(ctx, rec.Provisioned)
+	lister, err := s.storeLister(ctx, rec, acct, app)
 	if err != nil {
 		return err
 	}
@@ -253,8 +260,14 @@ func (s *Server) storeIsDue(ctx context.Context, rec *objstore.Record, acct, app
 // storeLister routes through the test seam or builds a real S3 lister, the
 // way sizeStore already does for the storage sweep. The client is timed
 // into the console's recorder (TimeS3Client), so the scan run's listings
-// count on its job.
-func (s *Server) storeLister(ctx context.Context, p *objstore.Provisioned) (objstore.ObjectLister, error) {
+// count on its job. The record's region is checked first
+// (objstore.CheckRecordedRegion), so no lister is built for a record that
+// fails.
+func (s *Server) storeLister(ctx context.Context, rec *objstore.Record, acct, app string) (objstore.ObjectLister, error) {
+	if _, err := objstore.CheckRecordedRegion(rec, acct, app, ""); err != nil {
+		return nil, err
+	}
+	p := rec.Provisioned
 	if s.storeListerFor != nil {
 		return s.storeListerFor(ctx, p)
 	}
@@ -271,6 +284,16 @@ var errNoScanner = errors.New("console: no scanning engine is configured on this
 // errNoStore is a sweep asked for on an app that has no provisioned store.
 var errNoStore = errors.New("console: this app has no object store")
 
+// errScanForeignRegion is scanning asked for on a store whose bucket is in,
+// or was declared for, a region other than the deployment's own
+// (objstore.ForeignRegion). The scanner reads objects in the deployment's
+// region only, so such a store is refused scanning rather than wired to an
+// engine that cannot read it. Regional scanners do not exist yet.
+var errScanForeignRegion = errors.New("console: store is outside the scanner's region")
+
+// scanForeignRegionMsg is errScanForeignRegion's client sentence.
+const scanForeignRegionMsg = "this store's bucket is in another region, and this deployment's virus scanner reads objects in its own region only. scanning is not available for it yet"
+
 // sweepNow drives one sweep on demand, for the operator verb. It shares
 // everything with the ticker except the schedule — spec §7.1's guarantee is
 // "at most one driver RECORDS", not that two never run: the sidecar's CAS
@@ -286,7 +309,10 @@ func (s *Server) sweepNow(ctx context.Context, acct, app string) (*objstore.Scan
 	if rec == nil || rec.Provisioned == nil {
 		return nil, errNoStore
 	}
-	lister, err := s.storeLister(ctx, rec.Provisioned)
+	if _, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign {
+		return nil, errScanForeignRegion
+	}
+	lister, err := s.storeLister(ctx, rec, acct, app)
 	if err != nil {
 		return nil, err
 	}

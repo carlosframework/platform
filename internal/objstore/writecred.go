@@ -483,6 +483,11 @@ func claimRawMintWriteCredentialIn(ctx context.Context, s release.Store, p Provi
 	if err != nil {
 		return nil, err
 	}
+	// The store's own region's provisioner (region.go), for the writer and
+	// its session alike.
+	if p, err = storeProvisioner(p, rec, acct, app, env); err != nil {
+		return nil, err
+	}
 	if rec.Provisioned.Endpoint != "" {
 		return nil, ErrWriteCredentialsUnsupported
 	}
@@ -545,6 +550,9 @@ func revocationInstant(wc *WriteCredentials, now time.Time) time.Time {
 func claimRawRevokeWriteCredentialsIn(ctx context.Context, s release.Store, p Provisioner, acct, app, env string, now time.Time) (time.Time, error) {
 	rec, _, err := writeStore(ctx, s, acct, app, env)
 	if err != nil {
+		return time.Time{}, err
+	}
+	if p, err = storeProvisioner(p, rec, acct, app, env); err != nil {
 		return time.Time{}, err
 	}
 	wc, etag, err := GetWriteCredentialsIn(ctx, s, acct, app, env)

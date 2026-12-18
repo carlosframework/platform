@@ -2016,11 +2016,13 @@ type apiStoreDeclared struct {
 	EnvPrefix string    `json:"env_prefix"`
 	At        time.Time `json:"at"`
 	By        string    `json:"by"`
+	Region    string    `json:"region,omitempty"`
 }
 
 type apiStoreGrantBlock struct {
 	Backend string    `json:"backend"`
 	Bucket  string    `json:"bucket,omitempty"` // the resolved bucket (minted or adopted; the record does not distinguish)
+	Region  string    `json:"region,omitempty"`
 	At      time.Time `json:"at"`
 	By      string    `json:"by"`
 	Source  string    `json:"source"`
@@ -2068,6 +2070,12 @@ type apiStoreReply struct {
 	// before a sweep has measured it (and from an older console).
 	Size       *apiStoreSize            `json:"size"`
 	Versioning *apiStoreVersioningBlock `json:"versioning"`
+	// Region is where the store's bucket is, or will be made when granted.
+	// StoreRegions is every region the console makes stores in, its own
+	// first; nil (the key absent) from a console older than regional
+	// stores, which would ignore a region and make the bucket in its own.
+	Region       string    `json:"region,omitempty"`
+	StoreRegions *[]string `json:"store_regions,omitempty"`
 }
 
 // apiStoreSize mirrors the console's storeSizeReply (internal/console/apistore.go).
@@ -2383,21 +2391,7 @@ func (s *apiSession) scanRotateCallbackKey(ctx context.Context, a apiAcct, app s
 // handleAPIStoreCreate documents as its own default case — never a
 // zero-length body, which that door's readJSON would refuse as malformed.
 func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, env, envPrefix string) (apiStoreReply, error) {
-	in := struct {
-		EnvPrefix string `json:"env_prefix,omitempty"`
-	}{envPrefix}
-	status, body, err := s.postJSON(ctx, apiPath(a, app, storeEnvTail("/store", env)), in)
-	if err != nil {
-		return apiStoreReply{}, err
-	}
-	if status != http.StatusOK {
-		return apiStoreReply{}, apiErrorFromBody(status, body)
-	}
-	var out apiStoreReply
-	if err := json.Unmarshal(body, &out); err != nil {
-		return apiStoreReply{}, fmt.Errorf("store create: unreadable response: %w", err)
-	}
-	return out, nil
+	return s.storeCreateIn(ctx, a, app, env, envPrefix, storePlace{})
 }
 
 // storeProvision runs the account-approved provisioning walk. The server may
@@ -2405,25 +2399,7 @@ func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, env, envPr
 // door gets a scoped client with a slightly longer deadline; mutating the
 // session's ordinary 30-second client would silently widen every later call.
 func (s *apiSession) storeProvision(ctx context.Context, a apiAcct, app, env string) (apiStoreReply, error) {
-	clone := *s
-	client := *s.c
-	httpc := *s.c.httpc
-	httpc.Timeout = storeProvisionHTTPTimeout
-	client.httpc = &httpc
-	clone.c = &client
-
-	status, body, err := clone.postJSON(ctx, apiPath(a, app, storeEnvTail("/store/provision", env)), struct{}{})
-	if err != nil {
-		return apiStoreReply{}, err
-	}
-	if status != http.StatusOK {
-		return apiStoreReply{}, apiErrorFromBody(status, body)
-	}
-	var out apiStoreReply
-	if err := json.Unmarshal(body, &out); err != nil {
-		return apiStoreReply{}, fmt.Errorf("store create: unreadable provision response: %w", err)
-	}
-	return out, nil
+	return s.storeProvisionIn(ctx, a, app, env, storePlace{})
 }
 
 // storeGet asks the console for app's store record (`carlos store status`).
@@ -2458,21 +2434,7 @@ func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app, env string) (
 // ADOPT that existing one instead. Same omitempty shape as storeCreate's
 // prefix: a bare `--app x` with no `--bucket` sends `{}`.
 func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, env, bucket string) (apiStoreReply, error) {
-	in := struct {
-		Bucket string `json:"bucket,omitempty"`
-	}{bucket}
-	status, body, err := s.postJSON(ctx, apiPath(a, app, storeEnvTail("/store/grant", env)), in)
-	if err != nil {
-		return apiStoreReply{}, err
-	}
-	if status != http.StatusOK {
-		return apiStoreReply{}, apiErrorFromBody(status, body)
-	}
-	var out apiStoreReply
-	if err := json.Unmarshal(body, &out); err != nil {
-		return apiStoreReply{}, fmt.Errorf("store grant: unreadable response: %w", err)
-	}
-	return out, nil
+	return s.storeGrantIn(ctx, a, app, env, bucket, storePlace{})
 }
 
 // storeRotate asks the console to cycle app's store credential

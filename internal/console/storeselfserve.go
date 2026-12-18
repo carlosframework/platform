@@ -139,6 +139,11 @@ func (s *Server) storeScanPreflight(ctx context.Context, w http.ResponseWriter, 
 		jsonError(w, http.StatusConflict, freeStorageCopy["store.scan_required.encrypted"])
 		return a, false
 	}
+	// A plan that requires its stores scanned cannot have one outside the
+	// scanner's region: refused before the walk, so no bucket is made there.
+	if s.refuseForeignScan(w, rec) {
+		return a, false
+	}
 	if s.cfg.StoreScanner == nil {
 		jsonError(w, http.StatusServiceUnavailable, freeStorageCopy["store.scan_required.no_engine"])
 		return a, false
@@ -182,6 +187,9 @@ func (s *Server) forceStoreScanning(ctx context.Context, sealer appconfig.Sealer
 	}
 	if rec == nil || rec.Provisioned == nil {
 		return fmt.Errorf("console: force scanning %s/%s: the store is not provisioned", acct.Sqid, app)
+	}
+	if _, foreign := objstore.ForeignRegion(rec, s.cfg.StoreDeployment); foreign {
+		return errScanForeignRegion
 	}
 	engine, _, err := s.cfg.StoreScanner.Provenance(ctx)
 	if err != nil {
