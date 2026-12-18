@@ -312,8 +312,10 @@ func (e *Edge) localAssetHost(host string, up upstream) (HostAssets, bool) {
 // still never limits a hit (D7).
 func (e *Edge) serveAssetLocal(w http.ResponseWriter, r *http.Request, host string, up upstream) bool {
 	// A request that arrived carrying carlos_hold=1 is never an asset
-	// request (edge-held streams spec §3.8): passed through untouched.
-	if markedRequest(r) {
+	// request (edge-held streams spec §3.8): passed through untouched. Nor
+	// is door traffic (doorOriginated, one-platform P15): it goes on to the
+	// app by the ordinary path, never read from or filled into the store.
+	if lruBypassed(r) {
 		return false
 	}
 	a, ok := e.localAssetCatch(r, host, up)
@@ -379,8 +381,9 @@ func (e *Edge) serveAssetFillForHop(w http.ResponseWriter, r *http.Request, host
 	}
 	r.Header.Del(assetFillHeader)
 	// A marked request (edge-held streams spec §3.8) is never filled from
-	// here: it goes on to this edge's classification.
-	if markedRequest(r) {
+	// here: it goes on to this edge's classification. Nor is door traffic
+	// (doorOriginated, one-platform P15): no far edge asks a fill for one.
+	if lruBypassed(r) {
 		return false
 	}
 	if !hopVerified(r.Context()) || r.Method != http.MethodGet || assetBuffered(r) || isUpgradeRequest(r) {
@@ -1103,7 +1106,10 @@ func (e *Edge) farAssetCatch(r *http.Request, host string) (a HostAssets, eip, b
 	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || isUpgradeRequest(r) {
 		return HostAssets{}, "", "", nil, false
 	}
-	if _, door := doorCallerFrom(r.Context()); door || hopVerified(r.Context()) {
+	// Door traffic (doorOriginated: this box's door, a verified hop door or
+	// the arrival mark, one-platform P15) and every verified hop are
+	// backhauled plainly, never caught.
+	if doorOriginated(r) || hopVerified(r.Context()) {
 		return HostAssets{}, "", "", nil, false
 	}
 	// The visitor's country (geoanswer.go) is the home's answer, made from

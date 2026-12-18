@@ -102,6 +102,8 @@ func Handler(name string, t Target, logf func(string, ...any)) http.Handler {
 				}
 			}
 			pr.Out.Header.Del(tunnelclient.LinkAppHeader)
+			// The hub's cache mark is for a receiving edge; a share has none.
+			pr.Out.Header.Del(tunnelclient.CacheBypassHeader)
 		},
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

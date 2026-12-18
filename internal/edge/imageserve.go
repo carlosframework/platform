@@ -83,8 +83,11 @@ func (e *Edge) serveImageLocal(w http.ResponseWriter, r *http.Request, host stri
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 		return true
 	}
+	// Door traffic (lruBypassed, one-platform P15) is answered as a marked
+	// request is: every variant and source is in the shared store, which a
+	// door call never reads or fills, and the prefix never reaches the app.
 	a, ok := e.localAssetHost(host, up)
-	if !ok || markedRequest(r) {
+	if !ok || lruBypassed(r) {
 		return notFound()
 	}
 	if !assetUpstreamMatches(a, up) {

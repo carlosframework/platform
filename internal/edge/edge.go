@@ -2513,7 +2513,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Client address claims (#1791, clientip.go) leave the request first,
 	// before any branch below reads or forwards it, on every path in. The
 	// CDN pair waits in the context for edgeRulesAdmit to decide.
-	r, untrack, admitted := e.conns.track(w, withDeclaredBodyEnd(stripArrivingClaims(r)))
+	//
+	// So is the cache-bypass mark (noteArrivingBypass, one-platform P15),
+	// recorded before any branch can forward the request or strip the door
+	// header.
+	r, untrack, admitted := e.conns.track(w, withDeclaredBodyEnd(noteArrivingBypass(stripArrivingClaims(r))))
 	// The shutdown signal rides on the request, for the local holds
 	// (retryLocalDial, dialGenUntil): once the shutdown has begun a held
 	// dial ends at once rather than at its deadline (#1388).
@@ -3266,9 +3270,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The gate has admitted this request already, but the entry's identity
 	// (servedIdentity) survives a gate change: what was cached open or under
 	// one gate would answer visitors admitted by the next.
+	//
+	// Nor is door traffic, from this box's door, a hop's or a tunnel's
+	// (lruBypassed, one-platform P15).
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == "" &&
-		!up.route.IsForward() && !up.route.Gated() && !markedRequest(r) && !e.pagesOptedIn(up) && !pinned && pathLRUAllowed(up)
+		!up.route.IsForward() && !up.route.Gated() && !lruBypassed(r) && !e.pagesOptedIn(up) && !pinned && pathLRUAllowed(up)
 	var key CacheKey
 	if cacheable {
 		key = cacheKeyFor(r, host)
@@ -3391,6 +3398,93 @@ type heldMarkKey struct{}
 func markedRequest(r *http.Request) bool {
 	marked, _ := r.Context().Value(heldMarkKey{}).(bool)
 	return marked
+}
+
+// lruBypassed reports whether r must never be looked up in, nor stored
+// into, the response LRU, on any route: a request that arrived carrying
+// carlos_hold=1 (markedRequest), and a door-originated one
+// (doorOriginated). It is the one predicate every LRU read and write
+// checks: ServeHTTP's cacheable, maybeStore, and Cache.GetFor and
+// GetForRoute themselves. carryCacheBypass hands it on to the next edge.
+//
+// The door is a caller's own route to its app, and it names the host it
+// wants. Tito sends a root-domain page for go.tito.io/<slug> to the door as
+// Host <slug>.go.tito.io, GET /<slug> (one-platform P15): the same CacheKey
+// as the account's own public /<slug> page on that host. A shared entry
+// would hand the account's themed page to the root origin, or the root's
+// render to the account's public visitors. Neither side may see the other's
+// answer, so door traffic never touches the LRU.
+func lruBypassed(r *http.Request) bool {
+	return markedRequest(r) || doorOriginated(r)
+}
+
+// doorOriginated reports whether r is, or may be, door traffic: it came
+// through this edge's door (doorCallerFrom), a verified hop vouched it came
+// through another edge's door (hopDoorFrom), or it arrived with the bypass
+// mark (arrivedBypassed). No shared edge cache on the way reads or stores
+// for it: the LRU, the page cache, the asset catch (local and far, and the
+// home side of a far fill) and the image variants
+// (TestEverySharedCacheAsksDoorOriginated).
+//
+// The guarantee needs the receiving edge to run this release: an older one
+// ignores cacheBypassHeader. Every edge must be upgraded before a door
+// that serves root-domain pages is turned on (one-platform U3).
+func doorOriginated(r *http.Request) bool {
+	if _, door := doorCallerFrom(r.Context()); door {
+		return true
+	}
+	return hopDoorFrom(r.Context()) || arrivedBypassed(r)
+}
+
+// cacheBypassHeader is how one edge tells the next that a request it hands
+// on must not use a shared response cache (carryCacheBypass): the hub down
+// a tunnel or a link to the box that runs the app, and a sending edge on a
+// backhaul. The receiving edge's LRU and page cache would otherwise take a
+// door request for an ordinary one (one-platform P15 R1).
+const cacheBypassHeader = tunnelclient.CacheBypassHeader
+
+// cacheBypassKey is the context mark noteArrivingBypass sets.
+type cacheBypassKey struct{}
+
+// noteArrivingBypass records, before any branch reads or strips them,
+// whether r arrived carrying cacheBypassHeader or hopDoorHeader, in any
+// value, and deletes cacheBypassHeader so no app sees it.
+//
+// The mark is believed from anyone, without a signature, because all it
+// does is make this one request skip the shared caches: a client gains
+// nothing by sending it that a fresh query string would not give it. That
+// is also why hopDoorHeader counts unverified: a genuine door backhaul
+// whose hop or door signature fails here (outside the skew window, or
+// during a mesh-key disagreement) goes on as an ordinary request, but
+// still never reads or fills the cache. It grants nothing else: the rate
+// limit, the guard and every other door exemption read only the verified
+// marks (doorCallerFrom, hopDoorFrom).
+func noteArrivingBypass(r *http.Request) *http.Request {
+	_, bypass := r.Header[cacheBypassHeader]
+	_, hopDoor := r.Header[hopDoorHeader]
+	if !bypass && !hopDoor {
+		return r
+	}
+	r.Header.Del(cacheBypassHeader)
+	return r.WithContext(context.WithValue(r.Context(), cacheBypassKey{}, true))
+}
+
+// arrivedBypassed reports whether noteArrivingBypass marked r.
+func arrivedBypassed(r *http.Request) bool {
+	v, _ := r.Context().Value(cacheBypassKey{}).(bool)
+	return v
+}
+
+// carryCacheBypass sets cacheBypassHeader on a request this edge hands to
+// another edge when lruBypassed holds for the request it arrived as, and
+// deletes it otherwise. Every tunnel dispatcher (tunnelRewrite) and the
+// backhaul call it.
+func carryCacheBypass(pr *httputil.ProxyRequest) {
+	if lruBypassed(pr.In) {
+		pr.Out.Header.Set(cacheBypassHeader, "1")
+		return
+	}
+	pr.Out.Header.Del(cacheBypassHeader)
 }
 
 // isHeldStreamRequest reports whether r is a held-stream request (spec
@@ -3552,6 +3646,11 @@ func (e *Edge) cacheMaxBody() int {
 // why.
 func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if e.cache == nil || !rec.cacheable || rec.truncated {
+		return
+	}
+	// ServeHTTP's cacheable refuses these already; checked again here so a
+	// store path that forgets cannot put a door answer in the LRU.
+	if lruBypassed(rec.request) {
 		return
 	}
 	// A response that opted into the page cache (Carlos-Page-Cache: on, read
@@ -5765,6 +5864,9 @@ func backhaulProxy(host, eip, box, auth, doorAuth string, assetFill bool, tr htt
 			} else {
 				pr.Out.Header.Del(hopDoorHeader)
 			}
+			// Unsigned, so a door call whose door mark the home edge cannot
+			// verify still skips its shared caches (noteArrivingBypass).
+			carryCacheBypass(pr)
 			// The same discipline every other Rewrite here keeps, and needed for
 			// the same reason one hop further along: the home edge scrubs it
 			// again before the app, but a header this edge forwards is a header
@@ -6399,4 +6501,5 @@ func tunnelRewrite(pr *httputil.ProxyRequest) {
 	pr.Out.Host = pr.In.Host
 	scrubInboundPurgeHeader(pr)
 	scrubTunnelMarkers(pr)
+	carryCacheBypass(pr)
 }

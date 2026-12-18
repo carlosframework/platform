@@ -46,6 +46,12 @@ const (
 	// client's copy from every request. The home side maps it to its own
 	// app, and refuses a request that names no published app.
 	LinkAppHeader = "Carlos-Link-App"
+	// CacheBypassHeader is the edge's mark on a request it hands to
+	// another edge or down a tunnel that no shared edge cache may read or
+	// fill for (internal/edge carryCacheBypass, one-platform P15). The
+	// receiving edge deletes it; a tunnel target that is not an edge (a
+	// share) deletes it before its app.
+	CacheBypassHeader = "X-Carlos-Cache-Bypass"
 	// CapsHeader is sent on /register; CapUpgrade says this box runs the
 	// shim. Additive: an old hub ignores it (§4.9).
 	CapsHeader = "Carlos-Tunnel-Caps"

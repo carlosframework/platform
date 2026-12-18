@@ -355,3 +355,40 @@ func TestRunNoSecondCheckRightAfterOne(t *testing.T) {
 		<-done
 	}
 }
+
+// The hub marks a door call it sends down a channel with
+// tunnelclient.CacheBypassHeader for a receiving edge (one-platform P15). A
+// share has no edge: the mark never reaches its app, in any value.
+func TestHandlerNeverPassesTheCacheBypassMark(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	var present bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got, present = r.Header[tunnelclient.CacheBypassHeader]
+		mu.Unlock()
+		io.WriteString(w, "hello")
+	}))
+	t.Cleanup(backend.Close)
+	tgt, err := ParseTarget(strings.TrimPrefix(backend.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler("demo", tgt, nil)
+	for _, vals := range [][]string{{"1"}, {""}, {"1", "junk"}} {
+		r := httptest.NewRequest("GET", "https://demo.bah.apps.example.com/x", nil)
+		r.Host = "demo.bah.apps.example.com"
+		r.Header.Set(tunnelclient.LinkAppHeader, "demo")
+		r.Header[tunnelclient.CacheBypassHeader] = vals
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%q: %d %q", vals, w.Code, w.Body.String())
+		}
+		mu.Lock()
+		if present {
+			t.Errorf("the app saw %s = %q (sent %q)", tunnelclient.CacheBypassHeader, got, vals)
+		}
+		mu.Unlock()
+	}
+}

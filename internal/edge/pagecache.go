@@ -325,7 +325,7 @@ func pageReadable(r *http.Request) (cookieNames []string, ok bool) {
 	if isUpgradeRequest(r) || markedRequest(r) {
 		return nil, false
 	}
-	if _, door := doorCallerFrom(r.Context()); door || hopDoorFrom(r.Context()) {
+	if doorOriginated(r) {
 		return nil, false
 	}
 	if _, auth := r.Header["Authorization"]; auth {

@@ -430,7 +430,12 @@ func (c *Cache) get(key CacheKey) (*CachedResponse, bool) {
 // through varyValue, so store and lookup cannot drift apart — that drift
 // (storing under varyValue(request, vary) while looking up under "") is the
 // bug that once made every Vary-carrying response a permanent miss.
+//
+// A request lruBypassed refuses (held, or door traffic) is always a miss.
 func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool) {
+	if lruBypassed(r) {
+		return nil, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.selectLocked(baseKey.urlKey(), func(e *cacheEntry) bool {
@@ -445,6 +450,9 @@ func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool
 // app's included, until the entry's TTL ran out. Entries with no Served
 // (stored before this field) never match.
 func (c *Cache) GetForRoute(baseKey CacheKey, r *http.Request, served string) (*CachedResponse, bool) {
+	if lruBypassed(r) {
+		return nil, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.selectLocked(baseKey.urlKey(), func(e *cacheEntry) bool {
