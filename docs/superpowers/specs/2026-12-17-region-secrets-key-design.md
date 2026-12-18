@@ -346,8 +346,9 @@ Review round 3, P3, listed and not fixed:
 
 ## 9. Copy
 
-New user-facing strings, NOT yet through copy review. All are plain
-sentences with no key material.
+Paul approved all 35 strings from this section and the code at `e7d40b8fc`
+without edits on 2026-12-18 (copy review `hytqkttlgbvh45yqcbgd3no2ri`).
+All are plain sentences with no key material.
 
 | Where | String |
 | --- | --- |
@@ -366,7 +367,7 @@ sentences with no key material.
 | create and set-environment doors, stale, every caller (new in rev 3; replaces the two rev 2 sentences, which named secrets or branched on the caller) | `region <r> has its own secrets key, and <n> of <app>'s secrets are not sealed for it. an operator can list them with carlos secrets list. set them again with carlos secrets set, and rotate any credential the platform made (carlos store rotate, carlos email rotate)` |
 | the same, one secret | `region <r> has its own secrets key, and 1 of <app>'s secrets is not sealed for it. an operator can list them with carlos secrets list. set them again with carlos secrets set, and rotate any credential the platform made (carlos store rotate, carlos email rotate)` |
 | create door, unreadable | `could not read the config to check <app>'s secrets for region <r>. try again` |
-| move doors (MV-N530, awaiting Paul's copy review) | `region <r> has its own secrets key, and an instance cannot be moved into or out of such a region yet. create the instance there instead` |
+| move doors (MV-N530) | `region <r> has its own secrets key, and an instance cannot be moved into or out of such a region yet. create the instance there instead` |
 | settings page | `This app runs in a region with its own secrets key, so set its secrets with carlos from your terminal. Regular settings still work.` |
 | README, the variable's entry (operator; new in rev 3) | `do not set this yet, in any environment. It is blocked until the console keeps a history of which keys each region was given and enforces it at start and when a fleet registers a key. Without that history, a key moved from one region to another gives the second region's boxes the first region's secrets, and nothing notices.` |
 | console start (operator) | the five `CONSOLE_REGION_SECRETS_PUBKEYS: ...` refusals in `checkRegionSecretsKeys`, and the two in `checkRegionKeysAgainstFleets` (a key a fleet registered; a check that could not run, which names the record and why it was not taken) |

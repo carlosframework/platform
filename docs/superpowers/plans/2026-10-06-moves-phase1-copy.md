@@ -843,9 +843,10 @@ The move doors' refusals from the shared data-transfer rule (`internal/console/m
 
 ## Per-region secrets keys (#202 R2)
 
-The legacy, Phase 1 and offline move doors share this refusal. It awaits
-Paul's copy review in §9 of `docs/superpowers/specs/2026-12-17-region-secrets-key-design.md`.
+The legacy, Phase 1 and offline move doors share this refusal. Paul approved it
+unchanged on 2026-12-18 with the other strings in §9 of
+`docs/superpowers/specs/2026-12-17-region-secrets-key-design.md`.
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N530 | internal/console/regionsecrets.go | region <r> has its own secrets key, and an instance cannot be moved into or out of such a region yet. create the instance there instead | pending |
+| MV-N530 | internal/console/regionsecrets.go | region <r> has its own secrets key, and an instance cannot be moved into or out of such a region yet. create the instance there instead | approved |
