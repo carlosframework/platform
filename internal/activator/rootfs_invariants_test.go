@@ -935,6 +935,10 @@ var (
 			// the reload. A rootfs unit's drop-in still goes only through
 			// the rootfs proof (removeJITDropIn under rootfsRemovers).
 			"clearBinaryJITDropIn",
+			// ParseGenUnitName excludes rootfs units. The #2009 helper
+			// unlinks only 50-carlos-generation.conf and removes the
+			// directory only when empty.
+			"removePlainGenDropIn",
 		},
 	}
 	removalDetectorPins = map[string][]string{
@@ -942,7 +946,7 @@ var (
 		"rawRemovals": {"os.Remove", "os.RemoveAll", "syscall.Unlink", "syscall.Unlinkat", "syscall.Rmdir",
 			"golang.org/x/sys/unix.Unlink", "golang.org/x/sys/unix.Unlinkat", "golang.org/x/sys/unix.Rmdir",
 			"github.com/carlosframework/platform/internal/safefile.Remove"},
-		"localRawRemovals": {"removeEntry", "removeTree"},
+		"localRawRemovals": {"removeEntry", "removeTree", "removePlainGenDropIn"},
 	}
 	// removalConstPins: const -> the value the guard must still hold.
 	removalConstPins = map[string]string{"onceProof": "removeRootfsUnitFilesOnce"}
@@ -1509,6 +1513,8 @@ var (
 			// raised here once, by the branch that added it, so the ceiling
 			// still names every allowance the guard holds and no more.
 			"clearBinaryJITDropIn",
+			// #2009 binary generation cleanup (see removalAllowPins).
+			"removePlainGenDropIn",
 		},
 	}
 	removalDetectorFloor = map[string][]string{
@@ -1516,7 +1522,7 @@ var (
 		"rawRemovals": {"os.Remove", "os.RemoveAll", "syscall.Unlink", "syscall.Unlinkat", "syscall.Rmdir",
 			"golang.org/x/sys/unix.Unlink", "golang.org/x/sys/unix.Unlinkat", "golang.org/x/sys/unix.Rmdir",
 			"github.com/carlosframework/platform/internal/safefile.Remove"},
-		"localRawRemovals": {"removeEntry", "removeTree"},
+		"localRawRemovals": {"removeEntry", "removeTree", "removePlainGenDropIn"},
 	}
 )
 

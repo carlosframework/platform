@@ -212,19 +212,23 @@ func (s *Server) removeGenFiles(unit string, sandbox ...gvisorRemoval) (removed 
 	// The generation's jit drop-in first, by the binary remover, whether or
 	// not the number is reused: having removed one it owes the next start a
 	// reload, as systemd may hold the unit loaded with it (#405 decision 8).
-	// The directory's removal below could take a jit drop-in written since
-	// (a start of this generation's gate), so it is a jit removal too: it
-	// owes the reload from before it begins, and having taken the
-	// directory it owes one after (beginJITRemoval; Astra branch review R3
-	// P1-1).
 	took, err := s.clearBinaryJITDropIn(unit)
 	removed, errs = removed || took, append(errs, err)
 	if s.DropInDir != "" {
-		end := s.beginJITRemoval(unit)
-		took, err := removeTree(filepath.Join(s.DropInDir, unit+".d"))
-		s.jitRemoved(unit)
-		end(took)
-		removed, errs = removed || took, append(errs, err)
+		// Avoid charging the next wake for removing the ordinary settings.
+		// Only an empty-directory removal proves we took no JIT stamp.
+		fileGone, dirGone := removePlainGenDropIn(s.DropInDir, unit)
+		removed = removed || fileGone
+		if !dirGone {
+			// A writer could have installed a stamp since the strict
+			// removal. Cover the entire recursive removal, including
+			// its gap before the reload is recorded (#405, R3 P1-1).
+			end := s.beginJITRemoval(unit)
+			took, err := removeTree(filepath.Join(s.DropInDir, unit+".d"))
+			s.jitRemoved(unit)
+			end(took)
+			removed, errs = removed || took, append(errs, err)
+		}
 	}
 	if s.StartMarks != "" {
 		// Its start mark (#1981): generation numbers are never reused.
