@@ -121,11 +121,24 @@ run "group_iam_exact_scope" {
     error_message = "group alerts must grant only sns:Publish on the configured topic to the group role"
   }
   assert {
-    condition = toset(flatten([
-      for statement in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement :
-      statement.Resource if statement.Effect == "Allow" && contains(statement.Action, "s3:GetObjectVersion")
-    ])) == toset(["${var.deployment_bucket_arn}/bootstrap/dev/ie/*", "${var.data_bucket_arn}/*"])
-    error_message = "group version reads must stay in the regional bootstrap prefix and data bucket"
+    condition = jsonencode([
+      for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : s
+      if anytrue([for a in flatten([s.Action]) : contains(["s3:getobjectversion", "s3:listbucketversions"], lower(a))])
+      ]) == jsonencode([
+      {
+        Action   = ["s3:GetObjectVersion"]
+        Effect   = "Allow"
+        Resource = ["${var.deployment_bucket_arn}/bootstrap/dev/ie/*", "${var.data_bucket_arn}/instances/*/????/????????????????-????????????????.ltx"]
+      },
+      {
+        Action    = ["s3:ListBucketVersions"]
+        Condition = { StringLike = { "s3:prefix" = "instances/*/" } }
+        Effect    = "Allow"
+        Resource  = [var.data_bucket_arn]
+        Sid       = "PullDoorVersionList"
+      },
+    ])
+    error_message = "group version access must cover bootstrap and replica LTX reads and instance directory listings only"
   }
   assert {
     condition = (
@@ -183,8 +196,12 @@ run "group_no_control_writes" {
     error_message = "group boxes must not write, delete or tag box roles"
   }
   assert {
-    condition     = alltrue([for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : !contains(s.Action, "ec2:DescribeInstances") && (!contains(s.Action, "s3:DeleteObjectVersion") || !contains(s.Resource, "${var.data_bucket_arn}/*")) && (!contains(s.Action, "s3:ListBucketVersions") || try(length(s.Condition.StringLike["s3:prefix"]) == 3, false))])
-    error_message = "group bucket policy must not inherit broad version writes or console inventory"
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : [
+        for a in flatten([s.Action]) : !contains(["ec2:describeinstances", "s3:deleteobjectversion"], lower(a)) && !can(regex("[*?]", a))
+      ] if s.Effect == "Allow"
+    ]))
+    error_message = "group bucket policy must not allow version deletion, console inventory or wildcard actions"
   }
 }
 

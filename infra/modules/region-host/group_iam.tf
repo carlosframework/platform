@@ -5,10 +5,6 @@ locals {
   group_parameter_arns          = [local.group_regional_arn, "${local.group_regional_arn}/*", local.group_shared_arn, "${local.group_shared_arn}/*"]
   group_parameter_actions       = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParameterHistory", "ssm:GetParametersByPath"]
   group_bootstrap_object_prefix = local.group_enabled ? "bootstrap/${var.group_config.deployment}/${var.group_config.region}/" : ""
-  # Existing move consumers: laneProbe (moves/_lane/), retireOwnMoveState
-  # (move-snapshots/), and placeBuildState / generation selection (instances/).
-  # Version access stays in this region's data bucket, never sibling buckets.
-  group_version_prefixes = ["instances/*", "moves/*", "move-snapshots/*"]
   group_bucket_statements = concat([
     {
       Effect   = "Allow"
@@ -20,24 +16,18 @@ locals {
       Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
       Resource = [var.deployment_bucket_arn, var.data_bucket_arn]
     },
+    # Only a group member takes a generation. lease.CopyStart copies
+    # exact LTX versions from the root or a g-* directory. IAM's * spans
+    # slashes, so one pattern covers both layouts (lease.parseLTXKey).
     {
-      Effect   = "Allow"
-      Action   = ["s3:GetObjectVersion"]
-      Resource = ["${var.deployment_bucket_arn}/${local.group_bootstrap_object_prefix}*", "${var.data_bucket_arn}/*"]
+      Effect = "Allow"
+      Action = ["s3:GetObjectVersion"]
+      Resource = [
+        "${var.deployment_bucket_arn}/${local.group_bootstrap_object_prefix}*",
+        "${var.data_bucket_arn}/instances/*/????/????????????????-????????????????.ltx",
+      ]
     },
-    {
-      Sid      = "RegionalMoveVersions"
-      Effect   = "Allow"
-      Action   = ["s3:DeleteObjectVersion"]
-      Resource = [for prefix in local.group_version_prefixes : "${var.data_bucket_arn}/${prefix}"]
-    },
-    {
-      Sid       = "RegionalMoveVersionList"
-      Effect    = "Allow"
-      Action    = ["s3:ListBucketVersions"]
-      Resource  = [var.data_bucket_arn]
-      Condition = { StringLike = { "s3:prefix" = local.group_version_prefixes } }
-    },
+    local.replica_version_list,
     ],
     [for arn in var.sibling_staging_arns : {
       Effect   = "Allow"

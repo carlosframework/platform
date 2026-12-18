@@ -64,7 +64,7 @@
     "metric_name": "StatusCheckFailed_System",
     "metric_query": [],
     "namespace": "AWS/EC2",
-    "ok_actions": null,
+    "ok_actions": [],
     "period": 60,
     "region": "4M6nOqZL",
     "statistic": "Maximum",
@@ -75,6 +75,44 @@
     "threshold": 1,
     "threshold_metric_id": null,
     "treat_missing_data": null,
+    "unit": null,
+    "warm_up_configuration": []
+  },
+  "aws_cloudwatch_metric_alarm.host_instance_check": {
+    "actions_enabled": null,
+    "alarm_actions": [
+      "arn:aws:automate:eu-west-1:ec2:reboot"
+    ],
+    "alarm_description": "EC2 instance-status-check failure on carlos-test-ie for 3 minutes: the box is rebooted. If it fails again after the reboot, read the instance's console output.",
+    "alarm_name": "carlos-test-ie-instance-check",
+    "arn": "4v8aqy8ZV",
+    "comparison_operator": "GreaterThanOrEqualToThreshold",
+    "datapoints_to_alarm": 3,
+    "dimensions": {
+      "InstanceId": "i-0123456789abcdef0"
+    },
+    "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+    "evaluation_criteria": [],
+    "evaluation_interval": null,
+    "evaluation_periods": 3,
+    "evaluation_window": [],
+    "extended_statistic": null,
+    "id": "rww11J47ygB",
+    "insufficient_data_actions": null,
+    "metric_name": "StatusCheckFailed_Instance",
+    "metric_query": [],
+    "namespace": "AWS/EC2",
+    "ok_actions": [],
+    "period": 60,
+    "region": "4M6nOqZL",
+    "statistic": "Maximum",
+    "tags": {
+      "Name": "carlos-test-ie-instance-check"
+    },
+    "tags_all": {},
+    "threshold": 1,
+    "threshold_metric_id": null,
+    "treat_missing_data": "missing",
     "unit": null,
     "warm_up_configuration": []
   },
@@ -140,7 +178,7 @@
     "id": "PnS1QNTP",
     "name": "carlos-test-host-buckets",
     "name_prefix": "ngjHmua9AqfQM",
-    "policy": "{\"Statement\":[{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-platform/*\",\"arn:aws:s3:::carlos-test-ie/*\"]},{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-platform\",\"arn:aws:s3:::carlos-test-ie\"]},{\"Action\":[\"s3:GetObjectVersion\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-ie/*\"],\"Sid\":\"PullDoorObjectVersions\"},{\"Action\":[\"s3:DeleteObjectVersion\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-ie/*\"]},{\"Action\":[\"s3:ListBucketVersions\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-ie\"],\"Sid\":\"PullDoorVersionList\"},{\"Action\":[\"ssm:GetParameter\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:ssm:eu-west-1:123456789012:parameter/carlos/*\"},{\"Action\":[\"ec2:DescribeInstances\",\"ec2:DescribeVolumes\",\"ec2:DescribeAddresses\",\"ec2:DescribeSecurityGroups\",\"ec2:DescribeVpcs\",\"ec2:DescribeSubnets\",\"ec2:DescribeRegions\",\"tag:GetResources\",\"s3:ListAllMyBuckets\",\"s3:GetBucketLocation\",\"s3:GetBucketVersioning\",\"s3:GetEncryptionConfiguration\",\"s3:GetBucketPublicAccessBlock\",\"route53:ListHostedZones\",\"route53:ListResourceRecordSets\",\"iam:ListRoles\",\"iam:ListUsers\",\"iam:ListAttachedRolePolicies\",\"cloudwatch:DescribeAlarms\",\"acm:ListCertificates\",\"sts:GetCallerIdentity\"],\"Effect\":\"Allow\",\"Resource\":\"*\"}],\"Version\":\"2012-10-17\"}",
+    "policy": "{\"Statement\":[{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-platform/*\",\"arn:aws:s3:::carlos-test-ie/*\"]},{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-platform\",\"arn:aws:s3:::carlos-test-ie\"]},{\"Action\":[\"s3:ListBucketVersions\"],\"Condition\":{\"StringLike\":{\"s3:prefix\":\"instances/*/\"}},\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-ie\"],\"Sid\":\"PullDoorVersionList\"},{\"Action\":[\"ssm:GetParameter\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:ssm:eu-west-1:123456789012:parameter/carlos/*\"},{\"Action\":[\"ec2:DescribeInstances\",\"ec2:DescribeVolumes\",\"ec2:DescribeAddresses\",\"ec2:DescribeSecurityGroups\",\"ec2:DescribeVpcs\",\"ec2:DescribeSubnets\",\"ec2:DescribeRegions\",\"tag:GetResources\",\"s3:ListAllMyBuckets\",\"s3:GetBucketLocation\",\"s3:GetBucketVersioning\",\"s3:GetEncryptionConfiguration\",\"s3:GetBucketPublicAccessBlock\",\"route53:ListHostedZones\",\"route53:ListResourceRecordSets\",\"iam:ListRoles\",\"iam:ListUsers\",\"iam:ListAttachedRolePolicies\",\"cloudwatch:DescribeAlarms\",\"acm:ListCertificates\",\"sts:GetCallerIdentity\"],\"Effect\":\"Allow\",\"Resource\":\"*\"}],\"Version\":\"2012-10-17\"}",
     "role": "MD610hxEDrXKow"
   },
   "aws_iam_role_policy.host_metrics": {

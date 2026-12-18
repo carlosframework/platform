@@ -102,6 +102,16 @@ platform-update script, re-run `carlos bootstrap` so any new unit is
 installed and armed; a stage relay that is not armed fails silently, which
 looks exactly like a deploy that did nothing.
 
+## Regional data bucket versions
+
+The host role no longer grants permanent version deletion (#478).
+Fixed hosts and group members can list versions only with a directory
+prefix under `instances/<host>/` for `carlos ops ha-generations`.
+Group members can also read specific LTX file versions to start a new
+replica generation. These grants assume `CARLOS_HIBERNATE_PREFIX=instances`.
+Offline moves use current objects. Leave the shelved host claims and
+Phase 1 moves disabled.
+
 ## Object-storage scanning
 
 `store_scanning = true` lets this host's role read and tag objects under `store_bucket_prefix` (`s3:GetObject`, `s3:GetObjectTagging` and `s3:PutObjectTagging`), which is what the console's virus scanner needs. It is off by default, so a deployment that has not switched scanning on plans no change and its console still never reads tenant data. Set it on the console's box only, and only on a deployment that runs a [scanner-host](../scanner-host/README.md). It requires `store_bucket_prefix`.

@@ -173,6 +173,20 @@ resource "aws_iam_role" "host" {
   })
 }
 
+locals {
+  # Both roles can run ops ha-generations list/point (lease/genpoint.go).
+  # Every version listing names a directory under instances/<host>/.
+  # Retirement uses bare-key deletes. Offline moves also use current
+  # objects. The shelved claim and Phase 1 paths are not grants (#478).
+  replica_version_list = {
+    Sid       = "PullDoorVersionList"
+    Effect    = "Allow"
+    Action    = ["s3:ListBucketVersions"]
+    Resource  = [var.data_bucket_arn]
+    Condition = { StringLike = { "s3:prefix" = "instances/*/" } }
+  }
+}
+
 # Scoped to exactly the deployment bucket, this region's data bucket, and
 # the deployment's SSM parameter prefix.
 resource "aws_iam_role_policy" "host_buckets" {
@@ -199,27 +213,7 @@ resource "aws_iam_role_policy" "host_buckets" {
         Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
         Resource = [var.deployment_bucket_arn, var.data_bucket_arn]
       },
-      # Host lifecycle claim, Plan 2 (spec C3, §6.2, §6.5): exact-version
-      # list, read and delete on this box's OWN data bucket. Sibling-region
-      # moves/* grants are unchanged: the destination region retires its
-      # own staging (spec N13).
-      {
-        Sid      = "PullDoorObjectVersions"
-        Effect   = "Allow"
-        Action   = ["s3:GetObjectVersion"]
-        Resource = ["${var.data_bucket_arn}/*"]
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["s3:DeleteObjectVersion"]
-        Resource = ["${var.data_bucket_arn}/*"]
-      },
-      {
-        Sid      = "PullDoorVersionList"
-        Effect   = "Allow"
-        Action   = ["s3:ListBucketVersions"]
-        Resource = [var.data_bucket_arn]
-      },
+      local.replica_version_list,
       {
         Effect   = "Allow"
         Action   = ["ssm:GetParameter"]

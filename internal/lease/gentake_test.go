@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -71,7 +72,21 @@ func newGenFixture(t *testing.T, configure ...func(*leasetest.VersionedBucket)) 
 		c(fx.m)
 	}
 	inner, _ := leasetest.NewS3Server(fx.m)
+	// Match region-host's data-bucket version grants (#478) on the wire,
+	// including the operator and retirement requests using this fixture.
+	ltxSource := regexp.MustCompile(`^data/instances/[^/]+/(g-[0-9]{20}/)?[0-9a-f]{4}/[0-9a-f]{16}-[0-9a-f]{16}\.ltx$`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Has("versions") {
+			if prefix := q.Get("prefix"); !strings.HasPrefix(prefix, "instances/") || !strings.HasSuffix(prefix, "/") || prefix == "instances/" {
+				t.Errorf("version listing outside instances/*/: %q", prefix)
+			}
+		}
+		if src := r.Header.Get("x-amz-copy-source"); src != "" {
+			u, err := url.Parse(src)
+			if err != nil || !ltxSource.MatchString(u.Path) || u.Query().Get("versionId") == "" {
+				t.Errorf("expected a versioned replica LTX copy source, got %q", src)
+			}
+		}
 		key, _ := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/"+fx.bucket+"/"))
 		if r.Method == http.MethodPut || r.Method == http.MethodPost {
 			body, err := io.ReadAll(r.Body)

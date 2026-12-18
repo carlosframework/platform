@@ -659,7 +659,7 @@ run "role_inline_limit" {
     steering_record_names          = ["*.example.com"]
     alerts_email                   = "ops@example.com"
     ingress_target_group_arns      = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/carlos-test/0123456789abcdef"]
-    sibling_staging_arns           = [for i in range(17) : "arn:aws:s3:::carlos-test-sibling-${i}"]
+    sibling_staging_arns           = [for i in range(18) : "arn:aws:s3:::carlos-test-sibling-${i}"]
   }
   expect_failures = [aws_iam_role_policy_attachment.host_managed_fleets]
 }

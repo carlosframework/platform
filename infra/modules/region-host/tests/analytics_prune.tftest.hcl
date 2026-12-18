@@ -47,15 +47,22 @@ run "off_by_default" {
     condition     = length(aws_iam_role_policy_attachment.host_analytics_prune) == 0
     error_message = "enable_analytics_version_prune defaults to false and must attach no policy"
   }
-  # Off, the host's bucket policy still grants no version action on the
-  # deployment bucket at all.
+  # #478. Check every Allow, including a version delete added to an
+  # ordinary object statement or granted through an action wildcard.
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : [
+        for a in flatten([s.Action]) : lower(a) != "s3:deleteobjectversion" && !can(regex("[*?]", a))
+      ] if s.Effect == "Allow"
+    ]))
+    error_message = "host_buckets must never allow version deletion or wildcard actions"
+  }
   assert {
     condition = alltrue([
       for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement :
-      !(contains(flatten([s.Action]), "s3:ListBucketVersions") || contains(flatten([s.Action]), "s3:DeleteObjectVersion")) ||
-      !anytrue([for r in flatten([s.Resource]) : startswith(r, "arn:aws:s3:::carlos-test-platform")])
+      !contains(flatten([s.Action]), "s3:ListBucketVersions") || flatten([s.Resource]) == [var.data_bucket_arn]
     ])
-    error_message = "with the prune grant off, no deployment-bucket version action may appear in host_buckets"
+    error_message = "with pruning off, version listing must stay on the data bucket"
   }
 }
 
@@ -109,32 +116,18 @@ run "on_grants_exactly_the_analytics_day_versions" {
     ])
     error_message = "the prune grant must not name the data bucket"
   }
-  # The data-bucket version grants in host_buckets are unchanged by the
-  # switch: the same three statements, the same resources.
   assert {
     condition = jsonencode([
       for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : s
-      if contains(flatten([s.Action]), "s3:GetObjectVersion") || contains(flatten([s.Action]), "s3:DeleteObjectVersion") || contains(flatten([s.Action]), "s3:ListBucketVersions")
-      ]) == jsonencode([
-      {
-        Action   = ["s3:GetObjectVersion"]
-        Effect   = "Allow"
-        Resource = ["arn:aws:s3:::carlos-test-ie/*"]
-        Sid      = "PullDoorObjectVersions"
-      },
-      {
-        Action   = ["s3:DeleteObjectVersion"]
-        Effect   = "Allow"
-        Resource = ["arn:aws:s3:::carlos-test-ie/*"]
-      },
-      {
-        Action   = ["s3:ListBucketVersions"]
-        Effect   = "Allow"
-        Resource = ["arn:aws:s3:::carlos-test-ie"]
-        Sid      = "PullDoorVersionList"
-      },
-    ])
-    error_message = "the data bucket's version grants in host_buckets must be unchanged with the prune grant on"
+      if anytrue([for a in flatten([s.Action]) : contains(["s3:getobjectversion", "s3:listbucketversions", "s3:deleteobjectversion"], lower(a))])
+      ]) == jsonencode([{
+        Action    = ["s3:ListBucketVersions"]
+        Condition = { StringLike = { "s3:prefix" = "instances/*/" } }
+        Effect    = "Allow"
+        Resource  = [var.data_bucket_arn]
+        Sid       = "PullDoorVersionList"
+    }])
+    error_message = "fixed hosts may only list versions under instance directories in their own data bucket"
   }
   # And the object grants on both buckets are the same as ever.
   assert {

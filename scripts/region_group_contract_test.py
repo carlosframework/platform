@@ -1,7 +1,8 @@
 """Audit complete mock plans from tofu test -json -verbose.
 
-Pass region-host's event file. The fixed snapshot was generated from the
-Task 2 base commit using fixed_state_unchanged, with the same mock region.
+Pass the concatenated events from region-host's per-file runs, as in CI.
+Run fixed_state_unchanged separately so other files' mock overrides do
+not affect its snapshot.
 """
 import ast
 import copy
@@ -108,7 +109,7 @@ def audit_group(plan, dns):
         'sns:Publish', 'ssm:GetParameterHistory', 'ssm:GetParametersByPath', 'kms:Decrypt',
         'autoscaling:CompleteLifecycleAction', 'ec2:DescribeInstances',
         's3:GetObject', 's3:PutObject', 's3:DeleteObject', 's3:GetObjectVersion',
-        's3:ListBucket', 's3:GetBucketLocation', 's3:DeleteObjectVersion',
+        's3:ListBucket', 's3:GetBucketLocation',
         's3:ListBucketVersions', 'cloudwatch:PutMetricData',
         'sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes',
     }
@@ -130,9 +131,8 @@ def audit_group(plan, dns):
         (['ec2:DescribeInstances', 'cloudwatch:PutMetricData'], ['*']),
         (['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'], ['arn:aws:sqs:eu-west-1:123456789012:carlos-dev-ie-group-terminations']),
         (['s3:GetObject', 's3:PutObject', 's3:DeleteObject'], ['arn:aws:s3:::carlos-dev-platform/*', 'arn:aws:s3:::carlos-dev-ie/*']),
-        (['s3:GetObjectVersion'], ['arn:aws:s3:::carlos-dev-platform/bootstrap/dev/ie/*', 'arn:aws:s3:::carlos-dev-ie/*']),
+        (['s3:GetObjectVersion'], ['arn:aws:s3:::carlos-dev-platform/bootstrap/dev/ie/*', 'arn:aws:s3:::carlos-dev-ie/instances/*/????/????????????????-????????????????.ltx']),
         (['s3:ListBucket', 's3:GetBucketLocation'], ['arn:aws:s3:::carlos-dev-platform', 'arn:aws:s3:::carlos-dev-ie']),
-        (['s3:DeleteObjectVersion'], ['arn:aws:s3:::carlos-dev-ie/' + p for p in ['instances/*', 'moves/*', 'move-snapshots/*']]),
         (['s3:ListBucketVersions'], ['arn:aws:s3:::carlos-dev-ie']),
     ]
     if dns:
@@ -196,14 +196,17 @@ def audit_group(plan, dns):
                  'bootstrap/dev/ie-other/carlos']:
         assert not allowed(statements, 's3:GetObjectVersion', bucket + '/' + path)
     data = 'arn:aws:s3:::carlos-dev-ie'
-    assert allowed(statements, 's3:GetObjectVersion', data + '/instances/shop/db')
     assert allowed(statements, 's3:DeleteObject', data + '/instances/shop/lock.json')
-    for path in ['moves/_lane/probe', 'move-snapshots/shop/op/db', 'instances/shop/build-state.json']:
-        assert allowed(statements, 's3:DeleteObjectVersion', data + '/' + path)
-        assert allowed(statements, 's3:ListBucketVersions', data, {'s3:prefix': path})
-        assert not allowed(statements, 's3:DeleteObjectVersion', bucket + '/' + path)
-    for path in ['', 'control/', 'moves-other/', 'private/']:
+    for prefix in ['instances/shop/', 'instances/shop/g-00000000000000000001/']:
+        for directory in [prefix, prefix + '0000/']:
+            assert allowed(statements, 's3:ListBucketVersions', data, {'s3:prefix': directory})
+        key = data + '/' + prefix + '0000/0000000000000001-0000000000000001.ltx'
+        assert allowed(statements, 's3:GetObjectVersion', key)
+        assert not allowed(statements, 's3:DeleteObjectVersion', key)
+    for path in ['', 'instances/', 'instances/shop/lock.json', 'instances/shop/build-state.json',
+                 'moves/_lane/probe', 'move-snapshots/shop/op/db', 'plain/r7/', 'control/', 'private/']:
         assert not allowed(statements, 's3:ListBucketVersions', data, {'s3:prefix': path})
+        assert not allowed(statements, 's3:GetObjectVersion', data + '/' + path)
         assert not allowed(statements, 's3:DeleteObjectVersion', data + '/' + path)
     assert not allowed(statements, 's3:ListBucketVersions', data)
     queue = resources['aws_sqs_queue.terminations']
@@ -269,8 +272,8 @@ def main(path):
         elif run == 'fixed_state_unchanged':
             actual = {r['address'].replace('[0]', ''): r['change']['after'] for r in plan['resource_changes'] if r['mode'] == 'managed'}
             expected = json.loads((Path(__file__).parent / 'testdata/region-group-plan/fixed-resource-contract.json').read_text())
-            assert actual == expected, 'fixed resource attributes changed from Task 2 base'
-            print('fixed_state_unchanged: every managed resource attribute matches the original plan')
+            assert actual == expected, 'fixed resource attributes changed from the saved plan'
+            print('fixed_state_unchanged: every managed resource attribute matches the saved plan')
             seen.add(run)
         elif run == 'real_dev_user_data':
             resources = {r['address']: r['values'] for r in plan['planned_values']['root_module']['resources']}
