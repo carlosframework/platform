@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/mattn/go-isatty"
@@ -859,6 +860,11 @@ type listedVar struct {
 	Kind   string  `json:"kind"`
 	Value  *string `json:"value,omitempty"`
 	Digest string  `json:"digest"`
+	// MissingRegions is the regions with a secrets key of their own that
+	// this secret is not sealed for, though the app names them (region
+	// secrets key spec §6). API mode only: a direct read has no console
+	// to say which regions those are.
+	MissingRegions []string `json:"missing_regions,omitempty"`
 }
 
 // loadListing fetches one bundle's vars of one kind, through the console
@@ -888,7 +894,11 @@ func loadListing(app, environment string, acctRaw, acctIDRaw *string, acctOf fun
 		l = bundleListing{App: app2, Version: cfg.Version, ExecDelivery: cfg.ExecDelivery}
 		for _, v := range cfg.Vars {
 			if kind == "" || v.Kind == kind {
-				l.Vars = append(l.Vars, listedVarOf(v.Key, v.Kind, v.Value, v.Digest))
+				lv := listedVarOf(v.Key, v.Kind, v.Value, v.Digest)
+				if v.MissingRegions != "" {
+					lv.MissingRegions = strings.Split(v.MissingRegions, ",")
+				}
+				l.Vars = append(l.Vars, lv)
 			}
 		}
 	} else {
@@ -1290,8 +1300,17 @@ func secretsPubKey() *ecdh.PublicKey {
 // bundle (team-scoped credentials §5): a team credential reaches only the
 // environments its scope owns, and the default-bundle GET answers it 404;
 // an owned environment's GET carries secrets_pubkey like any other.
-func secretsPubKeyAPI(sess *apiSession, account apiAcct, app, environment string) (*ecdh.PublicKey, string, string) {
+//
+// Last, it returns the region keys the console says a secret for this app
+// is sealed to as well (region secrets key spec §5), whichever key the
+// first envelope goes to: the terminal's override replaces the deployment
+// key only.
+func secretsPubKeyAPI(sess *apiSession, account apiAcct, app, environment string) (*ecdh.PublicKey, string, string, []sealRegionKey) {
 	cfg, err := sess.configGet(context.Background(), account, app, environment)
+	var regions []sealRegionKey
+	if err == nil {
+		regions, err = regionKeysFromConfig(cfg)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1300,13 +1319,91 @@ func secretsPubKeyAPI(sess *apiSession, account apiAcct, app, environment string
 		if err != nil {
 			log.Fatal(err)
 		}
-		return k, cfg.SecretsAccount, appconfig.KeyFingerprint(k)
+		return k, cfg.SecretsAccount, appconfig.KeyFingerprint(k), regions
 	}
 	k, err := secretsKeyFromConfig(cfg, app)
 	if err != nil {
 		log.Fatal(err)
 	}
-	return k, cfg.SecretsAccount, appconfig.KeyFingerprint(k)
+	return k, cfg.SecretsAccount, appconfig.KeyFingerprint(k), regions
+}
+
+// sealRegionKey is one region key `secrets set` seals a further envelope
+// to: the region's code, its key, and the fingerprint this CLI computed
+// from that key (never one the console sent).
+type sealRegionKey struct {
+	region string
+	pub    *ecdh.PublicKey
+	fp     string
+}
+
+// regionKeysFromConfig parses a config GET's secrets_region_keys. A key
+// that does not parse is an error: sealing a secret short of a region the
+// app runs in would be refused by the console anyway, and by that region's
+// box if it were not. A console that binds no account (one from before
+// bound envelopes) serves none; if it did, they are an error too, because
+// an unbound copy would open under any app's config on that region's boxes.
+func regionKeysFromConfig(cfg apiConfig) ([]sealRegionKey, error) {
+	if len(cfg.SecretsRegionKeys) == 0 {
+		return nil, nil
+	}
+	if cfg.SecretsAccount == "" {
+		return nil, errors.New("the console names region secrets keys but no account to bind them to, so nothing was sealed. upgrade the console")
+	}
+	out := make([]sealRegionKey, 0, len(cfg.SecretsRegionKeys))
+	for _, rk := range cfg.SecretsRegionKeys {
+		pub, err := appconfig.ParsePublicKey(rk.PubKey, "console secrets key for region "+rk.Region)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sealRegionKey{region: rk.Region, pub: pub, fp: appconfig.KeyFingerprint(pub)})
+	}
+	return out, nil
+}
+
+// sealVarAPI seals one value for API-mode `secrets set`: the first envelope
+// to pub (sealSecretAPI), and one more bound envelope for each region key,
+// filed under that key's fingerprint (appconfig.Var.SealedAlso). A region
+// key equal to pub gets no second envelope.
+func sealVarAPI(pub *ecdh.PublicKey, account, app, sealedTo string, regions []sealRegionKey, v []byte) (appconfig.Var, error) {
+	env, err := sealSecretAPI(pub, account, app, v)
+	if err != nil {
+		return appconfig.Var{}, err
+	}
+	out := appconfig.Var{Kind: "secret", Envelope: env, SealedTo: sealedTo}
+	for _, rk := range regions {
+		if rk.fp == sealedTo {
+			continue
+		}
+		c, err := sealSecretAPI(rk.pub, account, app, v)
+		if err != nil {
+			return appconfig.Var{}, err
+		}
+		if out.SealedAlso == nil {
+			out.SealedAlso = map[string]string{}
+		}
+		out.SealedAlso[rk.fp] = c
+	}
+	return out, nil
+}
+
+// alsoSealedLine is the line `secrets set` adds when the secrets were
+// sealed for regions with a key of their own, "" when there were none.
+// Copy: region secrets key spec §9, not yet through copy review.
+func alsoSealedLine(regions []sealRegionKey) string {
+	if len(regions) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(regions))
+	for _, rk := range regions {
+		names = append(names, rk.region)
+	}
+	sort.Strings(names)
+	word := "region"
+	if len(names) > 1 {
+		word = "regions"
+	}
+	return fmt.Sprintf("also sealed for %s %s, which %s its own secrets key", word, strings.Join(names, ", "), map[bool]string{true: "each have", false: "has"}[len(names) > 1])
 }
 
 // secretsKeyFromConfig is the console's served key out of a config GET, or
@@ -1401,14 +1498,14 @@ func runSecretsSet(args []string) {
 		// only symptom is a render failure in the hourly adopt log.
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		pub, sealAcct, sealedTo := secretsPubKeyAPI(sess, acct, app2, *environment)
+		pub, sealAcct, sealedTo, regions := secretsPubKeyAPI(sess, acct, app2, *environment)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
-			env, err := sealSecretAPI(pub, sealAcct, app2, []byte(v))
+			sv, err := sealVarAPI(pub, sealAcct, app2, sealedTo, regions, []byte(v))
 			if err != nil {
 				log.Fatalf("seal %s: %v", k, err)
 			}
-			set[k] = appconfig.Var{Kind: "secret", Envelope: env, SealedTo: sealedTo}
+			set[k] = sv
 		}
 		res, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Set: set, IfVersion: *ifVersion})
@@ -1416,6 +1513,9 @@ func runSecretsSet(args []string) {
 			fatalConfigWrite(err)
 		}
 		fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), app2, bundleLabel(*environment))
+		if line := alsoSealedLine(regions); line != "" {
+			fmt.Println(line)
+		}
 		printReceipt(os.Stdout, res.Receipt)
 		printRestartNotice(os.Stdout, app2, restartFromAPI(res.Restart))
 		return
@@ -1433,7 +1533,13 @@ func runSecretsSet(args []string) {
 	// Direct mode cannot ask a console which key the app needs, so it
 	// refuses wherever its key could be a fleet's (spec §5.3, I1) before
 	// anything is sealed.
-	if err := directSealRefusal(context.Background(), store, acct, pub); err != nil {
+	// Nor can it seal for a region with a key of its own
+	// (directRegionRefusal).
+	err = directSealRefusal(context.Background(), store, acct, pub)
+	if err == nil {
+		err = directRegionRefusal(context.Background(), store, acct, *app)
+	}
+	if err != nil {
 		log.Fatal(strings.ReplaceAll(err.Error(), "<app>", *app))
 	}
 	// Bound, as every seal is: the config store refuses a new v1 envelope.
@@ -1513,6 +1619,50 @@ func directSealRefusal(ctx context.Context, st release.Store, acct string, pub *
 	}
 	return nil
 }
+
+// directRegionRefusal is direct-bucket `secrets set`'s check that app's
+// secrets need no further envelope (region secrets key spec §5). A direct
+// write seals to the one key in the terminal, and only a console holds the
+// regions' public keys. So it refuses when the console's record names a
+// region with a secrets key of its own and app's instances manifest names
+// that region: the secret would be stored short, and that region's box
+// would refuse every instance of the app. A record or manifest that cannot
+// be read refuses too; an absent one names nothing.
+func directRegionRefusal(ctx context.Context, st release.Store, acct, app string) error {
+	body, _, err := st.Get(ctx, moves.ConsoleKey)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New(directRefuseNoRegionCheck)
+	}
+	var rec moves.ConsoleRecord
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return errors.New(directRefuseNoRegionCheck)
+	}
+	if len(rec.RegionSecretsKeyFPs) == 0 {
+		return nil
+	}
+	m, err := provision.GetManifest(ctx, st, acct, app)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New(directRefuseNoRegionCheck)
+	}
+	for _, code := range m.Regions {
+		if _, ok := rec.RegionSecretsKeyFPs[code]; ok {
+			return fmt.Errorf(directRefuseRegionKey, app, code)
+		}
+	}
+	return nil
+}
+
+// Region secrets key spec §9; not yet through copy review.
+const (
+	directRefuseRegionKey     = "%s can run in region %s, which has its own secrets key, and a direct write cannot seal for it. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR in your terminal and run carlos secrets set through a signed-in console"
+	directRefuseNoRegionCheck = "cannot check this bucket for region secrets keys, so nothing was set. check your access to the bucket and run the command again"
+)
 
 // directDeploymentFP reads the deployment key's fingerprint from the record
 // the console publishes at each start. An absent record, or one naming no
@@ -1603,6 +1753,7 @@ func runSecretsUnset(args []string) {
 // secret's digest is over its envelope, so it says only "changed since".
 func printSecretsList(w io.Writer, l bundleListing, digests bool) {
 	fmt.Fprintf(w, "%s\n", colorFor(w).head(listHeader(l)))
+	defer printMissingRegions(w, l)
 	if !digests {
 		for _, v := range l.Vars {
 			fmt.Fprintln(w, v.Key)
@@ -1615,6 +1766,30 @@ func printSecretsList(w io.Writer, l bundleListing, digests bool) {
 		fmt.Fprintf(t, "%s\t%s\n", v.Key, v.Digest)
 	}
 	t.Flush()
+}
+
+// printMissingRegions adds, under a secrets listing, one line per region
+// with a secrets key of its own that some listed secret is not sealed for:
+// the region, the secrets, and the fix. Nothing when every secret is sealed
+// for every such region the app names, which is every listing on a
+// deployment without region keys. Copy: region secrets key spec §9, not yet
+// through copy review.
+func printMissingRegions(w io.Writer, l bundleListing) {
+	by := map[string][]string{}
+	for _, v := range l.Vars {
+		for _, r := range v.MissingRegions {
+			by[r] = append(by[r], v.Key)
+		}
+	}
+	regions := make([]string, 0, len(by))
+	for r := range by {
+		regions = append(regions, r)
+	}
+	sort.Strings(regions)
+	for _, r := range regions {
+		fmt.Fprintf(w, "%s not sealed for region %s: %s. set them again with carlos secrets set\n",
+			colorFor(w).warn("!"), r, strings.Join(by[r], ", "))
+	}
 }
 
 func runSecretsList(args []string) {
@@ -1679,17 +1854,39 @@ func secretsKeyFingerprint(path string) (string, error) {
 func runSecretsFingerprint(args []string) {
 	fs := flag.NewFlagSet("secrets fingerprint", flag.ExitOnError)
 	file := fs.String("file", hostEnvPath, "the host.env-style file holding CARLOS_SECRETS_KEY")
-	fs.Usage = flagUsage(fs, "usage: carlos secrets fingerprint [--file <path>]")
+	pubkey := fs.String("pubkey", "", "print the fingerprint of this public key (a CARLOS_SECRETS_PUBKEY value) and read no file")
+	fs.Usage = flagUsage(fs, "usage: carlos secrets fingerprint [--file <path> | --pubkey <public key>]")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
-		log.Fatal("usage: carlos secrets fingerprint [--file <path>]")
+		log.Fatal("usage: carlos secrets fingerprint [--file <path> | --pubkey <public key>]")
 	}
-	fp, err := secretsKeyFingerprint(*file)
+	// --pubkey: the same fingerprint, from the public half. It is how an
+	// operator checks a box against the key the console holds for its
+	// region (CONSOLE_REGION_SECRETS_PUBKEYS): run this with that value,
+	// and carlos secrets fingerprint on the box, and compare.
+	out, err := secretsFingerprintOutput(*file, *pubkey)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Fprintf(stdout, "the secrets key in %s has fingerprint %s\n", *file, fp)
-	fmt.Fprintln(stdout, "carlos fleets ls shows the first 12 characters after sha256:")
+	fmt.Fprint(stdout, out)
+}
+
+// secretsFingerprintOutput is what `carlos secrets fingerprint` prints: for
+// a public key when pubkey is given, else for the private key in file.
+func secretsFingerprintOutput(file, pubkey string) (string, error) {
+	if pubkey != "" {
+		fp, err := appconfig.PublicFingerprint(pubkey)
+		if err != nil {
+			return "", errors.New("that is not a valid secrets public key. it is the CARLOS_SECRETS_PUBKEY line carlos secrets genkey prints")
+		}
+		return fmt.Sprintf("that public key has fingerprint %s\n", fp), nil
+	}
+	fp, err := secretsKeyFingerprint(file)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("the secrets key in %s has fingerprint %s\n", file, fp) +
+		fmt.Sprintln("carlos fleets ls shows the first 12 characters after sha256:"), nil
 }
 
 // runEnvAdopt is `carlos env adopt` (team-scoped credentials §5): an

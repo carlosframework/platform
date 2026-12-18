@@ -7,7 +7,12 @@ package console
 // only on platform boxes (the deployment key) or on boxes of a fleet A owns.
 // So this function returns exactly one of two keys: the key of the fleet the
 // app is placed on, after checking that fleet belongs to A, or the
-// deployment key for an app placed nowhere. Every other case is a refusal,
+// deployment key for an app placed nowhere. With the deployment key come the
+// keys of the regions that have one of their own and that the app's
+// instances manifest names (appSealRegions; region secrets key spec, R1):
+// each secret gets one more envelope per such region, so that region's
+// boxes, which do not hold the deployment key, can read this app and no
+// app that does not name them. Every other case is a refusal,
 // never a fallback: a keyless fleet, a fleet of another account, an app or
 // account it cannot find. The deployment key is never the answer for a
 // fleet-placed app, because that app's boxes do not hold it and the
@@ -92,6 +97,19 @@ type sealChoice struct {
 	pub   *ecdh.PublicKey
 	bound bool
 	fleet string
+	// regions is the region keys every secret is sealed to as well, one
+	// further envelope each (appSealRegions; region secrets key spec, R1).
+	// Always empty for an app on a fleet: its boxes are the fleet's.
+	regions []regionSecretsKey
+}
+
+// also is the public keys of c.regions, in order: NewSealer's further keys.
+func (c sealChoice) also() []*ecdh.PublicKey {
+	out := make([]*ecdh.PublicKey, 0, len(c.regions))
+	for _, k := range c.regions {
+		out = append(out, k.Pub)
+	}
+	return out
 }
 
 // sealKeyFor returns the sealer for every seal of acctSqid/app's config.
@@ -101,7 +119,7 @@ func (s *Server) sealKeyFor(ctx context.Context, acctSqid, app string) (appconfi
 	if err != nil {
 		return appconfig.Sealer{}, err
 	}
-	return appconfig.NewSealer(c.pub, appconfig.Binding{Account: c.sqid, App: app}, c.bound), nil
+	return appconfig.NewSealer(c.pub, appconfig.Binding{Account: c.sqid, App: app}, c.bound, c.also()...), nil
 }
 
 // chooseSealKey is sealKeyFor without the sealer: the config PUT, which
@@ -132,7 +150,14 @@ func (s *Server) chooseSealKey(ctx context.Context, acctSqid, app string) (sealC
 		if err != nil {
 			return sealChoice{}, err
 		}
-		return sealChoice{sqid: acct.Sqid, pub: pub, bound: true}, nil
+		// The deployment key first, as ever, and a further envelope for
+		// each region with a key of its own that the app's instances
+		// manifest names. A manifest that cannot be read refuses the seal.
+		regions, err := s.appSealRegions(ctx, acct.Sqid, app)
+		if err != nil {
+			return sealChoice{}, err
+		}
+		return sealChoice{sqid: acct.Sqid, pub: pub, bound: true, regions: regions}, nil
 	}
 	if row.SecretsPub == "" {
 		return sealChoice{}, errFleetNoSecretsKey{Fleet: name}

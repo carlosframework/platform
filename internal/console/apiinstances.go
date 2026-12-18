@@ -27,6 +27,7 @@
 package console
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2519,8 +2520,11 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// Binding into an OWNED environment (team-scoped credentials §3): a
 	// person's explicit scope, and the floor barrier for everyone. After
 	// the private-storage policy has stamped the final environment, so a
-	// derived name that lands on an owned one meets the same rule.
-	if ref := s.environmentBindingRefusal(ctx, reg, tv, acct, app, rec.Environment, strings.TrimSpace(req.Scope), placed, region, host, ""); ref != nil {
+	// derived name that lands on an owned one meets the same rule. Behind
+	// it, on the same final environment and before anything is provisioned,
+	// a region with a secrets key of its own (region secrets key spec §6,
+	// regionKeyCreateRefusal); the binding's refusal comes first.
+	if ref := cmp.Or(s.environmentBindingRefusal(ctx, reg, tv, acct, app, rec.Environment, strings.TrimSpace(req.Scope), placed, region, host, ""), s.regionKeyCreateRefusal(ctx, acct, app, placed, rec.Environment, region, rec.Replicas)); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
@@ -3355,7 +3359,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 				if placed != "" {
 					region = placed
 				}
-				if ref := s.environmentBindingRefusal(ctx, reg, tv, acct, app, rec.Environment, strings.TrimSpace(req.Scope), placed, region, host, s.hostingBoxOf(ctx, host)); ref != nil {
+				// And the region's own secrets key, as at create
+				// (regionKeyCreateRefusal), behind the binding's refusal.
+				if ref := cmp.Or(s.environmentBindingRefusal(ctx, reg, tv, acct, app, rec.Environment, strings.TrimSpace(req.Scope), placed, region, host, s.hostingBoxOf(ctx, host)), s.regionKeyCreateRefusal(ctx, acct, app, placed, rec.Environment, stored.Region, stored.Replicas)); ref != nil {
 					jsonError(w, ref.Status, ref.Msg)
 					return
 				}

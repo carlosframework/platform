@@ -87,7 +87,7 @@ func TestStoreAcceptsV1OnlyWhereItAlreadySits(t *testing.T) {
 				t.Fatalf("err = %v, want UnboundEnvelopeError for %s", err, c.refused)
 			}
 			after, _ := Get(ctx, s, "aaa", "shop")
-			if len(after.Vars) != len(before.Vars) || after.Vars["STRIPE_KEY"] != before.Vars["STRIPE_KEY"] {
+			if len(after.Vars) != len(before.Vars) || !after.Vars["STRIPE_KEY"].Equal(before.Vars["STRIPE_KEY"]) {
 				t.Fatalf("a refused write changed the default bundle: %+v", after.Vars)
 			}
 		})

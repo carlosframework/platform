@@ -751,6 +751,7 @@ blocks deletion. Turn the safety delay off on the <a href="{{.Nav}}/apps/{{.AppN
   <noscript><p class="small">{{$c.NeedsScript}}</p></noscript>
   {{- else if eq $s.EnvSealOff "keyless"}}<p class="small">{{$c.KeylessLine $s.EnvSealFleet}}</p>
   {{- else if eq $s.EnvSealOff "no-key"}}<p class="small">{{$c.NoKey}}</p>
+  {{- else if eq $s.EnvSealOff "region-keys"}}<p class="small">{{$c.RegionKeys}}</p>
   {{- else}}<p class="small">{{$c.SealOff}}</p>{{end}}{{end}}
   {{if and .HasStore (not .UsedBy)}}<p class="small">{{$c.StoreUnreadLine .StoreBucket}} <a href="{{$.Nav}}/apps/{{$.Detail.App}}/settings/storage">{{$c.StoreLink}}</a></p>{{end}}
 {{end}}

@@ -52,7 +52,7 @@ func RenderEnv(m *Manifest, keys Keys, bind Binding) ([]byte, error) {
 			if keys.None() {
 				return nil, fmt.Errorf("var %s: secret entry but no decryption key was supplied", k)
 			}
-			plain, err := OpenKeys(keys, bind, v.Envelope, v.SealedTo)
+			plain, err := OpenVar(keys, bind, v)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt %s: %w", k, err)
 			}

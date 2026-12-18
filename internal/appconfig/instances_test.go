@@ -302,7 +302,7 @@ func TestLoadMergedHostWithNoOverlayIsExactlyLoadMerged(t *testing.T) {
 	if err != nil || etag != "" {
 		t.Fatalf("LoadMergedHost = %q %v", etag, err)
 	}
-	if got.ExecDelivery != want.ExecDelivery || got.Vars["K"] != want.Vars["K"] || len(got.Vars) != len(want.Vars) {
+	if got.ExecDelivery != want.ExecDelivery || !got.Vars["K"].Equal(want.Vars["K"]) || len(got.Vars) != len(want.Vars) {
 		t.Fatalf("LoadMergedHost diverged from LoadMerged with no overlay: %+v vs %+v", got, want)
 	}
 }

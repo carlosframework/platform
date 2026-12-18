@@ -703,6 +703,15 @@ type Config struct {
 	// or without it. Optional: "" omits the field from the API response
 	// and the CLI falls back to requiring the env var.
 	SecretsPub string
+	// RegionSecretsPub is the public half of each region's own secrets
+	// key, by region code (CONSOLE_REGION_SECRETS_PUBKEYS, read by
+	// ParseRegionSecretsKeys; region secrets key spec). A region listed
+	// here is served only by boxes holding that key, and an app's secrets
+	// are sealed to it as well when the app's instances manifest names the
+	// region. Empty: every region's boxes hold the deployment key, as
+	// before. NewServer refuses a list that names the home region, repeats
+	// a key, or comes without SecretsPub (checkRegionSecretsKeys).
+	RegionSecretsPub map[string]string
 	// AppsDomain is the deployment's platform apps domain
 	// (PLATFORM_APPS_DOMAIN, the same variable the edge and the host
 	// agent read; flagship: "oncarlos.com"). The CLI's instances-manifest
@@ -1051,6 +1060,10 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	// regionKeys is cfg.RegionSecretsPub, parsed and checked once at
+	// construction (checkRegionSecretsKeys): region code -> its key. Never
+	// written afterwards.
+	regionKeys    map[string]regionSecretsKey
 	platformSeams              // platform accounts' lifecycle lock and test seams (platform_seams.go)
 	signin        *signinState // the sign-in gate's console state (signin_store.go)
 	// mailCallerGaps holds caller-class sends not yet recorded (apisubmission.go).
@@ -2229,6 +2242,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		s.geoip = newGeoipPublisher(cfg.Releases, cfg.GeoipStagingDir)
 	}
 	s.managedExtra, s.managedHold = managedExtraFor(s), newManagedHoldSender(s)
+	if s.regionKeys, err = checkRegionSecretsKeys(cfg); err != nil {
+		return nil, err
+	}
+	if err = s.checkRegionKeysAtStart(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -2248,7 +2267,8 @@ func (s *Server) PublishMovesConsole(ctx context.Context) error {
 		return nil
 	}
 	fp, _ := appconfig.PublicFingerprint(s.cfg.SecretsPub)
-	body, err := json.Marshal(moves.ConsoleRecord{V: 1, Protocol: moves.ProtocolVersion, SecretsKeyFP: fp, At: time.Now().UTC()})
+	body, err := json.Marshal(moves.ConsoleRecord{V: 1, Protocol: moves.ProtocolVersion, SecretsKeyFP: fp,
+		RegionSecretsKeyFPs: s.regionSecretsFPs(), At: time.Now().UTC()})
 	if err == nil {
 		err = moves.PutReplace(ctx, s.cfg.Releases, moves.ConsoleKey, body)
 	}

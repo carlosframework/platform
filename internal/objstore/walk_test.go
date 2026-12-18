@@ -347,7 +347,7 @@ func TestGrantIdempotentWhenHealthy(t *testing.T) {
 		t.Fatalf("var set changed: %v then %v", before, after)
 	}
 	for k, v := range before {
-		if after[k] != v {
+		if !after[k].Equal(v) {
 			t.Fatalf("var %s rewritten: %+v then %+v", k, v, after[k])
 		}
 	}
@@ -805,7 +805,7 @@ func TestRotateFinishDeletesPrev(t *testing.T) {
 		t.Fatalf("finish rewrote the var set: %v then %v", before, after)
 	}
 	for k, v := range before {
-		if after[k] != v {
+		if !after[k].Equal(v) {
 			t.Fatalf("finish rewrote %s: %+v then %+v", k, v, after[k])
 		}
 	}

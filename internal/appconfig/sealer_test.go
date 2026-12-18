@@ -50,7 +50,7 @@ func TestSealerRefusesAnotherBinding(t *testing.T) {
 	if !errors.Is(err, ErrSealerBinding) {
 		t.Fatalf("err = %v, want ErrSealerBinding", err)
 	}
-	if v != (Var{}) {
+	if !v.Equal(Var{}) {
 		t.Fatalf("refused seal returned %+v", v)
 	}
 }

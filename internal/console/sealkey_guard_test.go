@@ -89,6 +89,9 @@ var sgSealerMethods = []string{
 	"(" + sgAppconfig + ".Sealer).Bound",
 	"(" + sgAppconfig + ".Sealer).PublicKeyB64",
 	"(" + sgAppconfig + ".Sealer).Seal",
+	// Region secrets key spec §4: the fingerprints of the sealer's further
+	// keys. It reads them and returns strings; it sets nothing.
+	"(" + sgAppconfig + ".Sealer).Also",
 }
 
 // sgTargets is every guarded function, by types.Func.FullName.

@@ -82,6 +82,13 @@ func (s *Server) envSection(ctx context.Context, sv *SettingsView, acct *Account
 	sealer, err := s.sealKeyFor(ctx, acct.Sqid, app)
 	var keyless errFleetNoSecretsKey
 	switch {
+	case err == nil && len(sealer.Also()) > 0:
+		// The app's secrets are also sealed to a region's own key (region
+		// secrets key spec §5), and the page's script seals to one key.
+		// So the page offers no secret editing for this app and says to
+		// use the CLI, which seals every copy. A write that reached the
+		// door without them is refused there (configCheckSealedAlso).
+		sv.EnvSealOff = "region-keys"
 	case err == nil:
 		v := &envSealView{Pub: sealer.PublicKeyB64(), Version: "1", SealedTo: sealer.Fingerprint()}
 		// handleAPIConfigGet's rule: secrets_account present means v2.

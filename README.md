@@ -850,6 +850,8 @@ Register it with `carlos fleets secrets-key home <pubkey>`, or pass `--file` wit
 
 `carlos secrets fingerprint` prints the fingerprint of the `CARLOS_SECRETS_KEY` in `/etc/carlos/host.env`, or in the file you name with `--file`. It runs on your machine, calls no console and never prints the key.
 
+A region can have a secrets key of its own (`CONSOLE_REGION_SECRETS_PUBKEYS` on the console, which must stay unset for now: see its entry under the console's settings below). When an app's list of regions names such a region, `carlos secrets set` seals each secret for that region's key as well as the deployment's, and says so. `carlos secrets fingerprint --pubkey <public key>` prints the fingerprint of a public key, so you can compare the key the console holds for a region with the one on its box.
+
 Hosts converge during the hourly root `carlos adopt` pass: with
 `CARLOS_SECRETS_KEY` set, each pass materializes the manifest into
 `/etc/carlos/apps/<route.Host>.env` (the file `carlos-app@.service`
@@ -972,6 +974,21 @@ publish an inflated instance count.
   `carlos system geoip publish` instead (docs/site/cli.md, "Platform GeoIP").
   Uploads are staged in `geoip-staging/` next to `CONSOLE_DB`, which the
   console clears at startup.
+- `CONSOLE_REGION_SECRETS_PUBKEYS`: **do not set this yet, in any
+  environment.** It is blocked until the console keeps a history of which
+  keys each region was given and enforces it at start and when a fleet
+  registers a key. Without that history, a key moved from one region to
+  another gives the second region's boxes the first region's secrets, and
+  nothing notices. The spec's "Before region keys are turned on" has the
+  conditions. Once they hold: a secrets key of its own for a region
+  other than the home, as `uk=<public key>,de=<public key>`. Make each pair
+  with `carlos secrets genkey` and put the private half in that region's
+  boxes' `host.env` as `CARLOS_SECRETS_KEY`. Those boxes can then open only
+  the secrets of apps whose list of regions names their region. It needs
+  `CARLOS_SECRETS_PUBKEY`, and the console refuses to start if a region is
+  given the deployment's key or another region's. Unset by default: every
+  box holds the deployment's key. The order to switch a region over is in
+  `docs/superpowers/specs/2026-12-17-region-secrets-key-design.md`, section 11.
 - `CARLOS_SIDECAR_ACCOUNTS`: comma-separated account sqids (not names) that
   may still enable and create native sidecars. Set, every other account gets
   403 `sidecars-paused` from `carlos sidecars enable` and `carlos sidecars

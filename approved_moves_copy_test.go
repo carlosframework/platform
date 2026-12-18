@@ -92,6 +92,7 @@ var movesCopyIDs = []string{
 	"MV-N500",
 	"MV-N501", "MV-N502",
 	"MV-N510", "MV-N511", "MV-N512", "MV-N513",
+	"MV-N530", // Per-region secrets keys (#202 R2).
 	// The offline operator move (plans/2026-10-20-offline-operator-move.md).
 	"MV-O1", "MV-O2", "MV-O3", "MV-O4", "MV-O5", "MV-O6", "MV-O7", "MV-O8", "MV-O9", "MV-O10",
 	"MV-O20", "MV-O21", "MV-O22", "MV-O23", "MV-O24", "MV-O25", "MV-O26", "MV-O27", "MV-O28", "MV-O29", "MV-O30", "MV-O31",

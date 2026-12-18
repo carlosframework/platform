@@ -906,7 +906,7 @@ func TestInvalidKeyStateIsNeverSpread(t *testing.T) {
 			if got := provision.EncodeImageKeys(assetRecord(t, fx, imgHosts[0]).ImageKeys); got != heldKeys {
 				t.Fatalf("an invalid state changed the record to %q", got)
 			}
-			if v, _ := imgConfigVar(t, fx); v != heldVar {
+			if v, _ := imgConfigVar(t, fx); !v.Equal(heldVar) {
 				t.Fatalf("an invalid state changed the config to %+v", v)
 			}
 			if status, r, out := imgDo(t, fx, token, http.MethodDelete, "key"); status != http.StatusOK || !r.Complete {

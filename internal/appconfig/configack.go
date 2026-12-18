@@ -379,7 +379,7 @@ func relaySuffixesFromRelayVar(m *Manifest, keys Keys, b Binding) (map[string]st
 		if keys.None() {
 			return nil, fmt.Errorf("var %s: secret entry but no decryption key was supplied", carlosRelayVar)
 		}
-		plain, err := OpenKeys(keys, b, v.Envelope, v.SealedTo)
+		plain, err := OpenVar(keys, b, v)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt %s: %w", carlosRelayVar, err)
 		}
@@ -428,7 +428,7 @@ func inferenceIdentityFromVar(m *Manifest, keys Keys, b Binding) (string, error)
 		if keys.None() {
 			return "", fmt.Errorf("var %s: secret entry but no decryption key was supplied", carlosInferenceVar)
 		}
-		plain, err := OpenKeys(keys, b, v.Envelope, v.SealedTo)
+		plain, err := OpenVar(keys, b, v)
 		if err != nil {
 			return "", fmt.Errorf("decrypt %s: %w", carlosInferenceVar, err)
 		}

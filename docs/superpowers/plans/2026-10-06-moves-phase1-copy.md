@@ -840,3 +840,12 @@ The move doors' refusals from the shared data-transfer rule (`internal/console/m
 | MV-O210 | internal/console/moveleftovers.go | <host> can't move to <to>: the hostname history, or the boxes or data bucket in <to>, could not be read. Try again. | approved |
 | MV-O211 | internal/console/moveleftovers.go | <host> was staged for <to> before this console checked <to> for data left under it. Abort the move and stage it again. | approved |
 | MV-O212 | internal/console/moveleftovers.go | <host> can't move to <to>. The hostname was released for import in the home region only. | pending |
+
+## Per-region secrets keys (#202 R2)
+
+The legacy, Phase 1 and offline move doors share this refusal. It awaits
+Paul's copy review in §9 of `docs/superpowers/specs/2026-12-17-region-secrets-key-design.md`.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N530 | internal/console/regionsecrets.go | region <r> has its own secrets key, and an instance cannot be moved into or out of such a region yet. create the instance there instead | pending |

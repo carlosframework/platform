@@ -489,6 +489,10 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 		writeRefusal(w, ref)
 		return
 	}
+	if msg := s.regionKeyMoveRefusal(rec.Region, to); msg != "" {
+		jsonError(w, http.StatusConflict, msg)
+		return
+	}
 	// The armed gate is MANDATORY for moves — unlike create there is no
 	// dormant path, because a move needs a live target box to restore on;
 	// a deployment with no armed placements cannot be a move target at all.
@@ -755,6 +759,13 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	}
 	if !caps[to].Reachable || !caps[to].Staging {
 		jsonError(w, http.StatusBadRequest, "region "+toName+" cannot take a move in this deployment. it publishes no staging bucket. Regions that can: "+s.stagingNames(caps))
+		return
+	}
+	// A region with a secrets key of its own neither gives nor takes a
+	// move yet (region secrets key spec §7): refused before any box is
+	// chosen or anything is staged.
+	if msg := s.regionKeyMoveRefusal(rec.Region, to); msg != "" {
+		jsonError(w, http.StatusConflict, msg)
 		return
 	}
 	from := s.homeRegionOut(rec.Region)

@@ -288,13 +288,20 @@ func (b *builder) holder(claim string) string {
 // cleared at once and nothing derived from it is kept.
 func (b *builder) verify(ref VarRef, ver appconfig.EnvelopeVersion, v appconfig.Var) {
 	vr, keys := b.r.Verified, b.src.Keys
+	// A var with a copy sealed for the P-256 key held here (Var.SealedAlso,
+	// a region's key) is verified by that copy, as a box holding the key
+	// would read it: always CSB2, and claimed for the held key.
+	claim := v.SealedTo
+	if env, c := v.EnvelopeFor(keys); env != v.Envelope {
+		ver, claim = appconfig.EnvelopeVersionOf(env), c
+	}
 	switch ver {
 	case appconfig.EnvelopeV1, appconfig.EnvelopeCSB2:
 		if keys.P256() == nil {
 			vr.NoKey++
 			return
 		}
-		if v.SealedTo != "" && v.SealedTo != b.heldP256 {
+		if claim != "" && claim != b.heldP256 {
 			vr.Mismatched = append(vr.Mismatched, ref)
 			return
 		}
@@ -306,7 +313,7 @@ func (b *builder) verify(ref VarRef, ver appconfig.EnvelopeVersion, v appconfig.
 	default:
 		return
 	}
-	plain, err := appconfig.OpenKeys(keys, appconfig.Binding{Account: ref.Account, App: ref.App}, v.Envelope, v.SealedTo)
+	plain, err := appconfig.OpenVar(keys, appconfig.Binding{Account: ref.Account, App: ref.App}, v)
 	clear(plain)
 	var mismatch *appconfig.RecipientMismatchError
 	switch {

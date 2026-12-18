@@ -357,6 +357,7 @@ const (
 	whyAppMailFilter  = "a recipient filter over one app's own mail events, after that app's authorisation; grants nothing"
 	whyOperatorSearch = "the operator-only people search (LIKE is the search, not a match); grants nothing"
 	whySortOrder      = "the display order of a list of the viewer's own accounts; compares nothing and grants nothing"
+	whyOwnerField     = "matches JSON member names as encoding/json does to reject duplicate fleet history fields without comparing identity values"
 	whyJSONField      = "a JSON field name in an untrusted fleet chunk, matched regardless of case as encoding/json matches it, so the strict reader counts what the decoder will build (#1716); not an identity"
 )
 
@@ -498,6 +499,7 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/planlapse_inventory.go: lapseHosts: strings.ToLower(out[i])":                                                                           {1, whyHost},
 	"internal/console/policysize.go: policySizeChecks: strings.ToLower(req.Size.Host)":                                                                       {1, whyHost},
 	"internal/console/fleetsizeoverlap.go: policyClearedOverrideChecks: strings.ToLower(req.Size.Host)":                                                      {1, whyHost},
+	"internal/console/regionsecrets.go: checkOwnerFields: strings.EqualFold(prev, name)":                                                                     {1, whyOwnerField},
 	"internal/console/relayops.go: (*Server).relayDomain: strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))":                                              {1, whyHost},
 	"internal/console/relayops.go: (*Server).relayDomain: strings.ToLower(strings.TrimSpace(s.cfg.PlatformDomain))":                                          {1, whyHost},
 	"internal/console/relayops.go: (*Server).relayRegions: strings.ToLower(strings.TrimSpace(r))":                                                            {1, whyConfig},

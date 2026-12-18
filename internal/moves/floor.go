@@ -27,10 +27,15 @@ const ConsoleKey = "control/moves-console.json"
 
 // ConsoleRecord is the body at ConsoleKey.
 type ConsoleRecord struct {
-	V            int       `json:"v"`
-	Protocol     int       `json:"protocol"`
-	SecretsKeyFP string    `json:"secrets_key_fp,omitempty"`
-	At           time.Time `json:"at"`
+	V            int    `json:"v"`
+	Protocol     int    `json:"protocol"`
+	SecretsKeyFP string `json:"secrets_key_fp,omitempty"`
+	// RegionSecretsKeyFPs is the fingerprint of each region's own secrets
+	// key, by region code (region secrets key spec): absent when no region
+	// has one. Direct-mode `carlos secrets set` reads it to refuse an app
+	// whose secrets need a copy sealed for one of them.
+	RegionSecretsKeyFPs map[string]string `json:"region_secrets_key_fps,omitempty"`
+	At                  time.Time         `json:"at"`
 }
 
 // The box's local copy of the floor and its verdict on carlos.prev (spec

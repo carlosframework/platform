@@ -505,7 +505,7 @@ func TestForkStaysInItsOwnAccountAndApp(t *testing.T) {
 		t.Errorf("forked names = %s, want the source's %s", got, want)
 	}
 	for k, v := range src.Vars {
-		if m.Vars[k] != v {
+		if !m.Vars[k].Equal(v) {
 			t.Errorf("%s: forked %+v, source %+v", k, m.Vars[k], v)
 		}
 	}

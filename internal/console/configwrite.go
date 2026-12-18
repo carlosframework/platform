@@ -32,7 +32,12 @@ import (
 
 // configVarIn is one var a write asks to set, in the PUT's wire shape but
 // door-neutral: the JSON door decodes into it, a form door fills it in.
-type configVarIn struct{ Kind, Value, Envelope, SealedTo string }
+type configVarIn struct {
+	Kind, Value, Envelope, SealedTo string
+	// SealedAlso is the secret's further envelopes, by key fingerprint
+	// (appconfig.Var.SealedAlso; region secrets key spec §5).
+	SealedAlso map[string]string
+}
 
 // configRefusalCode names why a config write was refused. The set is
 // closed: a door renders each one, and a new code is a new rule every door
@@ -172,9 +177,17 @@ func checkConfigSets(in map[string]configVarIn) ([]string, map[string]appconfig.
 				return nil, nil, badConfig(configRefusalSecretPlaintext, k,
 					fmt.Sprintf(`var %s is kind "secret" but carries a plaintext value — seal it client-side and send only the envelope`, k))
 			}
-			// SealedTo is checked against the app's key by writeConfig,
-			// under the account lock, before anything is written.
-			sets[k] = appconfig.Var{Kind: "secret", Envelope: v.Envelope, SealedTo: v.SealedTo}
+			// The further envelopes (region secrets key spec §5) get the
+			// same structural check here, without the lock; which keys
+			// they may be filed under is writeConfig's, below.
+			sv := appconfig.Var{Kind: "secret", Envelope: v.Envelope, SealedTo: v.SealedTo, SealedAlso: v.SealedAlso}
+			if err := appconfig.CheckSealedAlso(sv); err != nil {
+				return nil, nil, badConfig(configRefusalSecretEnvelope, k, fmt.Sprintf("var %s: %v", k, err))
+			}
+			// SealedTo and SealedAlso are checked against the app's keys
+			// by writeConfig, under the account lock, before anything is
+			// written.
+			sets[k] = sv
 		default:
 			return nil, nil, badConfig(configRefusalVarKind, k,
 				fmt.Sprintf(`var %s: invalid kind %q — want "env" or "secret"`, k, v.Kind))
@@ -342,7 +355,8 @@ func configStoreRefusal(what string, err error) *configRefusal {
 // (an older CLI says nothing and is told to upgrade) and be CSB2. For an app
 // placed nowhere, an absent sealed_to is today's behaviour and accepted; a
 // present one must be the deployment key. A console without a usable
-// deployment key has nothing to compare, and accepts as it always has.
+// deployment key has nothing to compare, and accepts as it always has,
+// except a further envelope (sealed_also), which it refuses.
 //
 // It reads chooseSealKey, not sealKeyFor: the write never seals, and it
 // needs the fleet's name for its refusals. sealKeyFor is chooseSealKey plus
@@ -368,6 +382,17 @@ func (s *Server) configCheckSealedTo(ctx context.Context, acct *Account, app str
 	case errors.As(err, &keyless):
 		return &configRefusal{Code: configRefusalKeylessFleet, Status: http.StatusConflict, Msg: keyless.Error()}
 	case errors.Is(err, errNoDeploymentKey), errors.Is(err, errDeploymentKeyUnreadable):
+		// The primary envelope is accepted as it always has been. A
+		// further envelope is not: this console has no region keys
+		// (checkRegionSecretsKeys needs a deployment key), so each one
+		// would be a reader nobody named.
+		for _, k := range keys {
+			if v, ok := sets[k]; ok && v.Kind == "secret" {
+				if ref := configCheckSealedAlso(k, app, nil, v); ref != nil {
+					return ref
+				}
+			}
+		}
 		return nil
 	case errors.As(err, &unknown):
 		// The gate saw the app a moment ago; it went since. The gate's own
@@ -387,10 +412,48 @@ func (s *Server) configCheckSealedTo(ctx context.Context, acct *Account, app str
 			if v.SealedTo != "" && v.SealedTo != fp {
 				return badConfig(configRefusalSealedWrongKey, k, fmt.Sprintf("%s was sealed to a key that this app's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, k))
 			}
+			if ref := configCheckSealedAlso(k, app, c.regions, v); ref != nil {
+				return ref
+			}
 			continue
 		}
 		if ref := configCheckFleetVar(k, app, c.fleet, fp, v); ref != nil {
 			return ref
+		}
+		// A fleet's boxes hold the fleet's key and nothing else: a further
+		// envelope is one more key able to read the secret.
+		if len(v.SealedAlso) > 0 {
+			return badConfig(configRefusalSealedWrongKey, k, fmt.Sprintf("%s was sealed to more keys than %s's boxes hold. upgrade the carlos CLI and set %s again", k, c.fleet, k))
+		}
+	}
+	return nil
+}
+
+// configCheckSealedAlso is configCheckSealedTo's rule for the further
+// envelopes of one sealed var k of an app placed nowhere, whose region keys
+// are regions (sealChoice.regions): the var must carry exactly one further
+// envelope per region key, filed under that key's fingerprint, and none
+// under any other. That is R1 at the write door (region secrets key spec
+// §2): a client cannot add a reader the app's manifest did not name, and R2:
+// a client that left one out (a CLI from before region keys) is told so,
+// before the region's box would refuse the instance. Their shape was
+// checked when the request was read (CheckSealedAlso).
+//
+// It runs for every app placed nowhere, so on a console with no region key,
+// or for an app that names no region with one, a var with any further
+// envelope is refused. A console without a usable deployment key has no
+// region keys either (checkRegionSecretsKeys), and asks this with none.
+func configCheckSealedAlso(k, app string, regions []regionSecretsKey, v appconfig.Var) *configRefusal {
+	want := make(map[string]string, len(regions))
+	for _, r := range regions {
+		want[r.FP] = r.Code
+		if _, ok := v.SealedAlso[r.FP]; !ok {
+			return badConfig(configRefusalSealedUnchecked, k, fmt.Sprintf("%s is not sealed for region %s, which %s's instances can run in and which has its own secrets key. upgrade the carlos CLI and set %s again", k, r.Code, app, k))
+		}
+	}
+	for fp := range v.SealedAlso {
+		if _, ok := want[fp]; !ok {
+			return badConfig(configRefusalSealedWrongKey, k, fmt.Sprintf("%s was sealed to a key that is not one of %s's. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, app, k))
 		}
 	}
 	return nil

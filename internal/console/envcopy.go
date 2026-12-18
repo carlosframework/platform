@@ -34,6 +34,7 @@ type envPageCopy struct {
 	NeedsScript string
 	KeylessFlt  string // {fleet}
 	NoKey       string
+	RegionKeys  string // the app's secrets are also sealed for a region's own key
 	SealOff     string // the key could not be read just now
 	StoreUnread string // a named environment's store nothing reads
 	StoreNamed  string // the same, with its {bucket}
@@ -163,7 +164,9 @@ var envCopyDraft = envPageCopy{
 	StoreUnread: "This environment has its own object store, but no instance reads it. The bucket still exists and still costs money. Nothing removes a store on its own, so it stays until you destroy it.",
 	StoreNamed:  "This environment has its own object store, {bucket}, but no instance reads it. The bucket still exists and still costs money. Nothing removes a store on its own, so it stays until you destroy it.",
 	StoreLink:   "See it under Storage",
-	SealOff:     "{console} couldn't read this app's secrets key just now, so secrets can't be set. Try again in a moment.",
+	// Not yet through copy review (region secrets key spec §9).
+	RegionKeys: "This app runs in a region with its own secrets key, so set its secrets with carlos from your terminal. Regular settings still work.",
+	SealOff:    "{console} couldn't read this app's secrets key just now, so secrets can't be set. Try again in a moment.",
 
 	New:       "New",
 	NewSecret: "New secret",

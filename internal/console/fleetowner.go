@@ -98,14 +98,25 @@ func fleetOwnerRecorded(ctx context.Context, st release.Store, key string, f reg
 	if err != nil {
 		return false, fmt.Errorf("read %s: %w", key, err)
 	}
-	var rec release.FleetOwner
-	if err := json.Unmarshal(body, &rec); err != nil {
-		return false, fmt.Errorf("read %s: %w", key, err)
-	}
-	if rec.Fleet != f.Name || rec.Account != f.Account {
-		return false, fmt.Errorf("%s: %w", key, errFleetOwnerConflict)
+	if _, err := fleetOwnerNamed(key, body, f); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+// fleetOwnerNamed decodes the owner record body read from key and checks it
+// names f's fleet and account: the one identity rule, for fleetOwnerRecorded
+// and for the region keys' start check (fleetOwnerHistory). null and {}
+// name nothing, so they fail it.
+func fleetOwnerNamed(key string, body []byte, f registry.Fleet) (release.FleetOwner, error) {
+	var rec release.FleetOwner
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return rec, fmt.Errorf("read %s: %w", key, err)
+	}
+	if rec.Fleet != f.Name || rec.Account != f.Account {
+		return rec, fmt.Errorf("%s: %w", key, errFleetOwnerConflict)
+	}
+	return rec, nil
 }
 
 // recordFleetKeyFP lists fp on f's bucket owner record: it creates the

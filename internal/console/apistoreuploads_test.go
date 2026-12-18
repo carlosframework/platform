@@ -575,7 +575,7 @@ func TestUploadsConvergesThePolicyOnly(t *testing.T) {
 	if after.Provisioned.KeyID != keyID || !maps.Equal(u.prov.Users[u.user()].Keys, keys) {
 		t.Fatalf("key changed: %s -> %s, keys %v -> %v", keyID, after.Provisioned.KeyID, keys, u.prov.Users[u.user()].Keys)
 	}
-	if got := appVars(t, u.consoleFixture, "titogo"); !maps.Equal(got, vars) {
+	if got := appVars(t, u.consoleFixture, "titogo"); !maps.EqualFunc(got, vars, appconfig.Var.Equal) {
 		t.Fatalf("delivered config changed: %v -> %v", vars, got)
 	}
 	if after.Declared.Seed != "seed-1" {

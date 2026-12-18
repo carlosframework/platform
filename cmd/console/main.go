@@ -726,6 +726,7 @@ func serve() {
 		EdgeIPs:                   edgeIPs(),
 		RegionIngress:             regionalIngress,
 		SecretsPub:                secretsPub(),
+		RegionSecretsPub:          regionSecretsPub(),
 		AppsDomain:                appsDomain(),
 		AppsDomainAliasAccounts:   strings.FieldsFunc(os.Getenv("CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS"), func(r rune) bool { return r == ',' || r == ' ' }),
 		SteeringHost:              steeringHost(),
@@ -1185,6 +1186,21 @@ func secretsPub() string {
 		log.Fatal(err)
 	}
 	return raw
+}
+
+// regionSecretsPub reads CONSOLE_REGION_SECRETS_PUBKEYS: the public half of
+// each region's own secrets key, as <region>=<key> pairs separated by commas
+// (region secrets key spec §3). Unset is every deployment before it: one
+// key for every region. A list that does not parse stops the console here,
+// like a CARLOS_SECRETS_PUBKEY that does not (secretsPub); what needs the
+// rest of the configuration (the home region, the deployment key) is
+// refused by console.NewServer.
+func regionSecretsPub() map[string]string {
+	keys, err := console.ParseRegionSecretsKeys(os.Getenv("CONSOLE_REGION_SECRETS_PUBKEYS"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	return keys
 }
 
 // appsDomain reads PLATFORM_APPS_DOMAIN — the same variable the edge and

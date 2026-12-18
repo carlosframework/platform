@@ -287,6 +287,12 @@ func (s *Server) registerFleetSecretsKey(ctx context.Context, acct *Account, reg
 	if fp == s.expectedSecretsFP() {
 		return fleetKeyOutcome{}, errFleetKeyPlatformKey
 	}
+	// A region's own secrets key is the platform's too (region secrets key
+	// spec, R1): a fleet holding it could open every app that names that
+	// region.
+	if _, regional := s.regionKeyByFP(fp); regional {
+		return fleetKeyOutcome{}, errFleetKeyPlatformKey
+	}
 	unlock := s.lockAccount(acct.Sqid)
 	locked := true
 	defer func() {

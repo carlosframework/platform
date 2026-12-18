@@ -516,6 +516,13 @@ func (f offlineFleet) boxesAt(code string) []edgesFilePlacementView {
 // host, an empty target, the deployment's secrets key on the target and a
 // published data bucket there.
 func (s *Server) offlineSelect(ctx context.Context, f offlineFleet, host, from, to string) *offlineRefusal {
+	// A region with a secrets key of its own neither gives nor takes a
+	// move yet (region secrets key spec §7): the archive is sealed to the
+	// source's own key and the launch report is keyed from it. First, so
+	// the refusal says why and not "does not hold the secrets key".
+	if msg := s.regionKeyMoveRefusal(s.homeRegionIn(from), s.homeRegionIn(to)); msg != "" {
+		return &offlineRefusal{status: http.StatusConflict, msg: msg}
+	}
 	fromName, toName := s.offlinePlace(from), s.offlinePlace(to)
 	src, tgt := f.boxesAt(from), f.boxesAt(to)
 	if len(tgt) == 0 {

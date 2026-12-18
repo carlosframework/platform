@@ -2813,6 +2813,10 @@ func (s *apiSession) patchJSON(ctx context.Context, path string, in any) (int, [
 // that predates #522.
 type apiConfigVar struct {
 	Key, Kind, Value, Digest string
+	// MissingRegions is the regions with a secrets key of their own that
+	// this secret has no envelope for, though the app names them:
+	// comma-separated, so the struct stays comparable.
+	MissingRegions string
 }
 
 // apiConfig is one bundle's config read back through the console, mirroring
@@ -2839,8 +2843,19 @@ type apiConfig struct {
 	// fleet has no secrets key, and the console therefore serves none; ""
 	// otherwise, and from an older console.
 	SecretsKeylessFleet string
-	Environments        []string
-	Vars                []apiConfigVar
+	// SecretsRegionKeys is the region keys a secret for this app is sealed
+	// to as well, one further envelope each (region secrets key spec §5);
+	// empty from a console with no region keys, or for an app that names
+	// no region with one.
+	SecretsRegionKeys []apiRegionKey
+	Environments      []string
+	Vars              []apiConfigVar
+}
+
+// apiRegionKey is one entry of the config GET's secrets_region_keys.
+type apiRegionKey struct {
+	Region string `json:"region"`
+	PubKey string `json:"pubkey"`
 }
 
 // configGet reads one app's config bundle through the console — the default
@@ -2862,18 +2877,20 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 		return apiConfig{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Bundle         string   `json:"bundle"`
-		Version        string   `json:"version"`
-		ExecDelivery   string   `json:"exec_delivery"`
-		SecretsPubkey  string   `json:"secrets_pubkey"`
-		SecretsAccount string   `json:"secrets_account"`
-		KeylessFleet   string   `json:"secrets_keyless_fleet"`
-		Environments   []string `json:"environments"`
+		Bundle         string         `json:"bundle"`
+		Version        string         `json:"version"`
+		ExecDelivery   string         `json:"exec_delivery"`
+		SecretsPubkey  string         `json:"secrets_pubkey"`
+		SecretsAccount string         `json:"secrets_account"`
+		KeylessFleet   string         `json:"secrets_keyless_fleet"`
+		RegionKeys     []apiRegionKey `json:"secrets_region_keys"`
+		Environments   []string       `json:"environments"`
 		Vars           []struct {
-			Key    string `json:"key"`
-			Kind   string `json:"kind"`
-			Value  string `json:"value"`
-			Digest string `json:"digest"`
+			Key            string   `json:"key"`
+			Kind           string   `json:"kind"`
+			Value          string   `json:"value"`
+			Digest         string   `json:"digest"`
+			MissingRegions []string `json:"missing_regions"`
 		} `json:"vars"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
@@ -2886,11 +2903,12 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 		SecretsPubkey:       res.SecretsPubkey,
 		SecretsAccount:      res.SecretsAccount,
 		SecretsKeylessFleet: res.KeylessFleet,
+		SecretsRegionKeys:   res.RegionKeys,
 		Environments:        res.Environments,
 		Vars:                make([]apiConfigVar, len(res.Vars)),
 	}
 	for i, v := range res.Vars {
-		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value, Digest: v.Digest}
+		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value, Digest: v.Digest, MissingRegions: strings.Join(v.MissingRegions, ",")}
 	}
 	return out, nil
 }

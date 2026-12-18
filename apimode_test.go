@@ -4168,7 +4168,7 @@ func TestSecretsPubKeyAPINamesTheBundleBeingWritten(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	pub, sealAcct, fp := secretsPubKeyAPI(s, apiAcct{Seg: "bab"}, "docs", "team")
+	pub, sealAcct, fp, _ := secretsPubKeyAPI(s, apiAcct{Seg: "bab"}, "docs", "team")
 	if pub == nil || sealAcct != "bab" || fp != appconfig.KeyFingerprint(pub) {
 		t.Fatalf("secretsPubKeyAPI = %v, %q, %q", pub, sealAcct, fp)
 	}

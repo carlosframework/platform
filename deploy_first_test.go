@@ -370,7 +370,7 @@ func TestParseDeployEnv(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 	for k, v := range want {
-		if got[k] != v {
+		if !got[k].Equal(v) {
 			t.Fatalf("%s = %+v, want %+v", k, got[k], v)
 		}
 	}

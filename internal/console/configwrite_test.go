@@ -97,7 +97,7 @@ func TestCheckConfigSetsBuildsFieldByField(t *testing.T) {
 	if strings.Join(keys, ",") != "A,B" {
 		t.Fatalf("keys = %v, want sorted", keys)
 	}
-	if sets["B"] != (appconfig.Var{Kind: "env", Value: "1"}) || sets["A"] != (appconfig.Var{Kind: "secret", Envelope: envelope, SealedTo: "fp"}) {
+	if !sets["B"].Equal(appconfig.Var{Kind: "env", Value: "1"}) || !sets["A"].Equal(appconfig.Var{Kind: "secret", Envelope: envelope, SealedTo: "fp"}) {
 		t.Fatalf("sets = %+v", sets)
 	}
 }
@@ -304,7 +304,7 @@ func TestWriteConfigValidatesItsInput(t *testing.T) {
 		}
 	}
 	m := skStored(t, fx)
-	if len(m.Vars) != 1 || m.Vars["API_KEY"] != (appconfig.Var{Kind: "secret", Envelope: good, SealedTo: k.fp}) {
+	if len(m.Vars) != 1 || !m.Vars["API_KEY"].Equal(appconfig.Var{Kind: "secret", Envelope: good, SealedTo: k.fp}) {
 		t.Fatalf("stored = %+v, want only the seed", m.Vars)
 	}
 	// A valid write at the version just read lands: the refusals above are

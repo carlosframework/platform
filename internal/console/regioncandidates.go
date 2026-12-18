@@ -80,6 +80,24 @@ func isFalse(b *bool) bool { return b != nil && !*b }
 // admitted and fails. Stale boxes count for neither side (F1): they are
 // not evidence that a region works, and not evidence that it is broken.
 func regionCandidates(snap edgesSnapshot, homeName, expectedFP string) []regionCandidate {
+	return regionCandidatesKeyed(snap, homeName, expectedFP, nil)
+}
+
+// regionCandidatesKeyed is regionCandidates on a deployment where some
+// regions have a secrets key of their own (region secrets key spec):
+// regionFPs is each such region's key fingerprint by code. A box of a
+// listed region is KeyOK only when it publishes that region's fingerprint,
+// so a box there still holding the deployment key is not, and a box of an
+// unlisted region must hold the deployment key as before. nil is
+// regionCandidates.
+func regionCandidatesKeyed(snap edgesSnapshot, homeName, expectedFP string, regionFPs map[string]string) []regionCandidate {
+	// want is the fingerprint a box of region code must publish.
+	want := func(code string) string {
+		if fp, ok := regionFPs[code]; ok {
+			return fp
+		}
+		return expectedFP
+	}
 	type acc struct {
 		c                       regionCandidate
 		regions                 map[string]int
@@ -117,7 +135,7 @@ func regionCandidates(snap edgesSnapshot, homeName, expectedFP string) []regionC
 		}
 		reachable := f.EIP != ""
 		hosting := isTrue(f.HibernationConfigured) || f.HibernationConfigured == nil
-		keyOK := expectedFP != "" && f.SecretsKeyFP == expectedFP
+		keyOK := want(code) != "" && f.SecretsKeyFP == want(code)
 		if reachable && hosting {
 			// R9's negative proof counts every box with a dial address,
 			// fresh or not: a lingering keyless file still describes that
@@ -175,7 +193,7 @@ func regionCandidates(snap edgesSnapshot, homeName, expectedFP string) []regionC
 			a.c.Eligible = evidence && a.anyEligible && a.allEligible
 		}
 		a.c.AWSRegion = majority(a.c.Code, a.regions)
-		a.c.NoKeyProven = !a.c.Home && snap.Complete && expectedFP != "" && a.hostingBoxes > 0 && !a.unknownWriter && !a.keyFound
+		a.c.NoKeyProven = !a.c.Home && snap.Complete && want(a.c.Code) != "" && a.hostingBoxes > 0 && !a.unknownWriter && !a.keyFound
 		if a.c.Eligible && !a.c.Home { // a home without a point yields "default" (spec §6.3), not "left out"
 			if _, ok := geo.LookupAWSRegion(a.c.AWSRegion); !ok {
 				if _, said := noPointSaid.LoadOrStore(a.c.Code, true); !said {
@@ -194,7 +212,7 @@ func regionCandidates(snap edgesSnapshot, homeName, expectedFP string) []regionC
 // readEdgesSnapshot marks no box fresh, so every coded region would read
 // as absent.
 func (s *Server) regionCands(snap edgesSnapshot) []regionCandidate {
-	cands := regionCandidates(snap, s.cfg.HomeRegion, s.expectedSecretsFP())
+	cands := regionCandidatesKeyed(snap, s.cfg.HomeRegion, s.expectedSecretsFP(), s.regionSecretsFPs())
 	// Once the hostname history is active, a region complete did not
 	// examine is no automatic choice (nearest-region never-reuse spec §3).
 	if st, verified := s.hostsCached(); st.Mode == provision.HostsModeActive && verified {

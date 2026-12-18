@@ -938,7 +938,7 @@ func TestInferenceEnableOnDriftRefuses(t *testing.T) {
 			t.Errorf("enable %d on a drifted app: row %+v, want unchanged but drifted", i+1, now)
 		}
 	}
-	if m, err := appconfig.Get(ctx, o.rel, "opsco", "shop"); err != nil || m.Vars[inferenceVar] != member {
+	if m, err := appconfig.Get(ctx, o.rel, "opsco", "shop"); err != nil || !m.Vars[inferenceVar].Equal(member) {
 		t.Errorf("the member's var was replaced: %v", err)
 	}
 	o.disable(t, o.acct, "shop")
@@ -997,7 +997,7 @@ func TestInferenceDriftNeverRepairs(t *testing.T) {
 			t.Errorf("tick %d: drifted_at %d, want %d kept", m, row.DriftedAt, first)
 		}
 	}
-	if m, err := appconfig.Get(context.Background(), o.rel, "opsco", "shop"); err != nil || m.Vars[inferenceVar] != member {
+	if m, err := appconfig.Get(context.Background(), o.rel, "opsco", "shop"); err != nil || !m.Vars[inferenceVar].Equal(member) {
 		t.Errorf("the member's var was replaced: %v", err)
 	}
 }

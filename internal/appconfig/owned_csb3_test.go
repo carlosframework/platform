@@ -145,7 +145,7 @@ func TestForkCopiesCSB2AndV1Unchanged(t *testing.T) {
 		t.Fatalf("forked vars = %+v, want %+v", m.Vars, src)
 	}
 	for k, v := range src {
-		if m.Vars[k] != v {
+		if !m.Vars[k].Equal(v) {
 			t.Errorf("forked %s = %+v, want %+v verbatim", k, m.Vars[k], v)
 		}
 	}

@@ -49,7 +49,16 @@ const digestDomain = "carlos.config.var.v1"
 // value, which whoever holds the digest can already read.
 func Digest(v Var) string {
 	h := sha256.New()
-	for i, f := range []string{digestDomain, v.Kind, v.Value, v.Envelope, v.SealedTo} {
+	fields := []string{digestDomain, v.Kind, v.Value, v.Envelope, v.SealedTo}
+	// A var's further envelopes (SealedAlso) are part of what is stored,
+	// and a region's box renders from one of them, so they are part of
+	// the digest: each key's fingerprint and its envelope, in fingerprint
+	// order. A var with none hashes exactly the five fields it always
+	// did, so no digest computed before the field existed changes.
+	for _, fp := range sortedKeys(v.SealedAlso) {
+		fields = append(fields, fp, v.SealedAlso[fp])
+	}
+	for i, f := range fields {
 		if i > 0 {
 			h.Write([]byte{0})
 		}

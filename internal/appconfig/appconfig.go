@@ -178,6 +178,13 @@ type Var struct {
 	Value    string `json:"value,omitempty"`
 	Envelope string `json:"envelope,omitempty"`
 	SealedTo string `json:"sealed_to,omitempty"`
+	// SealedAlso holds further envelopes of the same secret, each sealed
+	// to one more key and filed under that key's fingerprint (region
+	// secrets key spec §4). A box opens the one filed under its own key
+	// and Envelope otherwise (OpenVar). Absent on every var written before
+	// the field existed, and on every var of an app that names no region
+	// with a key of its own.
+	SealedAlso map[string]string `json:"sealed_also,omitempty"`
 }
 
 // Key is the bucket key of app's config manifest, account-scoped by

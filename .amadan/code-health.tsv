@@ -2154,7 +2154,7 @@ host-context	internal/host	wireRawSecretPages	context.Background	1
 host-context	internal/host	withEffectiveMovesFloorLock	context.Background	2
 func-lines	.	TestFleetAppServesThroughTheHub	-	408
 func-lines	.	runRoute	-	519
-func-lines	cmd/console	serve	-	346	# raised: public shares, Shares: shareSettings() in the console Config literal (one line; the parse lives in cmd/console/shares.go)
+func-lines	cmd/console	serve	-	347	# raised: region secrets keys, RegionSecretsPub: regionSecretsPub() in the console Config literal (one line, as Shares was; the parse lives in console.ParseRegionSecretsKeys)
 func-lines	internal/activator	(*Service).doWakeOnce	-	566	# raised: step 0.69, the one call that delivers an instance's config before its wake is planned (body in configbeforewake.go); before it, #1290 step 2c
 func-lines	internal/analytics	Prune	-	343
 func-lines	internal/appconfig	SyncExecWithCallbacks	-	319

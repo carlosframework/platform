@@ -305,7 +305,16 @@ func conditionalPutErr(expect string, err error) error {
 // it wrote as well as the new etag: a layer's version is a hash of its
 // bytes, and these are the only bytes this process knows landed, so a
 // receipt names them rather than a second read another writer could race.
+//
+// It refuses a manifest holding a var whose further envelopes
+// (Var.SealedAlso) are malformed or not CSB2 (*SealedAlsoError), whichever
+// writer built it: a set, a fork or an adopt. The check reads the whole
+// manifest, not only the vars this write changed, because this is the one
+// place every writer passes.
 func putManifestAt(ctx context.Context, s release.Store, key, app string, m *Manifest, etag string) ([]byte, string, error) {
+	if err := checkSealedAlsoSets(m.Vars); err != nil {
+		return nil, "", err
+	}
 	m.Schema, m.App = manifestSchema(m), app
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

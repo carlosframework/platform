@@ -128,7 +128,7 @@ type SettingsView struct {
 	// CLI doors for a person). False keeps the read-only text.
 	EnvCanEdit bool
 	// EnvSeal is what the browser seals secrets with; nil when there is no
-	// usable key, EnvSealOff saying why ("keyless", "no-key", or
+	// usable key, EnvSealOff saying why ("keyless", "no-key", "region-keys", or
 	// "unavailable" for a read that failed) and EnvSealFleet naming a
 	// keyless fleet.
 	EnvSeal      *envSealView

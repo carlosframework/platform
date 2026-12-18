@@ -381,7 +381,7 @@ func TestPlanStorageDeniesKeylessFleetStoreWithoutMinting(t *testing.T) {
 	untouched := func(when string) {
 		t.Helper()
 		after := appVars(t, w.fx, "shop")
-		if after[secretName].Envelope != before[secretName].Envelope || after[accessName] != before[accessName] {
+		if after[secretName].Envelope != before[secretName].Envelope || !after[accessName].Equal(before[accessName]) {
 			t.Fatalf("%s: shop's delivered credential changed, so the regrant minted", when)
 		}
 		if id := storedRecord(t, w.fx, "shop").Provisioned.KeyID; id != keyID {

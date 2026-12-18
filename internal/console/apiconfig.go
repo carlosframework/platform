@@ -274,6 +274,34 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 		if sealer.Bound() {
 			out["secrets_account"] = acct.Sqid
 		}
+		// The region keys a secret for this app is sealed to as well, one
+		// further envelope each (region secrets key spec §5): the same
+		// keys the PUT will require. Omitted when the app names no region
+		// with a key of its own, which is every app on a deployment
+		// without region keys. An older CLI ignores the field, and the PUT
+		// then tells it to upgrade.
+		if regionKeys := s.sealerRegionKeys(sealer); len(regionKeys) > 0 {
+			out["secrets_region_keys"] = regionKeys
+			// Each secret of this bundle with no envelope for one of
+			// those keys says which regions it is missing for, so
+			// `carlos secrets list` can name what to set again. Only
+			// names and region codes: nothing of any envelope.
+			for i, k := range keys {
+				v := m.Vars[k]
+				if v.Kind != "secret" {
+					continue
+				}
+				var missing []string
+				for _, rk := range regionKeys {
+					if _, ok := v.SealedAlso[rk.Fingerprint]; !ok {
+						missing = append(missing, rk.Region)
+					}
+				}
+				if len(missing) > 0 {
+					vars[i]["missing_regions"] = missing
+				}
+			}
+		}
 	case errors.As(err, &keyless):
 		out["secrets_keyless_fleet"] = keyless.Fleet
 	case errors.Is(err, errNoDeploymentKey), errors.Is(err, errDeploymentKeyUnreadable):
@@ -344,6 +372,11 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 			// SealedTo is the fingerprint of the key the client sealed
 			// with; absent from an older CLI (fleet secrets key §5.3).
 			SealedTo string `json:"sealed_to"`
+			// SealedAlso is one further envelope per region key the
+			// config GET named (secrets_region_keys), by that key's
+			// fingerprint; absent from a CLI from before region keys
+			// (region secrets key spec §5).
+			SealedAlso map[string]string `json:"sealed_also"`
 		} `json:"set"`
 		Unset []string `json:"unset"`
 		// A POINTER, so an absent field ("leave it alone") is
@@ -394,7 +427,7 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	// kind, nothing written on a refusal.
 	in := make(map[string]configVarIn, len(req.Set))
 	for k, v := range req.Set {
-		in[k] = configVarIn{Kind: v.Kind, Value: v.Value, Envelope: v.Envelope, SealedTo: v.SealedTo}
+		in[k] = configVarIn{Kind: v.Kind, Value: v.Value, Envelope: v.Envelope, SealedTo: v.SealedTo, SealedAlso: v.SealedAlso}
 	}
 	keys, sets, ref := checkConfigSets(in)
 	if ref != nil {

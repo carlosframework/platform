@@ -1470,6 +1470,12 @@ In direct-bucket mode, `carlos secrets set` refuses for any account that owns a 
 
 `carlos secrets fingerprint` prints the fingerprint of the `CARLOS_SECRETS_KEY` in `/etc/carlos/host.env`, or in the file you name with `--file`. It runs on your machine, calls no console and never prints the key.
 
+With `--pubkey <public key>` it prints the fingerprint of a public key and reads no file. Use it to compare the key a console holds for a region with the one on that region's box.
+
+A region can have a secrets key of its own, so that its boxes can open only the secrets of apps that run there. When your app's list of regions names such a region, `carlos secrets set` seals each secret for that region's key as well and prints `also sealed for region uk, which has its own secrets key`. The people who run your platform add a region to an app's list. A secret you set before the app named the region is not sealed for it. `carlos secrets list` names those secrets under the list, and `carlos instances create` refuses the region until you set them again. Rotate any credential the console minted too, with `carlos store rotate` or `carlos email rotate`. You cannot move an instance into or out of such a region yet, and the browser's settings page sends you to `carlos secrets set` for these apps.
+
+In direct-bucket mode, `carlos secrets set` refuses an app whose regions include one with its own key, because only a console holds the regions' public keys.
+
 `carlos secrets status` counts the secrets stored in a deployment's app config by encryption format: the old format (v1), P-256 (CSB2) and post-quantum (CSB3). It is for platform operators and reads the deployment bucket directly, so run it with bucket credentials set. It counts config only, not escrow. If your terminal holds `CARLOS_SECRETS_KEY` or `CARLOS_SECRETS_KEM_KEY`, it also checks that each secret opens with the key you hold. Don't put `CARLOS_SECRETS_KEM_KEY` in a box's host.env yet: boxes take that key only from a later release.
 
 Versions, digests and `--if-version` work as they do for `carlos env`, see
