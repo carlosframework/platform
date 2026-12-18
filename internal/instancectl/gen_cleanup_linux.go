@@ -8,10 +8,11 @@ import (
 )
 
 // removePlainGenDropIn removes only the generation settings and an empty
-// directory. It cannot remove a JIT stamp, even if a writer installs one
+// directory. It reports whether it removed anything and whether the
+// directory is gone. It cannot take a JIT stamp, even if one arrives
 // after clearBinaryJITDropIn. In that case AT_REMOVEDIR fails and the
 // caller must still account for a possible JIT removal (#2009).
-func removePlainGenDropIn(base, unit string) (fileGone, dirGone bool) {
+func removePlainGenDropIn(base, unit string) (removed, dirGone bool) {
 	if _, _, ok := ParseGenUnitName(unit); !ok || !dropinComponent(unit) || !filepath.IsAbs(base) || filepath.Clean(base) != base || base == "/" {
 		return false, false
 	}
@@ -29,12 +30,20 @@ func removePlainGenDropIn(base, unit string) (fileGone, dirGone bool) {
 	sub := unit + ".d"
 	how.Resolve |= unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV
 	fd, err := unix.Openat2(parent, sub, &how)
+	if err == unix.ENOENT {
+		return false, true
+	}
 	if err != nil {
 		return false, false
 	}
 	defer unix.Close(fd)
-	if trustedFD(fd, owner, unix.S_IFDIR) != nil || unix.Unlinkat(fd, DropInName, 0) != nil {
+	if trustedFD(fd, owner, unix.S_IFDIR) != nil {
 		return false, false
 	}
-	return true, unix.Unlinkat(parent, sub, unix.AT_REMOVEDIR) == nil
+	err = unix.Unlinkat(fd, DropInName, 0)
+	if err != nil && err != unix.ENOENT {
+		return false, false
+	}
+	dirGone = unix.Unlinkat(parent, sub, unix.AT_REMOVEDIR) == nil
+	return err == nil || dirGone, dirGone
 }

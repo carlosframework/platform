@@ -69,6 +69,78 @@ func TestBinaryGenerationWakeReloads(t *testing.T) {
 	}
 }
 
+func TestBinaryGenerationCleanupWithoutSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dir, stamp bool
+		wantHooks  int
+	}{
+		{name: "empty directory", dir: true, wantHooks: 1},
+		{name: "absent directory", wantHooks: 1},
+		{name: "concurrent JIT stamp only", dir: true, stamp: true, wantHooks: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGenReloadFixture(t)
+			unit := GenUnitName(bjHost, 7)
+			dir := filepath.Join(f.dropins, unit+".d")
+			if tc.dir {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The strict JIT removal always runs. Only a stamp planted
+			// after it should require the guarded recursive removal here.
+			hooks := 0
+			f.s.jitRemovalHook = func(u string) {
+				hooks++
+				if hooks == 1 && tc.stamp {
+					f.plant(t, u, JITDropInFor(bjOwnerA))
+				}
+			}
+			removed, err := f.s.removeGenFiles(unit)
+			if err != nil || removed != tc.dir {
+				t.Fatalf("removed=%v, err=%v, want %v, nil", removed, err, tc.dir)
+			}
+			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("after cleanup: %s: %v", dir, err)
+			}
+			if got := f.s.jitReloadOwed(); got != tc.stamp || hooks != tc.wantHooks {
+				t.Fatalf("reload owed=%v, removal hooks=%d, want %v, %d", got, hooks, tc.stamp, tc.wantHooks)
+			}
+		})
+	}
+}
+
+func TestPlainGenCleanupRefusesUntrustedEmptyDirectory(t *testing.T) {
+	for _, kind := range []string{"dangling symlink", "foreign owner"} {
+		t.Run(kind, func(t *testing.T) {
+			base := newGenReloadFixture(t).dropins
+			unit := GenUnitName(bjHost, 7)
+			dir := filepath.Join(base, unit+".d")
+			if kind == "dangling symlink" {
+				if err := os.Symlink("missing", dir); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chown(dir, os.Geteuid()+1, -1); errors.Is(err, os.ErrPermission) {
+					t.Skip("cannot create a foreign-owned directory")
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if removed, gone := removePlainGenDropIn(base, unit); removed || gone {
+				t.Fatal("accepted untrusted directory")
+			}
+			if _, err := os.Lstat(dir); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestPlainGenCleanupDoesNotFollowSymlinks(t *testing.T) {
 	for _, where := range []string{"parent", "unit"} {
 		t.Run(where, func(t *testing.T) {

@@ -216,9 +216,9 @@ func (s *Server) removeGenFiles(unit string, sandbox ...gvisorRemoval) (removed 
 	removed, errs = removed || took, append(errs, err)
 	if s.DropInDir != "" {
 		// Avoid charging the next wake for removing the ordinary settings.
-		// Only an empty-directory removal proves we took no JIT stamp.
-		fileGone, dirGone := removePlainGenDropIn(s.DropInDir, unit)
-		removed = removed || fileGone
+		// An absent directory or a successful rmdir took no JIT stamp.
+		took, dirGone := removePlainGenDropIn(s.DropInDir, unit)
+		removed = removed || took
 		if !dirGone {
 			// A writer could have installed a stamp since the strict
 			// removal. Cover the entire recursive removal, including
