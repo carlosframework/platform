@@ -78,6 +78,15 @@ func sinkDomains(r *signinRig, body string) {
 	})
 }
 
+// sinkUnreachableEdge keeps the port bound while the child polls. Closing
+// the listener would let another test serve the watched version there.
+// Abort each request before sending headers so the watch asks for DNS guidance.
+func sinkUnreachableEdge(t *testing.T) *signinEdge {
+	return newSigninEdge(t, func(http.ResponseWriter, *http.Request, bool) {
+		panic(http.ErrAbortHandler)
+	})
+}
+
 func sinkRollout(box string, idle bool) *apiRollout {
 	return &apiRollout{Box: box, Installed: swVer, Serving: swVer, Awake: true, SchedulerIdle: idle}
 }
@@ -175,8 +184,7 @@ func TestSigninWatchSinkPrintsOnlyFixedLines(t *testing.T) {
 		t.Run("static: "+c.name, func(t *testing.T) {
 			r := newSigninRig(t, swVer, []apiInstanceRecord{signinRec(swHost, swChannel, "static", "on")}, passAnswer)
 			sinkDomains(r, c.domains)
-			e := versionEdge(t, swVer)
-			e.srv.Close() // connection refused: a connection-class failure
+			e := sinkUnreachableEdge(t)
 			out, err := runSigninChild(t, "TestSigninWatchSinkPrintsOnlyFixedLines", e, staticArgs("2s"))
 			if err == nil {
 				t.Fatalf("the deploy did not fail:\n%s", out)
@@ -235,8 +243,7 @@ func TestSigninWatchSinkPrintsOnlyFixedLines(t *testing.T) {
 			r := newSigninRig(t, swVer, []apiInstanceRecord{signinRec(swHost, swChannel, "static", "on")}, passAnswer)
 			detail, _ := json.Marshal(r3Secret + "\n" + forge("swapped") + "\n")
 			sinkDomains(r, `{"domains":[{"host":"`+swHost+`","state":"failed","detail":`+string(detail)+`}]}`)
-			e := versionEdge(t, swVer)
-			e.srv.Close()
+			e := sinkUnreachableEdge(t)
 			out, err := runSigninChild(t, "TestSigninWatchSinkPrintsOnlyFixedLines", e, staticArgs("2s"))
 			if err == nil {
 				t.Fatalf("the deploy did not fail:\n%s", out)
@@ -279,8 +286,7 @@ func TestSigninWatchSinkPrintsOnlyFixedLines(t *testing.T) {
 			}
 			inner.ServeHTTP(w, req)
 		})
-		e := versionEdge(t, swVer)
-		e.srv.Close()
+		e := sinkUnreachableEdge(t)
 		out, _ := runSigninChild(t, "TestSigninWatchSinkPrintsOnlyFixedLines", e, staticArgs("2s"))
 		if !strings.Contains(string(out), "DNS for "+swHost+" is pointing here. see "+r3Secret) || strings.Contains(string(out), signinWithheldLine) {
 			t.Fatalf("an open deploy's DNS guidance changed:\n%s", out)
