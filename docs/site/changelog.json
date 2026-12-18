@@ -3,6 +3,42 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.63.1",
+      "date": "2026-12-18",
+      "sha": "5ac3c74ccb32c76e7fd17e0f56ae75402635b424",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.63.1",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Binary apps wake faster after hibernation.** In v0.63.0, stopping an app could make the next app to wake on the same box wait for systemd to reload, even when neither app used a JIT compiler. This release skips that reload when only the ordinary generation settings were removed.\n\n#### For operators\n\n- **Check two cold wakes.** The first start after instance control restarts can still need a reload. Let the app hibernate and wake it again. For a binary app without JIT, look for `reload skipped` in the instance-control log. A change to JIT permissions still requires a reload."
+      },
+      "changes": [
+        {
+          "sha": "5ac3c74ccb32c76e7fd17e0f56ae75402635b424",
+          "date": "2026-12-18",
+          "subject": "Backport the generation cleanup fix to v0.63.0 (#2009)",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2009,
+              "title": "v0.63.0 dev canary misses cold-wake target after generation cleanup",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.63.0",
       "date": "2026-12-17",
       "sha": "ef5b37f0ef53e45e8a2a709761f6a8c6118012ba",
