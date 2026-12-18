@@ -165,6 +165,11 @@ func newServer(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Server,
 // production does.
 func serveOnSocket(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Server, string) {
 	t.Helper()
+	return serveOnSocketWithListener(t, ctl, nil, configure...)
+}
+
+func serveOnSocketWithListener(t *testing.T, ctl *fakeCtl, wrap func(net.Listener) net.Listener, configure ...func(*Server)) (*Server, string) {
+	t.Helper()
 	root := t.TempDir()
 	s := &Server{
 		Systemctl:     ctl.run,
@@ -197,6 +202,9 @@ func serveOnSocket(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Ser
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	if wrap != nil {
+		ln = wrap(ln)
+	}
 	go s.Serve(ctx, ln) //nolint:errcheck
 	t.Cleanup(func() { ln.Close() })
 	return s, sock

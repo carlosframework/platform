@@ -54,6 +54,9 @@ func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry
 func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker, auth *assetAuthority) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
+	if g := armedMintGuard.Load(); g != nil && !cfg.ClaimEnabled {
+		cfg.GuardMint = g.guard
+	}
 	if cfg.WithdrawPool == nil {
 		cfg.WithdrawPool = preparePoolWithdrawal
 		cfg.PoolWithdrawn = finishPoolWithdrawal

@@ -1253,7 +1253,8 @@ func TestUnsweptAgentKeepsSayingSo(t *testing.T) {
 	for range 2 {
 		select {
 		case l := <-lines:
-			if !strings.Contains(l, "UNSWEPT") || !strings.Contains(l, "deadline exceeded") || !strings.Contains(l, "until the agent restarts") {
+			if !strings.Contains(l, "UNSWEPT") || !strings.Contains(l, "deadline exceeded") || !strings.Contains(l, "until the agent restarts") ||
+				!strings.Contains(l, "fresh hosts are held back because old units may still be running") {
 				t.Fatalf("line %q", l)
 			}
 		case <-time.After(5 * time.Second):

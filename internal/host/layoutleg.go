@@ -459,7 +459,7 @@ func remindUnswept(ctx context.Context, err error, since time.Time, every time.D
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			logf("agent: UNSWEPT for %s (startup sweep: %v): rootfs instances, seeds and same-box recovery stay off until the agent restarts and sweeps clean", now.Sub(since).Round(time.Second), err)
+			logf("agent: UNSWEPT for %s (startup sweep: %v): rootfs instances, seeds and same-box recovery stay off until the agent restarts and sweeps clean. With claims off, fresh hosts are held back because old units may still be running", now.Sub(since).Round(time.Second), err)
 		}
 	}
 }
@@ -477,8 +477,8 @@ type rootfsSweptMarker interface{ MarkRootfsSwept() }
 // may try again before Start (#433), and a later clean try marks it; after
 // Start nothing sweeps again: a second full sweep then would stop this
 // agent's own units, so rootfs admission stays closed until an agent
-// restart sweeps clean, as seedSweptAtStart does for seeds. Binary rows
-// are unaffected either way.
+// restart sweeps clean, as seedSweptAtStart does for seeds and fresh
+// claims-off mints. Existing binary rows are unaffected.
 func startupSwept(sw instancectl.SweepResponse, err error, svc rootfsSweptMarker) error {
 	if err != nil {
 		log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers; rootfs instances stay off until the agent restarts with a clean sweep)", err)

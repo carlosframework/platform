@@ -1988,13 +1988,16 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 		res, err = b.Control.Seed(sctx, host, tier.MemoryMax)
 	}
 	cancel()
-	if errors.Is(err, instancectl.ErrStagedExe) {
+	if errors.Is(err, instancectl.ErrStagedExe) || errors.Is(err, instancectl.ErrMintFenced) {
 		// Root refused the recorded build before it laid out or started
 		// anything (403), so no seed ran: nothing to stop, and the
 		// database is not the seed's work. Its obligation is discharged.
 		cause := fmt.Errorf("seed for %s: %w", host, err)
 		if derr := dischargeSeedObligation(dbPath, false); derr != nil {
 			return fmt.Errorf("%w; and %w", cause, derr)
+		}
+		if errors.Is(err, instancectl.ErrMintFenced) {
+			return ErrFenced
 		}
 		return cause
 	}
@@ -3183,7 +3186,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		}
 		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
 	}
-	if errors.Is(err, instancectl.ErrStagedExe) {
+	if errors.Is(err, instancectl.ErrStagedExe) || errors.Is(err, instancectl.ErrMintFenced) {
 		// Root refused the staged build before it laid out or started
 		// anything, so there is nothing to kill and nothing unproven. The
 		// generation's own launch file, which this start wrote and which
@@ -3192,6 +3195,9 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		// template and is left as it is.
 		if gen != 0 {
 			_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
+		}
+		if errors.Is(err, instancectl.ErrMintFenced) {
+			return fail(launchRefused{ErrFenced})
 		}
 		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
 	}
@@ -4105,6 +4111,9 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 	}
 	if err != nil {
 		logs.Close()
+		if errors.Is(err, instancectl.ErrMintFenced) {
+			return nil, launchRefused{ErrFenced}
+		}
 		return nil, fmt.Errorf("%s: start sidecar unit: %w", rt.Host, err)
 	}
 	if inv.InvocationID == "" {

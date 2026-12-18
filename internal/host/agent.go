@@ -736,7 +736,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
 		svc.Routes = reg
-		armedPoolWithdrawal.Store(svc)
+		armRouteGuards(svc, reg, ctl, eb.StartupSwept)
 		// The box's fleet state for a labelled wake's check under the lease
 		// (managed fleets 1b, fleetWakeFor): a fleet box checks the record,
 		// a box on a fleet with an invalid identity refuses every labelled

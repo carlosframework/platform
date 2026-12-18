@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -443,4 +444,21 @@ func TestFleetContextRemoteQueued(t *testing.T) {
 	if f, err := r.GetFleet("after"); err != nil || f == nil || f.Name != "after" || connects != 1 {
 		t.Fatalf("after release: %+v %v, connects=%d", f, err, connects)
 	}
+}
+
+func TestRemoteInsertRouteDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A stalled request already owns the pipe. Even queueing for
+		// that pipe must be bounded by the insert deadline.
+		c := &remoteClient{slot: make(chan struct{}, 1)}
+		c.slot <- struct{}{}
+		r := &Registry{remote: c}
+		start := time.Now()
+		if err := r.InsertRoute(Route{Host: "held.example.com"}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued insert: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 10*time.Second {
+			t.Fatalf("insert waited %v", elapsed)
+		}
+	})
 }

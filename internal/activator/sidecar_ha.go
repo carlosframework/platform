@@ -68,6 +68,9 @@ func (b *ExecBackend) startHAWorker(ctx context.Context, rt registry.Route, extr
 	}
 	inv, err := b.startRole(ctx, rt, instancectl.RoleRun, 0, stagedExeOf(id), b.GenTier(rt, id.Version))
 	if err != nil {
+		if errors.Is(err, instancectl.ErrMintFenced) {
+			return fail(launchRefused{ErrFenced})
+		}
 		if !errors.Is(err, errNoStagedExeControl) && !errors.Is(err, instancectl.ErrStagedExe) {
 			err = markLegacyStartUncertain(err)
 		}

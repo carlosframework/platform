@@ -309,7 +309,7 @@ func groupNameProducers(t *testing.T, body []byte) map[string]string {
 			case *ast.CallExpr:
 				if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
 					switch sel.Sel.Name {
-					case "Upsert", "UpsertAlias", "UpsertPath", "UpsertWildcardDomain", "UpsertRegionalDomain":
+					case "Upsert", "InsertRoute", "mintRoute", "UpsertAlias", "UpsertPath", "UpsertWildcardDomain", "UpsertRegionalDomain":
 						produces = true
 					}
 				}
@@ -367,6 +367,13 @@ func unrelated() { println("before") }
 	added := groupNameProducers(t, append(base, []byte(`func another(r Registry) { r.UpsertAlias(RouteAlias{Alias: "new"}) }`)...))
 	if len(added) != len(original)+1 {
 		t.Error("new name producer escaped inventory")
+	}
+	mints := groupNameProducers(t, []byte(`package fixture
+func fresh(cfg Config, r Registry, rt Route) { cfg.mintRoute(r, rt) }
+func conditional(r Registry, rt Route) { r.InsertRoute(rt) }
+`))
+	if len(mints) != 2 {
+		t.Fatalf("guarded mint producers escaped inventory: %v", mints)
 	}
 	projected := groupNameProducers(t, []byte(`package fixture
 func deriveHAIngressAliases(c Claim, rep *AliasReport) { rep.AliasIngress[c.Host] = rep.HAIngressRoutes[c.Route] }
@@ -707,13 +714,16 @@ var groupNameProducerInventory = map[string]string{
 	// policy column only, no name derived, minted or published, same class.
 	// Then (#1743, code-health): the four policy columns are stamped by
 	// appPolicyCols.stamp instead of three assignments; same columns.
-	"../provision/reconcile.go:Reconcile": "615fbe7ddde3c026ba17407c8857b00eb637eb6349f4f3a6636b3b43ea52b64b",
+	// #1985 routes new, held and sidecar inserts through mintRoute.
+	// It preserves the exact or synthetic name supplied by each caller.
+	"../provision/claimassembly.go:ReconcileConfig.mintRoute": "988cb2e0ef180022aaf857017f010976ea16be9132174f1a933f7b795d2b571f",
+	"../provision/reconcile.go:Reconcile":                     "9c4fbd9ac2487459558684585826a875d214873436ae718cdf13ce2609747c58",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor": "2db9736e95d73fc16b71ca2fe9c987cde987df5b3dca5b24878f90f3996c5b56",
 	// Process sizes (#1743, Task 7): a held mint also carries the app
 	// policy's process_sizes column; a policy column only, same class.
 	// Then stamped by appPolicyCols.stamp (#1743, code-health); same columns.
-	"../provision/reconcile.go:mintHeld":                  "27436b089e53d633cde2451758606540a97a8bc5cffba152c2c16ca55b8471ac",
+	"../provision/reconcile.go:mintHeld":                  "b467c1deffa60114d9873cf7dd52742827d1b7236ac1ebd18442f68686723dc2",
 	"../provision/seedreconcile.go:purgeAbortedFromLocal": "889e93e6fbd74adf614ba184bcd2f554196eccc4506829c65326a3502e98d89a",
 	"../provision/seedrollback.go:removeOrphanedLocal":    "6dd05836ac1d346de23ad555d50bb6c8fcd574cf05b6dfbf916eb0b220d88586",
 	// B6 retains the synthetic sidecar name and Kind. HA affects lifetime and
@@ -721,7 +731,7 @@ var groupNameProducerInventory = map[string]string{
 	// real stamped record/reconcile/publication path as well as the legacy row.
 	// Shared record walk (Task 5): the scan lists through the pass's walk;
 	// same keys and records, no name-class consequence.
-	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "aee515187aa5d4abd869a36472e006489d7edc9a4bd55dad76b8b098a1fa1cff",
+	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "cc3d47c519baeb112a1997c964927cf23a65c8cf9583361513f593cc0df8eea5",
 	"../provision/sidecar_reconcile.go:sidecarRouteFor":         "c8cc26bdb7a0aff550219b1c095fd0289392620465b659cd29e5ef4e7895028a",
 	"claimretire_transport.go:ClaimRootHTTP.retire":             "a60c74d0e0461e0a432f9a338aa25799cc0cd9d163c7b6eb803cfb33d55d7c2a",
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",

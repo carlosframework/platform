@@ -673,6 +673,7 @@ func (s *Server) Handler() http.Handler {
 	if groupHairpinMarker() {
 		mux.HandleFunc("POST /group-hairpin", s.handleHairpin)
 	}
+	mux.HandleFunc("POST "+mintBarrierPath, s.claimAwareLegacy(s.handleMintBarrier))
 	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.trackStart(s.handleStart)))
 	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.trackStart(s.handleSeed)))
 	mux.HandleFunc("POST /stop", s.claimAwareLegacy(s.handleStop))

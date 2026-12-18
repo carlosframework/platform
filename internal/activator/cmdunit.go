@@ -493,6 +493,9 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 	if err == nil {
 		err = instancectl.ValidateStartIdentity(inv, b.SandboxEffective, rt.Host, role, 0, false, "")
 	}
+	if errors.Is(err, instancectl.ErrMintFenced) {
+		return fail(launchRefused{ErrFenced})
+	}
 	if err != nil {
 		// The request may have reached systemd before it failed (a timeout,
 		// a lost response, a 502 mid-roll), so the unit may be running.

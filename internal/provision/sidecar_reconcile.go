@@ -498,7 +498,10 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 						rec.Host, rec.App, rec.Account, nr.Channel, nr.Args)
 					return nil
 				}
-				if err := reg.Upsert(nr); err != nil {
+				if err := cfg.mintRoute(reg, nr); err != nil {
+					if !cfg.ClaimEnabled && cfg.GuardMint != nil {
+						return err
+					}
 					log.Printf("provision: mint sidecar %s: %v", rec.Host, err)
 					return nil
 				}

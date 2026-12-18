@@ -19,6 +19,9 @@ type ClaimRecord struct {
 
 func (cfg ReconcileConfig) claimInstall(ctx context.Context, selected ClaimRecord, existing *registry.Route, write func(registry.ClaimOwnership) error) error {
 	if !cfg.ClaimEnabled {
+		if existing == nil && !selected.DryRun && cfg.GuardMint != nil {
+			return cfg.GuardMint(ctx, selected.Host, func() error { return write(registry.ClaimOwnership{}) })
+		}
 		return write(registry.ClaimOwnership{})
 	}
 	if cfg.ClaimInstall == nil {
@@ -45,4 +48,12 @@ func (cfg ReconcileConfig) claimRetire(ctx context.Context, reg *registry.Regist
 		return ErrClaimAdmission
 	}
 	return cfg.ClaimRetire(ctx, route)
+}
+
+// mintRoute preserves the existing claim and non-serving box paths.
+func (cfg ReconcileConfig) mintRoute(reg *registry.Registry, rt registry.Route) error {
+	if !cfg.ClaimEnabled && cfg.GuardMint != nil {
+		return reg.InsertRoute(rt)
+	}
+	return reg.Upsert(rt)
 }

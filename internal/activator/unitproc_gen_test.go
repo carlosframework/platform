@@ -349,3 +349,41 @@ func TestStartGenRefusedBeforeSendingRemovesTheLaunchFile(t *testing.T) {
 		t.Errorf("launch file left by a start never sent: %v", err)
 	}
 }
+
+func TestMintBarrierGenerationRefusalIsRetryable(t *testing.T) {
+	ctl := &fakeControl{startErr: instancectl.ErrMintFenced}
+	b, rt, launch, _ := genStartFixture(t, ctl)
+	for range 2 {
+		_, _, err := b.StartGen(t.Context(), rt, 7, false)
+		if !launchNotStarted(err) || !errors.Is(err, ErrFenced) || journalledWakeFailure(err) {
+			t.Fatalf("expected ordinary fence: %v", err)
+		}
+		if _, err := os.Stat(launch); !os.IsNotExist(err) {
+			t.Fatalf("launch file after refusal: %v", err)
+		}
+	}
+	if calls := ctl.joined(); strings.Contains(calls, "stopgen") || strings.Count(calls, "startgen") != 2 {
+		t.Fatalf("calls: %s", calls)
+	}
+}
+
+func TestMintFenceDrainsStandaloneWorker(t *testing.T) {
+	a, _, _, _ := testActivator(t, time.Hour)
+	rt := testWorkerRoute("bot.x.internal")
+	if err := a.WakeWorker(rt); err != nil {
+		t.Fatal(err)
+	}
+	a.RetireExcept(map[string]bool{})
+	fence, err := a.AcquireSeedExclusion(t.Context(), rt.Host, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fence.Release()
+	if fence.MintIdle() || !a.Bounce(rt.Host) {
+		t.Fatal("missed live worker")
+	}
+	waitFor(t, "worker to drain", fence.MintIdle)
+	if err := a.WakeWorker(rt); !errors.Is(err, ErrFenced) {
+		t.Fatalf("worker admission under fence: %v", err)
+	}
+}

@@ -243,6 +243,10 @@ func TestReplicaReconcileRecreatedMember(t *testing.T) {
 				t.Fatal(err)
 			}
 			old := *mustGet(t, reg, rec.Host)
+			cfg.GuardMint = func(context.Context, string, func() error) error {
+				t.Fatal("same-owner replica replacement entered the fresh mint barrier")
+				return nil
+			}
 			rec.CreatedAt = rec.CreatedAt.Add(time.Hour)
 			rec.Incarnation = 2
 			if ordering == "newer" {

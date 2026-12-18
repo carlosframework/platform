@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 // startsInFlight is every start request root is serving right now: from
@@ -43,9 +45,12 @@ import (
 // sweep overlapped by more starts than it can name still fails, and
 // reports the ones it cannot name as one start with no label.
 type startsInFlight struct {
-	mu     sync.Mutex
-	next   uint64
-	labels map[uint64]string
+	mu      sync.Mutex
+	running map[string]int // starts and egress restarts per instance (#1985)
+	closed  map[string]bool
+	through map[string]uint64 // last accepted connection at release
+	next    uint64
+	labels  map[uint64]string
 	// sweeps counts the live sweeps by the next each took at its first
 	// look.
 	sweeps map[uint64]int
@@ -184,6 +189,12 @@ func (s *Server) trackStart(next http.HandlerFunc) http.HandlerFunc {
 				}
 			}
 		}
+		end, ok := s.starts.register(provision.InstanceID(r.URL.Query().Get("host")), requestSeq(r.Context()))
+		if !ok {
+			http.Error(w, ErrMintFenced.Error(), http.StatusConflict)
+			return
+		}
+		defer end()
 		defer s.starts.begin(label)()
 		next(w, r)
 	}

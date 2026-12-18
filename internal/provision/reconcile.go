@@ -51,6 +51,10 @@ type ReconcileConfig struct {
 	// record body is still read by each scan. nil: each scan lists itself.
 	Walk *WalkShare
 
+	// GuardMint holds agent and controller admission closed through a
+	// fresh claims-off insert on a box that runs instances (#1985).
+	GuardMint func(context.Context, string, func() error) error
+
 	ClaimEnabled bool
 	ClaimInstall func(context.Context, ClaimRecord, func(registry.ClaimOwnership) error) error
 	ClaimRetire  func(context.Context, registry.Route) error
@@ -2169,7 +2173,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// hook activates the host guard and writes inventory, effects that a
 		// record this pass will not act on must never cause. Only work that
 		// is going to touch the registry reaches it.
-		var prior *registry.Route
+		prior := replacing // an existing same-owner replica uses its own CAS
 		nested := false
 		if ok {
 			prior = &existing
@@ -2260,17 +2264,13 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						return err
 					}
 				} else if replacing != nil {
-					changed, err := reg.ReplaceReplicaAssignment(*replacing, nr)
-					if err != nil {
-						log.Printf("provision: replace retired %s route %s: %v", replacing.Kind, rec.Host, err)
+					if !replaceOlderReplica(reg, *replacing, nr) {
 						return nil
 					}
-					if !changed {
-						log.Printf("provision: not replacing %s: its row changed since this pass listed it", rec.Host)
-						return nil
+				} else if err := cfg.mintRoute(reg, nr); err != nil {
+					if !cfg.ClaimEnabled && cfg.GuardMint != nil {
+						return err
 					}
-					log.Printf("provision: removed retired %s route %s (older replica lifetime)", replacing.Kind, rec.Host)
-				} else if err := reg.Upsert(nr); err != nil {
 					log.Printf("provision: mint %s: %v", rec.Host, err)
 					return nil
 				}
@@ -2975,7 +2975,10 @@ func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, 
 				nr.Kind, rec.Host, status, op, rec.App, rec.Account, rec.Channel)
 			return nil
 		}
-		if err := reg.Upsert(nr); err != nil {
+		if err := cfg.mintRoute(reg, nr); err != nil {
+			if !cfg.ClaimEnabled && cfg.GuardMint != nil {
+				return err
+			}
 			log.Printf("provision: mint held %s: %v", rec.Host, err)
 			return nil
 		}
@@ -3811,4 +3814,20 @@ func seedJSON(m *Manifest) string {
 		return ""
 	}
 	return string(b)
+}
+
+// replaceOlderReplica uses the existing same-owner lifetime comparison.
+// It never goes through the vacant-host insert path.
+func replaceOlderReplica(reg *registry.Registry, replacing, nr registry.Route) bool {
+	changed, err := reg.ReplaceReplicaAssignment(replacing, nr)
+	if err != nil {
+		log.Printf("provision: replace retired %s route %s: %v", replacing.Kind, nr.Host, err)
+		return false
+	}
+	if !changed {
+		log.Printf("provision: not replacing %s: its row changed since this pass listed it", nr.Host)
+		return false
+	}
+	log.Printf("provision: removed retired %s route %s (older replica lifetime)", replacing.Kind, nr.Host)
+	return true
 }

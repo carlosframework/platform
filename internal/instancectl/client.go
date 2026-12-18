@@ -157,6 +157,9 @@ func (c *Client) doBody(ctx context.Context, deadline time.Duration, method, pat
 			return resp.StatusCode, resp.Header, fmt.Errorf("instance control %s: %v", path, err)
 		}
 	}
+	if resp.StatusCode == http.StatusConflict && string(body) == ErrMintFenced.Error()+"\n" {
+		return resp.StatusCode, resp.Header, ErrMintFenced
+	}
 	if resp.StatusCode/100 != 2 {
 		return resp.StatusCode, resp.Header, fmt.Errorf("instance control %s: %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}

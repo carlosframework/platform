@@ -496,3 +496,21 @@ func TestUpsertKeepsARuntimeRowsRegion(t *testing.T) {
 		t.Fatalf("binary row: region %q, want uk as on main", got.Region)
 	}
 }
+
+func TestInsertRouteDoesNotReplaceIndependentWriter(t *testing.T) {
+	remote, _ := remoteTestRegistry(t)
+	for _, reg := range []*Registry{openRuntimeTestRegistry(t), remote} {
+		rt := Route{Host: "race.example.com", Kind: "instance", App: "first"}
+		if err := reg.UpsertUnlessRootfs(rt); err != nil {
+			t.Fatal(err)
+		}
+		rt.App = "second"
+		if err := reg.InsertRoute(rt); err == nil || mustGet(t, reg, rt.Host).App != "first" {
+			t.Fatal("overwrote a racing row")
+		}
+		rt.Host = "new.example.com"
+		if err := reg.InsertRoute(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

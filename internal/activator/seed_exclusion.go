@@ -96,3 +96,22 @@ func (t *SeedExclusion) Release() error {
 	a.noteHeldAdmissible(t.host) // a fence lifted (edge-held streams spec §3.2)
 	return nil
 }
+
+// MintIdle checks an owned preparation fence before reusing a hostname.
+// The startup sweep covers work from the previous agent. The controller
+// barrier and unit reads separately cover starts with no process handle.
+func (t *SeedExclusion) MintIdle() bool {
+	a, host := t.service, t.host
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.shuttingDown || a.seedExclusions[host] != t || a.fences[host] != ^uint64(0) ||
+		a.entries[host] != nil || a.unprovenWakes[host] != nil || len(a.straySidecars[host]) != 0 || a.releaseOps[host] != nil {
+		return false
+	}
+	for owed := range a.owedReleases {
+		if owed.host == host {
+			return false
+		}
+	}
+	return true
+}

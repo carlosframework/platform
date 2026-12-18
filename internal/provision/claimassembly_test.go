@@ -609,3 +609,53 @@ func TestClaimFlagOffExistingRowsUnchanged(t *testing.T) {
 		t.Fatal("flag-off pass consulted the claim hook")
 	}
 }
+
+func TestMintGuardOnlyForFreshWrites(t *testing.T) {
+	for _, family := range []string{"held", "sidecar"} {
+		t.Run(family, func(t *testing.T) {
+			var st release.Store
+			var reg *registry.Registry
+			var host string
+			cfg := ReconcileConfig{DataDir: t.TempDir()}
+			pass := Reconcile
+			if family == "sidecar" {
+				f := sidecarSetup(t)
+				f.putManifest(t, "eleven", SidecarManifest{Schema: 1, App: "eleven", Args: []string{"run"}, Channel: "stable"})
+				f.putRecord(t, SidecarRecord{Schema: 1, Name: "bot", App: "eleven", Channel: "stable"})
+				st, reg, host = f.store, f.reg, f.host("bot", "eleven")
+				pass = ReconcileSidecars
+			} else {
+				store, acct := setup(t)
+				rec := acmeRecord(acct)
+				if err := CreateRecord(ctx, store, rec); err != nil {
+					t.Fatal(err)
+				}
+				st, reg, host = store, regWith(t), rec.Host
+				cfg.Region, cfg.Pools = "ie", []string{"tito"}
+				cfg.Hold = func(Record) (string, string, bool) { return "landing", "mv_acme", true }
+			}
+			defer reg.Close()
+			calls := 0
+			cfg.GuardMint = func(_ context.Context, h string, write func() error) error {
+				calls++
+				if h != host {
+					t.Fatalf("host %s", h)
+				}
+				if calls == 1 {
+					return errors.New("busy")
+				}
+				return write()
+			}
+			for i := range 4 {
+				cfg.DryRun = i == 0
+				if err := pass(t.Context(), st, reg, cfg); err != nil {
+					t.Fatal(err)
+				}
+				row, err := reg.Get(host)
+				if err != nil || (row != nil) != (i >= 2) || calls != min(i, 2) {
+					t.Fatalf("pass %d: calls %d, row %v, err %v", i, calls, row, err)
+				}
+			}
+		})
+	}
+}

@@ -1587,6 +1587,23 @@ func (r *Registry) Upsert(t Route) error {
 	return r.upsert(t, "")
 }
 
+// InsertRoute preserves a row that arrived after a fresh mint checked
+// absence. As in CreateSeedRoute, disable the conflict arm atomically.
+func (r *Registry) InsertRoute(t Route) error {
+	if t.IsForward() {
+		return ErrForwardRow
+	}
+	if r.remote != nil {
+		// Allow SQLite's five-second busy wait, but finish well inside
+		// the controller's 30-second mint barrier, including pipe queueing.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := r.remote.call(ctx, remoteRequest{Method: "InsertRoute", TValue: t}, nil)
+		return err
+	}
+	return r.upsert(t, " AND 0")
+}
+
 // UpsertUnlessRootfs is Upsert for `carlos add`, refusing in the same
 // statement when the stored row's runtime is not "": the conflict arm's
 // WHERE also requires routes.runtime = ”, so a rootfs row minted after the

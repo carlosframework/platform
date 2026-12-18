@@ -240,7 +240,7 @@ func (s *Server) bindEgressFence() {
 	// Each restart of a binary unit passes the jit owner gate first (#405
 	// rule 4): a drop-in stamped for anyone but the host's current owner
 	// is removed and systemd reloaded before the try-restart.
-	s.Egress.RestartGate = s.restartGate
+	s.Egress.RestartGate = s.mintRestartGate
 	previous := s.Egress.RestartAllowed
 	s.Egress.RestartAllowed = func(ctx context.Context) error {
 		if err := s.fenceBeforeStart(ctx); err != nil {

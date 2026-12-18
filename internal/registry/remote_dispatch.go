@@ -550,6 +550,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 // hands the rest to the edge-rules methods.
 func (r *Registry) dispatchRemoteMore(ctx context.Context, q remoteRequest) (out remoteResponse, err error) {
 	switch q.Method {
+	case "InsertRoute":
+		err = r.InsertRoute(q.TValue)
 	case "FleetChannelsHeld":
 		out.StringMap, err = r.fleetChannelsHeldRemote()
 	case "SetEgressAllowIf":
