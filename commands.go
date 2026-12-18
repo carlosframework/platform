@@ -146,6 +146,7 @@ func buildCommandRoot() *clireg.Node {
 		raw("ship", cust, runShip),
 		raw("promote", cust, runPromote),
 		raw("deploy", cust, runDeploy),
+		rolloutCommand(),
 		raw("restart", cust, runRestart),
 		dbCommand(),
 		raw("run", cust, runRun),

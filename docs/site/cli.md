@@ -519,6 +519,16 @@ app is served only at its own platform address, so `--host` and
 carlos deploy --temporary --ttl 3d ./dist
 ```
 
+#### Following a deploy from somewhere else
+
+`--no-wait` returns once the build is promoted, without watching it roll out. `--json` prints one line of JSON on stdout once the console has answered the promote, and sends everything else to stderr:
+
+```json
+{"app":"hello","build":"3f9a1c2","channel":"stable","result":"promoted"}
+```
+
+`result` is `promoted`, `held` (promoted, and waiting out the channel's bake window) or `proposed` (shipped, and waiting for someone to confirm the promote at `console_url`). After `promoted` or `held`, a script can follow the build with [carlos rollout status](/docs/cli#carlos-rollout), given the same console, account, app, channel and build. A static site, or a channel no instance follows, has no rollout to follow.
+
 #### Markdown variants for a static site
 
 Put `shop/index.html` beside `shop/index.md` to offer HTML and Markdown at
@@ -737,6 +747,34 @@ each console writes its own manifest and signs its own channel pointers.
 Production refuses any file whose digest differs from the release's, and
 stores nothing. A deploy credential can promote to `canary`,
 `edge` and `beta`, but not `stable`.
+
+### carlos rollout
+
+See where a build has got to, for a deploy you are not watching.
+
+```sh
+carlos rollout status --app hello 3f9a1c2
+carlos rollout status --app hello --channel stable --json
+```
+
+It reads the console, prints where things stand, and returns without waiting. It never requests your app's URL, so it does not wake a sleeping instance. Without a build, it reports on the one the channel serves now.
+
+| State | Meaning | Exit code |
+|---|---|---|
+| `succeeded` | Every instance is running the build, or is asleep with it installed | 0 |
+| `failed` | The rollout is over, and at least one instance failed or stayed on its last good build | 5 |
+| `running` | At least one instance is still rolling out | 3 |
+| `unknown` | At least one instance has no report. Its box may not have seen it yet, or may not send rollout reports | 3 |
+| `not_current` | The channel serves another build: this one was replaced, or never promoted | 4 |
+| `untracked` | At least one instance can't be followed this way: a static site, an instance that runs as copies, or one whose box says it can't report. Check its URL instead | 1 |
+
+Any other error also exits 1, such as a build that was never shipped or a console that could not be reached. So 5 is the only code that means the deploy failed. With `unknown` or `untracked`, look at each instance's own state: one may have failed while another could not be seen.
+
+`--json` prints the same answer as one line: `app`, `build`, `channel`, `state`, `final`, `serving` (the build the channel serves now), `checked_at` and `instances`, plus `reason` and `promoted_at` when there is one. Each instance has a `host` and a `state`, and a `public_host`, `box` and `reason` when it has them.
+
+`final` is true when there is no point asking again about this rollout. For `succeeded` and `failed`, the rollout is over, as far as `carlos deploy` would watch it. For `untracked`, this command can't tell, and other instances may still be rolling out. A sleeping instance counts as done once the build is installed, and can still fail when it first wakes.
+
+When `final` is false, ask again, and set your own time limit: a box that has gone quiet can leave a rollout `running` or `unknown` for as long as it stays that way.
 
 ### carlos canary
 

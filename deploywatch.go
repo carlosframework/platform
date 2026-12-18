@@ -566,11 +566,17 @@ func groupByBox(hosts []*watchedHost) (map[string][]*watchedHost, []string) {
 // the latest word the watch has from the box.
 func boxDone(hs []*watchedHost) bool {
 	for _, h := range hs {
-		if !h.state.final() || !h.ro.SchedulerIdle {
+		if !rolloutSettled(h.state, h.ro) {
 			return false
 		}
 	}
 	return true
+}
+
+// rolloutSettled is boxDone's rule for one instance, which `carlos rollout
+// status` asks too.
+func rolloutSettled(s rolloutState, r *apiRollout) bool {
+	return s.final() && r.SchedulerIdle
 }
 
 func boxSummary(label string, hs []*watchedHost) string {
@@ -675,13 +681,20 @@ func (rw rolloutWatch) pendingDetail(h *watchedHost) string {
 		// A sign-in host's reasons are fixed (ruling R21): not the box's
 		// code, not the build it names.
 		return signinWatchBoxCannot
+	case r.Installed != "" && r.Installed != rw.ver && rw.signin:
+		return signinWatchBoxOther
+	}
+	return pendingReason(r, rw.ver)
+}
+
+// pendingReason is why an instance its box reports on is still pending.
+func pendingReason(r *apiRollout, ver string) string {
+	switch {
 	case r.Unavailable != "":
 		return rolloutwords.Unavailable(r.Unavailable)
 	case r.Installed == "":
 		return watchPendingNotInstalled
-	case r.Installed != rw.ver && rw.signin:
-		return signinWatchBoxOther
-	case r.Installed != rw.ver:
+	case r.Installed != ver:
 		return fmt.Sprintf(watchPendingOther, r.Installed)
 	case r.Attempt == status.AttemptQueued:
 		return watchPendingQueued

@@ -13,9 +13,9 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | both | 49 |
 | partial | 10 |
 | gap | 82 |
-| cli-only | 22 |
+| cli-only | 23 |
 | console-only | 22 |
-| Total | 185 |
+| Total | 186 |
 
 ## account
 
@@ -236,6 +236,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 |---|---|---|---|---|---|
 | ship | cli-only | `ship` |  |  | Builds and uploads from this machine. |
 | deploy | cli-only | `deploy` |  |  | Builds on this machine, then ships and promotes. |
+| rollout-status | cli-only | `rollout status` |  |  | Reads a promoted build's rollout once, without waiting. |
 | promote | both | `promote` | `GET /a/{sqid}/apps/{app}/releases`<br>`POST /a/{sqid}/apps/{app}/promote` |  |  |
 | rollback | both | `rollback` | `GET /a/{sqid}/apps/{app}/releases`<br>`POST /a/{sqid}/apps/{app}/rollback` |  |  |
 | canary-deploy | partial | `canary deploy` | `POST /a/{sqid}/apps/{app}/canary` |  | The console points a canary at a shipped version but gives it no host of its own. |

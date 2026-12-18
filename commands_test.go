@@ -97,6 +97,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"inference",
 		// App edge rules (carlos reserved, #1689 Task 7).
 		"reserved",
+		// A deploy followed from outside it.
+		"rollout",
 		// Image resizing at the edge (edge image resize plan 1, Task 14).
 		"images",
 	}

@@ -266,6 +266,7 @@ reserved set	customer	-	-	-	-	-
 reserved show	customer	-	-	-	-	-
 restart	customer	-	-	-	-	-
 rollback	customer	-	-	-	-	-
+rollout status	customer	-	-	-	-	-
 route	box-local	-	-	-	-	-
 routes	customer	-	-	-	-	-
 run	customer	-	-	-	-	-

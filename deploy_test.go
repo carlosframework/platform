@@ -702,6 +702,9 @@ type deployFakeConsole struct {
 	// the normal 200 — the RIDER case, Task 11.
 	promoteProposed bool
 
+	// promoteHeld makes a 200 promote say the bake window holds it.
+	promoteHeld bool
+
 	// mintDomain and mintPublicDomain answer a first static deploy's mint:
 	// the manifest door pins mintDomain, and the create door answers the
 	// record at <app>.<mintDomain> with public_host <app>.<mintPublicDomain>
@@ -821,7 +824,7 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 		fc.promoteMessage = input.Message
 		fc.mu.Unlock()
 		fc.mu.Lock()
-		proposed := fc.promoteProposed
+		proposed, held := fc.promoteProposed, fc.promoteHeld
 		fc.mu.Unlock()
 		if proposed {
 			w.WriteHeader(http.StatusAccepted)
@@ -831,7 +834,7 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 			})
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"result": "promoted", "held": false})
+		json.NewEncoder(w).Encode(map[string]any{"result": "promoted", "held": held})
 	})
 	mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/instances-manifest", func(w http.ResponseWriter, r *http.Request) {
 		fc.record(r)
@@ -907,6 +910,12 @@ func (fc *deployFakeConsole) setPromoteProposed(proposed bool) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	fc.promoteProposed = proposed
+}
+
+func (fc *deployFakeConsole) setPromoteHeld(held bool) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.promoteHeld = held
 }
 
 func (fc *deployFakeConsole) record(r *http.Request) {

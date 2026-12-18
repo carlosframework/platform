@@ -262,7 +262,7 @@ func deployAssetsToSave(flagSet bool, paths, saved []string) ([]string, bool) {
 // deployUsage is runDeploy's usage line (C11.23).
 const deployUsage = "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 	"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
-	"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--mail submit] [--assets <folder>]... [--no-assets] [--image-sizes <sizes>] [--no-image-sizes] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" +
+	"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--mail submit] [--assets <folder>]... [--no-assets] [--image-sizes <sizes>] [--no-image-sizes] [--temporary] [--ttl 7d] [--timeout 120s] [--json] [--no-wait] <files-or-site-dir>\n" +
 	"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
 
 // runDeploy is `carlos deploy`. API-mode only (spec §6): direct-bucket
@@ -301,8 +301,10 @@ func runDeploy(args []string) {
 	assetFlags := addDeployAssetFlags(fs)
 	var envValues deployEnvFlag
 	fs.Var(&envValues, "env", deployEnvFlagHelp)
+	announce := addDeployAnnounceFlags(fs)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
+	announce.begin()
 	envSet, envErr := parseDeployEnv(envValues)
 	if envErr != nil {
 		log.Fatalf("deploy: %v", envErr)
@@ -620,37 +622,12 @@ func runDeploy(args []string) {
 	if err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
-	// `carlos deploy` carries no --hotfix flag of its own — it always ships in
-	// order, so this is a plain false, never a refusal.
-	res, err := sess.promote(ctx, acct, *app, *ver, channel, false, false, message)
+	stop, err := announce.promote(ctx, deployedBuild{sess: sess, acct: acct, app: *app, build: *ver, stored: shipRes.Version, channel: channel,
+		instances: len(hosts), static: staticDeploy}, message)
 	if err != nil {
-		// A guarded channel turns promote into a 202 proposal (release
-		// pipelines v2 §4) rather than a landed write — *apiProposedError,
-		// not a refusal (Task 10 controller ruling). The ship above already
-		// succeeded (and printed its own "shipped" confirmation) and its
-		// bytes are real; only the promote is pending, so this exits
-		// CLEANLY (return, not log.Fatal) with its own message naming what
-		// happened and what's still needed — never runPromote's bare
-		// "proposed" line, which on its own would not say the ship had
-		// already landed, and never a second "shipped" line repeating what
-		// was just printed. The watch loop below must NOT run: nothing
-		// converges anywhere until the proposal is confirmed, so there is
-		// nothing yet to watch for.
-		var prop *apiProposedError
-		if errors.As(err, &prop) {
-			fmt.Fprintf(stdout, "the ship succeeded; promoting %s to %s is proposed and needs %d confirmation(s) at %s\n",
-				*ver, channel, prop.Needed, prop.ConsoleURL)
-			return
-		}
-		log.Fatalf("deploy: promote: %v", err) // a stable 403's console_url surfaces in err
+		log.Fatalf("deploy: %v", err)
 	}
-	fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, *ver, channel)
-	if res.Held {
-		mutedf(stdout, "%s\n", deployHeldLine(*app, channel, res.HeldUntil, time.Now()))
-		return // exit 0: the writes succeeded, the hold is policy (spec §6.6)
-	}
-	if len(hosts) == 0 {
-		mutedf(stdout, "no instance follows %s — promoted, nothing to watch (carlos instances create to add one)\n", channel)
+	if stop {
 		return
 	}
 	if staticDeploy {
