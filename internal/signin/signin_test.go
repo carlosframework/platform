@@ -124,7 +124,7 @@ func TestSigninPassSignVerify(t *testing.T) {
 	refuse("std alphabet", strings.NewReplacer("-", "+", "_", "/").Replace(raw), testNow)
 	refuse("empty", "", testNow)
 	refuse("huge", strings.Repeat("a", 5000)+"."+parts[1], testNow)
-	refuse("tampered", parts[0][:10]+"B"+parts[0][11:]+"."+parts[1], testNow)
+	refuse("tampered", tamperAt(parts[0], 10)+"."+parts[1], testNow)
 
 	// Shape refusals at sign time.
 	for name, mut := range map[string]func(*Pass){
@@ -354,7 +354,7 @@ func TestSigninAttemptToken(t *testing.T) {
 	refuse("expired", tok, key, time.Unix(at.Exp, 0))
 	refuse("other key", tok, bytes.Repeat([]byte{2}, 32), testNow)
 	refuse("short key", tok, key[:16], testNow)
-	refuse("tampered", b64+"."+macB64[:5]+"A"+macB64[6:], key, testNow)
+	refuse("tampered", b64+"."+tamperAt(macB64, 5), key, testNow)
 	remac := func(payload string) string {
 		pb := base64.RawURLEncoding.EncodeToString([]byte(payload))
 		m := hmac.New(sha256.New, key)
@@ -938,4 +938,15 @@ func TestSigninCutoffsStandAlone(t *testing.T) {
 	if !c.Voids(tSub, 1_799_999_000) || !c.Voids(strings.Repeat("b", 64), 1_799_990_000) {
 		t.Fatal("the index followed its list")
 	}
+}
+
+// tamperAt returns s with the character at i replaced by a different one.
+// A fixed replacement is a no-op whenever s already has that character
+// there, which a token with random content does 1 time in 64 (#2020).
+func tamperAt(s string, i int) string {
+	c := byte('A')
+	if s[i] == c {
+		c = 'B'
+	}
+	return s[:i] + string(c) + s[i+1:]
 }
