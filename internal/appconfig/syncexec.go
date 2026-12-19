@@ -851,11 +851,13 @@ func WithHostOutcome(outcome func(host string, done bool)) SyncOption {
 // the pass resolved for it, to WithHostOutcome and WithHostPathOutcome,
 // once the pass has gone through every route.
 func (o *syncOptions) reportOutcomes(done map[string]bool, paths map[string]string) {
-	for host, ok := range done {
-		if o.outcome != nil {
+	if o.outcome != nil {
+		for host, ok := range done {
 			o.outcome(host, ok)
 		}
-		if o.pathOutcome != nil {
+	}
+	if o.pathOutcome != nil {
+		for host, ok := range done {
 			o.pathOutcome(host, paths[host], ok)
 		}
 	}
