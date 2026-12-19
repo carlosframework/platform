@@ -478,12 +478,15 @@ func TestDeployJSONThenRolloutStatus(t *testing.T) {
 			if got["app"] != "shop" || got["build"] != "v2" || got["channel"] != tc.channel || got["result"] != tc.result || !strings.Contains(errOut, "shipped shop") {
 				t.Fatalf("got %v, stderr %q", got, errOut)
 			}
-			promoted := fc.callIndex("POST /api/cli/apps/ops/shop/promote")
+			fc.mu.Lock()
+			calls := slices.Clone(fc.calls)
+			fc.mu.Unlock()
+			promoted := slices.Index(calls, "POST /api/cli/apps/ops/shop/promote")
 			if promoted < 0 {
-				t.Fatalf("not promoted: %v", fc.calls)
+				t.Fatalf("not promoted: %v", calls)
 			}
-			if watched := slices.Contains(fc.calls[promoted:], instances); watched != tc.watched {
-				t.Fatalf("watched=%v, want %v: %v", watched, tc.watched, fc.calls)
+			if watched := slices.Contains(calls[promoted:], instances); watched != tc.watched {
+				t.Fatalf("watched=%v, want %v: %v", watched, tc.watched, calls)
 			}
 			if !tc.status {
 				return
