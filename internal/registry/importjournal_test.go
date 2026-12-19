@@ -185,6 +185,33 @@ func TestSwapForImportRefusesAChangedRow(t *testing.T) {
 	}
 }
 
+// #2040: a route named <host>.config that arrived after the swap's caller
+// checked for one still refuses the swap, in its transaction: config sync
+// would deliver nothing to the import under that name.
+func TestSwapForImportRefusesAConfigNameCollision(t *testing.T) {
+	reg := openTestRegistry(t)
+	old := legacyRow()
+	if err := reg.Upsert(old); err != nil {
+		t.Fatal(err)
+	}
+	stored := mustRoute(t, reg, old.Host)
+	other := legacyRow()
+	other.Host = old.Host + ".config"
+	if err := reg.Upsert(other); err != nil {
+		t.Fatal(err)
+	}
+	j := ImportJournal{Host: old.Host, SeedID: importSeedID, RecordKey: importRecordKey, Original: stored}
+	if err := reg.SwapForImport(j, swapRow()); !errors.Is(err, ErrImportJournal) {
+		t.Fatalf("swap beside a %s route: %v", other.Host, err)
+	}
+	if got := mustRoute(t, reg, old.Host); !reflect.DeepEqual(got, stored) {
+		t.Fatalf("the original row was replaced: %+v", got)
+	}
+	if jr := mustJournal(t, reg, old.Host); jr != nil {
+		t.Fatalf("a refused swap left a journal row: %+v", jr)
+	}
+}
+
 func TestSwapForImportRefusesAMissingRowAndAMalformedSwap(t *testing.T) {
 	reg := openTestRegistry(t)
 	old := legacyRow()

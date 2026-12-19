@@ -683,7 +683,10 @@ func TestImportRefusalOrder(t *testing.T) {
 }
 
 func TestImportSwapRequiresStorageEvidence(t *testing.T) {
-	for _, step := range []string{"missing", "unreadable", "held", "clean"} {
+	// collides: the storage check is clean, but a route named
+	// <host>.config would own the <host>.config.env the check let through
+	// as config sync's (#2040), so the import is refused all the same.
+	for _, step := range []string{"missing", "unreadable", "held", "collides", "clean"} {
 		t.Run(step, func(t *testing.T) {
 			s, sqid := shopSetup(t)
 			rec := newImport(sqid)
@@ -691,7 +694,13 @@ func TestImportSwapRequiresStorageEvidence(t *testing.T) {
 			if err := CreateRecord(ctx, s, rec); err != nil {
 				t.Fatal(err)
 			}
-			reg := regWith(t, addrRow(rec, sqid))
+			rows := []registry.Route{addrRow(rec, sqid)}
+			if step == "collides" {
+				other := addrRow(rec, sqid)
+				other.Host = rec.Host + ".config"
+				rows = append(rows, other)
+			}
+			reg := regWith(t, rows...)
 			before := mustGet(t, reg, rec.Host)
 			cfg := importCfg(t, nil)
 			if step != "missing" {
@@ -702,7 +711,7 @@ func TestImportSwapRequiresStorageEvidence(t *testing.T) {
 					if step == "unreadable" {
 						return false, errors.New("listing failed")
 					}
-					return step == "clean", nil
+					return step == "clean" || step == "collides", nil
 				}
 			}
 			if err := Reconcile(ctx, s, reg, cfg); err != nil {
@@ -712,7 +721,7 @@ func TestImportSwapRequiresStorageEvidence(t *testing.T) {
 			switch step {
 			case "missing", "unreadable":
 				wantUntouched(t, s, reg, rec, before)
-			case "held":
+			case "held", "collides":
 				j, err := reg.ImportJournal(rec.Host)
 				if err != nil || j != nil || got.State != seeds.StateRefused || !reflect.DeepEqual(before, mustGet(t, reg, rec.Host)) {
 					t.Fatal("changed route or journal despite leftovers", got.State, err)

@@ -68,3 +68,41 @@ func TestImportPathsClearRefusesLinkedStorage(t *testing.T) {
 		})
 	}
 }
+
+// TestImportPathsClearTakesTheRoutesOwnConfig pins #2040: config sync's flat
+// <host>.config.env for the address-backed route an import replaces does not
+// hold the name, while anything else under it still does.
+func TestImportPathsClearTakesTheRoutesOwnConfig(t *testing.T) {
+	const host = "shop.example.com"
+	dir := t.TempDir()
+	config := filepath.Join(dir, host+".config.env")
+	if err := os.WriteFile(config, []byte("A=1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ImportPathsClear(dir, host); err != nil || !ok {
+		t.Fatalf("refused the route's own config: %v %v", ok, err)
+	}
+	for _, other := range []string{host + ".config.env.tmp", host + ".env", host + ".db", host + ".config.envx"} {
+		t.Run(other, func(t *testing.T) {
+			p := filepath.Join(dir, other)
+			if err := os.WriteFile(p, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(p)
+			if ok, err := ImportPathsClear(dir, host); err != nil || ok {
+				t.Fatalf("accepted %s beside the config: %v %v", other, ok, err)
+			}
+		})
+	}
+	t.Run("link", func(t *testing.T) {
+		if err := os.Remove(config); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere"), config); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := ImportPathsClear(dir, host); ok {
+			t.Fatal("accepted a linked config file")
+		}
+	})
+}

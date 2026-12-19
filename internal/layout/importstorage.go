@@ -12,6 +12,9 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
+// configEnvName is config sync's flat file suffix (appconfig.configEnvSuffix).
+const configEnvName = ".config.env"
+
 // ImportPathsClear checks the installation paths before the journal grants
 // rollback authority. Even a lone key, symlink or unfamiliar file blocks the
 // swap. A prior rollback can leave empty instance directories behind.
@@ -36,6 +39,19 @@ func ImportPathsClear(dataDir, host string) (bool, error) {
 		name := entry.Name()
 		depth := strings.Count(path, "/") + 1
 		if depth == 1 {
+			// The route's rendered config is the one flat file an importable
+			// route may carry: config sync writes <host>.config.env for an
+			// opted-in address-backed route (appconfig.SyncExec), which is
+			// exactly the route an import replaces. It is config, never
+			// tenant data, and nothing restores it into the new instance. It
+			// stays where it is across the swap, so an abort finds the
+			// original route's config as it was (#2040). The import refuses
+			// a host where a route <host>.config exists, whose instance env
+			// has the same name (swapImport). Only a regular file: a link
+			// still refuses.
+			if name == host+configEnvName && entry.Type().IsRegular() {
+				return nil
+			}
 			if name == host || strings.HasPrefix(name, host+".") || strings.HasPrefix(name, host+"-") {
 				held = true
 				return fs.SkipAll

@@ -336,6 +336,15 @@ func (r *Registry) SwapForImport(j ImportJournal, next Route) error {
 		if stored == nil || !reflect.DeepEqual(*stored, j.Original) {
 			return fmt.Errorf("%w: the route at %s changed since it was checked", ErrImportJournal, j.Host)
 		}
+		// A route named <host>.config owns <host>.config.env as its instance
+		// env, so config sync would deliver nothing to the import (#2040).
+		// The swap's caller refuses one it sees; this refuses one that
+		// arrived since, and the next pass's check records the refusal.
+		if other, err := getRouteTx(tx, j.Host+".config"); err != nil {
+			return err
+		} else if other != nil {
+			return fmt.Errorf("%w: a route named %s.config shares %s's config file name", ErrImportJournal, j.Host, j.Host)
+		}
 		if _, err := tx.Exec(`DELETE FROM routes WHERE host = ? AND kind <> 'forward'`, j.Host); err != nil {
 			return err
 		}

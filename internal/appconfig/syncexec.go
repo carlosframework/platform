@@ -441,12 +441,16 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 	// done is WithHostOutcome's answer per in-scope host: false until the
 	// host's file is as this pass resolved it.
 	done := map[string]bool{}
+	// paths is each in-scope host's config path as this pass resolved it,
+	// from the row it delivered by (WithHostPathOutcome).
+	paths := map[string]string{}
 	for _, rt := range routes {
 		in, addrShape, sidecarShape := inScope(rt)
 		if !in {
 			continue
 		}
 		done[rt.Host] = false
+		paths[rt.Host] = ConfigEnvPath(dataDir, rt)
 		// A host the layout pass holds has its files between two
 		// directories, and either path this pass could pick would be the
 		// wrong one by the time the pass finishes. Nothing is written or
@@ -647,11 +651,7 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 			done[rt.Host] = true
 		}
 	}
-	if o.outcome != nil {
-		for host, ok := range done {
-			o.outcome(host, ok)
-		}
-	}
+	o.reportOutcomes(done, paths)
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
 	// review): an addr-shaped route whose app is DEFINITIVELY not opted in
 	// this pass (off, never configured, or an unrecognized exec_delivery
@@ -764,6 +764,7 @@ type syncOptions struct {
 	dirAbsent      func(host, dir string)
 	makeDir        bool
 	outcome        func(host string, done bool)
+	pathOutcome    func(host, path string, done bool)
 	hostWrites     hostwrite.Config
 	hostWriteCount int
 	overlays       *OverlayIndex
@@ -844,6 +845,29 @@ func SkipFenced(fenced func(host string) bool) SyncOption {
 // returned nil, and the agent took that as delivered).
 func WithHostOutcome(outcome func(host string, done bool)) SyncOption {
 	return func(o *syncOptions) { o.outcome = outcome }
+}
+
+// reportOutcomes hands each in-scope host's outcome, and the config path
+// the pass resolved for it, to WithHostOutcome and WithHostPathOutcome,
+// once the pass has gone through every route.
+func (o *syncOptions) reportOutcomes(done map[string]bool, paths map[string]string) {
+	for host, ok := range done {
+		if o.outcome != nil {
+			o.outcome(host, ok)
+		}
+		if o.pathOutcome != nil {
+			o.pathOutcome(host, paths[host], ok)
+		}
+	}
+}
+
+// WithHostPathOutcome is WithHostOutcome with the config path the pass
+// resolved for each host, from the very row it delivered by
+// (ConfigEnvPath): what the agent records a delivery at, so a row reshaped
+// under the same name, as an import's swap or rollback makes it, is never
+// taken as delivered at its new path (#2040).
+func WithHostPathOutcome(outcome func(host, path string, done bool)) SyncOption {
+	return func(o *syncOptions) { o.pathOutcome = outcome }
 }
 
 // execRouteBase is the lifecycle-managed-instance shape every exec route

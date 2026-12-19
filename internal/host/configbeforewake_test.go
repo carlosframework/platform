@@ -182,14 +182,31 @@ func TestConfigBeforeWakeFollowsWhatThePassesSettled(t *testing.T) {
 // deleted and created again under the same name is asked about afresh.
 func TestConfigSettledForgetsAHostACompletePassDoesNotName(t *testing.T) {
 	var s settledHosts
-	s.record(map[string]bool{"a": true, "b": true}, true)
-	s.record(map[string]bool{"c": true, "b": false}, false) // narrowed: only what it named
-	if !s.has("a") || s.has("b") || !s.has("c") {
-		t.Fatalf("after a narrowed pass: a %v, b %v, c %v; want a and c settled, b not", s.has("a"), s.has("b"), s.has("c"))
+	s.record(map[string]pathOutcome{"a": {"/a", true}, "b": {"/b", true}}, true)
+	s.record(map[string]pathOutcome{"c": {"/c", true}, "b": {"/b", false}}, false) // narrowed: only what it named
+	if !s.has("a", "/a") || s.has("b", "/b") || !s.has("c", "/c") {
+		t.Fatalf("after a narrowed pass: a %v, b %v, c %v; want a and c settled, b not", s.has("a", "/a"), s.has("b", "/b"), s.has("c", "/c"))
 	}
-	s.record(map[string]bool{"c": true}, true)
-	if s.has("a") || !s.has("c") {
-		t.Fatalf("after a complete pass without a: a %v, c %v", s.has("a"), s.has("c"))
+	s.record(map[string]pathOutcome{"c": {"/c", true}}, true)
+	if s.has("a", "/a") || !s.has("c", "/c") {
+		t.Fatalf("after a complete pass without a: a %v, c %v", s.has("a", "/a"), s.has("c", "/c"))
+	}
+}
+
+// A host is settled at the path the pass resolved for it. The same name at
+// another path, as an import's swap makes an address-backed route nested,
+// is not settled (#2040), and a host with no path is settled nowhere.
+func TestConfigSettledIsAtThePathItWasDeliveredTo(t *testing.T) {
+	var s settledHosts
+	s.record(map[string]pathOutcome{"shop": {"/data/shop.config.env", true}, "lost": {"", true}}, true)
+	if !s.has("shop", "/data/shop.config.env") {
+		t.Fatal("shop is not settled at the path it was delivered to")
+	}
+	if s.has("shop", "/data/instances/shop/shop.config.env") {
+		t.Fatal("shop is settled at its nested path, where nothing was delivered")
+	}
+	if s.has("lost", "") || s.has("lost", "/data/lost.config.env") {
+		t.Fatal("a host with no recorded path is settled")
 	}
 }
 
@@ -408,5 +425,21 @@ func TestSyncExecSerializedArmedServesOverlayListingFromIndex(t *testing.T) {
 	}
 	if got := s.count("List", prefix); got != 3 {
 		t.Fatalf("disarmed: lists = %d, want 3", got)
+	}
+}
+
+// #2040: an import swaps an address-backed route, which a pass settled at
+// its flat file, into a nested one under the same name. Its first wake, the
+// import's verification, must still get the bundle: settled at the flat path
+// is not settled at the nested one.
+func TestConfigBeforeWakeAfterAnImportSwap(t *testing.T) {
+	k := newWakeConfigKit(t, map[string]string{"WOODSTAR_WORLD": "https://woodstar.app"})
+	flat := filepath.Join(k.dd, k.rt.Host+".config.env")
+	configSettled.record(map[string]pathOutcome{k.rt.Host: {flat, true}}, true)
+
+	k.deliver(k.ctx, k.rt)
+
+	if b, err := os.ReadFile(k.cfgPath()); err != nil || string(b) != "WOODSTAR_WORLD=https://woodstar.app\n" {
+		t.Fatalf("after the swap, the bundle = %q, %v: the imported instance would wake without its config", b, err)
 	}
 }

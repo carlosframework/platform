@@ -248,6 +248,18 @@ func swapImport(ctx context.Context, s release.Store, reg *registry.Registry, cf
 			log.Printf("provision: %s: import deferred: storage check: %v", rec.Host, err)
 			return
 		}
+		// The storage check lets the route's own <host>.config.env through
+		// (#2040). A route named <host>.config would own that name too, as
+		// its instance env, so then the file is not known to be config
+		// sync's and the import is refused (appconfig.configNameCollides).
+		if clear {
+			other, err := reg.Get(rec.Host + ".config")
+			if err != nil {
+				log.Printf("provision: %s: import deferred: storage check: %v", rec.Host, err)
+				return
+			}
+			clear = other == nil
+		}
 		if !clear {
 			reason = "The box found other data for this hostname. Ask a system operator to check it."
 		}

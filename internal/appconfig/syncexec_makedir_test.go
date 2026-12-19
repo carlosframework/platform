@@ -49,9 +49,20 @@ func TestSyncExecMakeInstanceDirWritesANestedRowWithNoDirectory(t *testing.T) {
 
 	absent = 0
 	done := map[string]bool{}
+	type pathDone struct {
+		path string
+		done bool
+	}
+	paths := map[string]pathDone{}
 	if err := SyncExec(ctx, reg, s, testKeys(t, pk, nil), dd, bounce, "", ack, waits, MakeInstanceDir(),
-		WithHostOutcome(func(h string, ok bool) { done[h] = ok })); err != nil {
+		WithHostOutcome(func(h string, ok bool) { done[h] = ok }),
+		WithHostPathOutcome(func(h, p string, ok bool) { paths[h] = pathDone{p, ok} })); err != nil {
 		t.Fatalf("SyncExec: %v", err)
+	}
+	// The path outcome names the file the pass wrote, from the row it
+	// delivered by: what the agent's settlement records (#2040).
+	if want := (pathDone{filepath.Join(dir, host+".config.env"), true}); paths[host] != want {
+		t.Fatalf("path outcome = %+v, want %+v", paths[host], want)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, host+".config.env"))
 	if err != nil || string(got) != "LOG_LEVEL=debug\n" {

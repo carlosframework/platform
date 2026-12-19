@@ -144,11 +144,17 @@ var wakeConfigLegs = configLegs{
 // bucket. A host a pass left undone (its instance directory not made yet,
 // its bundle unread) is not in it, nor is one no pass has named: those are
 // the wakes that run a pass of their own.
+//
+// A host is settled AT the config path the pass resolved for it, from the
+// row the pass delivered by (appconfig.WithHostPathOutcome). A row whose
+// shape changes under the same name, as an import's swap makes an
+// address-backed route nested, has a new path, and is not settled there
+// until a pass names it again (#2040).
 var configSettled settledHosts
 
 type settledHosts struct {
 	mu    sync.Mutex
-	hosts map[string]bool
+	hosts map[string]string
 	// asked is when a wake last ran a pass of its own for a host
 	// (configBeforeWakeRetry). now is the clock; nil is time.Now.
 	asked map[string]time.Time
@@ -199,25 +205,37 @@ func (s *settledHosts) dueAt(host string, record bool) bool {
 // or no longer a shape that takes one) and is forgotten: a host created
 // again under the same name is asked about afresh. A narrowed or failed
 // pass only updates the hosts it named.
-func (s *settledHosts) record(outcomes map[string]bool, complete bool) {
+//
+// Each outcome carries the path the pass resolved for the host; one with
+// no path is recorded undone: settled nowhere.
+func (s *settledHosts) record(outcomes map[string]pathOutcome, complete bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if complete || s.hosts == nil {
-		s.hosts = map[string]bool{}
+		s.hosts = map[string]string{}
 	}
-	for host, done := range outcomes {
-		if done {
-			s.hosts[host] = true
+	for host, o := range outcomes {
+		if o.done && o.path != "" {
+			s.hosts[host] = o.path
 		} else {
 			delete(s.hosts, host)
 		}
 	}
 }
 
-func (s *settledHosts) has(host string) bool {
+// pathOutcome is one host's outcome from a pass: where its config is, and
+// whether the pass left it as resolved.
+type pathOutcome struct {
+	path string
+	done bool
+}
+
+// has reports whether host is settled at path.
+func (s *settledHosts) has(host, path string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.hosts[host]
+	at, ok := s.hosts[host]
+	return ok && at == path
 }
 
 // syncExecLocked is one SyncExec pass under configSyncMu, which the caller
@@ -230,10 +248,12 @@ func (s *settledHosts) has(host string) bool {
 func syncExecLocked(ctx, ackCtx context.Context, keep func(registry.Route) bool, reg *registry.Registry, store release.Store, keys appconfig.Keys, dd string, legs configLegs, more []appconfig.SyncOption, writes ...hostwrite.Config) error {
 	pending := map[string]string{}
 	outcomes := map[string]bool{}
+	delivered := map[string]pathOutcome{}
 	opts := []appconfig.SyncOption{
 		appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) }),
 		appconfig.WhenInstanceDirAbsent(func(host, dir string) { pending[host] = dir }),
 		appconfig.WithHostOutcome(func(host string, done bool) { outcomes[host] = done }),
+		appconfig.WithHostPathOutcome(func(host, path string, done bool) { delivered[host] = pathOutcome{path: path, done: done} }),
 	}
 	if keep != nil {
 		opts = append(opts, appconfig.WithRouteFilter(keep))
@@ -260,7 +280,7 @@ func syncExecLocked(ctx, ackCtx context.Context, keep func(registry.Route) bool,
 	// A filtered pass names only the routes it kept, so it is never
 	// complete: a host it left out keeps its wait (pendingDirs.record).
 	configDirsPending.record(pending, outcomes, err == nil && keep == nil)
-	configSettled.record(outcomes, err == nil && keep == nil)
+	configSettled.record(delivered, err == nil && keep == nil)
 	return err
 }
 
@@ -293,7 +313,7 @@ func deliverConfigBeforeWake(wake context.Context, rt registry.Route, reg *regis
 	if !appconfig.ExecSpawned(rt) {
 		return
 	}
-	if _, err := os.Lstat(appconfig.ConfigEnvPath(dd, rt)); err == nil || configSettled.has(rt.Host) || configSettled.askedLately(rt.Host) {
+	if _, err := os.Lstat(appconfig.ConfigEnvPath(dd, rt)); err == nil || configSettled.has(rt.Host, appconfig.ConfigEnvPath(dd, rt)) || configSettled.askedLately(rt.Host) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(wake, configBeforeWakeBudget)
@@ -320,7 +340,7 @@ func deliverConfigBeforeWake(wake context.Context, rt registry.Route, reg *regis
 	// starts here. The pass it waited behind may have settled the host, and
 	// another wake of it may have run this pass in the meantime: either
 	// leaves nothing to ask.
-	if configSettled.has(host) || !configSettled.due(host) {
+	if configSettled.has(host, appconfig.ConfigEnvPath(dd, rt)) || !configSettled.due(host) {
 		return
 	}
 	only := func(r registry.Route) bool { return r.Host == host }

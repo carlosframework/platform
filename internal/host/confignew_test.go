@@ -136,7 +136,7 @@ func TestNewRoutesConfigIsWrittenBeforeTheRestOfThePass(t *testing.T) {
 	if b, _ := os.ReadFile(configFileOf(legs.dd, "shop.example.com")); string(b) != "APP=shop\n" {
 		t.Fatalf("shop's config after the pass = %q", b)
 	}
-	if !configSettled.has("deli.example.com") {
+	if !configSettled.has("deli.example.com", configFileOf(legs.dd, "deli.example.com")) {
 		t.Fatal("deli is not settled: its first wake would run a pass of its own")
 	}
 }
