@@ -3,6 +3,808 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.64.0",
+      "date": "2026-12-19",
+      "sha": "ea4c033549d007e6126b5d4eb0bb07b6193fbe83",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.64.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Check a deploy from another terminal.** Run `carlos deploy --no-wait --json` to get the build and promotion result in one line of JSON. Then use `carlos rollout status --app shop` to see how far the current build has got on each instance. Add the build ID to check a particular release. You can check a sleeping instance without waking it.\n- **Deploys recognise redirects.** If your site redirects every request, `carlos deploy` now checks the version on the redirect itself. It used to follow the redirect and wait for your version to appear on the other site.\n- **List every domain on your account.** Run `carlos domains list --all` even if you have an app set in `.carlos/config`. With no app selected, `carlos domains list` gives you the same list. To check a domain's DNS right away, open it in the console and choose **Check now**.\n- **Follow your first release in the console.** When you create an app, you can see its address and choose whether to deploy it yourself or ask an agent. You can find the instructions again under **How to deploy** on the app's **Overview** page.\n- **Tie a stateless instance to the only box in a fleet.** If you own the account, you can now do this before you add a second box, even if the first box hasn't reported serving the instance. Run `carlos instances label` with the app and hostname to check which box you can use.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time. On each box, update instance control before the agent. With host claims off, the agent waits for old services to stop before reassigning a hostname. If new hosts are waiting, check the logs for `host_mint_deferred` with `reason=controller` or for `UNSWEPT` after a failed startup check.\n- **Choose which accounts can create managed fleets and add boxes.** Upgrade every console first. Run `carlos system managed-fleets set --allow-accounts abc,def` with the full list of account IDs. Removing an account leaves its boxes running. A launch already sent to the provider can still finish.\n- **Before rolling back a console with an account list, disable managed fleets.** Keep the list in place until pending operations finish. Then run `carlos system managed-fleets set --clear-allow-accounts` and check that `carlos system managed-fleets show` still reports `\"enabled\": false`. Leave managed fleets disabled until every console can enforce the list again.\n- **Leave the seeds floor in place during the roll.** Importing under a previously used hostname with `--release-for` requires proof of ownership and seeds protocol 5. Publishing the floor from this console raises it to 5 for the whole deployment. Wait until every box and its rollback copy support protocol 5.\n- **Older group members cannot boot with the new apps domain setting.** Leave `PLATFORM_APPS_DOMAIN` out of shared settings until every group is up to date. Before you set it, check every region as described in “Group members: the apps domain” in `docs/region-ha-runbook.md`. Group members still don't support custom domains.\n- **Check your storage prefix before updating the `region-host` module.** The new permissions assume `CARLOS_HIBERNATE_PREFIX=instances`. The host role no longer grants permission to delete individual versions from the regional data bucket. Leave host claims and Phase 1 moves off.\n- **Upgrade every edge before sending root-domain pages through an edge door.** Requests through the door now bypass shared caches, even when another box serves the page. Every box that can receive a forwarded request needs this update.\n- **Leave `CONSOLE_REGION_SECRETS_PUBKEYS` unset.** The console can't yet check whether a key once belonged to another region."
+      },
+      "changes": [
+        {
+          "sha": "ea4c033549d007e6126b5d4eb0bb07b6193fbe83",
+          "date": "2026-12-18",
+          "subject": "region-host: narrow data-bucket version grants (#478)",
+          "branch": "region-host-version-grant-478",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/region-host-version-grant-478",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 478,
+              "title": "Flagship IAM drift: the next full region-host apply would grant s3:DeleteObjectVersion unscoped",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        },
+        {
+          "sha": "599bbe3f6311e8b1707ca3e913dfee54d13c9588",
+          "date": "2026-12-18",
+          "subject": "managed fleets: operator account allow-list (#2010)",
+          "branch": "managed-fleets-allowlist-2010",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-fleets-allowlist-2010",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 2010,
+              "title": "Managed fleets: an operator list of accounts allowed to launch boxes",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-system-managed-fleets-set"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "832af39026ae408e086e12db8f71eabdc39e7b90",
+          "date": "2026-12-18",
+          "subject": "Drain a host's old units before a claims-off re-mint (#1985)",
+          "branch": "host-retire-fence-1985",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/host-retire-fence-1985",
+          "commits": 15,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1985,
+              "title": "Host reassignment does not stop the old app's units first",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "4912f51f7f1afc9646bda61edc75baf13e4e0f8b",
+          "date": "2026-12-18",
+          "subject": "tests: fix the signin std-alphabet flake; media witness reports exits",
+          "branch": "test-flakes-2029-2030",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/test-flakes-2029-2030",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 2029,
+              "title": "TestSigninPassSignVerify std-alphabet case is flaky",
+              "state": "closed"
+            },
+            {
+              "id": 2030,
+              "title": "TestServeMediaWiring flakes: serve exited before listening",
+              "state": "open"
+            },
+            {
+              "id": 2033,
+              "title": "#2029: std-alphabet case always changes the token",
+              "state": "closed"
+            },
+            {
+              "id": 2034,
+              "title": "#2030: root cause not found locally (ruled-out list in #2030); diagnostics added",
+              "state": "closed"
+            },
+            {
+              "id": 2035,
+              "title": "#2030: fix the cause once a CI failure reports how serve ended",
+              "state": "open"
+            },
+            {
+              "id": 2036,
+              "title": "Astra review",
+              "state": "closed"
+            },
+            {
+              "id": 2037,
+              "title": "CI green, then merge on Paul's go",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "3fa1220e41896807d48553bcd77a0dc4eb978a02",
+          "date": "2026-12-18",
+          "subject": "tests: clear the SA9003 empty branch in regionsecrets_test.go",
+          "branch": "fix-sa9003-regionsecrets",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fix-sa9003-regionsecrets",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 202,
+              "title": "Placing an instance outside the home region at creation: what an app needs before it can offer region choice",
+              "state": "open"
+            },
+            {
+              "id": 1954,
+              "title": "Proposal: run staticcheck on branches that change Go files",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "26594bc5194c03b17f8e2aa772a2f944c3419f6e",
+          "date": "2026-12-18",
+          "subject": "signin: sink test keeps its edge port bound on DNS failures (#2021)",
+          "branch": "signin-sink-flake-2021",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/signin-sink-flake-2021",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2021,
+              "title": "Flaky: TestSigninWatchSinkPrintsOnlyFixedLines, deploy did not fail",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "1f2384afffb3336755f633535cfd58c928c5994d",
+          "date": "2026-12-18",
+          "subject": "cli: carlos rollout status, and carlos deploy --json and --no-wait",
+          "branch": "rollout-status",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/rollout-status",
+          "commits": 13,
+          "discussions": [
+            {
+              "id": 1,
+              "title": "Flagship went fully dark on memory pressure (2026-08-28): one tenant can take the box, and nothing notices",
+              "state": "open"
+            },
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1972,
+              "title": "A credential that can read a rollout but cannot promote",
+              "state": "open"
+            },
+            {
+              "id": 1973,
+              "title": "The instance list drops a record it cannot read without saying so",
+              "state": "open"
+            },
+            {
+              "id": 1974,
+              "title": "rollout-status stopped after review round 2 (AGENTS.md rule 2): a choice for Paul",
+              "state": "open"
+            },
+            {
+              "id": 1975,
+              "title": "--account-id without --app can pick an app from another account",
+              "state": "open"
+            },
+            {
+              "id": 2031,
+              "title": "rollout status prints box-supplied text for sign-in apps",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#following-a-deploy-from-somewhere-else",
+            "/docs/cli#carlos-rollout"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            },
+            {
+              "person": "Dylan Schiemann"
+            }
+          ]
+        },
+        {
+          "sha": "65470b6ecb96d0ed265cebc4c17dd9bd2a2843de",
+          "date": "2026-12-18",
+          "subject": "docs: binary JIT downgrade checks from the dev drill (#1984)",
+          "branch": "jit-downgrade-drill",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/jit-downgrade-drill",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 1984,
+              "title": "Binary-app jit opt-in (GitHub #405)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "ebb70edac55de138f147628fc2c7ac62b36656cb",
+          "date": "2026-12-18",
+          "subject": "instancectl: no reload for empty or absent gen drop-in dirs (#2009)",
+          "branch": "wake-reload-emptydir-2009",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/wake-reload-emptydir-2009",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2009,
+              "title": "v0.63.0 dev canary misses cold-wake target after generation cleanup",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0325d49396ef66b552f217c49d569901f14308a4",
+          "date": "2026-12-18",
+          "subject": "deploy, domains: fix redirect watch and point messages (#2012)",
+          "branch": "deploy-redirect-watch",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/deploy-redirect-watch",
+          "commits": 10,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2012,
+              "title": "carlos deploy times out on a redirect-only static site",
+              "state": "closed"
+            },
+            {
+              "id": 2022,
+              "title": "Deploy watch reads the version without following redirects",
+              "state": "closed"
+            },
+            {
+              "id": 2023,
+              "title": "domains point: shipped-but-not-promoted message",
+              "state": "closed"
+            },
+            {
+              "id": 2024,
+              "title": "domains point: no DNS guidance for platform-hosted zones",
+              "state": "closed"
+            },
+            {
+              "id": 2025,
+              "title": "Tests",
+              "state": "closed"
+            },
+            {
+              "id": 2026,
+              "title": "Astra review",
+              "state": "closed"
+            },
+            {
+              "id": 2027,
+              "title": "Copy review of changed CLI strings",
+              "state": "closed"
+            },
+            {
+              "id": 2028,
+              "title": "CI green, then merge on Paul's go",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "7b2a092d9adcdf51714a3ceb0b735cd19728655a",
+          "date": "2026-12-18",
+          "subject": "signin: tamper tests always change a character (#2020)",
+          "branch": "signin-flake-2020",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/signin-flake-2020",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2020,
+              "title": "Flaky: TestSigninAttemptToken tamper is a no-op 1 time in 64",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "52ca2ffff8df9251ac1aed24e048258867cf16e3",
+          "date": "2026-12-18",
+          "subject": "docs: record Paul's approval of the region secrets key copy (P9)",
+          "branch": "p9-region-secrets-copy-approval",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/p9-region-secrets-copy-approval",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        },
+        {
+          "sha": "e7d40b8fcb2ebaa6a3b516a3615fd88fe8ad93cd",
+          "date": "2026-12-18",
+          "subject": "Seal app secrets for each configured region the app names (#202 R2)",
+          "branch": "one-platform-p9-region-secrets-key",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/one-platform-p9-region-secrets-key",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 202,
+              "title": "Placing an instance outside the home region at creation: what an app needs before it can offer region choice",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-secrets"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "963d7a78d225302b81ab4510e9700bf08c4f1b78",
+          "date": "2026-12-18",
+          "subject": "Keep edge-door traffic out of every shared edge cache (one-platform P15)",
+          "branch": "one-platform-p15-door-cache",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/one-platform-p15-door-cache",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 2002,
+              "title": "instances import: take a name the hostname history already holds, on evidence",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "bfb6cfb2bb904c3dce071b9547354c1e165d2366",
+          "date": "2026-12-18",
+          "subject": "Add v0.63.1 to the platform changelog",
+          "branch": "changelog-v0.63.1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.63.1",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2009,
+              "title": "v0.63.0 dev canary misses cold-wake target after generation cleanup",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "f1a0827544e3b3d3aed891f3e0b8a748cb2ccd84",
+          "date": "2026-12-18",
+          "subject": "cli: domains list without --app lists the account's domains (#2011)",
+          "branch": "domains-list-account",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/domains-list-account",
+          "commits": 7,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2011,
+              "title": "carlos domains list can't show account-level domains",
+              "state": "closed"
+            },
+            {
+              "id": 2013,
+              "title": "Console route: none needed, GET /api/cli/accounts/{account}/domains already on main",
+              "state": "closed"
+            },
+            {
+              "id": 2014,
+              "title": "CLI: domains list without --app prints the account's domains",
+              "state": "closed"
+            },
+            {
+              "id": 2015,
+              "title": "Docs and usage text for domains list",
+              "state": "closed"
+            },
+            {
+              "id": 2016,
+              "title": "Tests: handler, router-wired route, CLI table",
+              "state": "closed"
+            },
+            {
+              "id": 2017,
+              "title": "Astra review",
+              "state": "closed"
+            },
+            {
+              "id": 2018,
+              "title": "Copy review of new CLI strings",
+              "state": "closed"
+            },
+            {
+              "id": 2019,
+              "title": "CI green, then merge on Paul's go",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-domains"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "17ebecc9a69ead5c61fbc08be2f8457755663ae9",
+          "date": "2026-12-18",
+          "subject": "instancectl: skip needless reloads after generation stops (#2009)",
+          "branch": "wake-reload-2009",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/wake-reload-2009",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 405,
+              "title": "Binary size: main is about 0.5 MB under the ceiling again",
+              "state": "open"
+            },
+            {
+              "id": 2009,
+              "title": "v0.63.0 dev canary misses cold-wake target after generation cleanup",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "c38c32e6750d8115e780de2b9866ecf9ec59010c",
+          "date": "2026-12-18",
+          "subject": "Import hostname reuse on evidence (#2002)",
+          "branch": "one-platform-p2-import-name-reuse",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/one-platform-p2-import-name-reuse",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 2002,
+              "title": "instances import: take a name the hostname history already holds, on evidence",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-instances"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        },
+        {
+          "sha": "fdd56a9fe4978f97ab6358dbabf3c095457a1b7b",
+          "date": "2026-12-17",
+          "subject": "Install sign-in renewal test hooks before starting the worker",
+          "branch": "signin-renew-test-sync",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/signin-renew-test-sync",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        },
+        {
+          "sha": "56220d2f728f9446a8e0200d92e0da915dfc5717",
+          "date": "2026-12-17",
+          "subject": "changelog: add v0.63.0",
+          "branch": "release-v0.63.0-changelog",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/release-v0.63.0-changelog",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        },
+        {
+          "sha": "d66d09fddabddad5959489ca3efc3a0b765df667",
+          "date": "2026-12-17",
+          "subject": "fleets: let owners tie stateless instances on one-box fleets (#1784)",
+          "branch": "stateless-tie-1784",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/stateless-tie-1784",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 1784,
+              "title": "A stateless instance that never ran can't be tied, and blocks fleets boxes add",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "af5655c5c025e058dc5004da3ae631a20316a514",
+          "date": "2026-12-17",
+          "subject": "console: domain plan gate with an upgrade link, and Check now",
+          "branch": "console-plan-gates",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-plan-gates",
+          "commits": 8,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d686e15dfba4082ab33ea1f067a30bcf64a0f315",
+          "date": "2026-12-17",
+          "subject": "console: creating an app is the start of a journey",
+          "branch": "create-app-journey",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/create-app-journey",
+          "commits": 3,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "5d3e25920b183a2af888dd547ba0be3aa0d55b49",
+          "date": "2026-12-17",
+          "subject": "edge: a holder's TLS name refusal marks only its host (#2006)",
+          "branch": "holder-tls-name-2006",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/holder-tls-name-2006",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1091,
+              "title": "HA pool members serve only the canary account's wildcard cert",
+              "state": "open"
+            },
+            {
+              "id": 2006,
+              "title": "Forward TLS name refusal marks the holder box unreachable: 503s",
+              "state": "open"
+            },
+            {
+              "id": 2007,
+              "title": "#2006 follow-ups: host-local ordering of TLS name refusals",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "c011d0f5fff0f81f985f1443473596e08e89ad26",
+          "date": "2026-12-17",
+          "subject": "region HA: pool members serve every account's wildcard (#1091)",
+          "branch": "ha-pool-apps-domain",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-pool-apps-domain",
+          "commits": 22,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1091,
+              "title": "HA pool members serve only the canary account's wildcard cert",
+              "state": "open"
+            },
+            {
+              "id": 1883,
+              "title": "Plan: write (docs/superpowers/plans/2026-12-11-ha-pool-apps-domain-1091.md)",
+              "state": "closed"
+            },
+            {
+              "id": 1884,
+              "title": "Plan review: Astra + Fable (max three rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1885,
+              "title": "Task 1: PLATFORM_APPS_DOMAIN in the host.env allowlist",
+              "state": "closed"
+            },
+            {
+              "id": 1886,
+              "title": "Task 2: members never arm the domains loop (+2b pending nudge)",
+              "state": "closed"
+            },
+            {
+              "id": 1887,
+              "title": "Task 3: pin issuer/member wildcard parents for member-only hosts",
+              "state": "closed"
+            },
+            {
+              "id": 1888,
+              "title": "Task 4: runbook text (copy-reviewed)",
+              "state": "closed"
+            },
+            {
+              "id": 1889,
+              "title": "Task 5: census card + Astra verdict on #280",
+              "state": "closed"
+            },
+            {
+              "id": 1890,
+              "title": "Branch review: Astra + Fable (max three rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 1891,
+              "title": "Merge on green",
+              "state": "closed"
+            },
+            {
+              "id": 1892,
+              "title": "Dev witness (after release, #421 window)",
+              "state": "open"
+            },
+            {
+              "id": 1893,
+              "title": "Plan round 2: stopping rule 2 on member DNS set and rollout; cut proposed",
+              "state": "open"
+            },
+            {
+              "id": 1894,
+              "title": "Custom domains on HA apps homed on group members: no DNS stamp, no certificate",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.63.1",
       "date": "2026-12-18",
       "sha": "5ac3c74ccb32c76e7fd17e0f56ae75402635b424",
