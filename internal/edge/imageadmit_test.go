@@ -122,7 +122,10 @@ func TestSlotsNeverExceeded(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				<-time.After(time.Duration(i%20) * 100 * time.Millisecond)
+				// Never After(0): synctest fires a timer already due on the
+				// goroutine that reads it, and under -race several at once
+				// can crash the race detector (#2048).
+				<-time.After(time.Duration(1+i%20) * 100 * time.Millisecond)
 				release, ok := a.acquire(context.Background(), fmt.Sprintf("abc/app%d", i%3), i%2 == 0)
 				if !ok {
 					return
