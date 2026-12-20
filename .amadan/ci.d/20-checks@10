@@ -74,7 +74,7 @@ set -eu
 shard=${AMADAN_SHARD:?this step must be run by amadan CI, which sets AMADAN_SHARD}
 shards=${AMADAN_SHARD_COUNT:?this step must be run by amadan CI, which sets AMADAN_SHARD_COUNT}
 
-checks="race staticcheck+code-health+govulncheck cross:0 cross:1 cross:2 cross:3 cross:4 minio-contract gitleaks code-health-record+wasm"
+checks="race staticcheck+code-health+govulncheck cross:0 cross:1 cross:2 cross:3 cross:4 minio-contract gitleaks+image-helper code-health-record+wasm"
 main_only="race staticcheck govulncheck"
 
 # The fences. The shard count in this file's name must be the number of

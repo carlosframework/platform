@@ -1,0 +1,53 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "readme.release.step4",
+      "text": "It verifies the pinned archives and extracts five runtime files for each Linux architecture: `runsc`, `gvisor-sentry`, `runsc-fd-parking`, `gvisor-proc-umounter` and `gvisor-sentry-prewarmer`, each suffixed with `-linux-amd64` or `-linux-arm64`. It also downloads the pinned image helper, `carlos-image-linux-amd64` and `carlos-image-linux-arm64`, and checks each file's sha256. Generate the checksums only after all twelve files are present.",
+      "original": "It verifies the pinned archives and extracts five runtime files for each Linux architecture: `runsc`, `gvisor-sentry`, `runsc-fd-parking`, `gvisor-proc-umounter` and `gvisor-sentry-prewarmer`, each suffixed with `-linux-amd64` or `-linux-arm64`. It also downloads the pinned image helper, `carlos-image-linux-amd64` and `carlos-image-linux-arm64`, and checks each file's sha256. Generate the checksums only after all twelve files are present.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "readme.release.step5",
+      "text": "Write `SHA256SUMS.txt` over twenty files: six CLI downloads, two debs, ten runtime assets and the two image helper files.",
+      "original": "Write `SHA256SUMS.txt` over twenty files: six CLI downloads, two debs, ten runtime assets and the two image helper files.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "readme.release.step7",
+      "text": "to attach all twenty-six files: the twenty assets, `SHA256SUMS.txt`, its signature and the console's four files.",
+      "original": "to attach all twenty-six files: the twenty assets, `SHA256SUMS.txt`, its signature and the console's four files.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "ci-readme.checks.image-helper",
+      "text": "| image helper | `checks/image-helper` | the helper's contract, rules and memory tests and the edge's two-edge image tests, over the pinned arm64 `carlos-image`, fetched from the CI mirror by its digest |",
+      "original": "| image helper | `checks/image-helper` | the helper's contract, rules and memory tests and the edge's two-edge image tests, over the pinned arm64 `carlos-image`, fetched from the CI mirror by its digest |",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "ci-readme.shards.8",
+      "text": "| 8 | `gitleaks`, `image-helper`, in turn |",
+      "original": "| 8 | `gitleaks`, `image-helper`, in turn |",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ],
+  "review": "5qhwgtzimkg5hgtb3kg3s2bmwe",
+  "generation": 1
+}

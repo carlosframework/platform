@@ -1,0 +1,81 @@
+#!/bin/sh
+# The image helper's own tests, over the file this build pins.
+#
+# internal/imagehelper (the contract, the spec §7 rules and the memory
+# cap) and the edge's two-edge image tests run the helper program itself,
+# and skip unless CARLOS_IMAGE_HELPER names one. The gate has no helper
+# (CI has neither Docker nor Rust to build one), so without this step they
+# never run in CI. Here they run over the published file, fetched by the
+# digest internal/imagehelper/pin.go pins, so what is tested is exactly
+# what a box installs. The runner is arm64, so this is the arm64 file;
+# the amd64 file is tested on amd64 when it is built (image-helper/build.sh).
+#
+# The source is the CI mirror (the bucket minio-contract and opentofu.sh
+# use, public read on image-helper/ only; Paul, 2026-12-20), not the
+# GitHub release: GitHub answered 504 for every release download on
+# 2026-11-08. The digest makes the copy as trustworthy as the release.
+# Publishing a new helper means uploading both files to
+# image-helper/v<version>/ there as well as to the release.
+#
+# Until a helper is pinned there is nothing to test, and this passes.
+set -eu
+. .amadan/go-toolchain.sh
+
+for tool in curl sha256sum; do
+	command -v "$tool" >/dev/null 2>&1 || {
+		echo "$tool is required by this step but was not found on PATH" >&2
+		exit 1
+	}
+done
+
+MIRROR=https://carlos-ci-mirror-640012953448.s3.eu-west-1.amazonaws.com/image-helper
+pin=internal/imagehelper/pin.go
+
+# The constants, read from the file rather than from a Go program, so a
+# pin.go that does not build fails the gate instead of this step.
+pinned() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\"\$/\1/p" "$pin"; }
+
+version=$(pinned version)
+if [ -z "$version" ]; then
+	echo "no image helper is pinned yet ($pin): nothing to test"
+	exit 0
+fi
+case $(uname -m) in
+aarch64 | arm64) platform=linux-arm64 sum=$(pinned sha256LinuxARM64) ;;
+x86_64 | amd64) platform=linux-amd64 sum=$(pinned sha256LinuxAMD64) ;;
+*)
+	echo "no image helper for $(uname -m)" >&2
+	exit 1
+	;;
+esac
+case $sum in
+*[!0-9a-f]*) sum="" ;;
+esac
+[ ${#sum} -eq 64 ] || sum=""
+if [ -z "$sum" ]; then
+	echo "$pin pins version $version but no sha256 for $platform" >&2
+	exit 1
+fi
+
+dir=$(mktemp -d "${TMPDIR:-/tmp}/carlos-image-XXXXXX")
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 1' INT TERM
+url=$MIRROR/v$version/carlos-image-$platform
+helper=$dir/carlos-image-$platform
+echo "  carlos-image $version ($platform): downloading $url"
+curl -sfL --retry 3 -o "$helper" "$url"
+got=$(sha256sum <"$helper" | cut -d' ' -f1)
+if [ "$got" != "$sum" ]; then
+	echo "carlos-image digest mismatch: refusing to test it" >&2
+	echo "  want $sum" >&2
+	echo "  got  $got" >&2
+	echo "  from $url" >&2
+	exit 1
+fi
+chmod 0755 "$helper"
+echo "  carlos-image: downloaded, digest verified"
+
+CARLOS_IMAGE_HELPER=$helper
+export CARLOS_IMAGE_HELPER
+go test -count=1 -timeout 10m ./internal/imagehelper/...
+go test -count=1 -timeout 10m -run 'Image|Helper' ./internal/edge

@@ -9,9 +9,9 @@ import "github.com/carlosframework/platform/internal/imagewire"
 // The version is empty until a helper is published, and then no box resizes.
 // The three change together, in the commit that publishes a helper.
 const (
-	version          = ""
-	sha256LinuxAMD64 = ""
-	sha256LinuxARM64 = ""
+	version          = "1.0.0"
+	sha256LinuxAMD64 = "c5b21ba0f8ab72505b0739bc7753548a2225635f87fc21d54632c2e89dbb83fc"
+	sha256LinuxARM64 = "dc472eddebd49836198683dc802981b8d978d77528d1c8be8c49f12fd27db49f"
 )
 
 // Pin is the published helper for one platform.

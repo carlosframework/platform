@@ -50,6 +50,7 @@ on 2026-11-17, gitleaks on 2026-11-18, the OpenTofu module tests on
 | race detector | `checks/race` | `make race`: `go test -race` over the edge, activator, rootaws and systemd packages and host's loop and lease tests, sharded like the gate; see below |
 | `gitleaks` | `checks/gitleaks` | `make gitleaks`: v8.30.1 over the tracked files, after proving that planted keys are still reported; see below |
 | OpenTofu module tests | `10-gate` | `.amadan/opentofu.sh`: every `*.tftest.hcl` under `infra/` with pinned tofu 1.13.9 and providers from the CI mirror, beside `make test`; see below |
+| image helper | `checks/image-helper` | the helper's contract, rules and memory tests and the edge's two-edge image tests, over the pinned arm64 `carlos-image`, fetched from the CI mirror by its digest |
 | `wasm` | `checks/wasm` | `internal/secretseal` built and vetted with `GOOS=js GOARCH=wasm`: the envelope package the console's browser form will build (PQ secrets spec decision 4) |
 
 ## How the steps run
@@ -72,7 +73,7 @@ step at the same time. There are two steps:
 | 1 | `staticcheck`, `code-health`, `govulncheck`, in turn |
 | 2-6 | `cross`, one target each (`cross:0` to `cross:4`) |
 | 7 | `minio-contract` |
-| 8 | `gitleaks` |
+| 8 | `gitleaks`, `image-helper`, in turn |
 | 9 | `code-health-record`, `wasm`, in turn |
 
 What is kept apart is the three whole-module analyzers, from each other.

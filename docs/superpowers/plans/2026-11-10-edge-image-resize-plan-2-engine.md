@@ -173,8 +173,8 @@ Dependencies: nothing in `Cargo.lock` was younger than a week when it was locked
 - Until a version is published the version is empty, `Pin` answers "not published", and Task 6's units stay off.
 - The console copies the two files into the deployment's bucket with the rest of a release, by the release's signed checksums, as `mirrorRunscRelease` does. That is one unused file per architecture, under 8 MB, for a deployment without the feature, and nothing on its boxes.
 - [x] Tests: `TestPin`, `TestAnEmptyPinIsNotPublished`, `TestCutHoldsTheImageHelper`, `TestMirrorsTheImageHelper`. The console fetches a release's signed sums once for the runtime set and the helper (`mirrorBoxFiles`), and copies the helper the release names, not its own pin's, as it does the runtime.
-- [ ] Then the contract, rules and memory tests over the pinned file in CI (fetched by digest). The memory tests were first judged on amd64 on 2026-12-18, natively on docs-t1 over a build of `image-helper/build.sh amd64` (podman standing in for Docker): both pass, the largest sources in 6.4 s.
-- [ ] Publishing needs Paul's go (R0).
+- [x] Then the contract, rules and memory tests over the pinned file in CI (fetched by digest): `.amadan/checks/image-helper`, from R0 on. The memory tests were first judged on amd64 on 2026-12-18, natively on docs-t1 over a build of `image-helper/build.sh amd64` (podman standing in for Docker): both pass, the largest sources in 6.4 s.
+- [x] Publishing needs Paul's go (R0). Published 2026-12-20 on Paul's go; see R0.
 
 ### Task 6: Delivery, units and arming [RISKY (root, helper wire)]
 
@@ -246,7 +246,14 @@ Infrastructure and production changes need Paul's explicit go for each step belo
 
 ### R0: Publish the helper
 
-- [ ] Ask Paul. Build `image-helper` for both architectures with `build.sh`, run the contract and rules tests on each, and publish them as the release `image-helper-v<version>` on carlosframework/releases, not marked latest. Put their digests in `pin.go`. This comes before Task 5's last test and the merge.
+- [x] Ask Paul. Build `image-helper` for both architectures with `build.sh`, run the contract and rules tests on each, and publish them as the release `image-helper-v<version>` on carlosframework/releases, not marked latest. Put their digests in `pin.go`. This comes before Task 5's last test and the merge. Done 2026-12-20, after the merge (27797a4), on Paul's go. Built from main: arm64 natively on the Mac (OrbStack, `build.sh arm64`), amd64 natively on docs-t1 (podman); each build ran the crate's tests and `cargo audit`. Each file then passed `./internal/imagehelper/...` and `./internal/edge -run 'Image|Helper'` on its own architecture (arm64 in a `linux/arm64` golang container: 25 top-level tests, none skipped), first unpinned and again with the pin set. Published as [`image-helper-v1.0.0`](https://github.com/carlosframework/releases/releases/tag/image-helper-v1.0.0), not latest (v0.65.0 stays latest), and checked by downloading both files from the public URL:
+
+  | file | sha256 |
+  |---|---|
+  | `carlos-image-linux-amd64` | `c5b21ba0f8ab72505b0739bc7753548a2225635f87fc21d54632c2e89dbb83fc` |
+  | `carlos-image-linux-arm64` | `dc472eddebd49836198683dc802981b8d978d77528d1c8be8c49f12fd27db49f` |
+
+  `pin.go` pins version `1.0.0` and both digests; the README's release counts follow (ten runtime assets become twelve files in step 4, eighteen sums become twenty, twenty-four attachments twenty-six). Task 5's CI step is `.amadan/checks/image-helper`, chained after `gitleaks` on shard 8: it reads the pin from `pin.go`, fetches the runner's (arm64) file from the CI mirror (`carlos-ci-mirror-640012953448/image-helper/v1.0.0/`, public read on `image-helper/` only, added 2026-12-20 on Paul's choice of the mirror over the GitHub release), checks its digest and runs `./internal/imagehelper/...` and the edge's `Image|Helper` tests over it. A new helper version is uploaded there as well as to the release. Census for the pin: Astra approved the re-pinned `internal/imagehelper` envelope (`REVIEW-FINDINGS-image-helper-r0-astra-census.md`).
 
 ### R1: Release
 
