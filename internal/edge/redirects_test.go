@@ -231,13 +231,14 @@ func TestStaticRedirects(t *testing.T) {
 		{host, "/caf%C3%A9", 301, "/cafe", ""},
 		// A "#" in a capture is part of the file name, not its end.
 		{host, "/files/page", 200, "", "a doc"},
-		{host, "/files/page.html%23", 404, "", "404 page not found\n"},
+		{host, "/files/page.html%23", 404, "", "<!doctype html><p>custom not found"},
 		// The host rule matches its host only, and keeps the trailing slash.
 		{"www.example.com", "/about/", 301, "https://site.example.com/about/", ""},
 		{"WWW.Example.com.", "/style.css", 301, "https://site.example.com/style.css", ""},
 		{host, "/about/", 200, "", "about"},
-		// A rewrite to nothing is a plain 404; everything else hits /*.
-		{host, "/missing-rewrite", 404, "", "404 page not found\n"},
+		// A rewrite to nothing is a 404 with the tree's own 404.html (no
+		// rule is consulted twice); everything else hits /*.
+		{host, "/missing-rewrite", 404, "", "<!doctype html><p>custom not found"},
 		{host, "/nope", 404, "", "<!doctype html><p>custom not found"},
 		// The rules file is never served.
 		{host, "/_redirects", 404, "", "<!doctype html><p>custom not found"},

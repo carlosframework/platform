@@ -390,8 +390,9 @@ func TestStaticHeadersSecurityHeadersServed(t *testing.T) {
 // A site's own 404 page is HTML any visitor reaches by mistyping a URL, so it
 // carries the page-policy headers its path matches, as a 200 does. It keeps
 // the default Cache-Control and takes no cross-origin header: a 404 marked
-// immutable would pin a typo for a year. The edge's own plain 404 gets none
-// of the site's.
+// immutable would pin a typo for a year. The tree's root 404.html, served
+// with no rule (discussion #2050), is the same page and takes the same
+// headers. The edge's own plain 404 gets none of the site's.
 func TestStaticHeadersSecurityHeadersOnTheSitesErrorPage(t *testing.T) {
 	files := staticHeadersTree()
 	files["404.html"] = "<p>not here</p>"
@@ -412,31 +413,37 @@ func TestStaticHeadersSecurityHeadersOnTheSitesErrorPage(t *testing.T) {
 		"Referrer-Policy":         "no-referrer",
 		"X-Dns-Prefetch-Control":  "off",
 	}
-	for _, method := range []string{"GET", "HEAD"} {
-		resp, body := staticDo(t, srv, method, "/docs/missing", nil)
-		wantBody := files["404.html"]
-		if method == "HEAD" {
-			wantBody = ""
-		}
-		if resp.StatusCode != http.StatusNotFound || body != wantBody {
-			t.Fatalf("%s /docs/missing = %d %q, want 404 %q", method, resp.StatusCode, body, wantBody)
-		}
-		for name, want := range policy {
-			if got := resp.Header.Values(name); len(got) != 1 || got[0] != want {
-				t.Errorf("%s error page: %s = %q, want %q", method, name, got, want)
+	// /docs/missing reaches the page through the rule, /missing through the
+	// root 404.html alone.
+	for _, p := range []string{"/docs/missing", "/missing"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			resp, body := staticDo(t, srv, method, p, nil)
+			wantBody := files["404.html"]
+			if method == "HEAD" {
+				wantBody = ""
 			}
-		}
-		wantHeaders(t, method+" error page", resp, "no-cache", "")
-		for _, name := range []string{"Cross-Origin-Resource-Policy", "Timing-Allow-Origin"} {
-			if got := resp.Header.Values(name); got != nil {
-				t.Errorf("%s error page: %s = %q, want none", method, name, got)
+			if resp.StatusCode != http.StatusNotFound || body != wantBody {
+				t.Fatalf("%s %s = %d %q, want 404 %q", method, p, resp.StatusCode, body, wantBody)
+			}
+			for name, want := range policy {
+				if got := resp.Header.Values(name); len(got) != 1 || got[0] != want {
+					t.Errorf("%s %s error page: %s = %q, want %q", method, p, name, got, want)
+				}
+			}
+			wantHeaders(t, method+" "+p+" error page", resp, "no-cache", "")
+			for _, name := range []string{"Cross-Origin-Resource-Policy", "Timing-Allow-Origin"} {
+				if got := resp.Header.Values(name); got != nil {
+					t.Errorf("%s %s error page: %s = %q, want none", method, p, name, got)
+				}
 			}
 		}
 	}
 
-	resp, _ := staticDo(t, srv, "GET", "/missing", nil)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("GET /missing = %d, want 404", resp.StatusCode)
+	delete(files, "404.html")
+	srv, _ = headersEdge(t, files)
+	resp, body := staticDo(t, srv, "GET", "/missing", nil)
+	if resp.StatusCode != http.StatusNotFound || body != "404 page not found\n" {
+		t.Fatalf("GET /missing with no 404.html = %d %q, want the plain 404", resp.StatusCode, body)
 	}
 	// net/http's own nosniff on its error text is not the site's.
 	for _, name := range []string{"Content-Security-Policy", "Referrer-Policy", "X-Dns-Prefetch-Control"} {

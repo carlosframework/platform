@@ -6,7 +6,7 @@
 // says the app moved, and at least every 60s while it is asked for anything),
 // extracts the sha256-verified tar into <cacheDir>/<app>/<version>/, and
 // serves it with http.FileServer semantics — index.html for directories,
-// clean 404s. A pointer advance atomically swaps the served version (and the
+// clean 404s (the tree's own /404.html when it has one). A pointer advance atomically swaps the served version (and the
 // `current` symlink) without dropping a request.
 package edge
 
@@ -709,8 +709,8 @@ func existingDir(p string, err error) bool {
 
 // serveTree answers one request from an extracted version dir:
 // http.FileServer semantics with index.html for directories and a clean 404
-// (never a directory listing) when neither the file nor an index exists —
-// after the tree's _redirects (redirects.go) has had its say. A rule applies
+// (never a directory listing) when neither the file nor an index exists, the
+// tree's own /404.html when it has one (serveNotFound) — after the tree's _redirects (redirects.go) has had its say. A rule applies
 // only where no file answers the path, unless it is forced.
 //
 // It serves the file itself rather than through http.ServeFile, because
@@ -784,7 +784,7 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 			if ok && act.location == "" {
 				// A rewrite serves another file of the tree at this URL. It is
 				// looked up once: rules are not consulted a second time, and a
-				// destination with no file is a plain 404.
+				// destination with no file is a 404 (serveNotFound).
 				p, status, rewritten = act.file, act.status, true
 				continue
 			}
@@ -813,7 +813,7 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 			}
 		}
 		if !found {
-			http.NotFound(w, r)
+			s.serveNotFound(tree, guard, extra, w, r)
 			return
 		}
 		if !rewritten && isDir && r.URL.Path != "" && !strings.HasSuffix(r.URL.Path, "/") &&
@@ -869,6 +869,49 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 		s.serveFile(rep.path, p, rep.info, rep.contentType, status, extra, w, r)
 		return
 	}
+}
+
+// notFoundPage is the file at the root of a tree that serveNotFound sends
+// for a path nothing in the tree answers, as GitHub Pages, Netlify,
+// Cloudflare Pages and S3 website hosting send theirs (discussion #2050).
+const notFoundPage = "404.html"
+
+// serveNotFound answers a request that no file of the tree answers, after
+// the guard and the _redirects rules have had their say, a rewrite onto a
+// missing file included. When the tree has a regular file at /404.html, its
+// bytes go out under status 404, exactly as a `/* /404.html 404` rule ending
+// the site's _redirects would send them: through serveFile's non-200 path
+// (its own Content-Type, no validator, no-cache set here, and from extra
+// only pagePolicyHeaders), with the Markdown twin chosen by Accept, and
+// checked against the guard's hard tier as a rewrite's target is. Only the
+// root file counts, never one per folder. With none, it is the plain 404 a
+// tree has always given.
+func (s *staticSite) serveNotFound(tree servedTree, guard bool, extra http.Header, w http.ResponseWriter, r *http.Request) {
+	fp := filepath.Join(tree.dir, notFoundPage)
+	fi, err := os.Lstat(fp)
+	if err != nil || !fi.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	rep := selectStaticRepresentation(fp, fi, r.Header)
+	if guard {
+		target := "/" + notFoundPage
+		if rep.path != fp {
+			target = "/" + filepath.Base(rep.path)
+		}
+		if hit, ok := edgeguard.CheckTier(target, "", reqrec.TierHard); ok && guardDecide(w, r, hit) {
+			return
+		}
+	}
+	// Set here, not left to ServeHTTP: devbox mode (localstatic.go) calls
+	// serveTree directly and sets no Cache-Control, and a not-found page must
+	// be asked about again on every entry, so a path the site gains later is
+	// never hidden behind a remembered 404.
+	w.Header().Set("Cache-Control", "no-cache")
+	if rep.varies {
+		w.Header().Add("Vary", "Accept")
+	}
+	s.serveFile(rep.path, "/"+notFoundPage, rep.info, rep.contentType, http.StatusNotFound, extra, w, r)
 }
 
 // staticGuardPending reports whether the guard runs for r and a check here

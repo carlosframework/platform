@@ -603,6 +603,22 @@ Each page then has one address, and relative links in the page resolve
 against its own folder. If the site's `_redirects` rules name that path, or
 redirect its slash form, the folder is served at the path as asked instead.
 
+#### A not-found page for a static site
+
+Put a file named `404.html` at the top of the site directory. When no file
+answers a request, the edge sends that page with a 404 status, as GitHub
+Pages, Netlify and Cloudflare Pages do. Without one, the edge sends a plain
+text 404.
+
+- Only the `404.html` at the top counts. One in a folder is an ordinary
+  file.
+- `_redirects` rules apply first. A rule that ends in `404`, such as
+  `/docs/*  /docs-missing.html  404`, still picks its own page.
+- The page is sent with `Cache-Control: no-cache` and no `ETag`, so browsers
+  check again before reusing it and a missing page never sticks.
+- A `404.md` beside it is served to requests that prefer Markdown, as for
+  any other page.
+
 #### Response headers for a static site
 
 Put a file named `_headers` at the top of the site directory to set response
@@ -636,7 +652,7 @@ plain stylesheet or script tag works without it.
   lower in the file wins, so put general rules first and specific ones after
   them.
 - Headers are sent with a file served normally, including its 304 and range
-  responses. Redirects and errors don’t get them. A not-found page you set in `_redirects` gets only `Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy` and `X-DNS-Prefetch-Control`.
+  responses. Redirects and errors don’t get them. A not-found page, your `404.html` or one you set in `_redirects`, gets only `Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy` and `X-DNS-Prefetch-Control`.
 - A `Cache-Control` rule replaces the `no-cache` every file gets by default.
 
 These headers can be set:

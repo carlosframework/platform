@@ -1,6 +1,6 @@
 # Static sites: response headers by path (`_headers`)
 
-Status: draft rev 3, 2026-10-29 (rev 2: builder check, two minor points in 3.4 and 4.3; rev 3: Astra R1, findings marked **(R1-n)**; rev 4: Astra R2 READY AFTER FIXES, its three P2s marked **(R2-n)**. Review closed: no further rounds; 2026-11-21: four security headers added to 3.2 for Equipo's devbox previews, discussion 1323; 2026-11-26: those four also go on a `_redirects` 404 page, 4.3). Discussions #195 (item 2) and #450.
+Status: draft rev 3, 2026-10-29 (rev 2: builder check, two minor points in 3.4 and 4.3; rev 3: Astra R1, findings marked **(R1-n)**; rev 4: Astra R2 READY AFTER FIXES, its three P2s marked **(R2-n)**. Review closed: no further rounds; 2026-11-21: four security headers added to 3.2 for Equipo's devbox previews, discussion 1323; 2026-11-26: those four also go on a `_redirects` 404 page, 4.3; 2026-12-20: and on the tree's root `404.html`, 4.3, discussion #2050). Discussions #195 (item 2) and #450.
 Branch `static-headers`. Review budget: at most three Astra rounds; the
 review stops at the first round with no P1 (AGENTS.md, "Stopping rules").
 
@@ -238,6 +238,13 @@ site's own HTML, reached by any mistyped URL, so without them a page that
 must not be framed or load third-party content could be framed at
 `/anything-missing`. It still takes no `Cache-Control` or cross-origin
 header from the rules (2026-11-26).
+
+The tree's root `404.html`, which the edge serves under status 404 for a
+path no file or rule answers (2026-12-20, discussion #2050;
+`serveNotFound`, `internal/edge/static.go`), is the same kind of page and
+is sent exactly as a `/* /404.html 404` rule ending the site's
+`_redirects` would send it: the four page policy headers, `no-cache`, no
+validator.
 
 A matching `Cache-Control` rule **replaces** the default `no-cache` that
 `ServeHTTP` sets. Everything else about the answer is unchanged: the ETag,
