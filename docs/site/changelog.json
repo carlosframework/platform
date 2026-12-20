@@ -3,6 +3,139 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.65.0",
+      "date": "2026-12-19",
+      "sha": "a4b5fb21f5859270a28b54b51e76595ed0694d7c",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.65.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Keep a store's files in another region.** Run `carlos store create` with `--region` and one of the other regions your deployment offers, such as `--region eu-west-2`. Virus scanning only runs in the deployment's own region, so add `--unscanned` to accept that the store won't be scanned. Browser uploads and media conversion don't work with these stores yet. Once the store is granted, its region is fixed.\n- **Import a route that has its own settings.** `carlos instances import --replaces` no longer refuses a route because the box holds its settings file. The new instance gets its settings on its first wake.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time. The import change is on the boxes, so an import only succeeds once the box that serves the route runs this release.\n- **List the extra store regions on the console.** Set `CARLOS_STORE_REGIONS` to a comma-separated list of regions beside `CARLOS_STORE_REGION`. The console won't start if the list is malformed or if `CARLOS_STORE_ENDPOINT` is also set. Taking a region out of the list stops new stores there, and the stores already in it keep working.\n- **Clear the settings file before retrying an aborted import.** If an import is aborted, the settings file it wrote into the new instance's directory stays there, and a retry is refused with \"The box found other data for this hostname\". Delete `<host>.config.env` from that instance's directory under `/data/instances/` and retry.\n- **An import refuses a hostname that clashes with another route's settings.** If a route named `<host>.config` exists, its settings file has the same name as the imported route's, so the import is refused."
+      },
+      "changes": [
+        {
+          "sha": "a4b5fb21f5859270a28b54b51e76595ed0694d7c",
+          "date": "2026-12-19",
+          "subject": "appconfig: reportOutcomes keeps the two callback loops in order",
+          "branch": "outcome-loops",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/outcome-loops",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2040,
+              "title": "instances import: a legacy route's own .config.env must not block the import",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a68798bf23febc1411563cf91b1365d25aa87092",
+          "date": "2026-12-19",
+          "subject": "Read the fake console call log under its lock in the rollout test",
+          "branch": "rollout-status-test-snapshot",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/rollout-status-test-snapshot",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "b794a4d96ed6df49124a8b52408fad11578e9378",
+          "date": "2026-12-19",
+          "subject": "import: a legacy route's own .config.env no longer blocks import (#2040)",
+          "branch": "import-config-env",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/import-config-env",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 2040,
+              "title": "instances import: a legacy route's own .config.env must not block the import",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2bd2f39961e4216552a252a497c89d4974c4b607",
+          "date": "2026-12-19",
+          "subject": "go: patch and minor module upgrades (upkeep 2026-12-19)",
+          "branch": "deps/upkeep-20261219",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/deps%2Fupkeep-20261219",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2638e80098263cb09ebf45a56107880438047819",
+          "date": "2026-12-19",
+          "subject": "Add v0.64.0 to the platform changelog",
+          "branch": "changelog-v0.64.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.64.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "929cdf7b7b77dd5aaf2c797b0205ead87d3fed74",
+          "date": "2026-12-18",
+          "subject": "Regional object stores: carlos store --region (one-platform P14)",
+          "branch": "one-platform-p14-regional-store",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/one-platform-p14-regional-store",
+          "commits": 8,
+          "docs": [
+            "/docs/cli#a-store-in-another-region"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.64.0",
       "date": "2026-12-19",
       "sha": "ea4c033549d007e6126b5d4eb0bb07b6193fbe83",
