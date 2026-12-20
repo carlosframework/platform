@@ -1,0 +1,6 @@
+# Census overlay forward-fair-share, written by census-propose (#369). census-ruling-forward-fair-share, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-forward-fair-share.md.
+# 0 body, 0 sites, 4 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/edge	a873166d3a202bfddf9c4f11bac8eb9fb69b56b2d213fb0e84fdc28e6de29fc9
+@coverage	internal/host	ea5617dd51d69e162f14215d63dfb5996cb8f187602f8cc5e28287912014c686
+@coverage	internal/hostenv	b99b318b3fdb2982837d21a01a172c374d2c20af4a7e9043fbfe3d58fa9fddc0
+@coverage	internal/metrics	39b61b8c2402c1e52f15890a9c32f4bddcb77d7e2a3f17bcd21c06cf2db1686c

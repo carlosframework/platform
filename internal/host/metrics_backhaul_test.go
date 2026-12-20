@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -44,12 +45,16 @@ func TestSampleBackhaulShedsReadsTheEdge(t *testing.T) {
 	if got := sampleBackhaulSheds(); got != nil {
 		t.Fatalf("a quiet edge: %+v, want nil so samples keep their old shape", got)
 	}
-	if c, ok := backhaulShedCounts(); !ok || c != (metrics.BackhaulShedSample{}) {
+	if c, ok := backhaulShedCounts(); !ok || !reflect.DeepEqual(c, metrics.BackhaulShedSample{}) {
 		t.Fatalf("a quiet edge's counts: %+v %v, want zeros", c, ok)
+	}
+	counts.ByBox = map[string]metrics.BackhaulDestination{"box-b": {Requests: metrics.BackhaulPoolCounts{WouldRefuse: 3}}}
+	if got := sampleBackhaulSheds(); !reflect.DeepEqual(got, &counts) {
+		t.Fatalf("observe-only sample = %+v, want %+v", got, counts)
 	}
 	counts = edge.BackhaulSheds{Requests: 1, Streams: 2, FairShare: 3}
 	got := sampleBackhaulSheds()
-	if got == nil || *got != (metrics.BackhaulShedSample{Requests: 1, Streams: 2, FairShare: 3}) {
+	if got == nil || !reflect.DeepEqual(*got, counts) {
 		t.Fatalf("sampleBackhaulSheds = %+v, want the edge's counters", got)
 	}
 }
@@ -70,7 +75,9 @@ func TestSamplerCarriesBackhaulSheds(t *testing.T) {
 	}
 	sm := &sampler{}
 	sm.tick(probes)
-	counts = &metrics.BackhaulShedSample{Requests: 5, Streams: 20}
+	counts = &metrics.BackhaulShedSample{Requests: 5, Streams: 20, ByBox: map[string]metrics.BackhaulDestination{
+		"box-b": {Requests: metrics.BackhaulPoolCounts{Cap: 5}, Streams: metrics.BackhaulPoolCounts{Cap: 20, WouldRefuse: 8}},
+	}}
 	sm.tick(probes)
 	quiet, err := json.Marshal(sm.buf[0])
 	if err != nil {
@@ -84,7 +91,7 @@ func TestSamplerCarriesBackhaulSheds(t *testing.T) {
 		t.Fatal(err)
 	}
 	var back metrics.Sample
-	if err := json.Unmarshal(b, &back); err != nil || back.BackhaulSheds == nil || *back.BackhaulSheds != *counts {
+	if err := json.Unmarshal(b, &back); err != nil || back.BackhaulSheds == nil || !reflect.DeepEqual(back.BackhaulSheds, counts) {
 		t.Fatalf("chunk round trip: %s (%v)", b, err)
 	}
 }

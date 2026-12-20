@@ -74,6 +74,9 @@ func TestBackhaulShedsSince(t *testing.T) {
 		{"first reading counts from the edge's start", nil, s(2, 3, 4), ptr(5)},
 		{"delta", s(2, 3, 4), s(5, 4, 10), ptr(4)},
 		{"fair-share refusals do not count", s(2, 3, 4), s(2, 3, 90), ptr(0)},
+		{"observe counts do not fire", nil, &BackhaulShedSample{ByBox: map[string]BackhaulDestination{
+			"box-a": {Requests: BackhaulPoolCounts{WouldRefuse: 100}, Streams: BackhaulPoolCounts{WouldRefuse: 25}},
+		}}, ptr(0)},
 		{"none", s(2, 3, 4), s(2, 3, 4), ptr(0)},
 		{"a counter went back: a new edge, counted from zero", s(50, 0, 0), s(3, 1, 7), ptr(4)},
 	} {

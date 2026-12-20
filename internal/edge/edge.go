@@ -526,16 +526,15 @@ type Edge struct {
 	// backhaulShares counts, per destination box, the slots each client
 	// holds, for the fair share in backhaulAcquire. Keyed by box for the
 	// reason backhaulInflight is; each Shares bounds its own client keys.
-	backhaulShares sync.Map // box → *ratelimit.Shares
+	backhaulShares sync.Map // box → *poolShares
 	// backhaulStreamInflight and backhaulStreamShares are the same pair for
 	// the stream pool: the slots upgrade requests (WebSockets) take, held
 	// for the life of the socket (backhaulAcquireStream). Keyed by box for
 	// the same reason.
-	backhaulStreamInflight sync.Map // box → *atomic.Int64
-	backhaulStreamShares   sync.Map // box → *ratelimit.Shares
-	// backhaulShed counts the hops backhaulAdmit refused, by kind, since
-	// this edge started (BackhaulSheds).
-	backhaulShed struct{ requests, streams, fairShare atomic.Uint64 }
+	backhaulStreamInflight sync.Map  // box → *atomic.Int64
+	backhaulStreamShares   sync.Map  // box → *poolShares
+	backhaulFairShare      *RateMode // nil follows rateMode
+	backhaulShed           backhaulCounters
 	// bodyReads counts, per client, the request bodies this edge is still
 	// waiting on (readBoundedBody), built on first use. Its own Shares, not
 	// a box's: the wait happens before any hop is admitted.
@@ -809,6 +808,7 @@ func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, erro
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
 		held: newHeldSet(DefaultHeldConfig), warm: newFleetWarm(time.Now)}
+	e.backhaulFairShare = backhaulFairShareFromEnv()
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	e.withConsoleFleet(productionConsoleFleet())
@@ -5320,7 +5320,7 @@ const backhaulSharesMaxKeys = 10_000
 // traffic), a request that came over a fleet tunnel (its address is the hub's,
 // so every client would be one key), or an address with no usable prefix.
 func (e *Edge) backhaulClientKey(r *http.Request) string {
-	if e.rateMode == RateOff {
+	if e.backhaulMode() == RateOff {
 		return ""
 	}
 	if _, door := doorCallerFrom(r.Context()); door || fromTunnel(r.Context()) {
@@ -5341,18 +5341,19 @@ type backhaulPool struct {
 	share            int
 	logKey           string // throttle key prefix for a share refusal
 	slots            string // what the log line calls the pool's slots
+	stream           bool
 }
 
 func (e *Edge) requestPool() backhaulPool {
 	limit := backhaulMaxInflight.Load()
 	return backhaulPool{&e.backhaulInflight, &e.backhaulShares, limit, backhaulShare(backhaulClientShare, limit),
-		"backhaul-share ", "slots"}
+		"backhaul-share ", "slots", false}
 }
 
 func (e *Edge) streamPool() backhaulPool {
 	limit := backhaulMaxStreams.Load()
 	return backhaulPool{&e.backhaulStreamInflight, &e.backhaulStreamShares, limit, backhaulShare(backhaulStreamClientShare, limit),
-		"backhaul-streams-share ", "stream slots"}
+		"backhaul-streams-share ", "stream slots", true}
 }
 
 // backhaulAcquire reserves one request-pool slot toward box, or reports why
@@ -5369,15 +5370,7 @@ func (e *Edge) streamPool() backhaulPool {
 // takes no part in it. In observe mode the refusal is logged and the request
 // takes its slot and share anyway.
 //
-// The counter is per home BOX and the map is never keyed by anything a
-// stranger controls (backhaulInflight's own doc). The count is incremented
-// FIRST and rolled back on refusal, so the cap can never be exceeded: two
-// requests racing at the limit both see the excess and both refuse, and a
-// request arriving inside another's rollback window can be refused while a
-// slot is in fact free. Both errors are in the safe direction — a refusal is
-// a 503 the client retries in two seconds, where an over-admission would be
-// cross-region bytes the cap exists to prevent. A fair-share refusal rolls
-// the count back the same way.
+// The counter is per home box. A refusal never reserves a slot.
 func (e *Edge) backhaulAcquire(box, clientKey string) (releaseSlot func(), ok bool, shed bool) {
 	return e.acquirePoolSlot(e.requestPool(), box, clientKey)
 }
@@ -5399,70 +5392,55 @@ func (e *Edge) acquirePoolSlot(p backhaulPool, box, clientKey string) (releaseSl
 		v, _ = p.inflight.LoadOrStore(box, new(atomic.Int64))
 	}
 	n := v.(*atomic.Int64)
-	held := n.Add(1)
-	if held > p.limit {
-		n.Add(-1)
+	shares := p.forBox(box)
+	mode := e.backhaulMode()
+	shares.mu.Lock()
+	held := n.Load()
+	if held >= p.limit {
+		shares.mu.Unlock()
 		return nil, false, false
 	}
-	// Once-guarded because a slot released twice would let the cap drift
-	// upwards for the life of the process — the one failure mode of a
-	// hand-released semaphore, and cheaper to make impossible than to audit.
-	var once sync.Once
 	var releaseShare func()
-	if clientKey != "" && e.rateMode != RateOff {
-		sv, hit := p.shares.Load(box)
-		if !hit {
-			sv, _ = p.shares.LoadOrStore(box, ratelimit.NewShares(backhaulSharesMaxKeys))
-		}
-		shares := sv.(*ratelimit.Shares)
-		// Busy is the slots already taken, not counting this request.
-		busy := held-1 >= p.limit/2
-		rel, admitted := shares.Acquire(clientKey, busy, p.share)
+	var over bool
+	var clientHeld int
+	if clientKey != "" && mode != RateOff {
+		var admitted bool
+		releaseShare, admitted = shares.Acquire(clientKey, held >= p.limit/2, p.share)
 		if !admitted {
-			verb := "refused"
-			if e.rateMode == RateObserve {
-				verb = "would refuse"
+			over = true
+			clientHeld = shares.Held(clientKey)
+			if mode == RateObserve {
+				releaseShare, _ = shares.Acquire(clientKey, false, p.share)
 			}
-			e.logThrottled(p.logKey+box, fmt.Sprintf(
-				"backhaul to %s is at least half full (%d of %d %s) and client %s holds %d of them; %s the request (fair share %d)",
-				box, held-1, p.limit, p.slots, clientKey, shares.Held(clientKey), verb, p.share))
-			if e.rateMode == RateEnforce {
-				n.Add(-1)
-				return nil, false, true
-			}
-			rel, _ = shares.Acquire(clientKey, false, p.share)
 		}
-		releaseShare = rel
 	}
-	return func() {
-		once.Do(func() {
-			if releaseShare != nil {
-				releaseShare()
-			}
-			n.Add(-1)
-		})
-	}, true, false
-}
-
-// BackhaulSheds is how many hops this edge's backhaul has refused since it
-// started, by kind: request-pool saturation and stream-pool saturation (both
-// a 503) and fair-share refusals of either pool (a 429). Observe mode's
-// "would refuse" is not a refusal and is not counted. The agent's metrics
-// loop reads it once a tick: all three go into the metrics sample, and the
-// two saturation kinds feed the backhaul_shed rule.
-type BackhaulSheds struct {
-	Requests  uint64
-	Streams   uint64
-	FairShare uint64
-}
-
-// BackhaulSheds reads the counters. In-process atomics only: no store read.
-func (e *Edge) BackhaulSheds() BackhaulSheds {
-	return BackhaulSheds{
-		Requests:  e.backhaulShed.requests.Load(),
-		Streams:   e.backhaulShed.streams.Load(),
-		FairShare: e.backhaulShed.fairShare.Load(),
+	shed = over && mode == RateEnforce
+	if !shed {
+		n.Add(1)
 	}
+	shares.mu.Unlock()
+
+	if over {
+		verb := "refused"
+		if mode == RateObserve {
+			e.backhaulShed.record(box, p.stream, wouldRefuse)
+			verb = "would refuse"
+		}
+		e.logThrottled(p.logKey+box, fmt.Sprintf(
+			"backhaul to %s is at least half full (%d of %d %s) and client %s holds %d of them; %s the request (fair share %d)",
+			box, held, p.limit, p.slots, clientKey, clientHeld, verb, p.share))
+		if shed {
+			return nil, false, true
+		}
+	}
+	return sync.OnceFunc(func() {
+		shares.mu.Lock()
+		if releaseShare != nil {
+			releaseShare()
+		}
+		n.Add(-1)
+		shares.mu.Unlock()
+	}), true, false
 }
 
 // backhaulPort is the port a home edge answers on. Always 443 in production —
@@ -5661,12 +5639,12 @@ func (e *Edge) backhaulAdmit(w http.ResponseWriter, r *http.Request, eip, box st
 	if shed {
 		// The fair share, not saturation: this client holds its share of a
 		// busy hop. The same 429 the home edge gives (writeRateLimited).
-		e.backhaulShed.fairShare.Add(1)
+		e.backhaulShed.record(box, false, overShare)
 		writeRateLimited(w, time.Second)
 		return nil, false
 	}
 	if !ok {
-		e.backhaulShed.requests.Add(1)
+		e.backhaulShed.record(box, false, atCapacity)
 		e.logThrottled("backhaul-saturated "+box,
 			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d); answering 503 with Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
 		Unavailable(w, "backhaul-busy", "temporarily busy", 2)
@@ -5691,7 +5669,7 @@ func (e *Edge) backhaulStreamAt101(box, eip, clientKey string) (releaseSlot func
 	releaseSlot, ok, shed := e.backhaulAcquireStream(box, clientKey)
 	switch {
 	case shed:
-		e.backhaulShed.fairShare.Add(1)
+		e.backhaulShed.record(box, true, overShare)
 		return nil, errBackhaulStreamShare
 	case !ok:
 		e.refuseBackhaulStream(box, eip)
@@ -5711,7 +5689,7 @@ func (e *Edge) backhaulStreamsFull(box string) bool {
 // refuseBackhaulStream counts and logs one stream-pool saturation, at
 // admission or at the 101, under one per-box log key.
 func (e *Edge) refuseBackhaulStream(box, eip string) {
-	e.backhaulShed.streams.Add(1)
+	e.backhaulShed.record(box, true, atCapacity)
 	e.logThrottled("backhaul-streams-saturated "+box,
 		fmt.Sprintf("backhaul to %s (%s) is at its stream cap (%d open WebSockets); answering 503 with Retry-After: 2", box, eip, backhaulMaxStreams.Load()))
 }

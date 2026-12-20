@@ -17,16 +17,15 @@ func backhaulShedCounts() (metrics.BackhaulShedSample, bool) {
 	if fn == nil {
 		return metrics.BackhaulShedSample{}, false
 	}
-	c := fn()
-	return metrics.BackhaulShedSample{Requests: c.Requests, Streams: c.Streams, FairShare: c.FairShare}, true
+	return fn(), true
 }
 
 // sampleBackhaulSheds is the counters as a sample carries them: nil before
-// the edge is ready and while it has refused nothing, so a quiet box's
+// the edge is ready and while it has no counts, so a quiet box's
 // samples are what they were before the counters existed.
 func sampleBackhaulSheds() *metrics.BackhaulShedSample {
 	c, ok := backhaulShedCounts()
-	if !ok || c == (metrics.BackhaulShedSample{}) {
+	if !ok || (c.Requests == 0 && c.Streams == 0 && c.FairShare == 0 && len(c.ByBox) == 0) {
 		return nil
 	}
 	return &c

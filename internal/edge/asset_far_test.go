@@ -1005,8 +1005,9 @@ func TestBackhaulScrubsTheAssetVocabulary(t *testing.T) {
 // The fair-share refusal of a far fill is the backhaul's own 429, with no
 // dial, and the flight is settled so nobody waits on it (D10).
 func TestFarFillShedByTheFairShareIs429(t *testing.T) {
+	t.Setenv("CARLOS_RATE_LIMIT", "off")
+	t.Setenv("CARLOS_BACKHAUL_FAIR_SHARE", "enforce")
 	s := newFarScene(t, assetOK(laBody))
-	s.e.rateMode = RateEnforce
 	backhaulCap(t, 64) // 32 held is half full
 	req := s.req(http.MethodGet, "/assets/app.js")
 	key := s.e.backhaulClientKey(req)
@@ -1029,6 +1030,9 @@ func TestFarFillShedByTheFairShareIs429(t *testing.T) {
 	}
 	if n := flightWaitersOf(s.e, s.key("/assets/app.js").ID()); n != 0 || len(s.e.assets.Load().flight.m) != 0 {
 		t.Fatalf("the refused fill left its flight open (%d waiters, %d flights)", n, len(s.e.assets.Load().flight.m))
+	}
+	if got := s.e.BackhaulSheds().ByBox["betty"].Requests.FairShare; got != 1 {
+		t.Fatalf("far fill share refusals = %d, want 1", got)
 	}
 	if v, _ := s.e.backhaulInflight.Load("betty"); v.(*atomic.Int64).Load() != 32 {
 		t.Fatalf("box count = %d, want the 32 held", v.(*atomic.Int64).Load())

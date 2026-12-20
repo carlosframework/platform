@@ -35,6 +35,19 @@
 </section>
 </div>
 
+{{if .Backhaul}}
+<div rst-box-head><h3>Forwarding since this edge started</h3></div>
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th>Destination box</th><th>Pool</th><th>Full (503)</th><th>Over share (429)</th><th>Would have refused</th></tr>
+  {{range $box, $counts := .Backhaul}}
+  {{with $counts.Requests}}<tr><td>{{$box}}</td><td>Requests</td><td>{{.Cap}}</td><td>{{.FairShare}}</td><td>{{.WouldRefuse}}</td></tr>{{end}}
+  {{with $counts.Streams}}<tr><td>{{$box}}</td><td>Streams</td><td>{{.Cap}}</td><td>{{.FairShare}}</td><td>{{.WouldRefuse}}</td></tr>{{end}}
+  {{end}}
+</table>
+</div>
+{{end}}
+
 {{if .Units}}
 <div rst-card class="co-table-wrap">
 <table co-table co-phone-rows>

@@ -1169,17 +1169,37 @@ planned.
 
 When either limit is reached, the sending box returns `503` with
 `Retry-After: 2`, and its journal has a line that starts `backhaul to <box>`
-and names the destination box. While `CARLOS_RATE_LIMIT` is `enforce`, once
-the relevant backhaul pool is at least half full, one visitor address may
-hold at most 8 ordinary requests in the request pool or 64 sockets in the
-stream pool. If one quarter of that pool's limit is lower, the lower value
-applies. At the default stream limit of 128, the effective socket share is
-32. Requests over the share get `429`. The `backhaul_shed` rule is a
-warning in the console's alert engine. The box does not page for it. It
-fires when a box refuses more than 10 forwarded requests in a minute because
-a limit was reached, and clears after three minutes with none (see
-[Fleet alerts](#fleet-alerts)). Requests refused because a visitor exceeded
-its share do not count toward it.
+and names the destination box. A full pool always takes precedence over
+fair sharing.
+
+Set `CARLOS_BACKHAUL_FAIR_SHARE` on the sending box in the same way as the
+two limits. It controls fair sharing for requests and streams separately
+from the rate limit on each app instance. Leave it unset to follow
+`CARLOS_RATE_LIMIT` (which defaults to `observe`). The edge logs an invalid
+setting and follows `CARLOS_RATE_LIMIT`.
+
+- `off` skips fair sharing.
+- `observe` counts what the edge would refuse and logs a sample. It lets
+  those requests through.
+- `enforce` returns `429` with `Retry-After: 1` for new requests over the
+  visitor's share. Existing requests and sockets stay open.
+
+Each pool applies its share once it is at least half full. The edge groups
+visitors by IPv4 address or IPv6 /64. The share is 8 requests or 64 sockets,
+limited to a quarter of the pool with a minimum of one. At the default
+limits that gives each address a share of 8 requests and 32 sockets.
+
+On the console's Metrics page, each sending box lists counts by destination
+box and pool since its edge started. The counts show refusals at the pool
+limit, refusals over a visitor's share and requests the edge would have
+refused in `observe` mode. The edge lists up to 64 destinations and groups
+any others under `(other)`.
+
+The console shows a `backhaul_shed` warning when a box refuses more than
+10 forwarded requests in a minute because a pool is full. The warning
+clears after three minutes without a refusal at the pool limit. Fair share
+refusals do not count toward the warning. The box does not page for it.
+See [Fleet alerts](#fleet-alerts).
 
 Server-sent events and long polls are ordinary requests here: they hold a
 place under `CARLOS_BACKHAUL_MAX_INFLIGHT` for as long as they stay open.

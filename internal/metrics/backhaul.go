@@ -8,12 +8,25 @@ package metrics
 // value is how many in the last tick.
 const BackhaulShedRule = "backhaul_shed"
 
+// BackhaulPoolCounts separates actual refusals from observe mode.
+type BackhaulPoolCounts struct {
+	Cap         uint64 `json:"cap,omitempty"`
+	FairShare   uint64 `json:"fair_share,omitempty"`
+	WouldRefuse uint64 `json:"would_refuse,omitempty"`
+}
+
+type BackhaulDestination struct {
+	Requests BackhaulPoolCounts `json:"requests"`
+	Streams  BackhaulPoolCounts `json:"streams"`
+}
+
 // BackhaulShedSample is the edge's refusal counters, cumulative since the
 // edge started (edge.BackhaulSheds), as a sample carries them.
 type BackhaulShedSample struct {
-	Requests  uint64 `json:"requests"`
-	Streams   uint64 `json:"streams"`
-	FairShare uint64 `json:"fair_share"`
+	Requests  uint64                         `json:"requests"`
+	Streams   uint64                         `json:"streams"`
+	FairShare uint64                         `json:"fair_share"`
+	ByBox     map[string]BackhaulDestination `json:"by_box,omitempty"`
 }
 
 // saturated is the refusals the rule counts: both pools' saturation.

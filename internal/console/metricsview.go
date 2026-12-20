@@ -68,6 +68,8 @@ type BoxMetricsView struct {
 	SparkCPU, SparkMem, SparkDisk string    // SVG polyline points, "" when no data
 	Units                         []UnitRow // sorted by CPUFrac desc, nil-CPU rows last
 
+	Backhaul map[string]metrics.BackhaulDestination // latest totals by destination box
+
 	// times is each swept sample's time, oldest first: the x axis of every
 	// unit's cpu and mem series.
 	times []time.Time
@@ -779,6 +781,9 @@ func buildBoxView(box string, samples []metrics.Sample) BoxMetricsView {
 	view.CPU = latest.Host.CPUFrac
 	view.Mem = latest.Host.MemFrac
 	view.Disk = latest.Host.DiskFrac
+	if latest.BackhaulSheds != nil {
+		view.Backhaul = latest.BackhaulSheds.ByBox
+	}
 
 	cpu := make([]*float64, len(samples))
 	mem := make([]*float64, len(samples))

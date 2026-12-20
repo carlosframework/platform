@@ -2177,6 +2177,12 @@ func TestFleetMetricsOperatorOnly(t *testing.T) {
 			{
 				At:   at,
 				Host: metrics.HostSample{CPUFrac: p(0.42), MemFrac: p(0.33), DiskFrac: p(0.5)},
+				BackhaulSheds: &metrics.BackhaulShedSample{ByBox: map[string]metrics.BackhaulDestination{
+					"box-dest": {
+						Requests: metrics.BackhaulPoolCounts{Cap: 4, FairShare: 5, WouldRefuse: 6},
+						Streams:  metrics.BackhaulPoolCounts{Cap: 7, FairShare: 8, WouldRefuse: 9},
+					},
+				}},
 				Units: map[string]metrics.UnitSample{
 					"carlos-app@widget.service": {CPUFrac: p(0.11), MemBytes: pi64(1024)},
 				},
@@ -2209,7 +2215,9 @@ func TestFleetMetricsOperatorOnly(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("operator /fleet/metrics = %d, want 200: %s", status, body)
 	}
-	for _, want := range []string{"box-metrics-a", "carlos-app@widget.service"} {
+	for _, want := range []string{"box-metrics-a", "carlos-app@widget.service",
+		"box-dest</td><td>Requests</td><td>4</td><td>5</td><td>6</td>",
+		"box-dest</td><td>Streams</td><td>7</td><td>8</td><td>9</td>"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/fleet/metrics missing %q in:\n%s", want, body)
 		}

@@ -286,7 +286,7 @@ func TestBackhaulStreamShareModes(t *testing.T) {
 		if logged != (mode == RateObserve) {
 			t.Fatalf("mode %v: \"would refuse\" logged = %v: %s", mode, logged, buf.String())
 		}
-		if got := e.BackhaulSheds(); got != (BackhaulSheds{}) {
+		if got := e.BackhaulSheds(); got.Requests+got.Streams+got.FairShare != 0 || (got.ByBox["betty"].Streams.WouldRefuse == 1) != (mode == RateObserve) {
 			t.Fatalf("mode %v counted sheds %+v, want none: nothing was refused", mode, got)
 		}
 	}
@@ -481,8 +481,11 @@ func TestBackhaulShedCounts(t *testing.T) {
 	if _, err := e.backhaulStreamAt101("betty", "192.0.2.5", ""); !errors.Is(err, errBackhaulStreamsBusy) {
 		t.Fatalf("over the stream cap: %v", err)
 	}
-	if got, want := e.BackhaulSheds(), (BackhaulSheds{Requests: 1, Streams: 1, FairShare: 2}); got != want {
-		t.Fatalf("BackhaulSheds = %+v, want %+v", got, want)
+	got := e.BackhaulSheds()
+	d := got.ByBox["betty"]
+	if got.Requests != 1 || got.Streams != 1 || got.FairShare != 2 || len(got.ByBox) != 1 ||
+		d.Requests.Cap != 1 || d.Requests.FairShare != 1 || d.Requests.WouldRefuse != 0 || d.Requests != d.Streams {
+		t.Fatalf("BackhaulSheds = %+v, want one cap and one share refusal per pool", got)
 	}
 	out := buf.String()
 	if !strings.Contains(out, "in-flight cap (4); answering 503 with Retry-After: 2") ||
@@ -719,8 +722,9 @@ func TestBackhaulUpgradeRequestAnswered200StaysInRequestPool(t *testing.T) {
 // client over its share of a busy stream pool gets the 429 at its 101,
 // another client still gets sockets, and the refused hop leaks no slot.
 func TestBackhaulStreamShareAt101(t *testing.T) {
+	t.Setenv("CARLOS_RATE_LIMIT", "off")
+	t.Setenv("CARLOS_BACKHAUL_FAIR_SHARE", "enforce")
 	e, m, _ := hopEdge(t, "annie", "local.test")
-	e.rateMode = RateEnforce
 	backhaulStreamCap(t, 8) // share 2, busy from 4 held
 	_, eip := fakeHomeEdge(t, wsHome(t, nil))
 	homedOn(t, m, "betty", eip, "example.com")
@@ -737,10 +741,10 @@ func TestBackhaulStreamShareAt101(t *testing.T) {
 		}
 	}
 	_, resp := openBackhaulSocket(t, srv, shareClientA)
-	if resp.StatusCode != http.StatusTooManyRequests {
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "1" {
 		t.Fatalf("A's third socket in a busy pool of 8: %d, want 429", resp.StatusCode)
 	}
-	if got := e.BackhaulSheds(); got != (BackhaulSheds{FairShare: 1}) {
+	if got := e.BackhaulSheds(); got.FairShare != 1 || got.Requests+got.Streams != 0 || got.ByBox["betty"].Streams.FairShare != 1 {
 		t.Fatalf("BackhaulSheds = %+v, want one share refusal", got)
 	}
 	waitFor(t, 10*time.Second, "the refused hop's request slot back", func() bool {
@@ -810,7 +814,7 @@ func TestBackhaulUpgradeRefusedBeforeDialWhenStreamsFull(t *testing.T) {
 	if n := rec.get().n; n != 0 {
 		t.Fatalf("the home saw %d request(s), want none: no dial", n)
 	}
-	if got := e.BackhaulSheds(); got != (BackhaulSheds{Streams: 1}) {
+	if got := e.BackhaulSheds(); got.Streams != 1 || got.Requests+got.FairShare != 0 || got.ByBox["betty"].Streams.Cap != 1 {
 		t.Fatalf("BackhaulSheds = %+v, want one stream shed", got)
 	}
 	if got := poolCount(&e.backhaulInflight, "betty"); got != 0 {
@@ -852,7 +856,7 @@ func TestBackhaulStreamRaceRefusedAt101(t *testing.T) {
 	if n := rec.get().n; n != 1 {
 		t.Fatalf("the home saw %d request(s), want 1: refused at the 101", n)
 	}
-	if got := e.BackhaulSheds(); got != (BackhaulSheds{Streams: 1}) {
+	if got := e.BackhaulSheds(); got.Streams != 1 || got.Requests+got.FairShare != 0 || got.ByBox["betty"].Streams.Cap != 1 {
 		t.Fatalf("BackhaulSheds = %+v, want one stream shed", got)
 	}
 	waitFor(t, 10*time.Second, "the request slot back", func() bool {
