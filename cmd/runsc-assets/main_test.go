@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/execsandbox"
+	"github.com/carlosframework/platform/internal/imagehelper"
 	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/klauspost/compress/zstd"
 )
@@ -119,7 +121,7 @@ func TestRunscAssets(t *testing.T) {
 		pin.TarballURL = ts.URL
 		lock := execsandbox.RunscLock{Platforms: map[string]execsandbox.RunscPin{"linux-arm64": pin, "linux-amd64": pin}}
 		out := t.TempDir()
-		if err := cutRunsc(context.Background(), ts.Client(), lock, out); err != nil {
+		if err := cutRunsc(context.Background(), ts.Client(), lock, nil, out); err != nil {
 			t.Fatal(err)
 		}
 		entries, _ := os.ReadDir(out)
@@ -135,7 +137,7 @@ func TestRunscAssets(t *testing.T) {
 				}
 			}
 		}
-		if err := cutRunsc(context.Background(), ts.Client(), lock, filepath.Join(out, "missing")); err == nil {
+		if err := cutRunsc(context.Background(), ts.Client(), lock, nil, filepath.Join(out, "missing")); err == nil {
 			t.Fatal("accepted missing output directory")
 		}
 	})
@@ -152,7 +154,7 @@ func TestRunscAssets(t *testing.T) {
 		if err := os.Symlink(outside, filepath.Join(out, "runsc-linux-amd64")); err != nil {
 			t.Fatal(err)
 		}
-		err := cutRunsc(context.Background(), ts.Client(), execsandbox.RunscLock{Platforms: map[string]execsandbox.RunscPin{"linux-amd64": pin}}, out)
+		err := cutRunsc(context.Background(), ts.Client(), execsandbox.RunscLock{Platforms: map[string]execsandbox.RunscPin{"linux-amd64": pin}}, nil, out)
 		if err == nil {
 			t.Fatal("accepted occupied asset")
 		}
@@ -161,4 +163,68 @@ func TestRunscAssets(t *testing.T) {
 			t.Fatal("followed output symlink")
 		}
 	})
+}
+
+// toServer sends every request to one test server, whatever its URL.
+type toServer struct{ ts *httptest.Server }
+
+func (s toServer) RoundTrip(r *http.Request) (*http.Response, error) {
+	u, _ := url.Parse(s.ts.URL)
+	r = r.Clone(r.Context())
+	r.URL.Scheme, r.URL.Host = u.Scheme, u.Host
+	return s.ts.Client().Transport.RoundTrip(r)
+}
+
+func TestCutHoldsTheImageHelper(t *testing.T) {
+	t.Parallel()
+	raw, pin := runscArchive(t, "")
+	helper := []byte("ELF carlos-image")
+	sum := fmt.Sprintf("%x", sha256.Sum256(helper))
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/carlosframework/releases/releases/download/image-helper-v1.0.0/carlos-image-linux-arm64",
+			"/carlosframework/releases/releases/download/image-helper-v1.0.0/carlos-image-linux-amd64":
+			w.Write(helper)
+		case "/runsc":
+			w.Write(raw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	client := &http.Client{Transport: toServer{ts}}
+	pin.TarballURL = ts.URL + "/runsc"
+	lock := execsandbox.RunscLock{Platforms: map[string]execsandbox.RunscPin{"linux-arm64": pin, "linux-amd64": pin}}
+	pins := []imagehelper.Pin{{Version: "1.0.0", Platform: "linux-amd64", SHA256: sum}, {Version: "1.0.0", Platform: "linux-arm64", SHA256: sum}}
+
+	out := t.TempDir()
+	if err := cutRunsc(t.Context(), client, lock, pins, out); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(out)
+	if len(entries) != 12 {
+		t.Fatalf("wrote %d assets, want 12", len(entries))
+	}
+	for _, p := range pins {
+		b, err := os.ReadFile(filepath.Join(out, "carlos-image-"+p.Platform))
+		st, _ := os.Stat(filepath.Join(out, "carlos-image-"+p.Platform))
+		if err != nil || !bytes.Equal(b, helper) || st.Mode().Perm() != 0755 {
+			t.Errorf("%s: %q, %v", p.Platform, b, err)
+		}
+	}
+
+	// A file that is not the pinned one, or not there, fails the cut and
+	// leaves nothing behind.
+	for name, p := range map[string]imagehelper.Pin{
+		"another sum":   {Version: "1.0.0", Platform: "linux-arm64", SHA256: strings.Repeat("0", 64)},
+		"not published": {Version: "9.9.9", Platform: "linux-arm64", SHA256: sum},
+	} {
+		out := t.TempDir()
+		if err := cutRunsc(t.Context(), client, lock, []imagehelper.Pin{p}, out); err == nil {
+			t.Errorf("%s: cut", name)
+		}
+		if entries, _ := os.ReadDir(out); len(entries) != 0 {
+			t.Errorf("%s: left %d files", name, len(entries))
+		}
+	}
 }

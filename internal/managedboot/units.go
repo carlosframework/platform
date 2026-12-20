@@ -53,6 +53,9 @@ var WorkloadUnits = []string{
 	"carlos-demo-build@.service",
 	"carlos-demo-snapshot@.service",
 	"carlos-dbread@.service",
+	// The image helper decodes a tenant's pictures, the db-read worker's
+	// shape: its socket is maintenance, each worker waits for admission.
+	"carlos-image@.service",
 	"carlos-instance-gvisor@.service",
 	"carlos-demo-build-gvisor@.service",
 	"carlos-inference.service",
@@ -89,6 +92,11 @@ var MaintenanceUnits = []string{
 	"carlos-restore-verify.service",
 	"carlos-restore-verify.timer",
 	"carlos-dbread.socket",
+	// The image helper's socket and its installer (edge image resize plan
+	// 2, Task 6): the installer only fetches a pinned file, and the socket
+	// starts workers, which are gated (carlos-image@.service above).
+	"carlos-image.socket",
+	"carlos-image-ensure.service",
 	"carlos.slice",
 	"carlos-instances.slice",
 	"carlos-demo-builds.slice",

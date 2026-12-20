@@ -39,7 +39,7 @@ var ensureSystemArmed = []string{systemUpdatePathUnit, systemRecoverUnit, instan
 // demoBuildsSlice is the demo build budget, rendered per box by claimUnitContent.
 const demoBuildsSlice = "carlos-demo-builds.slice"
 
-var systemUnitFiles = []string{"carlos-runsc.service", instancectl.UnitPrefixGVisor + ".service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service", "carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service", dbReadSocketUnit, "carlos-dbread@.service", "carlos-demo-build@.service", demoBuildsSlice}
+var systemUnitFiles = []string{"carlos-runsc.service", imageEnsureUnit, imageSocketUnit, imageWorkerTemplate, instancectl.UnitPrefixGVisor + ".service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service", "carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service", dbReadSocketUnit, "carlos-dbread@.service", "carlos-demo-build@.service", demoBuildsSlice}
 
 // ensureSystemUnits is the second belt of spec §7: a box the roll script
 // forgot to arm is armed within the hour by the root adopt pass. It
@@ -265,6 +265,27 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 			sliceChanged = sliceLoadedDiffers(out, want)
 		}
 	}
+	// The image helper's socket is rendered from host.env as the slice is
+	// (its MaxConnections is the box's slot count), so a changed
+	// CARLOS_IMAGE_SLOTS, or a box whose vCPUs changed, is a rewrite and a
+	// reload. A missing socket unit is already a reinstall (missing).
+	imageChanged := false
+	if raw, err := unitsFS.ReadFile("units/" + imageSocketUnit); err != nil {
+		logf("adopt: system units: %v", err)
+		return
+	} else if installed, err := os.ReadFile(filepath.Join(unitDir, imageSocketUnit)); err == nil {
+		imageChanged = !bytes.Equal(installed, claimUnitContent(imageSocketUnit, raw, claimSettings))
+		// Matching bytes are not enough, as with the slice: a pass that wrote
+		// the socket and then failed its daemon-reload leaves systemd on the
+		// old count. systemd says when its loaded unit is older than the file.
+		if !imageChanged {
+			out, _ := probe("show", imageSocketUnit, "-p", "NeedDaemonReload")
+			imageChanged = strings.TrimSpace(out) == "NeedDaemonReload=yes"
+		}
+	} else if !os.IsNotExist(err) {
+		logf("adopt: image helper socket: %v", err)
+		return
+	}
 	dbrEnabled := parseIsEnabled(dbrEnabledOut)
 	// Dark: neither listening nor enabled for the next boot.
 	dbrDark := !*dbrActive && (dbrEnabled == nil || !*dbrEnabled)
@@ -277,7 +298,7 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 			return
 		}
 	}
-	if !demoChanged && !missing && !controlChanged && !sliceChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive && dbrSettled {
+	if !demoChanged && !missing && !controlChanged && !sliceChanged && !imageChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive && dbrSettled {
 		return
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {

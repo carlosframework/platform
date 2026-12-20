@@ -25,6 +25,8 @@ func TestClaimReviewFlagOffAdoptPreservesDrift(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// As this build installs it: the helper socket is rendered.
+		b = claimUnitContent(name, b, claimUnitSettings{})
 		if name == claimControlUnit {
 			b = append(b, []byte("\n# operator customization\n")...)
 		}

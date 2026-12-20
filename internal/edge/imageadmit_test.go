@@ -623,7 +623,7 @@ func TestJobHandsExitProofToAdmission(t *testing.T) {
 		if !ok {
 			t.Fatal("no slot for the job")
 		}
-		if _, fill, _, err := (&Edge{}).runImageJob(ctx, j.helper, j.src, imgJobOpts, j.class, imgJobVariantKey, j.store, release); err == nil || fill != nil {
+		if _, fill, _, err := (&Edge{}).runImageJob(ctx, j.helper, imagewiretest.Engine, j.src, imgJobOpts, j.class, imgJobVariantKey, j.store, release); err == nil || fill != nil {
 			t.Fatalf("the abandoned job answered: fill %v, %v", fill != nil, err)
 		}
 		return a, u

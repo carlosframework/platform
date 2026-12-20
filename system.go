@@ -11,7 +11,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 	"unicode"
@@ -61,6 +63,13 @@ func systemCommand() *clireg.Node {
 		Children: []*clireg.Node{
 			{Name: systemComponentRouter, Transparent: true},
 			raw("runsc-ensure", box, host.RunSystemRunscEnsure),
+			// carlos-image-ensure.service's oneshot (edge image resize
+			// plan 2, Task 6); root's, not for operators.
+			raw("image-ensure", box, func(args []string) {
+				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+				defer stop()
+				host.RunSystemImageEnsure(ctx, args)
+			}),
 			raw("exec-sandbox-allows-prev", box, host.RunSystemExecSandboxAllowsPrev),
 			// The recovery unit's PROXY protocol gate on carlos.prev (edge
 			// PPv2 spec §7.3); root's, not for operators.

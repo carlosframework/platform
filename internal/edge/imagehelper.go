@@ -66,7 +66,7 @@ type imageOutput struct {
 // the worker's connection has ended or been given up on, with imageWorker's
 // answer to whether the worker is known to be gone. fill is non-nil only with resized, and nothing of a
 // failed job stays reserved.
-func (e *Edge) runImageJob(ctx context.Context, h imageHelper, src *assetcache.Entry, opts string, class imageurl.Class, vk assetcache.Key, store *assetcache.Store, release func(proven bool)) (rep imagewire.Reply, fill *imageOutput, busy bool, err error) {
+func (e *Edge) runImageJob(ctx context.Context, h imageHelper, engine string, src *assetcache.Entry, opts string, class imageurl.Class, vk assetcache.Key, store *assetcache.Store, release func(proven bool)) (rep imagewire.Reply, fill *imageOutput, busy bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, imageJobTimeout)
 	defer cancel()
 	w := &imageWorker{}
@@ -93,16 +93,22 @@ func (e *Edge) runImageJob(ctx context.Context, h imageHelper, src *assetcache.E
 		return imagewire.Reply{}, nil, true, fmt.Errorf("image helper: %w", err)
 	}
 
-	rep, fill, err = exchangeImageJob(ctx, w, body, src.Meta.Size, opts, class, vk, store)
+	rep, fill, err = exchangeImageJob(ctx, w, body, src.Meta.Size, opts, class, engine, vk, store)
 	switch {
 	case err == nil:
 		finished = true
 		return rep, fill, false, nil
-	case errors.Is(err, errImageHelperGone), errors.Is(err, errImageSource), errors.Is(err, assetcache.ErrBusy):
+	case errors.Is(err, errImageHelperGone), errors.Is(err, errImageSource), errors.Is(err, assetcache.ErrBusy), errors.Is(err, errImageEngine):
 		return imagewire.Reply{}, nil, true, err
 	}
 	return imagewire.Reply{Status: imagewire.StatusInvalid}, nil, false, err
 }
+
+// errImageEngine is a resized body made by another engine than the one the
+// edge armed on, so its variant key would name the wrong maker: an update
+// or a rollback has changed the helper under the agent. Not the image's
+// fault, so busy, and nothing is stored.
+var errImageEngine = errors.New("image helper: made by another engine")
 
 // errImageSource is a fault reading the source from this box's own disk: not
 // the image's fault, so busy.
@@ -111,7 +117,7 @@ var errImageSource = errors.New("image source could not be read from the cache")
 // exchangeImageJob is the request, the reply and the output, all before ctx
 // ends. On an error or a panic nothing is left reserved, and when it returns
 // nothing but the caller sets the worker's deadlines.
-func exchangeImageJob(ctx context.Context, w *imageWorker, body io.Reader, size int64, opts string, class imageurl.Class, vk assetcache.Key, store *assetcache.Store) (rep imagewire.Reply, fill *imageOutput, err error) {
+func exchangeImageJob(ctx context.Context, w *imageWorker, body io.Reader, size int64, opts string, class imageurl.Class, engine string, vk assetcache.Key, store *assetcache.Store) (rep imagewire.Reply, fill *imageOutput, err error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := w.setDeadline(deadline); err != nil {
 			return imagewire.Reply{}, nil, err
@@ -160,6 +166,9 @@ func exchangeImageJob(ctx context.Context, w *imageWorker, body io.Reader, size 
 	case imagewire.StatusResized:
 	default:
 		return imagewire.Reply{}, nil, fmt.Errorf("image helper: answered a transform with %q", rep.Status)
+	}
+	if rep.Engine != engine {
+		return imagewire.Reply{}, nil, fmt.Errorf("%w: %s, armed on %s", errImageEngine, rep.Engine, engine)
 	}
 	if !imageTypeAllowed(class, rep.Type) {
 		return imagewire.Reply{}, nil, fmt.Errorf("image helper: answered class %s with type %q", class, rep.Type)

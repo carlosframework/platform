@@ -286,7 +286,7 @@ mailer-serve	box	box-local	mailer serve				Runs the box-local mailer; the unit's
 pusher-serve	box	box-local	pusher serve				Runs the box-local pusher; the unit's entry point.
 inference-box	box	box-local	inference serve ; inference replicate ; inference restore confirm				Runs the inference gateway and its replicator, or confirms a restored database.
 inference-fake-vendor	box	box-local	inference fake-vendor				Dev only: a fake model provider on loopback for a dev gateway.
-system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system exec-sandbox-allows-prev ; system runsc-ensure ; system install-channel ; system host-env ; system named-units install ; system managed-boot ; system db-worker ; system journal-migrate ; system group-maintenance ; system edge trust-barrier ; system edge trust-resume ; system edge trust-status ; system proxy-allows-prev ; system generations-allows-prev ; system box publish-record				Root oneshots and units on a box.
+system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system exec-sandbox-allows-prev ; system runsc-ensure ; system image-ensure ; system install-channel ; system host-env ; system named-units install ; system managed-boot ; system db-worker ; system journal-migrate ; system group-maintenance ; system edge trust-barrier ; system edge trust-resume ; system edge trust-status ; system proxy-allows-prev ; system generations-allows-prev ; system box publish-record				Root oneshots and units on a box.
 status-dry-run	box	box-local	status [--dry-run]				A leak check against a fixture fleet, run locally.
 devbox-serve	box	box-local	devbox serve				The devbox service under systemd.
 

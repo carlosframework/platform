@@ -24,6 +24,10 @@ var knownFenceLangs = map[string]bool{
 	// word (rails_sample_test.go holds it to that), and the Laravel notes
 	// show the one line of config/database.php that differs.
 	"dockerfile": true, "ruby": true, "php": true,
+	// html and js, for the "Resizing images" page: an <img> and a srcset
+	// built from image URLs, and the JavaScript signing recipe, which
+	// images_recipe_test.go runs against the signer's vectors.
+	"html": true, "js": true,
 	// Rendered as figures by the website; gated by CheckDiagrams.
 	"diagram": true, "stepper": true,
 }

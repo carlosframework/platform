@@ -2263,6 +2263,8 @@ Manages the key an app signs image URLs with. Servers resize any image under an 
 
 `carlos images url --app shop --w 80 --h 80 --fit cover /media/avatar.jpg` prints the URL, signed when `CARLOS_IMAGE_KEY` is set and unsigned otherwise. It starts with `/.carlos/img/`, so it works on every hostname of the app. `--w` and `--h` take 1 to 4096 pixels. `--fit cover` fills the box and crops the rest, where the default fits the whole image inside it. `--q` sets a quality from 1 to 100, and `--f` asks for `avif`, `webp`, `jpeg` or `png` instead of the best format the visitor's browser accepts. `carlos assets status --app shop` shows the image sizes each instance serves and the key ids it holds.
 
+See [Resizing images](/docs/images) for the URL, the sizes, signing recipes in Go and JavaScript, and every answer.
+
 ```sh
 carlos images key --app shop
 carlos images rotate-key --app shop

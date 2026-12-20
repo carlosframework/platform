@@ -65,6 +65,9 @@ func TestSandboxUpdateAdoptCreatesDirectories(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				// As this build installs it: the helper socket is rendered
+				// from the box's host.env.
+				raw = claimUnitContent(name, raw, fixtureClaimSettings(etc))
 				if err := os.WriteFile(filepath.Join(unitDir, name), raw, 0644); err != nil {
 					t.Fatal(err)
 				}
@@ -164,6 +167,9 @@ func oldSandboxBox(t *testing.T, hostEnv string) (etc, opt string, dirs map[stri
 		if err != nil {
 			t.Fatal(err)
 		}
+		// As this build installs it: the helper socket is rendered from the
+		// box's host.env.
+		raw = claimUnitContent(name, raw, fixtureClaimSettings(etc))
 		if err := os.WriteFile(filepath.Join(unitDir, name), raw, 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -313,8 +319,8 @@ func TestSandboxUpdateControlRestartForNewRootfs(t *testing.T) {
 			}
 			shows := 0
 			probe := func(args ...string) (string, error) {
-				if args[0] == "show" && args[1] == demoBuildsSlice {
-					// The adopt pass's loaded-budget check; no answer is no difference.
+				if args[0] == "show" && (args[1] == demoBuildsSlice || args[1] == imageSocketUnit) {
+					// The adopt pass's loaded-unit checks; no answer is no difference.
 					return "", nil
 				}
 				if args[0] == "show" {
@@ -452,4 +458,11 @@ func TestControlProcessReadsOneLiveProcess(t *testing.T) {
 	if _, _, err := controlProcess(strconv.Itoa(child.Process.Pid)); err == nil {
 		t.Skip("the exited child's PID was reused already")
 	}
+}
+
+// fixtureClaimSettings is what the adopt pass reads from etc's host.env,
+// refusals and all: a fixture renders its units as the pass would.
+func fixtureClaimSettings(etc string) claimUnitSettings {
+	cfg, _ := readClaimUnitSettings(filepath.Join(etc, "carlos", "host.env"))
+	return cfg
 }

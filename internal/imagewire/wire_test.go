@@ -39,7 +39,7 @@ func TestFrameRoundTrips(t *testing.T) {
 		p   Reply
 		out string
 	}{
-		{Reply{Status: StatusResized, Type: "image/webp", Len: 3}, "out"},
+		{Reply{Status: StatusResized, Type: "image/webp", Len: 3, Engine: "e-1"}, "out"},
 		{Reply{Status: StatusPassthrough}, ""},
 		{Reply{Status: StatusTooLarge}, ""},
 		{Reply{Status: StatusInvalid}, ""},
@@ -88,7 +88,7 @@ func TestFrameRefusesMalformed(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{
 		`{`, `{"status":"passthrough"}{}`, `{}`, `{"status":"later"}`,
-		`{"status":"resized"}`, `{"status":"resized","len":3}`, `{"status":"resized","type":"image/webp","len":-1}`,
+		`{"status":"resized"}`, `{"status":"resized","len":3}`, `{"status":"resized","type":"image/webp","len":3}`, `{"status":"resized","type":"image/webp","len":-1}`,
 		`{"status":"passthrough","len":1}`, `{"status":"info"}`, `{"status":"info","engine":"a b"}`,
 	} {
 		if p, err := ReadReply(bytes.NewReader(frame(body))); err == nil {

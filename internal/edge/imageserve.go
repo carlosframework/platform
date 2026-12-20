@@ -235,10 +235,11 @@ func (e *Edge) makeImage(ctx context.Context, in imageInput, srcKey, vk assetcac
 		return refuse(imageSourceNotCacheable)
 	}
 	began := time.Now()
-	rep, out, busy, err := e.runImageJob(ctx, st.helper, src, in.opts.WithoutSig(), class, vk, as.store, release)
-	// Busy is no job, as no worker had the image, except when the store had no
-	// room for what one made.
-	if m := e.usageMeter.Load(); m != nil && (!busy || errors.Is(err, assetcache.ErrBusy)) {
+	rep, out, busy, err := e.runImageJob(ctx, st.helper, st.engine.Engine, src, in.opts.WithoutSig(), class, vk, as.store, release)
+	// Busy is no job, as no worker had the image, except when a worker made
+	// something that was then not stored: the store had no room for it, or
+	// another engine made it.
+	if m := e.usageMeter.Load(); m != nil && (!busy || errors.Is(err, assetcache.ErrBusy) || errors.Is(err, errImageEngine)) {
 		m.RecordImageTransform(in.route, time.Since(began))
 	}
 	if err != nil {

@@ -138,6 +138,13 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// the operator writes into it are the pusher's alone.
 	"d /run/carlos-pusher 0750 root " + serviceUser + " -\n" +
 	"d /etc/carlos-pusher 0750 root " + pusherUser + " -\n" +
+	// The image helper's socket directory (edge image resize plan 2), the
+	// mailer's shape: root's, group carlos with search so the agent can
+	// dial, and in every instance template's InaccessiblePaths. Without
+	// it, systemd would make it root:root 0750 on the socket's first start
+	// (the socket's DirectoryMode), which the agent cannot search, so the
+	// box would not arm.
+	"d /run/carlos-image 0750 root " + serviceUser + " -\n" +
 	// The inference gateway's key directory and database directory
 	// (platform inference design §5.1). The key directory is root's and
 	// group carlos-inference, which uid carlos cannot traverse, so the
@@ -535,7 +542,9 @@ func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) e
 	}
 	if settingsErr != nil {
 		fmt.Fprintf(os.Stderr, "bootstrap: instance-control unit settings: %v\n", settingsErr)
-		claimSettings = claimUnitSettings{}
+		// The image helper's slot count is read apart from the refused keys,
+		// as the agent reads it, so it stands (readClaimUnitSettings).
+		claimSettings = claimUnitSettings{imageSlots: claimSettings.imageSlots}
 	}
 	beforeControl, err := os.ReadFile(filepath.Join(root, "etc", "systemd", "system", claimControlUnit))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -21,6 +21,9 @@ func systemctlExit(status int) error {
 func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 	etc := t.TempDir()
 	os.MkdirAll(filepath.Join(etc, "systemd", "system"), 0o755)
+	// host.env is there from the first pass: the helper socket is rendered
+	// from it, so a host.env that appeared later would rewrite the socket.
+	dbReadsHostEnv(t, etc)
 	lockPath := filepath.Join(t.TempDir(), "lock")
 	var calls []string
 	systemctl := func(args ...string) (string, error) {
@@ -56,7 +59,8 @@ func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 	// (is-active x3: the self-update path unit, the control socket and the
 	// db-read socket; is-enabled x2: the recover service and the db-read
 	// socket). The db-read socket is wanted because host.env arms db reads.
-	dbReadsHostEnv(t, etc)
+	// Then two questions of systemd's loaded units: the demo build slice's
+	// budget and whether the image helper socket needs a reload.
 	calls = nil
 	probe2 := func(args ...string) (string, error) {
 		calls = append(calls, strings.Join(args, " "))
@@ -69,8 +73,8 @@ func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 		return "", nil
 	}
 	ensureSystemUnits(etc, lockPath, systemctl, probe2, t.Logf)
-	// Five arming questions plus the demo build slice's loaded budget.
-	if len(calls) != 6 || calls[5] != "show "+demoBuildsSlice+" -p MemoryMax,TasksMax" {
+	// Five arming questions plus the two loaded-unit questions.
+	if len(calls) != 7 || calls[5] != "show "+demoBuildsSlice+" -p MemoryMax,TasksMax" || calls[6] != "show "+imageSocketUnit+" -p NeedDaemonReload" {
 		t.Fatalf("an armed box got %v", calls)
 	}
 }
@@ -261,11 +265,12 @@ func TestEnsureSystemUnitsRetiresUnitsNoLongerShipped(t *testing.T) {
 		}
 	}
 
-	// Nothing left to retire: the armed pass is back to its six questions
-	// (the sixth asks systemd for the demo build slice's loaded budget).
+	// Nothing left to retire: the armed pass is back to its seven questions
+	// (the last two ask systemd for the demo build slice's loaded budget and
+	// whether the image helper socket needs a reload).
 	calls = nil
 	ensureSystemUnits(etc, lockPath, systemctl, armed, t.Logf)
-	if len(calls) != 6 {
+	if len(calls) != 7 {
 		t.Fatalf("an armed box with nothing to retire got %v", calls)
 	}
 }

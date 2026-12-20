@@ -54,5 +54,19 @@
     "source": "/media/avatar.jpg",
     "query": "a=/",
     "s": "vectorsb.ygIC8APOBRCVG_U4MbtrWg"
+  },
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "w=80",
+    "source": "/media/my photo é.jpg",
+    "query": "",
+    "s": "vectorsa.5vEbBYkhCum34TNzxsqEAw"
+  },
+  {
+    "key": "vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+    "options": "w=80",
+    "source": "/media/a (1)!*'~$&+,;=:@.jpg",
+    "query": "",
+    "s": "vectorsa.Bef7C7FZ9-b4pbAk7rXBLA"
   }
 ]

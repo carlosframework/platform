@@ -25,14 +25,13 @@ const imageResizeCopyRecordPath = "docs/superpowers/plans/2026-11-10-edge-image-
 
 var imageResizeCopyIDPattern = regexp.MustCompile(`^IMG-[0-9]+$`)
 
-// imageResizeCopyIDs is the record's inventory, pinned: IMG-1 to IMG-28,
-// and IMG-41 to IMG-54, added after plan 2 had taken IMG-29 to IMG-40.
+// imageResizeCopyIDs is the record's inventory, pinned: IMG-1 to IMG-28 and
+// IMG-41 to IMG-54 are plan 1's, IMG-29 to IMG-40 plan 2's docs page, and
+// IMG-55 that page's line in the docs menu.
 var imageResizeCopyIDs = func() []string {
-	ids := make([]string, 0, 42)
-	for i := 1; i <= 54; i++ {
-		if i <= 28 || i >= 41 {
-			ids = append(ids, "IMG-"+strconv.Itoa(i))
-		}
+	ids := make([]string, 0, 55)
+	for i := 1; i <= 55; i++ {
+		ids = append(ids, "IMG-"+strconv.Itoa(i))
 	}
 	return ids
 }()
@@ -51,16 +50,22 @@ var imageResizeCopyBuilt = []string{
 	"IMG-12", "IMG-13", "IMG-14", "IMG-15", "IMG-18", "IMG-19", "IMG-20", "IMG-21", "IMG-22", "IMG-23",
 	"IMG-24", "IMG-25", "IMG-26", "IMG-27", "IMG-42", "IMG-43", "IMG-44", "IMG-45", "IMG-46", "IMG-47",
 	"IMG-48", "IMG-49", "IMG-50", "IMG-51", "IMG-52", "IMG-53", "IMG-54",
+	// Plan 2, Task 8: the "Resizing images" page, its line in the docs menu
+	// and the link to it under carlos images.
+	"IMG-29", "IMG-30", "IMG-31", "IMG-32", "IMG-33", "IMG-34", "IMG-35", "IMG-36", "IMG-37", "IMG-38",
+	"IMG-39", "IMG-40", "IMG-55",
 }
 
 // imageResizeCopyParts are the rows whose parts, cut at the record's \n\n,
 // sit apart in their file: IMG-25's column heads and its "no key" cell are
 // separate literals in assets_cli.go, and IMG-27's first paragraph is under
-// carlos ship in docs/site/cli.md and its second under carlos deploy. Each
-// part is checked on its own: in a Go file it must be inside some string
-// literal (goLiteralMatches), never only in a comment; in any other file it
-// must be present as written.
-var imageResizeCopyParts = map[string]bool{"IMG-25": true, "IMG-27": true}
+// carlos ship in docs/site/cli.md and its second under carlos deploy.
+// IMG-34's prose, the comment lines heading each signing recipe and the
+// recipes' error message sit apart on docs/site/images.md, the recipes'
+// code between them. Each part is checked on its own: in a Go file it must
+// be inside some string literal (goLiteralMatches), never only in a
+// comment; in any other file it must be present as written.
+var imageResizeCopyParts = map[string]bool{"IMG-25": true, "IMG-27": true, "IMG-34": true}
 
 func mustParseImageResizeCopyRecord(t *testing.T) []copyRow {
 	t.Helper()

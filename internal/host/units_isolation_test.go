@@ -755,12 +755,12 @@ var ownUIDOwners = map[string][]string{
 }
 
 // tenantCarriers are the units and renderings that run tenant code (or a
-// tenant's build or database read) and hide the control channel: the
-// nine native templates, the claim-bound template, the demo drop-in and
-// the three gVisor templates.
+// tenant's build, database read or picture) and hide the control channel:
+// the nine native templates, the image helper, the claim-bound template,
+// the demo drop-in and the three gVisor templates.
 var tenantCarriers = []string{"carlos-instance@.service", "carlos-instance-cmd@.service", "carlos-instance-gen@.service",
 	"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-tty@.service",
-	"carlos-instance-probe.service", "carlos-dbread@.service", "carlos-demo-build@.service",
+	"carlos-instance-probe.service", "carlos-dbread@.service", "carlos-image@.service", "carlos-demo-build@.service",
 	"claimBoundTemplate", "demo_units/demo.conf",
 	"carlos-instance-gvisor@.service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service"}
 
@@ -1328,7 +1328,7 @@ func TestPusherPathsHiddenFromEveryTenantTemplate(t *testing.T) {
 				continue
 			}
 			carrying = append(carrying, name)
-			for _, want := range []string{"-/run/carlos-pusher", "-/etc/carlos-pusher"} {
+			for _, want := range []string{"-/run/carlos-pusher", "-/etc/carlos-pusher", "-/run/carlos-image"} {
 				if !slices.Contains(fields, want) {
 					t.Errorf("%s hides /run/carlos-control but not %s: %q", name, want, line)
 				}

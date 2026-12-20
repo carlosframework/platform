@@ -9,12 +9,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/imagehelper"
 	"github.com/carlosframework/platform/internal/imagewire"
 	"github.com/carlosframework/platform/internal/imagewire/imagewiretest"
 	"github.com/carlosframework/platform/internal/registry"
@@ -69,7 +72,7 @@ func scriptedHelper(t *testing.T, replies ...string) (imageHelper, *atomic.Int64
 		}
 	}()
 	t.Cleanup(func() { ln.Close(); <-done })
-	return imageHelper{sock: sock, units: noImageUnits, every: time.Millisecond}, asked
+	return imageHelper{sock: sock, units: noImageUnits, every: time.Millisecond, later: time.Millisecond}, asked
 }
 
 func TestImageResizeArmedNeedsBothSwitches(t *testing.T) {
@@ -101,10 +104,12 @@ func TestArmingAsksTheHelperOnlyWhenAsked(t *testing.T) {
 	}
 }
 
-// A box armed before its helper is installed: it gives up at once, and an
+// A box armed before its helper is installed waits for it, and meanwhile an
 // image URL goes to the app as any other path does.
 func TestArmingWithoutASocketStaysOff(t *testing.T) {
 	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	paths := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths <- r.URL.Path
@@ -119,13 +124,13 @@ func TestArmingWithoutASocketStaysOff(t *testing.T) {
 	w := catchingWorld(t)
 	p := armAssetPolicy(armedAssetEnv, w.reg, w.auth, w.cache, w.servingBuild)
 	target := &imageCountingEdge{heldServing: newFakeCacheEdge(), Edge: e}
-	// An hour between tries: a second one would hang the test.
-	h := imageHelper{sock: filepath.Join(helperDir(t), "none.sock"), units: noImageUnits, every: time.Hour}
-	done := armEdgeCaches(t.Context(), imagesEnv(), t.TempDir(), roomyFS, p, h, target)
+	h := imageHelper{sock: filepath.Join(helperDir(t), "none.sock"), units: noImageUnits, every: time.Millisecond, later: time.Millisecond}
+	done := armEdgeCaches(ctx, imagesEnv(), t.TempDir(), roomyFS, p, h, target)
 	target.heldServing.serve()
-	<-done
-	if target.enabled != 0 {
-		t.Fatal("armed without a helper")
+	select {
+	case <-done:
+		t.Fatal("the arming stopped waiting for the helper")
+	case <-time.After(50 * time.Millisecond):
 	}
 	const path = "/.carlos/img/w=80/media/a.jpg"
 	rec := httptest.NewRecorder()
@@ -135,6 +140,11 @@ func TestArmingWithoutASocketStaysOff(t *testing.T) {
 	}
 	if got := <-paths; got != path {
 		t.Fatalf("the app was asked for %q", got)
+	}
+	cancel()
+	<-done
+	if target.enabled != 0 {
+		t.Fatal("armed without a helper")
 	}
 }
 
@@ -157,7 +167,7 @@ func (c *imageCountingEdge) EnableImageResize(cfg edge.ImageResizeConfig) {
 func TestArmingWithAStubSocketEnables(t *testing.T) {
 	t.Parallel()
 	sock, _ := imagewiretest.Serve(t, helperDir(t), nil)
-	h := imageHelper{sock: sock, units: func(context.Context) (int, error) { return 7, nil }, every: time.Hour}
+	h := imageHelper{sock: sock, units: func(context.Context) (int, error) { return 7, nil }, every: time.Hour, later: time.Hour}
 	w := catchingWorld(t)
 	p := armAssetPolicy(armedAssetEnv, w.reg, w.auth, w.cache, w.servingBuild)
 	f := newFakeCacheEdge()
@@ -207,14 +217,114 @@ func TestArmingRefusesABadEngineString(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h, asked := scriptedHelper(t, reply)
-			f := newFakeCacheEdge()
-			if armEdgeImageResize(t.Context(), imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) || len(f.images) != 0 {
+			if armed, f := armUntilAsked(t, h, asked, imageInfoTries+2); armed || len(f.images) != 0 {
 				t.Fatalf("armed with %+v", f.images)
 			}
-			if n := asked.Load(); n != imageInfoTries {
-				t.Fatalf("asked %d times, want %d", n, imageInfoTries)
-			}
 		})
+	}
+}
+
+// armUntilAsked arms in the background over h until the helper has been
+// asked n times, then ends the agent and reports what the arming did.
+func armUntilAsked(t *testing.T, h imageHelper, asked *atomic.Int64, n int64) (bool, *fakeCacheEdge) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := newFakeCacheEdge()
+	armed := make(chan bool, 1)
+	go func() { armed <- armEdgeImageResize(ctx, imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) }()
+	waitFor(t, "the questions", func() bool { return asked.Load() >= n })
+	cancel()
+	return <-armed, f
+}
+
+// The helper may come minutes after the agent: carlos-image-ensure fetches
+// it while the agent starts. The arming keeps asking past its first few
+// questions, and arms when it answers.
+func TestArmingKeepsAskingForALateHelper(t *testing.T) {
+	t.Parallel()
+	replies := make([]string, 0, imageInfoTries+4)
+	for range imageInfoTries + 3 {
+		replies = append(replies, "")
+	}
+	h, asked := scriptedHelper(t, append(replies, `{"status":"info","engine":"e-1"}`)...)
+	f := newFakeCacheEdge()
+	if !armEdgeImageResize(t.Context(), imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) || len(f.images) != 1 {
+		t.Fatalf("armed %d time(s) after %d question(s)", len(f.images), asked.Load())
+	}
+	if n := asked.Load(); n != imageInfoTries+4 {
+		t.Fatalf("asked %d times, want %d", n, imageInfoTries+4)
+	}
+}
+
+// After its first imageInfoTries questions the arming asks at the slower
+// pace, so a box whose helper never comes asks once a minute, not every 5 s.
+func TestArmingSlowsDownAfterItsFirstQuestions(t *testing.T) {
+	t.Parallel()
+	h, asked := scriptedHelper(t, "")
+	h.later = time.Hour
+	var waits []time.Duration
+	h.pause = func(_ context.Context, d time.Duration) bool {
+		waits = append(waits, d)
+		return len(waits) <= imageInfoTries
+	}
+	f := newFakeCacheEdge()
+	if armEdgeImageResize(t.Context(), imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) {
+		t.Fatal("armed without an answer")
+	}
+	want := slices.Repeat([]time.Duration{h.every}, imageInfoTries-1)
+	want = append(want, h.later, h.later)
+	if !slices.Equal(waits, want) || asked.Load() != int64(len(want)) {
+		t.Fatalf("waited %v over %d questions, want %v", waits, asked.Load(), want)
+	}
+}
+
+// An engine other than the pinned one is no answer: just after an update the
+// old helper may still be installed, and its pictures must not be stored
+// under the new engine's name.
+func TestArmingWaitsForThePinnedEngine(t *testing.T) {
+	t.Parallel()
+	h, asked := scriptedHelper(t, `{"status":"info","engine":"e-1"}`, `{"status":"info","engine":"e-1"}`, `{"status":"info","engine":"e-2"}`)
+	h.engine = "e-2"
+	f := newFakeCacheEdge()
+	if !armEdgeImageResize(t.Context(), imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) || len(f.images) != 1 || f.images[0].Engine.Engine != "e-2" {
+		t.Fatalf("armed with %+v after %d question(s)", f.images, asked.Load())
+	}
+	if n := asked.Load(); n != 3 {
+		t.Fatalf("asked %d times, want 3", n)
+	}
+	old, oldAsked := scriptedHelper(t, `{"status":"info","engine":"e-1"}`)
+	old.engine = "e-2"
+	if armed, f := armUntilAsked(t, old, oldAsked, imageInfoTries+2); armed || len(f.images) != 0 {
+		t.Fatalf("armed on the old engine: %+v", f.images)
+	}
+}
+
+// A build that pins no helper arms nothing, and never asks.
+func TestArmingWithoutAPublishedHelperStaysOff(t *testing.T) {
+	t.Parallel()
+	h, asked := scriptedHelper(t, `{"status":"info","engine":"e-1"}`)
+	h.unpublished = "no helper"
+	f := newFakeCacheEdge()
+	if armEdgeImageResize(t.Context(), imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) || len(f.images) != 0 || asked.Load() != 0 {
+		t.Fatalf("%d arming(s), %d question(s)", len(f.images), asked.Load())
+	}
+}
+
+// The box's helper wants exactly the pinned engine, and none when this build
+// pins none.
+func TestBoxImageHelperWantsThePin(t *testing.T) {
+	t.Parallel()
+	h := boxImageHelper()
+	pin, ok := imagehelper.For(runtime.GOOS + "-" + runtime.GOARCH)
+	switch {
+	case ok && (h.engine != pin.Engine() || h.unpublished != ""):
+		t.Fatalf("pinned %s; the box wants %q (unpublished %q)", pin.Engine(), h.engine, h.unpublished)
+	case !ok && (h.engine != "" || h.unpublished == ""):
+		t.Fatalf("nothing pinned; the box wants %q (unpublished %q)", h.engine, h.unpublished)
+	}
+	if h.sock != imageHelperSocket || h.every != imageInfoEvery || h.later != imageInfoLater {
+		t.Fatalf("box helper %+v", h)
 	}
 }
 
@@ -251,7 +361,13 @@ func TestArmingRefusesASocketJobsWouldRefuse(t *testing.T) {
 	}
 	h.sock = link
 	f := newFakeCacheEdge()
-	if armEdgeImageResize(t.Context(), imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) || len(f.images) != 0 {
+	// The arming waits for a socket it can use for as long as the agent
+	// runs; this agent runs for a moment, many questions' worth.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	// The dial connects before it compares the listener's path, so the
+	// helper counts each attempt; none of them may arm.
+	if armEdgeImageResize(ctx, imagesEnv(), h, f.EnableImageResize, f.ArmUnlessStopping) || len(f.images) != 0 {
 		t.Fatalf("armed on a socket no job can use, after %d question(s)", asked.Load())
 	}
 }

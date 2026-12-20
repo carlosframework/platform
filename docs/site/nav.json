@@ -59,6 +59,11 @@
           "blurb": "Turn an uploaded video or audio file into files for browser playback, and serve them from your app."
         },
         {
+          "slug": "images",
+          "label": "Resizing images",
+          "blurb": "Serve each image at the size a page shows it. Each server makes the copy once and keeps it."
+        },
+        {
           "slug": "live-streams-bring-your-own-livekit",
           "label": "Live streams with your own LiveKit",
           "blurb": "Stream with chat on your own LiveKit Cloud project, record into your store, and play the recording back."

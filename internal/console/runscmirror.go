@@ -11,9 +11,11 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// Fetch a complete signed manifest before writing any member. A later fetch
-// must still match that manifest, even if the feed changes between requests.
-func (s *Server) mirrorRunscRelease(ctx context.Context, feed publicrelease.Feed, tag, platform string) error {
+// mirrorBoxFiles copies the files a release's boxes fetch besides carlos:
+// the runtime set and the image helper. Fetch a complete signed manifest
+// before writing any member. A later fetch must still match that manifest,
+// even if the feed changes between requests.
+func (s *Server) mirrorBoxFiles(ctx context.Context, feed publicrelease.Feed, tag, platform string) error {
 	if platform != "linux-arm64" && platform != "linux-amd64" {
 		return nil
 	}
@@ -21,6 +23,16 @@ func (s *Server) mirrorRunscRelease(ctx context.Context, feed publicrelease.Feed
 	if err != nil {
 		return err
 	}
+	if err := s.mirrorRunscRelease(ctx, feed, tag, platform, sums); err != nil {
+		return err
+	}
+	if err := s.mirrorImageHelper(ctx, feed, tag, platform, sums); err != nil {
+		return fmt.Errorf("image helper: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) mirrorRunscRelease(ctx context.Context, feed publicrelease.Feed, tag, platform string, sums map[string]string) error {
 	pin, present, err := publicrelease.RunscReleasePin(platform, sums)
 	if err != nil || !present {
 		return err

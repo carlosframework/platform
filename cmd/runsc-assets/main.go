@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/execsandbox"
+	"github.com/carlosframework/platform/internal/imagehelper"
 	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/klauspost/compress/zstd"
 )
@@ -25,6 +26,7 @@ const (
 	archiveLimit  = 128 << 20
 	expandedLimit = 512 << 20
 	memberLimit   = 128 << 20
+	helperLimit   = 32 << 20
 )
 
 func main() {
@@ -36,7 +38,7 @@ func main() {
 	}
 	lock, err := execsandbox.LoadRunscLock()
 	if err == nil {
-		err = cutRunsc(context.Background(), &http.Client{Timeout: 5 * time.Minute}, lock, *out)
+		err = cutRunsc(context.Background(), &http.Client{Timeout: 5 * time.Minute}, lock, imagehelper.All(), *out)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -118,7 +120,33 @@ func extractRunsc(raw []byte, pin execsandbox.RunscPin) (map[string][]byte, erro
 	return files, nil
 }
 
-func cutRunsc(ctx context.Context, client *http.Client, lock execsandbox.RunscLock, out string) error {
+// fetch is the body at url, at most limit bytes.
+func fetch(ctx context.Context, client *http.Client, url string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP status %d", res.StatusCode)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("larger than %d bytes", limit)
+	}
+	return raw, nil
+}
+
+// cutRunsc puts the pinned runtime files, and the pinned image helper's
+// (none until one is published), in a release cut.
+func cutRunsc(ctx context.Context, client *http.Client, lock execsandbox.RunscLock, helpers []imagehelper.Pin, out string) error {
 	if out == "" {
 		return fmt.Errorf("output directory is required")
 	}
@@ -135,21 +163,9 @@ func cutRunsc(ctx context.Context, client *http.Client, lock execsandbox.RunscLo
 	sort.Strings(platforms)
 	for _, plat := range platforms {
 		pin := lock.Platforms[plat]
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pin.TarballURL, nil)
+		raw, err := fetch(ctx, client, pin.TarballURL, archiveLimit)
 		if err != nil {
-			return err
-		}
-		res, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(res.Body, archiveLimit+1))
-		res.Body.Close()
-		if res.StatusCode != http.StatusOK {
-			return fmt.Errorf("%s: archive HTTP status %d", plat, res.StatusCode)
-		}
-		if readErr != nil {
-			return readErr
+			return fmt.Errorf("%s: archive: %w", plat, err)
 		}
 		files, err := extractRunsc(raw, pin)
 		if err != nil {
@@ -162,6 +178,20 @@ func cutRunsc(ctx context.Context, client *http.Client, lock execsandbox.RunscLo
 			}
 			assets[name] = data
 		}
+	}
+	for _, p := range helpers {
+		name := imagehelper.AssetName(p.Platform)
+		raw, err := fetch(ctx, client, p.URL(), helperLimit)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(raw)) != p.SHA256 {
+			return fmt.Errorf("%s: SHA256 is not the pinned one", name)
+		}
+		if name == "" || assets[name] != nil {
+			return fmt.Errorf("invalid image helper asset for %s", p.Platform)
+		}
+		assets[name] = raw
 	}
 	names := make([]string, 0, len(assets))
 	for name := range assets {

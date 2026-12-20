@@ -286,8 +286,14 @@ func (a *systemApplier) groupInstallTarget(digest string) error {
 	return nil
 }
 
+// groupAutomaticUnits change a box by themselves, outside any maintenance
+// permit, so a group member keeps each one masked. The image helper's
+// installer is one: it fetches and starts the helper on its own retries,
+// and a group box has no image resizing.
+var groupAutomaticUnits = []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit, imageEnsureUnit}
+
 func groupAutomaticUnit(u string) bool {
-	return u == systemUpdatePathUnit || u == "carlos-system-update.service" || u == systemRecoverUnit
+	return slices.Contains(groupAutomaticUnits, u)
 }
 func groupManualUnits(units []string) []string {
 	out := make([]string, 0, len(units))
@@ -307,7 +313,7 @@ func preserveGroupUnits(etc string) error {
 	if err := writeFileDurable(filepath.Join(drop, "50-group.conf"), []byte(groupUnitProtection), 0644); err != nil {
 		return err
 	}
-	for _, u := range []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit} {
+	for _, u := range groupAutomaticUnits {
 		path := filepath.Join(unitDir, u)
 		if to, err := os.Readlink(path); err == nil && to == "/dev/null" {
 			continue

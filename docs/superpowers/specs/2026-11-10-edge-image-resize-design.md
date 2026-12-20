@@ -485,6 +485,13 @@ and the cross-compile gate (darwin and windows builds of `carlos`) must
 still pass. The engine's version string is part of every variant key, so
 an upgrade remakes variants lazily.
 
+**Picked, 2026-12-14 (Paul):** candidate 3, the Rust helper, as an optional
+part of a deployment: "Not all CARLOS deployments will need or want this."
+`carlos` pins the program by its digest and does not contain it. Only a box
+whose `host.env` asks for image resizing fetches it. The bar above is
+measured on the first dev box that is armed, and AVIF stays on only if it
+passes there.
+
 ## 9. Limits
 
 Every bound below applies to signed requests too. Admission (slots and

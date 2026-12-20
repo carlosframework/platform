@@ -124,7 +124,7 @@ func TestRootManagedLoaderExpectsRoot(t *testing.T) {
 // handling is off. BYO, an identity that fails its checks, a staging tree
 // and an agent's own decision keep today's behaviour.
 func TestRootApplyManagedIgnoresGroupMarker(t *testing.T) {
-	automatic := []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit}
+	automatic := []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit, imageEnsureUnit}
 	type world struct {
 		f     *applyFixture
 		stage string

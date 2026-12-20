@@ -1,0 +1,41 @@
+# Puts the pinned image helper on a box that asks for it, and keeps it off
+# every other box (edge image resize plan 2, Task 6). carlos-edge.service
+# wants it, so it runs at every start of the agent: after a boot, an
+# update, a rollback and a changed host.env. The agent does not wait for it.
+#
+# On a box whose host.env sets CARLOS_IMAGE_RESIZE=1 and CARLOS_ASSET_CACHE=1,
+# with a helper published for this build: fetch the pinned file into
+# /var/lib/carlos-image when the one there is not it, check its sha256, and
+# start carlos-image.socket. On any other box: stop the socket. It never
+# runs the file. Restart=on-failure retries a bucket that is not reachable
+# yet.
+#
+# A group box has no image resizing and changes only inside a maintenance
+# permit. The installer is masked there, but an older updater installs this
+# file unmasked, so image-ensure itself decides the box is a group box,
+# with root's verified decision, before it makes or removes anything. That
+# is why /var/lib/carlos-image is not a StateDirectory: systemd would make
+# it before image-ensure could decide. A managed box with a stray
+# group.json is not a group box, so a systemd condition on the marker would
+# be the wrong decision there.
+[Unit]
+Description=carlos image helper installation
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/opt/carlos/carlos system image-ensure
+EnvironmentFile=-/etc/carlos/host.env
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=120
+ProtectSystem=strict
+ReadWritePaths=/var/lib
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0022

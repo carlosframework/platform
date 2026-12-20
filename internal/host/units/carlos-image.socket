@@ -1,0 +1,38 @@
+# The image helper's socket (edge image resize spec §8). Bound by root
+# systemd and owned by carlos, so the agent connects with no privilege of
+# its own; each connection starts one carlos-image@ instance with the
+# connection as its stdin and stdout.
+#
+# It lives in /run/carlos-image, a root-owned directory beside /run/carlos,
+# never under it, as the mailer's and the pusher's sockets do: root binds
+# and chowns the socket by its path, and the agent can rename anything
+# under /run/carlos. Every instance template hides the directory
+# (InaccessiblePaths). tmpfiles makes the directory 0750 root:carlos; if a
+# box ever reaches this unit without it, DirectoryMode makes systemd's own
+# root:root 0750, which the agent cannot search, so the box does not arm
+# rather than leave the socket where an instance could reach it.
+# It has no [Install]: only carlos-image-ensure.service starts
+# it, and only on a box whose host.env sets CARLOS_IMAGE_RESIZE=1 and whose
+# helper file is the pinned one. Elsewhere nothing listens.
+#
+# MaxConnections is the box's slot count (imagewire.SlotsFrom), the same
+# number the edge admits jobs by. claimUnitContent renders it per box; the
+# 1 here is what a renderer that does not know this unit leaves, which
+# admits fewer jobs than the edge expects, never more.
+#
+# No trigger limit: systemd's default (200 starts in 2 s) would put the
+# socket in a failed state that nothing clears while the box still asks,
+# and a page of new avatars can start that many short jobs. MaxConnections
+# and the edge's admission already bound the work.
+[Unit]
+Description=carlos image helper socket
+
+[Socket]
+ListenStream=/run/carlos-image/helper.sock
+SocketUser=carlos
+SocketGroup=carlos
+SocketMode=0600
+DirectoryMode=0750
+Accept=yes
+MaxConnections=1
+TriggerLimitIntervalSec=0

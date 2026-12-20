@@ -158,7 +158,7 @@ func newImgJob(t *testing.T, sock string, source []byte) *imgJob {
 }
 
 func (j *imgJob) run(ctx context.Context) (imagewire.Reply, *imageOutput, bool, error) {
-	return (&Edge{}).runImageJob(ctx, j.helper, j.src, imgJobOpts, j.class, imgJobVariantKey, j.store, func(proven bool) {
+	return (&Edge{}).runImageJob(ctx, j.helper, imagewiretest.Engine, j.src, imgJobOpts, j.class, imgJobVariantKey, j.store, func(proven bool) {
 		closed := false
 		if j.conn != nil {
 			closed, _ = j.conn.state()
@@ -440,6 +440,22 @@ func TestHelperDeclaredLengthOverCapIsRefusedBeforeReading(t *testing.T) {
 	}
 	if took := time.Since(start); took > imageJobTimeout/2 {
 		t.Errorf("refused after %v: the body was read", took)
+	}
+	j.requireSettled(t, true)
+}
+
+// A picture another engine made is refused before any reservation is
+// tried, not reserved and then given back: the free-space counter, which
+// every attempt samples, does not move (Task 6 R3 P3-1).
+func TestHelperFromAnotherEngineReservesNothing(t *testing.T) {
+	j := stubJob(t, imagewiretest.OtherEngine)
+	before := j.fs.samples.Load()
+	rep, fill, busy, err := j.run(context.Background())
+	if !busy || fill != nil || rep.Status != "" || !errors.Is(err, errImageEngine) {
+		t.Fatalf("job = %+v, fill %v, busy %v, %v, want busy from another engine", rep, fill != nil, busy, err)
+	}
+	if n := j.fs.samples.Load() - before; n != 0 {
+		t.Errorf("%d reservation attempts for another engine's picture", n)
 	}
 	j.requireSettled(t, true)
 }

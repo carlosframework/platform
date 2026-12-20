@@ -1,0 +1,125 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "IMG-29",
+      "text": "# Resizing images\n\nA page can ask for any image in your app's asset folders at the size it shows it, and get a small copy instead of the whole file. Each server that runs your app makes a copy the first time a page asks for it, keeps it, and answers later requests from what it kept. Visitors whose requests arrive at another server are answered from there too. A resized copy carries no metadata: the location, the camera details and any comments in the original are removed.\n\nYou need:\n\n- Asset folders, shipped with `--assets`. Only images under them can be resized.\n- A deployment with image resizing turned on. Carloku has it on. On your own deployment, the operator turns it on for each server. On a server without it, a request under `/.carlos/img/` reaches your app like any other path.",
+      "original": "# Resizing images\n\nA page can ask for any image in your app's asset folders at the size it shows it, and get a small copy instead of the whole file. Each server that runs your app makes a copy the first time a page asks for it, keeps it, and answers later requests from what it kept. Visitors whose requests arrive at another server are answered from there too. A resized copy carries no metadata: the location, the camera details and any comments in the original are removed.\n\nYou need:\n\n- Asset folders, shipped with `--assets`. Only images under them can be resized.\n- A deployment with image resizing turned on. Carloku has it on. On your own deployment, the operator turns it on for each server. On a server without it, a request under `/.carlos/img/` reaches your app like any other path.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-30",
+      "text": "## The URL\n\nAn image URL is `/.carlos/img/`, then the options, then the image's own path and query: `/.carlos/img/<options>/<path>?<query>`. For example, `/.carlos/img/w=80,h=80,fit=cover/media/avatar.jpg` is `/media/avatar.jpg` cropped to an 80 by 80 square.\n\nThe path must be under one of the release's asset folders, with no `.` or `..` parts and no doubled slashes. The query is kept exactly as written and is part of which image it is. Because the URL starts with `/.carlos/img/`, it works on every hostname of the app, custom domains included.",
+      "original": "## The URL\n\nAn image URL is `/.carlos/img/`, then the options, then the image's own path and query: `/.carlos/img/<options>/<path>?<query>`. For example, `/.carlos/img/w=80,h=80,fit=cover/media/avatar.jpg` is `/media/avatar.jpg` cropped to an 80 by 80 square.\n\nThe path must be under one of the release's asset folders, with no `.` or `..` parts and no doubled slashes. The query is kept exactly as written and is part of which image it is. Because the URL starts with `/.carlos/img/`, it works on every hostname of the app, custom domains included.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-31",
+      "text": "## Options\n\nOptions are `key=value` pairs separated by commas, in the order of this table, each at most once. Give `w`, `h` or both.\n\n| Option | Values | Default |\n|---|---|---|\n| `w` | width in pixels, 1 to 4096 | none |\n| `h` | height in pixels, 1 to 4096 | none |\n| `fit` | `inside` fits the whole image in the box. `cover` fills the box and crops the rest from the centre, and needs both `w` and `h`. | `inside` |\n| `q` | quality, 1 to 100 | chosen for each format |\n| `f` | `avif`, `webp`, `jpeg` or `png` | the best format the browser accepts |\n| `s` | the signature (see [Signing a URL](/docs/images#signing-a-url)) | none |\n\nEach image has exactly one URL for each set of options. A default written out (`fit=inside`), options out of order, a number with a leading zero or an unknown option is refused with 400. An image is never made larger than the original: a size past the original's gives the original's size, with its shape kept.",
+      "original": "## Options\n\nOptions are `key=value` pairs separated by commas, in the order of this table, each at most once. Give `w`, `h` or both.\n\n| Option | Values | Default |\n|---|---|---|\n| `w` | width in pixels, 1 to 4096 | none |\n| `h` | height in pixels, 1 to 4096 | none |\n| `fit` | `inside` fits the whole image in the box. `cover` fills the box and crops the rest from the centre, and needs both `w` and `h`. | `inside` |\n| `q` | quality, 1 to 100 | chosen for each format |\n| `f` | `avif`, `webp`, `jpeg` or `png` | the best format the browser accepts |\n| `s` | the signature (see [Signing a URL](/docs/images#signing-a-url)) | none |\n\nEach image has exactly one URL for each set of options. A default written out (`fit=inside`), options out of order, a number with a leading zero or an unknown option is refused with 400. An image is never made larger than the original: a size past the original's gives the original's size, with its shape kept.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-32",
+      "text": "## Sizes that need no signature\n\nShip with `--image-sizes 48,80,112,160`, or save `\"imageSizes\": [48, 80, 112, 160]` in `.carlos/config`, and a page can ask for those sizes without a signature. Give 1 to 8 sizes, each 16 to 4096 pixels, with none twice. The sizes belong to the release, as the asset folders do.\n\nWithout a signature, a page may ask for a width from the list, a square of one of those sizes, or a height from the list on its own, fitted inside or cropped to cover, with no `q` and no `f`. Anything else needs a signed URL, and without one it is refused with 403 before the image is read. An app that declares no sizes needs a signature on every image URL.",
+      "original": "## Sizes that need no signature\n\nShip with `--image-sizes 48,80,112,160`, or save `\"imageSizes\": [48, 80, 112, 160]` in `.carlos/config`, and a page can ask for those sizes without a signature. Give 1 to 8 sizes, each 16 to 4096 pixels, with none twice. The sizes belong to the release, as the asset folders do.\n\nWithout a signature, a page may ask for a width from the list, a square of one of those sizes, or a height from the list on its own, fitted inside or cropped to cover, with no `q` and no `f`. Anything else needs a signed URL, and without one it is refused with 403 before the image is read. An app that declares no sizes needs a signature on every image URL.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-33",
+      "text": "## Examples\n\nAn avatar shown at 80 pixels, with a sharper copy for high-density screens:\n\n```html\n<img src=\"/.carlos/img/w=80,h=80,fit=cover/media/avatar.jpg\"\n     srcset=\"/.carlos/img/w=160,h=160,fit=cover/media/avatar.jpg 2x\"\n     width=\"80\" height=\"80\" alt=\"\">\n```\n\nA product photo that is 112 pixels wide on a phone and 160 on a wider screen, where the browser picks the copy it needs:\n\n```html\n<img src=\"/.carlos/img/w=160/media/photo.jpg\"\n     srcset=\"/.carlos/img/w=112/media/photo.jpg 112w,\n             /.carlos/img/w=160/media/photo.jpg 160w\"\n     sizes=\"(min-width: 600px) 160px, 112px\" alt=\"\">\n```\n\nBoth use only the sizes 48, 80, 112 and 160, so they work without a signature on `shop.example.com` once the app ships with `--image-sizes 48,80,112,160`.",
+      "original": "## Examples\n\nAn avatar shown at 80 pixels, with a sharper copy for high-density screens:\n\n```html\n<img src=\"/.carlos/img/w=80,h=80,fit=cover/media/avatar.jpg\"\n     srcset=\"/.carlos/img/w=160,h=160,fit=cover/media/avatar.jpg 2x\"\n     width=\"80\" height=\"80\" alt=\"\">\n```\n\nA product photo that is 112 pixels wide on a phone and 160 on a wider screen, where the browser picks the copy it needs:\n\n```html\n<img src=\"/.carlos/img/w=160/media/photo.jpg\"\n     srcset=\"/.carlos/img/w=112/media/photo.jpg 112w,\n             /.carlos/img/w=160/media/photo.jpg 160w\"\n     sizes=\"(min-width: 600px) 160px, 112px\" alt=\"\">\n```\n\nBoth use only the sizes 48, 80, 112 and 160, so they work without a signature on `shop.example.com` once the app ships with `--image-sizes 48,80,112,160`.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-34",
+      "text": "## Signing a URL\n\nAny other size, a quality or a format needs a URL signed with the app's image key. `carlos images key --app shop` creates the key, and your app reads it from `CARLOS_IMAGE_KEY` after its next restart. Sign URLs in your app's own code, on the server. The key must never reach a browser.\n\nThe signature is an HMAC-SHA256 of `carlos-img-v1`, the options, the image's path and its query as written, joined by newlines, with an empty line for no query. Keep the first 16 bytes, encode them as base64url without padding, and put the key id and a dot in front. It goes last in the options, as `s=`. A signed URL works on every hostname of the app and does not expire.\n\nEach recipe below is one function that uses only the language's standard library. With the key `vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA`, the options `w=80,h=80,fit=cover` and the path `/media/avatar.jpg`, both give `/.carlos/img/w=80,h=80,fit=cover,s=vectorsa.HJgcwdNmB2v6KS7s-cmGDg/media/avatar.jpg`.\n\n// keyValue is CARLOS_IMAGE_KEY: the key id, a dot, and the key in base64url.\n\n// options are written as in the table above, without s, for example \"w=320,q=75\".\n\n// rawQuery is the image's query without the \"?\", or \"\" for none.\n\nCARLOS_IMAGE_KEY should be a key id, a dot and a key",
+      "original": "## Signing a URL\n\nAny other size, a quality or a format needs a URL signed with the app's image key. `carlos images key --app shop` creates the key, and your app reads it from `CARLOS_IMAGE_KEY` after its next restart. Sign URLs in your app's own code, on the server. The key must never reach a browser.\n\nThe signature is an HMAC-SHA256 of `carlos-img-v1`, the options, the image's path and its query as written, joined by newlines, with an empty line for no query. Keep the first 16 bytes, encode them as base64url without padding, and put the key id and a dot in front. It goes last in the options, as `s=`. A signed URL works on every hostname of the app and does not expire.\n\nEach recipe below is one function that uses only the language's standard library. With the key `vectorsa.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA`, the options `w=80,h=80,fit=cover` and the path `/media/avatar.jpg`, both give `/.carlos/img/w=80,h=80,fit=cover,s=vectorsa.HJgcwdNmB2v6KS7s-cmGDg/media/avatar.jpg`.\n\n// keyValue is CARLOS_IMAGE_KEY: the key id, a dot, and the key in base64url.\n\n// options are written as in the table above, without s, for example \"w=320,q=75\".\n\n// rawQuery is the image's query without the \"?\", or \"\" for none.\n\nCARLOS_IMAGE_KEY should be a key id, a dot and a key",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-35",
+      "text": "## Changing or removing the key\n\n`carlos images rotate-key --app shop` makes a new key. Your app signs with it after its next restart, and URLs signed with the previous key keep working until the next rotation. So rotate a second time only once no page still uses URLs signed before the first.\n\n`carlos images key --app shop --delete` removes both keys. Servers that can reach the platform stop accepting the app's signed URLs within about a minute, and a server that cannot within an hour. A key retired by a second rotation stops working the same way. URLs that need no signature keep working.",
+      "original": "## Changing or removing the key\n\n`carlos images rotate-key --app shop` makes a new key. Your app signs with it after its next restart, and URLs signed with the previous key keep working until the next rotation. So rotate a second time only once no page still uses URLs signed before the first.\n\n`carlos images key --app shop --delete` removes both keys. Servers that can reach the platform stop accepting the app's signed URLs within about a minute, and a server that cannot within an hour. A key retired by a second rotation stops working the same way. URLs that need no signature keep working.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-36",
+      "text": "## The original image\n\nThe server fetches the original from your app as it fetches any asset, without the visitor's cookies or headers. Your app must answer with a 200 that sets a lifetime in `Cache-Control`, such as `max-age=86400`, with no `Set-Cookie`, not as HTML, and at most 32 MiB. There is no default lifetime. Without one the request is refused with 422 and `Carlos-Image: source-not-cacheable`.\n\nA copy never lives longer than the original it was made from, and `carlos assets purge --app shop` removes copies with their originals. An original sent with `Cache-Control: no-transform` is never resized: the request is refused with 422 and `Carlos-Image: no-transform`.",
+      "original": "## The original image\n\nThe server fetches the original from your app as it fetches any asset, without the visitor's cookies or headers. Your app must answer with a 200 that sets a lifetime in `Cache-Control`, such as `max-age=86400`, with no `Set-Cookie`, not as HTML, and at most 32 MiB. There is no default lifetime. Without one the request is refused with 422 and `Carlos-Image: source-not-cacheable`.\n\nA copy never lives longer than the original it was made from, and `carlos assets purge --app shop` removes copies with their originals. An original sent with `Cache-Control: no-transform` is never resized: the request is refused with 422 and `Carlos-Image: no-transform`.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-37",
+      "text": "## Formats and metadata\n\nWithout `f`, the browser's `Accept` header picks the format: AVIF when the browser accepts it and the server offers it, else WebP, else JPEG, or PNG for an image with transparent parts. These answers carry `Vary: Accept`. With `f`, you get that format whatever the browser accepts, and `f=jpeg` puts a transparent image on white.\n\nResizing reads JPEG, PNG and WebP. Any other file, such as an SVG, a GIF or an animated image, is sent as it is, with `Carlos-Image: passthrough`. A resized copy is turned the right way up first, then has all its metadata removed. A file sent as it is keeps your app's bytes, metadata included.",
+      "original": "## Formats and metadata\n\nWithout `f`, the browser's `Accept` header picks the format: AVIF when the browser accepts it and the server offers it, else WebP, else JPEG, or PNG for an image with transparent parts. These answers carry `Vary: Accept`. With `f`, you get that format whatever the browser accepts, and `f=jpeg` puts a transparent image on white.\n\nResizing reads JPEG, PNG and WebP. Any other file, such as an SVG, a GIF or an animated image, is sent as it is, with `Carlos-Image: passthrough`. A resized copy is turned the right way up first, then has all its metadata removed. A file sent as it is keeps your app's bytes, metadata included.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-38",
+      "text": "## Limits\n\n| Limit | Value |\n|---|---|\n| Original | 32 MiB, 40 megapixels, 16384 pixels a side |\n| Copy | 4096 pixels a side, 16 MiB |\n| Time to make one copy | 10 seconds |\n| Copies a server makes at once | half its processors, at least 1 |\n| Copies made for one app without a signature | 2 a second on each server, in bursts of up to 10 |\n| Copies made for one app with a signature | 5 a second on each server, in bursts of up to 20 |\n\nThe limits count copies being made, not copies already kept. While another app is waiting, one app uses at most half of what a server makes at once, and its signed requests go before its unsigned ones. Copies count against the app's share of the server's asset cache. Over a limit, the answer is 503 with `Carlos-Image: busy` and `Retry-After: 2`. The server never sends the original in place of a copy, so a busy server shows a missing image for a moment rather than the full-size one.",
+      "original": "## Limits\n\n| Limit | Value |\n|---|---|\n| Original | 32 MiB, 40 megapixels, 16384 pixels a side |\n| Copy | 4096 pixels a side, 16 MiB |\n| Time to make one copy | 10 seconds |\n| Copies a server makes at once | half its processors, at least 1 |\n| Copies made for one app without a signature | 2 a second on each server, in bursts of up to 10 |\n| Copies made for one app with a signature | 5 a second on each server, in bursts of up to 20 |\n\nThe limits count copies being made, not copies already kept. While another app is waiting, one app uses at most half of what a server makes at once, and its signed requests go before its unsigned ones. Copies count against the app's share of the server's asset cache. Over a limit, the answer is 503 with `Carlos-Image: busy` and `Retry-After: 2`. The server never sends the original in place of a copy, so a busy server shows a missing image for a moment rather than the full-size one.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-39",
+      "text": "## Answers\n\nEvery answer that got as far as the original carries a `Carlos-Image` header:\n\n| Status | `Carlos-Image` | Meaning |\n|---|---|---|\n| 200 | `resized` | A resized copy. `Carlos-Cache` says `miss` the first time and `hit` after that. |\n| 200 | `passthrough` | The original, unchanged, as resizing does not read its format. |\n| 422 | `source-not-cacheable` | The original sets no lifetime, or cannot be kept. |\n| 422 | `no-transform` | The original says `Cache-Control: no-transform`. |\n| 422 | `too-large` | The original is over 40 megapixels or 16384 pixels a side. |\n| 422 | `invalid` | The original is damaged, or could not be resized in time. |\n| 503 | `busy` | Over a limit. Try again after `Retry-After`. |\n\nRefusals that come before any work carry no `Carlos-Image`: 400 for options not written in their one spelling, 403 for a missing or wrong signature, 404 for a path outside the asset folders, and 405 for a method other than `GET` and `HEAD`.",
+      "original": "## Answers\n\nEvery answer that got as far as the original carries a `Carlos-Image` header:\n\n| Status | `Carlos-Image` | Meaning |\n|---|---|---|\n| 200 | `resized` | A resized copy. `Carlos-Cache` says `miss` the first time and `hit` after that. |\n| 200 | `passthrough` | The original, unchanged, as resizing does not read its format. |\n| 422 | `source-not-cacheable` | The original sets no lifetime, or cannot be kept. |\n| 422 | `no-transform` | The original says `Cache-Control: no-transform`. |\n| 422 | `too-large` | The original is over 40 megapixels or 16384 pixels a side. |\n| 422 | `invalid` | The original is damaged, or could not be resized in time. |\n| 503 | `busy` | Over a limit. Try again after `Retry-After`. |\n\nRefusals that come before any work carry no `Carlos-Image`: 400 for options not written in their one spelling, 403 for a missing or wrong signature, 404 for a path outside the asset folders, and 405 for a method other than `GET` and `HEAD`.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-40",
+      "text": "See [Resizing images](/docs/images) for the URL, the sizes, signing recipes in Go and JavaScript, and every answer.",
+      "original": "See [Resizing images](/docs/images) for the URL, the sizes, signing recipes in Go and JavaScript, and every answer.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "IMG-55",
+      "text": "Serve each image at the size a page shows it. Each server makes the copy once and keeps it.",
+      "original": "Serve each image at the size a page shows it. Each server makes the copy once and keeps it.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ],
+  "review": "w7cenqpfh4j3mfwh4wa74jrdci",
+  "generation": 2
+}

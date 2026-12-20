@@ -69,8 +69,11 @@ type Request struct {
 	SrcLen  int64  `json:"src_len,omitempty"`
 }
 
-// Reply is the worker's answer. Type and Len describe a resized body; Engine,
-// AVIF and Inputs answer info.
+// Reply is the worker's answer. Type and Len describe a resized body; AVIF
+// and Inputs answer info. Engine is in both: info says what the helper is,
+// and a resized reply says what made the body, so the edge stores it only
+// under the engine that did (edge image resize plan 2, Paul's ruling of
+// 2026-12-18).
 type Reply struct {
 	Status string   `json:"status"`
 	Type   string   `json:"type,omitempty"`
@@ -109,6 +112,9 @@ func (p Reply) valid() error {
 	case StatusResized:
 		if p.Len <= 0 || p.Type == "" {
 			return fmt.Errorf("imagewire: resized with %d bytes of type %q", p.Len, p.Type)
+		}
+		if !ValidEngine(p.Engine) {
+			return errors.New("imagewire: resized without a valid engine version")
 		}
 	case StatusPassthrough, StatusTooLarge, StatusInvalid:
 		if p.Len != 0 {

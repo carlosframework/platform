@@ -390,7 +390,7 @@ func TestGroupMaintenanceUnitPreservation(t *testing.T) {
 	if err != nil || string(b) != groupUnitProtection || !strings.Contains(string(b), "Restart=no") {
 		t.Fatalf("drop-in: %s %v", b, err)
 	}
-	for _, u := range []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit} {
+	for _, u := range []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit, imageEnsureUnit} {
 		to, err := os.Readlink(filepath.Join(f.a.etcDir, "systemd/system", u))
 		if err != nil || to != "/dev/null" {
 			t.Fatal(u, to, err)
@@ -443,7 +443,7 @@ func TestGroupMaintenanceRepair(t *testing.T) {
 	if err != nil || string(b) != groupUnitProtection {
 		t.Fatal("repair lost group drop-in", err)
 	}
-	for _, u := range []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit} {
+	for _, u := range []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit, imageEnsureUnit} {
 		to, err := os.Readlink(filepath.Join(f.a.etcDir, "systemd/system", u))
 		if err != nil || to != "/dev/null" {
 			t.Fatal("repair lost mask", u)
@@ -554,7 +554,7 @@ func TestGroupMaintenanceApplyAndRecovery(t *testing.T) {
 					t.Fatal("restart-time configuration changed", path, err)
 				}
 			}
-			for _, u := range []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit} {
+			for _, u := range []string{systemUpdatePathUnit, "carlos-system-update.service", systemRecoverUnit, imageEnsureUnit} {
 				to, err := os.Readlink(filepath.Join(f.a.etcDir, "systemd/system", u))
 				if err != nil || to != "/dev/null" {
 					t.Fatal("apply/recovery mask lost", u)
@@ -621,7 +621,7 @@ func TestGroupMaintenanceBootstrapLaunchPlan(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			automatic := []string{"carlos-system-update.path", "carlos-system-update.service", "carlos-system-recover.service"}
+			automatic := []string{"carlos-system-update.path", "carlos-system-update.service", "carlos-system-recover.service", "carlos-image-ensure.service"}
 			for _, name := range names {
 				path := filepath.Join(root, "etc/systemd/system", name)
 				if group && slices.Contains(automatic, name) {

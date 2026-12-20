@@ -49,6 +49,15 @@ const (
 	Garbage
 	// WrongType answers a body of a type the class does not allow.
 	WrongType
+	// OtherEngine answers as Resize, made by OtherEngineName.
+	OtherEngine
+)
+
+// Engine is the stub's engine, in its info and its resized replies;
+// OtherEngineName is another one's.
+const (
+	Engine          = "stub-1"
+	OtherEngineName = "stub-0"
 )
 
 // SlowExitDelay is how long a SlowExit worker outlives its input, well
@@ -144,7 +153,7 @@ func worker(conn net.Conn, stop <-chan struct{}, behave func(imagewire.Request, 
 		return
 	}
 	if q.Op == imagewire.OpInfo {
-		_ = imagewire.WriteReply(conn, imagewire.Reply{Status: imagewire.StatusInfo, Engine: "stub-1", AVIF: true,
+		_ = imagewire.WriteReply(conn, imagewire.Reply{Status: imagewire.StatusInfo, Engine: Engine, AVIF: true,
 			Inputs: []string{"jpeg", "png", "webp"}}, nil)
 		return
 	}
@@ -158,8 +167,11 @@ func worker(conn net.Conn, stop <-chan struct{}, behave func(imagewire.Request, 
 		b = behave(q, src)
 	}
 	body, mediaType := Output(q, src)
-	resized := imagewire.Reply{Status: imagewire.StatusResized, Type: mediaType, Len: int64(len(body))}
+	resized := imagewire.Reply{Status: imagewire.StatusResized, Type: mediaType, Len: int64(len(body)), Engine: Engine}
 	switch b {
+	case OtherEngine:
+		resized.Engine = OtherEngineName
+		_ = imagewire.WriteReply(conn, resized, bytes.NewReader([]byte(body)))
 	case Resize, Linger:
 		_ = imagewire.WriteReply(conn, resized, bytes.NewReader([]byte(body)))
 		if b == Linger {

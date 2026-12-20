@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/imagewire"
 )
 
 const claimControlUnit = "carlos-instance-control.service"
@@ -60,17 +63,32 @@ func claimControlRendered(content []byte) bool {
 }
 
 type claimUnitSettings struct {
-	sandbox   execsandbox.Effective
-	demo      demo.Config
-	enabled   bool
-	rootRetry bool
-	data, opt string
+	// imageSlots is the box's image helper slot count (imagewire.SlotsFrom),
+	// rendered into the helper socket's MaxConnections.
+	imageSlots int
+	sandbox    execsandbox.Effective
+	demo       demo.Config
+	enabled    bool
+	rootRetry  bool
+	data, opt  string
 }
 
 func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr error) {
 	values := map[string]string{"CARLOS_EXEC_SANDBOX": "", "CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_BOX": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": "", "CARLOS_DEMO_BUILD_WORKER": "", "CARLOS_DEMO_BUILD_CONCURRENCY": "", "CARLOS_DEMO_TOOLCHAIN_DIR": ""}
 	raw, err := readClaimUnitFile(path)
+	// The image helper's slot count is read as systemd reads the agent's
+	// EnvironmentFile, so the socket admits exactly as many jobs as the
+	// agent does. It is none of the strictly parsed keys below and comes
+	// through their refusals: a line they cannot take elsewhere in the file
+	// must not leave the socket at another count than the agent's. An odd
+	// value falls back to the default, as SlotsFrom does for the agent; no
+	// file to read leaves it 0 (claimUnitContent).
+	imageSlots := 0
+	if err == nil {
+		imageSlots = imagewire.SlotsFrom(sandboxEnvironmentValues(raw), imageSlotsCPU())
+	}
 	defer func() {
+		settings.imageSlots = imageSlots
 		if readErr != nil && demoBoxSettingPresent(raw) {
 			readErr = fmt.Errorf("%w: %v", demo.ErrConfig, readErr)
 		}
@@ -156,7 +174,30 @@ func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr err
 	return cfg, nil
 }
 
+// imageSlotsCPU is the box's vCPU count for the image helper's slots, as
+// the agent counts it; a seam for tests.
+var imageSlotsCPU = runtime.NumCPU
+
+// imageSocketDefault is the helper socket's shipped MaxConnections line.
+// TestImageSocketMaxConnectionsIsTheSlotCount fails if the unit's line and
+// this constant drift apart.
+const imageSocketDefault = "MaxConnections=1\n"
+
+// imageSocketLine is the socket's MaxConnections line, whatever it says.
+var imageSocketLine = regexp.MustCompile(`(?m)^MaxConnections=.*$`)
+
 func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte {
+	if name == imageSocketUnit {
+		// The line is replaced whatever it says, so a socket staged from
+		// another root's host.env is rendered for this box. With no host.env
+		// read there is no count to trust, and the socket gets the shipped
+		// 1: fewer jobs than the edge may expect, never more.
+		slots := cfg.imageSlots
+		if slots < 1 {
+			slots = 1
+		}
+		return imageSocketLine.ReplaceAll(content, []byte(fmt.Sprintf("MaxConnections=%d", slots)))
+	}
 	if name == "carlos-demo-builds.slice" && cfg.demo.BuildWorker {
 		family := execsandbox.FamilySystemd
 		if cfg.sandbox == execsandbox.EffectiveGVisor {

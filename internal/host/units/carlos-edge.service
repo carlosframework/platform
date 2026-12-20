@@ -16,6 +16,11 @@ After=network-online.target data-instances.mount run-carlos-instances.mount run-
 # Control's start probe needs the edge's cgroup. Let the agent's first
 # request socket-activate control after the edge starts (region HA T1/DR-4).
 Wants=network-online.target
+# The image helper's installer runs at every start of the agent, so a boot,
+# an update, a rollback and a changed host.env each put the box's helper
+# right (edge image resize plan 2, Task 6). The agent does not wait for it:
+# the arming asks the helper until it answers.
+Wants=carlos-image-ensure.service
 # The ingress drain (W6 spec §5.2): carlos-edge-drain.service runs the drain
 # in its stop, ahead of every tenant's stop and this unit's own. Upholds=
 # (systemd 249) starts it whenever the edge is active: after a boot, a

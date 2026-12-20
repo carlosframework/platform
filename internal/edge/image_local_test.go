@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,6 +248,29 @@ func TestSignedOddSize(t *testing.T) {
 	}
 	if got := s.b.lastReq(); got.URL.Path != imgPath || got.URL.RawQuery != "v=2&x=%2F" {
 		t.Fatalf("the app was asked for %s", got.URL)
+	}
+	s.wantWork(t, 1, 1)
+}
+
+// TestImageSignedOverTheDecodedPath: the signature covers the source path as
+// written, before percent-encoding, and the URL carries it in Go's
+// EscapedPath form. A signature over the encoded form is refused.
+func TestImageSignedOverTheDecodedPath(t *testing.T) {
+	t.Parallel()
+	s := newImgScene(t, imgAnswer(imgJPEG, "image/jpeg"))
+	const src = "/media/my photo é.jpg"
+	escaped := (&url.URL{Path: src}).EscapedPath()
+	if escaped != "/media/my%20photo%20%C3%A9.jpg" {
+		t.Fatalf("escaped as %s", escaped)
+	}
+	opts := "w=333"
+	overEscaped := imageurl.Prefix + opts + ",s=" + imageurl.Sign(s.key, opts, escaped, "") + escaped
+	wantImage(t, s.get(t, overEscaped), 403, "", "")
+	s.wantWork(t, 0, 0)
+	overDecoded := imageurl.Prefix + opts + ",s=" + imageurl.Sign(s.key, opts, src, "") + escaped
+	wantImage(t, s.get(t, overDecoded), 200, "resized", "miss")
+	if got := s.b.lastReq(); got.URL.Path != src {
+		t.Fatalf("the app was asked for %q, want %q", got.URL.Path, src)
 	}
 	s.wantWork(t, 1, 1)
 }
@@ -606,6 +630,28 @@ func TestRefusedHelperAnswersBusyAndStoresNothing(t *testing.T) {
 	}
 	waitUntil(t, "the drain to end", func() bool { return !s.st.admit.isDraining() })
 	wantImage(t, serveWith(s, s.st), 200, "resized", "miss")
+}
+
+// TestImageFromAnotherEngineIsNotStored (Paul's ruling of 2026-12-18): a
+// variant's key names the engine the edge armed on, so a body another
+// engine made is never stored under it. Just after an update or a rollback
+// the helper on the box may not be the agent's; the visitor is told to try
+// again, and nothing of the job is kept or reserved.
+func TestImageFromAnotherEngineIsNotStored(t *testing.T) {
+	t.Parallel()
+	s := newImgScene(t, imgAnswer(imgJPEG, "image/jpeg"))
+	s.always(imagewiretest.OtherEngine)
+	for range 2 {
+		wantImage(t, s.get(t, imgURL), 503, "busy", "")
+	}
+	if n := s.store.Stats().Entries; n != 1 {
+		t.Errorf("%d entries stored, want the source alone", n)
+	}
+	s.wantIdle(t)
+	s.always(imagewiretest.Resize)
+	wantImage(t, s.get(t, imgURL), 200, "resized", "miss")
+	wantImage(t, s.get(t, imgURL), 200, "resized", "hit")
+	s.wantWork(t, 3, 1)
 }
 
 func TestVariantExpiryAndAgeFollowTheSource(t *testing.T) {
@@ -1013,6 +1059,8 @@ func TestEveryHelperJobIsMetered(t *testing.T) {
 		"too large":   {imagewiretest.TooLarge, 422},
 		"invalid":     {imagewiretest.Invalid, 422},
 		"overrun":     {imagewiretest.Overrun, 422},
+		// Made, then not stored: still a job the box paid for.
+		"other engine": {imagewiretest.OtherEngine, 503},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newImgScene(t, imgAnswer(imgJPEG, "image/jpeg"))

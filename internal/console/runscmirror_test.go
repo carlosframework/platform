@@ -206,7 +206,7 @@ func TestRunscMirrorUsesOneVerifiedManifest(t *testing.T) {
 				}
 				return res, err
 			})}
-			err := fx.srv.mirrorRunscRelease(t.Context(), fx.srv.cfg.SystemFeed, "v0.18.0", "linux-arm64")
+			err := fx.srv.mirrorBoxFiles(t.Context(), fx.srv.cfg.SystemFeed, "v0.18.0", "linux-arm64")
 			if kind == "changed-during-mirror" {
 				if err == nil || !strings.Contains(err.Error(), "signed checksum") {
 					t.Fatalf("changed runtime: %v", err)

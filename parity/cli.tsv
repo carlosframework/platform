@@ -367,6 +367,7 @@ system guard-exec	box-local	-	-	-	-	-
 system hold	operator	-	-	-	-	-
 system host-env	box-local	-	-	-	-	-
 system hosts-used status	operator	-	-	-	-	-
+system image-ensure	box-local	-	-	-	-	-
 system incidents	operator	-	-	-	-	-
 system install-channel	box-local	-	-	-	-	-
 system journal-migrate	box-local	-	-	-	-	-

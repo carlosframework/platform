@@ -1,0 +1,71 @@
+# The image helper (edge image resize spec §8): one instance per connection
+# to carlos-image.socket. It reads one request, transforms one picture and
+# exits. It is the only process on the box that decodes an image, and it
+# runs as a DynamicUser with no network and no writable path; what vouches
+# for its program is the sha256 carlos-image-ensure.service checked it by.
+#
+# The sandbox is carlos-dbread@.service's: the same hidden trees, with the
+# helper's own file alone bound back in. A running worker keeps the file it
+# started with when a new one is renamed into place.
+#
+# StandardInput/StandardOutput=socket: with Accept=yes systemd passes the
+# connection as a descriptor and puts it on stdin only when told to.
+#
+# No writable path at all: DynamicUser= implies PrivateTmp=, which would
+# leave a writable /tmp and /var/tmp, so both are empty and read-only, as
+# carlos-demo-snapshot@.service has them. PrivateDevices= carries the host's
+# /dev/shm and /dev/mqueue into the private /dev; they are replaced the same
+# way, and PrivateIPC= gives each worker its own IPC namespace, as
+# carlos-instance@.service does.
+#
+# The limits are spec §8's: 512 MiB (the helper caps its own allocations at
+# 480 MiB below it), one CPU, 10 s per job. RuntimeMaxSec counts from the
+# worker's start, a moment after the edge's own 10 s began, so the edge
+# gives up first and this limit only backs it. At the limit the
+# worker is killed outright: it is disposable, and a stop signal it ignored
+# would keep its slot and memory through the stop timeout.
+[Unit]
+Description=carlos image helper
+
+[Service]
+ExecStart=/var/lib/carlos-image/carlos-image
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+DynamicUser=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/data:ro /var/lib:ro /opt/carlos:ro /run/carlos:ro
+TemporaryFileSystem=/tmp:ro /var/tmp:ro /dev/shm:ro /dev/mqueue:ro
+BindReadOnlyPaths=/var/lib/carlos-image/carlos-image
+InaccessiblePaths=/etc/carlos -/run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer -/run/carlos-pusher -/etc/carlos-pusher -/run/carlos-image -/etc/carlos-inference -/var/lib/carlos-inference -/run/carlos-inference
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+MemoryMax=512M
+MemorySwapMax=0
+CPUQuota=100%
+TasksMax=8
+Nice=10
+RuntimeMaxSec=10
+KillMode=control-group
+KillSignal=SIGKILL

@@ -1709,7 +1709,7 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 		if e.IsDir() {
 			continue
 		}
-		if e.Name() == claimControlUnit || e.Name() == "carlos-demo-builds.slice" {
+		if e.Name() == claimControlUnit || e.Name() == "carlos-demo-builds.slice" || e.Name() == imageSocketUnit {
 			if settingsErr != nil && e.Name() == "carlos-demo-builds.slice" {
 				continue
 			}

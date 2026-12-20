@@ -19,3 +19,13 @@ func lockFileEx(f *os.File) error {
 }
 
 func unlockFile(f *os.File) {}
+
+// tryLockFileEx refuses as lockFileEx does: image-ensure is box-side only.
+func tryLockFileEx(f *os.File) error {
+	return errors.New("image-ensure locking is box-side (linux) only")
+}
+
+// lockImageDir refuses: image-ensure is box-side only.
+func lockImageDir(string) (func(), error) {
+	return nil, errors.New("image-ensure locking is box-side (linux) only")
+}

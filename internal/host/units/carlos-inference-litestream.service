@@ -72,7 +72,7 @@ RuntimeDirectoryMode=0700
 ReadWritePaths=/var/lib/carlos-inference
 TemporaryFileSystem=/etc/carlos:ro
 BindReadOnlyPaths=-/etc/carlos/credentials
-InaccessiblePaths=-/data -/run/carlos -/run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer -/run/carlos-pusher -/etc/carlos-pusher -/etc/carlos-inference -/run/carlos-inference
+InaccessiblePaths=-/data -/run/carlos -/run/carlos-control -/run/carlos-mailer -/etc/carlos-mailer -/run/carlos-pusher -/etc/carlos-pusher -/run/carlos-image -/etc/carlos-inference -/run/carlos-inference
 
 NoNewPrivileges=yes
 ProtectSystem=strict
