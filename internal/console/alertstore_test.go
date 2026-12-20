@@ -125,6 +125,30 @@ func TestAlertIncidentsToldMigratesAndIsSet(t *testing.T) {
 	}
 }
 
+// Email's update clock is added to a database made before it: it starts from
+// the last update email was sent, and not from a reminder.
+func TestAlertEmailClockMigrates(t *testing.T) {
+	s := openTestStore(t)
+	updated, reminded := alertTestIncident("disk", "box-a"), alertTestIncident("disk_eta", "box-a")
+	updated.LastReminderAt, updated.LastUpdateAt = alertT0, alertT0.Add(time.Hour)
+	reminded.LastReminderAt, reminded.LastUpdateAt = alertT0, alertT0
+	if err := s.CommitAlertStep([]alertIncident{updated, reminded}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE alert_incidents DROP COLUMN last_email_update_at`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.migrateAlerts(); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		open, _, err := s.AlertStepInputs(alertT0)
+		if err != nil || len(open) != 2 || !open[0].LastEmailUpdateAt.Equal(alertT0.Add(time.Hour)) || !open[1].LastEmailUpdateAt.IsZero() {
+			t.Fatalf("open after migrate = %+v, %v; want the update's time, then none", open, err)
+		}
+	}
+}
+
 // Every write of a step is one transaction: when the outbox insert fails,
 // the incident changes and fires written before it in the same call are
 // gone too, so a crash or error can never leave a transition without its

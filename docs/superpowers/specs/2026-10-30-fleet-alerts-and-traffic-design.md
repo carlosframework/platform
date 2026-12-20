@@ -275,6 +275,14 @@ and the rest are warnings.
    condition holds. An incident still open after 24 hours gets one
    daily reminder, at most.
 
+   **Email (Paul, 2026-12-20).** An email connector gets a message as it
+   happens only for an `incident`, a disk forecast or a stopped app copy,
+   and never a reminder. Everything open, those included, is listed in one
+   digest a day at 07:00 UTC; a day with nothing open sends none. Slack and
+   webhook connectors are unchanged. Email's updates keep a clock of their
+   own, so a member joining as a reminder is due, or in the hour after it,
+   is still emailed. (`internal/console/alertdigest.go`)
+
    Delivery is at least once. An incident change and its queued
    messages are committed in one transaction, so nothing is lost. A
    console that dies after a send but before recording it may repeat

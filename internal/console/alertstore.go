@@ -160,7 +160,8 @@ func (s *Store) migrateAlerts() error {
   threshold REAL,
   PRIMARY KEY (scope, account, app, rule)
 );`,
-		// One-shot markers; cutover_done is the watcher-to-engine cutover's.
+		// Markers; cutover_done is the watcher-to-engine cutover's, digest_day
+		// the last day a digest was queued for.
 		`CREATE TABLE IF NOT EXISTS alert_meta (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
@@ -170,8 +171,8 @@ func (s *Store) migrateAlerts() error {
 			return err
 		}
 	}
-	// told: a fire, update or reminder row was queued for the incident at
-	// least once (insertAlertOutbox sets it in the same transaction). A copy
+	// told: a fire, update or reminder row, or a digest listing the
+	// incident, was queued for it at least once (insertAlertOutbox sets it in the same transaction). A copy
 	// incident's clear is owed only then (app alerts addendum §5.1). Added,
 	// not in the CREATE above, so an older database gains it; 0 on every
 	// row it had, none of which is a copy incident.
@@ -179,7 +180,30 @@ func (s *Store) migrateAlerts() error {
 		!strings.Contains(err.Error(), "duplicate column") {
 		return err
 	}
-	return nil
+	return s.migrateAlertEmailClock()
+}
+
+// migrateAlertEmailClock adds last_email_update_at, email's own update clock
+// (alertengine.go). An incident already open starts from its last update,
+// which email was sent too; one set with the reminder clock was a reminder.
+func (s *Store) migrateAlertEmailClock() error {
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `ALTER TABLE alert_incidents ADD COLUMN last_email_update_at INTEGER NOT NULL DEFAULT 0`)
+	if err != nil && strings.Contains(err.Error(), "duplicate column") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE alert_incidents SET last_email_update_at = last_update_at WHERE last_update_at != last_reminder_at`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Connector kinds. SMS is not in this plan.
@@ -194,6 +218,7 @@ const (
 // the only rows an unconfirmed connector may receive.
 var alertOutboxKinds = map[string]bool{
 	"fire": true, "clear": true, "update": true, "reminder": true, "verify": true, "suspended": true,
+	alertKindDigest: true,
 }
 
 // Token actions.
@@ -263,7 +288,8 @@ type alertRuleSetting struct {
 // LastReminderAt is the last fire or reminder, LastUpdateAt the last
 // update or reminder. A reminder counts from the later of the two; an
 // update waits 30 minutes after LastReminderAt and an hour after
-// LastUpdateAt (ruling R-19).
+// LastUpdateAt (ruling R-19). LastEmailUpdateAt is the last update email was
+// owed.
 type alertIncident struct {
 	ID                                       int64
 	Scope, Rule, Level                       string
@@ -272,8 +298,9 @@ type alertIncident struct {
 	Members                                  []string
 	Flapping, Notified                       bool
 	LastReminderAt, LastUpdateAt             time.Time
-	// Told is the told column: a fire, update or reminder row was queued
-	// for it at least once. Read by AlertStepInputs and set only by
+	LastEmailUpdateAt                        time.Time
+	// Told is the told column: a fire, update or reminder row, or a digest
+	// listing it, was queued at least once. Read by AlertStepInputs and set only by
 	// insertAlertOutbox, never by writeAlertIncident.
 	Told bool
 }
@@ -294,7 +321,8 @@ func (in alertIncident) firingMembers() []string {
 
 // alertOutboxRow is one alert_outbox row. An empty DeliveryID is minted at
 // insert; IncidentID 0 is a message tied to no incident (a cutover clear, a
-// verify, a suspension notice).
+// verify, a suspension notice, a digest). Tells, on a digest alone and not
+// stored, is the incidents it lists.
 type alertOutboxRow struct {
 	ID                      int64
 	DeliveryID              string
@@ -303,6 +331,7 @@ type alertOutboxRow struct {
 	Body                    []byte
 	Attempts                int
 	NextAt                  time.Time
+	Tells                   []int64
 }
 
 // alertKey names one thing a rule fires on: a box, an app, a service.
@@ -360,24 +389,24 @@ func (s *Store) AlertStepInputs(now time.Time) (open []alertIncident, recentFire
 		return nil, nil, err
 	}
 	rows, err := s.db.Query(`SELECT id, scope, rule, level, opened_at, notify_at, last_seen_at, close_reason, members,
- flapping, notified, last_reminder_at, last_update_at, told FROM alert_incidents WHERE closed_at IS NULL ORDER BY id`)
+ flapping, notified, last_reminder_at, last_update_at, last_email_update_at, told FROM alert_incidents WHERE closed_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var in alertIncident
-		var opened, notify, seen, reminder, update int64
+		var opened, notify, seen, reminder, update, emailUpdate int64
 		var members string
 		if err := rows.Scan(&in.ID, &in.Scope, &in.Rule, &in.Level, &opened, &notify, &seen, &in.CloseReason, &members,
-			&in.Flapping, &in.Notified, &reminder, &update, &in.Told); err != nil {
+			&in.Flapping, &in.Notified, &reminder, &update, &emailUpdate, &in.Told); err != nil {
 			return nil, nil, err
 		}
 		if err := json.Unmarshal([]byte(members), &in.Members); err != nil {
 			return nil, nil, fmt.Errorf("alert incident %d members: %w", in.ID, err)
 		}
 		in.OpenedAt, in.NotifyAt, in.LastSeenAt = alertTime(opened), alertTime(notify), alertTime(seen)
-		in.LastReminderAt, in.LastUpdateAt = alertTime(reminder), alertTime(update)
+		in.LastReminderAt, in.LastUpdateAt, in.LastEmailUpdateAt = alertTime(reminder), alertTime(update), alertTime(emailUpdate)
 		open = append(open, in)
 	}
 	if err := rows.Err(); err != nil {
@@ -403,10 +432,12 @@ func (s *Store) AlertStepInputs(now time.Time) (open []alertIncident, recentFire
 }
 
 // alertStepExtras is what a step commits beside its incidents: the copy
-// listings it moved and the ones it dropped (app alerts addendum §3.2).
+// listings it moved and the ones it dropped (app alerts addendum §3.2), and
+// the day whose digest its outbox rows hold, "" for none (alertDigest).
 type alertStepExtras struct {
 	Listings     []copyListing
 	DropListings []copyID
+	DigestDay    string
 }
 
 // CommitAlertStep is CommitAlertStepWith with no extras.
@@ -445,6 +476,11 @@ func (s *Store) CommitAlertStepWith(ctx context.Context, changed []alertIncident
 			return err
 		}
 	}
+	if extras.DigestDay != "" {
+		if err := setAlertDigestDay(ctx, tx, extras.DigestDay); err != nil {
+			return err
+		}
+	}
 	for _, r := range outbox {
 		if err := insertAlertOutbox(ctx, tx, r); err != nil {
 			return err
@@ -470,14 +506,14 @@ func writeAlertIncident(tx *sql.Tx, in alertIncident) error {
 	}
 	args := []any{in.Scope, in.Rule, in.Level, alertUnix(in.OpenedAt), alertUnix(in.NotifyAt), alertUnix(in.LastSeenAt),
 		alertNullUnix(in.ClosedAt), in.CloseReason, string(mj), in.Flapping, in.Notified,
-		alertUnix(in.LastReminderAt), alertUnix(in.LastUpdateAt)}
+		alertUnix(in.LastReminderAt), alertUnix(in.LastUpdateAt), alertUnix(in.LastEmailUpdateAt)}
 	if in.ID == 0 {
 		_, err := tx.Exec(`INSERT INTO alert_incidents (scope, rule, level, opened_at, notify_at, last_seen_at, closed_at,
- close_reason, members, flapping, notified, last_reminder_at, last_update_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
+ close_reason, members, flapping, notified, last_reminder_at, last_update_at, last_email_update_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
 		return err
 	}
 	res, err := tx.Exec(`UPDATE alert_incidents SET scope = ?, rule = ?, level = ?, opened_at = ?, notify_at = ?, last_seen_at = ?,
- closed_at = ?, close_reason = ?, members = ?, flapping = ?, notified = ?, last_reminder_at = ?, last_update_at = ? WHERE id = ?`,
+ closed_at = ?, close_reason = ?, members = ?, flapping = ?, notified = ?, last_reminder_at = ?, last_update_at = ?, last_email_update_at = ? WHERE id = ?`,
 		append(args, in.ID)...)
 	if err != nil {
 		return err
@@ -512,16 +548,20 @@ func insertAlertOutbox(ctx context.Context, tx *sql.Tx, r alertOutboxRow) error 
 	}
 	// The incident's told flag, in the same transaction as the row: once
 	// told, a clear is owed whatever later happens to the row.
+	tells := r.Tells
 	if alertToldKinds[r.Kind] && r.IncidentID != 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE alert_incidents SET told = 1 WHERE id = ? AND told = 0`, r.IncidentID); err != nil {
+		tells = []int64{r.IncidentID}
+	}
+	for _, id := range tells {
+		if _, err := tx.ExecContext(ctx, `UPDATE alert_incidents SET told = 1 WHERE id = ? AND told = 0`, id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// alertToldKinds are the outbox kinds that tell a connector an incident is
-// open, and so set its told flag.
+// alertToldKinds are the outbox kinds that tell a connector their row's
+// incident is open, and so set its told flag. A digest names its own (Tells).
 var alertToldKinds = map[string]bool{alertKindFire: true, alertKindUpdate: true, alertKindReminder: true}
 
 // AlertCutover runs f and records cutover_done in one transaction, only when
@@ -1089,8 +1129,8 @@ func (s *Store) AlertRuleSettings(scope string) (map[string]alertRuleSetting, er
 
 // SetAlertRule replaces rule's settings and subscriptions in scope. Every
 // connector must belong to scope: one scope's alerts never reach another's
-// connector. Switching a rule off also deletes its incidents' unsent rows
-// in the same transaction (ruling R-42): a rule that is off sends nothing,
+// connector. Switching a rule off also deletes its incidents' unsent rows,
+// and takes it out of unsent digests, in the same transaction (ruling R-42): a rule that is off sends nothing,
 // including a fire still waiting on a retry.
 func (s *Store) SetAlertRule(scope, rule string, st alertRuleSetting) error {
 	tx, err := s.db.Begin()
@@ -1111,6 +1151,9 @@ ON CONFLICT(scope, rule) DO UPDATE SET enabled = excluded.enabled, threshold = e
 	if !st.Enabled && !alertRulesAdmittedAtSignal[alertRuleKind(rule)] {
 		if _, err := tx.Exec(`DELETE FROM alert_outbox WHERE sent_at IS NULL AND kind IN ('fire', 'clear', 'update', 'reminder')
  AND incident_id IN (SELECT id FROM alert_incidents WHERE scope = ? AND rule = ?)`, scope, rule); err != nil {
+			return err
+		}
+		if err := dropAlertDigestRule(context.Background(), tx, scope, rule); err != nil {
 			return err
 		}
 	}

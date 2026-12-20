@@ -90,6 +90,7 @@ var alertPageCopy = map[string]string{
 	// 15. Rules.
 	"rules.heading":                    "Rules",
 	"rules.help":                       "Each rule watches one thing across the fleet. Pick where its messages go, or leave it on all confirmed connectors.",
+	"rules.help.email":                 "Incidents, disk forecasts and stopped app copies are emailed straight away. Every other warning waits for one daily email at 07:00 UTC, which lists everything still open. Slack and webhooks get every alert as it happens.",
 	"rules.col.level":                  "Level",
 	"rules.col.when":                   "Fires when",
 	"rules.col.threshold":              "Threshold",

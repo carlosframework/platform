@@ -21,7 +21,8 @@ type stepSim struct {
 	fireCount    int
 	nextID       int64
 	snoozedUntil map[alertKey]time.Time
-	emits        []simEmit
+	emits        []simEmit // what Slack and a webhook are owed
+	emailed      []simEmit // the updates email is owed
 }
 
 type simEmit struct {
@@ -62,7 +63,8 @@ func (s *stepSim) recentFires(now time.Time) map[alertKey][]time.Time {
 }
 
 // step runs one pass at now and commits it: new incidents get ids, changed
-// ones replace their old row, closed ones leave the open set.
+// ones replace their old row, closed ones leave the open set. emits leaves
+// out what only email is owed, which emailed keeps.
 func (s *stepSim) step(now time.Time, sigs ...alertSignal) (changed []alertIncident, emits []alertEmit) {
 	s.t.Helper()
 	s.now = now
@@ -71,8 +73,14 @@ func (s *stepSim) step(now time.Time, sigs ...alertSignal) (changed []alertIncid
 		if e.Incident.ID == 0 {
 			s.t.Fatalf("%v: %s emit for an unsaved incident (R-10)", now.Sub(alertT0), e.Kind)
 		}
-		s.emits = append(s.emits, simEmit{now, e})
+		if e.Kind == alertKindUpdate && !e.NoEmail {
+			s.emailed = append(s.emailed, simEmit{now, e})
+		}
+		if !e.EmailOnly {
+			s.emits = append(s.emits, simEmit{now, e})
+		}
 	}
+	emits = slices.DeleteFunc(emits, func(e alertEmit) bool { return e.EmailOnly })
 	s.fireCount += len(fires)
 	s.history = slices.DeleteFunc(append(s.history, fires...), func(f alertFire) bool {
 		return f.At.Before(now.Add(-alertFlapWindow))
@@ -113,11 +121,16 @@ func (s *stepSim) run(from, to int, state func(m int) []alertSignal) {
 
 func minute(m int) time.Time { return alertT0.Add(time.Duration(m) * time.Minute) }
 
-// emitsAre checks every emit so far by minute, kind and members.
-func (s *stepSim) emitsAre(want ...simWant) {
+// emitsAre checks every emit so far by minute, kind and members, and
+// emailedAre every update owed to email.
+func (s *stepSim) emitsAre(want ...simWant) { s.t.Helper(); s.are(s.emits, want) }
+
+func (s *stepSim) emailedAre(want ...simWant) { s.t.Helper(); s.are(s.emailed, want) }
+
+func (s *stepSim) are(emits []simEmit, want []simWant) {
 	s.t.Helper()
-	got := make([]simWant, len(s.emits))
-	for i, e := range s.emits {
+	got := make([]simWant, len(emits))
+	for i, e := range emits {
 		got[i] = simWant{int(e.at.Sub(alertT0) / time.Minute), e.Kind, e.Incident.Members}
 	}
 	if len(got) != len(want) {
@@ -404,7 +417,7 @@ func TestStepDuplicateOpenClosed(t *testing.T) {
 func TestStepDailyReminder(t *testing.T) {
 	// Each reminder is 24 h after the last message. b2 joining a minute
 	// after the first reminder is silent: the reminder reset the update
-	// clock too.
+	// clock too. Email, which gets no reminder, is told of b2 at once.
 	sim := newStepSim(t)
 	const day = 24 * 60
 	sim.run(0, 2*day+60, func(m int) []alertSignal {
@@ -424,6 +437,83 @@ func TestStepDailyReminder(t *testing.T) {
 		simWant{2*day + 5, "reminder", both},
 		simWant{2*day + 30, "clear", both},
 	)
+	sim.emailedAre(simWant{day + 6, "update", both})
+}
+
+// Email's updates pass over the reminder: a member joining on its pass is
+// emailed, and after that email keeps to one an hour as the others do.
+func TestStepEmailUpdatesPassOverTheReminder(t *testing.T) {
+	const r = 24*60 + 5 // the reminder
+	sim := newStepSim(t)
+	sim.run(0, r+200, func(m int) []alertSignal {
+		sigs := []alertSignal{firing("b1")}
+		for i, at := range []int{r, r + 30, r + 59, r + 65, r + 130} {
+			if m >= at {
+				sigs = append(sigs, firing(fmt.Sprintf("b%d", i+2)))
+			}
+		}
+		return sigs
+	})
+	upTo := func(n int) (out []string) {
+		for i := range n {
+			out = append(out, fmt.Sprintf("b%d", i+1))
+		}
+		return out
+	}
+	sim.emitsAre(
+		simWant{5, "fire", upTo(1)},
+		simWant{r, "reminder", upTo(2)},
+		simWant{r + 65, "update", upTo(5)},
+		simWant{r + 130, "update", upTo(6)},
+	)
+	sim.emailedAre(
+		simWant{r, "update", upTo(2)},
+		simWant{r + 65, "update", upTo(5)},
+		simWant{r + 130, "update", upTo(6)},
+	)
+
+	// Email's own update holds back the next from email alone.
+	sim = newStepSim(t)
+	sim.run(0, r+100, func(m int) []alertSignal {
+		sigs := []alertSignal{firing("b1")}
+		for i, at := range []int{r + 40, r + 60} {
+			if m >= at {
+				sigs = append(sigs, firing(fmt.Sprintf("b%d", i+2)))
+			}
+		}
+		return sigs
+	})
+	sim.emitsAre(simWant{5, "fire", upTo(1)}, simWant{r, "reminder", upTo(1)}, simWant{r + 60, "update", upTo(3)})
+	sim.emailedAre(simWant{r + 40, "update", upTo(2)})
+}
+
+// A clock set days ahead and put right does not hold email's updates back
+// until it catches up. Each step reads what the last one stored, so a restart
+// changes nothing.
+func TestStepEmailUpdateAfterTheClockIsPutBack(t *testing.T) {
+	const r, ahead = 24*60 + 5, 9 * 24 * 60
+	sim := newStepSim(t)
+	sim.run(0, r, func(int) []alertSignal { return []alertSignal{firing("b1")} })
+	sim.step(minute(ahead), firing("b1"), firing("b2"))
+	sim.step(minute(r), firing("b1"), firing("b2"))
+	sim.step(minute(r+1), firing("b1"), firing("b2"), firing("b3"))
+	sim.step(minute(r+2), firing("b1"), firing("b2"), firing("b3"), firing("b4"))
+	sim.emailedAre(simWant{ahead, "update", []string{"b1", "b2"}}, simWant{r + 1, "update", []string{"b1", "b2", "b3"}})
+}
+
+// A rule email hears of only in the digest is owed no update of its own.
+func TestStepNoEmailUpdateForTheRest(t *testing.T) {
+	sim := newStepSim(t)
+	mem := func(b string) alertSignal {
+		return alertSignal{Key: alertKey{"fleet", "mem", b}, Level: "warning", Firing: true}
+	}
+	sim.run(0, 24*60+30, func(m int) []alertSignal {
+		if m < 24*60+5 {
+			return []alertSignal{mem("b1")}
+		}
+		return []alertSignal{mem("b1"), mem("b2")}
+	})
+	sim.emailedAre()
 }
 
 func TestStepGoneCloses(t *testing.T) {
@@ -632,6 +722,8 @@ func runStepInvariants(t *testing.T, seed uint64, steps int, subjects []string) 
 	lastFireOrReminder := map[int64]time.Time{}
 	lastUpdateOrReminder := map[int64]time.Time{}
 	cleared := map[int64]bool{}
+	// Email's own: its last update and the fire.
+	lastEmailed, firedAt := map[int64]time.Time{}, map[int64]time.Time{}
 	// lastFiring is the last pass with a firing signal for the group: a
 	// flapping incident closes only an hour after it (ruling R-39).
 	var lastFiring time.Time
@@ -666,7 +758,30 @@ func runStepInvariants(t *testing.T, seed uint64, steps int, subjects []string) 
 			}
 		}
 
+		before, emailed := slices.Clone(sim.open), len(sim.emailed)
 		changed, emits := sim.step(now, sigs...) // (h) is checked in step
+		// (k) email is owed an update for a visible join exactly when the
+		// incident is told, not flapping, half an hour past opening and its
+		// fire, and an hour past its last, whatever reminders went.
+		for _, was := range before {
+			i := slices.IndexFunc(sim.open, func(in alertIncident) bool { return in.ID == was.ID })
+			if i < 0 {
+				continue // closed
+			}
+			in, joined := sim.open[i], false
+			for _, m := range in.firingMembers() {
+				joined = joined || (!slices.Contains(was.firingMembers(), m) && !sim.snoozed(diskKey(m)))
+			}
+			last, has := lastEmailed[in.ID]
+			want := joined && was.Notified && !in.Flapping && now.Sub(in.OpenedAt) >= alertUpdateQuiet &&
+				now.Sub(firedAt[in.ID]) >= alertUpdateQuiet && (!has || now.Sub(last) >= alertUpdateEvery)
+			if got := len(sim.emailed) > emailed; got != want {
+				return fmt.Errorf("minute %d: email owed an update = %v, want %v", m, got, want)
+			}
+			if want {
+				lastEmailed[in.ID] = now
+			}
+		}
 		if slices.ContainsFunc(sigs, func(sg alertSignal) bool { return sg.Firing && !sg.Gone }) {
 			lastFiring = now
 		}
@@ -686,7 +801,7 @@ func runStepInvariants(t *testing.T, seed uint64, steps int, subjects []string) 
 				if now.Before(e.Incident.NotifyAt) { // (d)
 					return fmt.Errorf("minute %d: fire for incident %d before NotifyAt", m, id)
 				}
-				notified[id] = true
+				notified[id], firedAt[id] = true, now
 				lastFireOrReminder[id] = now
 			case alertKindReminder:
 				if !notified[id] || now.Sub(lastMsg[id]) < alertReminderEvery { // (e)

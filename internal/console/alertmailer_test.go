@@ -144,7 +144,7 @@ func TestMailerUnarmedSignal(t *testing.T) {
 // clears once that box is armed.
 func TestEnginePassMailerUnarmed(t *testing.T) {
 	ef := newEngineFixture(t, nil)
-	ef.operator(t, opA)
+	ef.addHook(t, alertConnectorWebhook, "https://alerts.example.com/in", true) // a warning is not emailed as it happens
 	ctx := context.Background()
 	for _, app := range []string{"shop", "blog"} {
 		if _, err := ef.st.CreateApp(app, "test", alertT0); err != nil {
@@ -189,9 +189,9 @@ func TestEnginePassMailerUnarmed(t *testing.T) {
 		"LIST apps/" + opsSqid + "/shop/instances/":                     1,
 		"GET apps/" + opsSqid + "/shop/instances/shop.example.com.json": 1,
 	})
-	fire := ef.mailsTo(opA)
+	fire := ef.posts()
 	if len(fire) != 1 || !strings.Contains(fire[0], "box-1 hosts an app that sends mail through its mailer") {
-		t.Fatalf("A got %v, want one mailer_unarmed fire for box-1", fire)
+		t.Fatalf("posted %v, want one mailer_unarmed fire for box-1", fire)
 	}
 	if strings.Contains(fire[0], "box-2") {
 		t.Fatalf("the box hosting only an unswitched route is in the fire: %s", fire[0])
@@ -211,7 +211,7 @@ func TestEnginePassMailerUnarmed(t *testing.T) {
 // listed keeps the open fleet box incident.
 func TestEnginePassMailerUnarmedFleetBox(t *testing.T) {
 	ef := newEngineFixture(t, nil)
-	ef.operator(t, opA)
+	ef.addHook(t, alertConnectorWebhook, "https://alerts.example.com/in", true) // a warning is not emailed as it happens
 	ctx := context.Background()
 	if _, err := ef.st.CreateApp("shop", "test", alertT0); err != nil {
 		t.Fatal(err)
@@ -255,10 +255,10 @@ func TestEnginePassMailerUnarmedFleetBox(t *testing.T) {
 	if !read["fleets/own/status/boxes/"] || !read["fleets/own/status/boxes/fbox.json"] {
 		t.Fatalf("the switched account's fleet was not read: %v", read)
 	}
-	fire := ef.mailsTo(opA)
+	fire := ef.posts()
 	if len(fire) != 1 || !strings.Contains(fire[0], "fleets/own/fbox") || strings.Contains(fire[0], "fleets/other/") ||
 		strings.Contains(fire[0], "box-1 ") {
-		t.Fatalf("A got %v, want one mailer_unarmed fire for fleets/own/fbox only", fire)
+		t.Fatalf("posted %v, want one mailer_unarmed fire for fleets/own/fbox only", fire)
 	}
 	if n := ef.count(t, `SELECT COUNT(*) FROM alert_incidents WHERE closed_at IS NULL AND rule = 'mailer_unarmed'`); n != 1 {
 		t.Fatalf("%d mailer_unarmed incidents open, want 1", n)
@@ -288,7 +288,7 @@ func TestEnginePassMailerUnarmedFleetBox(t *testing.T) {
 // raises box_silent, which judges the platform's own boxes only.
 func TestEnginePassSkipsDetachedFleetBox(t *testing.T) {
 	ef := newEngineFixture(t, nil)
-	ef.operator(t, opA)
+	ef.addHook(t, alertConnectorWebhook, "https://alerts.example.com/in", true) // a warning is not emailed as it happens
 	ctx := context.Background()
 	if _, err := ef.st.CreateApp("shop", "test", alertT0); err != nil {
 		t.Fatal(err)
@@ -331,9 +331,9 @@ func TestEnginePassSkipsDetachedFleetBox(t *testing.T) {
 	ef.passAt(t, 0)
 	beat(alertT0.Add(4 * time.Minute))
 	ef.passesTo(t, time.Minute, 5*time.Minute)
-	fire := ef.mailsTo(opA)
+	fire := ef.posts()
 	if len(fire) != 1 || !strings.Contains(fire[0], "fleets/own/fbox") || strings.Contains(fire[0], "dbox") {
-		t.Fatalf("A got %v, want one mailer_unarmed fire for fleets/own/fbox, none for the detached dbox", fire)
+		t.Fatalf("posted %v, want one mailer_unarmed fire for fleets/own/fbox, none for the detached dbox", fire)
 	}
 	if n := ef.count(t, `SELECT COUNT(*) FROM alert_incidents WHERE closed_at IS NULL AND rule = 'mailer_unarmed'`); n != 1 {
 		t.Fatalf("%d mailer_unarmed incidents open, want 1 (fbox only)", n)

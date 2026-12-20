@@ -115,6 +115,15 @@ func (ef *engineFixture) mailsTo(addr string) []string {
 	return out
 }
 
+// posts is the body of each Slack or webhook send, in order.
+func (ef *engineFixture) posts() []string {
+	var out []string
+	for _, r := range ef.hook.requests() {
+		out = append(out, string(r.body))
+	}
+	return out
+}
+
 func (ef *engineFixture) count(t *testing.T, query string) int {
 	t.Helper()
 	var n int

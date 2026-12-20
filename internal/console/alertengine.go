@@ -26,6 +26,11 @@ package console
 // of the two, the last message of any kind. An update waits 30 minutes
 // after the last fire or reminder (§6.2's quiet half hour, counted from a
 // late fire too) and an hour after the last update (ruling R-19).
+//
+// Email has an update clock of its own (LastEmailUpdateAt), for the rules
+// emailed at once: it never carries a reminder, so a reminder cannot stand
+// in for an update there. A member joining on the pass a reminder is due, or
+// in the hour after it, sends an update to email alone.
 
 import (
 	"slices"
@@ -50,11 +55,16 @@ type alertSignal struct {
 
 // alertEmit is one message owed for an incident. Incident is the incident
 // as committed, except that Members leaves out snoozed subjects. Joined,
-// on an update only, is the subjects whose joining sent it.
+// on an update only, is the subjects whose joining sent it. So are
+// EmailOnly, one that only email is owed, and NoEmail, one email is not: its
+// rule waits for the digest, or email had its own update less than an hour
+// ago.
 type alertEmit struct {
-	Incident alertIncident
-	Kind     string
-	Joined   []string
+	Incident  alertIncident
+	Kind      string
+	Joined    []string
+	EmailOnly bool
+	NoEmail   bool
 }
 
 // Message kinds, as alert_outbox.kind.
@@ -255,20 +265,29 @@ func (st incidentStep) advance(in alertIncident, keys []alertKey) (out alertInci
 			return st.snoozed(alertKey{in.Scope, in.Rule, s})
 		})
 	}
-	emit := func(kind string, members, joined []string) {
-		e := alertEmit{Incident: out, Kind: kind, Joined: joined}
+	send := func(e alertEmit, members []string) {
+		e.Incident = out
 		e.Incident.Members = members
 		emits = append(emits, e)
 	}
+	emit := func(kind string, members []string) { send(alertEmit{Kind: kind}, members) }
 	since := func(last time.Time, every time.Duration) bool {
 		return last.IsZero() || !now.Before(last.Add(every))
 	}
+	// A join late enough to be news. Email's clock passes over a reminder,
+	// which is the last message when both clocks were set together, and over
+	// a time still to come, which a clock since put back left.
+	newly := !out.Flapping && len(visible(joined)) > 0 && !now.Before(out.OpenedAt.Add(alertUpdateQuiet))
+	reminded := !out.LastReminderAt.IsZero() && out.LastReminderAt.Equal(out.LastUpdateAt)
+	emailDue := newly && alertEmailNow(alertEmit{Incident: out, Kind: alertKindUpdate}) &&
+		(reminded || out.LastReminderAt.After(now) || since(out.LastReminderAt, alertUpdateQuiet)) &&
+		(out.LastEmailUpdateAt.After(now) || since(out.LastEmailUpdateAt, alertUpdateEvery))
 	switch {
 	case closing:
 		// One closed before its first message sends nothing (§6.2). Once
 		// told, the clear always goes: a snooze only drops names from it.
 		if in.Notified {
-			emit(alertKindClear, visible(out.Members), nil)
+			emit(alertKindClear, visible(out.Members))
 		}
 	case !out.Notified:
 		// Not notified past NotifyAt means every member was snoozed: the
@@ -276,17 +295,26 @@ func (st incidentStep) advance(in alertIncident, keys []alertKey) (out alertInci
 		if v := visible(out.Members); !now.Before(out.NotifyAt) && len(v) > 0 {
 			out.Notified = true
 			out.LastReminderAt = now
-			emit(alertKindFire, v, nil)
+			emit(alertKindFire, v)
 		}
 	case !now.Before(out.OpenedAt.Add(alertReminderEvery)) && since(out.LastReminderAt, alertReminderEvery) &&
 		since(out.LastUpdateAt, alertReminderEvery) && len(visible(out.Members)) > 0:
 		// The reminder lists every member, so it stands in for an update.
 		out.LastReminderAt, out.LastUpdateAt = now, now
-		emit(alertKindReminder, visible(out.Members), nil)
-	case !out.Flapping && len(visible(joined)) > 0 && !now.Before(out.OpenedAt.Add(alertUpdateQuiet)) &&
-		since(out.LastReminderAt, alertUpdateQuiet) && since(out.LastUpdateAt, alertUpdateEvery):
+		emit(alertKindReminder, visible(out.Members))
+		if emailDue {
+			out.LastEmailUpdateAt = now
+			send(alertEmit{Kind: alertKindUpdate, Joined: visible(joined), EmailOnly: true}, visible(out.Members))
+		}
+	case newly && since(out.LastReminderAt, alertUpdateQuiet) && since(out.LastUpdateAt, alertUpdateEvery):
 		out.LastUpdateAt = now
-		emit(alertKindUpdate, visible(out.Members), visible(joined))
+		if emailDue {
+			out.LastEmailUpdateAt = now
+		}
+		send(alertEmit{Kind: alertKindUpdate, Joined: visible(joined), NoEmail: !emailDue}, visible(out.Members))
+	case emailDue:
+		out.LastEmailUpdateAt = now
+		send(alertEmit{Kind: alertKindUpdate, Joined: visible(joined), EmailOnly: true}, visible(out.Members))
 	}
 	return out, fires, emits
 }
@@ -297,5 +325,6 @@ func sameAlertIncident(a, b alertIncident) bool {
 		a.OpenedAt.Equal(b.OpenedAt) && a.NotifyAt.Equal(b.NotifyAt) && a.LastSeenAt.Equal(b.LastSeenAt) &&
 		a.ClosedAt.Equal(b.ClosedAt) && a.CloseReason == b.CloseReason && slices.Equal(a.Members, b.Members) &&
 		a.Flapping == b.Flapping && a.Notified == b.Notified &&
-		a.LastReminderAt.Equal(b.LastReminderAt) && a.LastUpdateAt.Equal(b.LastUpdateAt)
+		a.LastReminderAt.Equal(b.LastReminderAt) && a.LastUpdateAt.Equal(b.LastUpdateAt) &&
+		a.LastEmailUpdateAt.Equal(b.LastEmailUpdateAt)
 }

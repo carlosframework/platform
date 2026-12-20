@@ -773,11 +773,18 @@ func TestCopyUnhealthyMessagesShowLabels(t *testing.T) {
 			reqs := ef.hook.requests()[before:]
 			got := ef.mail.sentCopy()[mails:]
 			subjects := ef.mail.subjectsCopy()[mails:]
-			if len(reqs) != 2 || len(got) != 1 || len(subjects) != 1 {
+			wantMails := 1
+			if kind == alertKindReminder {
+				wantMails = 0 // email has the digest instead
+			}
+			if len(reqs) != 2 || len(got) != wantMails || len(subjects) != wantMails {
 				t.Fatalf("%s/%d: %d posts, %d mails", kind, len(members), len(reqs), len(got))
 			}
 			what := kind + "/" + c.closeAs + "/" + strings.Join(members, ",")
-			msgs := []sent{{what + " email", subjects[0] + "\n" + got[0]}}
+			var msgs []sent
+			if wantMails > 0 {
+				msgs = append(msgs, sent{what + " email", subjects[0] + "\n" + got[0]})
+			}
 			for _, r := range reqs {
 				msgs = append(msgs, sent{what + " " + r.path, string(r.body)})
 			}
@@ -786,7 +793,7 @@ func TestCopyUnhealthyMessagesShowLabels(t *testing.T) {
 			head := map[string]string{alertKindFire: "Copies not running on r10r/b1", alertKindUpdate: "More affected: Copies not running on r10r/b1",
 				alertKindReminder: "Still open: Copies not running on r10r/b1", alertKindClear: "Cleared: Copies not running on r10r/b1"}[kind]
 			affected := strings.Join(labels, ", ")
-			if subjects[0] != "[carlos] "+head || !strings.Contains(got[0], "Affected: "+affected+"\n") {
+			if wantMails > 0 && (subjects[0] != "[carlos] "+head || !strings.Contains(got[0], "Affected: "+affected+"\n")) {
 				t.Errorf("%s email: subject %q, body %s; want %q and Affected: %s", what, subjects[0], got[0], head, affected)
 			}
 			var slackBody, hookBody []byte

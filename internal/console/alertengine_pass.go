@@ -197,7 +197,11 @@ func (s *Server) alertEngineStep(ctx context.Context, now time.Time) (open []ale
 	if err != nil {
 		return nil, nil, fmt.Errorf("alert connectors: %w", err)
 	}
-	if e.heartbeatOwed || e.passes%alertHeartbeatEvery == 0 {
+	// A digest is made of one whole reading: a value only a heartbeat pass
+	// has, such as a certificate's days left, is in no other message email
+	// gets.
+	digestDay, sendDigest := s.alertDigestDue(ctx, now)
+	if sendDigest || e.heartbeatOwed || e.passes%alertHeartbeatEvery == 0 {
 		e.heartbeatOwed = jobPart(ctx, func(ctx context.Context) { s.heartbeatSignals(ctx, settings, now, sig) }) != nil
 	}
 	e.passes++
@@ -221,6 +225,17 @@ func (s *Server) alertEngineStep(ctx context.Context, now time.Time) (open []ale
 	stepOpen, signals := cs.stepInputs(inOpen, sig.withGone(inOpen, now))
 	changed, fires, emits := stepIncidents(stepOpen, recent, signals, s.alertSnoozed(ctx, now), now)
 	rows := alertEmitRows(ctx, cs.owed(emits), settings, conns, sig, now)
+	// A held pass leaves the copy incidents out of the digest too: which of
+	// them an operator has since switched off could not be read.
+	if sendDigest {
+		digestOpen, _ := cs.stepInputs(openAfterStep(inOpen, changed), nil)
+		digests, ok := s.alertDigest(ctx, digestOpen, settings, conns, sig, now)
+		if !ok {
+			digestDay = ""
+		}
+		rows = append(rows, digests...)
+	}
+	cs.extras.DigestDay = digestDay
 	if err := s.store.CommitAlertStepWith(ctx, changed, fires, rows, cs.extras); err != nil {
 		return nil, nil, fmt.Errorf("commit alert step: %w", err)
 	}
@@ -347,7 +362,8 @@ func openAfterStep(open, changed []alertIncident) []alertIncident {
 // each admitted when their signal was made (addendum §5.1), so its emits
 // are all queued, and its fleet row only chooses the connectors. A fire for
 // an app switched on under a fleet row that is off goes out, and so does
-// the clear owed when the whole rule is switched off.
+// the clear owed when the whole rule is switched off. An email connector gets
+// only what is urgent (alertEmailNow); the rest reaches it in the digest.
 func alertEmitRows(ctx context.Context, emits []alertEmit, settings map[string]alertRuleSetting, conns []alertConnector, sig *alertSignals, now time.Time) []alertOutboxRow {
 	var rows []alertOutboxRow
 	for _, em := range emits {
@@ -361,22 +377,29 @@ func alertEmitRows(ctx context.Context, emits []alertEmit, settings map[string]a
 		if in.Scope != alertScopeFleet {
 			continue // account connectors are a later plan
 		}
-		kind := alertRuleKind(in.Rule)
-		st, set := settings[kind]
-		if set && !st.Enabled && !alertRulesAdmittedAtSignal[kind] {
+		if alertRuleSilent(settings, in.Rule) {
 			continue
 		}
+		st := settings[alertRuleKind(in.Rule)]
 		body, err := json.Marshal(alertEmitNote(em, sig, now))
 		if err != nil {
 			log.Printf("console: alert engine: encode a %s for %s: %v", em.Kind, in.Rule, err)
 			jobFailed(ctx, fmt.Errorf("encode a %s for %s: %w", em.Kind, in.Rule, err))
 			continue
 		}
-		for _, id := range alertRuleConnectors(st, conns) {
+		for _, id := range alertRuleConnectors(st, alertEmitConnectors(em, conns)) {
 			rows = append(rows, alertOutboxRow{IncidentID: in.ID, ConnectorID: id, Kind: em.Kind, Body: body, NextAt: now})
 		}
 	}
 	return rows
+}
+
+// alertRuleSilent is whether rule is switched off and so sends nothing. The
+// copy rule never is here (alertEmitRows).
+func alertRuleSilent(settings map[string]alertRuleSetting, rule string) bool {
+	kind := alertRuleKind(rule)
+	st, set := settings[kind]
+	return set && !st.Enabled && !alertRulesAdmittedAtSignal[kind]
 }
 
 // alertRuleConnectors is who a rule's messages go to: its subscribed

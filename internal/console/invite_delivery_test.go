@@ -40,6 +40,13 @@ func (f *fakeConsoleMail) Send(_ context.Context, to, subject, body string) erro
 	return nil
 }
 
+// setErr makes every later Send fail with err, or work again for nil.
+func (f *fakeConsoleMail) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
 // subjectsCopy reads subjects under the lock.
 func (f *fakeConsoleMail) subjectsCopy() []string {
 	f.mu.Lock()

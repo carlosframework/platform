@@ -84,6 +84,9 @@ type alertNote struct {
 	// the line (renderSlack). Empty on every other note, and on an update
 	// queued before it was stored.
 	Joined []string `json:"joined,omitempty"`
+	// Digest is a digest's alerts (alertdigest.go), and is set on no other
+	// kind.
+	Digest []alertDigestItem `json:"digest,omitempty"`
 }
 
 // alertCopy is every word the senders put around a note's own text. These
@@ -99,6 +102,14 @@ var alertCopy = map[string]string{
 	"head.reminder":  "Still open: %[1]s on %[2]s",
 	"head.suspended": "Alerts to %[2]s have stopped",
 	"head.verify":    "Check alerts reach %[2]s",
+
+	// The daily digest (alertdigest.go). digest.state is an alert's level and
+	// how long it has been open.
+	"head.digest.one":  "1 alert open on %s",
+	"head.digest.many": "%d alerts open on %s",
+	"digest.what":      "These alerts are still open on %s. This email comes once a day while there are any.",
+	"digest.state":     "%s, open for %s",
+	"link.digest":      "See all alerts",
 
 	// The same headlines when every member is snoozed and none is left to
 	// name: the approved line without its subject clause (ruling R-31).
@@ -344,6 +355,12 @@ func alertRuleTitle(rule string) string {
 // ".none" variant of its headline, which takes the rule alone; every other
 // headline takes the rule and the subject.
 func alertHeadline(n alertNote) string {
+	if n.Kind == alertKindDigest {
+		if len(n.Digest) == 1 {
+			return fmt.Sprintf(alertCopy["head.digest.one"], n.Subject)
+		}
+		return fmt.Sprintf(alertCopy["head.digest.many"], len(n.Digest), n.Subject)
+	}
 	key := "head." + n.Kind
 	if _, ok := alertCopy[key]; !ok {
 		key = "head.fire"
@@ -639,6 +656,9 @@ var alertHeaderLine = strings.NewReplacer("\r", " ", "\n", " ")
 // unsubscribe link (spec §5.1); a confirmation, which has none, ends with
 // its confirm link.
 func renderEmail(n alertNote) (subject, body string) {
+	if n.Kind == alertKindDigest {
+		return renderDigest(n)
+	}
 	subject = alertHeaderLine.Replace(fmt.Sprintf(alertCopy["email.subject"], alertHeadline(n)))
 	var b strings.Builder
 	line := func(label, v string) {
@@ -798,6 +818,11 @@ func (s *Server) drainAlertRow(ctx context.Context, r alertOutboxRow) (alertRowO
 	n.Kind, n.DeliveryID = r.Kind, r.DeliveryID
 	if n.At.IsZero() {
 		n.At = now
+	}
+	if owed, err := s.alertRowOwed(c, r.Kind, &n, now); err != nil {
+		return alertRowSkipped, err
+	} else if !owed {
+		return alertRowSkipped, s.store.DropOutbox(r.ID)
 	}
 	target, hold, err := s.alertTarget(c)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -973,7 +998,19 @@ func (s *Server) addAlertLinks(c alertConnector, incidentID int64, n *alertNote,
 	if incidentID != 0 {
 		// The query names the incident, so History shows it however many
 		// incidents opened since; the fragment scrolls to it.
-		n.IncidentURL = fmt.Sprintf("%s/fleet/alerts/history?incident=%d#incident-%d", origin, incidentID, incidentID)
+		n.IncidentURL = origin + alertIncidentHref(incidentID)
+	}
+	if n.Kind == alertKindDigest {
+		n.IncidentURL = origin + "/fleet/alerts/history"
+	}
+	for i := range n.Digest {
+		it := &n.Digest[i]
+		raw, err := s.store.NewAlertToken(alertToken{Action: alertTokenSnooze, Scope: n.Scope, Rule: it.Rule,
+			Subject: it.Subject, ExpiresAt: now.Add(alertSnoozeLinkTTL)})
+		if err != nil {
+			return err
+		}
+		it.SnoozeURL, it.IncidentURL = origin+"/alerts/snooze/"+url.PathEscape(raw), origin+alertIncidentHref(it.IncidentID)
 	}
 	return nil
 }

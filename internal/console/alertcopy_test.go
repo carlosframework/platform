@@ -101,7 +101,7 @@ func TestAlertEmitNoteHasNoFormatErrors(t *testing.T) {
 	}
 	for _, key := range slices.Sorted(maps.Keys(alertCopy)) {
 		switch key {
-		case "suspended.what", "test.what", "update.what", "reminder.what", "test.failed", "sendErr.status", "url.kind":
+		case "suspended.what", "test.what", "update.what", "reminder.what", "digest.what", "digest.state", "test.failed", "sendErr.status", "url.kind":
 		default:
 			if strings.Contains(alertCopy[key], "%") && !strings.HasPrefix(key, "head.") && !strings.HasPrefix(key, "clear.what") &&
 				!strings.HasPrefix(key, "rule.") && key != "what.value" && key != "email.subject" {
