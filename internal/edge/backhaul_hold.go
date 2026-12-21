@@ -189,7 +189,18 @@ func (h backhaulHold) RoundTrip(req *http.Request) (*http.Response, error) {
 		req = out
 	}
 	var got atomic.Bool
-	resp, err := h.rt.RoundTrip(withGotConn(req, req.Context(), func() { got.Store(false) }, func() { got.Store(true) }))
+	var resp *http.Response
+	var err error
+	if cutoff, queued := req.Context().Value(queueCutoffKey{}).(time.Time); queued {
+		t := h.try(req, cutoff, func() {})
+		if t.aborted {
+			return nil, &backhaulUnreachableError{t.err}
+		}
+		resp, err = t.resp, t.err
+		got.Store(t.got)
+	} else {
+		resp, err = h.rt.RoundTrip(withGotConn(req, req.Context(), func() { got.Store(false) }, func() { got.Store(true) }))
+	}
 	if err == nil {
 		return resp, nil
 	}
@@ -209,6 +220,9 @@ func (h backhaulHold) RoundTrip(req *http.Request) (*http.Response, error) {
 // backhaulUnreachableError at the deadline or over a cap.
 func (h backhaulHold) hold(req *http.Request, read *atomic.Int64, first error) (*http.Response, error) {
 	deadline := time.Now().Add(backhaulHoldFor)
+	if cutoff, ok := req.Context().Value(queueCutoffKey{}).(time.Time); ok && cutoff.Before(deadline) {
+		deadline = cutoff
+	}
 	host := req.Host
 	if host == "" {
 		host = req.URL.Host
@@ -271,25 +285,60 @@ type holdTry struct {
 // until a connection is obtained. A connected try is never cancelled by
 // the deadline; its context ends when its response body is closed.
 func (h backhaulHold) try(req *http.Request, deadline time.Time, connected func()) holdTry {
+	if !time.Now().Before(deadline) {
+		return holdTry{err: context.DeadlineExceeded, aborted: true}
+	}
 	ctx, cancel := context.WithCancel(req.Context())
-	var got, expired atomic.Bool
-	timer := time.AfterFunc(time.Until(deadline), func() {
-		expired.Store(true)
-		cancel()
-	})
-	// got counts the last acquisition only (withGotConn). The place and
-	// the deadline are given up at the first connection all the same: a
-	// try that then fails on the transport's own fresh dial is still held,
-	// as the first failure would have been, without its place.
-	resp, err := h.rt.RoundTrip(withGotConn(req, ctx, func() { got.Store(false) }, func() {
+	// A pooled connection can be followed by a fresh dial inside the
+	// transport. Rearm against the same instant, never a new duration.
+	// The generation check makes a timer already running at Stop harmless.
+	var mu sync.Mutex
+	var got, expired bool
+	var timer *time.Timer
+	var generation int
+	_, queued := req.Context().Value(queueCutoffKey{}).(time.Time)
+	get := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		// Arm once for ordinary holds. Only a queued read carries an
+		// absolute acquisition cutoff across a transport redial.
+		rearm := timer == nil || (got && queued)
+		got = false
+		if !rearm {
+			return
+		}
+		generation++
+		current := generation
+		if timer != nil {
+			timer.Stop()
+		}
+		timer = time.AfterFunc(time.Until(deadline), func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if generation == current && !got {
+				expired = true
+				cancel()
+			}
+		})
+	}
+	acquired := func() {
+		mu.Lock()
+		got = true
+		generation++
 		timer.Stop()
-		got.Store(true)
+		mu.Unlock()
 		connected()
-	}))
+	}
+	get()
+	resp, err := h.rt.RoundTrip(withGotConn(req, ctx, get, acquired))
+	mu.Lock()
+	generation++
+	timer.Stop()
+	result := holdTry{err: err, got: got, aborted: expired && !got}
+	mu.Unlock()
 	if err != nil {
-		timer.Stop()
 		cancel()
-		return holdTry{err: err, got: got.Load(), aborted: expired.Load() && !got.Load()}
+		return result
 	}
 	resp.Body = holdResponseBody(resp.Body, cancel)
 	return holdTry{resp: resp, got: true}

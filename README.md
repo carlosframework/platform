@@ -1167,10 +1167,19 @@ sockets of every box that forwards to it, so its worst case is the sum of
 their limits. A single limit on the destination box, across all senders, is
 planned.
 
-When either limit is reached, the sending box returns `503` with
-`Retry-After: 2`, and its journal has a line that starts `backhaul to <box>`
-and names the destination box. A full pool always takes precedence over
-fair sharing.
+When the request limit is reached, `GET` and `HEAD` requests without a body
+wait up to eight seconds for a place. This can happen while the destination
+box restarts, or whenever it is busy. Uploads, WebSocket handshakes and other
+kinds of request do not wait.
+
+Up to 64 requests can wait for each destination box, and 128 in total on one
+sending box. They take turns as places become free. The limit on open
+requests stays the same.
+
+When the socket limit is reached, or a request cannot wait or has waited too
+long, the sending box returns `503` with `Retry-After: 2`. Its journal has a
+line that starts `backhaul to <box>` and names the destination box. A full
+pool always takes precedence over fair sharing.
 
 Set `CARLOS_BACKHAUL_FAIR_SHARE` on the sending box in the same way as the
 two limits. It controls fair sharing for requests and streams separately
@@ -1183,6 +1192,15 @@ setting and follows `CARLOS_RATE_LIMIT`.
   those requests through.
 - `enforce` returns `429` with `Retry-After: 1` for new requests over the
   visitor's share. Existing requests and sockets stay open.
+
+When fair sharing is set to `enforce`, one visitor can hold up to 16 waiting
+places for each destination box. Further requests from that visitor get `429`
+while those places are taken. With `observe` or `off`, one visitor can fill
+the queue.
+
+To return the `503` straight away, set `CARLOS_BACKHAUL_QUEUE` to `off` on
+the sending box and restart `carlos-edge`. The default is `on`. The edge logs
+an invalid setting and leaves waiting on.
 
 Each pool applies its share once it is at least half full. The edge groups
 visitors by IPv4 address or IPv6 /64. The share is 8 requests or 64 sockets,

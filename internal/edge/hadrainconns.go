@@ -76,8 +76,9 @@ var drainJoinBound = 10 * time.Second
 // nothing is refused unless a drain is running.
 type connDrain struct {
 	// draining: responses say Connection: close.
-	draining atomic.Bool
-	mu       sync.Mutex
+	draining  atomic.Bool
+	queueStop chan struct{}
+	mu        sync.Mutex
 	// barrier: closed under mu by DrainConnections; a request arriving
 	// after it is refused, never counted or forwarded. It also marks
 	// §25's drain as on until EndConnectionDrain, for the guard.
@@ -337,7 +338,7 @@ func (e *Edge) DrainConnections(ctx context.Context, bound time.Duration) (int, 
 	// Under mu, as EndConnectionDrain's transition is: a cancellation
 	// cannot interleave with it.
 	d.barrier = true
-	d.draining.Store(true)
+	d.startDraining()
 	for _, s := range d.servers {
 		s.SetKeepAlivesEnabled(false)
 	}
@@ -377,6 +378,7 @@ func (e *Edge) EndConnectionDrain() {
 		endConnectionDrainGap()
 	}
 	d.draining.Store(false)
+	d.queueStop = nil
 	for _, s := range d.servers {
 		s.SetKeepAlivesEnabled(true)
 	}

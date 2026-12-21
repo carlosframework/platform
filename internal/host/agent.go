@@ -1483,18 +1483,16 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		}
 	}, edgeOpts...)
 
+	backgroundAt := time.Now()
 	admission.Close()
 	if departureLife != nil {
 		stopBase, stopBaseCancel := context.WithDeadline(context.Background(), shutdownDeadline)
-		stopCtx, stopCancel := context.WithTimeout(stopBase, 5*time.Second)
-		if err := departureLife.Stop(stopCtx); err != nil {
-			log.Printf("ha_departure_stop code=deadline")
-		}
-		stopCancel()
+		stopAgentDepartures(stopBase, departureLife)
 		stopBaseCancel()
 	}
 	var seedErr error
 	shutdownCtx, shutdownCancel, seedErr = joinAgentShutdown(shutdownDeadline, seedCtx, seedCancel, seedServer, cancelStartup, startupDone, dutiesDone)
+	log.Printf("agent: background shutdown wait ended after %s", time.Since(backgroundAt).Round(time.Millisecond))
 	if seedErr != nil {
 		safeClaimClose = false
 		log.Printf("Files seed failed: %s.", seedErr)
@@ -1505,7 +1503,9 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 	// children — orphaning them would strand their leases until TTL expiry).
 	if svc != nil {
 		ctx := shutdownCtx
+		activatorAt := time.Now()
 		svc.Shutdown(ctx)
+		log.Printf("agent: activator shutdown returned after %s, deadline_expired=%t", time.Since(activatorAt).Round(time.Millisecond), ctx.Err() != nil)
 		closeReplicaCoordinator(coordinator)
 		// Then the interactive sessions' worker (rootfs apps Plan 6 Task
 		// 12): every session, whatever its stage, ends and is joined under
@@ -6055,3 +6055,13 @@ func runAdoptUnderRootRelease(args []string, buildClaims ClaimFactory, ensureUni
 // cleanup R1 so the agent no longer imports hostbox for it
 // (TestClaimsShutdownLimitGolden).
 const claimsShutdownLimit = 120 * time.Second
+
+// stopAgentDepartures shares the agent shutdown deadline and gets at
+// most five seconds of it before the startup and duty joins.
+func stopAgentDepartures(ctx context.Context, life hadeparture.Lifecycle) {
+	stop, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := life.Stop(stop); err != nil {
+		log.Printf("ha_departure_stop code=deadline")
+	}
+}

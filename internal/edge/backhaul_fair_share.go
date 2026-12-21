@@ -42,6 +42,7 @@ func (e *Edge) backhaulMode() RateMode {
 type poolShares struct {
 	mu sync.Mutex
 	*ratelimit.Shares
+	queue readQueue
 }
 
 func (p backhaulPool) forBox(box string) *poolShares {

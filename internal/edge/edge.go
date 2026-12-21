@@ -535,6 +535,10 @@ type Edge struct {
 	backhaulStreamShares   sync.Map  // box → *poolShares
 	backhaulFairShare      *RateMode // nil follows rateMode
 	backhaulShed           backhaulCounters
+	queueDisabled          bool
+	queueWaiting           atomic.Int64
+	queueWindow            time.Duration // tests shorten the wait
+	queueEntered           func()        // test signal
 	// bodyReads counts, per client, the request bodies this edge is still
 	// waiting on (readBoundedBody), built on first use. Its own Shares, not
 	// a box's: the wait happens before any hop is admitted.
@@ -809,6 +813,7 @@ func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, erro
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
 		held: newHeldSet(DefaultHeldConfig), warm: newFleetWarm(time.Now)}
 	e.backhaulFairShare = backhaulFairShareFromEnv()
+	e.queueDisabled = queueDisabledFromEnv()
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	e.withConsoleFleet(productionConsoleFleet())
@@ -5184,7 +5189,7 @@ func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub, warm
 // backhaulMaxInflight is the containment ruling of 2026-08-24: at most this
 // many backhauled request/response hops may be in flight toward any ONE home
 // box at a time, counted on the SENDING edge. At the limit the sender answers
-// 503 + Retry-After: 2 (backhaulAdmit, below) rather than dialling.
+// 503 + Retry-After: 2, after a bounded wait for eligible reads (#2049).
 //
 // Since #1535 it is one of TWO pools per destination box. An upgraded hop (a
 // WebSocket) holds its slot for the life of the socket, so a few dozen
@@ -5438,8 +5443,11 @@ func (e *Edge) acquirePoolSlot(p backhaulPool, box, clientKey string) (releaseSl
 		if releaseShare != nil {
 			releaseShare()
 		}
-		n.Add(-1)
+		remaining := n.Add(-1)
 		shares.mu.Unlock()
+		if !p.stream {
+			shares.queue.returned(remaining, p.limit)
+		}
 	}), true, false
 }
 
@@ -5520,6 +5528,11 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 // for the dial.
 func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box string, key []byte, event string, tr http.RoundTripper,
 	onError func(http.ResponseWriter, *http.Request, error), onResponse func(*http.Response)) bool {
+	return e.hopWithSlot(w, r, host, eip, box, key, event, tr, onError, onResponse, nil)
+}
+
+func (e *Edge) hopWithSlot(w http.ResponseWriter, r *http.Request, host, eip, box string, key []byte, event string, tr http.RoundTripper,
+	onError func(http.ResponseWriter, *http.Request, error), onResponse func(*http.Response), releaseSlot func()) bool {
 	// Containment (the egress ruling, 2026-08-24), between the last guard and
 	// the dial: backhaulAdmit answers a refused hop itself. Every hop starts
 	// on a request slot, upgrade request or not (backhaulMaxStreams).
@@ -5531,14 +5544,20 @@ func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box stri
 	// stream slot is still taken at the 101, which is refused there if
 	// another socket took the last slot in between.
 	if isUpgradeRequest(r) && e.backhaulStreamsFull(box) {
+		if releaseSlot != nil {
+			releaseSlot()
+		}
 		e.refuseBackhaulStream(box, eip)
 		answerBackhaulStreamsBusy(w)
 		return false
 	}
 	clientKey := e.backhaulClientKey(r)
-	releaseSlot, ok := e.backhaulAdmit(w, r, eip, box)
-	if !ok {
-		return false
+	if releaseSlot == nil {
+		var ok bool
+		releaseSlot, ok = e.backhaulAdmit(w, r, eip, box)
+		if !ok {
+			return false
+		}
 	}
 	// Held until the hop's ServeHTTP returns, which for a stream is the
 	// life of the stream (backhaulAcquire). A 101 swaps it for a stream
@@ -5619,8 +5638,8 @@ func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box stri
 
 // backhaulAdmit takes one request-pool slot toward box for r's client
 // (backhaulAcquire with backhaulClientKey), or answers the refusal on w and
-// reports false. It is the one place a hop's admission refusals are written
-// and counted (BackhaulSheds), for an ordinary hop (hopTo) and for a far
+// reports false. It shares refusal accounting with queued reads through
+// refuseRead. This path handles an ordinary hop (hopTo) and a far
 // asset fill (serveAssetFar). An upgrade request is admitted here like any
 // other; its stream slot is taken at the 101 (backhaulStreamAt101).
 //
@@ -5636,21 +5655,25 @@ func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box stri
 // is over (backhaulAcquire).
 func (e *Edge) backhaulAdmit(w http.ResponseWriter, r *http.Request, eip, box string) (releaseSlot func(), ok bool) {
 	releaseSlot, ok, shed := e.backhaulAcquire(box, e.backhaulClientKey(r))
+	if !ok {
+		e.refuseRead(w, eip, box, shed)
+	}
+	return releaseSlot, ok
+}
+
+func (e *Edge) refuseRead(w http.ResponseWriter, eip, box string, shed bool) {
 	if shed {
 		// The fair share, not saturation: this client holds its share of a
 		// busy hop. The same 429 the home edge gives (writeRateLimited).
 		e.backhaulShed.record(box, false, overShare)
 		writeRateLimited(w, time.Second)
-		return nil, false
+		return
 	}
-	if !ok {
-		e.backhaulShed.record(box, false, atCapacity)
-		e.logThrottled("backhaul-saturated "+box,
-			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d); answering 503 with Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
-		Unavailable(w, "backhaul-busy", "temporarily busy", 2)
-		return nil, false
-	}
-	return releaseSlot, true
+
+	e.backhaulShed.record(box, false, atCapacity)
+	e.logThrottled("backhaul-saturated "+box,
+		fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d); answering 503 with Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
+	Unavailable(w, "backhaul-busy", "temporarily busy", 2)
 }
 
 // The refusals backhaulStreamAt101 returns, which hopTo's ErrorHandler
@@ -6075,6 +6098,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		e.flushQueueStats()
 		return
 	}
 
@@ -6348,7 +6372,16 @@ func (e *Edge) sigtermShutdown(drain interface{ Shutdown(context.Context) }) {
 	// connections queue for the next process), let every connection
 	// already accepted have its request read, then shut down; all within
 	// the 10 s.
+	started := time.Now()
 	drain.Shutdown(ctx)
+	result := "finished"
+	if ctx.Err() != nil {
+		result = "timed out"
+	}
+	_, secure := e.conns.cohort()
+	_, plain := e.plain.cohort()
+	log.Printf("edge: HTTP drain %s after %s, tracked_requests=%d", result, time.Since(started).Round(time.Millisecond), secure+plain)
+	e.flushQueueStats()
 }
 
 // enableStaticFromEnv configures static serving when the environment names a

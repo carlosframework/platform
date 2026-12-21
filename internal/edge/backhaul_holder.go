@@ -213,6 +213,13 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
+	var reserved func()
+	if n == 1 && !e.queueDisabled && wireHost == routeHost && owner.account != "" && owner.app != "" && queueableRead(r) {
+		r, key, reserved, ok = e.admitRead(w, r, routeHost, dial, box, owner, key)
+		if !ok {
+			return
+		}
+	}
 	retry := n < maxForwardAttempts
 	if n == 1 && whole == nil && r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
 		// HTTP/2 supplies a body object even when the request has none.
@@ -366,7 +373,7 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, wireHost,
 			onResponse = func(resp *http.Response) { closeAfterEarlyAnswer(w, r, streamed, resp) }
 		}
 	}
-	e.hopTo(w, r, wireHost, dial, box, key, "backhaul", tr, onError, onResponse)
+	e.hopWithSlot(w, r, wireHost, dial, box, key, "backhaul", tr, onError, onResponse, reserved)
 	finishEarlyAnswer(w, streamed)
 	// The refused hop releases its capacity slot before the holder starts a
 	// response that may stream or remain upgraded indefinitely.

@@ -96,6 +96,9 @@ func releaseCDN(r *http.Request) {
 // the app would never see it, and a cache keyed on it must not either
 // (#1791 R2).
 func stripArrivingClaims(r *http.Request) *http.Request {
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !smallRead(r) {
+		r = r.WithContext(context.WithValue(r.Context(), oversizedRead{}, true))
+	}
 	var pair http.Header
 	hop := map[string]bool{}
 	for _, line := range r.Header.Values("Connection") {

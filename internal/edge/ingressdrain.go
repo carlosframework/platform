@@ -68,7 +68,7 @@ func (e *Edge) startIngressLocked() error {
 		return ErrConnectionDrainOn
 	}
 	e.conns.ingress = true
-	e.conns.draining.Store(true)
+	e.conns.startDraining()
 	e.plain.draining.Store(true)
 	return nil
 }
