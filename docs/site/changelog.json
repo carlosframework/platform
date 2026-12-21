@@ -3,6 +3,155 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.66.0",
+      "date": "2026-12-20",
+      "sha": "7322b243cebb68eb08f6741f9361a8c23ae5a00b",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.66.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Get fewer alert emails.** The console now emails you straight away only for incidents, disk space forecasts and stopped app copies. Everything still open goes into one email a day, at 07:00 UTC. If nothing is open, there's no email. The daily \"Still open\" emails are gone. Slack and webhook alerts work as before.\n- **See which forwarded requests were refused, and why.** Boxes pass requests on to each other when an app runs somewhere else. The console's **Metrics** page now counts the ones refused because the limit was reached and the ones refused because one visitor was using too much. Counts are listed by destination box.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time. The email change is in the console, so it starts as soon as the console is updated. The first daily email comes at the next 07:00 UTC.\n- **Choose how boxes share forwarded traffic between visitors.** Set `CARLOS_BACKHAUL_FAIR_SHARE` to `off`, `observe` or `enforce` on the box that sends the traffic. With `observe`, the box counts what it would refuse and lets it through. With `enforce`, a visitor over their share gets a `429`. If you leave it unset, it follows `CARLOS_RATE_LIMIT`, as before.\n- **Leave image resizing off for now.** This release adds the program that resizes images, but we haven't tried it on a live deployment yet. Boxes only download it if you set `CARLOS_IMAGE_RESIZE=1`. Don't create image keys with `carlos images key` until every console, and every copy of `carlos` that writes to your bucket directly, is on this release. Older versions drop the keys when they update an app.\n- **There are two new files in the release.** `carlos-image-linux-amd64` and `carlos-image-linux-arm64` are the image resizing program. Both are listed in `SHA256SUMS.txt`."
+      },
+      "changes": [
+        {
+          "sha": "7322b243cebb68eb08f6741f9361a8c23ae5a00b",
+          "date": "2026-12-20",
+          "subject": "Edge image resizing R0: pin carlos-image 1.0.0 and test it in CI",
+          "branch": "image-helper-r0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/image-helper-r0",
+          "commits": 5,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2247ebc2e42e1999dd35667a41f8b045ab7e80b9",
+          "date": "2026-12-20",
+          "subject": "tests: stop the race detector crashing in TestSlotsNeverExceeded (#2048)",
+          "branch": "fix-2048-race-crash",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fix-2048-race-crash",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 2048,
+              "title": "Main CI red: the race detector crashes in TestSlotsNeverExceeded (internal/edge), not a race",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d566b3da9d7a7b841e4312a646a1690e59dab62b",
+          "date": "2026-12-20",
+          "subject": "Let operators enforce fair sharing for forwarded traffic (#2043)",
+          "branch": "forward-fair-share",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/forward-fair-share",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2043,
+              "title": "Edge: share forwarding capacity fairly between visitors",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        },
+        {
+          "sha": "75ab88ee61569e1a7dfa490b2f11be743b098ca3",
+          "date": "2026-12-20",
+          "subject": "console: email only urgent alerts, and a daily digest of the rest",
+          "branch": "alert-digest",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/alert-digest",
+          "commits": 3,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "27797a418a5dc215f536721f7154ba7e132ea4c5",
+          "date": "2026-12-20",
+          "subject": "Edge image resizing plan 2: the carlos-image Rust helper",
+          "branch": "edge-image-resize-2",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/edge-image-resize-2",
+          "commits": 35,
+          "discussions": [
+            {
+              "id": 1985,
+              "title": "Host reassignment does not stop the old app's units first",
+              "state": "closed"
+            },
+            {
+              "id": 2010,
+              "title": "Managed fleets: an operator list of accounts allowed to launch boxes",
+              "state": "open"
+            },
+            {
+              "id": 2032,
+              "title": "Plan 2 status: helper reviewed, Task 6 next",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-images",
+            "/docs/images#the-url",
+            "/docs/images#options",
+            "/docs/images#sizes-that-need-no-signature",
+            "/docs/images#examples"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "f9486915a9930393388ecfd7f2f383ec3a8664b7",
+          "date": "2026-12-20",
+          "subject": "Add v0.65.0 to the platform changelog",
+          "branch": "changelog-v0.65.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.65.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.65.0",
       "date": "2026-12-19",
       "sha": "a4b5fb21f5859270a28b54b51e76595ed0694d7c",
