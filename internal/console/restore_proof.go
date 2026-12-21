@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -102,8 +104,8 @@ type restoreVerdict struct {
 // restoreProof answers ask by the admission table, the first row that
 // applies, in this order:
 //
-//  1. a source it reads cannot be read (a corrupt record or kept body
-//     among them): R1 (503)
+//  1. a source it reads cannot be read (a corrupt record or kept body, or
+//     a kept gate no box would serve, among them): R1 (503)
 //  2. the mark or the slot does not name the account and app: S1
 //  3. an allocation, retirement or migration of the host is pending: R1
 //  4. a valid record of this account and app stands under the key: duplicate
@@ -223,6 +225,11 @@ func (s *Server) restoreProof(ctx context.Context, ask restoreAsk) restoreVerdic
 	if why != "" {
 		return tooOld(why)
 	}
+	// The gate is the one part of the body a restore carries across, so one
+	// no box would serve is a body that cannot be read (row 1).
+	if err := usableGate(body.Gate); err != nil {
+		return unchecked(true, "read the retired body's gate", err)
+	}
 
 	// Row 10: plain, old and new.
 	if !restorePlain(body) || !ask.plainRequest() || (ask.Shape != nil && !restorePlain(*ask.Shape)) {
@@ -246,6 +253,18 @@ func (s *Server) restoreProof(ctx context.Context, ask restoreAsk) restoreVerdic
 	}
 
 	return restoreVerdict{Owner: true, Region: body.Region, RetirementOp: e.OpID, Body: &body}
+}
+
+// usableGate is ValidateShape's rule for a record's gate: none, or a bcrypt
+// hash. The error says nothing of the value: bcrypt's own quotes part of it.
+func usableGate(hash string) error {
+	if hash == "" {
+		return nil
+	}
+	if _, err := bcrypt.Cost([]byte(hash)); err != nil {
+		return errors.New("the gate is not a bcrypt hash")
+	}
+	return nil
 }
 
 // readHostMark is host's mark body, nil when there is none. A body that
@@ -335,7 +354,7 @@ func retiredBody(e *RetirementEvidence, ask restoreAsk, incarnation uint64) (pro
 // restorePlain reports whether rec is a plain instance (spec §4 stage 2 item
 // 5): kind instance with derived paths, and no HA, runtime, pool, fleet
 // placement, fleet box, replica role, assignment or replica state, seed,
-// demo or demo claim.
+// demo, demo claim or sign-in gate.
 func restorePlain(rec provision.Record) bool {
 	if rec.KindOrDefault() != "instance" || !rec.DerivesPaths() {
 		return false
@@ -345,7 +364,7 @@ func restorePlain(rec provision.Record) bool {
 	}
 	return !rec.HA && rec.Runtime == "" && rec.Pool == "" && rec.FleetBox == "" && rec.Role == "" &&
 		rec.ReplicaAssignment == nil && rec.Coordinator == nil && rec.ReplicaDeploy == nil &&
-		rec.Seed == nil && rec.Demo == nil && rec.DemoClaim == nil
+		rec.Seed == nil && rec.Demo == nil && rec.DemoClaim == nil && rec.SignIn == nil
 }
 
 // plainRequest is row 10's request half, known before the region block:

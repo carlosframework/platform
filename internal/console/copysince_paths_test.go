@@ -488,10 +488,13 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/console.engineReads).switchedRecordHosts": 1,
 		// none: the serving judgement (ruled 2026-11-14) reads the two
 		// records of an update-settings change it judges; it writes nothing.
-		"(*internal/console.Server).judgeServing":                         2,
-		"(*internal/console.Server).migrationFinishLocked":                1,
-		"(*internal/console.Server).movesRecovery":                        1,
-		"(*internal/console.Server).restoreProof":                         1,
+		"(*internal/console.Server).judgeServing":          2,
+		"(*internal/console.Server).migrationFinishLocked": 1,
+		"(*internal/console.Server).movesRecovery":         1,
+		"(*internal/console.Server).restoreProof":          1,
+		// none: recovery decodes a retired record for its gate; no copy
+		// identity is read or written.
+		"(*internal/console.Server).restoredGate":                         1,
 		"(*internal/dbreads.Agent).attempt":                               1,
 		"(*internal/hostops.ControlWriter).ConsoleMove":                   2,
 		"(*internal/hostops.MoveLogWriter).WriteMoveLog":                  1,

@@ -139,6 +139,12 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, h signinHol
 		case restored.Refusal != nil:
 			return nil, &hostsUsedError{*restored.Refusal}
 		}
+		// The request has no password field, so the retired record's gate
+		// comes back here, before the body is marshalled: the allocation, the
+		// record's first write and a recovery replay all carry it. Its
+		// evidence (GateSince, GateIndexGen) does not: the sign-in gate's
+		// wait is counted afresh.
+		rec.Gate = restored.Body.Gate
 	}
 	// Step 1.
 	if err := s.admit(host, ""); err != nil {

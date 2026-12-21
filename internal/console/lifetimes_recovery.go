@@ -223,6 +223,13 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, h signinHold, a Al
 				alive = false
 			}
 		}
+		if alive && !landed {
+			if a, err = s.restoredGate(ctx, a); err != nil {
+				s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: the gate of the instance it restores: %v (pending)", a.OpID, a.Host, err)
+				jobFailed(ctx, fmt.Errorf("lifetime recovery: allocation %s of %s: the gate of the instance it restores: %w (pending)", a.OpID, a.Host, err))
+				return
+			}
+		}
 		if !alive {
 			if ours {
 				if err := s.retireSlotOrphanLocked(ctx, h, a.Host, slot, obs.SlotETag, a.OpID); err != nil && !errors.Is(err, errLifetimeSettling) {
@@ -268,6 +275,47 @@ func (s *Server) recoverAllocationLocked(ctx context.Context, h signinHold, a Al
 		s.lifetimeLogHourly(logKey, "console: lifetime recovery: allocation %s of %s: the slot is %+v and the record %v; it stays pending", a.OpID, a.Host, slot, obs.Present)
 		return
 	}
+}
+
+// restoredGate is a, with the gate of the instance it restores in its body.
+// A restore allocated by this console carries it already. One left pending
+// by an older console may not, and its body is what recovery writes. The
+// change is in memory: the row keeps what the older console wrote. An error
+// means the retired gate cannot be known or used, so nothing may be written.
+// A retired body that also has a sign-in gate, which the door now refuses to
+// restore, gives its password alone: the record comes back closed.
+func (s *Server) restoredGate(ctx context.Context, a Allocation) (Allocation, error) {
+	if a.RestoreOf == "" {
+		return a, nil
+	}
+	var rec provision.Record
+	if err := json.Unmarshal(a.Body, &rec); err != nil {
+		return a, fmt.Errorf("decode the allocation's body: %w", err)
+	}
+	if rec.Gate != "" {
+		return a, nil
+	}
+	raw, err := s.store.RetirementBody(ctx, a.RestoreOf)
+	if err != nil {
+		return a, err
+	}
+	retired, err := provision.DecodeRecord(raw)
+	if err != nil {
+		return a, fmt.Errorf("decode the body of retirement %s: %w", a.RestoreOf, err)
+	}
+	if retired.Gate == "" {
+		return a, nil
+	}
+	if err := usableGate(retired.Gate); err != nil {
+		return a, fmt.Errorf("retirement %s: %w", a.RestoreOf, err)
+	}
+	rec.Gate = retired.Gate
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return a, err
+	}
+	a.Body = body
+	return a, nil
 }
 
 // allocationLostFirstKind reports whether a's body is a binary instance

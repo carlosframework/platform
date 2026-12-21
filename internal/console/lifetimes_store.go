@@ -368,6 +368,19 @@ FROM record_retirements WHERE host = ? ORDER BY incarnation DESC, created_at DES
 	return &e, nil
 }
 
+// RetirementBody is the record body retirement opID kept. A missing row, or
+// one that kept no body, is an error.
+func (s *Store) RetirementBody(ctx context.Context, opID string) ([]byte, error) {
+	var body []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT record_body FROM record_retirements WHERE op_id = ?`, opID).Scan(&body); err != nil {
+		return nil, fmt.Errorf("read retirement %s: %w", opID, err)
+	}
+	if len(body) == 0 {
+		return nil, fmt.Errorf("retirement %s kept no body", opID)
+	}
+	return body, nil
+}
+
 // HostLineage lists every non-void allocation of host, lowest incarnation
 // first.
 func (s *Store) HostLineage(host string) ([]Allocation, error) {

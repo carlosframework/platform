@@ -77,6 +77,9 @@ var gsNotResponses = map[string][]string{
 	// The record a new lifetime writes to the bucket (Allocation.Body ->
 	// provision.WriteRecord): the bucket is where the hash lives.
 	"(*" + sgConsole + ".Server).createRecordWithLifetimeLocked": {gsProvision + ".Record"},
+	// The same body, when recovery gives an older console's pending restore
+	// its gate back: in memory, for provision.WriteRecord.
+	"(*" + sgConsole + ".Server).restoredGate": {gsProvision + ".Record"},
 	// An in-memory change stamp for the replica placement cache, compared
 	// and never sent.
 	sgConsole + ".replicaStamp": {gsProvision + ".Record"},
