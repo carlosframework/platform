@@ -926,6 +926,74 @@ func TestExtractWithoutEnvLeavesNoEnv(t *testing.T) {
 	}
 }
 
+// ExtractKeepEnv never replaces or removes what is at the env path: a file,
+// or a dangling link, is left as it was and ErrEnvOccupied comes back, with
+// or without env in the archive, after the files are published. With
+// nothing there the env file is published as Extract publishes it.
+func TestExtractKeepEnvNeverReplacesAnEntry(t *testing.T) {
+	dir, _ := filesFixture(t)
+	srcEnv := filepath.Join(t.TempDir(), "src.env")
+	mustWrite(t, srcEnv, []byte("NEW=1\n"), 0o600)
+	for _, c := range []struct {
+		name    string
+		withEnv bool
+		entry   func(t *testing.T, p string)
+	}{
+		{"a file, env archived", true, func(t *testing.T, p string) { mustWrite(t, p, []byte("OLD=1\n"), 0o600) }},
+		{"a dangling link, env archived", true, func(t *testing.T, p string) {
+			if err := os.Symlink("gone", p); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a file, no env archived", false, func(t *testing.T, p string) { mustWrite(t, p, []byte("OLD=1\n"), 0o600) }},
+		{"nothing there", true, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			envIn := ""
+			if c.withEnv {
+				envIn = srcEnv
+			}
+			var tarz bytes.Buffer
+			if _, _, _, err := Build(dir, envIn, &tarz); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(t.TempDir(), "out")
+			env := filepath.Join(filepath.Dir(out), "out.env")
+			if c.entry == nil {
+				if err := ExtractKeepEnv(bytes.NewReader(tarz.Bytes()), out, env); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := os.ReadFile(env); err != nil || string(b) != "NEW=1\n" {
+					t.Fatalf("published env: %q %v", b, err)
+				}
+				if st, err := os.Lstat(env); err != nil || linkCount(st) != 1 {
+					t.Fatalf("the published env has %d names (%v)", linkCount(st), err)
+				}
+				return
+			}
+			c.entry(t, env)
+			before, _ := os.Lstat(env)
+			err := ExtractKeepEnv(bytes.NewReader(tarz.Bytes()), out, env)
+			if !errors.Is(err, ErrEnvOccupied) {
+				t.Fatalf("ExtractKeepEnv: %v", err)
+			}
+			after, lerr := os.Lstat(env)
+			if lerr != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() {
+				t.Fatalf("the entry at the env path changed: %v %v", after, lerr)
+			}
+			if st, err := os.Stat(out); err != nil || !st.IsDir() {
+				t.Fatalf("the files were not published: %v", err)
+			}
+			ents, _ := os.ReadDir(filepath.Dir(out))
+			for _, e := range ents {
+				if strings.HasPrefix(e.Name(), EnvStagingPrefix(env)) || strings.HasPrefix(e.Name(), FilesStagingPrefix(out)) {
+					t.Fatalf("a staged name was left: %s", e.Name())
+				}
+			}
+		})
+	}
+}
+
 // A small archive handed over in a *bytes.Buffer (under the decoder's
 // 128 KiB shortcut for a reader with Bytes() and Len()) is read as a
 // stream like any other: Extract, the decode Verify runs, and Verify itself
@@ -950,7 +1018,7 @@ func TestASmallArchiveInABytesBufferExtractsAndVerifies(t *testing.T) {
 		t.Fatalf("the extraction digests to %s (%v), want %s", got, err, plain)
 	}
 	m := Manifest{V: ManifestVersion, Op: "mv_x", Plain: plain, Bytes: n, Entries: entries, Chunk: ChunkSize}
-	if got, err := verifyStream(bytes.NewBuffer(append([]byte(nil), raw...)), m); err != nil || got != plain {
+	if got, err := verifyStream(bytes.NewBuffer(append([]byte(nil), raw...)), m, newInspector()); err != nil || got != plain {
 		t.Fatalf("verifyStream from a *bytes.Buffer: %s, %v", got, err)
 	}
 	pub, priv, b := keys(t)
@@ -1349,7 +1417,7 @@ func TestExtractSyncsEverythingAfterRestoringModes(t *testing.T) {
 	// the env file, and both parents after the renames.
 	stageRoot := false
 	for name, s := range got {
-		if s.dir && strings.Contains(filepath.Base(name), ".out.extract-") && s.mode == 0o755 {
+		if s.dir && strings.HasPrefix(filepath.Base(name), FilesStagingPrefix(files)) && s.mode == 0o755 {
 			stageRoot = true
 		}
 	}
@@ -1358,7 +1426,7 @@ func TestExtractSyncsEverythingAfterRestoringModes(t *testing.T) {
 	}
 	envStaged := false
 	for name, s := range got {
-		if !s.dir && strings.HasPrefix(filepath.Base(name), ".out.env.extract-") && s.mode == 0o600 {
+		if !s.dir && strings.HasPrefix(filepath.Base(name), EnvStagingPrefix(env)) && s.mode == 0o600 {
 			envStaged = true
 		}
 	}

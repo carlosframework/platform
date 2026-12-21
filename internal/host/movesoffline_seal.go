@@ -723,8 +723,9 @@ type sealedArchive struct {
 // directory on the data disk, seals it under the deployment's config key
 // bound to the record's account and app, and puts it and its manifest
 // under prefix in the target bucket. A file the archive refuses is a
-// refusal of the files item, never a partial archive; a file that changed
-// while it was read is retried. The files directory holds nothing of the
+// refusal of the files item, never a partial archive, and so is an entry
+// whose owner could not read it on the target (landable); a file that
+// changed while it was read is retried. The files directory holds nothing of the
 // platform's but the files marker, which every build leaves out, so no
 // filter is needed (archive.Build is BuildFiltered with none).
 func (w *movesWorker) offlineArchive(ctx context.Context, rec provision.Record, mirror lease.MirrorStore, bucket, prefix, files, envPath string) (sealedArchive, error) {
@@ -751,9 +752,24 @@ func (w *movesWorker) offlineArchive(ctx context.Context, rec provision.Record, 
 	}
 	defer built.Close()
 	plain, entries, size, err := archive.Build(files, envPath, built)
+	if err == nil {
+		// Only the refusal is a refusal: failing to read back what this
+		// pass just wrote is retried.
+		if err = landable(built); err != nil && !errors.Is(err, archive.ErrOwnerUnreadable) {
+			return out, fmt.Errorf("read back the archive: %w", err)
+		}
+	}
+	var unreadable *archive.PathError
 	switch {
 	case errors.Is(err, archive.ErrChanged):
 		return out, fmt.Errorf("archive the files: %w; built again next pass", err)
+	case errors.Is(err, archive.ErrOwnerUnreadable) && errors.As(err, &unreadable):
+		log.Printf("moves: %s: offline move %s: %v", rec.Host, rec.Move.ID, err)
+		path := unreadable.Path
+		if unreadable.Env {
+			path = filepath.Base(envPath)
+		}
+		return out, &sealRefusal{item: "files", Reason: sealUnreadable(rec.Host, path)}
 	case err != nil:
 		return out, &sealRefusal{item: "files", Reason: err.Error()}
 	}
@@ -791,6 +807,30 @@ func (w *movesWorker) offlineArchive(ctx context.Context, rec provision.Record, 
 		}
 	}
 	return out, nil
+}
+
+// landable reads the archive just built back from its start
+// (archive.Inspect) and refuses one the target could not read back once it
+// lands (archive.ErrOwnerUnreadable): extraction makes the target's agent
+// the owner of every entry, so an entry this box reads only through a group
+// or other bit would land unreadable. The caller rewinds built before it
+// seals it.
+func landable(built *os.File) error {
+	if _, err := built.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	ins, err := archiveInspect(built)
+	if err != nil {
+		return err
+	}
+	return ins.Unreadable
+}
+
+// sealUnreadable is MV-O213, the files refusal for an entry its owner
+// could not read once it lands (landable). path is the entry's path inside
+// the files directory, or the env file's name for the archive's env entry.
+func sealUnreadable(host, path string) string {
+	return host + " keeps a file or folder its owner could not read after the move: " + path + ". Give its owner read access (and search access, for a folder) and seal again, or abort the move."
 }
 
 // readOwnFile reads a regular file without following a link, as the agent

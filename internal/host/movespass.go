@@ -92,8 +92,15 @@ type movesWorker struct {
 	// set of hosts with a Phase 1 move in flight here (ExecBackend.Strict).
 	stagers  map[string]lease.StagingWriter
 	archives map[string]verifiedArchive
-	measured moves.Measurements
-	notices  sync.Map // key → time.Time of the last line
+	// landAdmitted is the offline landing's admission verdicts in memory,
+	// one per host: the host maps to the moves.OfflineAdmission (the move, this
+	// box and the seal's evidence) last admitted (landRun.admit), whose
+	// durable copy is the admission record. A later move for the host
+	// replaces it, so there is never more than one entry per host this
+	// box landed; a departed host's entry lasts as long as the worker.
+	landAdmitted sync.Map
+	measured     moves.Measurements
+	notices      sync.Map // key → time.Time of the last line
 	// logged is the move log identities this worker has handed off
 	// (movesevents.go): host/op/identity, bounded.
 	logged moveLogMemo

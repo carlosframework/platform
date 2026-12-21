@@ -308,6 +308,13 @@ func (w *offlineWorld) report(role, box, phase string, edit func(*moves.OfflineR
 	w.t.Helper()
 	r := moves.OfflineReport{V: moves.OfflineReportVersion, Op: w.id, Host: offlineHost, Box: box, Role: role, Phase: phase,
 		At: time.Now().UTC(), Held: true, Fenced: true, Quiesced: true}
+	if role == moves.OfflineRoleTarget {
+		// As a current target agent writes it: the admission its items
+		// were checked under, once the move has a seal to admit.
+		if rec, err := provision.GetRecord(context.Background(), w.fx.rel, "bab", "shop", offlineHost); err == nil && rec.Move != nil && rec.Move.Source != nil {
+			r.Admission = rec.Move.Source.Evidence
+		}
+	}
 	if edit != nil {
 		edit(&r)
 	}
@@ -387,13 +394,30 @@ func (w *offlineWorld) sealed(sealer string) []byte {
 	return seal
 }
 
-// landed plays the target: its landing report and the transition.
+// landed plays the target: its admission record, its landing report and
+// the transition.
 func (w *offlineWorld) landed(target string) {
 	w.t.Helper()
+	w.admitted(target)
 	w.report(moves.OfflineRoleTarget, target, moves.OfflinePhaseLanded, func(r *moves.OfflineReport) {
 		r.Items = okChecks(moves.OfflineOwnerLanding)
 	})
 	w.edit(provision.OfflineLandedBy(w.id, "uk"))
+}
+
+// admitted plays the target's admission: its record for the move and the
+// seal the move record names, as a target agent writes it.
+func (w *offlineWorld) admitted(target string) {
+	w.t.Helper()
+	rec := w.record()
+	if rec.Move == nil || rec.Move.Source == nil || rec.Move.Source.Evidence == "" {
+		w.t.Fatal("fixture: no seal evidence to admit")
+	}
+	body, err := json.Marshal(moves.OfflineAdmission{V: moves.OfflineAdmissionVersion, Host: offlineHost, Op: w.id, Box: target, Seal: rec.Move.Source.Evidence})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	offlinePut(w.t, w.fx.rel, moves.OfflineAdmissionKey(offlineHost, w.id, target), body)
 }
 
 // toLanded drives a started move through seal and flip to offline-landed
@@ -1773,4 +1797,70 @@ func TestOfflineExpectsEmptyChunkedBody(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The open door wants the target's admission record for this move and the
+// seal its record names, as well as the target's all-OK report naming that
+// admission: with no record, or one that does not parse, names another
+// seal or another box, or with a report naming no admission or another,
+// open is refused with the step's own wording and the status view names
+// no verb.
+func TestOfflineOpenDoorWantsTheTargetsAdmissionRecord(t *testing.T) {
+	w := newOfflineWorld(t, oneEach...)
+	w.toLanded()
+	ctx := context.Background()
+	key := moves.OfflineAdmissionKey(offlineHost, w.id, "uk-box")
+	good, _, err := w.fx.rel.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("fixture: no admission record: %v", err)
+	}
+	refused := func(name string) {
+		t.Helper()
+		w.stopped(nil, "ie-box")
+		w.sealerFresh("ie-box")
+		if v := w.status(); v.Next != "" || v.Waiting != msgO25(provision.OfflineLanded) {
+			t.Fatalf("%s: status next %q waiting %q", name, v.Next, v.Waiting)
+		}
+		w.refused(http.MethodPost, "/open", "", http.StatusConflict, msgO25(provision.OfflineLanded))
+	}
+	if err := w.fx.rel.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	refused("no record")
+	evidence := w.record().Move.Source.Evidence
+	for name, a := range map[string]moves.OfflineAdmission{
+		"another seal": {V: moves.OfflineAdmissionVersion, Host: offlineHost, Op: w.id, Box: "uk-box", Seal: "sha256:" + strings.Repeat("0", 64)},
+		"another box":  {V: moves.OfflineAdmissionVersion, Host: offlineHost, Op: w.id, Box: "ie-box", Seal: evidence},
+		"another move": {V: moves.OfflineAdmissionVersion, Host: offlineHost, Op: "mv_other", Box: "uk-box", Seal: evidence},
+	} {
+		body, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offlinePut(t, w.fx.rel, key, body)
+		refused(name)
+	}
+	offlinePut(t, w.fx.rel, key, []byte("{not json"))
+	refused("not json")
+	offlinePut(t, w.fx.rel, key, good)
+	// With the record there, the all-OK report must name it as the
+	// admission its items were checked under: a report written before the
+	// record (none), or under another seal, does not open the move.
+	for name, adm := range map[string]string{
+		"a report naming no admission":      "",
+		"a report naming another admission": "sha256:" + strings.Repeat("0", 64),
+	} {
+		w.report(moves.OfflineRoleTarget, "uk-box", moves.OfflinePhaseLanded, func(r *moves.OfflineReport) {
+			r.Items = okChecks(moves.OfflineOwnerLanding)
+			r.Admission = adm
+		})
+		refused(name)
+	}
+	w.report(moves.OfflineRoleTarget, "uk-box", moves.OfflinePhaseLanded, func(r *moves.OfflineReport) { r.Items = okChecks(moves.OfflineOwnerLanding) })
+	w.stopped(nil, "ie-box")
+	w.sealerFresh("ie-box")
+	if v := w.status(); v.Next != offlineVerbOpen {
+		t.Fatalf("status next = %q (%s)", v.Next, v.Waiting)
+	}
+	w.ok("/open", "", provision.OfflineOpen)
 }

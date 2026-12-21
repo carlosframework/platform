@@ -59,8 +59,17 @@ func (m Manifest) check() error {
 // Open's own verdict (every chunk authenticated, the final chunk present
 // and last) wins over any mismatch found in what it produced.
 func Verify(sealed io.Reader, m Manifest, keys appconfig.Keys, b appconfig.Binding) error {
+	_, err := VerifyInspect(sealed, m, keys, b)
+	return err
+}
+
+// VerifyInspect is Verify that also returns the stream's Inspection, from
+// the same pass: the files tree's own digest and whether every entry's
+// owner could read it once it lands. An Inspection is returned only with a
+// nil error, and its Unreadable is not a verification failure.
+func VerifyInspect(sealed io.Reader, m Manifest, keys appconfig.Keys, b appconfig.Binding) (Inspection, error) {
 	if err := m.check(); err != nil {
-		return err
+		return Inspection{}, err
 	}
 	sealedHash := sha256.New()
 	pr, pw := io.Pipe()
@@ -70,32 +79,34 @@ func Verify(sealed io.Reader, m Manifest, keys appconfig.Keys, b appconfig.Bindi
 		pw.CloseWithError(err)
 		done <- err
 	}()
-	plain, err := verifyStream(pr, m)
+	in := newInspector()
+	plain, err := verifyStream(pr, m, in)
 	// Break the pipe whatever happened, so a producer still writing fails
 	// and exits, then wait for it. After a clean read to EOF this is a
 	// no-op: Open has already returned.
 	pr.CloseWithError(errVerifyAborted)
 	if openErr := <-done; openErr != nil && !errors.Is(openErr, errVerifyAborted) {
-		return openErr
+		return Inspection{}, openErr
 	}
 	if err != nil {
-		return err
+		return Inspection{}, err
 	}
 	if plain != m.Plain {
-		return fmt.Errorf("archive: plaintext digest %s, manifest says %s", plain, m.Plain)
+		return Inspection{}, fmt.Errorf("archive: plaintext digest %s, manifest says %s", plain, m.Plain)
 	}
 	if got := digestString(sealedHash); got != m.Sealed {
-		return fmt.Errorf("archive: sealed digest %s, manifest says %s", got, m.Sealed)
+		return Inspection{}, fmt.Errorf("archive: sealed digest %s, manifest says %s", got, m.Sealed)
 	}
-	return nil
+	return in.finish()
 }
 
 // verifyStream reads the opened archive from r to its end and checks it
 // against m, returning the plaintext digest. h hashes the decoded tar,
 // end marker included, which is exactly what Build's hashWriter hashed (it
 // sits between tar.Writer and the compressor), so Plain is the same bytes
-// on both sides (round-4 finding 8).
-func verifyStream(r io.Reader, m Manifest) (string, error) {
+// on both sides (round-4 finding 8). Every admitted entry also passes
+// through in.
+func verifyStream(r io.Reader, m Manifest, in *inspector) (string, error) {
 	zr, err := newDecoder(r)
 	if err != nil {
 		return "", err
@@ -117,7 +128,11 @@ func verifyStream(r io.Reader, m Manifest) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		name, _, _, err := rules.admit(hdr)
+		name, rel, isEnv, err := rules.admit(hdr)
+		if err != nil {
+			return "", err
+		}
+		w, err := in.entry(hdr, rel, isEnv)
 		if err != nil {
 			return "", err
 		}
@@ -132,7 +147,7 @@ func verifyStream(r io.Reader, m Manifest) (string, error) {
 			return "", fmt.Errorf("archive: entry %q size differs from the manifest", hdr.Name)
 		}
 		fh := sha256.New()
-		if _, err := io.CopyN(fh, tr, hdr.Size); err != nil {
+		if _, err := io.CopyN(io.MultiWriter(fh, w), tr, hdr.Size); err != nil {
 			return "", err
 		}
 		if digestString(fh) != e.SHA256 {

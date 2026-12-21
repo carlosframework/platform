@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,13 +14,18 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
@@ -138,7 +144,10 @@ func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, re
 	if err != nil {
 		return err
 	}
-	prev := w.prevTargetReport(ctx, s, host, m.ID)
+	prev, err := w.prevTargetReport(ctx, s, host, m.ID)
+	if err != nil {
+		return err
+	}
 	var items map[string]moves.Check
 	switch {
 	case rt == nil:
@@ -219,7 +228,8 @@ func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, re
 // holds the row for the move, or has reported for the move at all, it first
 // renames what the landing may have extracted and rendered (the files
 // directory, <host>.env and <host>.config.env) into the move's target park
-// directory, and only then deletes the held row (DeleteIfHold, which takes
+// directory, with any staging name an interrupted extraction left
+// (parkStagingLeftovers, best effort), and only then deletes the held row (DeleteIfHold, which takes
 // its timers with it) under reconcileMu and the hold lock, so a reconcile
 // pass that listed the record at landing cannot mint it held again after
 // the delete. Parking first means a crash anywhere leaves nothing of the
@@ -235,7 +245,10 @@ func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, 
 	if err != nil {
 		return err
 	}
-	prev := w.prevTargetReport(ctx, s, host, m.ID)
+	prev, err := w.prevTargetReport(ctx, s, host, m.ID)
+	if err != nil {
+		return err
+	}
 	held := rt != nil && rt.HoldOp == m.ID && registry.IsHold(rt.Status)
 	if rt != nil && !held {
 		// Not this move's row (the move holds its row until open, and an
@@ -250,10 +263,11 @@ func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, 
 		return fmt.Errorf("offline move %s: no park directory for %s under %q", m.ID, host, cfg.DataDir)
 	}
 	for _, p := range []string{filepath.Join(cfg.DataDir, host), filepath.Join(cfg.DataDir, host+".env"), filepath.Join(cfg.DataDir, host+".config.env")} {
-		if err := parkInto(p, parkDir); err != nil {
+		if err := parkHeld(w.notice, p, parkDir); err != nil {
 			return fmt.Errorf("offline move %s: park %s: %w", m.ID, p, err)
 		}
 	}
+	parkStagingLeftovers(w.notice, cfg.DataDir, host, parkDir)
 	if held {
 		if cfg.DeleteIfHold == nil {
 			return errors.New("offline move: no registry to delete the held row through")
@@ -281,6 +295,32 @@ func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, 
 	})
 }
 
+// parkStagingLeftovers parks, best effort, what an extraction for host
+// may have left in dataDir when it was interrupted: env staging names
+// (archive.EnvStagingPrefix) and files staging directories
+// (archive.FilesStagingPrefix), each only by the exact name
+// archive.IsStagingName allows, with parkHeld. A failure is logged and
+// never stops the revert, which loses nothing by leaving one; nothing is
+// unlinked or replaced.
+func parkStagingLeftovers(note noticeFunc, dataDir, host, parkDir string) {
+	ents, err := os.ReadDir(dataDir)
+	if err != nil {
+		log.Printf("moves: %s: the staging names in %s could not be listed: %v", host, dataDir, err)
+		return
+	}
+	envPrefix := archive.EnvStagingPrefix(filepath.Join(dataDir, host+".env"))
+	filesPrefix := archive.FilesStagingPrefix(filepath.Join(dataDir, host))
+	for _, e := range ents {
+		if !archive.IsStagingName(e.Name(), envPrefix) && !archive.IsStagingName(e.Name(), filesPrefix) {
+			continue
+		}
+		p := filepath.Join(dataDir, e.Name())
+		if err := parkHeld(note, p, parkDir); err != nil {
+			log.Printf("moves: %s: the staging name %s could not be parked: %v", host, p, err)
+		}
+	}
+}
+
 // parkInto renames p into dir under its own name (parkName numbers it when
 // the name is taken). An absent p is nothing to do.
 func parkInto(p, dir string) error {
@@ -298,6 +338,318 @@ func parkInto(p, dir string) error {
 	return nil
 }
 
+// envLstat and envSync are the env park's test seams. envSync syncs a
+// directory through the descriptor the caller opened (dir names it).
+var (
+	envLstat = os.Lstat
+	envSync  = func(_ string, f *os.File) error { return f.Sync() }
+)
+
+// archiveVerifyInspect (the landing's) and archiveInspect (the sealer's)
+// are the archive's own, as variables so a test can stand in an archive
+// with an entry its owner could not read: a test runs as the owner of its
+// files, so it cannot build one.
+var (
+	archiveVerifyInspect = archive.VerifyInspect
+	archiveInspect       = archive.Inspect
+)
+
+// noticeFunc is movesWorker.notice: a line logged at most once a minute
+// for its key. A park line a later pass would repeat goes through it.
+type noticeFunc func(key, format string, args ...any)
+
+// parkAsideTries bounds parkAside's numbered names (and moveIntoPark's
+// copy names): after that many are taken, as many random ones are tried,
+// as treeRemover.hoist does, so names planted ahead of the park cannot
+// make it count for ever. It is pubclass.MoveParkNumbered, so every name
+// the park gives is one the layout knows as the move's.
+const parkAsideTries = pubclass.MoveParkNumbered
+
+// parkHeld moves the entry at p, a name in the data directory (the env
+// file, the files directory, the rendered configuration, a staging
+// leftover), out of the app's way and keeps it, as whatever it is: a link
+// moves as a link, a directory with everything in it, and nothing is read.
+// It is the one park the landing and the target's revert use for these
+// names. The data directory a flat host's entries sit in is writable by
+// every flat tenant as the agent's own uid (backend_exec.go, hunt H2-M5),
+// so every rename goes through descriptors of directories opened without
+// following a link, with RENAME_NOREPLACE: nothing already there, parked
+// earlier or planted, is ever replaced. In two steps:
+//
+//  1. Aside, within the data directory (parkAside): p is renamed to a
+//     parked name, .mvpark-<hash of its name>-<n>. Both names are in the
+//     one directory, so the entry's own permissions do not matter (a
+//     directory without its owner's write bit moves too), and the name is
+//     short whatever the host. Then the data directory is synced. This is
+//     the park; its failure is parkHeld's error.
+//  2. Into dir (target-before, or the revert's park directory), best
+//     effort (retryParked): every entry parked aside under p's name, this
+//     one and any an earlier pass left, is moved into dir. A failure there
+//     is logged and the entry stays in the data directory under its parked
+//     name, for the next park of the same name to try again: a link or a
+//     FIFO at dir, a directory that cannot change parents, a name too long
+//     for dir. The layout's walks never read a parked name's children as
+//     hosts (pubclass.IsMoveArtifact).
+//
+// Only a definite absence is nothing to park (absentEntry); any other
+// failed lookup comes back as an error, as a file that may be there must
+// not be extracted over. On absence step 2 is retried, and the data
+// directory is synced, with the park directory best effort (syncPark): an
+// earlier pass may have renamed and then crashed or failed its sync.
+func parkHeld(note noticeFunc, p, dir string) error {
+	src, name := filepath.Dir(p), filepath.Base(p)
+	if _, err := envLstat(p); absentEntry(err) {
+		retryParked(note, src, name, dir)
+		return syncPark(note, dir, src)
+	} else if err != nil {
+		return err
+	}
+	sf, err := instancefs.OpenDirBeneath(src, ".")
+	if err != nil {
+		return err
+	}
+	defer sf.Close()
+	aside, err := parkAside(sf, name)
+	if err != nil {
+		return err
+	}
+	log.Printf("moves: parked %s at %s", p, filepath.Join(src, aside))
+	serr := envSync(src, sf)
+	retryParked(note, src, name, dir)
+	return serr
+}
+
+// absentEntry reports a lookup that found nothing there: ENOENT, or a name
+// too long for the directory, under which nothing can be.
+func absentEntry(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG)
+}
+
+// parkedPrefix begins every name parkHeld parks an entry called name under
+// in its own directory: the move-artifact prefix pubclass.MoveParkPrefix
+// and the first 16 hex digits of the sha256 of name. parkedName is the
+// n-th; the name is at most 50 bytes whatever the name.
+func parkedPrefix(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return pubclass.MoveParkPrefix + hex.EncodeToString(sum[:8]) + "-"
+}
+
+func parkedName(name string, n int) string { return parkedPrefix(name) + strconv.Itoa(n) }
+
+// isParkedName reports whether entry is one of parkedName's (or
+// parkAside's random) names for name: exactly the names
+// pubclass.IsMoveArtifact counts as the move's (pubclass.MoveParkSuffix).
+func isParkedName(entry, name string) bool {
+	rest, ok := strings.CutPrefix(entry, parkedPrefix(name))
+	return ok && pubclass.MoveParkSuffix(rest)
+}
+
+// parkAside is parkHeld's first step: name, in the directory sf holds, is
+// renamed with RENAME_NOREPLACE to the first free parkedName, and after
+// parkAsideTries taken ones to a random parked name (rand.Text).
+func parkAside(sf *os.File, name string) (string, error) {
+	var err error
+	for n := 1; n <= 2*parkAsideTries; n++ {
+		aside := parkedName(name, n)
+		if n > parkAsideTries {
+			aside = parkedPrefix(name) + rand.Text()
+		}
+		if err = instancefs.RenameAtNoReplace(sf, name, sf, aside); err == nil {
+			return aside, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	return "", err
+}
+
+// retryParked is parkHeld's second step, best effort: every entry in src
+// (listed through a descriptor opened without following a link) parked
+// aside under name is moved into dir (moveIntoPark). Where each one ends
+// up is logged, through note for a failure a later pass would repeat;
+// nothing fails the caller.
+func retryParked(note noticeFunc, src, name, dir string) {
+	sf, err := instancefs.OpenDirBeneath(src, ".")
+	if err != nil {
+		note(src+"#park-list", "moves: %s could not be listed for entries parked aside: %v", src, err)
+		return
+	}
+	defer sf.Close()
+	ents, err := sf.ReadDir(-1)
+	if err != nil {
+		note(src+"#park-list", "moves: %s could not be listed for entries parked aside: %v", src, err)
+		return
+	}
+	for _, e := range ents {
+		if !isParkedName(e.Name(), name) {
+			continue
+		}
+		aside := filepath.Join(src, e.Name())
+		moved, err := moveIntoPark(sf, src, e.Name(), name, dir)
+		switch {
+		case err != nil && moved == "":
+			note(aside+"#park-move", "moves: %s (parked from %s) stays where it is: it could not be moved into %s: %v", aside, filepath.Join(src, name), dir, err)
+		case err != nil:
+			note(aside+"#park-move", "moves: %s (parked from %s) is now %s, but a sync after the move failed: %v", aside, filepath.Join(src, name), moved, err)
+		}
+	}
+}
+
+// moveIntoPark moves aside, in src (open as sf), into dir under name, or
+// name.parked-<n> when that is taken (a random copy name after
+// parkAsideTries). Every directory from src down to dir is made with
+// mkdirat and opened without following a link, and synced before the
+// rename; the rename is RENAME_NOREPLACE between the two descriptors, and
+// both are synced after it. It returns where the entry now is when the
+// rename was done, even if a sync after it then failed, and "" when it
+// was not: the entry is still at aside.
+func moveIntoPark(sf *os.File, src, aside, name, dir string) (string, error) {
+	chain, err := ensureDirsBeneath(src, dir)
+	if err != nil {
+		return "", err
+	}
+	df, err := instancefs.OpenDirBeneath(dir, ".")
+	if err != nil {
+		return "", err
+	}
+	defer df.Close()
+	for _, d := range chain {
+		switch d {
+		case dir:
+			err = envSync(d, df)
+		case src:
+			err = envSync(d, sf)
+		default:
+			err = syncDirBeneath(d)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	to := name
+	for n := 1; ; n++ {
+		err = instancefs.RenameAtNoReplace(sf, aside, df, to)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) || n > 2*parkAsideTries {
+			return "", err
+		}
+		to = name + parkCopySep + strconv.Itoa(n)
+		if n > parkAsideTries {
+			to = name + parkCopySep + rand.Text()
+		}
+	}
+	moved := filepath.Join(dir, to)
+	log.Printf("moves: moved %s into %s", filepath.Join(src, aside), moved)
+	if err := envSync(dir, df); err != nil {
+		return moved, err
+	}
+	return moved, envSync(src, sf)
+}
+
+// parkTerminal reports a park or extraction error a later pass would meet
+// again (renameTerminal: a permission refusal, EXDEV, EBUSY, a read-only
+// filesystem; or a name too long): the item fails, with the entry left
+// where it was, so an abort can act, rather than wait on it for ever.
+func parkTerminal(err error) bool {
+	return renameTerminal(err) || errors.Is(err, syscall.ENAMETOOLONG)
+}
+
+// parkFailed records a park or extraction error: failed when it is
+// terminal (parkTerminal), otherwise waiting for a later pass.
+func (r *landRun) parkFailed(id, reason string, err error) {
+	if parkTerminal(err) {
+		r.landFailErr(id, reason, err)
+		return
+	}
+	r.landWaitErr(id, reason, err)
+}
+
+// ensureDirsBeneath makes every directory from root down to dir, each with
+// mkdirat beneath its parent and refusing a link or anything else that is
+// not a directory, and returns them from dir up to root.
+func ensureDirsBeneath(root, dir string) ([]string, error) {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("moves: the park directory %s is not beneath %s", dir, root)
+	}
+	chain := []string{root}
+	cur := root
+	for _, c := range strings.Split(rel, string(filepath.Separator)) {
+		if _, err := instancefs.EnsureDirBeneath(cur, c, 0o700); err != nil {
+			return nil, err
+		}
+		cur = filepath.Join(cur, c)
+		chain = append(chain, cur)
+	}
+	slices.Reverse(chain)
+	return chain, nil
+}
+
+// syncDirBeneath syncs d, opened as a directory without following a link
+// at any component: a link or a FIFO there is an error, never a wait on it
+// or a sync of some other directory.
+func syncDirBeneath(d string) error {
+	f, err := instancefs.OpenDirBeneath(d, ".")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return envSync(d, f)
+}
+
+// syncPark syncs src, the directory a parked entry left (the data
+// directory), opened as syncDirBeneath opens it, and returns its error: that
+// sync is what makes a park durable, since parkHeld's first step renames
+// the entry within src. The park directory is synced first, best effort,
+// as moving an entry into it is: a failure there goes to note, and the
+// directory is skipped when there is none, or when a link or something
+// that is not a directory is on its path, which is never followed or
+// waited on.
+func syncPark(note noticeFunc, dir, src string) error {
+	f, err := instancefs.OpenDirBeneath(dir, ".")
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, instancefs.ErrSymlink) || errors.Is(err, instancefs.ErrNotDir) || errors.Is(err, syscall.ENOTDIR):
+		note(dir+"#park-sync", "moves: %s is not a directory; nothing was parked there to sync: %v", dir, err)
+	case err != nil:
+		note(dir+"#park-sync", "moves: %s could not be opened to sync it: %v", dir, err)
+	default:
+		if err := envSync(dir, f); err != nil {
+			note(dir+"#park-sync", "moves: %s could not be synced: %v", dir, err)
+		}
+		f.Close()
+	}
+	return syncDirBeneath(src)
+}
+
+// parkEnvAndTwins parks the env file at envPath into dir (parkHeld) and
+// then, best effort, any staging name that is a second name of the very
+// inode it parked (archive.EnvStagingTwins): what a crash between
+// ExtractKeepEnv's link and its removal of the staged name leaves. The
+// landing does not need them gone, since the env file it publishes next is
+// a fresh inode with one name; they are parked only so a copy of the env
+// file is not left in the data directory under a hidden name. Looking for
+// them, or parking one, never fails the pass: it is logged. Nothing is
+// unlinked.
+func parkEnvAndTwins(note noticeFunc, envPath, dir string) error {
+	twins, terr := archive.EnvStagingTwins(envPath)
+	if terr != nil {
+		log.Printf("moves: the staging names beside %s could not be looked for: %v", envPath, terr)
+	}
+	if err := parkHeld(note, envPath, dir); err != nil {
+		return err
+	}
+	for _, t := range twins {
+		if err := parkHeld(note, t, dir); err != nil {
+			log.Printf("moves: the staging name %s could not be parked: %v", t, err)
+		}
+	}
+	return nil
+}
+
 // landingItemsOnly keeps the items a target report may carry.
 func landingItemsOnly(in map[string]moves.Check) map[string]moves.Check {
 	if len(in) == 0 {
@@ -312,22 +664,31 @@ func landingItemsOnly(in map[string]moves.Check) map[string]moves.Check {
 	return out
 }
 
-// prevTargetReport is this box's last target report for the move, nil when
-// there is none or it cannot be trusted.
-func (w *movesWorker) prevTargetReport(ctx context.Context, s release.Store, host, op string) *moves.OfflineReport {
+// prevTargetReport is this box's last target report for the move: nil when
+// there is none or it cannot be trusted (it does not parse or validate, or
+// its host, move, role and box are not the key it was read from). A read
+// that fails for any other reason than the report being absent is the
+// error, never "no report": the report may be the only evidence that the
+// move was admitted (admitLegacy), so a caller must not go on to write over
+// it.
+func (w *movesWorker) prevTargetReport(ctx context.Context, s release.Store, host, op string) (*moves.OfflineReport, error) {
 	key := moves.OfflineReportKey(host, op, moves.OfflineRoleTarget, w.cfg.Box)
 	if key == "" {
-		return nil
+		return nil, nil
 	}
 	body, _, err := s.Get(ctx, key)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("offline move %s: %s: read this box's last report: %w", op, host, err)
 	}
 	var r moves.OfflineReport
-	if json.Unmarshal(body, &r) != nil || moves.ValidateOfflineReport(r) != nil || r.Host != host || r.Op != op || r.Role != moves.OfflineRoleTarget {
-		return nil
+	if json.Unmarshal(body, &r) != nil || moves.ValidateOfflineReport(r) != nil ||
+		r.Host != host || r.Op != op || r.Role != moves.OfflineRoleTarget || moves.OfflineReportKey(r.Host, r.Op, r.Role, r.Box) != key {
+		return nil, nil
 	}
-	return &r
+	return &r, nil
 }
 
 // landStore is this box's own data bucket (moveCfg.Mirror for its own
@@ -361,6 +722,8 @@ type landRun struct {
 	arch     *offlineArchive
 	archErr  error
 	archHard bool
+	// ins is arch's inspection once VerifyInspect has passed this pass.
+	ins *archive.Inspection
 }
 
 // offlineArchive is the move's archive in this box's bucket, read once per
@@ -414,14 +777,26 @@ func (r *landRun) beforeDir() string {
 func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provision.Record) (moves.OfflineReport, bool, error) {
 	cfg := w.cfg
 	r := &landRun{w: w, s: s, rec: rec, m: rec.Move, host: rec.Host, items: map[string]moves.Check{}}
-	r.prev = w.prevTargetReport(ctx, s, r.host, r.m.ID)
+	prev, err := w.prevTargetReport(ctx, s, r.host, r.m.ID)
+	if err != nil {
+		return moves.OfflineReport{}, false, err
+	}
+	r.prev = prev
+	if err := r.admitLegacy(ctx); err != nil {
+		return moves.OfflineReport{}, false, err
+	}
 	rt, err := w.offlineRow(r.host)
 	if err != nil {
 		return moves.OfflineReport{}, false, err
 	}
 	r.rt = rt
 	r.row()
-	if r.isOK("row") && r.readSeal(ctx) {
+	// admitted: this pass admitted the move from its admission record
+	// (confirmed this pass, or by this agent on an earlier one and kept in
+	// memory) and then ran every landing item, so its report names that
+	// admission (OfflineReport.Admission), which the open door wants.
+	admitted := r.isOK("row") && r.readSeal(ctx) && r.admit(ctx)
+	if admitted {
 		// In this order: files before config and the env check (the key is
 		// read from both files), config before the env pin.
 		for _, step := range []struct {
@@ -468,6 +843,9 @@ func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provi
 	}
 	if r.rt != nil {
 		out.NextDue, out.Replication = r.rt.NextDue, r.rt.Replication
+	}
+	if admitted {
+		out.Admission = r.admission().Seal
 	}
 	ok, _ := out.ItemsOK(moves.OfflineOwnerLanding)
 	return out, ok, nil
@@ -796,62 +1174,313 @@ func (r *landRun) object(ctx context.Context, name string) ([]byte, error) {
 // the seal's, by the archive's own plaintext digest over the pair. A seal
 // of a host with no files directory carries no files/ entry at all and
 // requires no file; extraction then leaves an empty directory, whose digest
-// with the env file is the seal's.
+// with the env file is the seal's. A seal with no env file is matched
+// without the env path, so nothing here reads what the target holds there:
+// files parks it, and the env item waits while anything is there. A files
+// directory its owner may not read, write and search (filesRootUsable) is
+// never the seal's.
 func (r *landRun) filesMatch() bool {
-	if !isDir(r.filesDir()) {
+	if !filesRootUsable(r.filesDir()) {
 		return false
 	}
-	plain, _, _, err := archive.PlainDigest(r.filesDir(), r.envPath())
+	envPath := r.envPath()
+	if r.seal.EnvSHA256 == "" {
+		envPath = ""
+	}
+	plain, err := r.plainDigest(envPath)
 	return err == nil && plain == r.seal.FilesPlain
 }
 
-// files: <DataDir>/<host>/ and <host>.env carry the seal's plaintext digest.
-// OK: left alone. Absent: fetched, verified and extracted. Present and
-// different: the files directory (when not empty) and an env file that is
-// not the seal's are renamed into target-before first, then extracted.
-func (r *landRun) files(ctx context.Context) {
-	if r.filesMatch() {
-		r.ok("files")
-		return
+// plainDigest is archive.PlainDigest of the files directory (and the env
+// file at envPath, when it is not ""), with the files directory opened as
+// a root without following a link at any component and without blocking
+// on what is there (instancefs.OpenRootBeneath): a FIFO or a link swapped
+// in after filesRootUsable's Lstat is an error, never waited on or
+// followed.
+func (r *landRun) plainDigest(envPath string) (string, error) {
+	root, err := instancefs.OpenRootBeneath(r.cfg().DataDir, r.host)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	return archive.PlainDigestRoot(root, envPath)
+}
+
+// filesTreeMatches reports whether the files directory alone, without the
+// env file, is the archive's files tree (archive.Inspection.FilesPlain).
+func (r *landRun) filesTreeMatches(want string) bool {
+	if !filesRootUsable(r.filesDir()) {
+		return false
+	}
+	plain, err := r.plainDigest("")
+	return err == nil && plain == want
+}
+
+// filesRootUsable reports whether p is a directory (not a link to one)
+// whose owner may read, write and search it. The archive does not carry
+// the files directory's own mode: extraction publishes a fresh one 0755,
+// or gives an existing empty one's mode to the tree it publishes, so an
+// existing directory without its owner's rwx is parked rather than kept
+// (nonEmptyOrNotDir) or extracted into.
+func filesRootUsable(p string) bool {
+	st, err := envLstat(p)
+	return err == nil && st.IsDir() && st.Mode().Perm()&0o700 == 0o700
+}
+
+// verified is the move's archive, fetched (readArchive) and verified with
+// its inspection (archive.VerifyInspect) once per pass. When it cannot be,
+// the files item's reason is recorded and ok is false.
+func (r *landRun) verified(ctx context.Context) (a *offlineArchive, ins archive.Inspection, ok bool) {
+	if r.ins != nil {
+		return r.arch, *r.ins, true
 	}
 	cfg := r.cfg()
 	if cfg.ConfigKeys.P256() == nil {
 		r.landWait("files", "this box holds no CARLOS_SECRETS_KEY to open the archive with")
-		return
+		return nil, ins, false
 	}
 	a, hard, err := r.readArchive(ctx)
 	switch {
 	case err != nil && hard:
 		r.landFailErr("files", "the archive is not the one the seal names", err)
-		return
+		return nil, ins, false
 	case err != nil:
 		r.landWaitErr("files", "the archive could not be read", err)
-		return
+		return nil, ins, false
 	}
 	bind := appconfig.Binding{Account: r.rec.Account, App: r.rec.App}
-	if err := archive.Verify(bytes.NewReader(a.sealed), a.manifest, cfg.ConfigKeys, bind); err != nil {
+	ins, err = archiveVerifyInspect(bytes.NewReader(a.sealed), a.manifest, cfg.ConfigKeys, bind)
+	if err != nil {
 		r.landFailErr("files", "the archive does not verify", err)
+		return nil, ins, false
+	}
+	r.ins = &ins
+	return a, ins, true
+}
+
+// admit is the landing's admission, run once a seal is read and before any
+// item: the move's archive verifies, and holds no entry its owner could not
+// read once it lands (archive.Inspection.Unreadable, a seal from a source
+// that did not refuse it). Until it is admitted no item runs, so nothing
+// the target holds is parked by any of them (warm-cache, key-adoption,
+// files) and no seal is accepted, by the files item's matching shortcut
+// included; an archive that is refused fails the files item.
+//
+// The verdict is durable: once the archive is admitted, this box writes
+// an admission record (moves.OfflineAdmission, at moves.OfflineAdmissionKey,
+// create-only, bound to the host, the move, this box and the seal's
+// evidence, which pins the seal and so the archive), and a later pass,
+// after an agent restart included, admits the move from that record
+// without the archive, whatever any report since then said. The files
+// themselves are still checked on every pass. A move landed by a binary
+// that wrote no record already has one by now (admitLegacy). Until the
+// record is written the move is not admitted: a record that cannot be
+// written leaves the files item waiting ("not checked: the seal could not
+// be used", with the error in the box's log) and is tried again on the
+// next pass, so no report counts every item OK and the console's open door,
+// which also wants the record, refuses. A record that cannot be read
+// leaves the archive to admit the move. The verdict is also kept in memory,
+// one entry per host (movesWorker.landAdmitted), so a pass does not read
+// the record again.
+func (r *landRun) admit(ctx context.Context) bool {
+	want := r.admission()
+	if got, ok := r.w.landAdmitted.Load(r.host); ok && got == want {
+		return true
+	}
+	if r.readAdmission(ctx, want) {
+		r.w.landAdmitted.Store(r.host, want)
+		return true
+	}
+	_, ins, ok := r.verified(ctx)
+	if !ok {
+		return false
+	}
+	if ins.Unreadable != nil {
+		// Extracting it would land entries the digest cannot read back,
+		// and every pass after would park them and extract them again.
+		r.landFailErr("files", "the archive could not be extracted", ins.Unreadable)
+		return false
+	}
+	if err := r.writeAdmission(ctx, want); err != nil {
+		r.w.notice(r.host+"#offline-land-admitted", "moves: %s: offline move %s: the admission record could not be written, so the move is not admitted; the next pass tries again: %v", r.host, r.m.ID, err)
+		return false
+	}
+	r.w.landAdmitted.Store(r.host, want)
+	return true
+}
+
+// admitLegacy runs first in every landing pass, before the row and the
+// seal are read. A move landed by a binary that wrote no admission record
+// has one piece of evidence that its archive was admitted: this box's last
+// report (prev) counting the files item OK. Every pass rewrites that
+// report, so before anything else can, the evidence becomes the record.
+// Until the record is confirmed (in memory, read, or written now) the pass
+// stops with an error, so no report is written over the evidence: the
+// caller writes one only from landReport's result.
+func (r *landRun) admitLegacy(ctx context.Context) error {
+	if r.prev == nil || !r.prev.Items["files"].OK || r.m.Source == nil || r.m.Source.Evidence == "" {
+		return nil
+	}
+	want := r.admission()
+	if got, ok := r.w.landAdmitted.Load(r.host); ok && got == want {
+		return nil
+	}
+	if r.readAdmission(ctx, want) {
+		r.w.landAdmitted.Store(r.host, want)
+		return nil
+	}
+	if err := r.writeAdmission(ctx, want); err != nil {
+		return fmt.Errorf("offline move %s: %s: this box's last report is the only evidence the move was admitted, and its admission record could not be written: %w", r.m.ID, r.host, err)
+	}
+	r.w.landAdmitted.Store(r.host, want)
+	return nil
+}
+
+// admission is this pass's admission record: the seal's evidence is the
+// record's, so a record admits only a pass that read that seal.
+func (r *landRun) admission() moves.OfflineAdmission {
+	a := moves.OfflineAdmission{V: moves.OfflineAdmissionVersion, Host: r.host, Op: r.m.ID, Box: r.cfg().Box}
+	if r.m.Source != nil {
+		a.Seal = r.m.Source.Evidence
+	}
+	return a
+}
+
+// readAdmission reports whether this box's admission record for the move
+// is there and is want. Absent, unreadable or another record: false; admit
+// then admits by the archive, and admitLegacy by a create-only write that
+// compares any record already there.
+func (r *landRun) readAdmission(ctx context.Context, want moves.OfflineAdmission) bool {
+	key := moves.OfflineAdmissionKey(want.Host, want.Op, want.Box)
+	if key == "" {
+		return false
+	}
+	raw, _, err := r.s.Get(ctx, key)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			r.w.notice(r.host+"#offline-land-admitted", "moves: %s: offline move %s: read %s: %v", r.host, r.m.ID, key, err)
+		}
+		return false
+	}
+	if !moves.OfflineAdmits(raw, want) {
+		r.w.notice(r.host+"#offline-land-admitted", "moves: %s: offline move %s: %s is not this seal's admission, so it admits nothing", r.host, r.m.ID, key)
+		return false
+	}
+	return true
+}
+
+// writeAdmission writes want at its key, create-only: a record already
+// there is compared, never replaced.
+func (r *landRun) writeAdmission(ctx context.Context, want moves.OfflineAdmission) error {
+	key := moves.OfflineAdmissionKey(want.Host, want.Op, want.Box)
+	if key == "" {
+		return fmt.Errorf("no admission key for host %q, op %q, box %q", want.Host, want.Op, want.Box)
+	}
+	body, err := json.Marshal(want)
+	if err != nil {
+		return err
+	}
+	stored, created, err := putOfflineCreateOnly(ctx, r.s, key, body)
+	if err != nil {
+		return err
+	}
+	if !created && !bytes.Equal(stored, body) {
+		return fmt.Errorf("%s holds another admission", key)
+	}
+	return nil
+}
+
+// files: <DataDir>/<host>/ and <host>.env carry the seal's plaintext digest.
+// The archive was admitted before any item ran (admit). OK: left alone,
+// after parking whatever is at the env path when the seal carries no env
+// file. Otherwise whatever is at the env path is parked, unread, always: an
+// env file is never kept, only published fresh, without replacing anything
+// (ExtractKeepEnv). When the files directory alone is already the
+// archive's files tree, only the env file is extracted (ExtractEnvOnly),
+// so recovering the env file never parks and writes the files again;
+// otherwise the files directory (when it is not an empty directory its
+// owner may use) is parked too and the whole archive is extracted. Every
+// park is parkHeld. An entry that appears at the env path after the park
+// makes the pass wait, and the next one parks it. A park or extraction
+// error a later pass would meet again fails the item (parkFailed). The item
+// is OK only after the data directory has been synced on this pass, with
+// target-before best effort (filesOK).
+func (r *landRun) files(ctx context.Context) {
+	noEnv := r.seal.EnvSHA256 == ""
+	if r.filesMatch() {
+		if noEnv {
+			if err := parkHeld(r.w.notice, r.envPath(), r.beforeDir()); err != nil {
+				r.parkFailed("files", "the env file the target held could not be parked", err)
+				return
+			}
+		}
+		r.filesOK()
 		return
 	}
-	if nonEmptyOrNotDir(r.filesDir()) {
-		if err := parkInto(r.filesDir(), r.beforeDir()); err != nil {
-			r.landWaitErr("files", "the files directory the target held could not be parked", err)
+	a, ins, ok := r.verified(ctx)
+	if !ok {
+		return
+	}
+	cfg := r.cfg()
+	bind := appconfig.Binding{Account: r.rec.Account, App: r.rec.App}
+	envOnly := !noEnv && r.filesTreeMatches(ins.FilesPlain)
+	if !envOnly && nonEmptyOrNotDir(r.filesDir()) {
+		if err := parkHeld(r.w.notice, r.filesDir(), r.beforeDir()); err != nil {
+			r.parkFailed("files", "the files directory the target held could not be parked", err)
 			return
 		}
 	}
-	if lexists(r.envPath()) && !sameSHA(r.seal.EnvSHA256, hexFileSHA256(r.envPath())) {
-		if err := parkInto(r.envPath(), r.beforeDir()); err != nil {
-			r.landWaitErr("files", "the env file the target held could not be parked", err)
-			return
-		}
+	// A seal with no env file gives the extraction no env path: given one,
+	// Extract removes whatever is there when the archive carries none.
+	envPath := r.envPath()
+	park := parkEnvAndTwins
+	if noEnv {
+		envPath, park = "", parkHeld
 	}
-	if err := extractSealed(a, cfg, bind, r.filesDir(), r.envPath()); err != nil {
-		r.landWaitErr("files", "the archive could not be extracted", err)
+	if err := park(r.w.notice, r.envPath(), r.beforeDir()); err != nil {
+		r.parkFailed("files", "the env file the target held could not be parked", err)
 		return
 	}
-	log.Printf("moves: %s: offline move %s: extracted the files and env", r.host, r.m.ID)
+	var err error
+	if envOnly {
+		err = extractSealedEnv(a, cfg, bind, envPath)
+	} else {
+		err = extractSealed(a, cfg, bind, r.filesDir(), envPath)
+	}
+	if errors.Is(err, archive.ErrEnvOccupied) {
+		r.landWaitErr("files", "the env file the target held could not be parked", err)
+		return
+	} else if err != nil {
+		r.parkFailed("files", "the archive could not be extracted", err)
+		return
+	}
+	if envOnly {
+		log.Printf("moves: %s: offline move %s: the files directory is the archive's; extracted the env", r.host, r.m.ID)
+	} else {
+		log.Printf("moves: %s: offline move %s: extracted the files and env", r.host, r.m.ID)
+	}
 	if !r.filesMatch() {
 		r.landFail("files", "after extraction the files are not the seal's")
+		return
+	}
+	r.filesOK()
+}
+
+// filesOK makes the files item OK once the data directory has been synced
+// (syncPark, which syncs target-before too, best effort): whatever an
+// earlier pass parked and then crashed before syncing is out of the
+// host's names on disk before the landing counts it. First it retries,
+// best effort, moving into target-before what an earlier pass parked
+// aside under the files directory's or the env file's name
+// (retryParked), so nothing it parked stays in the data directory while
+// it can be moved.
+func (r *landRun) filesOK() {
+	dd := r.cfg().DataDir
+	for _, name := range []string{r.host, r.host + ".env"} {
+		retryParked(r.w.notice, dd, name, r.beforeDir())
+	}
+	if err := syncPark(r.w.notice, r.beforeDir(), dd); err != nil {
+		r.landWaitErr("files", "a path the target held for the host could not be parked", err)
 		return
 	}
 	r.ok("files")
@@ -868,7 +1497,7 @@ func extractSealed(a *offlineArchive, cfg moveCfg, bind appconfig.Binding, files
 		pw.CloseWithError(err)
 		done <- err
 	}()
-	xerr := archive.Extract(pr, filesDir, envPath)
+	xerr := archive.ExtractKeepEnv(pr, filesDir, envPath)
 	pr.CloseWithError(errors.New("extract stopped reading"))
 	if oerr := <-done; oerr != nil && xerr == nil {
 		xerr = oerr
@@ -876,18 +1505,49 @@ func extractSealed(a *offlineArchive, cfg moveCfg, bind appconfig.Binding, files
 	return xerr
 }
 
-// nonEmptyOrNotDir reports a path Extract would refuse as its files
-// directory: present and not an empty directory.
+// extractSealedEnv is extractSealed for the env file alone
+// (archive.ExtractEnvOnly), when the files directory is already the
+// archive's.
+func extractSealedEnv(a *offlineArchive, cfg moveCfg, bind appconfig.Binding, envPath string) error {
+	pr, pw := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := archive.Open(bytes.NewReader(a.sealed), a.manifest.SealedDataKey, cfg.ConfigKeys, bind, pw)
+		pw.CloseWithError(err)
+		done <- err
+	}()
+	xerr := archive.ExtractEnvOnly(pr, envPath)
+	pr.CloseWithError(errors.New("extract stopped reading"))
+	if oerr := <-done; oerr != nil && xerr == nil {
+		xerr = oerr
+	}
+	return xerr
+}
+
+// nonEmptyOrNotDir reports a path the landing parks before Extract: one
+// Extract would refuse as its files directory (present and not an empty
+// directory), or an empty directory whose mode the published tree would
+// take but whose owner may not read, write and search it
+// (filesRootUsable). The directory is listed through a descriptor opened
+// without following a link and refusing anything but a directory
+// (instancefs.OpenDirBeneath), never by its path: what was swapped in
+// after the Lstat (a FIFO, a link) is never waited on or followed, and is
+// parked as not an empty directory.
 func nonEmptyOrNotDir(p string) bool {
-	st, err := os.Lstat(p)
+	st, err := envLstat(p)
 	if err != nil {
 		return false
 	}
-	if !st.IsDir() {
+	if !st.IsDir() || !filesRootUsable(p) {
 		return true
 	}
-	ents, err := os.ReadDir(p)
-	return err != nil || len(ents) > 0
+	f, err := instancefs.OpenDirBeneath(filepath.Dir(p), filepath.Base(p))
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	return len(names) > 0 || err != nil && err != io.EOF
 }
 
 // hexFileSHA256 is the hex sha256 of a file's bytes, "" when it cannot be
@@ -959,19 +1619,36 @@ func (r *landRun) env() {
 		r.landWait("env", "waits for the files item")
 		return
 	}
-	own, err := os.ReadFile(r.envPath())
-	switch {
-	case errors.Is(err, os.ErrNotExist) && r.seal.EnvSHA256 == "":
-	case errors.Is(err, os.ErrNotExist):
-		r.landFail("env", "the env file is missing")
-		return
-	case err != nil:
-		r.landWaitErr("env", "the env file could not be read", err)
-		return
-	default:
-		if sum := sha256.Sum256(own); !sameSHA(r.seal.EnvSHA256, hex.EncodeToString(sum[:])) {
-			r.landFail("env", "the env file is not the source's")
+	// With no env file at the source, absence is decided by Lstat, and
+	// nothing there is read: an entry that is there waits for the files
+	// item's next pass to park it.
+	var own []byte
+	if r.seal.EnvSHA256 == "" {
+		_, err := envLstat(r.envPath())
+		switch {
+		case absentEntry(err):
+		case err != nil:
+			r.landWaitErr("env", "the env file could not be read", err)
 			return
+		default:
+			r.landWait("env", "the env file is not the source's")
+			return
+		}
+	} else {
+		var err error
+		own, err = instancefs.ReadBeneathLimit(r.cfg().DataDir, r.host+".env", instancekey.EnvReadLimit)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			r.landFail("env", "the env file is missing")
+			return
+		case err != nil:
+			r.landWaitErr("env", "the env file could not be read", err)
+			return
+		default:
+			if sum := sha256.Sum256(own); !sameSHA(r.seal.EnvSHA256, hex.EncodeToString(sum[:])) {
+				r.landFail("env", "the env file is not the source's")
+				return
+			}
 		}
 	}
 	if !r.isOK("config") {
@@ -1010,6 +1687,12 @@ func (r *landRun) envPin(ctx context.Context) {
 	cfg := r.cfg()
 	if !r.isOK("files") || !r.isOK("config") {
 		r.landWait("env-pin", "waits for the files and config items")
+		return
+	}
+	// The launch environment is composed only from an env file the env
+	// item verified: one awaiting a park must not fail the pin.
+	if !r.isOK("env") {
+		r.landWait("env-pin", "the launch environment could not be composed")
 		return
 	}
 	if r.m.Source.EnvDigest != "" && r.m.Source.EnvDigest != r.seal.EnvDigest {

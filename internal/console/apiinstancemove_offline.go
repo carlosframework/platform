@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -257,6 +258,23 @@ type offlineEvidence struct {
 	// say which of them count could not be read (offlineMoveEvidence), so
 	// none was kept and no door may decide from the target's side.
 	targetsUnread bool
+	// admitted is each target box's admission record for the move, as read
+	// (moves.OfflineAdmissionKey), by box. A record that could not be read
+	// is not here, which can only make the open door refuse.
+	admitted map[string][]byte
+}
+
+// targetAdmitted reports whether box's admission record is the one for this
+// move and the seal the record names (moves.OfflineAdmits): the target box
+// recorded that it admitted the archive. The open door wants it as well as
+// the target's report: a report can outlive the pass that would have
+// replaced it, and only the record says the admission was kept.
+func (e offlineEvidence) targetAdmitted(mv *provision.MoveState, host, box string) bool {
+	if mv.Source == nil {
+		return false
+	}
+	raw, ok := e.admitted[box]
+	return ok && moves.OfflineAdmits(raw, moves.OfflineAdmission{V: moves.OfflineAdmissionVersion, Host: host, Op: mv.ID, Box: box, Seal: mv.Source.Evidence})
 }
 
 func (e offlineEvidence) get(role, box string) (offlineReport, bool) {
@@ -296,6 +314,26 @@ func (s *Server) readOfflineEvidence(ctx context.Context, host, id string) (offl
 	for _, key := range keys {
 		if key == sealKey {
 			continue // read below, as the seal and not as a report
+		}
+		if moves.IsOfflineAdmissionKey(host, id, key) {
+			// A target's own admission record, not a report: kept for the
+			// open door by the box its key names.
+			box := strings.TrimSuffix(path.Base(key), ".json")
+			if moves.OfflineAdmissionKey(host, id, box) != key {
+				continue
+			}
+			raw, _, err := s.cfg.Releases.Get(ctx, key)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					log.Printf("console: offline move %s: %s could not be read, so its box is not counted as admitted: %v", host, key, err)
+				}
+				continue
+			}
+			if ev.admitted == nil {
+				ev.admitted = map[string][]byte{}
+			}
+			ev.admitted[box] = raw
+			continue
 		}
 		raw, _, err := s.cfg.Releases.Get(ctx, key)
 		if errors.Is(err, os.ErrNotExist) {
@@ -363,7 +401,7 @@ func (s *Server) offlineMoveEvidence(ctx context.Context, host string, mv *provi
 // eligible, and every report of any other role. read false says the fleet
 // could not be read: no target report is kept, and targetsUnread is set.
 func offlineEligibleTargets(ev offlineEvidence, eligible []edgesFilePlacementView, read bool) offlineEvidence {
-	out := offlineEvidence{seal: ev.seal, targetsUnread: !read}
+	out := offlineEvidence{seal: ev.seal, targetsUnread: !read, admitted: ev.admitted}
 	for _, r := range ev.reports {
 		if r.Role == moves.OfflineRoleTarget && !slices.ContainsFunc(eligible, func(b edgesFilePlacementView) bool { return b.Box == r.Box }) {
 			continue
@@ -1294,7 +1332,12 @@ func processRefusal(box, host string) *offlineRefusal {
 }
 
 // offlineOpenCheck is the re-check of the stop: the target's landing report
-// has every landing item OK, the seal is still the one the record names, the
+// has every landing item OK, the target's admission record is there for
+// this move and its seal (offlineEvidence.targetAdmitted; a target agent
+// that writes no record leaves open waiting until it is upgraded) and the
+// report names that admission as the one its items were checked under
+// (OfflineReport.Admission), the seal
+// is still the one the record names, the
 // sealer's living report is from this pass and holds the tombstone for this
 // move, and every source box is still held, fenced and quiesced.
 func (s *Server) offlineOpenCheck(ev offlineEvidence, mv *provision.MoveState, host, from string, now time.Time) *offlineRefusal {
@@ -1306,6 +1349,12 @@ func (s *Server) offlineOpenCheck(ev offlineEvidence, mv *provision.MoveState, h
 		return offlineStateRefusal(mv.State, host)
 	}
 	if items, _ := offlineLandingItems(tgt[0].OfflineReport); !items {
+		return offlineStateRefusal(mv.State, host)
+	}
+	if !ev.targetAdmitted(mv, host, tgt[0].Box) || tgt[0].Admission != mv.Source.Evidence {
+		// The report must name the admission its items were checked
+		// under: a report from before the record, or one a pass left
+		// standing when it crashed after writing the record, does not.
 		return offlineStateRefusal(mv.State, host)
 	}
 	if !offlineSealHolds(ev, mv, host) {

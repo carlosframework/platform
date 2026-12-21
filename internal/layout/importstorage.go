@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -56,7 +57,12 @@ func ImportPathsClear(dataDir, host string) (bool, error) {
 				held = true
 				return fs.SkipAll
 			}
-			if !strings.HasPrefix(name, ".") || name == RawInstancesDir || name == ".offline-moves" {
+			// An offline move's own entries (pubclass.IsMoveArtifact) are
+			// never descended into: what is inside one is a copy of the
+			// host it parked or staged for, never another host's storage,
+			// and an unreadable one must not fail every other host's
+			// check. The move's host keeps .offline-moves/<host>/.
+			if !strings.HasPrefix(name, ".") || name == RawInstancesDir || name == ".offline-moves" || pubclass.IsMoveArtifact(name) {
 				if entry.IsDir() {
 					return fs.SkipDir
 				}

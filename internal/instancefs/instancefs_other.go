@@ -75,6 +75,16 @@ func RenameBetweenNoReplace(srcDir, srcName, dstDir, dstName string) error {
 	return RenameBetween(srcDir, srcName, dstDir, dstName)
 }
 
+func RenameAtNoReplace(srcDir *os.File, srcName string, dstDir *os.File, dstName string) error {
+	if err := bareName(srcName); err != nil {
+		return err
+	}
+	if err := bareName(dstName); err != nil {
+		return err
+	}
+	return errors.ErrUnsupported
+}
+
 func RemoveBeneath(dir, name string) error {
 	if err := bareName(name); err != nil {
 		return err

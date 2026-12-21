@@ -3,8 +3,10 @@ package moves
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
@@ -210,6 +212,13 @@ type OfflineReport struct {
 	TimersDigest string `json:"timers_digest,omitempty"`
 	Replication  string `json:"replication,omitempty"`
 	NextDue      int64  `json:"next_due,omitempty"`
+	// Admission is a target report's: the seal evidence of the admission
+	// record (OfflineAdmission.Seal) its landing items were checked under,
+	// set only by a pass that ran them after admitting the move from that
+	// record. The open door wants it to be the record's, so a report from
+	// before the record (or from a binary that wrote none) never opens the
+	// move by itself.
+	Admission string `json:"admission,omitempty"`
 
 	TombstoneOwner string    `json:"tombstone_owner,omitempty"`
 	TombstoneUntil time.Time `json:"tombstone_until,omitzero"`
@@ -349,6 +358,53 @@ func OfflineReportPrefix(host, op string) string {
 		return ""
 	}
 	return "control/offline-moves/" + host + "/" + op + "/"
+}
+
+// OfflineAdmissionKey is where a target box records, once and create-only,
+// that it admitted the move's archive (the archive the seal names verified,
+// with no entry its owner could not read once landed):
+// control/offline-moves/<host>/<op>/admitted/<box>.json. The seal pins the
+// archive, so the record never changes; it lets the box admit the move on
+// a later pass, after an agent restart included, without the archive. It
+// is not a report: "admitted" is no role, so a reader of one role's
+// reports never lists it, and the console, reading every key of the move,
+// keeps it apart (IsOfflineAdmissionKey) for the open door, which wants it
+// beside the target's report. "" for a bad host, op or box.
+func OfflineAdmissionKey(host, op, box string) string {
+	if !provision.ValidHostShape(host) || !offlineSegment(op) || !offlineSegment(box) {
+		return ""
+	}
+	return "control/offline-moves/" + host + "/" + op + "/admitted/" + box + ".json"
+}
+
+// OfflineAdmission is a target box's admission record, at
+// OfflineAdmissionKey: the box admitted the archive of the seal whose
+// evidence is Seal (the move record's MoveSource.Evidence, the sha256 of
+// the seal's exact bytes, which pins the seal and, through its files
+// digests, the archive).
+type OfflineAdmission struct {
+	V    int    `json:"v"`
+	Host string `json:"host"`
+	Op   string `json:"op"`
+	Box  string `json:"box"`
+	Seal string `json:"seal"`
+}
+
+// OfflineAdmissionVersion is the version an OfflineAdmission carries.
+const OfflineAdmissionVersion = 1
+
+// OfflineAdmits reports whether raw is box's admission record for the
+// move: every field must be want's, and the seal evidence not empty.
+func OfflineAdmits(raw []byte, want OfflineAdmission) bool {
+	var got OfflineAdmission
+	return want.Seal != "" && json.Unmarshal(raw, &got) == nil && got == want
+}
+
+// IsOfflineAdmissionKey reports whether key, listed under
+// OfflineReportPrefix(host, op), is one of the move's admission records.
+func IsOfflineAdmissionKey(host, op, key string) bool {
+	prefix := OfflineReportPrefix(host, op)
+	return prefix != "" && strings.HasPrefix(key, prefix+"admitted/")
 }
 
 // OfflineSealKey is where the sealer writes the seal, once and create-only:

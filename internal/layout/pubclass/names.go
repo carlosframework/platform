@@ -138,3 +138,86 @@ func FixedShapeHost(name string) (string, bool) {
 	}
 	return "", false
 }
+
+// MoveParkPrefix and MoveStagePrefix begin the names an offline move gives
+// what it keeps directly under the data directory: an entry it parked aside
+// within the data directory (.mvpark-, internal/host parkHeld) and a files
+// directory or env file it is extracting (.mvstage-, archive's
+// FilesStagingPrefix and EnvStagingPrefix). Neither carries a host's name,
+// only a hash, and what is inside one is a copy of a host's files, never
+// another host's storage: the layout's walks (ImportPathsClear,
+// HostsFromBoxListing) never descend into one or read its children as
+// hosts (IsMoveArtifact). UnattributedEntries still lists them, for an
+// operator to see a move's leftovers.
+const (
+	MoveParkPrefix  = ".mvpark-"
+	MoveStagePrefix = ".mvstage-"
+)
+
+// IsMoveArtifact reports whether name, an entry directly under the data
+// directory, is exactly one of the names an offline move gives what it
+// keeps there, and nothing else that merely shares a prefix:
+//
+//   - .mvpark-<16 lowercase hex>-<suffix>, the suffix a park number
+//     (MoveParkSuffix);
+//   - .mvstage-<16 lowercase hex>-env-<digits> or -files-<digits>, one to
+//     ten ASCII digits (what os.CreateTemp and os.MkdirTemp add).
+//
+// A look-alike (another hash length, upper-case hex, another kind, an
+// extra suffix) is not one, and the layout's walks treat it as any other
+// hidden entry.
+func IsMoveArtifact(name string) bool {
+	if rest, ok := strings.CutPrefix(name, MoveParkPrefix); ok {
+		suffix, ok := cutMoveHash(rest)
+		return ok && MoveParkSuffix(suffix)
+	}
+	if rest, ok := strings.CutPrefix(name, MoveStagePrefix); ok {
+		rest, ok := cutMoveHash(rest)
+		if !ok {
+			return false
+		}
+		for _, kind := range []string{"env-", "files-"} {
+			if digits, ok := strings.CutPrefix(rest, kind); ok {
+				return len(digits) >= 1 && len(digits) <= 10 && allIn(digits, "0123456789")
+			}
+		}
+	}
+	return false
+}
+
+// MoveParkSuffix reports whether s is a suffix the park gives a parked
+// name: a number from 1 to 64 (no leading zero), or, once those are
+// taken, a crypto/rand Text: 26 characters of the upper-case base32
+// alphabet.
+func MoveParkSuffix(s string) bool {
+	switch {
+	case len(s) == 26:
+		return allIn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+	case len(s) >= 1 && len(s) <= 2 && s[0] != '0' && allIn(s, "0123456789"):
+		n, err := strconv.Atoi(s)
+		return err == nil && n >= 1 && n <= MoveParkNumbered
+	}
+	return false
+}
+
+// MoveParkNumbered is how many numbered parked names the park tries for one
+// name before it takes random ones.
+const MoveParkNumbered = 64
+
+// cutMoveHash cuts the 16 lower-case hex digits and the "-" after them
+// from the front of s.
+func cutMoveHash(s string) (string, bool) {
+	if len(s) < 17 || s[16] != '-' || !allIn(s[:16], "0123456789abcdef") {
+		return "", false
+	}
+	return s[17:], true
+}
+
+func allIn(s, set string) bool {
+	for _, c := range s {
+		if !strings.ContainsRune(set, c) {
+			return false
+		}
+	}
+	return true
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,41 @@ type offlineE2E struct {
 	tap func(method, path string, body []byte)
 	// token is the operator's CLI token.
 	token, url string
+}
+
+// landedAs plays a current target agent's landing: its admission record
+// for the move and the seal whose evidence is evidence (written
+// create-only, as the agent writes it), then its landed report with every
+// landing item OK, naming that admission as the one its items were
+// checked under. The open door wants both.
+func (e *offlineE2E) landedAs(t *testing.T, id, box, evidence string) {
+	t.Helper()
+	body, err := json.Marshal(moves.OfflineAdmission{V: moves.OfflineAdmissionVersion, Host: e.host, Op: id, Box: box, Seal: evidence})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create-only, as the agent writes it: a record already there must be
+	// this very admission, or the agent withholds its report.
+	key := moves.OfflineAdmissionKey(e.host, id, box)
+	if _, err := e.rel.Put(context.Background(), key, body, ""); err != nil {
+		if !errors.Is(err, release.ErrCASConflict) {
+			t.Fatal(err)
+		}
+		stored, _, err := e.rel.Get(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(stored, body) {
+			t.Fatalf("%s holds another admission; a current agent would withhold its landed report", key)
+		}
+	}
+	e.put(id, box, moves.OfflineRoleTarget, moves.OfflinePhaseLanded, func(r *moves.OfflineReport) {
+		r.Items = map[string]moves.Check{}
+		for _, it := range moves.OfflineOwned(moves.OfflineOwnerLanding) {
+			r.Items[it.ID] = moves.Check{OK: true, Reason: "ok"}
+		}
+		r.Admission = evidence
+	})
 }
 
 func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
@@ -434,10 +470,6 @@ func TestMoveOfflineFlipStepsOverAPoolBox(t *testing.T) {
 	for _, it := range moves.OfflineSourced() {
 		sealed[it.ID] = moves.Check{OK: true, Reason: "ok"}
 	}
-	landed := map[string]moves.Check{}
-	for _, it := range moves.OfflineOwned(moves.OfflineOwnerLanding) {
-		landed[it.ID] = moves.Check{OK: true, Reason: "ok"}
-	}
 	move(provision.OfflineStart(id, "ie", "uk", "paul@keymail.dev", time.Now()))
 	move(provision.OfflineSeal(id, "ie-box", []string{"ie-box"}))
 	seal, err := json.Marshal(moves.OfflineReport{V: moves.OfflineReportVersion, Op: id, Host: host, Box: "ie-box", Role: moves.OfflineRoleSealer,
@@ -448,12 +480,13 @@ func TestMoveOfflineFlipStepsOverAPoolBox(t *testing.T) {
 	if _, err := rel.Put(ctx, moves.OfflineSealKey(host, id), seal, ""); err != nil {
 		t.Fatal(err)
 	}
-	move(provision.OfflineSealedBy(id, "ie-box", provision.MoveSource{FinalTXID: 7, Evidence: moves.OfflineSealEvidence(host, id, seal)}))
+	evidence := moves.OfflineSealEvidence(host, id, seal)
+	move(provision.OfflineSealedBy(id, "ie-box", provision.MoveSource{FinalTXID: 7, Evidence: evidence}))
 	e.put(id, "ie-box", moves.OfflineRoleSource, moves.OfflinePhaseStopped, nil)
 	e.put(id, "ie-box", moves.OfflineRoleSealer, moves.OfflinePhaseSealed, func(r *moves.OfflineReport) {
 		r.Items, r.TombstoneOwner, r.TombstoneUntil = sealed, moves.TombstoneOwner(id), time.Now().Add(moves.TombstoneTTL)
 	})
-	e.put(id, "uk-box", moves.OfflineRoleTarget, moves.OfflinePhaseLanded, func(r *moves.OfflineReport) { r.Items = landed })
+	e.landedAs(t, id, "uk-box", evidence)
 	e.put(id, "uk-a-pool", moves.OfflineRoleTarget, moves.OfflinePhaseFailed, func(r *moves.OfflineReport) {
 		r.Held, r.Fenced, r.Quiesced = false, false, false
 		r.Items = map[string]moves.Check{}
@@ -612,7 +645,10 @@ func (b *offlineBoxScript) work() {
 			})
 			return
 		}
-		b.e.put(id, "uk-box", moves.OfflineRoleTarget, moves.OfflinePhaseLanded, func(r *moves.OfflineReport) { r.Items = landed })
+		if mv.Source == nil || mv.Source.Evidence == "" {
+			t.Fatal("fixture: landing with no seal evidence on the record")
+		}
+		b.e.landedAs(t, id, "uk-box", mv.Source.Evidence)
 		if _, err := provision.SetRecordMove(ctx, b.e.rel, release.OpsAccount, "shop", host, provision.OfflineLandedBy(id, "uk")); err != nil {
 			t.Fatal(err)
 		}

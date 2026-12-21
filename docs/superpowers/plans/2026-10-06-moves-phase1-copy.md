@@ -850,3 +850,21 @@ unchanged on 2026-12-18 with the other strings in §9 of
 | id | file | text | status |
 |---|---|---|---|
 | MV-N530 | internal/console/regionsecrets.go | region <r> has its own secrets key, and an instance cannot be moved into or out of such a region yet. create the instance there instead | approved |
+
+## Offline move: entries the target could not read back (K6)
+
+An archive entry whose archived mode its owner could not read once it lands
+(a file or folder without the owner's read bit, or anything inside a folder
+without the owner's search bit). The target's agent owns every entry it
+extracts, so a mode the source read through a group or other bit would land
+unreadable and the landing could never check it. The sealer refuses it
+(MV-O213, the `files` item's reason, which `carlos move offline status` shows
+as MV-O55's `<detail>`); `<path>` is the entry's path inside the files
+directory, or `<host>.env`. MV-N531 is the archive's own error text, which
+reaches the box's log only. The landing refuses a seal from an older source
+with the approved MV-O117. Paul approved MV-O213 and MV-N531 as written (copy review, 2026-12-21).
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O213 | internal/host/movesoffline_seal.go | <host> keeps a file or folder its owner could not read after the move: <path>. Give its owner read access (and search access, for a folder) and seal again, or abort the move. | approved |
+| MV-N531 | internal/moves/archive/inspect.go | archive: an entry its owner cannot read does not move: <path> has mode <mode> | approved |

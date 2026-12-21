@@ -1227,6 +1227,80 @@ func TestOfflineMoveE2E(t *testing.T) {
 	// was offline is refused by stage and start, from the target box's own
 	// status report.
 	t.Run("stage and start refuse a stale live link on the target", offlineRefusesAStaleLiveLink)
+	// K6 round 10: the open door wants the target's admission record, not
+	// only an all-OK report that a blocked pass left standing.
+	t.Run("open waits for the target's admission record", offlineOpenWaitsForTheAdmissionRecord)
+}
+
+// A move landed before admission records, with the archive gone, whose
+// target cannot write its admission record (a store refusing that one
+// key) while the channel moves to another build: the target's pass stops
+// before anything, so its all-OK landed report stands, and the open door
+// refuses, from the status view and from a post, with the step's own
+// wording, because the record is not there. Once the record can be written,
+// a pass that writes it and crashes before its report still leaves open
+// refused (the old report names no admission); the next pass reports the
+// release item, and once the channel is back the move is ready to open,
+// with no step from anyone.
+func offlineOpenWaitsForTheAdmissionRecord(t *testing.T) {
+	w := newE2EWorld(t, landOpts{})
+	w.begin()
+	w.seal()
+	w.flipAndLand()
+	ctx := context.Background()
+	admitted := moves.OfflineAdmissionKey(offHost, w.id, w.uk.name)
+	if err := w.rs.Delete(ctx, admitted); err != nil {
+		t.Fatal(err)
+	}
+	for key := range w.s3.current(t, sealUK, moves.OfflineArchivePrefix(offHost, w.id)) {
+		w.s3.f.BareDelete(sealUK, key)
+	}
+	w.uk.w.landAdmitted.Delete(offHost)
+	// The report as a pre-record agent wrote it: no admission named.
+	old := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name)
+	old.Admission = ""
+	if err := moves.PutReplace(ctx, w.rs, moves.OfflineReportKey(offHost, w.id, moves.OfflineRoleTarget, w.uk.name), mustJSON(t, old)); err != nil {
+		t.Fatal(err)
+	}
+	fs := w.faultStore()
+	fs.putFails = func(key string) bool { return key == admitted }
+	w.promote("v2")
+	w.tickAll()
+	if r := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name); r.Phase != moves.OfflinePhaseLanded || !r.Items["release"].OK || !r.Items["files"].OK {
+		t.Fatalf("fixture: the target's report is not the all-OK one left standing: %s %+v", r.Phase, r.Items)
+	}
+	waiting := "this move is " + provision.OfflineLanded + ". run carlos move offline status --host " + offHost + " to see what it waits for"
+	if v := w.status(); v.Next == "open" || v.Waiting != waiting {
+		t.Fatalf("status: next %q, waiting %q", v.Next, v.Waiting)
+	}
+	w.requireRefused("open", waiting)
+	fs.putFails = nil
+	// Astra round 10: the pass that can write the record writes it before
+	// any item runs, sees the channel moved, and crashes before its report
+	// replaces the old all-OK one. The record is there beside that report,
+	// which names no admission, so open is still refused.
+	crashed := w.crashAt("offline-release")
+	w.tickAll()
+	if *crashed != 1 {
+		t.Fatal("fixture: the pass did not crash at offline-release")
+	}
+	if _, _, err := w.rs.Get(ctx, admitted); err != nil {
+		t.Fatalf("no admission record after the crashed pass: %v", err)
+	}
+	if r := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name); !r.Items["release"].OK || r.Admission != "" {
+		t.Fatalf("fixture: not the old all-OK report: release %+v, admission %q", r.Items["release"], r.Admission)
+	}
+	if v := w.status(); v.Next == "open" || v.Waiting != waiting {
+		t.Fatalf("after the crash: status next %q, waiting %q", v.Next, v.Waiting)
+	}
+	w.requireRefused("open", waiting)
+	w.tickAll()
+	if r := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name); r.Items["release"].OK {
+		t.Fatalf("the release item is OK on another build: %+v", r.Items["release"])
+	}
+	w.requireRefused("open", waiting)
+	w.promote(sealVersion)
+	w.until("the landing", nextIs("open"))
 }
 
 // requireRefused posts verb and wants a 409 with msg, no write to the
@@ -1685,7 +1759,9 @@ func offlineMoveRollback(t *testing.T) {
 	}
 	w.requireTombstoneLifted()
 
-	// The target: no row; what it extracted is parked, not deleted.
+	// The target: no row, and nothing in place. The archive was refused at
+	// admission, before any item ran, so the target rendered and extracted
+	// nothing and parked nothing.
 	if rt := w.uk.row(offHost); rt != nil {
 		t.Fatalf("uk-box has a row after the abort: %+v", rt)
 	}
@@ -1694,8 +1770,8 @@ func offlineMoveRollback(t *testing.T) {
 			t.Errorf("uk-box keeps %s in place after the abort", name)
 		}
 	}
-	if parked := w.parkedTarget(); !parked[offHost+".config.env"] {
-		t.Errorf("uk-box parked %v, want what it rendered", parked)
+	if parked := w.parkedTarget(); len(parked) != 0 {
+		t.Errorf("uk-box parked %v, want nothing: it rendered nothing", parked)
 	}
 	if w.uk.lists(offHost) {
 		t.Fatal("uk-box lists the host after the abort")

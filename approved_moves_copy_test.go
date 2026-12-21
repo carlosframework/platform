@@ -93,6 +93,7 @@ var movesCopyIDs = []string{
 	"MV-N501", "MV-N502",
 	"MV-N510", "MV-N511", "MV-N512", "MV-N513",
 	"MV-N530", // Per-region secrets keys (#202 R2).
+	"MV-N531", // K6: the archive's owner-unreadable entry (pending).
 	// The offline operator move (plans/2026-10-20-offline-operator-move.md).
 	"MV-O1", "MV-O2", "MV-O3", "MV-O4", "MV-O5", "MV-O6", "MV-O7", "MV-O8", "MV-O9", "MV-O10",
 	"MV-O20", "MV-O21", "MV-O22", "MV-O23", "MV-O24", "MV-O25", "MV-O26", "MV-O27", "MV-O28", "MV-O29", "MV-O30", "MV-O31",
@@ -116,6 +117,7 @@ var movesCopyIDs = []string{
 	// abort from staging.
 	"MV-O200", "MV-O202", "MV-O203", "MV-O204",
 	"MV-O205", "MV-O206", "MV-O207", "MV-O208", "MV-O209", "MV-O210", "MV-O211", "MV-O212",
+	"MV-O213", // K6: the sealer's owner-unreadable refusal (pending).
 	// carlos move offline run (plans/2026-11-15-offline-move-run.md, Task 5;
 	// deck docs/drafts/offline-move-run/copy-review/strings.json).
 	"OR01", "OR02", "OR03", "OR04", "OR05", "OR06", "OR07",
@@ -1348,6 +1350,7 @@ var movesScanFiles = []string{
 	"internal/moves/abort.go",
 	"internal/moves/archive/archive.go",
 	"internal/moves/archive/extract.go",
+	"internal/moves/archive/inspect.go",
 	"internal/moves/archive/limits.go",
 	"internal/moves/archive/open_other.go",
 	"internal/moves/archive/open_unix.go",
@@ -1469,7 +1472,7 @@ var movesLocalSinks = map[string]map[string]int{
 	"internal/host/movesreport.go": {"fail": 0},
 	// The landing's item reasons (offline move Task 5): every reason goes
 	// through one of these, never an error's text (MV-O110 on).
-	"internal/host/movesoffline_land.go":  {"landWait": 1, "landWaitErr": 1, "landFail": 1, "landFailErr": 1, "landFailAll": 0, "landWaitAll": 0},
+	"internal/host/movesoffline_land.go":  {"landWait": 1, "landWaitErr": 1, "landFail": 1, "landFailErr": 1, "landFailAll": 0, "landWaitAll": 0, "parkFailed": 1},
 	"internal/console/apiinstancemove.go": {"moveTransitionSaying": 8},
 	// Every operator sentence of `carlos move` goes through moveSay, L13's
 	// say (named so because the scan resolves helpers by name, and

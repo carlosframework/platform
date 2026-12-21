@@ -300,3 +300,46 @@ func TestRemoveAllBeneathRefusesPathsAndSymlinkedParents(t *testing.T) {
 		t.Errorf("removed through a symlinked parent: %v", err)
 	}
 }
+
+// RenameAtNoReplace moves an entry between two held directories, a link as
+// a link, and refuses a taken destination with EEXIST, leaving both entries
+// as they were; a name that is not bare is ErrEscapes.
+func TestRenameAtNoReplace(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	sf, err := OpenDirBeneath(src, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sf.Close()
+	df, err := OpenDirBeneath(dst, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer df.Close()
+	if err := os.Symlink("gone", filepath.Join(src, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameAtNoReplace(sf, "a", df, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(filepath.Join(dst, "a")); err != nil || got != "gone" {
+		t.Fatalf("moved entry: %q %v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "b"), []byte("src"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "b"), []byte("dst"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameAtNoReplace(sf, "b", df, "b"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("a taken destination: %v", err)
+	}
+	for dir, want := range map[string]string{src: "src", dst: "dst"} {
+		if b, err := os.ReadFile(filepath.Join(dir, "b")); err != nil || string(b) != want {
+			t.Fatalf("%s/b: %q %v", dir, b, err)
+		}
+	}
+	if err := RenameAtNoReplace(sf, "b", df, "x/b"); !errors.Is(err, ErrEscapes) {
+		t.Fatalf("a name with a slash: %v", err)
+	}
+}

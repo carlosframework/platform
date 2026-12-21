@@ -159,6 +159,24 @@ func RenameBetweenNoReplace(srcDir, srcName, dstDir, dstName string) error {
 	return nil
 }
 
+// RenameAtNoReplace is RenameBetweenNoReplace between two directories the
+// caller already holds open (OpenDirBeneath): nothing is resolved by path,
+// so the entry moves between exactly those directories, and a caller can
+// sync the same descriptors afterwards. EEXIST comes back when dstName is
+// taken.
+func RenameAtNoReplace(srcDir *os.File, srcName string, dstDir *os.File, dstName string) error {
+	if err := bareName(srcName); err != nil {
+		return err
+	}
+	if err := bareName(dstName); err != nil {
+		return err
+	}
+	if err := unix.Renameat2(int(srcDir.Fd()), srcName, int(dstDir.Fd()), dstName, unix.RENAME_NOREPLACE); err != nil {
+		return &os.LinkError{Op: "renameat2", Old: filepath.Join(srcDir.Name(), srcName), New: filepath.Join(dstDir.Name(), dstName), Err: err}
+	}
+	return nil
+}
+
 // RemoveAllBeneath removes name, directly under dir, and everything below
 // it. No symlink is followed at any depth: dir itself is opened without
 // following one (ErrSymlink), every entry is examined with fstatat

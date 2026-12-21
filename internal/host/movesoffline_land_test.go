@@ -8,14 +8,18 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -30,6 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/leasetest"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/moves/archive"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -77,11 +82,12 @@ func (s *landS3) current(t *testing.T, bucket, prefix string) map[string][]byte 
 
 // landOpts shapes the source: configKey sets the instance key in the app's
 // configuration (and none in <host>.env), noFiles gives the host no files
-// directory, nested makes it a nested row with the launch descriptors a real
-// nested host keeps.
+// directory, noEnv no <host>.env (so it wants a configKey), nested makes it
+// a nested row with the launch descriptors a real nested host keeps.
 type landOpts struct {
 	configKey string
 	noFiles   bool
+	noEnv     bool
 	nested    bool
 	// judged arms every box with a lifetime judge, as a claims-off agent
 	// arms newBoxJudge's (the end-to-end test's claims-off variant).
@@ -174,6 +180,11 @@ func newLandWorldWith(t *testing.T, opts landOpts) *landWorld {
 	}
 	if opts.noFiles {
 		if err := os.RemoveAll(lw.srcFiles); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if opts.noEnv {
+		if err := os.Remove(lw.srcEnv); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -295,6 +306,9 @@ func (lw *landWorld) requireLanded() {
 	if len(r.Items) != len(moves.OfflineOwned(moves.OfflineOwnerLanding)) {
 		t.Fatalf("report carries %d items, want every landing item", len(r.Items))
 	}
+	if r.Admission != lw.src.Evidence {
+		t.Fatalf("the landed report names admission %q, want the seal's evidence %q", r.Admission, lw.src.Evidence)
+	}
 	if !reflect.DeepEqual(r.Staged, lw.seal.Staged) {
 		t.Fatalf("the report's verified listing %v, the seal's %v", keysOf(r.Staged), keysOf(lw.seal.Staged))
 	}
@@ -376,7 +390,7 @@ func tree(t *testing.T, dir string) map[string]string {
 
 // requireSourceBytes: the target's files directory, env file and config
 // file are the source's byte for byte. A source with no files directory
-// lands an empty one.
+// lands an empty one, and one with no env file lands none.
 func (lw *landWorld) requireSourceBytes() {
 	t := lw.t
 	t.Helper()
@@ -389,6 +403,12 @@ func (lw *landWorld) requireSourceBytes() {
 		t.Fatalf("files differ:\nsource %v\ntarget %v", src, dst)
 	}
 	for src, name := range map[string]string{lw.srcEnv: offHost + ".env", lw.srcConfig: offHost + ".config.env"} {
+		if src == lw.srcEnv && lw.opts.noEnv {
+			if fi, err := os.Lstat(filepath.Join(lw.uk.dd, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a source with no env file landed one: %v %v", fi, err)
+			}
+			continue
+		}
 		a, err := os.ReadFile(src)
 		if err != nil {
 			t.Fatal(err)
@@ -568,17 +588,22 @@ func TestOfflineLandMendsWhatIsMissing(t *testing.T) {
 		damage func(lw *landWorld)
 		parked []string // names that must appear in target-before
 	}{
-		{"files directory removed", func(lw *landWorld) { os.RemoveAll(filepath.Join(lw.uk.dd, offHost)) }, nil},
+		// Re-extracting parks whatever is at the env path, the sealed env
+		// file included, and publishes it fresh: no inode is kept.
+		{"files directory removed", func(lw *landWorld) { os.RemoveAll(filepath.Join(lw.uk.dd, offHost)) }, []string{offHost + ".env"}},
 		{"a file changed", func(lw *landWorld) {
 			writeFile(lw.t, filepath.Join(lw.uk.dd, offHost, "instance.key"), "tampered\n")
 		}, []string{offHost + "/instance.key"}},
 		{"a file added", func(lw *landWorld) {
 			writeFile(lw.t, filepath.Join(lw.uk.dd, offHost, "stray"), "x")
 		}, []string{offHost + "/stray"}},
-		{"env removed", func(lw *landWorld) { os.Remove(filepath.Join(lw.uk.dd, offHost+".env")) }, []string{offHost + "/instance.key"}},
+		// The files directory is still the archive's, so only the env file
+		// is landed again: nothing to park when it is gone, the env file
+		// alone when it changed.
+		{"env removed", func(lw *landWorld) { os.Remove(filepath.Join(lw.uk.dd, offHost+".env")) }, nil},
 		{"env changed: a new instance key", func(lw *landWorld) {
 			writeFile(lw.t, filepath.Join(lw.uk.dd, offHost+".env"), "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
-		}, []string{offHost + ".env", offHost + "/instance.key"}},
+		}, []string{offHost + ".env"}},
 		{"config removed", func(lw *landWorld) { os.Remove(filepath.Join(lw.uk.dd, offHost+".config.env")) }, nil},
 		{"config changed", func(lw *landWorld) {
 			writeFile(lw.t, filepath.Join(lw.uk.dd, offHost+".config.env"), "STORE_BUCKET=elsewhere\n")
@@ -936,6 +961,70 @@ func TestOfflineLandTargetRevert(t *testing.T) {
 	}
 }
 
+// The revert also parks, best effort, what an interrupted extraction left
+// in the data directory under the exact staging names (an env staging
+// file, a files staging directory), and leaves any other name alone.
+func TestOfflineLandTargetRevertParksStagingLeftovers(t *testing.T) {
+	lw := newLandWorld(t)
+	lw.flipAndLand(1)
+	lw.requireLanded()
+	dd := lw.uk.dd
+	envStage := archive.EnvStagingPrefix(filepath.Join(dd, offHost+".env"))
+	filesStage := archive.FilesStagingPrefix(filepath.Join(dd, offHost))
+	taken := []string{envStage + "7", filesStage + "9"}
+	left := []string{envStage + "12345678901", filesStage + "x", "." + offHost + ".extract"}
+	writeFile(t, filepath.Join(dd, taken[0]), "CARLOS_INSTANCE_KEY=k\n")
+	writeFile(t, filepath.Join(dd, taken[1], "a.txt"), "a")
+	for _, name := range left {
+		writeFile(t, filepath.Join(dd, name), "other")
+	}
+	lw.wd.abort()
+	lw.uk.tick()
+	if r := lw.report(); r.Phase != moves.OfflinePhaseReverted {
+		t.Fatalf("report %+v", r)
+	}
+	parkDir := moves.OfflineParkDir(dd, offHost, offID, moves.OfflineRoleTarget)
+	for _, name := range taken {
+		if lexists(filepath.Join(dd, name)) || !lexists(filepath.Join(parkDir, name)) {
+			t.Fatalf("%s was not parked", name)
+		}
+	}
+	for _, name := range left {
+		if !lexists(filepath.Join(dd, name)) {
+			t.Fatalf("%s was moved", name)
+		}
+	}
+}
+
+// The revert never replaces what its park directory already holds: an
+// entry there under the name of one it parks (an earlier park, or one
+// planted) stays, and the new one takes the next copy name.
+func TestOfflineLandTargetRevertNeverReplacesAParkedEntry(t *testing.T) {
+	lw := newLandWorld(t)
+	lw.flipAndLand(1)
+	lw.requireLanded()
+	dd := lw.uk.dd
+	stage := archive.EnvStagingPrefix(filepath.Join(dd, offHost+".env")) + "7"
+	writeFile(t, filepath.Join(dd, stage), "staged\n")
+	parkDir := moves.OfflineParkDir(dd, offHost, offID, moves.OfflineRoleTarget)
+	for _, name := range []string{offHost + ".env", stage} {
+		writeFile(t, filepath.Join(parkDir, name), "earlier\n")
+	}
+	lw.wd.abort()
+	lw.uk.tick()
+	if r := lw.report(); r.Phase != moves.OfflinePhaseReverted {
+		t.Fatalf("report %+v", r)
+	}
+	for _, name := range []string{offHost + ".env", stage} {
+		if b, err := os.ReadFile(filepath.Join(parkDir, name)); err != nil || string(b) != "earlier\n" {
+			t.Fatalf("%s was replaced: %q %v", name, b, err)
+		}
+		if !lexists(filepath.Join(parkDir, name+parkCopySep+"1")) {
+			t.Fatalf("%s was not parked beside it", name)
+		}
+	}
+}
+
 // An abort after the flip on a target that never landed: the held row
 // reconcile minted is deleted, nothing is parked, and a target that never
 // had a row does nothing at all.
@@ -1139,6 +1228,1032 @@ func TestOfflineLandAHostWithNoFilesDirectory(t *testing.T) {
 	lw.requireLanded()
 	if got := tree(t, lw.uk.dd); !reflect.DeepEqual(got, disk) {
 		t.Fatal("a later pass changed the disk")
+	}
+}
+
+// --- an env file the target held that the box cannot read -----------------------
+
+// newNoEnvLandWorld is a sealed source with no <host>.env (its instance key
+// is in the app's configuration), so the seal names no env digest.
+func newNoEnvLandWorld(t *testing.T) *landWorld {
+	t.Helper()
+	lw := newLandWorldWith(t, landOpts{noEnv: true, configKey: landKeyValue})
+	if lw.seal.EnvSHA256 != "" {
+		t.Fatalf("fixture: the seal names an env digest %q", lw.seal.EnvSHA256)
+	}
+	return lw
+}
+
+// The target held an env file it cannot read (a dangling link, and a file
+// with no read permission) and the source has none. The file is moved to
+// target-before as it is, and the landing reaches landed without one. An
+// entry already in target-before under that name keeps its name and its
+// bytes. Before the file is moved from its parked name in the data
+// directory into target-before, target-before and each directory up to the
+// data directory has been synced.
+func TestOfflineLandParksAnEnvFileItCannotRead(t *testing.T) {
+	name := offHost + ".env"
+	for _, kind := range []struct {
+		name string
+		make func(t *testing.T, p string)
+	}{
+		{"a dangling link", func(t *testing.T, p string) {
+			if err := os.Symlink("gone", p); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a file with no read permission", func(t *testing.T, p string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root reads every file")
+			}
+			writeFile(t, p, "CARLOS_INSTANCE_KEY=old\n")
+			if err := os.Chmod(p, 0); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		for _, c := range []struct {
+			name  string
+			taken bool
+		}{{"clean", false}, {"the name is taken", true}} {
+			t.Run(kind.name+"/"+c.name, func(t *testing.T) {
+				lw := newNoEnvLandWorld(t)
+				src := filepath.Join(lw.uk.dd, name)
+				kind.make(t, src)
+				before, err := os.Lstat(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dir := moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore)
+				want := []string{name}
+				if c.taken {
+					writeFile(t, filepath.Join(dir, name), "parked earlier")
+					want = append(want, name+parkCopySep+"1")
+				}
+				// "before": while the file is at its parked name in the data
+				// directory, after the first step and before the second.
+				ps := watchParkSyncs(t, filepath.Join(lw.uk.dd, parkedName(name, 1)))
+				lw.flipAndLand(1)
+				for d := dir; d != filepath.Dir(lw.uk.dd); d = filepath.Dir(d) {
+					if !ps.done("before", d) {
+						t.Fatalf("%s was not synced before the move into target-before; synced %v", d, ps.ok)
+					}
+				}
+				lw.requireLanded()
+				lw.requireSourceBytes()
+
+				ents, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatalf("the env file was not parked: %v", err)
+				}
+				var got []string
+				for _, e := range ents {
+					if strings.HasPrefix(e.Name(), name) {
+						got = append(got, e.Name())
+					}
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("target-before holds %v, want %v", got, want)
+				}
+				after, err := os.Lstat(filepath.Join(dir, want[len(want)-1]))
+				if err != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() {
+					t.Fatalf("the parked entry is not the one the target held: %v %v, was %v", after, err, before)
+				}
+				if c.taken {
+					if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != "parked earlier" {
+						t.Fatalf("the earlier parked entry: %q %v", b, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// parkSyncs records the env park's successful directory syncs, each with
+// its phase: "before" while the env entry is still at src, "after" once it
+// is not. fail, when set, fails the syncs it names, as a crash or a failing
+// disk would; hook runs before each sync.
+type parkSyncs struct {
+	src  string
+	fail func(phase, dir string) bool
+	hook func(phase, dir string)
+	ok   []string
+}
+
+func watchParkSyncs(t *testing.T, src string) *parkSyncs {
+	t.Helper()
+	ps := &parkSyncs{src: src}
+	prev := envSync
+	t.Cleanup(func() { envSync = prev })
+	envSync = func(d string, f *os.File) error {
+		phase := "after"
+		if _, err := os.Lstat(ps.src); err == nil {
+			phase = "before"
+		}
+		if ps.fail != nil && ps.fail(phase, d) {
+			// Wrapping ErrNotExist: a failed sync is never read as absence.
+			return fmt.Errorf("crash: %w", os.ErrNotExist)
+		}
+		if ps.hook != nil {
+			ps.hook(phase, d)
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		ps.ok = append(ps.ok, phase+" "+d)
+		return nil
+	}
+	return ps
+}
+
+func (ps *parkSyncs) done(phase, dir string) bool {
+	return slices.Contains(ps.ok, phase+" "+dir)
+}
+
+// landWithin runs pass and fails the test when it has not returned after d:
+// unblock is then called to let it go, so the test can end.
+func landWithin(t *testing.T, d time.Duration, unblock func(), pass func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pass()
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		unblock()
+		<-done
+		t.Fatalf("the pass was still blocked after %v", d)
+	}
+}
+
+// unblockFIFO lets go of an open(2) blocked reading the FIFO at p.
+func unblockFIFO(p string) func() {
+	return func() {
+		if f, err := os.OpenFile(p, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+	}
+}
+
+// failFirst fails the first sync of d after the parked entry has left its
+// name, and no other.
+func failFirst(d string) func(phase, dir string) bool {
+	failed := false
+	return func(phase, dir string) bool {
+		if failed || phase != "after" || dir != d {
+			return false
+		}
+		failed = true
+		return true
+	}
+}
+
+// A park is durable once the data directory is synced, since its first
+// step renames the entry within it. A pass that parked the env file and
+// then failed that sync (or crashed before it) leaves the files item
+// waiting, even though the second step moved the entry into target-before.
+// After an agent restart, a pass on which the data directory's sync fails
+// still leaves it waiting, and the next pass, which syncs it, counts the
+// item OK; a pass on which only target-before's sync fails does not hold
+// the item, as moving into target-before is best effort. With no env file
+// at the source, with a different env file at the source, and when the
+// files already match the seal by then.
+func TestOfflineLandParkIsDurableAcrossARetry(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		noEnv bool
+		// matched puts the source's files and env in place after the first
+		// pass, so the later passes take the matching-files shortcut.
+		matched bool
+	}{{"no env at the source", true, false}, {"a different env at the source", false, false}, {"the files already match", false, true}} {
+		for _, failing := range []string{"target-before", "the data directory"} {
+			t.Run(c.name+"/"+failing+" fails", func(t *testing.T) {
+				lw := newLandWorld(t)
+				if c.noEnv {
+					lw = newNoEnvLandWorld(t)
+				}
+				src := filepath.Join(lw.uk.dd, offHost+".env")
+				if c.noEnv {
+					if err := os.Symlink("gone", src); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeFile(t, src, "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+				}
+				dir := moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore)
+				ps := watchParkSyncs(t, src)
+				ps.fail = failFirst(lw.uk.dd)
+				lw.flipAndLand(1)
+				if c := lw.report().Items["files"]; c.OK || lw.state() != provision.OfflineLanding {
+					t.Fatalf("after a failed sync: files %+v, state %s", c, lw.state())
+				}
+				if _, err := os.Lstat(filepath.Join(dir, offHost+".env")); err != nil {
+					t.Fatalf("fixture: the first pass did not move the env file into target-before: %v", err)
+				}
+				if c.matched {
+					copySourceExactly(t, lw)
+					ps.src = filepath.Join(lw.uk.dd, "nothing-is-parked-here")
+				}
+				bad := dir
+				if failing == "the data directory" {
+					bad = lw.uk.dd
+				}
+				ps.fail, ps.ok = func(phase, d string) bool { return phase == "after" && d == bad }, nil
+				lw.restart()
+				lw.uk.tick()
+				if failing == "the data directory" {
+					if c := lw.report().Items["files"]; c.OK || lw.state() != provision.OfflineLanding {
+						t.Fatalf("with %s failing its sync: files %+v, state %s", failing, c, lw.state())
+					}
+					ps.fail, ps.ok = nil, nil
+					lw.uk.tick()
+				}
+				lw.requireLanded()
+				lw.requireSourceBytes()
+				if !ps.done("after", lw.uk.dd) {
+					t.Fatalf("the files item was counted OK with no successful sync of the data directory; synced %v", ps.ok)
+				}
+				if got := keysOf(lw.parked(moves.OfflineParkTargetBefore)); !slices.Contains(got, offHost+".env") || slices.Contains(got, offHost+".env"+parkCopySep+"1") {
+					t.Fatalf("target-before holds %v", got)
+				}
+			})
+		}
+	}
+}
+
+// copySourceExactly puts the source's files directory and env file on the
+// target with their modes, as a finished extraction leaves them, so the
+// archive's digest matches.
+func copySourceExactly(t *testing.T, lw *landWorld) {
+	t.Helper()
+	copySourceFilesExactly(t, lw)
+	env := filepath.Join(lw.uk.dd, offHost+".env")
+	st, err := os.Stat(lw.srcEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env, mustRead(t, lw.srcEnv), st.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env, st.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// copySourceFilesExactly is copySourceExactly for the files directory
+// alone.
+func copySourceFilesExactly(t *testing.T, lw *landWorld) {
+	t.Helper()
+	dst := filepath.Join(lw.uk.dd, offHost)
+	if err := os.CopyFS(dst, os.DirFS(lw.srcFiles)); err != nil {
+		t.Fatal(err)
+	}
+	modes := map[string]os.FileMode{}
+	err := filepath.WalkDir(lw.srcFiles, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(lw.srcFiles, p)
+		modes[rel] = info.Mode().Perm()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Deepest first, so a restrictive directory mode never blocks a chmod.
+	rels := keysOf(modes)
+	slices.Reverse(rels)
+	for _, rel := range rels {
+		if err := os.Chmod(filepath.Join(dst, rel), modes[rel]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// target-before replaced by a link after an earlier pass parked into it:
+// nothing is written or synced through the link. The park itself is a
+// rename within the data directory, so the link never blocks it: a later
+// entry is parked aside there, the landing lands, and the directory the
+// link points at gets nothing.
+func TestOfflineLandNeverParksThroughALinkAtTheParkDirectory(t *testing.T) {
+	lw := newNoEnvLandWorld(t)
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	if err := os.Symlink("gone", src); err != nil {
+		t.Fatal(err)
+	}
+	dir := moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore)
+	ps := watchParkSyncs(t, src)
+	ps.fail = failFirst(lw.uk.dd)
+	lw.flipAndLand(1)
+	if _, err := os.Lstat(filepath.Join(dir, offHost+".env")); err != nil || lw.state() != provision.OfflineLanding {
+		t.Fatalf("fixture: the first pass did not park into target-before and wait: %v, state %s", err, lw.state())
+	}
+	moved := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, dir); err != nil {
+		t.Fatal(err)
+	}
+	ps.fail, ps.ok = nil, nil
+	ps.src = filepath.Join(lw.uk.dd, "nothing-is-parked-here")
+	if err := os.Symlink("gone-again", src); err != nil {
+		t.Fatal(err)
+	}
+	inMoved := tree(t, moved)
+	lw.restart()
+	lw.uk.tick()
+	lw.requireLanded()
+	if got, err := os.Readlink(filepath.Join(lw.uk.dd, parkedName(offHost+".env", 1))); err != nil || got != "gone-again" {
+		t.Fatalf("the later env entry is not parked aside in the data directory: %q %v", got, err)
+	}
+	if got := tree(t, moved); !reflect.DeepEqual(got, inMoved) {
+		t.Fatal("something was parked through the link")
+	}
+	for _, d := range ps.ok {
+		if strings.HasPrefix(strings.TrimPrefix(strings.TrimPrefix(d, "after "), "before "), dir) {
+			t.Fatalf("synced through the link: %v", ps.ok)
+		}
+	}
+}
+
+// A FIFO at target-before never blocks the pass or the park: an entry is
+// parked aside in the data directory, the FIFO is left as it is, and the
+// landing lands.
+func TestOfflineLandAFIFOAtTheParkDirectoryNeverBlocks(t *testing.T) {
+	lw := newLandWorld(t)
+	lw.flipAndLand(1)
+	lw.requireLanded()
+	dir := moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(lw.uk.dd, offHost+".env"), "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+	landWithin(t, 20*time.Second, unblockFIFO(dir), func() { lw.uk.tick() })
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	if st, err := os.Lstat(dir); err != nil || st.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("the FIFO: %v %v", st, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(lw.uk.dd, parkedName(offHost+".env", 1))); err != nil || !strings.Contains(string(b), "minted-on-the-target") {
+		t.Fatalf("the env file is not parked aside: %q %v", b, err)
+	}
+}
+
+// A directory at the files path whose owner may not write it (it cannot
+// change parents) is parked all the same, by a rename within the data
+// directory, and kept there; and an empty files directory whose owner may
+// not read, write and search it is parked rather than given to the tree
+// the landing publishes. Either way the landing lands with a files
+// directory its owner can use.
+func TestOfflineLandParksAFilesDirectoryItsOwnerCannotWrite(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		stale bool
+	}{{"with files in it", true}, {"empty", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			lw := newLandWorld(t)
+			files := filepath.Join(lw.uk.dd, offHost)
+			if c.stale {
+				writeFile(t, filepath.Join(files, "stale.txt"), "stale")
+			} else if err := os.MkdirAll(files, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(files, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			aside := filepath.Join(lw.uk.dd, parkedName(offHost, 1))
+			t.Cleanup(func() { os.Chmod(aside, 0o700); os.Chmod(files, 0o700) })
+			lw.flipAndLand(1)
+			lw.requireLanded()
+			lw.requireSourceBytes()
+			if st, err := os.Lstat(files); err != nil || st.Mode().Perm()&0o700 != 0o700 {
+				t.Fatalf("the landed files directory: %v %v", st, err)
+			}
+			st, err := os.Lstat(aside)
+			if err != nil || !st.IsDir() || st.Mode().Perm() != 0o500 {
+				t.Fatalf("the old files directory is not kept aside: %v %v", st, err)
+			}
+			if c.stale {
+				if b, err := os.ReadFile(filepath.Join(aside, "stale.txt")); err != nil || string(b) != "stale" {
+					t.Fatalf("its file: %q %v", b, err)
+				}
+			}
+		})
+	}
+}
+
+// A park the next pass would fail the same way (here the data directory
+// refuses the rename) fails the files item rather than wait on it for
+// ever, with the entry left where it was, so an abort can act.
+func TestOfflineLandFailsAParkThatCanNeverSucceed(t *testing.T) {
+	lw := newLandWorld(t)
+	env := filepath.Join(lw.uk.dd, offHost+".env")
+	writeFile(t, env, "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+	// The landing's other writes to the data directory come first: the
+	// rename is refused only once the files item parks.
+	prev := envLstat
+	t.Cleanup(func() { envLstat = prev; os.Chmod(lw.uk.dd, 0o755) })
+	envLstat = func(p string) (os.FileInfo, error) {
+		if p == env {
+			if err := os.Chmod(lw.uk.dd, 0o555); err != nil {
+				return nil, err
+			}
+		}
+		return prev(p)
+	}
+	lw.flipAndLand(1)
+	if err := os.Chmod(lw.uk.dd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := lw.report()
+	if f := r.Items["files"]; f.OK || f.Reason != "the env file the target held could not be parked" || r.Phase != moves.OfflinePhaseFailed {
+		t.Fatalf("files %+v, phase %s", f, r.Phase)
+	}
+	if b, err := os.ReadFile(env); err != nil || !strings.Contains(string(b), "minted-on-the-target") {
+		t.Fatalf("the env file moved: %q %v", b, err)
+	}
+}
+
+// An env file swapped for a FIFO after its Lstat saw a regular file is
+// never waited on: it is parked, and the landing goes on.
+func TestOfflineLandAnEnvSwappedForAFIFONeverBlocks(t *testing.T) {
+	lw := newLandWorld(t)
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	if err := syscall.Mkfifo(src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regular := filepath.Join(t.TempDir(), "regular")
+	writeFile(t, regular, "x")
+	prev := envLstat
+	t.Cleanup(func() { envLstat = prev })
+	envLstat = func(p string) (os.FileInfo, error) {
+		if p == src {
+			if _, err := os.Lstat(p); err == nil {
+				return os.Lstat(regular)
+			}
+		}
+		return os.Lstat(p)
+	}
+	landWithin(t, 20*time.Second, unblockFIFO(src), func() { lw.flipAndLand(1) })
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	st, err := os.Lstat(filepath.Join(moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore), offHost+".env"))
+	if err != nil || st.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("the parked entry: %v %v", st, err)
+	}
+}
+
+// With an env file at the source, an entry that appears at the env path
+// after the target's was parked is never written over: the files item
+// waits, and the next pass parks it beside the first and lands.
+func TestOfflineLandKeepsAnEnvThatAppearsAfterTheParkWhenTheSourceHasOne(t *testing.T) {
+	lw := newLandWorld(t)
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	writeFile(t, src, "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+	ps := watchParkSyncs(t, src)
+	appeared := false
+	ps.hook = func(phase, d string) {
+		if phase == "after" && d == lw.uk.dd && !appeared {
+			appeared = true
+			writeFile(t, src, "appeared\n")
+		}
+	}
+	lw.flipAndLand(1)
+	if !appeared {
+		t.Fatal("fixture: nothing appeared")
+	}
+	if b, err := os.ReadFile(src); err != nil || string(b) != "appeared\n" {
+		t.Fatalf("the entry that appeared after the park: %q %v", b, err)
+	}
+	if c := lw.report().Items["files"]; c.OK || c.Reason != "the env file the target held could not be parked" {
+		t.Fatalf("files item %+v", c)
+	}
+	lw.uk.tick()
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	dir := moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore)
+	if b, err := os.ReadFile(filepath.Join(dir, offHost+".env"+parkCopySep+"1")); err != nil || string(b) != "appeared\n" {
+		t.Fatalf("the second parked entry: %q %v", b, err)
+	}
+}
+
+// When the files are extracted, whatever was at the env path is parked and
+// the sealed env file is published fresh, never kept: the same bytes with
+// the same mode, and the same bytes with another mode (which the archive's
+// digest tells apart), both land with a new single-named file carrying the
+// source's mode, and the old one in target-before.
+func TestOfflineLandRepublishesTheEnvItExtractsOver(t *testing.T) {
+	for _, otherMode := range []bool{false, true} {
+		name := "the same mode"
+		if otherMode {
+			name = "another mode"
+		}
+		t.Run(name, func(t *testing.T) {
+			lw := newLandWorld(t)
+			srcSt, err := os.Stat(lw.srcEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := srcSt.Mode().Perm()
+			if otherMode {
+				mode ^= 0o040
+			}
+			src := filepath.Join(lw.uk.dd, offHost+".env")
+			if err := os.WriteFile(src, mustRead(t, lw.srcEnv), mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(src, mode); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Lstat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lw.flipAndLand(1)
+			lw.requireLanded()
+			lw.requireSourceBytes()
+			after, err := os.Lstat(src)
+			if err != nil || os.SameFile(before, after) || after.Mode().Perm() != srcSt.Mode().Perm() {
+				t.Fatalf("the landed env: %v %v (mode %v, source %v)", after, err, after.Mode(), srcSt.Mode())
+			}
+			if n := after.Sys().(*syscall.Stat_t).Nlink; n != 1 {
+				t.Fatalf("the landed env has %d names", n)
+			}
+			parked := filepath.Join(moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore), offHost+".env")
+			if st, err := os.Lstat(parked); err != nil || !os.SameFile(before, st) {
+				t.Fatalf("the old env was not parked: %v %v", st, err)
+			}
+		})
+	}
+}
+
+// An agent that crashed between ExtractKeepEnv's link and its removal of
+// the staged name leaves the env file with two names and the files
+// directory the archive's. The next pass parks the env file and lands the
+// env file alone, fresh with one name; it does not park or extract the
+// files directory again. The staged name, a second name of the parked
+// inode, is parked beside it.
+func TestOfflineLandRecoversAnEnvStillLinkedToItsStagingName(t *testing.T) {
+	lw := newLandWorld(t)
+	copySourceFilesExactly(t, lw)
+	filesBefore, err := os.Lstat(filepath.Join(lw.uk.dd, offHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcSt, err := os.Stat(lw.srcEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := filepath.Join(lw.uk.dd, offHost+".env")
+	staging := filepath.Join(lw.uk.dd, archive.EnvStagingPrefix(env)+"4242")
+	if err := os.WriteFile(staging, mustRead(t, lw.srcEnv), srcSt.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(staging, srcSt.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(staging, env); err != nil {
+		t.Fatal(err)
+	}
+	lw.restart()
+	lw.flipAndLand(1)
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	if _, err := os.Lstat(staging); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the staging name is still beside the env: %v", err)
+	}
+	if st, err := os.Lstat(env); err != nil || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		t.Fatalf("the landed env: %v %v", st, err)
+	}
+	parked := lw.parked(moves.OfflineParkTargetBefore)
+	for _, name := range []string{offHost + ".env", filepath.Base(staging)} {
+		if _, ok := parked[name]; !ok {
+			t.Fatalf("%s not parked: %v", name, keysOf(parked))
+		}
+	}
+	requireFilesKept(t, lw, filesBefore)
+}
+
+// requireFilesKept fails when target-before holds the files directory or
+// the files directory is not the one that was there before.
+func requireFilesKept(t *testing.T, lw *landWorld, before os.FileInfo) {
+	t.Helper()
+	for k := range lw.parked(moves.OfflineParkTargetBefore) {
+		if strings.HasPrefix(k, offHost+"/") || k == offHost {
+			t.Fatalf("the files directory was parked: %v", keysOf(lw.parked(moves.OfflineParkTargetBefore)))
+		}
+	}
+	if after, err := os.Lstat(filepath.Join(lw.uk.dd, offHost)); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("the files directory was replaced: %v", err)
+	}
+}
+
+// When the files directory alone is already the archive's, a pass that
+// finds the env file is not the seal's (other bytes, another mode, a
+// second name) parks the env file and lands it alone: the files directory
+// stays as it is, never parked and extracted again.
+func TestOfflineLandRedoesOnlyTheEnvWhenTheFilesAreTheArchives(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		spoil func(t *testing.T, env string)
+	}{
+		{"other bytes", func(t *testing.T, env string) {
+			writeFile(t, env, "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+		}},
+		{"another mode", func(t *testing.T, env string) {
+			st, err := os.Stat(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(env, st.Mode().Perm()^0o040); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a second name", func(t *testing.T, env string) {
+			if err := os.Link(env, filepath.Join(filepath.Dir(env), "elsewhere")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lw := newLandWorld(t)
+			lw.flipAndLand(1)
+			lw.requireLanded()
+			files, err := os.Lstat(filepath.Join(lw.uk.dd, offHost))
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := filepath.Join(lw.uk.dd, offHost+".env")
+			c.spoil(t, env)
+			lw.uk.tick()
+			lw.requireLanded()
+			lw.requireSourceBytes()
+			if _, ok := lw.parked(moves.OfflineParkTargetBefore)[offHost+".env"]; !ok {
+				t.Fatalf("the env file was not parked: %v", keysOf(lw.parked(moves.OfflineParkTargetBefore)))
+			}
+			if st, err := os.Lstat(env); err != nil || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+				t.Fatalf("the landed env: %v %v", st, err)
+			}
+			requireFilesKept(t, lw, files)
+		})
+	}
+}
+
+// The files item never waits on a staging name: one that is not a decimal
+// uint32's digits (a name of 255 bytes whose park name would be too long)
+// is not taken for one and stays where it is, and a staging name that is a
+// second name of the env file but cannot be parked is logged and left.
+// Either way the env file is parked and landed fresh.
+func TestOfflineLandNeverWaitsOnAStagingName(t *testing.T) {
+	for _, c := range []string{"a long name", "a twin that cannot be parked"} {
+		t.Run(c, func(t *testing.T) {
+			lw := newLandWorld(t)
+			env := filepath.Join(lw.uk.dd, offHost+".env")
+			writeFile(t, env, "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+			prefix := archive.EnvStagingPrefix(env)
+			var name string
+			if c == "a long name" {
+				name = prefix + strings.Repeat("7", 255-len(prefix))
+				// The same name already parked, so parking it again needs
+				// a longer name than a directory entry may have.
+				dir := moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore)
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(dir, name), "x")
+			} else {
+				name = prefix + "42"
+				failing := filepath.Join(lw.uk.dd, name)
+				prev := envLstat
+				t.Cleanup(func() { envLstat = prev })
+				envLstat = func(p string) (os.FileInfo, error) {
+					if p == failing {
+						return nil, syscall.EIO
+					}
+					return prev(p)
+				}
+			}
+			staging := filepath.Join(lw.uk.dd, name)
+			if err := os.Link(env, staging); err != nil {
+				t.Fatal(err)
+			}
+			lw.flipAndLand(1)
+			lw.requireLanded()
+			lw.requireSourceBytes()
+			if _, err := os.Lstat(staging); err != nil {
+				t.Fatalf("the staging name moved: %v", err)
+			}
+		})
+	}
+}
+
+// An archive holding an entry its owner could not read once it lands (a
+// seal from a source that did not refuse it) is refused at admission,
+// before any item runs: the files item fails, and nothing the target holds
+// is parked or extracted over, whether a stale files directory, an env
+// file, or a local database the warm-cache item would park; and a files
+// directory that already matches the seal is not accepted either. With an
+// env file in the seal and without one.
+func TestOfflineLandRefusesAnArchiveItsOwnerCouldNotReadBeforeParkingAnything(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		noEnv   bool
+		matched bool
+	}{{"env sealed", false, false}, {"no env sealed", true, false}, {"the files already match", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			lw := newLandWorld(t)
+			if c.noEnv {
+				lw = newNoEnvLandWorld(t)
+			}
+			if c.matched {
+				copySourceExactly(t, lw)
+			} else {
+				writeFile(t, filepath.Join(lw.uk.dd, offHost, "stale.txt"), "stale")
+				writeFile(t, filepath.Join(lw.uk.dd, offHost+".env"), "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+			}
+			writeFile(t, provision.DefaultDBPath(lw.uk.dd, offHost), "stale")
+			before := tree(t, lw.uk.dd)
+			prev := archiveVerifyInspect
+			t.Cleanup(func() { archiveVerifyInspect = prev })
+			archiveVerifyInspect = func(r io.Reader, m archive.Manifest, k appconfig.Keys, b appconfig.Binding) (archive.Inspection, error) {
+				ins, err := prev(r, m, k, b)
+				ins.Unreadable = fmt.Errorf("%w: env has mode 040", archive.ErrOwnerUnreadable)
+				return ins, err
+			}
+			lw.flipAndLand(1)
+			r := lw.report()
+			if f := r.Items["files"]; f.OK || f.Reason != "the archive could not be extracted" || r.Phase != moves.OfflinePhaseFailed {
+				t.Fatalf("files %+v, phase %s", f, r.Phase)
+			}
+			for _, id := range []string{"warm-cache", "key-adoption"} {
+				if r.Items[id].OK {
+					t.Fatalf("%s ran before the admission", id)
+				}
+			}
+			if got := lw.parked(moves.OfflineParkTargetBefore); len(got) != 0 {
+				t.Fatalf("parked %v", keysOf(got))
+			}
+			if got := tree(t, lw.uk.dd); !reflect.DeepEqual(got, before) {
+				t.Fatal("the data directory changed")
+			}
+		})
+	}
+}
+
+// With an env file at the source, the env item reads it only as a regular
+// file of at most instancekey.EnvReadLimit bytes, through no link and
+// without waiting on a FIFO. Anything else that is there once the files
+// item is OK makes it wait, never fail; the next pass parks it and lands.
+func TestOfflineLandSealedEnvItemReadsOnlyARegularFileUnderTheLimit(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		plant func(t *testing.T, lw *landWorld, p string)
+	}{
+		{"a link to the sealed bytes", func(t *testing.T, lw *landWorld, p string) {
+			sealed := filepath.Join(t.TempDir(), "env")
+			writeFile(t, sealed, string(mustRead(t, lw.srcEnv)))
+			if err := os.Symlink(sealed, p); err != nil {
+				t.Error(err)
+			}
+		}},
+		{"a FIFO", func(t *testing.T, lw *landWorld, p string) {
+			if err := syscall.Mkfifo(p, 0o600); err != nil {
+				t.Error(err)
+			}
+		}},
+		{"a file over the limit", func(t *testing.T, lw *landWorld, p string) {
+			if err := os.WriteFile(p, bytes.Repeat([]byte("x"), instancekey.EnvReadLimit+1), 0o644); err != nil {
+				t.Error(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lw := newLandWorld(t)
+			src := filepath.Join(lw.uk.dd, offHost+".env")
+			ps := watchParkSyncs(t, filepath.Join(lw.uk.dd, "nothing-is-parked-here"))
+			planted := false
+			ps.hook = func(_, d string) {
+				// filesOK's sync of the data directory, after the extraction.
+				if d == lw.uk.dd && isDir(filepath.Join(lw.uk.dd, offHost)) && lexists(src) && !planted {
+					planted = true
+					if err := os.Remove(src); err != nil {
+						t.Error(err)
+					}
+					c.plant(t, lw, src)
+				}
+			}
+			landWithin(t, 20*time.Second, unblockFIFO(src), func() { lw.flipAndLand(1) })
+			if !planted {
+				t.Fatal("fixture: nothing was planted")
+			}
+			r := lw.report()
+			if e := r.Items["env"]; e.OK || e.Reason != "the env file could not be read" || r.Phase == moves.OfflinePhaseFailed {
+				t.Fatalf("env item %+v, phase %s", e, r.Phase)
+			}
+			if p := r.Items["env-pin"]; p.OK || p.Reason != "the launch environment could not be composed" {
+				t.Fatalf("env-pin item %+v", p)
+			}
+			lw.uk.tick()
+			lw.requireLanded()
+			lw.requireSourceBytes()
+		})
+	}
+}
+
+// The env pin is composed only from an env file the env item verified. With
+// no env file at the source, a regular one carrying a setting the source
+// never had appears once the files item is OK: the env item waits for the
+// park, and the pin waits with it rather than fail the report.
+func TestOfflineLandEnvPinWaitsForTheEnvItem(t *testing.T) {
+	lw := newNoEnvLandWorld(t)
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	ps := watchParkSyncs(t, src)
+	planted := false
+	ps.hook = func(_, d string) {
+		if d == lw.uk.dd && isDir(filepath.Join(lw.uk.dd, offHost)) && !planted {
+			planted = true
+			writeFile(t, src, "EXTRA_SETTING=on\n")
+		}
+	}
+	lw.flipAndLand(1)
+	if !planted {
+		t.Fatal("fixture: nothing was planted")
+	}
+	r := lw.report()
+	if p := r.Items["env-pin"]; p.OK || p.Reason != "the launch environment could not be composed" || r.Phase == moves.OfflinePhaseFailed {
+		t.Fatalf("env-pin %+v, phase %s", p, r.Phase)
+	}
+	lw.uk.tick()
+	lw.requireLanded()
+}
+
+// With no env file at the source, the env item decides absence by Lstat: a
+// dangling link that appears once the files item is OK is an entry, so the
+// env item waits, and the next pass parks it and lands.
+func TestOfflineLandEnvItemSeesALinkThatAppearsAfterTheFiles(t *testing.T) {
+	lw := newNoEnvLandWorld(t)
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	ps := watchParkSyncs(t, src)
+	planted := false
+	ps.hook = func(_, d string) {
+		if d == lw.uk.dd && isDir(filepath.Join(lw.uk.dd, offHost)) && !planted {
+			planted = true
+			if err := os.Symlink("gone", src); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	lw.flipAndLand(1)
+	if !planted {
+		t.Fatal("fixture: nothing was planted")
+	}
+	if c := lw.report().Items["env"]; c.OK || c.Reason != "the env file is not the source's" || lw.state() != provision.OfflineLanding {
+		t.Fatalf("env item %+v, state %s", c, lw.state())
+	}
+	if p := lw.report().Phase; p == moves.OfflinePhaseFailed {
+		t.Fatal("the report failed: an entry that appeared waits for a park")
+	}
+	lw.uk.tick()
+	lw.requireLanded()
+	if _, ok := lw.parked(moves.OfflineParkTargetBefore)[offHost+".env"]; !ok {
+		t.Fatalf("not parked: %v", keysOf(lw.parked(moves.OfflineParkTargetBefore)))
+	}
+}
+
+// A seal with no env file never reads the target's env file: the files are
+// compared without it, and when they match the env file is parked alone,
+// so a files directory that already matches is left where it is.
+func TestOfflineLandNoEnvSealParksTheEnvAloneWhenTheFilesMatch(t *testing.T) {
+	lw := newNoEnvLandWorld(t)
+	lw.flipAndLand(1)
+	lw.requireLanded()
+	files := tree(t, filepath.Join(lw.uk.dd, offHost))
+	writeFile(t, filepath.Join(lw.uk.dd, offHost+".env"), "CARLOS_INSTANCE_KEY=minted-on-the-target\n")
+	lw.uk.tick()
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	parked := lw.parked(moves.OfflineParkTargetBefore)
+	if _, ok := parked[offHost+".env"]; !ok {
+		t.Fatalf("the env file was not parked: %v", keysOf(parked))
+	}
+	for k := range parked {
+		if strings.HasPrefix(k, offHost+"/") {
+			t.Fatalf("the matching files directory was parked: %v", keysOf(parked))
+		}
+	}
+	if got := tree(t, filepath.Join(lw.uk.dd, offHost)); !reflect.DeepEqual(got, files) {
+		t.Fatal("the files directory changed")
+	}
+}
+
+// When the seal carries an env file, only a regular file holding its bytes
+// counts as the seal's. A link to a file with those very bytes is parked as
+// a link, not written over, and the sealed env file lands as a regular file.
+func TestOfflineLandParksAnEnvLinkEvenToTheSealedBytes(t *testing.T) {
+	lw := newLandWorld(t)
+	elsewhere := filepath.Join(t.TempDir(), "env")
+	writeFile(t, elsewhere, string(mustRead(t, lw.srcEnv)))
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	if err := os.Symlink(elsewhere, src); err != nil {
+		t.Fatal(err)
+	}
+	lw.flipAndLand(1)
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	if st, err := os.Lstat(src); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("the landed env file: %v %v", st, err)
+	}
+	parked := filepath.Join(moves.OfflineParkDir(lw.uk.dd, offHost, offID, moves.OfflineParkTargetBefore), offHost+".env")
+	if got, err := os.Readlink(parked); err != nil || got != elsewhere {
+		t.Fatalf("the parked entry: %q %v", got, err)
+	}
+}
+
+// With no env file at the source, extraction is given no env path: an env
+// file that appears after the park and before the extraction is not
+// removed. The env item waits while it is there, and the next pass parks it
+// beside the first.
+func TestOfflineLandExtractsNoEnvOverAnEntryThatAppearsAfterThePark(t *testing.T) {
+	lw := newNoEnvLandWorld(t)
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	if err := os.Symlink("gone", src); err != nil {
+		t.Fatal(err)
+	}
+	ps := watchParkSyncs(t, src)
+	appeared := false
+	ps.hook = func(phase, d string) {
+		if phase == "after" && d == lw.uk.dd && !appeared {
+			appeared = true
+			writeFile(t, src, "appeared\n")
+		}
+	}
+	lw.flipAndLand(1)
+	if !appeared {
+		t.Fatal("fixture: nothing appeared")
+	}
+	if b, err := os.ReadFile(src); err != nil || string(b) != "appeared\n" {
+		t.Fatalf("the entry that appeared after the park: %q %v", b, err)
+	}
+	if c := lw.report().Items["env"]; c.OK {
+		t.Fatal("the env item is OK with an env file the source never had")
+	}
+	lw.uk.tick()
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	parked := lw.parked(moves.OfflineParkTargetBefore)
+	for _, name := range []string{offHost + ".env", offHost + ".env" + parkCopySep + "1"} {
+		if _, ok := parked[name]; !ok {
+			t.Fatalf("%s not parked: %v", name, keysOf(parked))
+		}
+	}
+}
+
+// Failing to look the env file up is not its absence: nothing is extracted
+// or removed, the files item waits, and the next pass that can look it up
+// parks it and lands.
+func TestOfflineLandWaitsWhenTheEnvFileCannotBeLookedUp(t *testing.T) {
+	lw := newNoEnvLandWorld(t)
+	src := filepath.Join(lw.uk.dd, offHost+".env")
+	if err := os.Symlink("gone", src); err != nil {
+		t.Fatal(err)
+	}
+	prev := envLstat
+	t.Cleanup(func() { envLstat = prev })
+	envLstat = func(p string) (os.FileInfo, error) {
+		return nil, &os.PathError{Op: "lstat", Path: p, Err: syscall.EIO}
+	}
+	lw.flipAndLand(1)
+	if _, err := os.Lstat(src); err != nil {
+		t.Fatalf("the env file is gone after a failed lookup: %v", err)
+	}
+	if c := lw.report().Items["files"]; c.OK || c.Reason != "the env file the target held could not be parked" {
+		t.Fatalf("files item %+v", c)
+	}
+	if p := lw.report().Phase; p == moves.OfflinePhaseFailed || lw.state() != provision.OfflineLanding {
+		t.Fatalf("phase %s, state %s", p, lw.state())
+	}
+	if isDir(filepath.Join(lw.uk.dd, offHost)) {
+		t.Fatal("the archive was extracted after a failed lookup")
+	}
+	envLstat = prev
+	lw.uk.tick()
+	lw.requireLanded()
+	lw.requireSourceBytes()
+	if _, ok := lw.parked(moves.OfflineParkTargetBefore)[offHost+".env"]; !ok {
+		t.Fatalf("not parked: %v", keysOf(lw.parked(moves.OfflineParkTargetBefore)))
 	}
 }
 

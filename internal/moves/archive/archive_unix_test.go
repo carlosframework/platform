@@ -156,3 +156,66 @@ func TestBuildFilteredNeverTypesASkippedFIFO(t *testing.T) {
 		t.Fatalf("skipped FIFO: %v %v", entries, err)
 	}
 }
+
+// A files directory swapped for a FIFO after its Lstat saw a directory is
+// never opened as one or waited on by an extraction's destination check
+// (checkDestination): ExtractKeepEnv returns an error. And PlainDigestRoot
+// over a root already open is PlainDigest of the same directory.
+func TestAFilesDirectorySwappedForAFIFONeverBlocks(t *testing.T) {
+	base := t.TempDir()
+	files := filepath.Join(base, "files")
+	if err := syscall.Mkfifo(files, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aDir := t.TempDir()
+	prev := filesLstat
+	t.Cleanup(func() { filesLstat = prev })
+	filesLstat = func(p string) (os.FileInfo, error) {
+		if p == files {
+			return os.Lstat(aDir)
+		}
+		return prev(p)
+	}
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "a"), []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var tarz strings.Builder
+	if _, _, _, err := Build(src, "", &tarz); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		run  func() error
+	}{
+		{"ExtractKeepEnv", func() error { return ExtractKeepEnv(strings.NewReader(tarz.String()), files, "") }},
+	} {
+		done := make(chan error, 1)
+		go func() { done <- c.run() }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, syscall.ENOTDIR) {
+				t.Fatalf("%s: %v, want ENOTDIR for a FIFO", c.name, err)
+			}
+		case <-time.After(20 * time.Second):
+			if f, err := os.OpenFile(files, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				f.Close()
+			}
+			<-done
+			t.Fatalf("%s blocked on the FIFO", c.name)
+		}
+	}
+	filesLstat = prev
+	want, _, _, err := PlainDigest(src, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if got, err := PlainDigestRoot(root, ""); err != nil || got != want {
+		t.Fatalf("PlainDigestRoot %q %v, PlainDigest %q", got, err, want)
+	}
+}

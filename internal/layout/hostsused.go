@@ -28,6 +28,9 @@ import (
 //     probe's own directory (instancectl.ProbeDirName) is the box's and
 //     skipped, by that exact name only.
 //   - .offline-moves/<host>/ maps to <host>, or is unmapped.
+//   - An offline move's parked or staged entry (.mvpark-, .mvstage-,
+//     pubclass.IsMoveArtifact) and everything beneath it is skipped: it
+//     names no host, and its children are one host's files.
 //   - Any other hidden entry (.parked/<hash>/<host>/, .moves/, .hostexec/
 //     and the like) marks every host-like segment of its path, after the
 //     platform's .activator-, .journal- and .seed- prefixes; it is never
@@ -81,6 +84,12 @@ func HostsFromBoxListing(paths []string) (hosts, unmapped []string) {
 				um[segs[0]+"/"+segs[1]] = true
 			}
 		default:
+			// An offline move's own entries (pubclass.IsMoveArtifact):
+			// what is inside one is a copy of the host it parked or staged
+			// for, so no segment beneath it names a host.
+			if pubclass.IsMoveArtifact(segs[0]) {
+				continue
+			}
 			if strings.HasPrefix(segs[0], ".") && !strings.HasPrefix(segs[0], ".activator-") {
 				for _, seg := range segs {
 					for _, h := range hiddenSegmentHosts(seg) {

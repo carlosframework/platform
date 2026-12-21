@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -1004,6 +1005,60 @@ func TestOfflineSealFailsAFileOverTheCapAndAFIFO(t *testing.T) {
 	}
 	if r := sw.report(moves.OfflineRoleSealer, "ie-a"); r.Phase != moves.OfflinePhaseSealed || !r.Items["files"].OK {
 		t.Fatalf("report %+v", r)
+	}
+}
+
+// An archive holding an entry its owner could not read once it lands (a
+// target's agent owns every entry it extracts, so only the owner's bits
+// apply there) refuses the files item with MV-O213, naming the entry (the
+// env file by its own name): no seal and no archive object is written, and
+// once the archive is landable the next pass seals. A test runs as the
+// owner of its files, so the archive's own Inspect is wrapped to say what it
+// would say of an entry readable through its group only.
+func TestOfflineSealRefusesAnEntryItsOwnerCouldNotReadOnTheTarget(t *testing.T) {
+	sw := newSealWorld(t)
+	ie := sw.ie
+	sw.instance(ie)
+	sw.startAndSeal("ie-a", ie)
+	prev := archiveInspect
+	t.Cleanup(func() { archiveInspect = prev })
+	for _, c := range []struct {
+		entry string
+		env   bool
+		named string
+	}{
+		{"uploads/a.png", false, "uploads/a.png"},
+		{archive.EnvEntry, true, offHost + ".env"},
+		// A file called env in the files directory is named as itself.
+		{"env", false, "env"},
+	} {
+		archiveInspect = func(r io.Reader) (archive.Inspection, error) {
+			ins, err := prev(r)
+			ins.Unreadable = &archive.PathError{Err: archive.ErrOwnerUnreadable, Path: c.entry, Env: c.env}
+			return ins, err
+		}
+		err := sw.pass(ie)
+		var ref *sealRefusal
+		if !errors.As(err, &ref) || ref.item != "files" || ref.Reason != sealUnreadable(offHost, c.named) {
+			t.Fatalf("an unreadable %s: %v", c.entry, err)
+		}
+		if !strings.Contains(ref.Reason, "abort the move") {
+			t.Fatalf("the refusal does not say what to do: %q", ref.Reason)
+		}
+		if r := sw.report(moves.OfflineRoleSealer, "ie-a"); r.Phase != moves.OfflinePhaseFailed || r.Items["files"].OK {
+			t.Fatalf("report %+v", r)
+		}
+		if _, _, ok := sw.sealRecord(); ok || sw.record().Move.State != provision.OfflineSealing {
+			t.Fatal("sealed")
+		}
+		if n := len(sw.list(sealUK, moves.OfflineArchivePrefix(offHost, offID))); n != 0 {
+			t.Fatalf("%d archive objects written", n)
+		}
+	}
+	archiveInspect = prev
+	sw.mustPass(ie)
+	if sw.record().Move.State != provision.OfflineSealed {
+		t.Fatal("not sealed once the archive was landable")
 	}
 }
 

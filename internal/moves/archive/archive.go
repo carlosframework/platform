@@ -55,7 +55,11 @@ var (
 type PathError struct {
 	Err  error
 	Path string
-	msg  string
+	// Env is set when Path is the archive's env entry (EnvEntry) rather
+	// than a path inside the files directory, which may be called "env"
+	// too.
+	Env bool
+	msg string
 }
 
 func (e *PathError) Error() string {
@@ -343,6 +347,12 @@ func buildFiltered(filesDir, envPath string, skip func(rel string) bool, out io.
 	if root != nil {
 		defer root.Close()
 	}
+	return buildRoot(root, envPath, skip, out)
+}
+
+// buildRoot is buildFiltered over a files root already open (nil for no
+// files directory).
+func buildRoot(root *os.Root, envPath string, skip func(rel string) bool, out io.Writer) (built, error) {
 	items, err := walk(root, envPath, skip)
 	if err != nil {
 		return built{}, err
@@ -351,13 +361,8 @@ func buildFiltered(filesDir, envPath string, skip func(rel string) bool, out io.
 	hw := &hashWriter{w: out, h: sha256.New()}
 	tw := tar.NewWriter(hw)
 	for _, it := range items {
-		hdr := &tar.Header{Name: it.name, Mode: int64(it.info.Mode().Perm()), Format: tar.FormatPAX}
-		if it.info.IsDir() {
-			hdr.Typeflag = tar.TypeDir
-			hdr.Name += "/"
-		} else {
-			hdr.Typeflag = tar.TypeReg
-			hdr.Size = it.info.Size()
+		hdr := entryHeader(it.name, it.info.Mode(), it.info.IsDir(), it.info.Size())
+		if !it.info.IsDir() {
 			// Admitted against the cap before the header commits the size.
 			if hdr.Size > Cap-b.content {
 				return built{}, ErrOverCap
@@ -462,4 +467,19 @@ func PlainDigest(filesDir, envPath string) (plain string, bytes int64, entries i
 		return "", 0, 0, err
 	}
 	return b.plain, b.content, len(b.entries), nil
+}
+
+// PlainDigestRoot is PlainDigest of a files directory its caller has
+// already opened as root, so the caller decides how it is opened (the
+// offline landing opens it without following a link and never blocking on
+// a FIFO, instancefs.OpenRootBeneath). root is not closed.
+func PlainDigestRoot(root *os.Root, envPath string) (plain string, err error) {
+	if root == nil {
+		return "", errors.New("archive: no files root")
+	}
+	b, err := buildRoot(root, envPath, nil, io.Discard)
+	if err != nil {
+		return "", err
+	}
+	return b.plain, nil
 }
