@@ -76,11 +76,40 @@ func (s *certSnapshot) usableImport(host string, now time.Time) *tls.Certificate
 	return e.cert
 }
 
-// servesImport reports whether the import layer would consider host's
-// import at all: a usable import, for a deployment host. The wildcard layer
-// passes exactly these names down (wrapGetCertificateImports). Nil-safe.
-func (m *certMirror) servesImport(host string, deployed func(string) bool) bool {
-	return deployed != nil && deployed(host) && m.holdsUsableImport(host, time.Now())
+// eligibleImport is the import the import layer may serve host from this
+// one snapshot at now: a usable import (usableImport) for a deployment host
+// (deployed). nil otherwise, and always nil when deployed is nil. Both the
+// import layer (wrapImported) and the wildcard layer (through
+// certMirror.importFor) decide with it, so they cannot disagree about which
+// import is eligible. Nil-safe.
+func (s *certSnapshot) eligibleImport(host string, now time.Time, deployed func(string) bool) *tls.Certificate {
+	if deployed == nil {
+		return nil
+	}
+	imp := s.usableImport(host, now)
+	if imp == nil || !deployed(host) {
+		return nil
+	}
+	return imp
+}
+
+// importLookup returns the import eligible for name at now, from one
+// snapshot, or nil. The wildcard layer (wrapGetCertificateImports) calls it
+// once per covered hello.
+type importLookup func(name string, now time.Time) *tls.Certificate
+
+// importFor is the wildcard layer's importLookup: each call takes ONE
+// snapshot and returns eligibleImport from it, so the import a covered name
+// is answered with comes from a single observation, never one snapshot for
+// "is there an import" and another for "which one" (Astra branch R3 P1).
+// A nil mirror returns nil: no import is ever eligible.
+func (m *certMirror) importFor(deployed func(string) bool) importLookup {
+	if m == nil {
+		return nil
+	}
+	return func(name string, now time.Time) *tls.Certificate {
+		return m.snapshot().eligibleImport(name, now, deployed)
+	}
 }
 
 // holdsUsableImport reports whether the mirror's snapshot holds an import
@@ -101,17 +130,28 @@ func (m *certMirror) holdsUsableImport(host string, now time.Time) bool {
 //
 //   - a hello offering only acme-tls/1 goes to the inner chain: a
 //     tls-alpn-01 validation must reach its token certificate;
-//   - a name with no usable import, or one that is not a deployment host
-//     (this box routes it, or some box's edges file homes it exactly), goes
-//     to the inner chain: every other name is served exactly as before;
-//   - otherwise the answer is chooseCert's, over the mirror's CARLOS entries
-//     (<host>, <host>+rsa) and the import, returned directly. The inner
-//     chain is NOT consulted for an imported name, so no choice of its own
-//     (helloSupportsECDSA, its RSA preference) can disagree with the
+//   - a name with no eligible import in this hello's one snapshot
+//     (certSnapshot.eligibleImport: a usable import, for a deployment host,
+//     meaning this box routes it or some box's edges file homes it exactly)
+//     goes to the inner chain: every other name is served exactly as
+//     before;
+//   - a name a wildcard covers is answered by coveredCert (wildcardfit.go),
+//     the one selection the wildcard layer uses too: the wildcard if the
+//     hello accepts it, else exact's answer (snapshot then disk, <host> then
+//     <host>+rsa), else the import if the hello accepts it, else the
+//     wildcard. The answer is terminal (Astra branch R1 P1, R2 P1). The
+//     wildcard layer above already answers every name it finds covered,
+//     without coming here (Astra branch R3 P1), so this branch is only
+//     reached when that layer found no wildcard a moment earlier;
+//   - an uncovered name gets chooseCert's answer, over the mirror's CARLOS
+//     entries (<host>, <host>+rsa) and the import, returned directly. The
+//     inner chain is NOT consulted while a candidate suits, so no choice of
+//     its own (helloSupportsECDSA, its RSA preference) can disagree with the
 //     invariant chooseCert keeps (Astra spec R2 P1-4);
-//   - only when chooseCert finds nothing the hello supports does the hello
-//     go to the inner chain, where the issuer's HostPolicy refuses an
-//     imported name until some box publishes it pointing.
+//   - only for an uncovered name, when chooseCert finds nothing the hello
+//     supports, does the hello go to the inner chain, where the issuer's
+//     HostPolicy refuses an imported name until some box publishes it
+//     pointing.
 //
 // Because hellos for an imported name stop here, autocert does not arm the
 // issuer's renewal timer for it from a handshake. The cert warm does: it
@@ -122,8 +162,14 @@ func (m *certMirror) holdsUsableImport(host string, now time.Time) bool {
 // restarts never resurrects a removed import from its disk; a running box
 // stops serving one once a listing no longer returns it. deployed nil serves
 // no import at all. wildcard is the wildcard certificate covering a name
-// (wildcardManager.certFor), nil when there is no wildcard manager.
-func (m *certMirror) wrapImported(inner func(*tls.ClientHelloInfo) (*tls.Certificate, error), deployed func(string) bool, wildcard func(string) *tls.Certificate) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+// (wildcardManager.certFor), nil when there is no wildcard manager. exact is
+// the exactFit coveredCert consults for a covered name; edgeServerTLSConfig
+// passes the wildcard layer's own, exactFor(mirror, localCerts). exact nil
+// is exactFor(m, nil): the snapshot's <host> and <host>+rsa, as before.
+func (m *certMirror) wrapImported(inner func(*tls.ClientHelloInfo) (*tls.Certificate, error), deployed func(string) bool, wildcard func(string) *tls.Certificate, exact exactFit) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if exact == nil {
+		exact = exactFor(m, nil)
+	}
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto {
 			return inner(hello)
@@ -131,19 +177,22 @@ func (m *certMirror) wrapImported(inner func(*tls.ClientHelloInfo) (*tls.Certifi
 		name := serverName(hello.ServerName)
 		now := time.Now()
 		snap := m.snapshot()
-		imp := snap.usableImport(name, now)
-		if imp == nil || deployed == nil || !deployed(name) {
+		imp := snap.eligibleImport(name, now, deployed)
+		if imp == nil {
 			return inner(hello)
 		}
-		// The wildcard first: for a covered name it is what every client got
-		// before the import, and the wildcard layer above passes such a name
-		// down here (wrapGetCertificateImports) only so the import can answer
-		// the clients the wildcard does not suit.
-		var wild *tls.Certificate
+		// Covered: the wildcard layer above answers every name it finds
+		// covered itself (wrapGetCertificateImports), so a covered name gets
+		// here only when that layer's check a moment earlier found no
+		// wildcard. The answer is coveredCert's, the same one that layer
+		// gives, and it is terminal: falling through would let autocert
+		// order.
 		if wildcard != nil {
-			wild = wildcard(name)
+			if wild := wildcard(name); wild != nil {
+				return coveredCert(hello, name, now, wild, exact, imp), nil
+			}
 		}
-		carlos := []*tls.Certificate{wild, snap.certs[name], snap.certs[name+"+rsa"]}
+		carlos := []*tls.Certificate{snap.certs[name], snap.certs[name+"+rsa"]}
 		if c := chooseCert(hello, carlos, imp, now, name); c != nil {
 			return c, nil
 		}

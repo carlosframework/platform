@@ -77,6 +77,12 @@ func importPEM(t *testing.T, ca *e2eCA, b domains.ImportBinding, host string, rs
 		}
 		priv = k
 	}
+	return importPEMKey(t, ca, b, host, priv, notBefore, notAfter)
+}
+
+// importPEMKey is importPEM with the certificate key given.
+func importPEMKey(t *testing.T, ca *e2eCA, b domains.ImportBinding, host string, priv crypto.Signer, notBefore, notAfter time.Time) []byte {
+	t.Helper()
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 96))
 	if err != nil {
 		t.Fatal(err)
@@ -418,7 +424,7 @@ func importLayer(t *testing.T, s release.Store, deployed func(string) bool) (fun
 	m := newCertMirror(s, nil)
 	refreshMirror(t, m)
 	p := &innerProbe{}
-	return m.wrapImported(p.get, deployed, nil), p, m
+	return m.wrapImported(p.get, deployed, nil, nil), p, m
 }
 
 // A usable import is served to a hello no CARLOS certificate suits, for a
@@ -476,7 +482,7 @@ func realLayer(t *testing.T, s release.Store) func(*tls.ClientHelloInfo) (*tls.C
 	m := newCertMirror(s, nil)
 	inner, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), importHost)
 	refreshMirror(t, m)
-	return m.wrapImported(inner, deployedOnly(importHost), nil)
+	return m.wrapImported(inner, deployedOnly(importHost), nil, nil)
 }
 
 func entryLeaf(t *testing.T, body []byte) *x509.Certificate {
@@ -955,7 +961,7 @@ func TestImportTLS13OnlyECDSAClientGetsASupportedCertificate(t *testing.T) {
 	m := newCertMirror(s, nil)
 	inner, _ := gatedChain(t, m, autocert.DirCache(t.TempDir()), importHost)
 	refreshMirror(t, m)
-	get := m.wrapImported(inner, deployedOnly(importHost), nil)
+	get := m.wrapImported(inner, deployedOnly(importHost), nil, nil)
 
 	tls13ECDSA := &tls.ClientHelloInfo{
 		ServerName:        importHost,
@@ -1292,8 +1298,8 @@ func TestImportUnderAWildcardThroughTheWholeChain(t *testing.T) {
 	w.mu.Unlock()
 
 	deployed := deployedOnly(importHost, plain)
-	chain := m.wrapImported(inner, deployed, w.certFor)
-	chain = wrapGetCertificateImports(w, chain, func(n string) bool { return m.servesImport(n, deployed) })
+	chain := m.wrapImported(inner, deployed, w.certFor, nil)
+	chain = wrapGetCertificateImports(w, chain, m.importFor(deployed), exactFor(m, nil))
 
 	c, err := chain(rsaOnlyHello(importHost))
 	if err != nil || c == nil || !c.Leaf.Equal(leafOfImport(t, rsaImport)) {

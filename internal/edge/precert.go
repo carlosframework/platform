@@ -225,7 +225,7 @@ func dns01OrderFunc(cache autocert.Cache, directory string, dns dnsProvider, del
 		if err != nil {
 			return nil, nil, err
 		}
-		return dns01Order(ctx, cache, directory, dns, host, fqdn, "pre-issue "+host)
+		return dns01Order(ctx, cache, directory, dns, host, fqdn, "pre-issue "+host, preIssueKeyCurve)
 	}
 }
 

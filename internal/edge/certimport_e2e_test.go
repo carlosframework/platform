@@ -54,7 +54,7 @@ func TestImportE2EServeBeforePointingThenCarlosThenRemoval(t *testing.T) {
 	perHost := map[*e2eEdge]func(*tls.ClientHelloInfo) (*tls.Certificate, error){}
 	for _, b := range []*e2eEdge{edgeA, edgeB} {
 		perHost[b] = b.getCert
-		full[b] = b.mirror.wrapImported(b.getCert, b.edge.deploymentHost, nil)
+		full[b] = b.mirror.wrapImported(b.getCert, b.edge.deploymentHost, nil, nil)
 		b.tlsConfig.GetCertificate = full[b]
 	}
 	lnA, lnB := edgeA.serveTLS(t), edgeB.serveTLS(t)

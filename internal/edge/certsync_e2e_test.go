@@ -138,7 +138,9 @@ type fakeACMEValidation struct {
 
 func newFakeACME(t *testing.T) *fakeACME {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// A P-384 root, like the real CA's ECDSA hierarchy: it signs P-256 and
+	// P-384 leaves alike.
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,17 +376,25 @@ func decodeJWS(r *http.Request) (map[string]json.RawMessage, []byte, error) {
 	return protected, payload, nil
 }
 
-// jwkThumbprintFromJSON reconstructs the P-256 public key from a JWK and hands
-// it to acme.JWKThumbprint — the library's OWN canonicalization, so the
-// expected key authorization is computed the way a real CA computes it rather
-// than by hashing whatever bytes happened to be on the wire.
+// jwkThumbprintFromJSON reconstructs the EC public key from a JWK, on the
+// curve it declares (P-256 for autocert's account, P-384 for a fresh DNS-01
+// account), and hands it to acme.JWKThumbprint — the library's OWN
+// canonicalization, so the expected key authorization is computed the way a
+// real CA computes it rather than by hashing whatever bytes happened to be on
+// the wire.
 func jwkThumbprintFromJSON(raw json.RawMessage) (string, error) {
 	var jwk struct{ Crv, Kty, X, Y string }
 	if err := json.Unmarshal(raw, &jwk); err != nil {
 		return "", fmt.Errorf("jwk JSON: %w", err)
 	}
-	if jwk.Kty != "EC" || jwk.Crv != "P-256" {
-		return "", fmt.Errorf("jwk kty/crv = %q/%q, want EC/P-256 (autocert's account key)", jwk.Kty, jwk.Crv)
+	var curve elliptic.Curve
+	switch {
+	case jwk.Kty == "EC" && jwk.Crv == "P-256":
+		curve = elliptic.P256()
+	case jwk.Kty == "EC" && jwk.Crv == "P-384":
+		curve = elliptic.P384()
+	default:
+		return "", fmt.Errorf("jwk kty/crv = %q/%q, want EC/P-256 or EC/P-384", jwk.Kty, jwk.Crv)
 	}
 	x, err := base64.RawURLEncoding.DecodeString(jwk.X)
 	if err != nil {
@@ -394,7 +404,7 @@ func jwkThumbprintFromJSON(raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("jwk y: %w", err)
 	}
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, x...), y...))
+	pub, err := ecdsa.ParseUncompressedPublicKey(curve, append(append([]byte{4}, x...), y...))
 	if err != nil {
 		return "", fmt.Errorf("jwk point: %w", err)
 	}

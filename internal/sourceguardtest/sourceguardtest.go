@@ -1,10 +1,11 @@
 // Package sourceguardtest is the machinery the source-scanning guards share:
-// TestOnlySealKeyForBuildsSealers (internal/console) and
-// TestBoxOpenersUseLoadedKeys (internal/appconfig). It lists and
-// type-checks the module as a linux/amd64 build compiles it, and finds the
-// identifiers a declaration writes. Each guard keeps its own rules,
-// allowlists and fixtures. Only test files may import it;
-// TestBoxOpenersUseLoadedKeys holds that.
+// TestOnlySealKeyForBuildsSealers (internal/console),
+// TestBoxOpenersUseLoadedKeys (internal/appconfig) and
+// TestTLSKeyExchangeStaysHybrid (internal/edge). It lists and type-checks
+// the module as a linux/amd64 build compiles it, or as any shipped target
+// does (LoadFor, ShippedTargets), and finds the identifiers a declaration
+// writes. Each guard keeps its own rules, allowlists and fixtures. Only test
+// files may import it; TestBoxOpenersUseLoadedKeys holds that.
 package sourceguardtest
 
 import (
@@ -12,6 +13,10 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -19,8 +24,58 @@ import (
 
 // Env type-checks the files a linux/amd64 build compiles. Each guard checks
 // the files build constraints leave out with a walk of its own.
-func Env() []string {
-	return append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+func Env() []string { return EnvFor("linux", "amd64") }
+
+// EnvFor is the go command's environment for one target, built as releases
+// build it: no cgo, and no enclosing go.work.
+func EnvFor(goos, goarch string) []string {
+	return append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0", "GOWORK=off")
+}
+
+// crossTarget is one GOOS=... GOARCH=... pair in .amadan/checks/cross.
+var crossTarget = regexp.MustCompile(`GOOS=([a-z0-9]+) GOARCH=([a-z0-9]+)`)
+
+// ShippedTargets is every GOOS/GOARCH the module ships for: the targets
+// .amadan/checks/cross cross-compiles, plus linux/amd64, which the gate
+// builds. It reads them from the script, so a target added there is
+// guarded too, and fails if it finds fewer than six: a script that no
+// longer spells them GOOS=x GOARCH=y would otherwise shrink every
+// per-target guard without a word. The order is sorted, goos then goarch.
+func ShippedTargets(t testing.TB, root string) [][2]string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join(root, ".amadan", "checks", "cross"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[2]string]bool{{"linux", "amd64"}: true}
+	for i, line := range strings.Split(string(src), "\n") {
+		n := strings.Count(line, "GOOS=")
+		if n == 0 {
+			continue
+		}
+		pairs := crossTarget.FindAllStringSubmatch(line, -1)
+		for _, m := range pairs {
+			seen[[2]string{m[1], m[2]}] = true
+		}
+		// GOOS="$GOOS" passes on the target a case arm chose; it names none.
+		if len(pairs)+strings.Count(line, `GOOS="$`) != n {
+			t.Fatalf(".amadan/checks/cross:%d sets GOOS in a form ShippedTargets cannot read (want GOOS=x GOARCH=y): %s", i+1, strings.TrimSpace(line))
+		}
+	}
+	var out [][2]string
+	for target := range seen {
+		out = append(out, target)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] < out[j][0]
+		}
+		return out[i][1] < out[j][1]
+	})
+	if len(out) < 6 {
+		t.Fatalf("found %d shipped targets in .amadan/checks/cross plus linux/amd64 (%v), want at least 6", len(out), out)
+	}
+	return out
 }
 
 // List is every package under root ("./..."): names, imports and files
@@ -39,12 +94,18 @@ func List(t testing.TB, root string) []*packages.Package {
 	return pkgs
 }
 
-// Load type-checks the named packages from source, with overlay laid over
-// the files on disk (go list's overlay, so a fixture resolves exactly as
-// real code would).
+// Load type-checks the named packages from source as linux/amd64 compiles
+// them, with overlay laid over the files on disk (go list's overlay, so a
+// fixture resolves exactly as real code would).
 func Load(t testing.TB, root string, overlay map[string][]byte, paths []string) []*packages.Package {
 	t.Helper()
-	cfg := &packages.Config{Dir: root, Env: Env(), Overlay: overlay,
+	return LoadFor(t, root, "linux", "amd64", overlay, paths)
+}
+
+// LoadFor is Load for the target goos/goarch.
+func LoadFor(t testing.TB, root, goos, goarch string, overlay map[string][]byte, paths []string) []*packages.Package {
+	t.Helper()
+	cfg := &packages.Config{Dir: root, Env: EnvFor(goos, goarch), Overlay: overlay,
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax |
 			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports}
 	pkgs, err := packages.Load(cfg, paths...)
@@ -52,7 +113,7 @@ func Load(t testing.TB, root string, overlay map[string][]byte, paths []string) 
 		t.Fatal(err)
 	}
 	if packages.PrintErrors(pkgs) > 0 {
-		t.Fatal("type-checking the guarded packages failed")
+		t.Fatalf("type-checking the guarded packages for %s/%s failed", goos, goarch)
 	}
 	return pkgs
 }

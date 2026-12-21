@@ -755,7 +755,7 @@ const noZoneRetry = 12 * time.Hour
 // obtain runs one full ACME DNS-01 issuance for *.parent and swaps the
 // result in.
 func (w *wildcardManager) obtain(ctx context.Context, parent string) error {
-	cert, certKey, err := dns01Order(ctx, w.cache, w.directory, w.dns, "*."+parent, w.challengeFQDN(parent), "wildcard *."+parent)
+	cert, certKey, err := dns01Order(ctx, w.cache, w.directory, w.dns, "*."+parent, w.challengeFQDN(parent), "wildcard *."+parent, wildcardKeyCurve)
 	if err != nil {
 		return err
 	}
@@ -776,14 +776,25 @@ func (w *wildcardManager) obtain(ctx context.Context, parent string) error {
 	return nil
 }
 
+// wildcardKeyCurve is the curve of every wildcard certificate key (spec
+// 2026-12-21-pq-cert-keys §1).
+var wildcardKeyCurve = elliptic.P384()
+
+// preIssueKeyCurve is the curve of pre-issued exact-name certificate keys
+// (spec 2026-12-21-pq-cert-keys §1). It stays P-256 for now and moves with
+// the per-host bump.
+var preIssueKeyCurve = elliptic.P256()
+
 // dns01Order runs one ACME order for a single identifier over DNS-01 and
 // returns the issued chain with its fresh key. It is the CA conversation and
 // nothing else: the caller decides what the result must cover and where it
 // is kept. Two callers share it, and with it the deployment's one DNS-01 ACME
 // account: the wildcard manager above (identifier "*.<parent>") and the
 // pre-issuer (precert.go, an exact hostname). label names the work in log
-// lines ("wildcard *.<parent>", "pre-issue <host>").
-func dns01Order(ctx context.Context, cache autocert.Cache, directory string, dns dnsProvider, identifier, challengeFQDN, label string) (*tls.Certificate, *ecdsa.PrivateKey, error) {
+// lines ("wildcard *.<parent>", "pre-issue <host>"). curve is the curve of
+// the certificate key minted for this order: wildcardKeyCurve or
+// preIssueKeyCurve.
+func dns01Order(ctx context.Context, cache autocert.Cache, directory string, dns dnsProvider, identifier, challengeFQDN, label string, curve elliptic.Curve) (*tls.Certificate, *ecdsa.PrivateKey, error) {
 	// Before the CA hears anything: can the provider publish the challenge
 	// at all? A parent whose zone lives elsewhere (per-account platform
 	// parents on a deployment whose apps domain is not in the provider's
@@ -816,7 +827,7 @@ func dns01Order(ctx context.Context, cache autocert.Cache, directory string, dns
 		}
 	}
 
-	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	certKey, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -973,7 +984,10 @@ func dns01AccountKey(ctx context.Context, cache autocert.Cache) (*ecdsa.PrivateK
 		// and let obtain()'s hourly retry come back around.
 		return nil, err
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// A fresh account key is P-384 (spec 2026-12-21-pq-cert-keys §1). A key
+	// already stored is loaded above whatever its curve: re-keying would
+	// register a second ACME account for nothing.
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -1177,18 +1191,35 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 // everything else to inner (autocert's per-host path) — split out so the
 // fall-through contract is testable without a TLS listener.
 func wrapGetCertificate(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	return wrapGetCertificateImports(w, inner, nil)
+	return wrapGetCertificateImports(w, inner, nil, nil)
 }
 
-// wrapGetCertificateImports is wrapGetCertificate with one exception: an
-// exact name imported reports true for (an imported certificate the import
-// layer would serve, #1429) is passed down to inner, the import layer, even
-// when a wildcard covers it. There the wildcard is one of chooseCert's CARLOS
-// candidates, still preferred over the import for every client it suits, and
-// the import answers the clients it does not (an RSA-only client under an
-// ECDSA wildcard). Every other name is answered exactly as before. imported
-// nil passes nothing down.
-func wrapGetCertificateImports(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error), imported func(string) bool) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+// wrapGetCertificateImports is wrapGetCertificate with the imports layer
+// and the exact lookup added.
+//
+// The invariant: a name the wildcard covers never reaches inner, except in a
+// tls-alpn-01 hello. Coverage is decided first, on the raw SNI as it always
+// has been (w.certFor). A covered name is answered here, terminally, by
+// coveredCert (wildcardfit.go): the wildcard if the hello accepts it, else an
+// existing exact CARLOS certificate it accepts (exactFor), else the eligible
+// import if it accepts that, else the wildcard. Never autocert, and never
+// the import layer below, which only this layer's own answer could make
+// disagree (Astra branch R3 P1).
+//
+// The import passed to coveredCert comes from imports, called once per
+// covered hello: certMirror.importFor takes one snapshot and returns
+// certSnapshot.eligibleImport from it, the same rule the import layer
+// (wrapImported) uses. There is no second observation for the import to
+// vanish or expire between. imports nil means no import is eligible.
+//
+// An uncovered name goes to inner as before (the import layer, then the
+// mirror and autocert). No path here orders: exact reads only what already
+// exists, imports reads only the mirror's memory, and the wildcard's fast
+// path reads nothing.
+//
+// imports and exact both nil is the previous behaviour exactly: the
+// wildcard for every covered name (wrapGetCertificate, the devbox).
+func wrapGetCertificateImports(w *wildcardManager, inner func(*tls.ClientHelloInfo) (*tls.Certificate, error), imports importLookup, exact exactFit) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		// A tls-alpn-01 validation handshake must reach autocert's challenge
 		// cert, never the wildcard — the CA is probing the per-host order the
@@ -1196,13 +1227,26 @@ func wrapGetCertificateImports(w *wildcardManager, inner func(*tls.ClientHelloIn
 		if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto {
 			return inner(hello)
 		}
-		if imported != nil && imported(serverName(hello.ServerName)) {
+		// Coverage first, and decisive: from here a covered name is
+		// answered by this layer alone.
+		c := w.certFor(hello.ServerName)
+		if c == nil {
 			return inner(hello)
 		}
-		if c := w.certFor(hello.ServerName); c != nil {
+		if imports == nil && exact == nil {
 			return c, nil
 		}
-		return inner(hello)
+		// The exact lookup and the import use the normalised name, as the
+		// import layer does.
+		name := serverName(hello.ServerName)
+		now := time.Now()
+		var imp *tls.Certificate
+		if imports != nil {
+			imp = imports(name, now)
+		}
+		// certFor checks only NotAfter; coveredCert's usableAt also catches
+		// a wildcard that is not valid yet.
+		return coveredCert(hello, name, now, c, exact, imp), nil
 	}
 }
 

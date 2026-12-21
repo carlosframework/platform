@@ -22,12 +22,21 @@ GOARCH ?=
 test:
 	.amadan/test-gate.sh
 
+# Each release recipe's build line starts with exactly the text of
+# tlsGodebugBuildPrefix (internal/edge/tlskex_guard_test.go, pq-cert-keys
+# spec section 2b). No other line of this file may name the workspace
+# variable or spell out the Go build command, comments included, and that
+# line runs it once. The build's other settings are exported to it from
+# target variables instead.
+build build-console: export GOOS := $(GOOS)
+build build-console: export GOARCH := $(GOARCH)
+
 build:
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -ldflags "$(LDFLAGS)" -o carlos .
+	CGO_ENABLED=0 GOWORK=off go build -ldflags "$(LDFLAGS)" -o carlos .
 
 build-console:
 	@test -n "$(COMMIT)" || { echo "build-console: git can't say which commit this is, so the console couldn't name it. Build from a git checkout." >&2; exit 1; }
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o console ./cmd/console
+	CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags "$(LDFLAGS)" -o console ./cmd/console
 
 # The media engine's arm64 image (deploy/media-image/README.md). The image's
 # time is the commit's and its build id is cut from the full commit hash, so
@@ -43,8 +52,13 @@ MEDIA_IMAGE_CREATED ?= $(shell TZ=UTC git log -1 --format=%cd --date=format-loca
 MEDIA_IMAGE_SNAPSHOT ?= $(shell date -u +%Y%m%dT000000Z)
 MEDIA_IMAGE_BASE ?= $(shell sed -n 's/^\# base //p' $(MEDIA_IMAGE_LOCK))
 
+# override: a GOOS or GOARCH on the command line must not retarget it.
+media-image-binary: override export GOTOOLCHAIN = $(MEDIA_IMAGE_GO)
+media-image-binary: override export GOOS := linux
+media-image-binary: override export GOARCH := arm64
+
 media-image-binary:
-	GOTOOLCHAIN=$(MEDIA_IMAGE_GO) CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags "$(MEDIA_IMAGE_LDFLAGS)" -o $(MEDIA_IMAGE_BINARY) ./cmd/carlos-media
+	CGO_ENABLED=0 GOWORK=off go build -trimpath -buildvcs=false -ldflags "$(MEDIA_IMAGE_LDFLAGS)" -o $(MEDIA_IMAGE_BINARY) ./cmd/carlos-media
 
 media-image: media-image-binary
 	GOTOOLCHAIN=$(MEDIA_IMAGE_GO) GOOS= GOARCH= go run ./cmd/mediaimage build --lock $(MEDIA_IMAGE_LOCK) --binary $(MEDIA_IMAGE_BINARY) --created $(MEDIA_IMAGE_CREATED) --cache $(MEDIA_IMAGE_CACHE) --out dist/media-image
