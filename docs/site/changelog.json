@@ -3,6 +3,113 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.66.1",
+      "date": "2026-12-21",
+      "sha": "08386e72d7137053cc4b66f315d9807f60aa5065",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.66.1",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Give your static site its own \"page not found\".** Put a `404.html` at the top of the site directory, and visitors get that page, with a 404 status, when nothing else matches. A `_redirects` rule that sets its own 404 page still comes first. Without a `404.html`, you get a plain text 404 as before.\n- **Fewer errors while a server restarts.** When a box restarts or gets busy, other boxes now hold page loads for it for up to eight seconds, instead of answering \"503 Service Unavailable\" straight away. Uploads and WebSocket connections still aren't held.\n- **Accounts with unlimited email at launch are no longer held to 5 an hour.** The hourly limit from the Free plan was left in place by mistake, so a few emails in a row could pause every email key on the account. Your account picks up the fix when the console is updated.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time. The restart change is on the boxes that pass requests on, so a box's restart only gets the benefit once the boxes sending to it run this release.\n- **Turn off the wait if you'd rather refuse at once.** Set `CARLOS_BACKHAUL_QUEUE=off` on the box that sends the requests and restart `carlos-edge`. Up to 64 requests can wait for each destination box, and 128 in total on one box. With `CARLOS_BACKHAUL_FAIR_SHARE=enforce`, one visitor can hold at most 16 of those places."
+      },
+      "changes": [
+        {
+          "sha": "08386e72d7137053cc4b66f315d9807f60aa5065",
+          "date": "2026-12-21",
+          "subject": "Carry the hourly email allowance into launch sponsorships",
+          "branch": "launch-sponsor-email-hour",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/launch-sponsor-email-hour",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell"
+            }
+          ]
+        },
+        {
+          "sha": "78147e5a7d73422e00166ad198ed6a234da283ca",
+          "date": "2026-12-21",
+          "subject": "Add v0.66.0 to the platform changelog",
+          "branch": "changelog-v0.66.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.66.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "1fbad8970c8dde44f4b36187fc7203a3a86cf402",
+          "date": "2026-12-21",
+          "subject": "Let forwarded reads wait for a slot during restarts (#2049)",
+          "branch": "restart-forwards-2049",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/restart-forwards-2049",
+          "commits": 12,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2049,
+              "title": "Restarting a busy box makes other boxes refuse requests to it",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "7bbb2ef84d213056296b577b91c723b6b2010ffe",
+          "date": "2026-12-20",
+          "subject": "Static sites: serve the tree's own 404.html for missing paths (#2050)",
+          "branch": "static-404-page",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/static-404-page",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 2030,
+              "title": "TestServeMediaWiring flakes: serve exited before listening",
+              "state": "open"
+            },
+            {
+              "id": 2050,
+              "title": "Static sites: serve the site's own 404.html for missing paths",
+              "state": "closed"
+            },
+            {
+              "id": 2051,
+              "title": "Review: static sites serve their own 404.html (#2050)",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#a-not-found-page-for-a-static-site",
+            "/docs/cli#response-headers-for-a-static-site"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.66.0",
       "date": "2026-12-20",
       "sha": "7322b243cebb68eb08f6741f9361a8c23ae5a00b",
