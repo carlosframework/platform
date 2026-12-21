@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -192,5 +193,39 @@ func TestPlanHoldsLiftOnlyUnderTheOneResumeRule(t *testing.T) {
 	}
 	if !senderState(t, fx, "shop").Active || !senderState(t, fx, "blog").Active {
 		t.Fatal("a free hour did not lift the plan holds")
+	}
+}
+
+func TestLaunchSponsorshipMailAcrossApps(t *testing.T) {
+	fx := planMailFixture(t)
+	sponsorFixtureAccount(t, fx)
+	cat := draftFreeStorageCatalog(t)
+	cat.Ceilings.EmailPerDay = 6
+	fx.srv.cfg.PlanCatalog = cat
+	ctx := t.Context()
+	at := time.Now().UTC()
+	for i := range 5 {
+		id := fmt.Sprintf("send-%d", i)
+		ev := sentBy("shop", mail.Event{Type: mail.EventSend, MessageID: id, SentAt: at, At: at})
+		fx.srv.recordAndEnforceMail(ctx, ev, id)
+	}
+	if n, err := fx.st.AccountHourSends(ctx, release.OpsAccount, at); err != nil || n != 5 {
+		t.Fatalf("hourly sends = %d, %v, want 5", n, err)
+	}
+	for _, app := range []string{"shop", "blog"} {
+		if !senderState(t, fx, app).Active {
+			t.Errorf("%s paused after five sends by shop", app)
+		}
+	}
+
+	// The catalog's daily safety ceiling still holds both senders.
+	hourSends(t, fx, "shop", 1, at)
+	if paused, err := fx.srv.enforceAccountMail(ctx, release.OpsAccount, at); err != nil || !paused {
+		t.Fatalf("at the daily ceiling: paused %v, %v", paused, err)
+	}
+	for _, app := range []string{"shop", "blog"} {
+		if p := senderState(t, fx, app); p.Active || p.PauseKind != mail.PauseKindPlan {
+			t.Errorf("%s at the daily ceiling: active %v, kind %q", app, p.Active, p.PauseKind)
+		}
 	}
 }

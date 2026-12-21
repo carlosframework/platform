@@ -93,6 +93,7 @@ func sponsorUnlimited() plans.Limits {
 		StorageBytes:        sponsorMost,
 		StorageSelfServe:    true,
 		EmailPerDay:         sponsorMost,
+		EmailPerHour:        sponsorMost,
 		BandwidthBytesMonth: sponsorMost,
 		PDFRendersMonth:     sponsorMost,
 		MediaMinutesMonth:   sponsorMost,
@@ -122,7 +123,7 @@ func sponsorUnlimited() plans.Limits {
 // THE CARRY INVARIANT (Task 6 fix round 2, enforced here and only here):
 // before plans serve, every launch-sponsored account has the current
 // unlimited figures. With a catalog, launch sponsorships written before
-// the PDF service or media conversion are carried forward
+// the PDF service, media conversion or hourly email limit are updated
 // (carryLaunchFiguresTx) in the same transaction that records or clears
 // the rule (Store.StartLaunchSponsorship, Store.clearLaunchRuleCarrying),
 // and that transaction's first statement is the rule write, so it holds
@@ -205,15 +206,13 @@ func (s *Store) clearLaunchRuleCarrying(ctx context.Context, launch plans.Limits
 	return n, tx.Commit()
 }
 
-// launchCarried are the launch figures added after launch sponsorships
-// were first written (2026-11-02): pdf_renders_month (the PDF service,
-// 2026-11-03) and media_minutes_month (media conversion). A launch row
-// lacking one gets its plan's figure (Free's 100 PDFs, 30 media minutes)
-// while every other figure is unlimited.
+// launchCarried lists allowances added after the first launch sponsorships.
+// Without a stored override, the account inherits its plan's limit.
 var launchCarried = []struct {
 	key string                                     // the field's JSON name
 	set func(l *plans.Limits, launch plans.Limits) // copies launch's figure into l
 }{
+	{"email_per_hour", func(l *plans.Limits, launch plans.Limits) { l.EmailPerHour = launch.EmailPerHour }},
 	{"pdf_renders_month", func(l *plans.Limits, launch plans.Limits) { l.PDFRendersMonth = launch.PDFRendersMonth }},
 	{"media_minutes_month", func(l *plans.Limits, launch plans.Limits) { l.MediaMinutesMonth = launch.MediaMinutesMonth }},
 }

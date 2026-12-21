@@ -133,7 +133,10 @@ func TestSponsorUnlimitedOverflowsNothing(t *testing.T) {
 		if p.Limits.RateBurst == 0 {
 			want.RateBurst = got.RateBurst
 		}
-		// So does media minutes at zero, no limit (generousRate).
+		// Zero also means no limit for hourly email and media minutes.
+		if p.Limits.EmailPerHour == 0 {
+			want.EmailPerHour = 0
+		}
 		if p.Limits.MediaMinutesMonth == 0 {
 			want.MediaMinutesMonth = 0
 		}
@@ -572,4 +575,54 @@ func TestAccountInsertAndItsSponsorshipAreOneCommit(t *testing.T) {
 	}
 	assertSponsoredRow(t, fx.st, 603)
 	assertSponsorInvariant(t, fx.st, sponsorCutoffAt)
+}
+
+func TestLaunchSponsorshipCarriesEmailPerHour(t *testing.T) {
+	fx := newConsoleFixture(t)
+	cat := draftFreeStorageCatalog(t)
+	fx.srv.cfg.PlanCatalog = cat
+	newlySponsored := planAccount(t, fx, 501)
+	existing := planAccount(t, fx, 502)
+	free := newPlanAccount(t, fx, 503, cat.SponsorCutoff())
+	operator := planAccount(t, fx, 504)
+	billing := planAccount(t, fx, 505)
+	edited := planAccount(t, fx, 506)
+
+	old := sponsorUnlimited()
+	old.EmailPerHour = 0 // omitted from the original launch rows
+	putPlanRow(t, fx.st, existing.ID, PlanSourceSponsored, old, planSponsorReason, planDefaultActor)
+	putPlanRow(t, fx.st, operator.ID, PlanSourceSponsored, old, "custom", "ops@example.com")
+	putPlanRow(t, fx.st, billing.ID, PlanSourceBilling, old, planSponsorReason, planDefaultActor)
+	custom := old
+	custom.EmailPerHour = 12
+	putPlanRow(t, fx.st, edited.ID, PlanSourceSponsored, custom, planSponsorReason, planDefaultActor)
+	before := planRowsNow(t, fx.st)
+
+	if _, err := SettleLaunchSponsorship(fx.st, cat, planNow); err != nil {
+		t.Fatal(err)
+	}
+	for acct, want := range map[*Account]int{
+		newlySponsored: sponsorMost, existing: sponsorMost, free: 5,
+		operator: 5, billing: 5, edited: 12,
+	} {
+		l, err := fx.srv.EffectiveLimits(acct)
+		if err != nil || l == nil || l.EmailPerHour != want {
+			t.Errorf("account %d: limits %+v, %v, want %d emails per hour", acct.ID, l, err, want)
+		}
+	}
+	after := planRowsNow(t, fx.st)
+	if after[existing.ID].revision != before[existing.ID].revision+1 {
+		t.Error("migration did not bump the launch row's revision for publication")
+	}
+	for _, acct := range []*Account{operator, billing, edited} {
+		if after[acct.ID] != before[acct.ID] {
+			t.Errorf("rewrote account %d", acct.ID)
+		}
+	}
+	if _, err := SettleLaunchSponsorship(fx.st, cat, planNow.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if planRowsNow(t, fx.st)[existing.ID] != after[existing.ID] {
+		t.Error("second start rewrote the migrated row")
+	}
 }
