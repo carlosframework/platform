@@ -3,6 +3,339 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.67.0",
+      "date": "2026-12-22",
+      "sha": "4885615f384d0d484648241683a74fc183f12fb3",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.67.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **A cleaner sign-in.** Signing in, entering a code, following an emailed link and approving an agent or a session now all happen on one centred card in the console. The steps and the wording haven't changed.\n- **Tidier pages in front of your apps.** The password and sign-in pages your visitors see, and the pages shown when an app is starting, unavailable, offline or behind a private link, now share one plain card in light and dark. They carry no Carloku name or colour, so they suit any app. Their text and status codes haven't changed.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **Turn on the Carloku look with `CARLOS_CONSOLE_THEME=carloku`.** Set it on the console and restart it to add the Carloku colours, typeface and logo to the sign-in card. Without it the card is neutral. Any other value stops the console from starting.\n- **Sell domain endings that don't allow WHOIS privacy.** In the domain catalog, set `\"whois_privacy\": false` for an ending whose registry doesn't allow privacy. Buyers are told before they pay that the registry may publish their name and contact details, and the order goes through without privacy. Upgrade every console before any catalog uses this field: an older console refuses the whole catalog.\n- **Infrastructure plans no longer show a false change to the media reaper.** Its package used to depend on the file permissions of the checkout that built it. It's now the same everywhere and matches what's already deployed, so applying it changes nothing."
+      },
+      "changes": [
+        {
+          "sha": "4885615f384d0d484648241683a74fc183f12fb3",
+          "date": "2026-12-22",
+          "subject": "edge: one neutral card for the pages in front of apps",
+          "branch": "app-door-pages",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/app-door-pages",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "6d96254b46a423ccc8e6dcb19efcc3d89b11b2e7",
+          "date": "2026-12-22",
+          "subject": "Pin the media reaper ZIP entry mode across checkout umasks",
+          "branch": "deterministic-media-reaper-mode",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/deterministic-media-reaper-mode",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude",
+                "codex"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "1565c33dea18b5a82a451434b5221cde39a3d0f8",
+          "date": "2026-12-22",
+          "subject": "domains: sell endings that allow no WHOIS privacy",
+          "branch": "domain-public-whois",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/domain-public-whois",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2086,
+              "title": "Sell domains that need evidence, starting with .ie",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/domains-buying#set-prices-and-verify"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "ab07df7793db9059d8f49612a07656330829cb28",
+          "date": "2026-12-22",
+          "subject": "console: one branded card for sign-in and approvals",
+          "branch": "restyle-signin-approval-screens-brand",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/restyle-signin-approval-screens-brand",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tag": "v0.66.2",
+      "date": "2026-12-22",
+      "sha": "a8d3524e199e21b1a7b618e3926ba4cff536b020",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.66.2",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **A restored instance keeps its password.** If you delete an instance and bring it back with `--restore`, it asks for the same password as before. Until now it came back without one. An instance that used sign-in can't be restored this way: the restore is refused, so it never comes back open to everyone.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time. Finish or abort any offline move before you start. An offline move can only be opened once the console and the box it moves to both run this release.\n- **`carlos instances import --release-for` works on large deployments again.** Before an import takes over a recorded hostname, the console checks that nothing else uses it. That check listed every file in the release store, so with several hundred thousand files it ran out of time and refused the import. It now reads only the records it needs.\n- **Offline moves no longer delete what the target box already held.** If that box has files for the instance from before, the move sets them aside instead. If the instance has a file its owner can't read, the move stops when it seals and names the file, so you can fix it and seal again.\n- **Wildcard certificates now use P-384 keys.** Each one changes the next time it renews, about 30 days before it expires. Certificates for single hostnames stay on P-256. Current browsers and TLS libraries accept both, but a client set up to accept only P-256 can't connect to a name covered only by a wildcard."
+      },
+      "changes": [
+        {
+          "sha": "a8d3524e199e21b1a7b618e3926ba4cff536b020",
+          "date": "2026-12-22",
+          "subject": "console: the import name check walks apps/ by app (#2084)",
+          "branch": "import-name-check",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/import-name-check",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2084,
+              "title": "instances import --release-for: name check lists all of apps/ and never finishes",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d5d4a99878729e2a0500b725d476480a019d9f5e",
+          "date": "2026-12-21",
+          "subject": "docs: add v0.66.1 to the platform changelog",
+          "branch": "changelog-v0.66.1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.66.1",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "009eca1c5b5b5a99dffd25160ebb461c5fdfbe79",
+          "date": "2026-12-21",
+          "subject": "edge: P-384 wildcard and ACME account keys; post-quantum TLS guards",
+          "branch": "pq-cert-keys",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/pq-cert-keys",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1735,
+              "title": "Post-quantum preparedness: inventory and order of work (NSA advisory 2026-12-01)",
+              "state": "open"
+            },
+            {
+              "id": 2057,
+              "title": "Spec: write",
+              "state": "closed"
+            },
+            {
+              "id": 2058,
+              "title": "Spec: Astra review (max 3 rounds)",
+              "state": "closed"
+            },
+            {
+              "id": 2059,
+              "title": "Spec: Paul approved rev 4, approach A (2026-12-21)",
+              "state": "closed"
+            },
+            {
+              "id": 2060,
+              "title": "Plan: write and Astra review",
+              "state": "closed"
+            },
+            {
+              "id": 2061,
+              "title": "Plan: Paul approves",
+              "state": "closed"
+            },
+            {
+              "id": 2062,
+              "title": "Build: P-384 wildcard + DNS-01 account keys (T1)",
+              "state": "closed"
+            },
+            {
+              "id": 2063,
+              "title": "Build: TLS key-exchange source guard",
+              "state": "closed"
+            },
+            {
+              "id": 2064,
+              "title": "Build: end-to-end edge TLS test + mirror agreement",
+              "state": "closed"
+            },
+            {
+              "id": 2065,
+              "title": "Census card and Astra census review (#280)",
+              "state": "closed"
+            },
+            {
+              "id": 2066,
+              "title": "Whole-branch Astra review",
+              "state": "closed"
+            },
+            {
+              "id": 2067,
+              "title": "Hosted CI green with CI-Checks: all",
+              "state": "closed"
+            },
+            {
+              "id": 2068,
+              "title": "Bring to Paul: say merge",
+              "state": "closed"
+            },
+            {
+              "id": 2071,
+              "title": "Build: wildcard selection by compatibility (T2, Astra)",
+              "state": "closed"
+            },
+            {
+              "id": 2072,
+              "title": "Build: extract edgeServerTLSConfig (T3)",
+              "state": "closed"
+            },
+            {
+              "id": 2073,
+              "title": "Build: GODEBUG guard + Makefile GOWORK=off (T6)",
+              "state": "closed"
+            },
+            {
+              "id": 2074,
+              "title": "Build: handshake benchmark P-256 vs P-384 (T7)",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0f42b875251bd501d1f8ce8678954bcf72f0b32c",
+          "date": "2026-12-21",
+          "subject": "moves: offline moves never delete what they can't read (K6)",
+          "branch": "offline-landing-park-unreadable-env",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/offline-landing-park-unreadable-env",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2076,
+              "title": "Offline moves never delete what they can't read (K6)",
+              "state": "open"
+            },
+            {
+              "id": 2077,
+              "title": "Check an offline move can carry the files before stopping the instance",
+              "state": "open"
+            },
+            {
+              "id": 2078,
+              "title": "Refuse an offline move at the start when the target agent is too old",
+              "state": "open"
+            },
+            {
+              "id": 2079,
+              "title": "Judge the target report's age at the offline open door",
+              "state": "open"
+            },
+            {
+              "id": 2080,
+              "title": "Delete the legacy offline admission migration once no deployment needs it",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d367a8cb1219eb268bfe7fc07a303a0fe00e12d5",
+          "date": "2026-12-21",
+          "subject": "console: a restore keeps the instance's settings",
+          "branch": "create-lifetime-tidy",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/create-lifetime-tidy",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2081,
+              "title": "console: a restore keeps the instance's settings",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.66.1",
       "date": "2026-12-21",
       "sha": "08386e72d7137053cc4b66f315d9807f60aa5065",
