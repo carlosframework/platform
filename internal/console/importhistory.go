@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 )
 
@@ -113,6 +115,9 @@ func (s *Server) markImport(ctx context.Context, u provision.HostUse, a importAd
 	}
 	check, err := s.importNameBlock(ctx, rec)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			check += ": timed out"
+		}
 		return unchecked(check)
 	}
 	if check != "" {
@@ -140,7 +145,7 @@ func (s *Server) importNameBlock(ctx context.Context, rec provision.Record) (str
 	if err != nil || slot != nil && (slot.State != provision.SlotRetired || slot.Account != rec.Account || slot.App != rec.App) {
 		return "hostname slot", err
 	}
-	keys, err := s.cfg.Releases.List(ctx, "apps/")
+	keys, err := importRecordKeys(ctx, s.cfg.Releases, host)
 	if err != nil {
 		return "record listing", err
 	}
@@ -170,7 +175,56 @@ func (s *Server) importNameBlock(ctx context.Context, rec provision.Record) (str
 	if err != nil || !clear {
 		return "home storage", err
 	}
+	// Some stores answer whatever the context says. A check that ran out of
+	// time says nothing about the name.
+	if err := ctx.Err(); err != nil {
+		return "name", err
+	}
 	return "", nil
+}
+
+// importRecordKeys lists every key that could be a record at host, under any
+// account and app, trashed and unknown ones included: the host's own
+// instance record key, and every sidecar key.
+//
+// It walks apps/ by its directories, because listing it whole returns every
+// log chunk and release artifact too. On a busy deployment that is hundreds
+// of thousands of keys and far past the door's timeout, so every release
+// import was refused (#2084). A store that does not promise the bucket's
+// ListDirs shape is still listed whole: read as a bucket, it could show no
+// records at all, and the name would look free.
+//
+// Any listing that fails is an error, never a short list.
+func importRecordKeys(ctx context.Context, store release.Store, host string) ([]string, error) {
+	if !release.HasBucketListDirs(store) {
+		return store.List(ctx, "apps/")
+	}
+	accounts, err := store.ListDirs(ctx, "apps/")
+	if err != nil {
+		return nil, err
+	}
+	apps, err := listEach(ctx, accounts, store.ListDirs)
+	if err != nil {
+		return nil, err
+	}
+	prefixes := make([]string, 0, 2*len(apps))
+	for _, app := range apps {
+		prefixes = append(prefixes, app+"instances/"+host+".json", app+"sidecars/")
+	}
+	return listEach(ctx, prefixes, store.List)
+}
+
+// listEach is every prefix's listing, joined in the prefixes' order, or an
+// error if any of them failed.
+func listEach(ctx context.Context, prefixes []string, list func(context.Context, string) ([]string, error)) ([]string, error) {
+	keys, errs := make([][]string, len(prefixes)), make([]error, len(prefixes))
+	forEachLimit(len(prefixes), readConcurrency, func(i int) {
+		keys[i], errs[i] = list(ctx, prefixes[i])
+	})
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return slices.Concat(keys...), nil
 }
 
 func (s *Server) putImportMark(ctx context.Context, u provision.HostUse, etag string) error {
