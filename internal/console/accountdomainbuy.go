@@ -157,7 +157,7 @@ func (s *Server) buyStepQuote(ctx context.Context, acct *Account, name, country 
 		return domainreg.Quote{}, ref
 	}
 	if own != nil {
-		return domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount}, nil
+		return domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount, PublicWhois: own.PublicWhois}, nil
 	}
 	suffix, _ := publicsuffix.PublicSuffix(name)
 	tld, offered := s.cfg.DomainCatalog.TLDs[suffix]
@@ -177,7 +177,7 @@ func (s *Server) buyStepQuote(ctx context.Context, acct *Account, name, country 
 	if price <= 0 {
 		return domainreg.Quote{}, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
 	}
-	return domainreg.Quote{Domain: name, TLD: suffix, Currency: currency, Price: price}, nil
+	return domainreg.Quote{Domain: name, TLD: suffix, Currency: currency, Price: price, PublicWhois: tld.PublicWhois()}, nil
 }
 
 // newAccountBuyView is a step's view, its chips drawn.
@@ -416,7 +416,7 @@ func (s *Server) handleAccountDomainBuyPay(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, app, name, sel, addr, domainreg.Quote{Currency: r.FormValue("currency"), Price: price})
+	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, app, name, sel, addr, domainreg.Quote{Currency: r.FormValue("currency"), Price: price, PublicWhois: r.FormValue("public_whois") == "1"})
 	if changed != nil || (ref != nil && ref.Status == http.StatusUnprocessableEntity && ref.Msg == domainBuyCopy["contactError"]) {
 		s.buyPayAgain(w, r, addr, raw, acct, changed, ref, app, country, picked, &entered)
 		return

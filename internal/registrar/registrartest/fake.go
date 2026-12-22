@@ -17,6 +17,7 @@ type Fake struct {
 	BalanceMoney registrar.Money
 	RegisterErr  error
 	Calls        []string
+	LastRegister registrar.Registration // the newest order sent
 
 	// Transfers, scripted: see RequestTransfer and Advance.
 	TransferChecks map[string]registrar.TransferCheck
@@ -94,6 +95,7 @@ func (f *Fake) Register(ctx context.Context, r registrar.Registration) (registra
 		return clone(stored), nil
 	}
 	f.Calls = append(f.Calls, "register:"+r.Domain)
+	f.LastRegister = r
 	if f.RegisterErr != nil {
 		err := f.RegisterErr
 		f.RegisterErr = nil

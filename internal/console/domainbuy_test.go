@@ -853,7 +853,8 @@ func startQuotedSelection(s *Server, ctx context.Context, acct *Account, app, na
 	if b, _ := s.store.BillingAccount(acct.ID); b != nil && b.Currency != "" {
 		currency = b.Currency
 	}
-	q := domainreg.Quote{Currency: currency, Price: s.cfg.DomainCatalog.TLDs["com"].Register[currency]}
+	q := domainreg.Quote{Currency: currency, Price: s.cfg.DomainCatalog.TLDs["com"].Register[currency],
+		PublicWhois: s.cfg.DomainCatalog.TLDs["com"].PublicWhois()}
 	if own, _ := s.ownLiveDomainPurchase(ctx, acct.ID, name); own != nil {
 		q.Currency, q.Price = own.Currency, own.Amount
 	}

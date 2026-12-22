@@ -232,8 +232,11 @@ func (s *Server) startPurchaseCheckout(ctx context.Context, acct *Account, ps pu
 		}
 		if own != nil {
 			if ps.Confirmed.Currency != own.Currency || ps.Confirmed.Price != own.Amount {
-				changed := domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount}
+				changed := domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount, PublicWhois: own.PublicWhois}
 				return nil, "", &changed, domainBuyStateRefusal("priceChanged", http.StatusConflict)
+			}
+			if own.PublicWhois && !ps.Confirmed.PublicWhois {
+				return nil, "", nil, domainBuyStateRefusal("publicWhois", http.StatusUnprocessableEntity)
 			}
 			p, link, ref := s.resumeDomainPurchase(ctx, own)
 			return p, link, nil, ref

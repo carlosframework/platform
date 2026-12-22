@@ -45,7 +45,7 @@ func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string,
 		return domainreg.Quote{}, ref
 	}
 	if a.own != nil {
-		return domainreg.Quote{Domain: a.own.Domain, Currency: a.own.Currency, Price: a.own.Amount}, nil
+		return domainreg.Quote{Domain: a.own.Domain, Currency: a.own.Currency, Price: a.own.Amount, PublicWhois: a.own.PublicWhois}, nil
 	}
 	name, currency, suffix := a.name, a.currency, a.suffix
 	if !a.offered {
@@ -123,6 +123,12 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	if ref != nil {
 		return nil, "", nil, ref
 	}
+	// Said before payment or not sold: a client that never showed the notice
+	// did not confirm it. Before the resume below, which hands out a link
+	// to pay.
+	if q.PublicWhois && !confirmed.PublicWhois {
+		return nil, "", nil, domainBuyStateRefusal("publicWhois", http.StatusUnprocessableEntity)
+	}
 	name = q.Domain
 	own, ref := s.ownLivePurchaseOfKind(ctx, acct.ID, name, PurchaseKindBuy)
 	if ref != nil {
@@ -156,7 +162,8 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	}
 	tld := q.TLD
 	return s.startPurchaseCheckout(ctx, acct, purchaseStart{Kind: PurchaseKindBuy, App: app, Principal: principal, Confirmed: confirmed,
-		Contact: c, Saved: saved, Price: func(currency string) int64 { return s.cfg.DomainCatalog.TLDs[tld].Register[currency] }}, q)
+		Contact: c, Saved: saved, Price: func(currency string) int64 { return s.cfg.DomainCatalog.TLDs[tld].Register[currency] },
+		Details: purchaseDetails{PublicWhois: q.PublicWhois}}, q)
 }
 
 // insertDomainPurchaseLocked writes the purchase row under the account's
@@ -854,7 +861,7 @@ func (s *Server) registerPurchase(ctx context.Context, p *DomainPurchase) error 
 		}
 	}
 
-	r, err := s.cfg.Registrar.Register(ctx, registrar.Registration{Domain: p.Domain, Years: 1, Nameservers: s.cfg.ZoneHost.Nameservers(), OwnerHandle: p.OwnerHandle, Key: p.ID})
+	r, err := s.cfg.Registrar.Register(ctx, registrar.Registration{Domain: p.Domain, Years: 1, Nameservers: s.cfg.ZoneHost.Nameservers(), OwnerHandle: p.OwnerHandle, Key: p.ID, PublicWhois: p.PublicWhois})
 	if err == nil {
 		return s.registeredPurchase(ctx, p, r)
 	}

@@ -91,6 +91,9 @@ func printDomainQuote(out io.Writer, q domainQuoteResp) {
 		availability = domainsBuyCopy["available"]
 	}
 	fmt.Fprintf(out, domainsBuyCopy["quote"], q.Domain, availability, plans.FormatMinor(q.Currency, q.Price), strings.ToUpper(q.Currency))
+	if q.PublicWhois {
+		fmt.Fprintln(out, domainsBuyCopy["publicWhois"])
+	}
 }
 
 func domainsCheck(ctx context.Context, s *apiSession, acct apiAcct, name, country string, out io.Writer) error {
@@ -112,6 +115,8 @@ type domainPurchaseReq struct {
 	ContactID string             `json:"contact_id,omitempty"`
 	Currency  string             `json:"currency"`
 	Price     int64              `json:"price"`
+	// PublicWhois confirms the printed notice; absent for an older console.
+	PublicWhois bool `json:"public_whois,omitempty"`
 }
 
 type domainBuyOptions struct {

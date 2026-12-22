@@ -1,0 +1,4 @@
+# Census overlay domain-public-whois, written by census-propose (#369). census-ruling-domain-public-whois, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-domain-public-whois.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	118e78e4ecdc00c566cc6451e4309c72bed91255de0ad9cfe32a0a192124dbf7
+@coverage	internal/registrar	1113f72c0a82e63f0dfaaf1eb5b75dbe7e69872d37b1917c95eab888f3be86e2

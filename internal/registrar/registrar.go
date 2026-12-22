@@ -44,6 +44,9 @@ type Registration struct {
 	Nameservers []string
 	OwnerHandle string
 	Key         string // idempotency, the purchase ID
+	// PublicWhois registers without WHOIS privacy, for a registry that
+	// refuses it. The zero value asks for privacy.
+	PublicWhois bool
 }
 
 type Registered struct {

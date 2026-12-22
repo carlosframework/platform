@@ -102,7 +102,7 @@ func (s *Server) handleAPIDomainCheck(w http.ResponseWriter, r *http.Request) {
 		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"domain": q.Domain, "price": q.Price, "currency": q.Currency, "available": true})
+	writeJSON(w, 200, buyQuoteJSON(q))
 }
 
 func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +118,8 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 		ContactID string             `json:"contact_id"`
 		Currency  string             `json:"currency"`
 		Price     int64              `json:"price"`
+		// PublicWhois confirms the check's public_whois was shown.
+		PublicWhois bool `json:"public_whois"`
 	}
 	if !readJSONStrictLimit(w, r, &in, 16<<10) {
 		return
@@ -139,9 +141,11 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
-	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, in.App, in.Name, sel, addr, domainreg.Quote{Currency: in.Currency, Price: in.Price})
+	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, in.App, in.Name, sel, addr, domainreg.Quote{Currency: in.Currency, Price: in.Price, PublicWhois: in.PublicWhois})
 	if changed != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": ref.Msg, "code": "price_changed", "domain": changed.Domain, "currency": changed.Currency, "price": changed.Price, "available": true})
+		out := buyQuoteJSON(*changed)
+		out["error"], out["code"] = ref.Msg, "price_changed"
+		writeJSON(w, http.StatusConflict, out)
 		return
 	}
 	if ref != nil {
@@ -564,4 +568,14 @@ func (s *Server) handleAPIDomainContactRemove(w http.ResponseWriter, r *http.Req
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"id": id, "removed": true})
 	}
+}
+
+// buyQuoteJSON is a buy quote's answer. public_whois is present only when
+// the ending has no WHOIS privacy.
+func buyQuoteJSON(q domainreg.Quote) map[string]any {
+	out := map[string]any{"domain": q.Domain, "price": q.Price, "currency": q.Currency, "available": true}
+	if q.PublicWhois {
+		out["public_whois"] = true
+	}
+	return out
 }

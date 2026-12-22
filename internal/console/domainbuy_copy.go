@@ -55,7 +55,9 @@ var domainBuyCopy = map[string]string{
 	"PostalCode":       "Postal code",
 	"Country":          "Country (two uppercase letters)",
 	"ownership":        "The domain is registered in your name, so it is yours to keep or move.",
-	"timing":           "Your domain usually works over HTTPS one to five minutes after payment.",
+	// Draft, pending copy review.
+	"publicWhois": "This domain ending has no WHOIS privacy. The registry may publish your name and contact details.",
+	"timing":      "Your domain usually works over HTTPS one to five minutes after payment.",
 	// approved by Paul (copy review 2026-11-03)
 	"progressTitle":   "Setting up {domain}",
 	"progressLede":    "Payment received, thanks. We're registering your domain and connecting it to {app}. It usually takes a minute or two, and you can leave this page.",

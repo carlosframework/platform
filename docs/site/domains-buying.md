@@ -126,8 +126,12 @@ before buying on a deployment without steering.
 
 ## Set prices and verify
 
-The catalog may list only TLDs that allow WHOIS privacy. A TLD without it is
-unbuyable until removed from the catalog.
+Orders ask for WHOIS privacy. For a TLD whose registry doesn't allow it, set
+`"whois_privacy": false`. Buyers are then told before they pay that the
+registry may publish their details, and the order goes without privacy. Leave
+the field out for every other TLD. A TLD with it set to `false` can't also be
+`transferable`. A console older than this field refuses the whole catalog, so
+upgrade every console before you use it.
 
 Save a catalog such as this at the path in `CARLOS_DOMAIN_CATALOG`. These are
 example prices, not a price recommendation:

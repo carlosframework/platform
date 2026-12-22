@@ -77,6 +77,9 @@ type purchaseDetails struct {
 	// cleanup (release the original App's hosts, unpoint the zone, done
 	// with no app), even if the app comes back.
 	Unpointing bool `json:",omitempty"`
+	// PublicWhois is frozen at start from the quote the customer confirmed: the
+	// registration has no WHOIS privacy, whatever the catalog says later.
+	PublicWhois bool `json:",omitempty"`
 
 	// Transfer-in fields (Kind transfer only).
 	//

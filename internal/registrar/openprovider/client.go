@@ -253,7 +253,7 @@ func (c *Client) Register(ctx context.Context, in registrar.Registration) (regis
 		Billing     string       `json:"billing_handle"`
 		Nameservers []nameserver `json:"name_servers"`
 		Private     bool         `json:"is_private_whois_enabled"`
-	}{Domain: d, Period: in.Years, Autorenew: "off", Owner: in.OwnerHandle, Admin: in.OwnerHandle, Tech: in.OwnerHandle, Billing: in.OwnerHandle, Private: true}
+	}{Domain: d, Period: in.Years, Autorenew: "off", Owner: in.OwnerHandle, Admin: in.OwnerHandle, Tech: in.OwnerHandle, Billing: in.OwnerHandle, Private: !in.PublicWhois}
 	for _, name := range in.Nameservers {
 		request.Nameservers = append(request.Nameservers, nameserver{Name: name})
 	}

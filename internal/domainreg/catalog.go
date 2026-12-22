@@ -24,7 +24,15 @@ type TLD struct {
 	// Transfer is optional, one year; a currency missing here uses Renew.
 	Transfer map[string]int64 `json:"transfer"`
 	MaxCost  registrar.Money  `json:"max_cost"`
+	// WhoisPrivacy is false for a TLD whose registry allows no WHOIS privacy.
+	// Absent means privacy, so the unsafe value is always written out.
+	WhoisPrivacy *bool `json:"whois_privacy"`
 }
+
+// PublicWhois reports whether a registration under the TLD goes without
+// WHOIS privacy: the customer is told before paying, and the order does not
+// ask for it.
+func (tld TLD) PublicWhois() bool { return tld.WhoisPrivacy != nil && !*tld.WhoisPrivacy }
 
 type Catalog struct {
 	Version  string         `json:"version"`
@@ -36,6 +44,7 @@ type Quote struct {
 	Domain, TLD, Currency string
 	Price                 int64
 	Cost                  registrar.Money
+	PublicWhois           bool // the registration has no WHOIS privacy
 }
 
 var (
@@ -88,6 +97,10 @@ func (c *Catalog) validate() error {
 		}
 		if currency, ok := validPrices(tld.Transfer); !ok {
 			return fmt.Errorf("TLD %q: invalid transfer price for %q", name, currency)
+		}
+		// A transfer always asks for privacy, and its form gives no notice.
+		if tld.Transferable && tld.PublicWhois() {
+			return fmt.Errorf("TLD %q: a TLD without whois_privacy cannot be transferable", name)
 		}
 	}
 	return nil
@@ -192,5 +205,5 @@ func (tld TLD) quote(domain, suffix, currency string, cost registrar.Money, pric
 	if !ok || price <= 0 {
 		return Quote{}, fmt.Errorf("%w: %s in %q", ErrTLDNotOffered, suffix, currency)
 	}
-	return Quote{Domain: domain, TLD: suffix, Currency: currency, Price: price, Cost: cost}, nil
+	return Quote{Domain: domain, TLD: suffix, Currency: currency, Price: price, Cost: cost, PublicWhois: tld.PublicWhois()}, nil
 }

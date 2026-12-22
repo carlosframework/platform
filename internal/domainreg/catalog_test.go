@@ -285,3 +285,40 @@ func TestQuoteTransferCostCeiling(t *testing.T) {
 		})
 	}
 }
+
+func TestWhoisPrivacy(t *testing.T) {
+	data, err := os.ReadFile("testdata/catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(t *testing.T, tld, field string) (*Catalog, error) {
+		t.Helper()
+		from := `"` + tld + `": {`
+		if !strings.Contains(string(data), from) {
+			t.Fatalf("no %s in the test catalog", tld)
+		}
+		path := filepath.Join(t.TempDir(), "catalog.json")
+		if err := os.WriteFile(path, []byte(strings.Replace(string(data), from, from+field, 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadCatalog(path)
+	}
+	for _, tt := range []struct {
+		name, field string
+		public      bool
+	}{{"absent", "", false}, {"true", `"whois_privacy": true,`, false}, {"false", `"whois_privacy": false,`, true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := load(t, "example", tt.field)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q, err := c.Quote("shop.example", "gbp", registrar.Availability{Available: true, Cost: registrar.Money{Currency: "eur", Minor: 900}})
+			if err != nil || q.PublicWhois != tt.public {
+				t.Fatalf("Quote = %+v, %v; want PublicWhois %v", q, err, tt.public)
+			}
+		})
+	}
+	if _, err := load(t, "com", `"whois_privacy": false,`); err == nil || !strings.Contains(err.Error(), "transferable") {
+		t.Fatalf("a transferable TLD without privacy loaded: %v", err)
+	}
+}

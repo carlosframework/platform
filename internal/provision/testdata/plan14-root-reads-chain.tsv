@@ -434,3 +434,4 @@ plan14-root-reads-static-404-page.tsv	1b6b782c18d71fce1f41beb056bfcba0b2900d5bda
 plan14-root-reads-restart-forwards-2049.tsv	c671c29e6dbe5a41330fdc96a4ee417a3a940f694726f3052029ed0aedca96ed
 plan14-root-reads-offline-landing-park-unreadable-env.tsv	c9813d3d9ff88f01edf0de93c9b7cb76e0dae1fb6f442e868daf6e0eb61ae685
 plan14-root-reads-pq-cert-keys.tsv	178c04ce4e197d316011666cb28b3e4b477c9738bbba8f661ed59d5a96833dc6
+plan14-root-reads-domain-public-whois.tsv	178c04ce4e197d316011666cb28b3e4b477c9738bbba8f661ed59d5a96833dc6

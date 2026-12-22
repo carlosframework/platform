@@ -16,6 +16,7 @@
   </ol>
   <p id="purchase-error" class="purchase-error" hidden></p>
  </div>
+ {{if and .CheckoutURL .Purchase.PublicWhois}}<p>{{$.DomainBuyCopy.publicWhois}}</p>{{end}}
  <div class="done-actions">
   {{if .CheckoutURL}}<a id="purchase-continue" class="btn" href="{{.CheckoutURL}}" {{if ne .Card.Stage.Kind "awaiting"}}hidden{{end}}>{{$.DomainBuyCopy.continuePayment}}</a>{{end}}
   <a id="purchase-visit" class="btn" href="https://{{.Purchase.Domain}}" target="_blank" rel="noopener" {{if ne .Card.Stage.Kind "live"}}hidden{{end}}>{{.Card.Visit}}</a>

@@ -62,8 +62,10 @@
   {{with $v.Country}}<input type="hidden" name="country" value="{{.}}">{{end}}
   <input type="hidden" name="currency" value="{{$v.Quote.Currency}}">
   <input type="hidden" name="price" value="{{$v.Quote.Price}}">
+  {{if $v.Quote.PublicWhois}}<input type="hidden" name="public_whois" value="1">{{end}}
   <h2>{{.DomainsCopy.RegisteredTo}}</h2>
   <p class="small">{{$c.RegisteredNote}}</p>
+  {{if $v.Quote.PublicWhois}}<p>{{$.DomainBuyCopy.publicWhois}}</p>{{end}}
   {{template "contact_pick" $v.Pick}}
   <div class="settings-row">
     <a class="btn btn-secondary" href="{{$v.Back}}">{{$c.Back}}</a>

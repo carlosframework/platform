@@ -1142,3 +1142,19 @@ func TestAuthCodeNeverInErrorText(t *testing.T) {
 		})
 	}
 }
+
+func TestRegisterWithoutWhoisPrivacy(t *testing.T) {
+	req := registration()
+	req.PublicWhois = true
+	var sent any
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		sent = body(t, r)["is_private_whois_enabled"]
+		_, _ = w.Write(fixture(t, "register"))
+	}, time.Second)
+	if _, err := c.Register(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if sent != false {
+		t.Fatalf("is_private_whois_enabled=%v; want false", sent)
+	}
+}

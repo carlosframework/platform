@@ -4773,6 +4773,8 @@ type domainQuoteResp struct {
 	Available bool   `json:"available"`
 	Price     int64  `json:"price"`
 	Currency  string `json:"currency"`
+	// PublicWhois: this ending has no WHOIS privacy, said before payment.
+	PublicWhois bool `json:"public_whois,omitempty"`
 }
 
 type domainPurchaseResp struct {
@@ -4831,7 +4833,7 @@ func (s *apiSession) postDomainCheck(ctx context.Context, acct apiAcct, name, co
 
 func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, in domainPurchaseReq, confirmed domainQuoteResp) (domainPurchaseResp, error) {
 	var out domainPurchaseResp
-	in.Currency, in.Price = confirmed.Currency, confirmed.Price
+	in.Currency, in.Price, in.PublicWhois = confirmed.Currency, confirmed.Price, confirmed.PublicWhois
 	status, body, err := s.postJSON(ctx, domainBuyAPIPath(acct, "/purchases"), in)
 	if err != nil {
 		return out, err
