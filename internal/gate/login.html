@@ -5,42 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Password required</title>
-<style>
-:root {
-  --bg: #ffffff; --ink: #1d2029; --muted: #64707f; --accent: #0f5e85;
-  --accent-soft: rgba(15, 94, 133, 0.09); --rule: #e7e9f0; --bad: #b3403a;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #14151c; --ink: #eef0f6; --muted: #93a4ba; --accent: #5db8dd;
-    --accent-soft: rgba(93, 184, 221, 0.12); --rule: #2a2e38; --bad: #e07b76;
-  }
-}
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-  background: var(--bg); color: var(--ink);
-  font: 400 1rem/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.25rem;
-}
-main { width: 100%; max-width: 22rem; }
-h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
-p { color: var(--muted); margin-bottom: 1.25rem; }
-p code { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-label { display: block; font-size: 0.75rem; color: var(--muted); margin-bottom: 0.35rem; }
-input[type=password] {
-  width: 100%; font: inherit; color: var(--ink); background: var(--bg);
-  border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.55rem 0.7rem; margin-bottom: 0.9rem;
-}
-input[type=password]:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
-button {
-  width: 100%; font: inherit; font-weight: 600; color: var(--bg); background: var(--accent);
-  border: 0; border-radius: 0.4rem; padding: 0.6rem 0.9rem; cursor: pointer;
-}
-.error { color: var(--bad); margin: 0 0 0.9rem; }
-</style>
+<style>{{cardCSS}}</style>
 </head>
 <body>
 <main>
+  {{mark}}
   <h1>Password required</h1>
   <p><code>{{.Host}}</code> is private. Enter the password to continue.</p>
   <form method="post" action="{{.Action}}">

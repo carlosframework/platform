@@ -2,8 +2,9 @@ package edge
 
 import (
 	"bytes"
-	"html/template"
 	"net/http"
+
+	"github.com/carlosframework/platform/internal/gate"
 )
 
 // The offline page (linked deployments spec §6.4): what a visitor gets for
@@ -29,30 +30,11 @@ const (
 // link for about that long (§6.8).
 const linkOfflineRetryAfter = 30
 
-var linkOfflineTemplate = template.Must(template.New("link-offline").Parse(`<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<title>{{.Title}}</title>
-<style>
-body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:20vh auto 0;padding:0 1.5rem;color:#222}
-h1{font-size:1.25rem;font-weight:600;margin:0 0 .5rem}
-p{margin:0;color:#555}
-</style>
-</head>
-<body>
-<h1>{{.Heading}}</h1>
-<p>{{.Body}}</p>
-</body>
-</html>
-`))
-
 // linkOfflinePage is rendered once: its only inputs are constants.
 var linkOfflinePage = func() []byte {
 	var buf bytes.Buffer
-	if err := linkOfflineTemplate.Execute(&buf, map[string]string{
+	if err := answerTemplate.Execute(&buf, map[string]any{
+		"CSS": gate.CardCSS(), "Mark": gate.MarkOffline,
 		"Title": copyLD34, "Heading": copyLD35, "Body": copyLD36,
 	}); err != nil {
 		panic(err) // fixed at build time; caught by the package's tests

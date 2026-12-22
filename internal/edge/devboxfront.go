@@ -1,10 +1,9 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +11,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/gate"
 )
 
 // Approved private-page copy (#486 A, DBX-C107/C108).
@@ -129,13 +130,24 @@ func setVisitorHeaders(h http.Header, v Visitor) {
 	}
 }
 
+// devboxPrivatePage is rendered once: its only inputs are constants.
+var devboxPrivatePage = func() []byte {
+	var buf bytes.Buffer
+	if err := answerTemplate.Execute(&buf, map[string]any{
+		"CSS": gate.CardCSS(), "Mark": gate.MarkPrivate,
+		"Title": devboxPrivateTitle, "Heading": devboxPrivateTitle, "Body": devboxPrivateSentence,
+	}); err != nil {
+		panic(err) // fixed at build time; caught by the package's tests
+	}
+	return buf.Bytes()
+}()
+
 func devboxPrivate(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusForbidden)
-	fmt.Fprintf(w, "<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title></head><body><h1>%s</h1><p>%s</p></body></html>",
-		html.EscapeString(devboxPrivateTitle), html.EscapeString(devboxPrivateTitle), html.EscapeString(devboxPrivateSentence))
+	w.Write(devboxPrivatePage)
 }
 
 // Only newDevboxEdge installs these hooks. Rewrite runs after hop-header

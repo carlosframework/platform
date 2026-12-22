@@ -5,6 +5,8 @@ import (
 	"html/template"
 	"net/http"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/gate"
 )
 
 // The "not here YET" answer (#174): what an edge says for an unknown host
@@ -90,16 +92,15 @@ var pendingPage = template.Must(template.New("pending").Parse(`<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>{{.Title}}</title>
-<style>
-body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:20vh auto 0;padding:0 1.5rem;color:#222}
-h1{font-size:1.25rem;font-weight:600;margin:0 0 .5rem}
-p{margin:0;color:#555}
-</style>
+<style>{{.CSS}}</style>
 </head>
 <body>
+<main>
+{{.Mark}}
 <h1 id="h">{{.Heading}}</h1>
 <p id="b">{{.Body}}</p>
 <noscript><p>{{.Noscript}}</p></noscript>
+</main>
 <script>
 (function(){
   var k="carlos-pending:"+location.host, now=Date.now(), st=null;
@@ -137,6 +138,8 @@ p{margin:0;color:#555}
 func renderPendingPage(fallback string) []byte {
 	var buf bytes.Buffer
 	err := pendingPage.Execute(&buf, map[string]any{
+		"CSS":         gate.CardCSS(),
+		"Mark":        gate.MarkAddress,
 		"Title":       pendingTitle,
 		"Heading":     pendingHeading,
 		"Body":        pendingBody,

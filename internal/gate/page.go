@@ -10,7 +10,7 @@ import (
 //go:embed login.html
 var loginHTML string
 
-var loginTmpl = template.Must(template.New("login").Parse(loginHTML))
+var loginTmpl = template.Must(template.New("login").Funcs(cardFuncs).Parse(loginHTML))
 
 const (
 	msgWrong   = "That password is not right."

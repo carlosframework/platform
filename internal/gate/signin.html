@@ -8,37 +8,11 @@
      (~/amadan.net/carlos/copy-signin-gate/copy-review/strings.json), cited by
      id; a later pass replaces each draft with the approved text verbatim. */}}
 {{if .Unreadable}}<title>{{/* copy: edge.badcookie.title */}}This request can’t be read</title>{{else}}<title>{{/* copy: edge.page.title */}}Sign-in required</title>{{end}}
-<style>
-:root {
-  --bg: #ffffff; --ink: #1d2029; --muted: #64707f; --accent: #0f5e85;
-  --accent-soft: rgba(15, 94, 133, 0.09); --rule: #e7e9f0; --bad: #b3403a;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #14151c; --ink: #eef0f6; --muted: #93a4ba; --accent: #5db8dd;
-    --accent-soft: rgba(93, 184, 221, 0.12); --rule: #2a2e38; --bad: #e07b76;
-  }
-}
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-  background: var(--bg); color: var(--ink);
-  font: 400 1rem/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.25rem;
-}
-main { width: 100%; max-width: 22rem; }
-h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
-p { color: var(--muted); margin-bottom: 1.25rem; }
-p code { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
-a.button {
-  display: block; width: 100%; text-align: center; text-decoration: none;
-  font: inherit; font-weight: 600; color: var(--bg); background: var(--accent);
-  border: 0; border-radius: 0.4rem; padding: 0.6rem 0.9rem;
-}
-a.button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-</style>
+<style>{{cardCSS}}</style>
 </head>
 <body>
 <main>
+  {{mark}}
 {{- if .Unreadable}}
   <h1>{{/* copy: edge.badcookie.title */}}This request can’t be read</h1>
   <p>{{/* copy: edge.badcookie.body */}}Your browser sent a sign-in cookie for this site that can’t be read. Clear this site’s cookies, then reload the page.</p>

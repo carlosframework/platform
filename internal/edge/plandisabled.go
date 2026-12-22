@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -24,22 +25,24 @@ const (
 	disabledBody    = "If you own this site, sign in to the console for help."
 )
 
-var disabledTemplate = template.Must(template.New("disabled").Parse(`<!doctype html>
+// answerTemplate is a page with one thing to say: a mark, a heading and a
+// sentence on the shared card (gate/card.css). The disabled page, the offline
+// page and a private box's refusal are each rendered from it once.
+var answerTemplate = template.Must(template.New("answer").Parse(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>{{.Title}}</title>
-<style>
-body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:20vh auto 0;padding:0 1.5rem;color:#222}
-h1{font-size:1.25rem;font-weight:600;margin:0 0 .5rem}
-p{margin:0;color:#555}
-</style>
+<style>{{.CSS}}</style>
 </head>
 <body>
+<main>
+{{.Mark}}
 <h1>{{.Heading}}</h1>
 <p>{{.Body}}</p>
+</main>
 </body>
 </html>
 `))
@@ -47,7 +50,8 @@ p{margin:0;color:#555}
 // disabledPage is rendered once: its only inputs are constants.
 var disabledPage = func() []byte {
 	var buf bytes.Buffer
-	if err := disabledTemplate.Execute(&buf, map[string]string{
+	if err := answerTemplate.Execute(&buf, map[string]any{
+		"CSS": gate.CardCSS(), "Mark": gate.MarkOffline,
 		"Title": disabledTitle, "Heading": disabledHeading, "Body": disabledBody,
 	}); err != nil {
 		panic(err) // fixed at build time; caught by the package's tests

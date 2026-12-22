@@ -16,7 +16,7 @@ import (
 //go:embed signin.html
 var signinHTML string
 
-var signinTmpl = template.Must(template.New("signin").Parse(signinHTML))
+var signinTmpl = template.Must(template.New("signin").Funcs(cardFuncs).Parse(signinHTML))
 
 // SigninPage is one Sign-in page. Host is the request host the page names.
 // Start, when set, is the Sign in link (/.carlos/signin/start?next=...),
