@@ -11,7 +11,7 @@ import (
 
 // The customer console's stylesheet: console_chrome.html and the Rastrillo
 // day theme it includes. docs/console-styleguide.md covers these pages only.
-var styleguideCSS = []string{"templates/console_chrome.html", "templates/fiesta.html"}
+var styleguideCSS = []string{"templates/console_chrome.html", "templates/fiesta.html", "templates/door.html"}
 
 var (
 	guideFence = regexp.MustCompile("(?s)```html\n(.*?)```")

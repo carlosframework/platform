@@ -1,10 +1,10 @@
-{{define "stepup_email"}}{{template "top" .}}
+{{define "stepup_email"}}{{template "door_top" .}}
 <h1>{{.Title}}</h1>
 <p>{{.CheckSent}}</p>
+{{if .CodeError}}<p class="error">{{.CodeError}}</p>{{end}}
 <form class="signin" method="post" action="/auth/email/stepup/code">
   <label for="code">{{.SigninCopy.StepUpCodeLabel}}</label>
-  <input id="code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+  <input id="code" class="door-code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>
   <button type="submit">{{.SigninCopy.StepUpCodeButton}}</button>
 </form>
-{{if .CodeError}}<p class="error">{{.CodeError}}</p>{{end}}
-{{template "bottom" .}}{{end}}
+{{template "door_bottom" .}}{{end}}

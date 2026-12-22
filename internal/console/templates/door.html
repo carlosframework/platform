@@ -1,0 +1,158 @@
+{{/* The doorway: every page a person passes through on their own, outside an
+     account (sign-in, codes, approvals and their results). One centred card
+     under the console's name. "door_top" opens the page and the card, and
+     "door_bottom" closes both.
+
+     The card is neutral by default. A deployment with CARLOS_CONSOLE_THEME
+     set (consoletheme.go) adds its brand's colours, face and mark on top;
+     the structure is the same either way. */}}
+{{define "door_top"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · {{.Brand}}</title>
+{{if eq .Theme "carloku"}}<link rel="icon" href="{{asset "carloku/mark.svg"}}" type="image/svg+xml">
+<link rel="preload" href="{{asset "carloku/Geologica-Variable.woff2"}}" as="font" type="font/woff2" crossorigin>
+{{end}}<style>{{template "console_styles" .}}{{template "door_styles" .}}{{if eq .Theme "carloku"}}{{template "door_carloku" .}}{{end}}</style>
+</head>
+<body class="door">
+<header>
+  <div class="brand"><a href="/">{{if eq .Theme "carloku"}}<img src="{{asset "carloku/mark.svg"}}" alt="" width="32" height="32">{{end}}<span>{{.Brand}}</span></a></div>
+  {{if .Address}}<nav>{{template "console_profile" .}}</nav>{{end}}
+</header>
+<main>
+<div class="door-card">
+{{end}}
+
+{{define "door_bottom"}}</div>
+{{template "bottom" .}}{{end}}
+
+{{define "door_styles"}}
+  /* The doorway (door.html). --door-page is the ground the card rests on. */
+  :root { --door-page: light-dark(#f4f4f6, #0c0d0f); }
+  .door { background: var(--door-page); min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
+  .door > header {
+    width: 100%; max-width: none; min-height: 4.75rem; border: 0; padding: 1rem 0;
+    display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr); flex: none;
+  }
+  .door > header .brand { grid-column: 2; min-width: 0; }
+  .door > header .brand a { display: inline-flex; align-items: center; gap: 0.6rem; min-height: 2.75rem; font-size: 1.2rem; letter-spacing: -0.015em; }
+  .door > header .brand img { display: block; flex: none; width: 2rem; height: 2rem; }
+  .door > header .brand span { min-width: 0; overflow-wrap: anywhere; line-height: 1.2; }
+  .door > header nav { grid-column: 3; justify-self: end; margin: 0; }
+  .door > main { width: 100%; max-width: 27rem; min-height: 0; padding: clamp(0.5rem, 7vh, 4.5rem) 0 4rem; }
+  .door-card {
+    background: var(--bg); border: 1px solid var(--rule); border-radius: var(--rst-radius);
+    padding: 2rem; box-shadow: 0 1px 2px var(--rst-depth-ambient);
+    overflow-wrap: anywhere;
+  }
+  .door-card > :last-child { margin-bottom: 0; }
+  .door-card h1 { font-size: 1.55rem; line-height: 1.2; letter-spacing: -0.02em; color: var(--ink); margin: 0 0 0.6rem; text-wrap: balance; }
+  .door-card p { margin: 0 0 1rem; text-wrap: pretty; }
+  .door-card .lede { font-size: 1rem; }
+  .door-card .small { font-size: 0.875rem; line-height: 1.5; color: var(--muted); }
+  /* A failure is a tinted block above the form it is about. */
+  .door-card .error, .door-card .banner {
+    max-width: none; margin: 0 0 1.25rem; padding: 0.7rem 0.85rem; font-size: 0.925rem; line-height: 1.5;
+    border: 1px solid var(--rule); border-radius: var(--rst-radius-sm); background: var(--accent-soft);
+  }
+  .door-card .error {
+    color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent);
+    background: color-mix(in srgb, var(--bad) 7%, transparent);
+  }
+  .door-card h1 + :is(.error, .banner) { margin-top: 1.1rem; }
+  /* The form is one column: label, field, button, each the card's width. */
+  .door-card form { display: flex; flex-direction: column; align-items: stretch; gap: 0.6rem; margin: 1.5rem 0 1.25rem; }
+  .door-card form label { font-weight: 600; font-size: 0.925rem; }
+  .door-card form :is(input[type=text], input[type=email]) {
+    width: 100%; min-width: 0; flex: none; min-height: 3rem; padding: 0.6rem 0.8rem; font-size: 1rem; margin: 0 0 0.35rem;
+  }
+  .door-card button, .door-card .btn { font-family: inherit; }
+  .door-card form button { width: 100%; flex: none; min-height: 3rem; }
+  .door-card form input.door-code { font-family: var(--mono); font-size: 1.35rem; letter-spacing: 0.18em; text-align: center; }
+  .door-card form input::placeholder { color: var(--muted); opacity: 1; }
+  /* One of several accounts, each on its own line and never cut: the id that
+     tells two accounts of one name apart comes after the name. */
+  .door-pick { border: 0; margin: 0 0 0.6rem; min-width: 0; }
+  .door-pick legend { font-weight: 600; font-size: 0.925rem; margin: 0 0 0.6rem; }
+  .door-card .door-pick label {
+    display: flex; align-items: flex-start; gap: 0.7rem; min-height: 2.75rem; padding: 0.65rem 0.8rem; margin: 0 0 -1px;
+    border: 1px solid var(--rst-control-border); font-weight: 400; line-height: 1.4; cursor: pointer;
+  }
+  .door-pick label:has(:checked) { background: var(--accent-soft); }
+  .door-pick label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; position: relative; }
+  .door-pick input { flex: none; width: 1.05rem; height: 1.05rem; margin: 0.15rem 0 0; accent-color: var(--accent); }
+  .door-pick span { min-width: 0; overflow-wrap: anywhere; }
+  /* The second way on, ruled off under the first. */
+  .door-more { border-top: 1px solid var(--rule); margin-top: 1.5rem; padding-top: 1.25rem; }
+  .door-more form { margin: 0; }
+  /* The code to compare by eye with the one in the terminal: the largest
+     thing on an approval. */
+  .door-match { margin: 1.5rem 0; padding: 1.1rem 1rem 1rem; text-align: center; border: 1px solid var(--rule); border-radius: var(--rst-radius-sm); background: var(--accent-soft); }
+  .door-match code { display: block; background: none; padding: 0; font-size: clamp(1.5rem, 8vw, 1.95rem); line-height: 1.2; font-weight: 600; letter-spacing: 0.06em; white-space: nowrap; }
+  .door-card .door-match p { margin: 0.5rem 0 0; font-size: 0.925rem; line-height: 1.45; }
+  .door-who strong, .door-who .small { display: block; }
+  /* Who is asking, from where: label and value rows. */
+  .door-facts { margin: 0 0 1.25rem; font-size: 0.925rem; line-height: 1.45; }
+  .door-facts > div { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: 0.2rem 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--rule); }
+  .door-facts > div:first-child { border-top: 1px solid var(--rule); }
+  .door-facts dt { color: var(--muted); }
+  .door-facts dd { margin: 0; font-weight: 500; }
+  .door-facts dd .small { display: block; font-weight: 400; margin-top: 0.2rem; }
+  .door-facts code { font-weight: 400; }
+  .door-card .chips { margin: 0 0 1rem; }
+  .door-card .done { max-width: none; margin: 0.5rem 0 0; }
+  .door-card .done h1 { font-size: 1.55rem; }
+  .door-card .done-actions { flex-direction: column; align-items: stretch; }
+  .door-card .done-actions .btn { text-align: center; }
+  @media (max-width: 30rem) {
+    .door { padding: 0 1rem; }
+    .door > main { padding-top: 0.25rem; }
+    .door-card { padding: 1.5rem 1.25rem; }
+    .door-facts > div { grid-template-columns: 5.25rem minmax(0, 1fr); gap: 0.2rem 0.75rem; }
+  }
+{{end}}
+
+{{define "door_carloku"}}
+  /* Carloku on the doorway, from carloku.com's site.css: parchment and navy,
+     purple links, the Geologica face, square flat buttons (gold on navy in
+     the dark). Tokens go on :root because the console's own (--accent, --bg)
+     are resolved there. */
+  @font-face {
+    font-family: "Geologica"; font-weight: 100 900; font-style: normal; font-display: swap;
+    src: url("{{asset "carloku/Geologica-Variable.woff2"}}") format("woff2");
+  }
+  :root {
+    --sans: "Geologica", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --door-page: light-dark(#f4efe3, #0a1226);
+    --rst-bg: light-dark(#f4efe3, #0a1226);
+    --rst-surface: light-dark(#fdfaf2, #0f1933);
+    --rst-surface-2: light-dark(#ece6d6, #16234a);
+    --rst-text: light-dark(#17223b, #efe8d4);
+    --rst-text-muted: light-dark(#454e66, #b6b8c6);
+    --rst-line: light-dark(#d9d3c6, #2b3550);
+    --rst-line-strong: light-dark(#777c88, #858a9c);
+    --rst-accent: light-dark(#5b3e96, #c4b3ff);
+    --rst-accent-strong: light-dark(#4c3380, #d8ccff);
+    --rst-accent-soft: light-dark(rgba(91, 62, 150, 0.07), rgba(196, 179, 255, 0.1));
+    --rst-accent-fill: light-dark(#17223b, #ecca7c);
+    --rst-accent-fill-hover: light-dark(#5b3e96, #f6dda0);
+    --rst-accent-fill-edge: var(--rst-accent-fill);
+    --rst-accent-fill-edge-hover: var(--rst-accent-fill-hover);
+    --rst-on-accent-fill: light-dark(#f4efe3, #0a1226);
+    --rst-control-border: light-dark(#a19f9b, #596178);
+    --rst-control-border-hover: light-dark(#17223b, #efe8d4);
+    --rst-control-face-hover: light-dark(#ece6d6, #16234a);
+    --rst-radius: 3px; --rst-radius-sm: 3px;
+    --rack-edge: transparent; --shadow-inset: none; --shadow-raised: none;
+    --field: light-dark(#ffffff, #0a1226);
+  }
+  .door { font-weight: 350; }
+  .door ::selection { background: var(--ink); color: var(--bg); }
+  .door h1 { font-weight: 450; }
+  .door > header .brand a { font-weight: 500; font-size: 1.35rem; }
+  .door-card button, .door-card .btn { background-image: none; box-shadow: none; font-weight: 500; }
+  .door-card button:not(:disabled):active, .door-card .btn:active { box-shadow: none; }
+  .door-card .btn-secondary, .door-card button.btn-secondary { --btn-ink: var(--ink); }
+{{end}}

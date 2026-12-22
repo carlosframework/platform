@@ -1,18 +1,20 @@
-{{define "check"}}{{template "top" .}}
+{{define "check"}}{{template "door_top" .}}
 <h1>{{.SigninCopy.CheckTitle}}</h1>
 <p>{{.CheckSent}}</p>
+{{if .CodeError}}<p class="error">{{.CodeError}}</p>{{end}}
 <form class="signin" method="post" action="/auth/email/code">
   <input type="hidden" name="address" value="{{.Prefill}}">
   {{if .Next}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
   <label for="code">{{.SigninCopy.CodeLabel}}</label>
-  <input id="code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+  <input id="code" class="door-code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>
   <button type="submit" data-busy>{{.SigninCopy.CodeButton}}</button>
 </form>
-{{if .CodeError}}<p class="error">{{.CodeError}}</p>{{end}}
+<div class="door-more">
 <p class="small">{{.SigninCopy.Nothing}}</p>
 <form class="signin" method="post" action="/auth/continue">
   <input type="hidden" name="address" value="{{.Prefill}}">
   {{if .Next}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
-  <button type="submit" data-busy>{{.SigninCopy.AgainButton}}</button>
+  <button type="submit" class="btn-secondary" data-busy>{{.SigninCopy.AgainButton}}</button>
 </form>
-{{template "bottom" .}}{{end}}
+</div>
+{{template "door_bottom" .}}{{end}}

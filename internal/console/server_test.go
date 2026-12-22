@@ -2996,7 +2996,7 @@ func TestConsoleNameBrandsThePages(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.consoleNameCfg = "Carloku"
 	_, _, front := get(t, newBrowser(t), fx.ts.URL+"/")
-	for _, want := range []string{"🤖 Carloku", "· Carloku</title>", `<a href="/">Carloku</a>`} {
+	for _, want := range []string{"· Carloku</title>", `<a href="/"><span>Carloku</span></a>`} {
 		if !strings.Contains(front, want) {
 			t.Fatalf("front page missing %q", want)
 		}

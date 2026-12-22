@@ -65,7 +65,9 @@ func TestSwitcherChromeIsInlineSVGNotTextGlyphs(t *testing.T) {
 // may load only its embedded demo_claim.js through the same asset helper.
 // Its shared console styles are inline and covered by an exact CSP hash.
 // The DPA PDF's page header (dpa_pdf_header.html) may carry its one logo
-// image, whose src is always a data: URI built in dpapdf.go.
+// image, whose src is always a data: URI built in dpapdf.go. The doorway
+// (door.html) may carry the Carloku theme's icon, font preload and mark,
+// each exactly as doorAssetTags spells it, once.
 func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
 	err := fs.WalkDir(tmplFS, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -139,6 +141,49 @@ func TestConsoleTemplatesOffOriginCheckAllowsOnlyThePDFLogo(t *testing.T) {
 	}
 }
 
+// doorAssetTags are the only subresources door.html may name: three tags and
+// the font face's source.
+var doorAssetTags = []string{
+	`<link rel="icon" href="{{asset "carloku/mark.svg"}}" type="image/svg+xml">`,
+	`<link rel="preload" href="{{asset "carloku/Geologica-Variable.woff2"}}" as="font" type="font/woff2" crossorigin>`,
+	`<img src="{{asset "carloku/mark.svg"}}" alt="" width="32" height="32">`,
+	`src: url("{{asset "carloku/Geologica-Variable.woff2"}}") format("woff2");`,
+}
+
+// The doorway's allowance is those four spellings, exactly: anything else in
+// door.html, a tag twice, or one of them in another template still fails.
+func TestConsoleTemplatesOffOriginCheckAllowsOnlyTheDoorAssets(t *testing.T) {
+	b, err := tmplFS.ReadFile("templates/door.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	door := string(b)
+	for _, tag := range doorAssetTags {
+		if !strings.Contains(door, tag) {
+			t.Errorf("door.html no longer has %s, which the allowance names", tag)
+		}
+	}
+	if got := offOriginFetches("templates/door.html", door); len(got) != 0 {
+		t.Fatalf("the shipped door.html should pass, found %q", got)
+	}
+	for _, tc := range []struct{ name, path, src string }{
+		{"https image", "templates/door.html", door + `<img src="https://example.com/x.png">`},
+		{"https stylesheet", "templates/door.html", door + `<link rel="stylesheet" href="https://example.com/x.css">`},
+		{"another asset", "templates/door.html", door + `<img src="{{asset "ops.css"}}">`},
+		{"a second url on the mark", "templates/door.html", door + `<img srcset="//example.com/x.png" src="{{asset "carloku/mark.svg"}}" alt="" width="32" height="32">`},
+		{"a quoted https font", "templates/door.html", strings.Replace(door, doorAssetTags[3], `src: url("https://example.com/x.woff2") format("woff2");`, 1)},
+		{"a quoted protocol-relative font", "templates/door.html", strings.Replace(door, doorAssetTags[3], `src: url("//example.com/x.woff2") format("woff2");`, 1)},
+		{"the mark twice", "templates/door.html", door + doorAssetTags[2]},
+		{"the mark in another template", "templates/layout.html", doorAssetTags[2]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := offOriginFetches(tc.path, tc.src); len(got) == 0 {
+				t.Errorf("%s passed the off-origin check", tc.name)
+			}
+		})
+	}
+}
+
 // offOriginFetches returns every banned spelling found in a template.
 func offOriginFetches(path, src string) []string {
 	banned := []string{
@@ -163,6 +208,12 @@ func offOriginFetches(path, src string) []string {
 	}
 	if path == "templates/dpa_pdf_header.html" {
 		src = strings.Replace(src, dpaPDFHeaderLogoTag, "", 1)
+	}
+	if path == "templates/door.html" {
+		for _, tag := range doorAssetTags {
+			src = strings.Replace(src, tag, "", 1)
+		}
+		banned = append(banned, "url(", "image-set(")
 	}
 	var found []string
 	for _, bad := range banned {

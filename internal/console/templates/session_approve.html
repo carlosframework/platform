@@ -1,44 +1,39 @@
-{{define "session_approve"}}{{template "top" .}}
-<div class="pagehead">
-  <h1>{{.Title}}</h1>
-</div>
+{{define "session_approve"}}{{template "door_top" .}}
+<h1>{{.Title}}</h1>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 {{with .A}}
 <div class="chips"><span class="chip {{if $.Stage}}chip-health-attention{{else}}chip-health-unknown{{end}}">{{$.Chip}}</span></div>
-<div class="tiles"><div class="tile">
-  <p class="tile-value"><code>{{.UserCode}}</code></p>
-  <p class="tile-detail">{{$.C.Check}}</p>
-</div></div>
+<div class="door-match"><code>{{.UserCode}}</code><p>{{$.C.Check}}</p></div>
 {{if not $.Stage}}<p class="banner">{{$.C.WaitingOwner}}</p>{{end}}
 {{if $.EmailOnly}}<p class="banner">{{$.EmailNote}}</p>{{end}}
-<div class="tablewrap"><table>
-  <tr><th scope="row">{{$.C.LabelApp}}</th><td><code>{{.App}}</code></td></tr>
+<dl class="door-facts">
+  <div><dt>{{$.C.LabelApp}}</dt><dd><code>{{.App}}</code></dd></div>
   {{- if $.Change}}
-  <tr><th scope="row">{{$.C.LabelChange}}</th><td>{{$.Change}}</td></tr>
+  <div><dt>{{$.C.LabelChange}}</dt><dd>{{$.Change}}</dd></div>
   {{- else}}
-  <tr><th scope="row">{{$.C.LabelInstance}}</th><td><code>{{.Host}}</code></td></tr>
-  <tr><th scope="row">{{$.C.LabelCommand}}</th><td><code>{{$.Command}}</code></td></tr>
+  <div><dt>{{$.C.LabelInstance}}</dt><dd><code>{{.Host}}</code></dd></div>
+  <div><dt>{{$.C.LabelCommand}}</dt><dd><code>{{$.Command}}</code></dd></div>
   {{- end}}
-  <tr><th scope="row">{{$.C.LabelBy}}</th><td>{{.Requester}}</td></tr>
-  <tr><th scope="row">{{$.C.LabelFrom}}</th><td>{{emptyOrDash .ClientIP}}</td></tr>
-  <tr><th scope="row">{{$.C.LabelCredential}}</th><td>{{emptyOrDash $.Credential}}</td></tr>
-  <tr><th scope="row">{{$.C.LabelWhen}}</th><td>{{fmtTime .CreatedAt}}</td></tr>
-  <tr><th scope="row">{{$.C.LabelExpires}}</th><td>{{fmtTime .ExpiresAt}}</td></tr>
-</table></div>
+  <div><dt>{{$.C.LabelBy}}</dt><dd>{{.Requester}}</dd></div>
+  <div><dt>{{$.C.LabelFrom}}</dt><dd>{{emptyOrDash .ClientIP}}</dd></div>
+  <div><dt>{{$.C.LabelCredential}}</dt><dd>{{emptyOrDash $.Credential}}</dd></div>
+  <div><dt>{{$.C.LabelWhen}}</dt><dd>{{fmtTime .CreatedAt}}</dd></div>
+  <div><dt>{{$.C.LabelExpires}}</dt><dd>{{fmtTime .ExpiresAt}}</dd></div>
+</dl>
 {{if and $.Stage (not $.EmailOnly)}}<p>{{$.What}}</p>{{end}}
 <form class="signin" method="post" action="/sessions/approve">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
   <input type="hidden" name="approval" value="{{.IDHash}}">
   {{if and $.Stage (not $.EmailOnly)}}<button type="submit" name="action" value="approve">{{$.C.Button}}</button>{{end}}
-  {{if $.CanDeny}}<button class="linkish danger" type="submit" name="action" value="deny">{{$.C.Deny}}</button>{{end}}
+  {{if $.CanDeny}}<button class="btn-secondary" type="submit" name="action" value="deny">{{$.C.Deny}}</button>{{end}}
 </form>
 <p class="small">{{$.C.DenyNote}}</p>
 {{else}}
-{{if not .Error}}<p class="lede">{{.C.TypeCode}}</p>{{end}}
 <form class="signin" method="get" action="/sessions/approve">
-  <input type="text" name="code" value="" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
+  <label for="code">{{.C.TypeCode}}</label>
+  <input id="code" class="door-code" type="text" name="code" value="" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
   <button type="submit">{{.C.Continue}}</button>
 </form>
 <p class="small">{{.C.CodeHint}}</p>
 {{end}}
-{{template "bottom" .}}{{end}}
+{{template "door_bottom" .}}{{end}}

@@ -150,6 +150,9 @@
 // does not yet go through the claim mail gate (#250).
 // CARLOS_CONSOLE_NAME is how the console's emails name it ("Your sign-in link
 // for <name>"); unset, they say "the CARLOS platform".
+// CARLOS_CONSOLE_THEME is the brand the sign-in and approval pages wear: unset
+// for the neutral look, or "carloku". Any other value stops the console from
+// starting.
 //
 // grant/revoke/owners need only CONSOLE_DB.
 package main
@@ -476,6 +479,23 @@ func startStoreObjectPasses(startClaimWorker func(name string)) {
 	startClaimWorker("StartMediaPass")
 }
 
+// notePriceBook records the price book this console starts with; with billing
+// off there is none. A book edited under a version the console has started
+// with refuses to start: approval is a new version (spec §3).
+func notePriceBook(st *console.Store, billing *console.BillingConfig) {
+	if billing == nil {
+		return
+	}
+	book := billing.Book
+	err := st.NotePriceBook(book.Version, book.Digest(), book.Status, time.Now())
+	if errors.Is(err, console.ErrPriceBookEdited) {
+		log.Fatalf("console: price book %s changed without a new version", book.Version)
+	}
+	if err != nil {
+		log.Fatalf("console: recording price book %s: %v", book.Version, err)
+	}
+}
+
 // scanCallbackSigner is the scan webhook's signer from
 // CARLOS_SCAN_WEBHOOK_KEY (and _PREVIOUS while a key rolls), nil when no key
 // is set. A previous key with no current one is a misconfiguration.
@@ -581,17 +601,7 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if billingCfg != nil {
-		// A book edited under a version the console has started with
-		// refuses to start: approval is a new version (spec §3).
-		err := st.NotePriceBook(billingCfg.Book.Version, billingCfg.Book.Digest(), billingCfg.Book.Status, time.Now())
-		if errors.Is(err, console.ErrPriceBookEdited) {
-			log.Fatalf("console: price book %s changed without a new version", billingCfg.Book.Version)
-		}
-		if err != nil {
-			log.Fatalf("console: recording price book %s: %v", billingCfg.Book.Version, err)
-		}
-	}
+	notePriceBook(st, billingCfg)
 	callbackSigner, err := scanCallbackSigner(os.Getenv)
 	if err != nil {
 		log.Fatal(err)
@@ -792,6 +802,8 @@ func serve() {
 		ConsoleMail: consoleMail,
 		// ConsoleName is how the console's emails name it (CARLOS_CONSOLE_NAME).
 		ConsoleName: os.Getenv("CARLOS_CONSOLE_NAME"),
+		// ConsoleTheme is the sign-in and approval pages' brand.
+		ConsoleTheme: os.Getenv("CARLOS_CONSOLE_THEME"),
 		// The STUN/TURN relay (relay spec §5). The region list is the whole
 		// switch: unset is every deployment until an operator arms one, and
 		// it leaves the relay doors refusing and no background loop running.

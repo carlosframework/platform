@@ -193,9 +193,11 @@ func TestStaticAssetsAreServedWithLongCache(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := newBrowser(t)
 	for name, ctype := range map[string]string{
-		"rastrillo/tokens.css": "text/css; charset=utf-8",
-		"rastrillo/shell.js":   "text/javascript; charset=utf-8",
-		"rastrillo/LICENSE":    "text/plain; charset=utf-8",
+		"rastrillo/tokens.css":             "text/css; charset=utf-8",
+		"rastrillo/shell.js":               "text/javascript; charset=utf-8",
+		"rastrillo/LICENSE":                "text/plain; charset=utf-8",
+		"carloku/mark.svg":                 "image/svg+xml",
+		"carloku/Geologica-Variable.woff2": "font/woff2",
 	} {
 		want, err := staticFS.ReadFile("static/" + name)
 		if err != nil {

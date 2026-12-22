@@ -420,6 +420,35 @@ Environments section is built from it.
 - `.outcomes` turns the same rows into a host list with a chip each, for
   what happened after a save.
 
+## Doorway card
+
+A page a person passes through on their own, outside an account: sign-in,
+a code, an approval, a result. It is one centred card under the console's
+name, with one `h1` and one primary button. Open it with
+`{{template "door_top" .}}` and close it with `{{template "door_bottom" .}}`
+(`templates/door.html`) in place of `top` and `bottom`.
+
+```html
+<h1>Approve a sign-in</h1>
+<p class="error">That code has expired.</p>
+<div class="door-match"><code>WXYZ-4823</code><p>Same code on your terminal?</p></div>
+<dl class="door-facts">
+  <div><dt>App</dt><dd><code>shop</code></dd></div>
+  <div><dt>Asked by</dt><dd>you@example.com</dd></div>
+</dl>
+<form method="post" action="/sessions/approve">
+  <button type="submit">Approve</button>
+  <button type="submit" class="btn-secondary">That wasn't me</button>
+</form>
+<div class="door-more"><p class="small">A second way on, ruled off below.</p></div>
+```
+
+A typed code's field takes `class="door-code"`. Errors go above the form.
+The card is neutral unless the deployment sets `CARLOS_CONSOLE_THEME`,
+which changes colours, face and mark and never the structure. To look at
+every doorway page, run `TestDoorPreview` with `CONSOLE_DOOR_PREVIEW_DIR`
+set to a scratch directory.
+
 ## Confirm card
 
 The interstitial before a consequential change to what is serving

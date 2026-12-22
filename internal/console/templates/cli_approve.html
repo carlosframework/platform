@@ -1,31 +1,29 @@
-{{define "cli_approve"}}{{template "top" .}}
+{{define "cli_approve"}}{{template "door_top" .}}
 <h1>{{.Heading}}</h1>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 {{if and .Request .Request.IsLink}}
 <p class="lede">{{.LinkLede}}</p>
-<p class="tile-value"><code>{{.Request.UserCode}}</code></p>
-<p><strong>{{.LinkCheck}}</strong></p>
-<div class="banner">
-  <p><strong>{{.Request.LinkName}}</strong>.
-     <span class="small">{{.LinkNote}}</span></p>
-  <p><strong>From</strong> {{emptyOrDash .Request.RemoteAddr}}{{if .Place.Text}}, {{.Place.Text}}{{end}}
-     {{- if .Place.Attribution}} <span class="small">(<a href="{{.Place.AttributionURL}}">{{.Place.Attribution}}</a>)</span>{{end}}</p>
-  <p class="small">{{.StartedText}} Expires {{fmtTime .Request.ExpiresAt}}</p>
-</div>
+<div class="door-match"><code>{{.Request.UserCode}}</code><p>{{.LinkCheck}}</p></div>
+<p class="door-who"><strong>{{.Request.LinkName}}</strong> <span class="small">{{.LinkNote}}</span></p>
+<dl class="door-facts">
+  <div><dt>From</dt><dd>{{emptyOrDash .Request.RemoteAddr}}{{if .Place.Text}}, {{.Place.Text}}{{end}}
+     {{- if .Place.Attribution}} <span class="small">(<a href="{{.Place.AttributionURL}}">{{.Place.Attribution}}</a>)</span>{{end}}</dd></div>
+</dl>
+<p class="small">{{.StartedText}} Expires {{fmtTime .Request.ExpiresAt}}</p>
 {{if .LinkAccounts}}
 <p>{{.LinkGrant}}</p>
 <p>{{.LinkNotMe}}</p>
 <form class="signin" method="post" action="/auth/cli/approve">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="code" value="{{.Request.UserCode}}">
-  <label for="link-account">{{.LinkPick}}</label>
-  <select id="link-account" name="account">
-    {{- range .LinkAccounts}}
-    <option value="{{.Sqid}}">{{$.LinkOption .}}</option>
+  <fieldset class="door-pick">
+    <legend>{{.LinkPick}}</legend>
+    {{- range $i, $a := .LinkAccounts}}
+    <label><input type="radio" name="account" value="{{$a.Sqid}}" required{{if not $i}} checked{{end}}> <span>{{$.LinkOption $a}}</span></label>
     {{- end}}
-  </select>
+  </fieldset>
   <button type="submit" name="action" value="approve">Approve</button>
-  <button class="linkish" type="submit" name="action" value="deny">That wasn't me</button>
+  <button class="btn-secondary" type="submit" name="action" value="deny">That wasn't me</button>
 </form>
 {{else}}
 <p>{{.LinkNone}}</p>
@@ -33,22 +31,21 @@
 <form class="signin" method="post" action="/auth/cli/approve">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="code" value="{{.Request.UserCode}}">
-  <button class="linkish" type="submit" name="action" value="deny">That wasn't me</button>
+  <button class="btn-secondary" type="submit" name="action" value="deny">That wasn't me</button>
 </form>
 {{end}}
 {{else if .Request}}
 <p class="lede">{{.Lede}}</p>
-<p class="tile-value"><code>{{.Request.UserCode}}</code></p>
-<p><strong>{{.CLIText "cli.check"}}</strong></p>
-<div class="banner">
-  <p><strong>Agent or terminal</strong> {{emptyOrDash .Request.Label}}.
+<div class="door-match"><code>{{.Request.UserCode}}</code><p>{{.CLIText "cli.check"}}</p></div>
+<dl class="door-facts">
+  <div><dt>Agent or terminal</dt><dd>{{emptyOrDash .Request.Label}}
      <span class="small">This name was supplied by the machine asking. Trust
-     it only if it matches the machine in front of you.</span></p>
-  <p><strong>From</strong> {{emptyOrDash .Request.RemoteAddr}}{{if .Place.Text}}, {{.Place.Text}}{{end}}
-     {{- if .Place.Attribution}} <span class="small">(<a href="{{.Place.AttributionURL}}">{{.Place.Attribution}}</a>)</span>{{end}}</p>
-  <p class="small">{{.StartedText}} Expires {{fmtTime .Request.ExpiresAt}}</p>
-</div>
-<p>Approving gives that agent or terminal your identity, including every account you belong to,
+     it only if it matches the machine in front of you.</span></dd></div>
+  <div><dt>From</dt><dd>{{emptyOrDash .Request.RemoteAddr}}{{if .Place.Text}}, {{.Place.Text}}{{end}}
+     {{- if .Place.Attribution}} <span class="small">(<a href="{{.Place.AttributionURL}}">{{.Place.Attribution}}</a>)</span>{{end}}</dd></div>
+</dl>
+<p class="small">{{.StartedText}} Expires {{fmtTime .Request.ExpiresAt}}</p>
+<p class="small">Approving gives that agent or terminal your identity, including every account you belong to,
 for {{.Days}} days. You can revoke it at any time from
 <a href="/settings">{{.CLIText "cli.settings_link"}}</a>, and a note goes to your
 Keymail inbox the moment it is issued.</p>
@@ -57,20 +54,20 @@ Keymail inbox the moment it is issued.</p>
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="code" value="{{.Request.UserCode}}">
   <button type="submit" name="action" value="approve">Approve</button>
-  <button class="linkish" type="submit" name="action" value="deny">That wasn't me</button>
+  <button class="btn-secondary" type="submit" name="action" value="deny">That wasn't me</button>
 </form>
 {{else}}
-<p class="lede">Type the code your terminal printed.</p>
 <form class="signin" method="post" action="/auth/cli/approve">
-  <input type="text" name="code" value="" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
+  <label for="code">Type the code your terminal printed.</label>
+  <input id="code" class="door-code" type="text" name="code" value="" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <button type="submit" name="action" value="continue">Continue</button>
 </form>
 <p class="small">Codes look like <code>WXYZ-4823</code> and last ten minutes.</p>
 {{end}}
-{{template "bottom" .}}{{end}}
+{{template "door_bottom" .}}{{end}}
 
-{{define "cli_decided"}}{{template "top" .}}
+{{define "cli_decided"}}{{template "door_top" .}}
 <h1>{{.Title}}</h1>
 {{if eq .Title "Approved"}}
 <p class="lede">{{.ApprovedText}}</p>
@@ -79,4 +76,4 @@ Keymail inbox the moment it is issued.</p>
 <p>{{.CLIText "cli.denied"}}</p>
 <p><a href="/">{{.CLIText "cli.open_apps"}}</a></p>
 {{end}}
-{{template "bottom" .}}{{end}}
+{{template "door_bottom" .}}{{end}}

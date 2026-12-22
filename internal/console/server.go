@@ -984,6 +984,10 @@ type Config struct {
 	// ConsoleName is how this console names itself in the emails it sends
 	// (CARLOS_CONSOLE_NAME). Empty reads "the CARLOS platform".
 	ConsoleName string
+	// ConsoleTheme is the brand the sign-in and approval pages wear
+	// (CARLOS_CONSOLE_THEME): empty for the neutral look, or "carloku".
+	// NewServer refuses any other value.
+	ConsoleTheme string
 	// RelayRegions are the AWS regions this deployment runs a STUN/TURN
 	// relay in (CARLOS_RELAY_REGIONS, comma-separated), IN THE ORDER an
 	// enabled app's CARLOS_RELAY lists them — the order every browser will
@@ -1405,6 +1409,7 @@ type Server struct {
 	sendFederated  func(ctx context.Context, to, subject, body string) (string, error)
 	consoleMail    ConsoleMailer
 	consoleNameCfg string
+	consoleTheme   string // parseConsoleTheme
 	// limits are email sign-in's rate limits (emailsignin_limits.go): in
 	// memory, one console process per deployment.
 	limits emailLimits
@@ -1892,6 +1897,7 @@ func (s *Server) brandName() string {
 func (s *Server) chrome(p *page) {
 	p.Brand = s.brandName()
 	p.ConsoleName = s.consoleName()
+	p.Theme = s.consoleTheme
 }
 
 // dnsTargets is what every custom-domain guidance string in this console is
@@ -2021,6 +2027,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if cfg.HostClaim && retentionDays > 0 {
 		return nil, fmt.Errorf("analytics prune: unavailable on a host-claim console")
 	}
+	consoleTheme, err := parseConsoleTheme(cfg.ConsoleTheme)
+	if err != nil {
+		return nil, err
+	}
 	demoAPIOrigin, err := validateDemoAPIOrigin(cfg.DemoAPIOrigin)
 	if err != nil {
 		return nil, err
@@ -2107,6 +2117,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		storeWalks:         newStoreWalkLocks(),
 		consoleMail:        cfg.ConsoleMail,
 		consoleNameCfg:     cfg.ConsoleName,
+		consoleTheme:       consoleTheme,
 		challengeSem:       make(chan struct{}, challengeSendSlots),
 		inviteTimeout:      20 * time.Second,
 		inviteKeymailShare: 12 * time.Second,
@@ -2461,6 +2472,9 @@ type page struct {
 	// Brand in the page chrome, ConsoleName in prose ("Welcome to ...").
 	Brand       string
 	ConsoleName string
+	// Theme is the brand the doorway pages wear (consoletheme.go), "" for
+	// the neutral look.
+	Theme string
 	// The emailed link's confirm page: the token and the login-CSRF nonce
 	// its form POSTs; StepUpLink when the link re-confirms a session
 	// rather than signing in.
@@ -2989,6 +3003,7 @@ func (s *Server) writeTemplate(w http.ResponseWriter, status int, name string, d
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return err
 	}
+	doorReferrer(w.Header(), buf.Bytes())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	// The headers have gone, so a failed write can only be logged and

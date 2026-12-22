@@ -12,7 +12,8 @@ import (
 
 // The console's own static files: the Fiesta 2.1.0 release files the operator
 // shell links (copied unmodified, see static/fiesta/2.1.0/VERSION), the older
-// Rastrillo copies (static/rastrillo/VERSION), ops.css and demo_claim.js.
+// Rastrillo copies (static/rastrillo/VERSION), ops.css, demo_claim.js and the
+// Carloku theme's face and mark (static/carloku, copied from carloku.com).
 // They are embedded in the binary and served at /static/{hash}/{file...},
 // where {hash} is the first twelve hex digits of the file's SHA-256. A changed
 // file has a new URL, so a browser may keep an old URL for a year.
@@ -58,6 +59,10 @@ func assetType(name string) string {
 		return "text/css; charset=utf-8"
 	case ".js":
 		return "text/javascript; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".woff2":
+		return "font/woff2"
 	}
 	return "text/plain; charset=utf-8"
 }

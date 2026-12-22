@@ -1,6 +1,11 @@
-{{define "message"}}{{template "top" .}}
+{{/* A page that is one message. Inside an account it keeps the account's
+     header and sections; anywhere else it is a doorway card. */}}
+{{define "message"}}{{if .Account}}{{template "top" .}}{{template "message_body" .}}{{template "bottom" .}}
+{{- else}}{{template "door_top" .}}{{template "message_body" .}}{{template "door_bottom" .}}{{end}}{{end}}
+
+{{define "message_body"}}
 <h1>{{.Title}}</h1>
 <p>{{.Msg}}</p>
 {{if .MsgLink}}<p><a href="{{.MsgLink}}">{{.MsgLinkText}}</a></p>{{end}}
 <p class="small"><a href="/">Back to the console</a></p>
-{{template "bottom" .}}{{end}}
+{{end}}

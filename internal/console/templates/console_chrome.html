@@ -1525,7 +1525,11 @@
   {{end}}{{if .Address}}<nav>
     <span class="account-links">{{range .AccountLinks}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>
     {{end}}</span>
-    <details class="profile" id="profile">
+    {{template "console_profile" .}}
+  </nav>{{end}}
+</header>{{end}}
+
+{{define "console_profile"}}<details class="profile" id="profile">
       <summary aria-label="{{.Address}}">{{icon "user-round"}}{{icon "chevron-down"}}</summary>
       <div class="profile-menu">
         <a class="addr" href="/settings">{{.Address}}</a>
@@ -1534,6 +1538,4 @@
           <button class="linkish" type="submit">Sign out</button>
         </form>
       </div>
-    </details>
-  </nav>{{end}}
-</header>{{end}}
+    </details>{{end}}
