@@ -435,3 +435,4 @@ plan14-root-reads-restart-forwards-2049.tsv	c671c29e6dbe5a41330fdc96a4ee417a3a94
 plan14-root-reads-offline-landing-park-unreadable-env.tsv	c9813d3d9ff88f01edf0de93c9b7cb76e0dae1fb6f442e868daf6e0eb61ae685
 plan14-root-reads-pq-cert-keys.tsv	178c04ce4e197d316011666cb28b3e4b477c9738bbba8f661ed59d5a96833dc6
 plan14-root-reads-domain-public-whois.tsv	178c04ce4e197d316011666cb28b3e4b477c9738bbba8f661ed59d5a96833dc6
+plan14-root-reads-deterministic-media-reaper-mode.tsv	440e19f33bb2a01bfe5512ea535ee47c19a38d8460a531c5c15d9f7d8d5beea2

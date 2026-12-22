@@ -5,6 +5,8 @@ data "archive_file" "reaper" {
   type        = "zip"
   source_file = "${path.module}/reaper/reaper.py"
   output_path = "${path.root}/.terraform/media-engine/${var.name}-reaper.zip"
+  # Keep the Lambda hash stable across checkout umasks.
+  output_file_mode = "0664"
 }
 
 resource "aws_cloudwatch_log_group" "reaper" {

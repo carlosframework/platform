@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -315,7 +316,28 @@ func TestModuleRenderIsCurrent(t *testing.T) {
 		}
 		t.Skipf("tofu init of a copy of the module failed (no network, or no provider mirror in TF_CLI_CONFIG_FILE; make tofu-test runs every module pinned): %v\n%s", err, tail(output))
 	}
-	got := renderModule(t, tofu, dir)
+	// AWS is mocked, but the archive provider builds the real Lambda zip.
+	// Delete each output so a stale archive cannot mask a mode change.
+	render := func(mode fs.FileMode) (moduleRender, [sha256.Size]byte) {
+		t.Helper()
+		if err := os.Chmod(filepath.Join(dir, "reaper", "reaper.py"), mode); err != nil {
+			t.Fatal(err)
+		}
+		got := renderModule(t, tofu, dir)
+		zip := filepath.Join(dir, ".terraform", "media-engine", "carlos-test-media-reaper.zip")
+		data, err := os.ReadFile(zip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(zip); err != nil {
+			t.Fatal(err)
+		}
+		return got, sha256.Sum256(data)
+	}
+	got, hash := render(0o644)
+	if _, other := render(0o664); other != hash {
+		t.Fatal("reaper zip hash changed with checkout permissions")
+	}
 	b, err := json.MarshalIndent(got, "", "  ")
 	if err != nil {
 		t.Fatal(err)
