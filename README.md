@@ -311,7 +311,7 @@ No `carlos` command does this yet.
 **Checking dev.** The check is `wakecheck`, a standing hibernating app on dev. Each request writes one SQLite row and replies with its build, the host name of the box that served it, and the row count (`hits=`). It runs in the Dublin region, nested on one box: `sophie-knitting`, the console's box, whose EC2 name is `carlos-dev-ie` and whose host name is `ip-172-31-14-16`. Once dev is rolled:
 
 1. Confirm it is asleep. `carlos logs --app wakecheck --console https://platform.dev.carlosframework.com --since 30m` should end in "instance exited". Do not use `instances list --health` for this, because it always reads Asleep (#287). Idle is 15 minutes and bots can keep it awake, so wait it out.
-2. Wake it through DNS: `curl -sS https://wakecheck.dev.carlosframework.com/`. A pass is a 200 whose `host=` is `ip-172-31-14-16`, in under a second to first byte.
+2. Wake it through DNS: `curl -sS https://wakecheck.dev.carlosframework.com/`. A pass is a 200 whose `host=` is `ip-172-31-14-16`, and an "instance woke in" line under a second in `carlos logs --app wakecheck --console https://platform.dev.carlosframework.com --since 5m`. Judge the wake by that line, not by how long `curl` took: `curl` includes your own DNS lookup, which can add half a second.
 3. Ask the other Dublin box for it by pinning that box's address: `curl -sS --resolve wakecheck.dev.carlosframework.com:443:18.200.150.210 https://wakecheck.dev.carlosframework.com/`. That box, `carlos-dev-ie-b`, passes the request on to the box running the instance. A pass is a 200 with the same `host=` and a higher `hits=`.
 4. `carlos status --layout` shows `wakecheck` as `nested` on `sophie-knitting`, and on no other box.
 
