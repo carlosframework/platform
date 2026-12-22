@@ -777,6 +777,7 @@ func runInstances(args []string) {
 //	carlos route --host keymail.dev --grant port:25
 //	carlos route --host platform.carlosframework.com --grant host-role
 //	carlos route --host gotenberg.docs.example.com --grant doc-engine
+//	carlos route --host mail.example.com --grant tls-cert
 //	carlos route --host keymail.dev --revoke port:25
 //	carlos route --host keymail.dev --hibernate=false
 //	carlos route --host console.carloku.com --unit console.service
@@ -805,7 +806,7 @@ func runRoute(args []string) {
 	channel := channelFlag(fs, "release channel to subscribe the route(s) to")
 	environment := environmentFlag(fs,
 		`named config environment to bind the route(s) to (must already exist in the bucket); "-" clears to default`)
-	grant := fs.String("grant", "", "capability token to grant this route ON THIS BOX: port:<n> (privileged, never 22/80/443) | host-role | doc-engine")
+	grant := fs.String("grant", "", "capability token to grant this route ON THIS BOX: port:<n> (privileged, never 22/80/443) | host-role | doc-engine | tls-cert")
 	revoke := fs.String("revoke", "", "capability token to revoke from this route on this box")
 	hibernate := fs.Bool("hibernate", false, "hibernate this route when idle; --hibernate=false stops it hibernating")
 	backing := fs.String("backing", "", `who owns this route's process: "unit" (a carlos-app@<host> systemd unit) | "" (an exec child of the agent)`)
@@ -822,7 +823,7 @@ func runRoute(args []string) {
 	const usage = "usage: carlos route --host <host> [--channel <channel>] [--environment <name>] [--tunnel <name>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
 		"   or: carlos route --app <app> [--channel <channel>] [--environment <name>] [--account <sqid|name|all>] [--account-id <sqid>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
 		"       (--account-id names ONE account by sqid and supersedes --account, \"all\" included; --tunnel is --host only)\n" +
-		"   or: carlos route --host <host> (--grant | --revoke) <port:n|host-role|doc-engine> [--registry <db>] [--dry-run]\n" +
+		"   or: carlos route --host <host> (--grant | --revoke) <port:n|host-role|doc-engine|tls-cert> [--registry <db>] [--dry-run]\n" +
 		"   or: carlos route --host <host> --hibernate[=false] [--registry <db>] [--dry-run]\n" +
 		"   or: carlos route --host <host> --backing <unit|\"\"> [--registry <db>] [--dry-run]\n" +
 		"   or: carlos route --host <host> --unit <name.service|-> [--registry <db>] [--dry-run]\n" +
@@ -1704,13 +1705,14 @@ func grantRail(rt registry.Route, tok string) error {
 // operator decisions, not a collision. doc-engine is not conflict-checked for
 // the same reason and a sharper one: the capability is per-route unit text,
 // not a box resource, and a dedicated sidecar box running several engine
-// routes is the expected shape.
+// routes is the expected shape. tls-cert is the route's own hostname's
+// certificate, so no two routes can ask for the same one.
 //
 // A row whose caps column does not parse fails the check CLOSED, naming that
 // row: "I could not find out whether this port is already claimed" is never a
 // licence to claim it.
 func portGrantConflict(routes []registry.Route, host, tok string) error {
-	if tok == caps.HostRoleToken || tok == caps.DocEngineToken {
+	if tok == caps.HostRoleToken || tok == caps.DocEngineToken || tok == caps.TLSCertToken {
 		return nil
 	}
 	for _, other := range routes {

@@ -14,7 +14,7 @@ import (
 // they are refused ABSOLUTELY, so an operator typo can never hand a tenant
 // the edge's ports or the box's SSH (spec §7).
 func TestValidGrantTokenRefusals(t *testing.T) {
-	for _, tok := range []string{HostRoleToken, DocEngineToken, "port:25", "port:465", "port:1", "port:1023"} {
+	for _, tok := range []string{HostRoleToken, DocEngineToken, TLSCertToken, "port:25", "port:465", "port:1", "port:1023"} {
 		if err := ValidGrantToken(tok); err != nil {
 			t.Fatalf("ValidGrantToken(%q) = %v, want accepted", tok, err)
 		}

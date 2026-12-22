@@ -77,6 +77,11 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/data /run/carlos
+# The certificate folders of routes granted tls-cert (internal/host/apptls.go).
+# Root owns /etc/carlos/tls and makes each host's folder; the agent may write
+# only inside those. "-": a box whose tmpfiles have not made it yet still
+# starts its edge.
+ReadWritePaths=-/etc/carlos/tls
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectClock=yes

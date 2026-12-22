@@ -1479,12 +1479,14 @@ recovery, egress conflict, lifetimes, claim loss) still go through
 
 A handful of apps need more from the platform than the `carlos-app@<host>`
 template gives every instance for free — a subcommand other than `serve`, a
-privileged port, the box's cloud instance role, or the resource headroom a
-document-conversion engine needs. Rather than hand-provision a bespoke unit
-per app, a release **declares** what it needs and the platform decides how —
-and whether — to provide it, from a closed vocabulary of eight names. See
-the `2026-08-03-app-capabilities-design.md` design spec (private `platform-infrastructure` repo)
-for the full design; this section is the operator-facing summary.
+privileged port, the TLS certificate of its own hostname, the box's cloud
+instance role, or the resource headroom a document-conversion engine needs.
+Rather than hand-provision a bespoke unit per app, a release **declares** what
+it needs and the platform decides how — and whether — to provide it, from a
+closed vocabulary of nine names. See the
+`2026-08-03-app-capabilities-design.md` design spec (private
+`platform-infrastructure` repo) for the full design; this section is the
+operator-facing summary.
 
 **The manifest shape** — an optional `capabilities` object on the release
 manifest, additive to schema 1 (a manifest with no `capabilities` key parses
@@ -1519,12 +1521,13 @@ For most apps, the [platform PDF service](docs/site/pdfs.md) is simpler than run
 For video and audio, [media conversion](docs/site/media-conversion.md) runs in the region of the app's store, and a store in a region with no conversion engine is refused rather than converted elsewhere.
 
 `command`, `daemon`, `children`, `runtime_dir` and `data` are self-service —
-they shape only the app's own sandbox and materialize from the manifest
-alone. `ports`, `host_role` and `doc_engine` are operator-consented: declaring
-one asks for it, but nothing materializes until an operator has granted it
-**on that specific box**, because the resource (a privileged port, the box's
-IAM role, the private-network egress fence that pays for a conversion
-engine's JIT and memory headroom) is box-local, not fleet-wide.
+they shape only the app's own sandbox and materialize from the manifest alone.
+`ports`, `host_role`, `doc_engine` and `tls_cert` are operator-consented:
+declaring one asks for it, but nothing materializes until an operator has
+granted it **on that specific box**, because the resource (a privileged port,
+the box's IAM role, a hostname's private key, the private-network egress fence
+that pays for a conversion engine's JIT and memory headroom) is box-local, not
+fleet-wide.
 
 **Declaring a capability** rides `carlos ship --capabilities <file.json>`,
 where the file holds exactly the `capabilities` object above (not a whole
@@ -1540,6 +1543,7 @@ because a flag vocabulary would drift from `internal/caps`'s own.
     carlos route --host keymail.dev --grant port:25
     carlos route --host keymail.dev --grant host-role
     carlos route --host gotenberg.docs.example.com --grant doc-engine
+    carlos route --host mail.example.com --grant tls-cert
     carlos route --host keymail.dev --revoke port:25
     carlos route --host keymail.dev --hibernate=false
 
@@ -1590,6 +1594,32 @@ an unfenced one is an SSRF proxy into the VPC. Two consequences:
   co-tenant console, a co-tenant's loopback-bound upstream. The fence closes
   the network half of that risk; not co-locating tenants closes the rest.
   Run `doc-engine` routes on a box of their own.
+
+**`tls-cert` gives an app the certificate for its own hostname.** The edge
+handles TLS for web traffic, but a granted port goes straight to the app. An
+app that speaks IMAP on 993 or SMTP on 465 has to do TLS itself, so it needs
+the certificate the edge already holds.
+
+The release declares `"tls_cert": true` and the operator grants `tls-cert`.
+The app then finds a `CARLOS_TLS_FILE` environment variable naming one file:
+the private key, followed by the certificate chain. Read the file once and
+take both from it. Software that wants separate certificate and key files can
+be given the same path twice.
+
+- **Read the file again to pick up a renewal.** The platform swaps in the new
+  file and does not restart the app. Software that opens the path twice can
+  catch the swap halfway and see a key that doesn't match; loading again fixes
+  it.
+- **The file may not be there at first.** Right after a grant, the app can
+  start before its certificate arrives. It should keep running and try again.
+- **Only a certificate for exactly that hostname is handed over.** A hostname
+  covered by a wildcard certificate gets nothing, because a wildcard's key
+  would work for its sibling hostnames too. Aliases and imported certificates
+  aren't included either.
+
+Granting it hands the app a private key. If the app is compromised, someone
+could impersonate that hostname, website included, until the certificate
+expires or is revoked.
 
 **Deploy order is pinned**, same rule and reason as scoped signing keys: the
 platform binaries that understand a capability name have to be on the box

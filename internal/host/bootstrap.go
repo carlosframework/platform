@@ -11,6 +11,7 @@ package host
 
 import (
 	"context"
+	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostenv"
@@ -156,6 +157,13 @@ const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser +
 	// and owners on every boot and every apply.
 	"d /etc/carlos-inference 0750 root " + inferenceUser + " -\n" +
 	"d /var/lib/carlos-inference 0700 " + inferenceUser + " " + inferenceUser + " -\n" +
+	// The certificate folders of routes granted tls-cert (caps.TLSRoot):
+	// root's, so uid carlos can write inside the folder root made for a
+	// host and never add, replace or link one. Group carlos with search, so
+	// the agent reaches them and no carlos-app@ tenant can walk to a
+	// sibling's. Under /etc/carlos because every template that runs a
+	// tenant as uid carlos already hides that tree.
+	"d " + caps.TLSRoot + " 0750 root " + serviceUser + " -\n" +
 	// The readiness probe's fixture (design §8.5, codex R11-1): a file
 	// root:carlos 0640 that an isolated instance must NOT be able to read.
 	// Written here, not by the control service, whose ProtectSystem=strict
@@ -627,6 +635,8 @@ func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) e
 		// Per-app env files for carlos-app@ tenants (systemd reads them as
 		// root before dropping to the unit's DynamicUser, so 0600 root works).
 		{filepath.Join(root, "etc", "carlos", "apps"), 0o755},
+		// Per-host certificate folders (see tmpfilesConf for the owner).
+		{filepath.Join(root, caps.TLSRoot), 0o750},
 		// The inference gateway's key and database directories (see
 		// tmpfilesConf for the owners), so a staging root has them too.
 		{filepath.Join(root, "etc", "carlos-inference"), 0o750},

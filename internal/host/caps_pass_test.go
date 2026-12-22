@@ -434,6 +434,11 @@ func TestBuildPlansAdvisesUngrantedDeclaredCapabilities(t *testing.T) {
 			want: []string{"declares capability doc-engine", "MemoryDenyWriteExecute", "OOM-killed", "carlos route --host keymail.dev --grant doc-engine"},
 		},
 		{
+			name: "ungranted tls_cert says there is no certificate, and names the fix",
+			set:  &caps.Set{V: 1, TLSCert: true},
+			want: []string{"declares capability tls-cert", "no certificate for its own hostname", "carlos route --host keymail.dev --grant tls-cert"},
+		},
+		{
 			name:   "one line per capability, in port order",
 			set:    &caps.Set{V: 1, HostRole: true, Ports: []caps.Port{{Port: 465}, {Port: 25}}},
 			grants: "",
@@ -502,6 +507,13 @@ func TestBuildPlansAdvisesGrantedButUndeclaredCapabilities(t *testing.T) {
 			grants: "doc-engine",
 			want: []string{"is granted doc-engine", "keeps the default resource tier",
 				"carlos route --host keymail.dev --revoke doc-engine"},
+		},
+		{
+			name:   "granted tls-cert the live release never declares",
+			set:    &caps.Set{V: 1, Daemon: true},
+			grants: "tls-cert",
+			want: []string{"is granted tls-cert", "cannot see a certificate",
+				"carlos route --host keymail.dev --revoke tls-cert"},
 		},
 		{
 			name:   "declared and granted says nothing",

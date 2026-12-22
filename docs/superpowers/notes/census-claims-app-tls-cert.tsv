@@ -1,0 +1,22 @@
+# #2082 (branch app-tls-cert; spec docs/superpowers/specs/2026-12-22-app-tls-cert-design.md): a unit-backed route that declares tls_cert and holds the tls-cert grant can read the certificate and key of its own hostname.
+# Root's part: tmpfiles makes /etc/carlos/tls (0750 root:carlos); Converge makes /etc/carlos/tls/<host> and chowns it to carlos; the drop-in binds it read-only into that host's own unit through %i. Root opens no certificate. The parent is root's and no other user can write it, so an agent, an app or a tenant cannot create, replace or link the entry root chowns or systemd binds.
+# The agent's part (internal/host/apptls.go, internal/domains/certusable.go) runs in carlos-edge.service as User=carlos, never as root.
+cli.go:portGrantConflict	tls-cert joins host-role and doc-engine as a token two routes may both hold (each names only its own host's certificate). No read added.
+cli.go:runRoute	help and usage text name the tls-cert token. No behaviour change; no read added.
+internal/caps/caps.go:Set.UnmarshalJSON	decodes the bool tls_cert by its exact key, like doc_engine. No read added.
+internal/caps/caps.go:type Set	new bool field TLSCert (tls_cert). No read added.
+internal/caps/converge.go:Converge	when the manifest declares tls_cert AND the registry row grants tls-cert, calls ensureTLS before any drop-in is written; an error refuses the whole plan. Same place and shape as ensureUser for host_role. The host has passed validHost, which now refuses "/" as well (it passed before: filepath.Base("/") is "/").
+internal/caps/converge.go:type Ops	new test seam EnsureTLS, nil in production like EnsureUser.
+internal/caps/render.go:RenderService	when declared and granted, two constant lines: BindReadOnlyPaths=/etc/carlos/tls/%i:/opt/carlos/tls and Environment=CARLOS_TLS_FILE=/opt/carlos/tls/tls.pem. No input reaches them; %i is systemd's own instance name.
+internal/caps/tlsdir.go:makeTLSDir	new. As root in the adopt pass: refuse any host that is not a lower-case hostname, before touching anything; Lstat /etc/carlos/tls and refuse unless it is a directory owned by this euid that group and others cannot write; Mkdir <host>; Lstat it and refuse unless it is a directory; Chmod 0755 and Lchown to carlos. Two metadata reads, no file opened.
+internal/domains/certusable.go:readPerHostCert	new, the body UsablePerHostCert had (Lstat, Open and ReadAll of <acmeDir>/<host>, regular file, 64 KiB, key matches leaf), shared with the new ExactHostCert. Runs in the agent as uid carlos.
+internal/domains/certusable.go:UsablePerHostCert	its reads moved to readPerHostCert; same answer for every input.
+internal/host/agent.go:runAgent	hands the certificate cache's path to startCopyLoops, which starts the new appTLSLoop. Agent, uid carlos. No read added.
+internal/host/apptls.go:appTLSGrantOf	new. Agent, uid carlos: reads a route row's caps column to see whether it holds tls-cert.
+internal/host/apptls.go:appTLSPublisher.pass	new. Agent, uid carlos: lists /etc/carlos/tls and the routes, and publishes or removes each folder's certificate.
+internal/host/apptls.go:appTLSPublisher.publish	new. Agent, uid carlos: reads the published file to skip an unchanged write; writes it by safefile (stage, fsync, rename), 0444.
+internal/host/bootstrap.go:bootstrapWithGroup	stages one more directory, etc/carlos/tls (0750). No read added.
+internal/host/bootstrap.go:const tmpfilesConf	one constant line, "d /etc/carlos/tls 0750 root carlos -". Root-owned parent, no input, no read added.
+internal/host/units/carlos-edge.service:external	adds ReadWritePaths=-/etc/carlos/tls. The agent (uid carlos) may then write there under ProtectSystem=strict, where ownership allows: inside the per-host folders root made, not in /etc/carlos/tls itself.
+internal/host/caps_pass.go:undeclaredGrantAdvice	one more log line, for a granted tls-cert the release does not declare. Reads the row's host for the text.
+internal/host/caps_pass.go:ungrantedAdvice	one more log line, for a declared tls_cert the box has not granted. Reads the row's host for the text.

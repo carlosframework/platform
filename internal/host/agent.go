@@ -1189,7 +1189,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 			nestedAtStart: nestedAtStart,
 		}, owners, alerts)
 		go configSyncLoop(reg, svc, dd, claims.Writes)
-		startCopyLoops(agentCtx, reg, svc)
+		startCopyLoops(agentCtx, reg, svc, edgeAcmeDir(os.Getenv, peekAcmeCache(args)))
 		go configGenLoop(reg, svc, dd, claims.Writes)
 		go socketAdvisoryLoop(reg, svc)
 

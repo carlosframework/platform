@@ -328,15 +328,16 @@ func TestScheduledTickNeverMintsForAnEscrowedHost(t *testing.T) {
 	}
 }
 
-// The agent runs the escrow sweep and the saved copy sweep beside the config
-// sync, on the agent's own context, over the same registry and Service.
+// The agent runs the escrow sweep, the saved copy sweep and the app
+// certificate loop beside the config sync, on the agent's own context, over
+// the same registry and Service.
 func TestAgentStartsTheEscrowLoop(t *testing.T) {
 	src, err := os.ReadFile("agent.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := string(src)
-	loop, sync := strings.Index(body, "startCopyLoops(agentCtx, reg, svc)"), strings.Index(body, "go configSyncLoop(reg, svc, dd, claims.Writes)")
+	loop, sync := strings.Index(body, "startCopyLoops(agentCtx, reg, svc, edgeAcmeDir(os.Getenv, peekAcmeCache(args)))"), strings.Index(body, "go configSyncLoop(reg, svc, dd, claims.Writes)")
 	if loop < 0 || sync < 0 || loop < sync {
 		t.Fatal("the agent does not start the copy loops beside configSyncLoop")
 	}
@@ -344,7 +345,7 @@ func TestAgentStartsTheEscrowLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, start := range []string{"go escrowLoop(ctx, reg, svc)", "go savedCopyLoop(ctx, reg.List, svc, activator.SavedCopyEvery)"} {
+	for _, start := range []string{"go escrowLoop(ctx, reg, svc)", "go savedCopyLoop(ctx, reg.List, svc, activator.SavedCopyEvery)", "go appTLSLoop(ctx, reg, acmeDir)"} {
 		if !strings.Contains(string(src), start) {
 			t.Errorf("startCopyLoops does not run %q", start)
 		}

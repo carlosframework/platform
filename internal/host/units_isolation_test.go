@@ -406,6 +406,7 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 					continue
 				}
 				for _, p := range strings.Fields(strings.TrimPrefix(line, key)) {
+					p = strings.TrimPrefix(p, "-") // optional, still written
 					switch key {
 					case "CacheDirectory=":
 						p = "/var/cache/" + p

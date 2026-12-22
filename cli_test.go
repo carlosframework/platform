@@ -303,7 +303,7 @@ func TestGrantRailRefusals(t *testing.T) {
 			}
 		})
 	}
-	for _, tok := range []string{"port:25", "host-role", "doc-engine"} {
+	for _, tok := range []string{"port:25", "host-role", "doc-engine", "tls-cert"} {
 		if err := grantRail(unit, tok); err != nil {
 			t.Fatalf("grantRail(unit-backed instance, %q) = %v, want accepted", tok, err)
 		}

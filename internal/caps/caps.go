@@ -113,7 +113,7 @@ func ReservedRuntimeDir(name string) bool {
 // (spec §7): the edge's own ports and the box's SSH.
 var reservedPort = map[int]bool{22: true, 80: true, 443: true}
 
-// knownCapability is the closed vocabulary's eight names. A manifest key
+// knownCapability is the closed vocabulary's nine names. A manifest key
 // under "capabilities" that isn't one of these (or "v") names a capability
 // this binary does not know, and UnmarshalJSON refuses the whole block.
 var knownCapability = map[string]bool{
@@ -125,6 +125,7 @@ var knownCapability = map[string]bool{
 	"data":        true,
 	"host_role":   true,
 	"doc_engine":  true,
+	"tls_cert":    true,
 }
 
 // Set is a manifest's whole "capabilities" object. It is decoded only
@@ -141,6 +142,7 @@ type Set struct {
 	Data       *Data  `json:"data,omitempty"`
 	HostRole   bool   `json:"host_role,omitempty"`
 	DocEngine  bool   `json:"doc_engine,omitempty"`
+	TLSCert    bool   `json:"tls_cert,omitempty"`
 
 	notes []string // unknown-field-inside-a-known-capability lines; see Notes
 }
@@ -182,7 +184,7 @@ type Data struct {
 //   - anything absent: the zero value, which means "not declared".
 //
 // It decodes into a map[string]json.RawMessage first so it can check every
-// key against the eight known names plus "v" before decoding anything
+// key against the nine known names plus "v" before decoding anything
 // typed, then re-decodes each object-valued capability with a second
 // map[string]json.RawMessage pass to collect notes AND to decode each known
 // field one at a time by its exact key. That second point matters: a
@@ -254,6 +256,9 @@ func (s *Set) UnmarshalJSON(b []byte) error {
 	}
 	if err := decodeIfPresent(raw, "doc_engine", &out.DocEngine); err != nil {
 		return fmt.Errorf("capabilities: doc_engine: %w", err)
+	}
+	if err := decodeIfPresent(raw, "tls_cert", &out.TLSCert); err != nil {
+		return fmt.Errorf("capabilities: tls_cert: %w", err)
 	}
 
 	if portsRaw, ok := raw["ports"]; ok {

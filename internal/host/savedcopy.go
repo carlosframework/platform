@@ -10,12 +10,14 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
-// startCopyLoops starts the loops that look after what this box's instances
-// keep in the store, each until ctx ends: the escrow's (escrow_loop.go) and
-// the saved copy sweep's.
-func startCopyLoops(ctx context.Context, reg *registry.Registry, svc *activator.Service) {
+// startCopyLoops starts the loops that look after copies, each until ctx
+// ends: of what this box's instances keep in the store, the escrow's
+// (escrow_loop.go) and the saved copy sweep's; and of the certificates in
+// acmeDir, the one that hands an app its own (apptls.go).
+func startCopyLoops(ctx context.Context, reg *registry.Registry, svc *activator.Service, acmeDir string) {
 	go escrowLoop(ctx, reg, svc)
 	go savedCopyLoop(ctx, reg.List, svc, activator.SavedCopyEvery)
+	go appTLSLoop(ctx, reg, acmeDir)
 }
 
 // savedCopyLoop runs the activator's saved copy sweep (#1969) at once and

@@ -129,7 +129,7 @@ var docEngineEgressDeny = []string{
 // rules.
 //
 // Directive order is FIXED: command, then runtime_dir, then the resource
-// band, then host_role. The resource band is ONE of two shapes, never both:
+// band, then host_role, then tls_cert. The resource band is ONE of two shapes, never both:
 // a granted doc_engine's band (JIT enabled, raised memory/tasks, the egress
 // fence) or the children band (KillMode plus the 1G tier). A conversion
 // orchestrator declares both capabilities, and the engine band REPLACES the
@@ -269,6 +269,20 @@ func RenderService(app string, s *Set, g Grants) ([]byte, error) {
 			// (spec §4b); this only lifts the unit-level fence the
 			// template put in everyone's way.
 			"IPAddressAllow=169.254.169.254/32 fd00:ec2::254/128",
+		)
+	}
+
+	if s.TLSCert && g.TLSCert {
+		// The route's own certificate folder, read-only, at a mount point
+		// inside the /opt/carlos tmpfs the template already gives the unit,
+		// so nothing is left on the host. The bind is of the folder and not
+		// of the file: the agent renews by rename, and a bound file would
+		// keep showing the inode that was there at start. No "-" on the
+		// source: Converge makes the folder before it writes this line, and
+		// a unit that started without it could never see a certificate.
+		lines = append(lines,
+			"BindReadOnlyPaths="+TLSRoot+"/%i:"+tlsMountDir,
+			"Environment=CARLOS_TLS_FILE="+tlsMountDir+"/"+TLSFileName,
 		)
 	}
 

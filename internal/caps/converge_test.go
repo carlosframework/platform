@@ -80,7 +80,8 @@ func testOps(t *testing.T) (Ops, *fakeSystemd, *[]string, *[]string) {
 			users = append(users, name)
 			return nil
 		},
-		Logf: func(format string, a ...any) { logs = append(logs, fmt.Sprintf(format, a...)) },
+		EnsureTLS: func(string) error { return nil },
+		Logf:      func(format string, a ...any) { logs = append(logs, fmt.Sprintf(format, a...)) },
 	}
 	return o, f, &logs, &users
 }
@@ -1024,7 +1025,7 @@ func TestRuntimeDirAcceptsThisRoutesOwnPriorClaim(t *testing.T) {
 // direction).
 func TestHostWithASeparatorIsRefused(t *testing.T) {
 	o, f, _, _ := testOps(t)
-	for _, host := range []string{"", ".", "..", "../../etc/passwd", "a/b", "sub/../keymail.dev"} {
+	for _, host := range []string{"", ".", "..", "/", "//", "../../etc/passwd", "a/b", "sub/../keymail.dev"} {
 		p := keymailPlan(t, keymailGrants())
 		p.Host = host
 		if _, err := Converge(o, p); err == nil {

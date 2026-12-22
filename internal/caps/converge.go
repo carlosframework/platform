@@ -54,6 +54,7 @@ type Ops struct {
 	Systemctl  func(args ...string) error    // nil = the real systemctl binary
 	Query      func(args ...string) bool     // nil = the real systemctl; exit 0 = yes
 	EnsureUser func(name string) error       // nil = the real, idempotent useradd
+	EnsureTLS  func(host string) error       // nil = the real certificate folder under TLSRoot
 	Logf       func(format string, a ...any) // nil = fmt.Printf
 }
 
@@ -290,6 +291,15 @@ func Converge(o Ops, p Plan) (Result, error) {
 		user := AppUser(p.App)
 		if err := o.ensureUser(user); err != nil {
 			o.logf("  %s: create system user %s: %v — refusing the whole plan rather than write a User= line for a user that does not exist", p.Host, user, err)
+			return res, err
+		}
+	}
+
+	// The certificate folder must exist before a BindReadOnlyPaths= line
+	// names it, for the same reason: the unit would fail to start.
+	if p.Set.TLSCert && p.Grants.TLSCert {
+		if err := o.ensureTLS(p.Host); err != nil {
+			o.logf("  %s: certificate folder: %v — refusing the whole plan rather than bind a folder that does not exist", p.Host, err)
 			return res, err
 		}
 	}
@@ -1034,7 +1044,8 @@ func Restart(o Ops, p Plan) error {
 // into a root-written /etc/systemd/system path — the same guard, in the same
 // direction, as appconfig.syncHost's.
 func validHost(host string) error {
-	if host == "" || host == "." || host == ".." || host != filepath.Base(host) {
+	// The separator is asked about by itself: filepath.Base("/") is "/".
+	if host == "" || host == "." || host == ".." || strings.ContainsRune(host, filepath.Separator) || host != filepath.Base(host) {
 		return fmt.Errorf("not a bare hostname, refusing to derive a /etc/systemd/system path from it")
 	}
 	return nil
