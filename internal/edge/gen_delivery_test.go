@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -82,13 +83,25 @@ func TestGenStaleIdleSwitch(t *testing.T) {
 // A stale checkout is also safe to refuse on each of the box stop paths.
 // The hub must get REFUSED_STREAM and deliver the GET to the peer once.
 func TestGenStaleIdleRefusal(t *testing.T) {
-	for _, mode := range []string{"outside", "drain", "retire"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		mode, method, body string
+		// answers: the app still accepts, but the fresh connection fails too
+		// before its first byte, so no dial error is there to refuse on.
+		answers bool
+	}{
+		{"outside", "GET", "", false}, {"drain", "GET", "", false}, {"retire", "GET", "", false},
+		// A write moves on the same proof (#1942).
+		{"outside", "POST", "order", false}, {"drain", "POST", "order", false}, {"retire", "POST", "order", false},
+		{"outside", "POST", "order", true}, {"drain", "POST", "order", true}, {"retire", "POST", "order", true},
+	} {
+		mode := tc.mode
+		t.Run(fmt.Sprintf("%s/%s/answers=%v", mode, tc.method, tc.answers), func(t *testing.T) {
 			const host = "shop.example.com"
 			a := newReplicaGenActivator()
 			stale, resume := make(chan struct{}), make(chan struct{})
 			release := sync.OnceFunc(func() { close(resume) })
 			var first sync.Once
+			var fresh atomic.Int32 // connections made after the stale one
 			a.trace = &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
 				if info.Reused {
 					first.Do(func() {
@@ -96,6 +109,13 @@ func TestGenStaleIdleRefusal(t *testing.T) {
 						<-resume
 						info.Conn.Close()
 					})
+					return
+				}
+				select {
+				case <-stale:
+					fresh.Add(1)
+					info.Conn.Close()
+				default:
 				}
 			}}
 			rig := newReplicaDrainRig(t, drainRigOpts{drains: true, genAct: a})
@@ -111,13 +131,15 @@ func TestGenStaleIdleRefusal(t *testing.T) {
 				}
 			}
 			done := make(chan drainResult, 1)
-			go func() { done <- retireDo(rig.url, host, "GET", "") }()
+			go func() { done <- retireDo(rig.url, host, tc.method, tc.body) }()
 			select {
 			case <-stale:
 			case <-time.After(5 * time.Second):
 				t.Fatal("no reused socket")
 			}
-			a.app.stop()
+			if !tc.answers {
+				a.app.stop()
+			}
 			switch mode {
 			case "outside":
 				a.outside.Store(true)
@@ -127,8 +149,11 @@ func TestGenStaleIdleRefusal(t *testing.T) {
 				retire()
 			}
 			release()
-			if res := <-done; res.code != 200 || res.got != "box-01 GET " || old.backend.Load() != 1 || peer.backend.Load() != 2 {
+			if res := <-done; res.code != 200 || res.got != "box-01 "+tc.method+" "+tc.body || old.backend.Load() != 1 || peer.backend.Load() != 2 {
 				t.Fatalf("response %+v, total deliveries %d/%d", res, old.backend.Load(), peer.backend.Load())
+			}
+			if (fresh.Load() == 1) != tc.answers {
+				t.Fatalf("%d fresh app connections on the box that went", fresh.Load())
 			}
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -168,8 +169,9 @@ type genPool struct {
 // delivery has its own) and shared across route reloads, because the pool
 // belongs to the generation, not to the table build that first reached it.
 type GenPools struct {
-	mu sync.Mutex
-	m  map[string]*genPool
+	mu   sync.Mutex
+	m    map[string]*genPool
+	lost lostConns
 }
 
 // NewGenPools returns an empty set.
@@ -297,6 +299,7 @@ type appDelivery struct {
 	mu        sync.Mutex
 	conn      *appWriteConn
 	before    uint64
+	reused    bool // conn was a kept-alive one
 	uncertain bool
 }
 
@@ -313,7 +316,15 @@ func (d *appDelivery) gotConn(info httptrace.GotConnInfo) {
 		d.uncertain = true
 		return
 	}
-	d.conn, d.before = c, c.accepted.Load()
+	d.conn, d.before, d.reused = c, c.accepted.Load(), info.Reused
+}
+
+// zeroWrites reports whether every app connection the request was given
+// took none of it, and whether the last of them was a kept-alive one.
+func (d *appDelivery) zeroWrites() (none, reused bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.zeroWritesLocked(), d.reused
 }
 
 func (d *appDelivery) zeroWritesLocked() bool {
@@ -325,6 +336,7 @@ func (d *appDelivery) zeroWritesLocked() bool {
 // switch requires the same proof, except that a bodyless request may
 // also move if replicas.RetryAllowed permits retry after dispatch and
 // before any response. A failed redial cannot clear earlier delivery.
+// Leaving a dead kept-alive connection (#1942) requires it always.
 func (d *appDelivery) unreached(body *heldBody) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -368,6 +380,14 @@ const genRetries = 2
 // source that keeps switching must not hold the request forever.
 const genStaleRetries = 3
 
+// genDeadConns bounds how often one request leaves a kept-alive connection
+// that took none of it. A pool keeps at most two idle connections to its app
+// (http.DefaultMaxIdleConnsPerHost), so the third try is a fresh one unless
+// other requests return theirs meanwhile. A fresh connection that fails is
+// never left. Each move allocates a request struct and a heldBody, and holds
+// nothing of the body.
+const genDeadConns = 3
+
 func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	// The generation is chosen, and any switch retried, before a byte of the
 	// body is consumed (spec §7.2, rev 17). The transport gets the body
@@ -384,16 +404,25 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		req = req.WithContext(ctx)
 	}
-	var hb *heldBody
-	if req.Body != nil && req.Body != http.NoBody {
-		hb = &heldBody{rc: req.Body}
-		req.Body = hb
-	}
 	var delivery appDelivery
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
 		GotConn: delivery.gotConn,
 	}))
+	var hb *heldBody
+	if req.Body != nil && req.Body != http.NoBody {
+		hb = &heldBody{rc: &bodyCloser{ReadCloser: req.Body}}
+		req.Body = hb // on the copy WithContext made
+	}
+	dead := 0 // kept-alive connections this request has left
+	// lost marks err as the end of a request whose app connection failed.
+	lost := func(err error) error {
+		none, _ := delivery.zeroWrites()
+		return &appConnError{error: err, sent: !none, bodyFailed: hb != nil && hb.failed()}
+	}
 	notReached := func(err error) error {
+		if dead > 0 {
+			err = lost(err)
+		}
 		if delivery.unreached(hb) {
 			return &appNotReachedError{err}
 		}
@@ -433,6 +462,18 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			continue
 		}
 		resp, err := gp.tr.RoundTrip(req)
+		if err != nil && hb != nil {
+			// The attempt is over: from here it can take nothing from the
+			// body, so unread stays unread. A next attempt gets a request
+			// and a reader of its own, since net/http may hold on to this
+			// one's after RoundTrip returns (its probe of an unknown-length
+			// body reads in another goroutine).
+			if next, ok := hb.next(); ok {
+				hb = next
+				req = req.WithContext(req.Context())
+				req.Body = hb
+			}
+		}
 		var moved *genMovedError
 		if errors.As(err, &moved) && attempt < genRetries &&
 			(delivery.unreached(hb) || (hb == nil && replicas.RetryAllowed(req.Method, true, false))) {
@@ -440,14 +481,40 @@ func (t *genRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			continue
 		}
 		if err != nil {
+			var dialErr *appDialError
+			if errors.As(err, &dialErr) {
+				if hb != nil {
+					hb.release()
+				}
+				return nil, notReached(err)
+			}
+			// #1942: an app closes its idle connections when it likes, and a
+			// request can be given one an instant after. That connection
+			// took no byte and the body is unread, so the request goes to
+			// the current generation on another one, with the dial hold any
+			// request has. An upgrade is left as it was.
+			_, reused := delivery.zeroWrites()
+			upgrade := req.Header.Get("Upgrade") != ""
+			if reused && dead < genDeadConns && !upgrade && req.Context().Err() == nil && delivery.unreached(hb) {
+				dead++
+				continue
+			}
 			if hb != nil {
 				hb.release()
 			}
-			var dialErr *appDialError
-			if errors.As(err, &dialErr) {
-				return nil, notReached(err)
+			if dead == 0 { // notReached marks a moved one
+				err = lost(err)
 			}
-			return nil, err
+			if upgrade {
+				return nil, err
+			}
+			return nil, notReached(err)
+		}
+		if dead > 0 {
+			t.pools.lost.note(func(n *lostCounts) { n.moved++ })
+		}
+		if hb != nil {
+			hb.settle()
 		}
 		// X-Carlos-Version names the build of the generation that served the
 		// request, not the registry's Version (spec §7.2). Set, not Add: the
@@ -524,33 +591,76 @@ func holdEnded(ctx context.Context, src GenSource, host string) bool {
 	return ok && so.StoppedOutside(host)
 }
 
-// heldBody is a request body the transport cannot consume or close before
-// the request is on a connection. The transport reads a body only while it
-// writes the request on a dialled connection, and closes it on any error,
-// including a dial that never connected. Until the first Read, that Close
-// is held, so the same body can go again on another generation's pool.
-// After it, Close passes through as usual.
+// errAttemptOver is what an attempt that is over reads from the body.
+var errAttemptOver = errors.New("edge: this attempt at the request is over")
+
+// heldBody is one attempt's hold on a request body. The transport reads a
+// body only while it writes the request on a dialled connection, and closes
+// it on any error, including a dial that never connected. Until the first
+// Read, that Close is held, so the same body can go again on another
+// connection (next). After it, Close passes through as usual.
 type heldBody struct {
-	rc   io.ReadCloser
-	mu   sync.Mutex
-	read bool
+	rc io.ReadCloser
+
+	mu     sync.Mutex
+	read   bool // the source was asked for a byte
+	broken bool // the source failed
+	over   bool // next has handed the source on
+	closed bool // a Close is held
+	kept   bool // there will be no next attempt: Close passes through
 }
 
 func (b *heldBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
+	if b.over {
+		b.mu.Unlock()
+		return 0, errAttemptOver
+	}
 	b.read = true
 	b.mu.Unlock()
-	return b.rc.Read(p)
+	n, err := b.rc.Read(p)
+	if err != nil && err != io.EOF {
+		b.mu.Lock()
+		b.broken = true
+		b.mu.Unlock()
+	}
+	return n, err
 }
 
 func (b *heldBody) Close() error {
 	b.mu.Lock()
-	read := b.read
-	b.mu.Unlock()
-	if !read {
-		return nil // a failed dial's close: the body may still be sent
+	if b.over || !b.read && !b.kept {
+		b.closed = true
+		b.mu.Unlock()
+		return nil // the body may still be sent
 	}
+	b.mu.Unlock()
 	return b.rc.Close()
+}
+
+// next ends this attempt and returns the body for another, or false when
+// this one began to read it. A Read that comes after next touches nothing,
+// and one that came before means false, so no two attempts share a byte.
+func (b *heldBody) next() (*heldBody, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.read {
+		return nil, false
+	}
+	b.over = true
+	return &heldBody{rc: b.rc}, true
+}
+
+// settle ends the hold: the app has answered this attempt, so a Close the
+// transport has made, or makes from now on, closes the body.
+func (b *heldBody) settle() {
+	b.mu.Lock()
+	b.kept = true
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		b.release()
+	}
 }
 
 func (b *heldBody) wasRead() bool {
@@ -559,8 +669,89 @@ func (b *heldBody) wasRead() bool {
 	return b.read
 }
 
+// failed reports whether the body itself broke off.
+func (b *heldBody) failed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.broken
+}
+
 // release closes the body for good: the request has finished with an error.
 func (b *heldBody) release() { _ = b.rc.Close() }
+
+// bodyCloser closes a request body at most once, whichever of its attempts,
+// the transport's late writer and release asks.
+type bodyCloser struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (c *bodyCloser) Close() error {
+	c.once.Do(func() { c.err = c.ReadCloser.Close() })
+	return c.err
+}
+
+// lostConns counts what became of requests whose app connection failed
+// under them, each once by how it ended, and logs the counts at most once a
+// window: numbers only.
+type lostConns struct {
+	every time.Duration        // 0: a minute
+	logf  func(string, ...any) // nil: log.Printf
+
+	mu  sync.Mutex
+	n   lostCounts
+	due bool
+}
+
+type lostCounts struct{ moved, unsent, partSent int }
+
+func (l *lostConns) window() time.Duration {
+	if l.every > 0 {
+		return l.every
+	}
+	return time.Minute
+}
+
+func (l *lostConns) note(count func(*lostCounts)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	count(&l.n)
+	if !l.due {
+		l.due = true
+		time.AfterFunc(l.window(), l.flush)
+	}
+}
+
+func (l *lostConns) flush() {
+	l.mu.Lock()
+	n := l.n
+	l.n, l.due = lostCounts{}, false
+	l.mu.Unlock()
+	logf := l.logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("edge: app connections lost under a request in the last %v: %d served on another connection, %d answered 502 with nothing sent, %d answered 502 after part was sent",
+		l.window(), n.moved, n.unsent, n.partSent)
+}
+
+// failed counts a request answered 502 because its app connection failed.
+// A visitor who left, or whose own body broke off, is not one, nor is a
+// hold the edge's own shutdown ended (defaultProxyError answers that).
+func (l *lostConns) failed(r *http.Request, err error) {
+	var ce *appConnError
+	if !errors.As(err, &ce) || ce.bodyFailed || r.Context().Err() != nil || errors.Is(err, errShutdownHold) {
+		return
+	}
+	l.note(func(n *lostCounts) {
+		if ce.sent {
+			n.partSent++
+		} else {
+			n.unsent++
+		}
+	})
+}
 
 // appSocketProxy is unixProxy for an activator-managed route with
 // generations on: the same Rewrite, Host preservation, upgrade pass-through
@@ -590,6 +781,7 @@ func appSocketProxyFor(host string, src GenSource, pools *GenPools, replicated b
 			if refuseUnreachedApp(r, host, src, replicated, retiring, err) {
 				return
 			}
+			pools.lost.failed(r, err)
 			defaultProxyError(proxyCause)(w, r, err)
 		},
 	}
@@ -601,10 +793,21 @@ type appDialError struct{ error }
 
 func (e *appDialError) Unwrap() error { return e.error }
 
+// appConnError ends a request whose app connection failed under it: the
+// failure of that connection, or of whatever was tried after it. sent: an
+// app connection took some of the request.
+type appConnError struct {
+	error
+	sent       bool
+	bodyFailed bool // the request's own body broke off
+}
+
+func (e *appConnError) Unwrap() error { return e.error }
+
 // appNotReachedError is a generation round trip that failed before any of
 // the request reached the app (#511 R27): no current generation, a
-// generation that moved, or a dial that failed, with non-delivery
-// established by appDelivery.
+// generation that moved, a dial that failed, or a connection that did
+// before it took a byte, with non-delivery established by appDelivery.
 type appNotReachedError struct{ error }
 
 func (e *appNotReachedError) Unwrap() error { return e.error }
