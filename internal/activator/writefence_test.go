@@ -307,6 +307,12 @@ func TestWriteFenceRequestAndWatcherStopOnce(t *testing.T) {
 				waitFenced(t, s, e)
 				open()
 			case "together":
+				// Finish is held as in request-first: the request's stop
+				// may not end the replica before the event lands.
+				r.finishGate = make(chan struct{})
+				var gateOnce sync.Once
+				open := func() { gateOnce.Do(func() { close(r.finishGate) }) }
+				t.Cleanup(open)
 				r.setErr(lease.ErrReplicaStale)
 				answered := make(chan struct{})
 				goTracked(func() {
@@ -317,6 +323,7 @@ func TestWriteFenceRequestAndWatcherStopOnce(t *testing.T) {
 				<-answered
 				waitFenced(t, s, e)
 				first <- stoppedChan(s, e)
+				open()
 			}
 			stop := <-first
 			if stop == nil {
