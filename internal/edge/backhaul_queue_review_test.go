@@ -18,7 +18,7 @@ func TestQueueJournalMinute(t *testing.T) {
 		entered := make(chan struct{}, 1)
 		e := &Edge{queueEntered: func() { entered <- struct{}{} }}
 		episode := func() {
-			slot, ok, _ := e.backhaulAcquire("home", "")
+			slot, ok, _ := e.backhaulAcquire("home", keyed(""))
 			if !ok {
 				t.Fatal("slot leaked")
 			}
@@ -55,18 +55,18 @@ func TestQueueJournalCooling(t *testing.T) {
 	backhaulCap(t, 1)
 	synctest.Test(t, func(t *testing.T) {
 		e := &Edge{}
-		slot, _, _ := e.backhaulAcquire("home", "")
-		if g := e.reserveRead(t.Context(), "home", "", nil); g.result != queueExpired {
+		slot, _, _ := e.backhaulAcquire("home", keyed(""))
+		if g := e.reserveRead(t.Context(), "home", keyed(""), nil); g.result != queueExpired {
 			t.Fatal(g.result)
 		}
 		for range 3 {
-			if g := e.reserveRead(t.Context(), "home", "", nil); g.result != queueFull {
+			if g := e.reserveRead(t.Context(), "home", keyed(""), nil); g.result != queueFull {
 				t.Fatal(g.result)
 			}
 		}
 		slot()
-		slot, _, _ = e.backhaulAcquire("home", "")
-		if g := e.reserveRead(t.Context(), "home", "", nil); g.result != queueExpired {
+		slot, _, _ = e.backhaulAcquire("home", keyed(""))
+		if g := e.reserveRead(t.Context(), "home", keyed(""), nil); g.result != queueExpired {
 			t.Fatal(g.result)
 		}
 		slot()

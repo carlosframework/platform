@@ -82,7 +82,7 @@ func (s *shareScene) hold(t *testing.T, peer string, n int) {
 		key = peer + "/32"
 	}
 	for i := 0; i < n; i++ {
-		release, ok, shed := s.e.backhaulAcquire("betty", key)
+		release, ok, shed := s.e.backhaulAcquire("betty", keyed(key))
 		if !ok || shed {
 			t.Fatalf("holding slot %d for %q: ok=%v shed=%v", i+1, peer, ok, shed)
 		}
@@ -224,7 +224,7 @@ func TestBackhaulShareReleaseGivesBothBack(t *testing.T) {
 	e.rateMode = RateEnforce
 	var rels []func()
 	for i := 0; i < 8; i++ {
-		rel, ok, shed := e.backhaulAcquire("betty", "198.51.100.7/32")
+		rel, ok, shed := e.backhaulAcquire("betty", keyed("198.51.100.7/32"))
 		if !ok || shed {
 			t.Fatalf("slot %d: ok=%v shed=%v", i+1, ok, shed)
 		}
@@ -255,7 +255,7 @@ func TestBackhaulShareConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
-				if rel, ok, _ := e.backhaulAcquire("betty", key); ok {
+				if rel, ok, _ := e.backhaulAcquire("betty", keyed(key)); ok {
 					if v, _ := e.backhaulInflight.Load("betty"); v.(*atomic.Int64).Load() > backhaulMaxInflight.Load() {
 						t.Error("box count over the cap")
 					}
@@ -269,3 +269,7 @@ func TestBackhaulShareConcurrent(t *testing.T) {
 		t.Fatalf("box count = %d at rest, want 0", v.(*atomic.Int64).Load())
 	}
 }
+
+// keyed is a visitor with a fair-share key and nothing else, outside the
+// crawler lane.
+func keyed(key string) hopVisitor { return hopVisitor{key: key, client: key} }

@@ -17,6 +17,7 @@ const (
 	maxQueuePerBox    = 64
 	maxQueuePerEdge   = 128
 	maxQueuePerClient = 16
+	maxQueueCrawlers  = maxQueuePerBox / 4 // all crawler-lane reads together
 	queueLifetime     = 8 * time.Second
 	queueAcquisition  = 20 * time.Second
 )
@@ -69,7 +70,7 @@ type queueResult int
 const (
 	_ queueResult = iota // zero is a grant
 	queueFull
-	queueShare
+	queueShare // over a share or the crawler lane, already counted: a 429
 	queueExpired
 	queueCancelled
 	queueStopped
@@ -82,9 +83,9 @@ type queueGrant struct {
 }
 
 type readTicket struct {
-	client string
-	wake   chan struct{}
-	since  time.Time
+	visitor hopVisitor
+	wake    chan struct{}
+	since   time.Time
 }
 
 type queueStats struct {
@@ -113,7 +114,8 @@ type readQueue struct {
 
 // Keep counts through empty queues and cooldowns. Only a new episode
 // can roll the interval. Closing the edge flushes a final partial minute.
-// Take snapshots under the queue lock, but log after dropping it.
+// Take snapshots under the queue lock, but log after dropping it, so a
+// blocked log cannot hold up the reads that wait.
 func (q *readQueue) takeStats() queueStats {
 	stats := q.stats
 	q.stats = queueStats{}
@@ -155,13 +157,14 @@ func (q *readQueue) returned(held, limit int64) {
 // The queue has no independent service rate. Each slot release wakes
 // the head, which hands on the wake so a batch of releases can be used
 // in full even if their signals coalesced.
-func (e *Edge) reserveRead(ctx context.Context, box, client string, alternative func() bool) queueGrant {
+func (e *Edge) reserveRead(ctx context.Context, box string, visitor hopVisitor, alternative func() bool) queueGrant {
 	q := &e.requestPool().forBox(box).queue
 	q.mu.Lock()
 	if len(q.waiting) == 0 {
-		rel, ok, shed := e.backhaulAcquire(box, client)
+		rel, ok, shed, report := e.tryPoolSlot(e.requestPool(), box, visitor)
 		if ok || shed {
 			q.mu.Unlock()
+			report()
 			if shed {
 				return queueGrant{result: queueShare}
 			}
@@ -172,7 +175,7 @@ func (e *Edge) reserveRead(ctx context.Context, box, client string, alternative 
 		q.mu.Unlock()
 		// This request bypasses the queue, even if it already has a
 		// backlog. Try normal admission in case capacity has returned.
-		rel, ok, shed := e.backhaulAcquire(box, client)
+		rel, ok, shed := e.backhaulAcquire(box, visitor)
 		if shed {
 			return queueGrant{result: queueShare}
 		}
@@ -187,16 +190,33 @@ func (e *Edge) reserveRead(ctx context.Context, box, client string, alternative 
 		q.mu.Unlock()
 		return queueGrant{result: queueFull}
 	}
-	if e.backhaulMode() == RateEnforce && client != "" {
+	if e.backhaulMode() == RateEnforce && visitor.key != "" {
 		n := 0
 		for _, w := range q.waiting {
-			if w.client == client {
+			if w.visitor.key == visitor.key {
 				n++
 			}
 		}
 		if n >= maxQueuePerClient {
 			q.stats.share++
 			q.mu.Unlock()
+			e.backhaulShed.record(box, false, overShare)
+			return queueGrant{result: queueShare}
+		}
+	}
+	// Without this, crawlers waiting on a full pool could hold every place
+	// and leave browsers the 503.
+	if e.crawlerLane == RateEnforce && visitor.lane {
+		n := 0
+		for _, w := range q.waiting {
+			if w.visitor.lane {
+				n++
+			}
+		}
+		if n >= maxQueueCrawlers {
+			q.stats.share++
+			q.mu.Unlock()
+			e.backhaulShed.record(box, false, overLane)
 			return queueGrant{result: queueShare}
 		}
 	}
@@ -221,7 +241,7 @@ func (e *Edge) reserveRead(ctx context.Context, box, client string, alternative 
 		}
 		q.until = now.Add(window)
 	}
-	t := &readTicket{client: client, since: now, wake: make(chan struct{}, 1)}
+	t := &readTicket{visitor: visitor, since: now, wake: make(chan struct{}, 1)}
 	q.waiting = append(q.waiting, t)
 	q.stats.peak = max(q.stats.peak, len(q.waiting))
 	deadline := q.until
@@ -242,6 +262,7 @@ func (e *Edge) waitRead(ctx context.Context, box string, q *readQueue, t *readTi
 	for {
 		q.mu.Lock()
 		var g queueGrant
+		report := func() {}
 		switch {
 		case ctx.Err() != nil:
 			g.result = queueCancelled
@@ -255,7 +276,8 @@ func (e *Edge) waitRead(ctx context.Context, box string, q *readQueue, t *readTi
 			q.cooling = true
 		default:
 			if q.waiting[0] == t {
-				rel, ok, shed := e.backhaulAcquire(box, t.client)
+				rel, ok, shed, over := e.tryPoolSlot(e.requestPool(), box, t.visitor)
+				report = over
 				if ok {
 					g.release = rel
 					g.cutoff = t.since.Add(queueAcquisition)
@@ -288,6 +310,7 @@ func (e *Edge) waitRead(ctx context.Context, box string, q *readQueue, t *readTi
 			q.notify()
 		}
 		q.mu.Unlock()
+		report()
 		return g
 	}
 }
@@ -321,7 +344,7 @@ func (e *Edge) admitRead(w http.ResponseWriter, r *http.Request, host, dial, box
 		_, _, ok := e.homes.Load().backhaulAlternative(host, box, owner, time.Now())
 		return ok
 	}
-	g := e.reserveRead(r.Context(), box, e.backhaulClientKey(r), alternative)
+	g := e.reserveRead(r.Context(), box, e.backhaulVisitor(r), alternative)
 	switch g.result {
 	case queueCancelled:
 		return r, nil, nil, false

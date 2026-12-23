@@ -39,7 +39,7 @@ func TestBackhaulFairShareSetting(t *testing.T) {
 				backhaulCap(t, 4)
 				backhaulStreamCap(t, 4)
 				req := httptest.NewRequest(http.MethodGet, "/", nil)
-				key := e.backhaulClientKey(req)
+				key := e.backhaulVisitor(req).key
 				if (key == "") != (want == RateOff) {
 					t.Fatalf("key enabled in mode %v: %v", want, key != "")
 				}
@@ -52,7 +52,7 @@ func TestBackhaulFairShareSetting(t *testing.T) {
 					if ok {
 						t.Cleanup(rel)
 					}
-					rel, err := e.backhaulStreamAt101("dest", "", key)
+					rel, err := e.backhaulStreamAt101("dest", "", keyed(key))
 					if (err == nil) != admit {
 						t.Fatalf("stream %d: %v", i, err)
 					}
@@ -142,21 +142,21 @@ func TestBackhaulFairShareExemptions(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "unknown"
 	req.Header.Set("X-Forwarded-For", shareClientA)
-	if e.backhaulClientKey(req) != "" {
+	if e.backhaulVisitor(req).key != "" {
 		t.Fatal("unkeyable request counted")
 	}
 	req.RemoteAddr = shareClientB
-	if e.backhaulClientKey(req) != shareClientB+"/32" {
+	if e.backhaulVisitor(req).key != shareClientB+"/32" {
 		t.Fatal("key did not follow the peer")
 	}
 	req.RemoteAddr = "2001:db8::1"
-	if e.backhaulClientKey(req) != "2001:db8::/64" {
+	if e.backhaulVisitor(req).key != "2001:db8::/64" {
 		t.Fatal("expected an IPv6 prefix")
 	}
 	saved := fromTunnel
 	t.Cleanup(func() { fromTunnel = saved })
 	fromTunnel = func(context.Context) bool { return true }
-	if e.backhaulClientKey(req) != "" {
+	if e.backhaulVisitor(req).key != "" {
 		t.Fatal("tunnel request counted")
 	}
 }
@@ -168,7 +168,7 @@ func TestBackhaulFairShareLastSlot(t *testing.T) {
 	backhaulStreamCap(t, 4)
 	for _, p := range []backhaulPool{e.requestPool(), e.streamPool()} {
 		for _, key := range []string{"a", "a", "b"} {
-			rel, ok, _ := e.acquirePoolSlot(p, "dest", key)
+			rel, ok, _ := e.acquirePoolSlot(p, "dest", keyed(key))
 			if !ok {
 				t.Fatal("expected a free slot")
 			}
@@ -185,7 +185,7 @@ func TestBackhaulFairShareLastSlot(t *testing.T) {
 				if i == 0 {
 					key = "new"
 				}
-				rel, ok, _ := e.acquirePoolSlot(p, "dest", key)
+				rel, ok, _ := e.acquirePoolSlot(p, "dest", keyed(key))
 				if ok != (i == 0) {
 					t.Errorf("%s: admission %d = %v", p.slots, i, ok)
 				}
@@ -196,7 +196,7 @@ func TestBackhaulFairShareLastSlot(t *testing.T) {
 		}
 		close(start)
 		wg.Wait()
-		if _, ok, shed := e.acquirePoolSlot(p, "dest", "a"); ok || shed {
+		if _, ok, shed := e.acquirePoolSlot(p, "dest", keyed("a")); ok || shed {
 			t.Fatal("hard cap did not take precedence")
 		}
 	}

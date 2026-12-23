@@ -19,7 +19,7 @@ func queueSlots(t *testing.T, e *Edge, box string, n int) []func() {
 	t.Helper()
 	var slots []func()
 	for range n {
-		release, ok, _ := e.backhaulAcquire(box, "")
+		release, ok, _ := e.backhaulAcquire(box, keyed(""))
 		if !ok {
 			t.Fatalf("slot %d refused", len(slots))
 		}
@@ -51,7 +51,7 @@ func waitQueue[T any](t *testing.T, ch <-chan T) T {
 
 func enqueueTestRead(ctx context.Context, e *Edge, box, key string) <-chan queueGrant {
 	done := make(chan queueGrant, 1)
-	go func() { done <- e.reserveRead(ctx, box, key, nil) }()
+	go func() { done <- e.reserveRead(ctx, box, keyed(key), nil) }()
 	return done
 }
 
@@ -64,7 +64,7 @@ func TestQueueCapacityAndProgress(t *testing.T) {
 		pending = append(pending, enqueueTestRead(t.Context(), e, "home", shareClientA))
 		waitQueue(t, entered)
 	}
-	if g := e.reserveRead(t.Context(), "home", shareClientB, nil); g.result != queueFull {
+	if g := e.reserveRead(t.Context(), "home", keyed(shareClientB), nil); g.result != queueFull {
 		t.Fatal(g.result)
 	}
 	// Every returned slot can be reused straight away, even if the other
@@ -125,7 +125,7 @@ func TestQueueCancelAndDrain(t *testing.T) {
 			if g := waitQueue(t, ch); g.release != nil || g.result != want || e.queueWaiting.Load() != 0 {
 				t.Fatal(g.result)
 			}
-			if how == "expire" && e.reserveRead(ctx, "home", "", nil).result != queueFull {
+			if how == "expire" && e.reserveRead(ctx, "home", keyed(""), nil).result != queueFull {
 				t.Fatal("reopened at capacity")
 			}
 			for _, release := range slots {
@@ -149,7 +149,7 @@ func TestQueueShareAndEdgeLimit(t *testing.T) {
 				n = 16
 			}
 			if box == "c" && mode == RateObserve {
-				if g := e.reserveRead(ctx, box, "", nil); g.result != queueFull {
+				if g := e.reserveRead(ctx, box, keyed(""), nil); g.result != queueFull {
 					t.Fatal(g.result)
 				}
 				break
@@ -158,8 +158,11 @@ func TestQueueShareAndEdgeLimit(t *testing.T) {
 				pending = append(pending, enqueueTestRead(ctx, e, box, shareClientA))
 				waitQueue(t, entered)
 			}
-			if mode == RateEnforce && e.reserveRead(ctx, box, shareClientA, nil).result != queueShare {
+			if mode == RateEnforce && e.reserveRead(ctx, box, keyed(shareClientA), nil).result != queueShare {
 				t.Fatal("visitor monopolized queue")
+			}
+			if got := e.BackhaulSheds().ByBox[box].Requests.FairShare; mode == RateEnforce && got != 1 {
+				t.Fatalf("counted %d refusals over the queue share, want 1", got)
 			}
 		}
 		cancel()
@@ -341,9 +344,9 @@ func TestQueueHealthyThroughput(t *testing.T) {
 					go func() {
 						var release func()
 						if queued {
-							release = e.reserveRead(t.Context(), "home", "", nil).release
+							release = e.reserveRead(t.Context(), "home", keyed(""), nil).release
 						} else {
-							release, _, _ = e.backhaulAcquire("home", "")
+							release, _, _ = e.backhaulAcquire("home", keyed(""))
 						}
 						if release == nil {
 							refused.Add(1)

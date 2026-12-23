@@ -1,0 +1,5 @@
+# Census overlay backhaul-crawler-lane-2043, written by census-propose (#369). census-ruling-backhaul-crawler-lane-2043, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-backhaul-crawler-lane-2043.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/edge	1071a72052d9cb59ac9068025089e94e4af51004cb2b21b9b500d1f5daba5751
+@coverage	internal/hostenv	a701f528b0559c27205f0305a2a9f9a540b7abda0ebb02376ec19ac7c41e890e
+@coverage	internal/metrics	ed151e06ecd13920022f3ba3aacb56e6cda70ff898277ba36caa664290a8e688

@@ -1208,17 +1208,50 @@ visitors by IPv4 address or IPv6 /64. The share is 8 requests or 64 sockets,
 limited to a quarter of the pool with a minimum of one. At the default
 limits that gives each address a share of 8 requests and 32 sockets.
 
+Set `CARLOS_BACKHAUL_CRAWLER_LANE` on the sending box to give crawlers and
+scanners a slow lane. Once a request pool is at least half full, all of them
+together can hold a quarter of it, which is 16 requests at the default limit.
+Below half full they have no limit. Other visitors are not affected.
+
+This setting works separately from fair sharing, so you can enforce one
+without the other. Restart `carlos-edge` after changing it.
+
+- `off` skips the crawler limit.
+- `observe` counts what the edge would refuse and logs a sample. It lets
+  those requests through. This is the default.
+- `enforce` returns `429` with `Retry-After: 1` for new crawler requests over
+  the limit.
+
+When it is set to `enforce`, crawlers together can also hold up to 16 of the
+64 waiting places for each destination box. Further crawler requests get
+`429` while those places are taken.
+
+The edge has a list of well-known crawlers and scanners, such as Googlebot
+and GPTBot, and looks for those names in the `User-Agent`. A bot that is not
+on the list, or that poses as a browser, is not limited.
+
+These are never in the slow lane: uptime and performance monitors such as
+Pingdom and Lighthouse, pages an AI assistant fetches for one person such as
+ChatGPT-User, and tools such as curl and OkHttp, which mobile apps and
+integrations also use. WebSockets have no crawler limit.
+
+The Metrics page does not show crawler counts yet. Look for lines with
+`crawler limit` in the sending box’s `carlos-edge` journal. Those lines cover
+the pool limit only. Crawlers refused a waiting place are counted under
+`share` in the journal’s `forward queue` summary, together with fair sharing
+refusals.
+
 On the console's Metrics page, each sending box lists counts by destination
 box and pool since its edge started. The counts show refusals at the pool
 limit, refusals over a visitor's share and requests the edge would have
 refused in `observe` mode. The edge lists up to 64 destinations and groups
 any others under `(other)`.
 
-The console shows a `backhaul_shed` warning when a box refuses more than
-10 forwarded requests in a minute because a pool is full. The warning
-clears after three minutes without a refusal at the pool limit. Fair share
-refusals do not count toward the warning. The box does not page for it.
-See [Fleet alerts](#fleet-alerts).
+The console shows a `backhaul_shed` warning when a box refuses more than 10
+forwarded requests in a minute because a pool is full. The warning clears
+after three minutes without a refusal at the pool limit. Refusals by fair
+sharing or the crawler limit do not count toward the warning. The box does
+not page for it. See [Fleet alerts](#fleet-alerts).
 
 Server-sent events and long polls are ordinary requests here: they hold a
 place under `CARLOS_BACKHAUL_MAX_INFLIGHT` for as long as they stay open.

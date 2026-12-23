@@ -13,21 +13,28 @@ import (
 
 // A nil override keeps both pools on the per-instance limiter's mode.
 func backhaulFairShareFromEnv() *RateMode {
-	var mode RateMode
-	switch os.Getenv("CARLOS_BACKHAUL_FAIR_SHARE") {
-	case "":
+	v := os.Getenv("CARLOS_BACKHAUL_FAIR_SHARE")
+	if v == "" {
 		return nil
-	case "off":
-		mode = RateOff
-	case "observe":
-		mode = RateObserve
-	case "enforce":
-		mode = RateEnforce
-	default:
+	}
+	mode, ok := parseBackhaulMode(v)
+	if !ok {
 		log.Print("edge: invalid CARLOS_BACKHAUL_FAIR_SHARE. Use off, observe or enforce. Following CARLOS_RATE_LIMIT.")
 		return nil
 	}
 	return &mode
+}
+
+func parseBackhaulMode(v string) (mode RateMode, ok bool) {
+	switch v {
+	case "off":
+		return RateOff, true
+	case "observe":
+		return RateObserve, true
+	case "enforce":
+		return RateEnforce, true
+	}
+	return RateOff, false
 }
 
 func (e *Edge) backhaulMode() RateMode {
@@ -42,6 +49,7 @@ func (e *Edge) backhaulMode() RateMode {
 type poolShares struct {
 	mu sync.Mutex
 	*ratelimit.Shares
+	lane  int64 // slots held by crawler-lane requests, guarded by mu
 	queue readQueue
 }
 
@@ -71,6 +79,8 @@ const (
 	atCapacity backhaulOutcome = iota
 	overShare
 	wouldRefuse
+	overLane
+	wouldRefuseLane
 )
 
 func (c *backhaulCounters) record(box string, stream bool, outcome backhaulOutcome) {
@@ -101,8 +111,23 @@ func (c *backhaulCounters) record(box string, stream bool, outcome backhaulOutco
 		pool.FairShare++
 	case wouldRefuse:
 		pool.WouldRefuse++
+	case overLane:
+		pool.CrawlerLane++
+	case wouldRefuseLane:
+		pool.CrawlerLaneWouldRefuse++
 	}
 	s.ByBox[box] = d
+}
+
+// recordOver counts a request over one of the two rules, by whether the rule
+// refused it, and returns the log line's verb.
+func (c *backhaulCounters) recordOver(box string, stream, refused bool, sheds, observed backhaulOutcome) string {
+	if refused {
+		c.record(box, stream, sheds)
+		return "refused"
+	}
+	c.record(box, stream, observed)
+	return "would refuse"
 }
 
 // BackhaulSheds returns a snapshot, independent of later admissions.

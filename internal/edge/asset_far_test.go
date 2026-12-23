@@ -1010,12 +1010,12 @@ func TestFarFillShedByTheFairShareIs429(t *testing.T) {
 	s := newFarScene(t, assetOK(laBody))
 	backhaulCap(t, 64) // 32 held is half full
 	req := s.req(http.MethodGet, "/assets/app.js")
-	key := s.e.backhaulClientKey(req)
+	key := s.e.backhaulVisitor(req).key
 	if key == "" {
 		t.Fatal("precondition: the request must have a fair-share key")
 	}
 	for i := 0; i < 32; i++ {
-		release, ok, shed := s.e.backhaulAcquire("betty", key)
+		release, ok, shed := s.e.backhaulAcquire("betty", keyed(key))
 		if !ok || shed {
 			t.Fatalf("holding slot %d: ok=%v shed=%v", i+1, ok, shed)
 		}
@@ -1341,9 +1341,9 @@ func TestFarLocalAnswersAreRecorded(t *testing.T) {
 		s.e.rateMode = RateEnforce
 		backhaulCap(t, 64) // 32 held is half full
 		req := s.req(http.MethodGet, p)
-		key := s.e.backhaulClientKey(req)
+		key := s.e.backhaulVisitor(req).key
 		for i := 0; i < 32; i++ {
-			release, ok, shed := s.e.backhaulAcquire("betty", key)
+			release, ok, shed := s.e.backhaulAcquire("betty", keyed(key))
 			if !ok || shed {
 				t.Fatalf("holding slot %d: ok=%v shed=%v", i+1, ok, shed)
 			}

@@ -3,16 +3,21 @@ package metrics
 // BackhaulShedRule is the box rule for forwarded requests the sending edge's
 // backhaul refused because a pool was at its cap (#1535): a request-pool or
 // stream-pool saturation, each a 503. Fair-share refusals (429s) are one
-// client being held to its share, not visitors at large being turned away,
+// client being held to its share, and crawler-lane refusals (429s) are
+// crawlers being held to theirs, not visitors at large being turned away,
 // so they are recorded in the sample but do not count toward the rule. Its
 // value is how many in the last tick.
 const BackhaulShedRule = "backhaul_shed"
 
-// BackhaulPoolCounts separates actual refusals from observe mode.
+// BackhaulPoolCounts separates actual refusals from observe mode. FairShare
+// and WouldRefuse are the fair share's, the CrawlerLane pair the crawler
+// lane's, which only the request pool has.
 type BackhaulPoolCounts struct {
-	Cap         uint64 `json:"cap,omitempty"`
-	FairShare   uint64 `json:"fair_share,omitempty"`
-	WouldRefuse uint64 `json:"would_refuse,omitempty"`
+	Cap                    uint64 `json:"cap,omitempty"`
+	FairShare              uint64 `json:"fair_share,omitempty"`
+	WouldRefuse            uint64 `json:"would_refuse,omitempty"`
+	CrawlerLane            uint64 `json:"crawler_lane,omitempty"`
+	CrawlerLaneWouldRefuse uint64 `json:"crawler_lane_would_refuse,omitempty"`
 }
 
 type BackhaulDestination struct {

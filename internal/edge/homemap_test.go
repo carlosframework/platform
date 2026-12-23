@@ -1383,7 +1383,7 @@ func TestBackhaulInflightCapIsPerHomeBox(t *testing.T) {
 	// would hang for the whole 5s budget and be visible as a failure.)
 	homedOn(t, m, "betty", "192.0.2.5", "saturated.test")
 
-	release, ok, _ := e.backhaulAcquire("betty", "")
+	release, ok, _ := e.backhaulAcquire("betty", keyed(""))
 	if !ok {
 		t.Fatal("the first slot toward a box must always be available")
 	}
@@ -1489,7 +1489,7 @@ func TestBackhaulSaturationLogsThrottledPerBox(t *testing.T) {
 	homedOn(t, m, "betty", "192.0.2.5", "betty.test")
 	homedOn(t, m, "carol", "192.0.2.6", "carol.test")
 	for _, box := range []string{"betty", "carol"} {
-		release, ok, _ := e.backhaulAcquire(box, "")
+		release, ok, _ := e.backhaulAcquire(box, keyed(""))
 		if !ok {
 			t.Fatalf("%s: the first slot toward a box must always be available", box)
 		}

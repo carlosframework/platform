@@ -882,9 +882,9 @@ func TestGenerationsSwitchHostEnv(t *testing.T) {
 	}
 }
 
-// The pool caps and fair share mode may be delivered to a box's host.env.
+// The pool caps, fair share and crawler lane modes may be delivered to a box's host.env.
 func TestBackhaulPoolSettingsAllowed(t *testing.T) {
-	for _, k := range []string{"CARLOS_BACKHAUL_QUEUE", "CARLOS_BACKHAUL_FAIR_SHARE", "CARLOS_BACKHAUL_MAX_INFLIGHT", "CARLOS_BACKHAUL_MAX_STREAMS"} {
+	for _, k := range []string{"CARLOS_BACKHAUL_QUEUE", "CARLOS_BACKHAUL_CRAWLER_LANE", "CARLOS_BACKHAUL_FAIR_SHARE", "CARLOS_BACKHAUL_MAX_INFLIGHT", "CARLOS_BACKHAUL_MAX_STREAMS"} {
 		if !Allowed(k) {
 			t.Errorf("%s is not allowed in host.env", k)
 		}

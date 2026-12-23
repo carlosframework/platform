@@ -124,23 +124,23 @@ func TestBackhaulPoolsAreSeparate(t *testing.T) {
 	backhaulCap(t, 2)
 	backhaulStreamCap(t, 3)
 	for i := 0; i < 3; i++ {
-		rel, ok, shed := e.backhaulAcquireStream("betty", "")
+		rel, ok, shed := e.backhaulAcquireStream("betty", keyed(""))
 		if !ok || shed {
 			t.Fatalf("stream %d: ok=%v shed=%v", i+1, ok, shed)
 		}
 		t.Cleanup(rel)
 	}
-	if _, ok, _ := e.backhaulAcquireStream("betty", ""); ok {
+	if _, ok, _ := e.backhaulAcquireStream("betty", keyed("")); ok {
 		t.Fatal("a fourth stream was admitted over a cap of 3")
 	}
 	for i := 0; i < 2; i++ {
-		rel, ok, _ := e.backhaulAcquire("betty", "")
+		rel, ok, _ := e.backhaulAcquire("betty", keyed(""))
 		if !ok {
 			t.Fatalf("request %d refused while only streams were held", i+1)
 		}
 		t.Cleanup(rel)
 	}
-	if _, ok, _ := e.backhaulAcquire("betty", ""); ok {
+	if _, ok, _ := e.backhaulAcquire("betty", keyed("")); ok {
 		t.Fatal("a third request was admitted over a cap of 2")
 	}
 	if got := poolCount(&e.backhaulInflight, "betty"); got != 2 {
@@ -159,31 +159,31 @@ func TestBackhaulStreamShare(t *testing.T) {
 	backhaulStreamCap(t, 256)
 	const a, b = "203.0.113.1/32", "203.0.113.2/32"
 	for i := 0; i < 64; i++ { // unkeyed: a quarter of the pool
-		rel, ok, _ := e.backhaulAcquireStream("betty", "")
+		rel, ok, _ := e.backhaulAcquireStream("betty", keyed(""))
 		if !ok {
 			t.Fatalf("unkeyed stream %d refused", i+1)
 		}
 		t.Cleanup(rel)
 	}
 	for i := 0; i < backhaulStreamClientShare; i++ {
-		rel, ok, shed := e.backhaulAcquireStream("betty", a)
+		rel, ok, shed := e.backhaulAcquireStream("betty", keyed(a))
 		if !ok || shed {
 			t.Fatalf("A's stream %d: ok=%v shed=%v", i+1, ok, shed)
 		}
 		t.Cleanup(rel)
 	}
-	if _, ok, shed := e.backhaulAcquireStream("betty", a); ok || !shed {
+	if _, ok, shed := e.backhaulAcquireStream("betty", keyed(a)); ok || !shed {
 		t.Fatalf("A over its share of a half-full stream pool: ok=%v shed=%v, want a fair-share refusal", ok, shed)
 	}
 	if got := poolCount(&e.backhaulStreamInflight, "betty"); got != 64+int64(backhaulStreamClientShare) {
 		t.Fatalf("stream pool = %d after the refusal, want %d: the refusal must roll back", got, 64+backhaulStreamClientShare)
 	}
-	rel, ok, shed := e.backhaulAcquireStream("betty", b)
+	rel, ok, shed := e.backhaulAcquireStream("betty", keyed(b))
 	if !ok || shed {
 		t.Fatalf("B: ok=%v shed=%v, want a stream", ok, shed)
 	}
 	rel()
-	rel, ok, shed = e.backhaulAcquire("betty", a)
+	rel, ok, shed = e.backhaulAcquire("betty", keyed(a))
 	if !ok || shed {
 		t.Fatalf("A's ordinary request: ok=%v shed=%v, want the request pool's slot", ok, shed)
 	}
@@ -198,7 +198,7 @@ func TestBackhaulStreamShareInABusyPool(t *testing.T) {
 	e.rateMode = RateEnforce
 	backhaulStreamCap(t, 256)
 	for i := 0; i < 128; i++ { // half full before A arrives
-		rel, ok, _ := e.backhaulAcquireStream("betty", "")
+		rel, ok, _ := e.backhaulAcquireStream("betty", keyed(""))
 		if !ok {
 			t.Fatalf("unkeyed stream %d refused", i+1)
 		}
@@ -206,13 +206,13 @@ func TestBackhaulStreamShareInABusyPool(t *testing.T) {
 	}
 	const a = "203.0.113.1/32"
 	for i := 0; i < backhaulStreamClientShare; i++ {
-		rel, ok, shed := e.backhaulAcquireStream("betty", a)
+		rel, ok, shed := e.backhaulAcquireStream("betty", keyed(a))
 		if !ok || shed {
 			t.Fatalf("A's socket %d in a busy pool: ok=%v shed=%v, want admitted up to %d", i+1, ok, shed, backhaulStreamClientShare)
 		}
 		t.Cleanup(rel)
 	}
-	if _, ok, shed := e.backhaulAcquireStream("betty", a); ok || !shed {
+	if _, ok, shed := e.backhaulAcquireStream("betty", keyed(a)); ok || !shed {
 		t.Fatalf("A's socket %d: ok=%v shed=%v, want the fair-share refusal", backhaulStreamClientShare+1, ok, shed)
 	}
 }
@@ -220,9 +220,9 @@ func TestBackhaulStreamShareInABusyPool(t *testing.T) {
 // A lowered cap scales the share down with it: at a cap of 8 one client may
 // hold 2 once the pool is half used, in either pool, not 8 or 64.
 func TestBackhaulShareScalesWithASmallCap(t *testing.T) {
-	for name, acquire := range map[string]func(*Edge) func(string, string) (func(), bool, bool){
-		"request": func(e *Edge) func(string, string) (func(), bool, bool) { return e.backhaulAcquire },
-		"stream":  func(e *Edge) func(string, string) (func(), bool, bool) { return e.backhaulAcquireStream },
+	for name, acquire := range map[string]func(*Edge) func(string, hopVisitor) (func(), bool, bool){
+		"request": func(e *Edge) func(string, hopVisitor) (func(), bool, bool) { return e.backhaulAcquire },
+		"stream":  func(e *Edge) func(string, hopVisitor) (func(), bool, bool) { return e.backhaulAcquireStream },
 	} {
 		e, _, _ := hopEdge(t, "annie", "local.test")
 		e.rateMode = RateEnforce
@@ -230,23 +230,23 @@ func TestBackhaulShareScalesWithASmallCap(t *testing.T) {
 		backhaulStreamCap(t, 8)
 		take := acquire(e)
 		for i := 0; i < 4; i++ {
-			rel, ok, _ := take("betty", "")
+			rel, ok, _ := take("betty", keyed(""))
 			if !ok {
 				t.Fatalf("%s: unkeyed slot %d refused", name, i+1)
 			}
 			t.Cleanup(rel)
 		}
 		for i := 0; i < 2; i++ {
-			rel, ok, shed := take("betty", "203.0.113.1/32")
+			rel, ok, shed := take("betty", keyed("203.0.113.1/32"))
 			if !ok || shed {
 				t.Fatalf("%s: A's slot %d: ok=%v shed=%v", name, i+1, ok, shed)
 			}
 			t.Cleanup(rel)
 		}
-		if _, ok, shed := take("betty", "203.0.113.1/32"); ok || !shed {
+		if _, ok, shed := take("betty", keyed("203.0.113.1/32")); ok || !shed {
 			t.Fatalf("%s: A's third slot at a cap of 8: ok=%v shed=%v, want the share (2) refused", name, ok, shed)
 		}
-		if rel, ok, shed := take("betty", "203.0.113.2/32"); !ok || shed {
+		if rel, ok, shed := take("betty", keyed("203.0.113.2/32")); !ok || shed {
 			t.Fatalf("%s: B: ok=%v shed=%v, want a slot", name, ok, shed)
 		} else {
 			rel()
@@ -260,7 +260,7 @@ func TestBackhaulStreamShareQuiet(t *testing.T) {
 	e.rateMode = RateEnforce
 	backhaulStreamCap(t, 1024)
 	for i := 0; i < backhaulStreamClientShare+10; i++ {
-		rel, ok, shed := e.backhaulAcquireStream("betty", "203.0.113.1/32")
+		rel, ok, shed := e.backhaulAcquireStream("betty", keyed("203.0.113.1/32"))
 		if !ok || shed {
 			t.Fatalf("stream %d under half full: ok=%v shed=%v", i+1, ok, shed)
 		}
@@ -276,7 +276,7 @@ func TestBackhaulStreamShareModes(t *testing.T) {
 		backhaulStreamCap(t, 128)
 		buf := captureLog(t)
 		for i := 0; i < backhaulStreamClientShare+1; i++ {
-			rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", "203.0.113.1/32")
+			rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", keyed("203.0.113.1/32"))
 			if err != nil {
 				t.Fatalf("mode %v stream %d: %v, want admitted", mode, i+1, err)
 			}
@@ -300,8 +300,8 @@ func TestBackhaulPoolsReleaseOnce(t *testing.T) {
 	const key = "198.51.100.7/32"
 	var rels []func()
 	for i := 0; i < 8; i++ {
-		for _, acquire := range []func(string, string) (func(), bool, bool){e.backhaulAcquire, e.backhaulAcquireStream} {
-			rel, ok, shed := acquire("betty", key)
+		for _, acquire := range []func(string, hopVisitor) (func(), bool, bool){e.backhaulAcquire, e.backhaulAcquireStream} {
+			rel, ok, shed := acquire("betty", keyed(key))
 			if !ok || shed {
 				t.Fatalf("slot %d: ok=%v shed=%v", i+1, ok, shed)
 			}
@@ -354,7 +354,7 @@ func TestBackhaulPoolsUnderContention(t *testing.T) {
 			return e.backhaulAdmit(httptest.NewRecorder(), r, "192.0.2.5", "betty")
 		}},
 		{"stream", &e.backhaulStreamInflight, &e.backhaulStreamShares, func(peer string) (func(), bool) {
-			rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", peer+"/32")
+			rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", keyed(peer+"/32"))
 			return rel, err == nil
 		}},
 	}
@@ -451,7 +451,7 @@ func TestBackhaulShedCounts(t *testing.T) {
 		t.Fatalf("A over its request share: ok=%v %d, want 429", ok, rec.Code)
 	}
 	for i := 0; i < 2; i++ {
-		rel, ok, _ := e.backhaulAcquire("betty", "")
+		rel, ok, _ := e.backhaulAcquire("betty", keyed(""))
 		if !ok {
 			t.Fatalf("unkeyed request %d refused below the cap", i+1)
 		}
@@ -462,23 +462,23 @@ func TestBackhaulShedCounts(t *testing.T) {
 		t.Fatalf("over the request cap: ok=%v %d Retry-After %q, want 503 + 2", ok, rec.Code, rec.Header().Get("Retry-After"))
 	}
 	for i := 0; i < 2; i++ {
-		rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", shareClientA+"/32")
+		rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", keyed(shareClientA+"/32"))
 		if err != nil {
 			t.Fatalf("A's stream %d: %v", i+1, err)
 		}
 		t.Cleanup(rel)
 	}
-	if _, err := e.backhaulStreamAt101("betty", "192.0.2.5", shareClientA+"/32"); !errors.Is(err, errBackhaulStreamShare) {
+	if _, err := e.backhaulStreamAt101("betty", "192.0.2.5", keyed(shareClientA+"/32")); !errors.Is(err, errBackhaulStreamShare) {
 		t.Fatalf("A over its stream share: %v", err)
 	}
 	for i := 0; i < 2; i++ {
-		rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", "")
+		rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", keyed(""))
 		if err != nil {
 			t.Fatalf("unkeyed stream %d: %v", i+1, err)
 		}
 		t.Cleanup(rel)
 	}
-	if _, err := e.backhaulStreamAt101("betty", "192.0.2.5", ""); !errors.Is(err, errBackhaulStreamsBusy) {
+	if _, err := e.backhaulStreamAt101("betty", "192.0.2.5", keyed("")); !errors.Is(err, errBackhaulStreamsBusy) {
 		t.Fatalf("over the stream cap: %v", err)
 	}
 	got := e.BackhaulSheds()
@@ -708,7 +708,7 @@ func TestBackhaulUpgradeRequestAnswered200StaysInRequestPool(t *testing.T) {
 	})
 
 	backhaulCap(t, 1)
-	rel, ok, _ := e.backhaulAcquire("betty", "")
+	rel, ok, _ := e.backhaulAcquire("betty", keyed(""))
 	if !ok {
 		t.Fatal("request slot refused")
 	}
@@ -766,9 +766,9 @@ func TestBackhaulStreamDoorExempt(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
 	r.RemoteAddr = net.JoinHostPort(shareClientA, "40000")
 	r = r.WithContext(context.WithValue(r.Context(), doorCallerKey{}, doorCaller{Account: "shop", App: "web"}))
-	key := e.backhaulClientKey(r)
+	key := e.backhaulVisitor(r).key
 	for i := 0; i < 8; i++ {
-		rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", key)
+		rel, err := e.backhaulStreamAt101("betty", "192.0.2.5", keyed(key))
 		if err != nil {
 			t.Fatalf("door caller's socket %d: %v", i+1, err)
 		}
@@ -800,7 +800,7 @@ func TestBackhaulUpgradeRefusedBeforeDialWhenStreamsFull(t *testing.T) {
 	homedOn(t, m, "betty", eip, "example.com")
 	srv := httptest.NewServer(e)
 	t.Cleanup(srv.Close)
-	rel, ok, _ := e.backhaulAcquireStream("betty", "")
+	rel, ok, _ := e.backhaulAcquireStream("betty", keyed(""))
 	if !ok {
 		t.Fatal("stream slot refused")
 	}
@@ -834,14 +834,32 @@ func TestBackhaulUpgradeRefusedBeforeDialWhenStreamsFull(t *testing.T) {
 // admission and fills before the home's 101. The 101 is refused, the home
 // was reached, and neither pool leaks.
 func TestBackhaulStreamRaceRefusedAt101(t *testing.T) {
+	for name, ua := range map[string]string{"browser": chromeUA, "crawler": googlebotUA} {
+		t.Run(name, func(t *testing.T) { testStreamRaceRefusedAt101(t, ua) })
+	}
+}
+
+// A crawler's refused 101 gives its place in the crawler lane back too.
+func testStreamRaceRefusedAt101(t *testing.T, ua string) {
+	t.Setenv(crawlerLaneEnv, "enforce")
 	e, m, _ := hopEdge(t, "annie", "local.test")
+	var lane int64
+	if ua == googlebotUA {
+		lane = 1
+	}
 	backhaulStreamCap(t, 1)
 	rec, eip := fakeHomeEdge(t, wsHome(t, nil))
 	homedOn(t, m, "betty", eip, "example.com")
-	srv := httptest.NewServer(e)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("User-Agent", ua)
+		e.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	armHopObserve(t, "backhaul", func() {
-		rel, ok, _ := e.backhaulAcquireStream("betty", "")
+		if poolCount(&e.backhaulInflight, "betty") != 1 || laneHeld(e, "betty") != lane {
+			t.Errorf("before the 101: requests %d, lane %d, want 1 and %d", poolCount(&e.backhaulInflight, "betty"), laneHeld(e, "betty"), lane)
+		}
+		rel, ok, _ := e.backhaulAcquireStream("betty", keyed(""))
 		if !ok {
 			t.Error("the racing stream slot was refused")
 			return
@@ -865,6 +883,9 @@ func TestBackhaulStreamRaceRefusedAt101(t *testing.T) {
 	if got := poolCount(&e.backhaulStreamInflight, "betty"); got != 1 {
 		t.Fatalf("stream pool = %d, want only the racing slot", got)
 	}
+	if got := laneHeld(e, "betty"); got != 0 {
+		t.Fatalf("lane = %d after the refused 101, want 0", got)
+	}
 }
 
 // A forward whose destination answers 101 but whose stream slot is refused
@@ -874,7 +895,7 @@ func TestForwardHAStreamRefusalAt101NotesTheDestination101(t *testing.T) {
 	x := newFwScene(t, fwOpts{})
 	backhaulStreamCap(t, 1)
 	armHopObserve(t, "forward", func() {
-		rel, ok, _ := x.a.edge.backhaulAcquireStream("betty", "")
+		rel, ok, _ := x.a.edge.backhaulAcquireStream("betty", keyed(""))
 		if !ok {
 			t.Error("the racing stream slot was refused")
 			return

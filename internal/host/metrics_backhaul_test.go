@@ -52,6 +52,10 @@ func TestSampleBackhaulShedsReadsTheEdge(t *testing.T) {
 	if got := sampleBackhaulSheds(); !reflect.DeepEqual(got, &counts) {
 		t.Fatalf("observe-only sample = %+v, want %+v", got, counts)
 	}
+	counts.ByBox = map[string]metrics.BackhaulDestination{"box-b": {Requests: metrics.BackhaulPoolCounts{CrawlerLane: 2, CrawlerLaneWouldRefuse: 3}}}
+	if got := sampleBackhaulSheds(); !reflect.DeepEqual(got, &counts) {
+		t.Fatalf("crawler-lane-only sample = %+v, want %+v", got, counts)
+	}
 	counts = edge.BackhaulSheds{Requests: 1, Streams: 2, FairShare: 3}
 	got := sampleBackhaulSheds()
 	if got == nil || !reflect.DeepEqual(*got, counts) {
@@ -77,6 +81,7 @@ func TestSamplerCarriesBackhaulSheds(t *testing.T) {
 	sm.tick(probes)
 	counts = &metrics.BackhaulShedSample{Requests: 5, Streams: 20, ByBox: map[string]metrics.BackhaulDestination{
 		"box-b": {Requests: metrics.BackhaulPoolCounts{Cap: 5}, Streams: metrics.BackhaulPoolCounts{Cap: 20, WouldRefuse: 8}},
+		"box-c": {Requests: metrics.BackhaulPoolCounts{CrawlerLane: 6, CrawlerLaneWouldRefuse: 7}},
 	}}
 	sm.tick(probes)
 	quiet, err := json.Marshal(sm.buf[0])

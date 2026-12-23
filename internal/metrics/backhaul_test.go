@@ -77,6 +77,9 @@ func TestBackhaulShedsSince(t *testing.T) {
 		{"observe counts do not fire", nil, &BackhaulShedSample{ByBox: map[string]BackhaulDestination{
 			"box-a": {Requests: BackhaulPoolCounts{WouldRefuse: 100}, Streams: BackhaulPoolCounts{WouldRefuse: 25}},
 		}}, ptr(0)},
+		{"crawler-lane counts do not fire", nil, &BackhaulShedSample{ByBox: map[string]BackhaulDestination{
+			"box-a": {Requests: BackhaulPoolCounts{CrawlerLane: 100, CrawlerLaneWouldRefuse: 100}},
+		}}, ptr(0)},
 		{"none", s(2, 3, 4), s(2, 3, 4), ptr(0)},
 		{"a counter went back: a new edge, counted from zero", s(50, 0, 0), s(3, 1, 7), ptr(4)},
 	} {
