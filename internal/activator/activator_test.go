@@ -4511,37 +4511,6 @@ func TestHibernatingWorkerStillConvergenceCycles(t *testing.T) {
 	}
 }
 
-// A respawn stops the old child before spawning the new one, so for a moment
-// the entry's proc reads as exited. A sweep landing in that window must do
-// NOTHING: read as a crash it would start a second child, and the box would
-// end up running two of a bot that must run once.
-func TestWorkerConvergeRespawnIsNotMistakenForACrash(t *testing.T) {
-	t.Parallel()
-	a, b, clk, ver := shippingActivator(t, time.Hour)
-	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
-		t.Fatalf("WakeWorker: %v", err)
-	}
-	b.mu.Lock()
-	b.workerStartDelay = 300 * time.Millisecond // hold the respawn's spawn open
-	b.mu.Unlock()
-
-	ver.Store("v2")
-	a.sweepOnce()
-	clk.advance(ConvergeGrace + time.Minute)
-	a.sweepOnce() // starts the respawn
-
-	waitFor(t, "the respawn to be in flight", func() bool { return a.entryRespawning("bot.x.internal") })
-	a.sweepOnce() // a tick inside the window
-	if n := b.workerStarts(); n != 1 {
-		t.Fatalf("workerStarts = %d during a respawn — the sweep spawned a second child for a worker mid-converge", n)
-	}
-
-	waitFor(t, "the respawn to land", func() bool { return a.entrySpawnVersion("bot.x.internal") == "v2" })
-	if n := b.workerStarts(); n != 2 {
-		t.Fatalf("workerStarts = %d after the respawn, want exactly 2", n)
-	}
-}
-
 // A respawn whose spawn FAILS must not leave a hole: the dead child stays in
 // place, and the ordinary crash-restart path picks it up on a later tick with
 // its backoff. Convergence degrades into supervision.

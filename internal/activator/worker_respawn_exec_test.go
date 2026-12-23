@@ -215,3 +215,46 @@ func TestAShedRespawnChildIsRetainedUntilItsExitIsProven(t *testing.T) {
 		})
 	}
 }
+
+// A respawn stops the old child before spawning the new one, so for a moment
+// the entry's proc reads as exited. A sweep landing in that window must do
+// NOTHING: read as a crash it would start a second child, and the box would
+// end up running two of a bot that must run once.
+func TestWorkerConvergeRespawnIsNotMistakenForACrash(t *testing.T) {
+	t.Parallel()
+	a, b, clk, ver := shippingActivator(t, time.Hour)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	held := make(chan struct{})
+	release := sync.OnceFunc(func() { close(held) })
+	t.Cleanup(release) // before the activator's own shutdown, which waits for the spawn
+	b.mu.Lock()
+	b.workerStartHook = func(registry.Route) { <-held } // hold the respawn's spawn open
+	b.mu.Unlock()
+
+	ver.Store("v2")
+	a.sweepOnce()
+	clk.advance(ConvergeGrace + time.Minute)
+	a.sweepOnce() // starts the respawn
+
+	waitFor(t, "the respawn to be in flight", func() bool { return a.entryRespawning("bot.x.internal") && b.workerEnters() == 2 })
+	// Every respawn is given its own respawnDone before its goroutine starts,
+	// so a second one shows here whether or not it has reached the backend.
+	respawn := func() chan struct{} {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.entries["bot.x.internal"].respawnDone
+	}
+	before := respawn()
+	a.sweepOnce() // a tick inside the window
+	if respawn() != before {
+		t.Fatal("the sweep started a second respawn of a worker mid-converge")
+	}
+	release()
+
+	waitFor(t, "the respawn to land", func() bool { return a.entrySpawnVersion("bot.x.internal") == "v2" })
+	if n := b.workerStarts(); n != 2 {
+		t.Fatalf("workerStarts = %d after the respawn, want exactly 2", n)
+	}
+}

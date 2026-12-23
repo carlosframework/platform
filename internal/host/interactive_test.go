@@ -555,7 +555,23 @@ func newIxWorld(t *testing.T) *ixWorld {
 		wd.dialed.Add(1)
 		return dial(ctx, url, origin, h)
 	}
+	endSessionsWith(t, func() *interactiveWorker { return wd.w })
 	return wd
+}
+
+// endSessionsWith ends the sessions t leaves open on its worker when t ends.
+// Left alone, a session ends itself seconds later and logs into whichever
+// test is capturing the log then. The worker is read at the end: a test may
+// replace it.
+func endSessionsWith(t *testing.T, worker func() *interactiveWorker) {
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		worker().shutdown(ctx)
+		if ctx.Err() != nil {
+			t.Error("a session outlived its test")
+		}
+	})
 }
 
 // grant writes id's grant for rec, signed by key (the world's own when
@@ -1701,6 +1717,7 @@ func TestARestartedWorkerCannotRelaunchAnEndedSession(t *testing.T) {
 	// Worker A runs the session, which ends early: the command exits.
 	launchA := &ixLaunch{handle: newIxHandle(newIxTerm())}
 	a := newInteractiveWorker(c.store, ixRoutes(ixRoute(ixHost)), launchA, c.pub, "box-a")
+	endSessionsWith(t, func() *interactiveWorker { return a })
 	a.note(rec)
 	a.pass(context.Background())
 	if st := cliStatus(t, cli); st != interactive.StateStarting {
@@ -1721,6 +1738,7 @@ func TestARestartedWorkerCannotRelaunchAnEndedSession(t *testing.T) {
 	logs := captureLog(t)
 	launchB := &ixLaunch{handle: newIxHandle(newIxTerm())}
 	b := newInteractiveWorker(&grantStore{Store: c.store, key: key, wire: wire}, ixRoutes(ixRoute(ixHost)), launchB, c.pub, "box-a")
+	endSessionsWith(t, func() *interactiveWorker { return b })
 	var dials atomic.Int32
 	dial := b.dial
 	b.dial = func(ctx context.Context, url, origin string, h http.Header) (*websocket.Conn, error) {

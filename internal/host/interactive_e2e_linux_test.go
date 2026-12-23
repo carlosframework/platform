@@ -177,6 +177,7 @@ func TestInteractiveSessionEndToEnd(t *testing.T) {
 	launch := &e2eLaunch{t: t}
 	events := &eventLog{}
 	w := newInteractiveWorker(c.store, ixRoutes(ixRoute(ixHost)), launch, c.pub, "box-a")
+	endSessionsWith(t, func() *interactiveWorker { return w })
 	w.events = events
 	w.note(rec)
 	w.pass(context.Background())
