@@ -832,7 +832,7 @@ func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, id 
 AfterSettled func()
 //   Called exactly once, never with a.mu held, when no unit of this run can be running:
 //   before RunCmd returns on every path that starts no unit (each refusal, an abandon, a start that returned no unit),
-//   otherwise from the settle that first proves the unit gone (its own Stop, settleCmds, interruptCmdsLocked's stop,
+//   otherwise from the settle that first proves the unit gone (its own Stop, settleCmds, interruptCmdsLocked's stop (gone since #2090),
 //   the sweep's retry, the lease-loss stop). Never called while the proof is missing: an agent that exits first
 //   leaves the directory to the next agent's boot pass, which runs after the startup sweep.
 
@@ -1144,7 +1144,7 @@ var ErrTTYBusy = errors.New("activator: a session is already attached to this in
 // RunCmd(ctx, rt, spec) with spec.TTY != nil: refusals as for a run (ErrCmdClaim, ErrCmdNotInstance, ErrCmdNotNested, *CmdWakeError, *CmdStoppedError),
 //   ErrTTYBusy when e.tty is set or an unsettled tty hold is left; it never looks at e.cmd, so a run and a session coexist
 ```
-Every stop path settles a tty hold before replication closes, as for a run: hibernation, `Bounce`, convergence, a failed serving process, the move freeze, agent shutdown, and a swap that retires the session's generation (`interruptCmdsLocked`, `swap.go:645`). While a session is attached, the idle sweep does not stop the entry.
+Every stop path settles a tty hold before replication closes, as for a run: hibernation, `Bounce`, convergence, a failed serving process, the move freeze, agent shutdown, and a swap that retires the session's generation (`interruptCmdsLocked`, `swap.go:645`). Amended 2026-12-23 (#2090): a swap no longer stops the session. It keeps its generation's build (`supersedeCmdsLocked`) and settles when it ends or at the next stop of the instance. While a session is attached, the idle sweep does not stop the entry.
 
 - [ ] **Step 1: Write the failing tests**
 

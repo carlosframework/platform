@@ -160,7 +160,8 @@ is called:
   lease lost, exited, fenced, restart, release, retired, shutdown) is
   covered;
 - in the swap's switch critical section (`swap.go`, beside
-  `interruptCmdsLocked(e, retiring.gen.N, …)`), for the retiring
+  `interruptCmdsLocked(e, retiring.gen.N, …)`; since #2090
+  `supersedeCmdsLocked`, which stops no command), for the retiring
   generation, before `genRetired` and before the retiring generation's
   drain **(r1 P1-1)**.
 
