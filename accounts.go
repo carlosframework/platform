@@ -31,7 +31,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const accountsUsage = `usage: carlos accounts <create|list|migrate|plan|platform|subdomain>
+const accountsUsage = `usage: carlos accounts <create|list|migrate|plan|find|platform|subdomain>
 
   create --name <name>            mint an account: the next free id, its
                                  frozen sqid, and the bucket manifest every
@@ -60,7 +60,9 @@ const accountsUsage = `usage: carlos accounts <create|list|migrate|plan|platform
        [--sponsored <file.json>]  limits for a sponsored account, used where
                                  they are more generous than the plan's
        [--reason <text>]          why the plan is changing
+       [--no-notify]              ` + cliNoticeCopyFlag + `
        [--console <url>]          which logged-in console to use
+  find <email>                    ` + cliFindCopyWhat + `
   platform --account <sqid>       ` + cliPlatformCopyUsage + `
          [--grant]                ` + cliPlatformCopyFlagGrant + `
          [--max-customers <n>]    ` + cliPlatformCopyFlagMaxCustomers + `
@@ -100,6 +102,7 @@ func accountsCommand() *clireg.Node {
 			raw("list", cust, runAccountsList),
 			raw("migrate", op, runAccountsMigrate),
 			raw("plan", op, runAccountsPlan),
+			rawErr("find", op, runAccountsFind),
 			{Name: "platform", Audience: op, Run: clireg.RawArgsErr(runAccountsPlatform)},
 			accountsSubdomainCommand(),
 		},

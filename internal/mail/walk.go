@@ -1060,27 +1060,31 @@ func containsString(xs []string, want string) bool {
 // entire reason Source exists: an operator raising a cap is a decision, and
 // a nightly tier pass that flattened it back would revoke that decision
 // silently, days later, with nothing to point at.
+//
+// The second result is the grant this write replaced, nil when there was
+// none: read under the same etag, so it is what held until this write.
 func claimUnserializedApplyGrant(ctx context.Context, s release.Store, acct, app string,
-	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, error) {
+	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, *GrantBlock, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if rec == nil || rec.Declared == nil {
-		return nil, ErrNotDeclared
+		return nil, nil, ErrNotDeclared
 	}
-	if rec.Grant != nil && rec.Grant.Source == "operator" && source != "operator" {
-		return rec, nil
+	was := rec.Grant
+	if was != nil && was.Source == "operator" && source != "operator" {
+		return rec, was, nil
 	}
 	sort.Strings(domains)
 	rec.Grant = &GrantBlock{
 		Domains: domains, DailyCap: dailyCap, Source: source, At: now, By: actor,
 	}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return rec, nil
+	return rec, was, nil
 }
 
 // writeSMTPEnv delivers the five variables. The DERIVED password goes out,
@@ -2264,18 +2268,27 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, seal appconfig.
 
 func ApplyGrant(ctx context.Context, s release.Store, acct, app string,
 	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, error) {
+	rec, _, err := ReplaceGrant(ctx, s, acct, app, domains, dailyCap, source, actor, now)
+	return rec, err
+}
+
+// ReplaceGrant is ApplyGrant that also returns the grant it replaced, nil
+// when there was none.
+func ReplaceGrant(ctx context.Context, s release.Store, acct, app string,
+	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, *GrantBlock, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedApplyGrant(ctx, s, acct, app, domains, dailyCap, source, actor, now)
 	}
 	var claimResult0 *Record
+	var was *GrantBlock
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
 		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
 			var err error
-			claimResult0, err = claimUnserializedApplyGrant(ctx, s, acct, app, domains, dailyCap, source, actor, now)
+			claimResult0, was, err = claimUnserializedApplyGrant(ctx, s, acct, app, domains, dailyCap, source, actor, now)
 			return err
 		})
 	})
-	return claimResult0, claimErr
+	return claimResult0, was, claimErr
 }
 
 func Rotate(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,

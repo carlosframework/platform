@@ -38,6 +38,8 @@ type apiInstanceSenderReply struct {
 	Pause     *mailwire.Pause `json:"pause,omitempty"`
 	DailyCap  int             `json:"daily_cap"`
 	Counts    map[string]int  `json:"counts"`
+	// Notice is who was emailed about a raised cap (the operator door only).
+	Notice *limitNoticeResult `json:"notice,omitempty"`
 }
 
 // The instance-sender states (CLI renders them).
@@ -277,15 +279,24 @@ func (s *Server) startOnPlanCap(ctx context.Context, acct *Account, app string, 
 }
 
 func (s *Server) answerInstanceSender(ctx context.Context, w http.ResponseWriter, acct, app string, sn *mail.Sender) {
+	s.answerInstanceSenderNotice(ctx, w, acct, app, sn, noNotice)
+}
+
+// answerInstanceSenderNotice is answerInstanceSender with who was emailed.
+// notice runs once the answer is in hand, so slow mail never costs the
+// status its deadline.
+func (s *Server) answerInstanceSenderNotice(ctx context.Context, w http.ResponseWriter, acct, app string, sn *mail.Sender, notice func() *limitNoticeResult) {
 	// The app sender carries the hold over every instance: without it the
 	// state cannot be known, and "sending" must never stand in for unknown.
 	appSender, _, err := mail.GetSender(ctx, s.cfg.Releases, acct, app, mail.SenderAppID)
 	if err != nil {
 		log.Printf("console: instance sender %s/%s: app sender: %v", app, sn.Host, err)
+		notice()
 		jsonError(w, http.StatusBadGateway, mailInstanceCopy.SenderInventory)
 		return
 	}
 	out, err := s.instanceSenderReply(ctx, acct, app, sn, appSender, time.Now())
+	out.Notice = notice()
 	if err != nil {
 		log.Printf("console: instance sender %s/%s: counts: %v", app, sn.Host, err)
 		jsonError(w, http.StatusBadGateway, mailInstanceCopy.WriteFailed)
@@ -446,7 +457,7 @@ func (s *Server) refuseInstanceDeleteWithSender(ctx context.Context, w http.Resp
 // pauseInstanceSender is the operator pause door's --host form: pause,
 // resume and/or set the cap of one instance's sender, leaving the app
 // sender and every sibling as they are.
-func (s *Server) pauseInstanceSender(ctx context.Context, w http.ResponseWriter, acct *Account, app, addr, host string, paused *bool, dailyCap int) {
+func (s *Server) pauseInstanceSender(ctx context.Context, w http.ResponseWriter, acct *Account, app, addr, host string, paused *bool, dailyCap int, notify bool) {
 	id, err := mail.InstanceSenderID(host)
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, mailInstanceCopy.InvalidHost)
@@ -466,40 +477,39 @@ func (s *Server) pauseInstanceSender(ctx context.Context, w http.ResponseWriter,
 		return
 	}
 	var sn *mail.Sender
+	notice := noNotice
 	if dailyCap > 0 {
-		if sn, err = mail.SetInstanceSenderCap(ctx, s.claimMailStore(), acct.Sqid, app, host, dailyCap, addr, time.Now()); err != nil {
+		var was mail.GrantBlock
+		sn, was, err = mail.SetInstanceSenderCap(ctx, s.claimMailStore(), acct.Sqid, app, host, dailyCap, addr, time.Now())
+		// A sender beside an error is a cap that landed before the store's
+		// cleanup failed. Audited at once, and told whatever comes next: the
+		// cap is in place either way.
+		if sn != nil {
+			s.audit(acct, app, addr, "email-pause", fmt.Sprintf("%s: daily cap set to %d (cli)", host, dailyCap))
+			if notify {
+				notice = func() *limitNoticeResult {
+					return s.noticeEmailCap(ctx, acct, app, host, mailCapFor(&was), dailyCap)
+				}
+			}
+		}
+		if err != nil {
+			notice()
 			s.writeInstanceSenderError(w, app, host, err)
 			return
 		}
 	}
 	if paused != nil {
 		if sn, err = mail.SetSenderPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, id, *paused, "", time.Now()); err != nil {
+			notice()
 			s.writeInstanceSenderError(w, app, host, err)
 			return
 		}
+		s.audit(acct, app, addr, "email-pause", fmt.Sprintf("%s: %s (cli)", host,
+			map[bool]string{true: "email paused", false: "email resumed"}[*paused]))
 	}
 	if sn == nil || sn.Scope != mail.ScopeInstance {
 		http.Error(w, "404 page not found", http.StatusNotFound)
 		return
 	}
-	var detail []string
-	if paused != nil {
-		detail = append(detail, map[bool]string{true: "email paused", false: "email resumed"}[*paused])
-	}
-	if dailyCap > 0 {
-		detail = append(detail, fmt.Sprintf("daily cap set to %d", dailyCap))
-	}
-	s.audit(acct, app, addr, "email-pause", fmt.Sprintf("%s: %s (cli)", host, joinSemi(detail)))
-	s.answerInstanceSender(ctx, w, acct.Sqid, app, sn)
-}
-
-func joinSemi(parts []string) string {
-	out := ""
-	for i, p := range parts {
-		if i > 0 {
-			out += "; "
-		}
-		out += p
-	}
-	return out
+	s.answerInstanceSenderNotice(ctx, w, acct.Sqid, app, sn, notice)
 }

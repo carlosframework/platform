@@ -43,3 +43,11 @@ func SimpleEmailInput(from, to, subject, body, tenant, configSet string) *sesv2.
 	}
 	return in
 }
+
+// WithHTML adds an HTML version beside in's plain text; "" adds none.
+func WithHTML(in *sesv2.SendEmailInput, html string) *sesv2.SendEmailInput {
+	if html != "" {
+		in.Content.Simple.Body.Html = &sesv2types.Content{Data: aws.String(html), Charset: aws.String("UTF-8")}
+	}
+	return in
+}

@@ -431,12 +431,18 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		// credential exists and is not paused) for an older CLI; "pause" is
 		// the pause itself, omitted when there is none.
 		pz := mail.EffectivePause(sn)
+		// The app sender's cap is rec's, as it is above: after a change, both
+		// say what that change wrote, whatever has landed since.
+		grant := sn.Grant
+		if sn.ID == mail.SenderAppID {
+			grant = rec.Grant
+		}
 		entry := map[string]any{
 			"id":        sn.ID,
 			"scope":     sn.Scope,
 			"source":    sn.Source,
 			"active":    sn.Provisioned != nil && pz == nil,
-			"daily_cap": mailCapFor(sn.Grant),
+			"daily_cap": mailCapFor(grant),
 			"counts": map[string]any{
 				"sends": sc.Sends, "bounces": sc.Bounces,
 				"complaints": sc.Complaints, "rejects": sc.Rejects,
@@ -565,12 +571,26 @@ func (s *Server) submissionStatus(ctx context.Context, acct, app string, sn *mai
 // whole record: render the same answer shape the status door gives, from
 // the record the walk just wrote. Matches storeWalkReply.
 func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct *Account, app string, rec *mail.Record) {
+	s.mailWalkReplyNotice(ctx, w, acct, app, rec, noNotice)
+}
+
+// noNotice is a change nobody is emailed about.
+func noNotice() *limitNoticeResult { return nil }
+
+// mailWalkReplyNotice is mailWalkReply naming who was emailed about a
+// raised cap, when anyone was to be. notice runs once the answer is in
+// hand, so slow mail never costs the status its deadline.
+func (s *Server) mailWalkReplyNotice(ctx context.Context, w http.ResponseWriter, acct *Account, app string, rec *mail.Record, notice func() *limitNoticeResult) {
 	out, err := s.emailReply(ctx, acct, app, rec)
+	told := notice()
 	if err != nil {
 		log.Printf("console: api email reply %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway,
 			"email changed, but its status could not be read — run `carlos email status`")
 		return
+	}
+	if told != nil {
+		out["notice"] = told
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1722,6 +1742,7 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
+	notify := noticeWanted(r)
 	if req.Paused == nil && req.DailyCap <= 0 {
 		jsonError(w, http.StatusBadRequest,
 			"send paused (true/false) or a daily_cap to raise — this request would change nothing")
@@ -1732,91 +1753,103 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 	// One instance's sender only (instance senders §5): its pause and its
 	// cap, nothing of the app sender's or a sibling's.
 	if req.Host != "" {
-		s.pauseInstanceSender(ctx, w, acct, app, addr, req.Host, req.Paused, req.DailyCap)
+		s.pauseInstanceSender(ctx, w, acct, app, addr, req.Host, req.Paused, req.DailyCap, notify)
 		return
 	}
 
+	// Each half answers with the record its own write left, so the reply is
+	// never another operator's change.
+	notice := noNotice
+	var rec *mail.Record
 	if req.DailyCap > 0 {
-		domains, err := s.mailAppDomains(ctx, acct, app)
-		if err != nil {
-			log.Printf("console: api email pause %s/%s: listing domains: %v", acct.Sqid, app, err)
-			jsonError(w, http.StatusBadGateway, "could not read this app's domains — try again")
+		capped, was, ok := s.setOperatorCap(ctx, w, acct, app, addr, req.DailyCap)
+		if notify && was > 0 {
+			notice = func() *limitNoticeResult { return s.noticeEmailCap(ctx, acct, app, "", was, req.DailyCap) }
+		}
+		if !ok {
+			notice()
 			return
 		}
-		names := make([]string, 0, len(domains))
-		for _, d := range domains {
-			names = append(names, d.Domain)
-		}
-		sort.Strings(names)
-		if _, err := mail.ApplyGrant(ctx, s.claimMailStore(), acct.Sqid, app, names, req.DailyCap, "operator", addr, time.Now()); err != nil {
-			if errors.Is(err, mail.ErrNotDeclared) {
-				jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
-				return
-			}
-			log.Printf("console: api email pause %s/%s: apply grant: %v", acct.Sqid, app, err)
-			jsonError(w, http.StatusBadGateway, "could not raise the cap — try again")
+		rec = capped
+	}
+	if req.Paused != nil {
+		if rec, ok = s.setOperatorPause(ctx, w, acct, app, addr, *req.Paused); !ok {
+			notice() // the cap is in place all the same
 			return
 		}
 	}
+	// No bumpSerial: SetPaused and ApplyGrant both write only the sender
+	// record (email/senders/app.json, with an email.json read fallback),
+	// never the app's own delivered config.
+	s.mailWalkReplyNotice(ctx, w, acct, app, rec, notice)
+}
 
-	// I1: SetPaused runs ONLY when the caller actually asked for a pause or
-	// a resume. A cap-only raise reads the current record instead of
-	// writing one — it must not touch Active at all.
-	var rec *mail.Record
-	if req.Paused != nil {
-		// "" — this is the MANUAL (operator) pause/resume door, not an
-		// automatic one; mail.PauseKindCap/PauseKindRate are stamped only
-		// by mailcounts.go's enforceMailLimits (I3, review follow-up). An
-		// empty PauseKind is exactly what makes a manual pause never
-		// auto-resume on the UTC day roll, same as a rate pause.
-		// SetAppPause decides the target under the app lock the
-		// per-instance switch holds (Paul's ruling on #1581): in
-		// per-instance mode, the hold over every instance.
-		rec, err = mail.SetAppPause(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, time.Now())
-		if errors.Is(err, mail.ErrNotProvisioned) {
-			jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
-			return
-		}
+// setOperatorCap sets the app sender's cap as an operator and audits it at
+// once. was is the cap it replaced, or 0 when nothing was written. ok false
+// has already answered; was is still set when the cap landed and
+// only the store's cleanup after it failed.
+func (s *Server) setOperatorCap(ctx context.Context, w http.ResponseWriter, acct *Account, app, addr string, dailyCap int) (rec *mail.Record, was int, ok bool) {
+	domains, err := s.mailAppDomains(ctx, acct, app)
+	if err != nil {
+		log.Printf("console: api email pause %s/%s: listing domains: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read this app's domains — try again")
+		return nil, 0, false
+	}
+	names := make([]string, 0, len(domains))
+	for _, d := range domains {
+		names = append(names, d.Domain)
+	}
+	sort.Strings(names)
+	rec, old, err := mail.ReplaceGrant(ctx, s.claimMailStore(), acct.Sqid, app, names, dailyCap, "operator", addr, time.Now())
+	if errors.Is(err, mail.ErrNotDeclared) {
+		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
+		return nil, 0, false
+	}
+	if rec != nil {
+		s.audit(acct, app, addr, "email-pause", fmt.Sprintf("daily cap set to %d (cli)", dailyCap))
+		was = mailCapFor(old)
+	}
+	if err != nil {
+		log.Printf("console: api email pause %s/%s: apply grant: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not raise the cap — try again")
+		return nil, was, false
+	}
+	return rec, was, true
+}
+
+// setOperatorPause pauses or resumes the app's email and audits it. ok false
+// has already answered. It runs ONLY when the caller asked for a pause or a
+// resume (I1): a cap-only change must not touch Active at all.
+func (s *Server) setOperatorPause(ctx context.Context, w http.ResponseWriter, acct *Account, app, addr string, paused bool) (*mail.Record, bool) {
+	// "" — this is the MANUAL (operator) pause/resume door, not an
+	// automatic one; mail.PauseKindCap/PauseKindRate are stamped only
+	// by mailcounts.go's enforceMailLimits (I3, review follow-up). An
+	// empty PauseKind is exactly what makes a manual pause never
+	// auto-resume on the UTC day roll, same as a rate pause.
+	// SetAppPause decides the target under the app lock the
+	// per-instance switch holds (Paul's ruling on #1581): in
+	// per-instance mode, the hold over every instance.
+	rec, err := mail.SetAppPause(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, paused, time.Now())
+	switch {
+	case errors.Is(err, mail.ErrNotProvisioned):
+		jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
+		return nil, false
+	case errors.Is(err, mail.ErrPerInstance):
 		// A permanent refusal, not a transient one. A retry never succeeds
 		// on its own: the app has moved to per-instance senders, and the
 		// pause an operator wants belongs to an instance sender, not the
 		// app sender this door still resumes.
-		if errors.Is(err, mail.ErrPerInstance) {
-			jsonError(w, http.StatusConflict, "the app is in per-instance mode. resume its instance senders instead of the app sender.")
-			return
-		}
-		if err != nil {
-			log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
-			jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
-			return
-		}
-	} else {
-		rec, _, err = mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
-		if err != nil {
-			log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
-			jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
-			return
-		}
-		if rec == nil {
-			jsonError(w, http.StatusNotFound, "no email is declared for this app — declare it first")
-			return
-		}
+		jsonError(w, http.StatusConflict, "the app is in per-instance mode. resume its instance senders instead of the app sender.")
+		return nil, false
+	case err != nil:
+		log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
+		return nil, false
 	}
-
-	var detail []string
-	if req.Paused != nil {
-		action := "resumed"
-		if *req.Paused {
-			action = "paused"
-		}
-		detail = append(detail, "email "+action)
+	action := "resumed"
+	if paused {
+		action = "paused"
 	}
-	if req.DailyCap > 0 {
-		detail = append(detail, fmt.Sprintf("daily cap raised to %d", req.DailyCap))
-	}
-	s.audit(acct, app, addr, "email-pause", strings.Join(detail, "; ")+" (cli)")
-	// No bumpSerial: SetPaused and ApplyGrant both write only the sender
-	// record (email/senders/app.json, with an email.json read fallback),
-	// never the app's own delivered config.
-	s.mailWalkReply(ctx, w, acct, app, rec)
+	s.audit(acct, app, addr, "email-pause", "email "+action+" (cli)")
+	return rec, true
 }

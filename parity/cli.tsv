@@ -10,6 +10,7 @@ __registry-child	internal	-	-	-	-	-
 __rootfs-check-prepare	internal	-	-	-	-	-
 __rootfs-check-probe	internal	-	-	-	-	-
 accounts create	customer	-	-	-	-	-
+accounts find	operator	-	-	-	-	-
 accounts list	customer	-	-	-	-	-
 accounts migrate	operator	-	-	-	-	-
 accounts plan	operator	-	-	-	-	-
@@ -90,6 +91,7 @@ economics bill	operator	-	-	-	-	-
 edge	box-local	-	-	-	-	-
 email addresses add	customer	-	-	-	-	-
 email addresses rm	customer	-	-	-	-	-
+email cap	operator	-	-	-	-	-
 email credentials create	customer	-	-	-	-	-
 email credentials list	customer	-	-	-	-	-
 email credentials revoke	customer	-	-	-	-	-

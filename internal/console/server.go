@@ -1196,6 +1196,10 @@ type Server struct {
 	// recorded (dpapane.go).
 	legalHTTP     *http.Client
 	dpaAcceptHook func()
+
+	// planChangeHook, in tests, runs as an operator's plan change is about
+	// to wait for the account's lapse lock.
+	planChangeHook func()
 	// dpaPDFHTTP posts the DPA PDF's HTML to the PDF engine
 	// (dpapdfroute.go): newDPAPDFClient, set in NewServer; a test may
 	// replace it.

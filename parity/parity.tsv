@@ -164,7 +164,7 @@ email-submission	email	gap	email submission on ; email submission off		wp-email-
 email-instance	email	gap	email instance create ; email instance status ; email instance rm		wp-email-storage		Gives one instance of an app its own email sender, shows it, or removes it.
 email-addresses	email	gap	email addresses add ; email addresses rm		wp-email-storage		Lets one instance send as one exact address on the app's domain, or stops it.
 email-per-instance	email	gap	email per-instance on ; email per-instance off		wp-email-storage		Makes every instance of an app send only as its own sender.
-email-pause	email	operator	email pause ; email resume				Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS).
+email-pause	email	operator	email pause ; email resume ; email cap				Operator only: pause, resume and cap need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS).
 
 # push
 push-status	push	gap	push status		wp-settings		Shows whether an app's push is paused and which boxes hosting it are set up to send.
@@ -245,6 +245,7 @@ op-store-approvals	operator	operator	store approvals ; store approve ; store dec
 op-store-grant	operator	operator	store grant				A per-app storage override; no ops page.
 op-economics	operator	operator	economics bill ; economics backhaul	GET /fleet/economics ; /fleet/economics/bill ; /api/economics/bill ; /api/economics/backhaul ; /fleet/economics/scenarios			The bill and backhaul inputs; the CLI posts to the /api/economics doors.
 op-accounts-plan	operator	operator	accounts plan	GET /fleet/economics/accounts ; /fleet/economics/tier			The console sets the pool tier only.
+op-accounts-find	operator	operator	accounts find				The accounts of one person, by email address, with the sqid each operator command asks for.
 op-accounts-platform	operator	operator	accounts platform				The operator account pages show grants in slice 3.
 op-accounts-migrate	operator	operator	accounts migrate				A one-off migration of an app's objects.
 op-accounts-subdomain	operator	operator	accounts subdomain set ; accounts subdomain remove ; accounts subdomain show ; accounts subdomain inventory				Platform operators only. The account settings page shows the subdomain, read-only.

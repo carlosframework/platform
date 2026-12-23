@@ -137,7 +137,7 @@ func TestSetInstanceSenderCap(t *testing.T) {
 		return raw
 	}
 	appBefore, sibBefore := read(SenderAppID), read("a.shop.example")
-	sn, err := SetInstanceSenderCap(ctx, s, tAcct, tApp, tHost, 500, "op", time.Now())
+	sn, _, err := SetInstanceSenderCap(ctx, s, tAcct, tApp, tHost, 500, "op", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +146,41 @@ func TestSetInstanceSenderCap(t *testing.T) {
 	}
 	if string(read(SenderAppID)) != string(appBefore) || string(read("a.shop.example")) != string(sibBefore) {
 		t.Fatal("the app sender or a sibling changed")
+	}
+}
+
+// raceStore runs before once, ahead of the first Put.
+type raceStore struct {
+	release.Store
+	before func()
+}
+
+func (r *raceStore) Put(ctx context.Context, key string, body []byte, etag string) (string, error) {
+	if f := r.before; f != nil {
+		r.before = nil
+		f()
+	}
+	return r.Store.Put(ctx, key, body, etag)
+}
+
+// A cap raised between this one's read and its write is the one it
+// replaced, not the figure it first read.
+func TestSetInstanceSenderCapReturnsWhatItReplaced(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	addrFixture(t, s)
+	if _, err := CreateInstanceSender(ctx, s, tAcct, tApp, tHost, []string{"p@x.example"}, "svc", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	race := &raceStore{Store: s, before: func() {
+		id, _ := InstanceSenderID(tHost)
+		if _, err := mutateSender(ctx, s, tAcct, tApp, id, func(sn *Sender) bool { sn.Grant.DailyCap = 2000; return true }); err != nil {
+			t.Error(err)
+		}
+	}}
+	sn, was, err := SetInstanceSenderCap(ctx, race, tAcct, tApp, tHost, 1000, "op", time.Now())
+	if err != nil || sn.Grant.DailyCap != 1000 || was.DailyCap != 2000 {
+		t.Fatalf("cap %+v replaced %+v, %v, want 1000 replacing 2000", sn, was, err)
 	}
 }
 

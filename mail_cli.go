@@ -152,6 +152,8 @@ const emailUsage = `usage: carlos email <enable|undeclare|domains|status|test|cr
   resume --app <a>         resume it — operator only. this lifts a plan's
                           email hold too, until the app's next send while its
                           limit is still used up
+  cap --app <a> --to <n> --account-id <sqid> [--host <h>] [--no-notify]
+                          ` + cliCapCopyWhat + ` — operator only.
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one).
@@ -254,6 +256,7 @@ func emailCommand() *clireg.Node {
 			},
 			raw("pause", op, func(args []string) { runEmailPause(args, true) }),
 			raw("resume", op, func(args []string) { runEmailPause(args, false) }),
+			rawErr("cap", op, runEmailCap),
 		},
 		Fallback: usage,
 	}
@@ -407,6 +410,8 @@ type apiEmailReply struct {
 	// submission, Task 6), absent from a console before it and for an app
 	// never switched.
 	Submission *apiEmailSubmission `json:"submission,omitempty"`
+	// Notice is who was emailed about a raised cap (carlos email cap).
+	Notice *apiLimitNotice `json:"notice,omitempty"`
 }
 
 type apiEmailSubmission struct {

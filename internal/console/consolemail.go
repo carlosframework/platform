@@ -37,6 +37,12 @@ type ConsoleMailer interface {
 	Ready(ctx context.Context) bool
 }
 
+// htmlConsoleMailer is a ConsoleMailer that can carry an HTML version beside
+// the plain text.
+type htmlConsoleMailer interface {
+	SendHTML(ctx context.Context, to, subject, text, html string) error
+}
+
 // ConsoleMailFrom resolves the From address: the operator's explicit choice,
 // else noreply at console-mail under the ops account's platform name, else
 // "" (no email). Not "console.bab": that is also the platform mail name of
@@ -193,7 +199,16 @@ func (m *sesConsoleMailer) Send(ctx context.Context, to, subject, body string) e
 	if err != nil {
 		return err
 	}
-	return m.sendVerified(ctx, configSet, to, subject, body)
+	return m.sendVerified(ctx, configSet, to, subject, body, "")
+}
+
+// SendHTML is Send with an HTML version beside the plain text.
+func (m *sesConsoleMailer) SendHTML(ctx context.Context, to, subject, text, html string) error {
+	configSet, err := m.ready(ctx)
+	if err != nil {
+		return err
+	}
+	return m.sendVerified(ctx, configSet, to, subject, text, html)
 }
 
 // SendReady never provisions or verifies an identity. Callers that must avoid
@@ -213,12 +228,12 @@ func (m *sesConsoleMailer) SendReady(ctx context.Context, to, subject, body stri
 	if !verified {
 		return ErrConsoleMailNotReady
 	}
-	return m.sendVerified(ctx, configSet, to, subject, body)
+	return m.sendVerified(ctx, configSet, to, subject, body, "")
 }
 
-func (m *sesConsoleMailer) sendVerified(ctx context.Context, configSet, to, subject, body string) error {
-	_, err := m.ses.SendEmail(ctx, mail.SimpleEmailInput(m.from, to, subject, body,
-		mail.TenantName(release.OpsAccount), configSet))
+func (m *sesConsoleMailer) sendVerified(ctx context.Context, configSet, to, subject, body, html string) error {
+	_, err := m.ses.SendEmail(ctx, mail.WithHTML(mail.SimpleEmailInput(m.from, to, subject, body,
+		mail.TenantName(release.OpsAccount), configSet), html))
 	if err != nil {
 		return fmt.Errorf("console mail: send to %s: %w", to, err)
 	}

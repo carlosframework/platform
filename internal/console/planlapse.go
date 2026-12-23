@@ -80,9 +80,36 @@ func paidFall(cat *plans.Catalog, oldPlan string, oldPacks map[string]int, plan 
 // With no catalog it writes exactly what Store.SetAccountPlan writes.
 func (s *Server) applyAccountPlan(ctx context.Context, acct *Account, plan string, packs map[string]int,
 	source string, sponsored *plans.Limits, reason, by string, now time.Time) error {
-	return s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
-		return s.writePlanChange(acct, old, plan, packs, source, sponsored, reason, by, now)
+	_, _, err := s.changeAccountPlan(ctx, acct, plan, packs, source, sponsored, reason, by, now)
+	return err
+}
+
+// changeAccountPlan is applyAccountPlan returning the account's limits just
+// before and just after its own write, both read under the lapse lock, so
+// no other change is ever counted as this one. Either is nil when it could
+// not be read, or plans are off.
+func (s *Server) changeAccountPlan(ctx context.Context, acct *Account, plan string, packs map[string]int,
+	source string, sponsored *plans.Limits, reason, by string, now time.Time) (was, is *plans.Limits, err error) {
+	limits := func(when string) *plans.Limits {
+		l, err := s.EffectiveLimitsContext(ctx, acct)
+		if err != nil {
+			log.Printf("console: plan %s: limits %s: %v", acct.Sqid, when, err)
+			return nil
+		}
+		return l
+	}
+	if s.planChangeHook != nil {
+		s.planChangeHook()
+	}
+	err = s.transitionAccountPlan(ctx, acct, now, func(old *AccountPlanRow) (bool, error) {
+		before := limits("before")
+		wrote, err := s.writePlanChange(acct, old, plan, packs, source, sponsored, reason, by, now)
+		if wrote {
+			was, is = before, limits("after")
+		}
+		return wrote, err
 	})
+	return was, is, err
 }
 
 // writePlanChange is a plan change's write inside transitionAccountPlan,

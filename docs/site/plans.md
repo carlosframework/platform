@@ -56,6 +56,8 @@ carlos accounts plan --account bac --set personal --reason "upgraded"
 
 The console writes each account's limits to `accounts/<sqid>/limits.json` in the deployment bucket, and the boxes read them from there. A change reaches the bucket straight away, or within a minute if the bucket was unavailable.
 
+When the change raises a limit, the account's owners get an email listing what went up. Add `--no-notify` to skip it. To find someone's account from their email address, use `carlos accounts find`.
+
 ## The ops account
 
 The deployment's built-in ops account (`bab`) is exempt from plans. It has no limits, caps or billing, and owning it doesn't count toward anyone's free account. `carlos accounts plan --account bab` says so and changes nothing. If it was under a plan before, the console removes the limits and warnings that plan left.
@@ -101,7 +103,7 @@ While an account is over, its owners get one reminder a day, saying when grace e
 
 After grace, only the capped action is refused, and each refusal lifts by itself:
 
-- **Email.** When an account has sent twice its daily limit, every sender of every app is paused until midnight UTC. This does not wait for notice, because sending reputation is shared by every tenant. The catalog's email ceiling caps it. An operator's `carlos email resume` lifts the hold anyway, as a deliberate override, but the app's next send puts it back while the limit is still used up. To let an account send more, raise its limit with `carlos accounts plan --sponsored`.
+- **Email.** When an account has sent twice its daily limit, every sender of every app is paused until midnight UTC. On a plan with more than 50 emails a day, one app can use that whole allowance. On a smaller plan, each app stops at 50 a day. This does not wait for notice, because sending reputation is shared by every tenant. The catalog's email ceiling caps it. An operator's `carlos email resume` lifts the hold anyway, as a deliberate override, but the app's next send puts it back while the limit is still used up. To let an account send more, raise its limit with `carlos accounts plan --sponsored`.
 - **PDFs.** At twice your account's monthly PDF allowance, new requests are refused with `402` until the 1st of the UTC month or until you move to a larger plan. This does not wait for notice. Your apps share the allowance, and the PDF service's fair-use limits still apply.
 - **Media minutes.** At twice your account's monthly media allowance, new conversions are refused with `402` until the 1st of the UTC month, or until you buy a media pack or move to a larger plan. This does not wait for notice. Conversions already running finish.
 - **Storage.** New uploads to the account's stores are refused once grace has ended and an owner has had notice for 3 days, or straight away at twice the limit. Downloads, listing and deletes keep working, so the account can clean up. Uploads come back once usage is under the limit or the limit is raised.

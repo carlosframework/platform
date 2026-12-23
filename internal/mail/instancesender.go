@@ -135,20 +135,23 @@ func CreateInstanceSenderIf(ctx context.Context, s release.Store, acct, app, hos
 	return out, err
 }
 
-// claimUnserializedSetInstanceSenderCap changes only the sender's cap.
+// claimUnserializedSetInstanceSenderCap changes only the sender's cap. The
+// second result is the grant the write that landed replaced.
 func claimUnserializedSetInstanceSenderCap(ctx context.Context, s release.Store, acct, app, host string,
-	dailyCap int, actor string, now time.Time) (*Sender, error) {
+	dailyCap int, actor string, now time.Time) (*Sender, GrantBlock, error) {
 	id, err := InstanceSenderID(host)
 	if err != nil {
-		return nil, err
+		return nil, GrantBlock{}, err
 	}
 	if dailyCap <= 0 {
-		return nil, fmt.Errorf("mail: daily cap %d: must be positive", dailyCap)
+		return nil, GrantBlock{}, fmt.Errorf("mail: daily cap %d: must be positive", dailyCap)
 	}
-	return mutateSender(ctx, s, acct, app, id, func(sn *Sender) bool {
+	var was GrantBlock
+	sn, err := mutateSender(ctx, s, acct, app, id, func(sn *Sender) bool {
 		if sn.Grant == nil {
 			sn.Grant = &GrantBlock{}
 		}
+		was = *sn.Grant // every attempt's own read: the last one's landed
 		// The same number from the plan is still a change: it becomes the
 		// operator's, which no plan change rewrites.
 		if sn.Grant.DailyCap == dailyCap && sn.Grant.Source == "operator" {
@@ -159,26 +162,28 @@ func claimUnserializedSetInstanceSenderCap(ctx context.Context, s release.Store,
 		sn.Grant.At, sn.Grant.By = now, actor
 		return true
 	})
+	return sn, was, err
 }
 
 // SetInstanceSenderCap sets one instance sender's daily cap, leaving its
-// addresses, pending transitions and pause as they are. Operator-only at
-// the door.
+// addresses, pending transitions and pause as they are, and returns the
+// grant it replaced beside the sender. Operator-only at the door.
 func SetInstanceSenderCap(ctx context.Context, s release.Store, acct, app, host string, dailyCap int,
-	actor string, now time.Time) (*Sender, error) {
+	actor string, now time.Time) (*Sender, GrantBlock, error) {
 	defer lockMailApp(acct, app)()
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedSetInstanceSenderCap(ctx, s, acct, app, host, dailyCap, actor, now)
 	}
 	var out *Sender
+	var was GrantBlock
 	err := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
 		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
 			var err error
-			out, err = claimUnserializedSetInstanceSenderCap(ctx, s, acct, app, host, dailyCap, actor, now)
+			out, was, err = claimUnserializedSetInstanceSenderCap(ctx, s, acct, app, host, dailyCap, actor, now)
 			return err
 		})
 	})
-	return out, err
+	return out, was, err
 }
 
 // HasInstanceSender reports whether the host has a sender, by one strict

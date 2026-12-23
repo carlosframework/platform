@@ -1,0 +1,22 @@
+{{define "font"}}font-family:system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;{{end -}}
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Heading}}</title></head>
+<body style="margin:0;background:#f4f4f6;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f6;"><tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #e4e4e8;border-radius:6px;">
+<tr><td style="padding:32px 32px 0;">
+<h1 style="{{template "font"}}margin:0;font-size:24px;line-height:31px;font-weight:600;color:#18181b;">{{.Heading}}</h1>
+<p style="{{template "font"}}margin:12px 0 0;font-size:16px;line-height:24px;color:#52525c;">{{.Intro}}</p>
+</td></tr>
+<tr><td style="padding:28px 32px 0;"><table width="100%" cellpadding="0" cellspacing="0">
+<tr><td></td><th scope="col" align="right" style="{{template "font"}}font-size:13px;font-weight:400;color:#52525c;padding:0 0 8px 16px;">{{.Before}}</th><th scope="col" align="right" style="{{template "font"}}font-size:13px;font-weight:400;color:#52525c;padding:0 0 8px 20px;">{{.Now}}</th></tr>
+{{- range .Rows}}
+<tr><th scope="row" align="left" style="{{template "font"}}border-top:1px solid #e4e4e8;padding:12px 0;font-size:16px;line-height:24px;font-weight:400;color:#18181b;">{{.Label}}</th><td align="right" style="{{template "font"}}border-top:1px solid #e4e4e8;padding:12px 0 12px 16px;font-size:16px;line-height:24px;color:#52525c;white-space:nowrap;">{{.Before}}</td><td align="right" style="{{template "font"}}border-top:1px solid #e4e4e8;padding:12px 0 12px 20px;font-size:16px;line-height:24px;font-weight:600;color:#18181b;white-space:nowrap;">{{.Now}}</td></tr>
+{{- end}}
+</table></td></tr>
+{{- if .ButtonURL}}
+<tr><td style="padding:28px 32px 0;"><a href="{{.ButtonURL}}" style="{{template "font"}}display:inline-block;background:#2257df;color:#ffffff;font-size:16px;line-height:24px;font-weight:600;text-decoration:none;padding:10px 18px;border-radius:6px;">{{.Button}}</a></td></tr>
+{{- end}}
+<tr><td style="padding:28px 32px 32px;"><p style="{{template "font"}}margin:0;font-size:13px;line-height:20px;color:#6b6b75;">{{.Foot}}<br>{{.Host}}</p></td></tr>
+</table></td></tr></table>
+</body></html>

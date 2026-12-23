@@ -275,7 +275,7 @@ func TestExportedAddressOpsSerialize(t *testing.T) {
 			return RemoveInstanceSender(ctx, s, tAcct, tApp, "a.shop.example", time.Now())
 		},
 		"cap": func(s release.Store) error {
-			_, err := SetInstanceSenderCap(ctx, s, tAcct, tApp, "a.shop.example", 9, "op", time.Now())
+			_, _, err := SetInstanceSenderCap(ctx, s, tAcct, tApp, "a.shop.example", 9, "op", time.Now())
 			return err
 		},
 		"per-instance": func(s release.Store) error {

@@ -84,3 +84,29 @@ func TestGrantSortsDomains(t *testing.T) {
 		t.Fatalf("domains not sorted: %v", rec.Grant.Domains)
 	}
 }
+
+// ReplaceGrant names the grant its own write replaced.
+func TestReplaceGrantReturnsWhatItReplaced(t *testing.T) {
+	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
+	now := time.Now().UTC()
+	if _, err := Declare(ctx, s, "bag", "shop", "", "hello@x.com", "owner@example.test", now); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{0, 50, 1000} {
+		n := []int{50, 1000, 2000}[i]
+		rec, was, err := ReplaceGrant(ctx, s, "bag", "shop", []string{"x.com"}, n, "operator", "ops@example.test", now)
+		if err != nil || rec.Grant.DailyCap != n {
+			t.Fatalf("%d: %+v, %v", n, rec, err)
+		}
+		if got := cap0(was); got != want {
+			t.Errorf("%d replaced %d, want %d", n, got, want)
+		}
+	}
+}
+
+func cap0(g *GrantBlock) int {
+	if g == nil {
+		return 0
+	}
+	return g.DailyCap
+}

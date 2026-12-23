@@ -481,7 +481,7 @@ Discussion #1645.
 | apps-show | apps | `apps show` |  | Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size). |
 | op-secrets-status | operator | `secrets status` |  | Platform operators only, with the deployment bucket's credentials. Counts config secrets by format; checks recipients only with the keys in the operator's own terminal. |
 | domains-cert | domains | `domains cert import`<br>`domains cert remove` |  | Operator only: a platform operator imports a certificate and key they already hold for an attached hostname, so it is served before its DNS moves, and removes it. |
-| email-pause | email | `email pause`<br>`email resume` |  | Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
+| email-pause | email | `email pause`<br>`email resume`<br>`email cap` |  | Operator only: pause, resume and cap need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS). |
 | push-pause | push | `push pause`<br>`push resume` |  | Operator only: pause and resume need a platform operator. |
 | inference-operator | inference | `inference credit`<br>`inference credit wait`<br>`inference alias set`<br>`inference price set`<br>`inference authority recover` |  | Operator only: a system operator (CARLOS_SYSTEM_OPERATORS) credits accounts, sets aliases and prices, and recovers after a console restore. |
 | op-pages | operator |  | `GET /fleet`<br>`GET /fleet/activity`<br>`GET /fleet/index`<br>`GET /fleet/people`<br>`GET /fleet/people/{address}`<br>`GET /fleet/metrics` | Operator pages with no CLI read. |
@@ -498,6 +498,7 @@ Discussion #1645.
 | op-store-grant | operator | `store grant` |  | A per-app storage override; no ops page. |
 | op-economics | operator | `economics bill`<br>`economics backhaul` | `GET /fleet/economics`<br>`/fleet/economics/bill`<br>`/api/economics/bill`<br>`/api/economics/backhaul`<br>`/fleet/economics/scenarios` | The bill and backhaul inputs; the CLI posts to the /api/economics doors. |
 | op-accounts-plan | operator | `accounts plan` | `GET /fleet/economics/accounts`<br>`/fleet/economics/tier` | The console sets the pool tier only. |
+| op-accounts-find | operator | `accounts find` |  | The accounts of one person, by email address, with the sqid each operator command asks for. |
 | op-accounts-platform | operator | `accounts platform` |  | The operator account pages show grants in slice 3. |
 | op-accounts-migrate | operator | `accounts migrate` |  | A one-off migration of an app's objects. |
 | op-accounts-subdomain | operator | `accounts subdomain set`<br>`accounts subdomain remove`<br>`accounts subdomain show`<br>`accounts subdomain inventory` |  | Platform operators only. The account settings page shows the subdomain, read-only. |

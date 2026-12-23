@@ -1248,6 +1248,9 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/accounts/{account}/store/approve", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreApprove},
 	{Pattern: "GET /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanGet},
 	{Pattern: "POST /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanSet},
+	// An operator finds a person's accounts and apps by their address
+	// (apiperson.go). A person's act: no service credential reaches it.
+	{Pattern: "GET /api/cli/ops/people/{address}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPerson},
 	// The platform grant (apiplatformgrant.go, platform accounts spec §5.1):
 	// a fleet operator, as a person, shows, grants and revokes an account's
 	// platform status. Closed to every service credential, the platform

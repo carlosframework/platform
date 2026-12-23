@@ -231,7 +231,7 @@ func TestOperatorsInstanceCapEqualToThePlansSurvivesAPack(t *testing.T) {
 		t.Fatal(err)
 	}
 	setPlan(t, fx, acct, "personal", nil, planMailNow)
-	if _, err := mail.SetInstanceSenderCap(ctx, fx.rel, release.OpsAccount, "shop", host, 2000, "ops@example.test", planMailNow); err != nil {
+	if _, _, err := mail.SetInstanceSenderCap(ctx, fx.rel, release.OpsAccount, "shop", host, 2000, "ops@example.test", planMailNow); err != nil {
 		t.Fatal(err)
 	}
 	setPlan(t, fx, acct, "personal", map[string]int{"email": 1}, planMailNow)

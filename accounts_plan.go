@@ -39,6 +39,8 @@ type accountPlanReply struct {
 	PublishedRevision int64          `json:"published_revision"`
 	Limits            *plans.Limits  `json:"limits,omitempty"`
 	LimitsError       string         `json:"limits_error,omitempty"`
+	// Notice is who was emailed about a raise.
+	Notice *apiLimitNotice `json:"notice,omitempty"`
 }
 
 type setAccountPlanRequest struct {
@@ -102,6 +104,7 @@ func runAccountsPlanWithSession(ctx context.Context, sess *apiSession, args []st
 	fs.Var(&packs, "pack", cliPlanCopyFlagPack)
 	sponsored := fs.String("sponsored", "", cliPlanCopyFlagSponsored)
 	reason := fs.String("reason", "", cliPlanCopyFlagReason)
+	noNotify := fs.Bool("no-notify", false, cliNoticeCopyFlag)
 	consoleFlag := consoleOption(fs, "console origin to use")
 	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
@@ -147,12 +150,13 @@ func runAccountsPlanWithSession(ctx context.Context, sess *apiSession, args []st
 	if req == nil {
 		res, err = sess.accountPlan(ctx, acct)
 	} else {
-		res, err = sess.setAccountPlan(ctx, acct, *req)
+		res, err = sess.setAccountPlan(ctx, acct, *req, *noNotify)
 	}
 	if err != nil {
 		return err
 	}
 	printAccountPlan(out, res)
+	printLimitNotice(out, res.Notice)
 	return nil
 }
 
@@ -161,8 +165,9 @@ func (s *apiSession) accountPlan(ctx context.Context, account string) (accountPl
 	return decodeAccountPlanReply(status, body, err)
 }
 
-func (s *apiSession) setAccountPlan(ctx context.Context, account string, req setAccountPlanRequest) (accountPlanReply, error) {
-	status, body, err := s.postJSON(ctx, "/api/cli/accounts/"+url.PathEscape(account)+"/plan", req)
+func (s *apiSession) setAccountPlan(ctx context.Context, account string, req setAccountPlanRequest, noNotify bool) (accountPlanReply, error) {
+	s.c.httpc.Timeout = limitChangeTimeout
+	status, body, err := s.postJSON(ctx, "/api/cli/accounts/"+url.PathEscape(account)+"/plan"+notifyQuery(noNotify), req)
 	return decodeAccountPlanReply(status, body, err)
 }
 

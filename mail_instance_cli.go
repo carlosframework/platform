@@ -30,6 +30,8 @@ type apiInstanceSender struct {
 	Pause     *apiEmailPause `json:"pause,omitempty"`
 	DailyCap  int            `json:"daily_cap"`
 	Counts    apiEmailCounts `json:"counts"`
+	// Notice is who was emailed about a raised cap.
+	Notice *apiLimitNotice `json:"notice,omitempty"`
 }
 
 // instanceStateWord is the state, as the status line leads with it.

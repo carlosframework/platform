@@ -1033,6 +1033,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/status/instances":                    claimRead("operator live tenancy view"),
 	"route GET /api/cli/status/layout":                       claimRead("operator layout view"),
 	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
+	"route GET /api/cli/ops/people/{address}":                claimRead("operator lookup of a person's accounts and apps; SQLite only, writes nothing"),
 	"route GET /api/cli/accounts/{account}/plan":             claimRead("operator view of an account's plan and limits"),
 	"route GET /api/cli/accounts/{account}/domains":          claimRead("lists the account's domains from its registrations, purchases and claims; writes nothing"),
 	"route GET /api/cli/accounts/{account}/platform":         claimRead("operator view of an account's platform grant and customer count; names no app"),

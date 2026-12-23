@@ -162,6 +162,7 @@ route GET /api/cli/fleets/{account}
 route GET /api/cli/fleets/{account}/{fleet}
 route GET /api/cli/link
 route GET /api/cli/links/{account}
+route GET /api/cli/ops/people/{address}
 route GET /api/cli/platform/{account}/customers
 route GET /api/cli/platform/{account}/customers/{customer}
 route GET /api/cli/services/{account}

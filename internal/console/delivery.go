@@ -43,6 +43,13 @@ func domainOf(addr string) string {
 // keymailShare bounds Keymail's part of ctx so the mailer keeps the rest.
 // On error the channel is "".
 func (s *Server) deliver(ctx context.Context, to, subject, body string, keymailShare time.Duration) (deliveryChannel, error) {
+	return s.deliverHTML(ctx, to, subject, body, "", keymailShare)
+}
+
+// deliverHTML is deliver for a message that also has an HTML version ("" for
+// none). Only email carries it: Keymail federation takes plain text, so
+// body always says everything.
+func (s *Server) deliverHTML(ctx context.Context, to, subject, body, html string, keymailShare time.Duration) (deliveryChannel, error) {
 	// lookupErr is an unreachable Keymail lookup that fell through to the
 	// mailer: with no mailer it is the answer, so an outage never reads as
 	// errNoEmailSender, which callers may take as permanent.
@@ -82,7 +89,11 @@ func (s *Server) deliver(ctx context.Context, to, subject, body string, keymailS
 		}
 		return "", errNoEmailSender
 	}
-	if err := s.consoleMail.Send(ctx, to, subject, body); err != nil {
+	send := func() error { return s.consoleMail.Send(ctx, to, subject, body) }
+	if m, ok := s.consoleMail.(htmlConsoleMailer); ok && html != "" {
+		send = func() error { return m.SendHTML(ctx, to, subject, body, html) }
+	}
+	if err := send(); err != nil {
 		log.Printf("console: delivery to %s by email: %v", to, err)
 		return "", err
 	}

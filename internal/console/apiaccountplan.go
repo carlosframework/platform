@@ -31,6 +31,8 @@ type accountPlanReply struct {
 	PublishedRevision int64          `json:"published_revision"`
 	Limits            *plans.Limits  `json:"limits,omitempty"`
 	LimitsError       string         `json:"limits_error,omitempty"`
+	// Notice is who was emailed about a raise; absent when nobody was to be.
+	Notice *limitNoticeResult `json:"notice,omitempty"`
 }
 
 type setAccountPlanRequest struct {
@@ -123,7 +125,8 @@ func (s *Server) handleAPIAccountPlanSet(w http.ResponseWriter, r *http.Request)
 	if req.Sponsored != nil {
 		source = PlanSourceSponsored
 	}
-	if err := s.applyAccountPlan(r.Context(), acct, req.Plan, req.Packs, source, req.Sponsored, reason, addr, time.Now()); err != nil {
+	was, is, err := s.changeAccountPlan(r.Context(), acct, req.Plan, req.Packs, source, req.Sponsored, reason, addr, time.Now())
+	if err != nil {
 		if errors.Is(err, ErrAccountGone) {
 			http.NotFound(w, r)
 			return
@@ -133,6 +136,10 @@ func (s *Server) handleAPIAccountPlanSet(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	reply, err := s.accountPlanReplyFor(acct)
+	// The plan is saved: its owners hear even when it cannot be read back.
+	if noticeWanted(r) {
+		reply.Notice = s.noticePlanRaise(r.Context(), acct, was, is)
+	}
 	if err != nil {
 		log.Printf("console: api account plan %s: %v", acct.Sqid, err)
 		jsonError(w, http.StatusInternalServerError, planCopySaveFailed)

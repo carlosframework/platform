@@ -403,6 +403,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/status/layout":              claimAPIRead(nil, "/api/cli/status/layout", `"boxes"`),
 	"route GET /api/cli/store/approvals":            claimAPIRead(claimWorldApply, "/api/cli/store/approvals", `"applications"`, claimFxOwner),
 	"route GET /api/cli/accounts/{account}/domains": claimAPIRead(claimWorldAlias, "/api/cli/accounts/bab/domains", `"domain":"example.com"`, `"host":"tickets.example.com"`),
+	"route GET /api/cli/ops/people/{address}":       claimAPIRead(nil, "/api/cli/ops/people/paul@keymail.dev", `"address":"paul@keymail.dev"`, `"account":"bab"`),
 	"route GET /api/cli/accounts/{account}/plan": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		"/api/cli/accounts/bab/plan", `"plan":"free"`),
 	"route GET /api/cli/accounts/{account}/platform": claimAPIRead(claimPlatformGranted,
