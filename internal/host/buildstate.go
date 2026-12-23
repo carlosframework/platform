@@ -50,6 +50,9 @@ type buildStates struct {
 	now     func() time.Time
 	// budget bounds one refreshAll; 0 means refreshBudget.
 	budget time.Duration
+	// atOnce is how many hosts one refreshAll reads at a time; 0 means
+	// refreshAtOnce.
+	atOnce int
 	// beforePut, when set (tests only), runs in update between its read and
 	// its conditional Put.
 	beforePut func(ctx context.Context, store release.Store, key string)
@@ -58,8 +61,8 @@ type buildStates struct {
 	platform string
 
 	mu    sync.Mutex
-	hosts map[string]*sync.Mutex // per-host: a read or update and its column write are one step
-	// resume is the first host the last refreshAll did not reach; the next
+	hosts map[string]hostMutex // per-host: a read or update and its column write are one step
+	// resume is the first host the last refreshAll did not get to; the next
 	// one starts there (ruling R-REFRESH-ROTATE). Guarded by mu.
 	resume string
 	// written is each object write last put, by bucket and key, for the
@@ -169,15 +172,36 @@ func (b *buildStates) locateIn(ctx context.Context, host string) (string, releas
 	return bucket, s, prefix, nil
 }
 
-func (b *buildStates) hostLock(host string) *sync.Mutex {
+// hostMutex is a mutex whose wait can end with a context.
+type hostMutex chan struct{}
+
+func (m hostMutex) Lock()   { m <- struct{}{} }
+func (m hostMutex) Unlock() { <-m }
+
+// lockWithin is Lock, or false once ctx is done, whichever comes first.
+// Both at once is false.
+func (m hostMutex) lockWithin(ctx context.Context) bool {
+	select {
+	case m <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	if ctx.Err() != nil {
+		m.Unlock()
+		return false
+	}
+	return true
+}
+
+func (b *buildStates) hostLock(host string) hostMutex {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.hosts == nil {
-		b.hosts = map[string]*sync.Mutex{}
+		b.hosts = map[string]hostMutex{}
 	}
 	m := b.hosts[host]
 	if m == nil {
-		m = &sync.Mutex{}
+		m = make(hostMutex, 1)
 		b.hosts[host] = m
 	}
 	return m
@@ -325,14 +349,22 @@ func (b *buildStates) readStaged(ctx context.Context, host string) (*release.Bui
 	return st, replica, true, nil
 }
 
+// errNotBegun is refresh's error when its context ended before it had the
+// host's lock.
+var errNotBegun = errors.New("the refresh ended before this host's read began")
+
 // refresh stores what read found. A failed read keeps the last known state
 // for root (a known copy is not wiped by a blip; an unread one stays
 // unknown) and records the failure in ReadErr, so the box's report says this
 // host's build state is incomplete and the housekeeper prunes nothing for its
-// app (Astra I1 #6). A good read clears ReadErr.
+// app (Astra I1 #6). A good read clears ReadErr. When ctx ends before it has
+// the host's lock it writes nothing and returns errNotBegun: a read that
+// never began is not a failed one.
 func (b *buildStates) refresh(ctx context.Context, host string) error {
 	m := b.hostLock(host)
-	m.Lock()
+	if !m.lockWithin(ctx) {
+		return errNotBegun
+	}
 	defer m.Unlock()
 	st, replica, err := b.read(ctx, host)
 	if err != nil {
@@ -379,13 +411,22 @@ func keepsBuildState(rt registry.Route, claims bool) bool {
 // host whose read the deadline cuts records the failure like any other.
 const refreshBudget = 20 * time.Second
 
+// refreshAtOnce is how many hosts one refreshAll reads at a time. A host is
+// a few store calls, one after another. Read in turn, a shared box's hosts
+// took 14 s of a full pass (#1866). Kept under the ten idle connections the
+// store's client keeps, so the calls reuse connections.
+const refreshAtOnce = 8
+
 // refreshAll runs after every reconcile, for every row keepsBuildState
-// names, within the budget. Each host is located on its own: a location a
-// caller's context carries names one wake's lease, so it is masked here. It
-// returns how many hosts it did not reach.
+// names, refreshAtOnce of them at a time, within the budget; it returns once
+// every read it started has finished. Each host is located on its own: a
+// location a caller's context carries names one wake's lease, so it is
+// masked here. It returns how many hosts it did not reach. A host is reached
+// once its read begins, whether or not the budget then cuts it; one still
+// waiting for its lock when the budget ends is not, and keeps its last copy.
 //
-// The hosts are taken in host order starting at the first one the last
-// call did not reach, wrapping round (ruling R-REFRESH-ROTATE): a box whose
+// The hosts are handed out in host order from the first one the last
+// call did not get to, wrapping round (ruling R-REFRESH-ROTATE): a box whose
 // budget runs out every pass reaches every host in turn, rather than
 // leaving the same tail unread (and its app unprunable) forever.
 func (b *buildStates) refreshAll(ctx context.Context) int { return b.refreshKept(ctx, nil) }
@@ -423,22 +464,57 @@ func (b *buildStates) refreshKept(ctx context.Context, keep func(registry.Route)
 		start = 0
 	}
 	hosts = append(hosts[start:len(hosts):len(hosts)], hosts[:start]...)
-	for i, host := range hosts {
-		if ctx.Err() != nil {
-			if keep == nil {
-				b.mu.Lock()
-				b.resume = host
-				b.mu.Unlock()
-			}
-			skipped := len(hosts) - i
-			log.Printf("agent: build state refresh: the %s budget ran out; %d of %d hosts not reached keep their last copy", budget, skipped, len(hosts))
-			return skipped
-		}
-		if err := b.refresh(ctx, host); err != nil {
-			log.Printf("agent: build state of %s: %v", host, err)
-		}
+	atOnce := b.atOnce
+	if atOnce <= 0 {
+		atOnce = refreshAtOnce
 	}
-	return 0
+	// Hosts are handed out in order, so those never handed out are the tail
+	// from next, and the next refresh starts there: that alone is what brings
+	// every host its turn. missed is the ones handed out and never begun,
+	// which are counted and wait for their next turn like a read the budget
+	// cut: starting at one instead would let a lock held pass after pass
+	// keep the tail waiting.
+	var (
+		mu     sync.Mutex
+		wg     sync.WaitGroup
+		next   int
+		missed int
+	)
+	take := func() (int, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if next >= len(hosts) || ctx.Err() != nil {
+			return 0, false
+		}
+		next++
+		return next - 1, true
+	}
+	for range min(atOnce, len(hosts)) {
+		wg.Go(func() {
+			for i, ok := take(); ok; i, ok = take() {
+				err := b.refresh(ctx, hosts[i])
+				if errors.Is(err, errNotBegun) {
+					mu.Lock()
+					missed++
+					mu.Unlock()
+				} else if err != nil {
+					log.Printf("agent: build state of %s: %v", hosts[i], err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	skipped := len(hosts) - next + missed
+	if skipped == 0 {
+		return 0
+	}
+	if keep == nil && next < len(hosts) {
+		b.mu.Lock()
+		b.resume = hosts[next]
+		b.mu.Unlock()
+	}
+	log.Printf("agent: build state refresh: the %s budget ran out; %d of %d hosts not reached keep their last copy", budget, skipped, len(hosts))
+	return skipped
 }
 
 // updateTries bounds update's compare-and-swap loop.
@@ -843,8 +919,10 @@ func (b *buildStates) wakeTarget(ctx context.Context, host string) activator.Hel
 		if err != nil {
 			// Refused, never decided from the last copy (Astra round 1
 			// finding 1): the durable state may name another build by now.
-			// refresh recorded the failure in the copy, which DecideHeldWake
-			// refuses too, unless the registry write itself failed.
+			// A failed read is recorded in the copy too, which DecideHeldWake
+			// refuses; one that never began (errNotBegun) or whose registry
+			// write failed leaves the copy as it was, so this refusal is
+			// the only one.
 			log.Printf("agent: %s not woken: its build state could not be read before the wake: %v", host, err)
 			return activator.HeldWake{Held: true, Unread: true}
 		}

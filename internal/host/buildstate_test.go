@@ -7,12 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -1154,6 +1159,7 @@ func TestRefreshAllRotatesPastWhereTheLastOneStopped(t *testing.T) {
 	eater := &budgetEater{Store: s}
 	b.storeFor = storesOf(map[string]release.Store{"hib": eater})
 	b.budget = time.Minute
+	b.atOnce = 1
 	for i := 0; i < 4; i++ {
 		ctx, spend := context.WithCancel(context.Background())
 		eater.mu.Lock()
@@ -1170,5 +1176,245 @@ func TestRefreshAllRotatesPastWhereTheLastOneStopped(t *testing.T) {
 	defer eater.mu.Unlock()
 	if strings.Join(eater.hosts, " ") != strings.Join(want, " ") {
 		t.Fatalf("passes read %v, want %v: each pass starts where the last stopped", eater.hosts, want)
+	}
+}
+
+// refreshHosts adds hosts named letter by letter from "b", beside the
+// fixture's a.example.com, and returns all of them in order.
+func refreshHosts(t *testing.T, reg *registry.Registry, n int) []string {
+	t.Helper()
+	hosts := []string{"a.example.com"}
+	for i := 1; i < n; i++ {
+		h := string(rune('a'+i)) + ".example.com"
+		if err := reg.Upsert(registry.Route{Host: h, Kind: "instance", App: "km", Hibernate: true, Socket: "/run/carlos/" + h + ".sock"}); err != nil {
+			t.Fatal(err)
+		}
+		hosts = append(hosts, h)
+	}
+	return hosts
+}
+
+// readGate calls enter with the host of every build-state read, which holds
+// the read until enter returns.
+type readGate struct {
+	release.Store
+	enter func(ctx context.Context, host string)
+}
+
+func (g *readGate) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if host, ok := strings.CutSuffix(strings.TrimPrefix(key, "inst/"), "/build-state.json"); ok {
+		g.enter(ctx, host)
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+	}
+	return g.Store.Get(ctx, key)
+}
+
+// #1866: hosts are read several at a time, so one slow host holds up its own
+// read and nobody else's. The first host's read ends only once every other
+// host has been read, which never happens when hosts are read in turn. The
+// refresh still returns only after that last read, with every copy written.
+func TestRefreshAllReadsPastASlowHost(t *testing.T) {
+	t.Parallel()
+	b, s, reg := testBuildStates(t)
+	hosts := refreshHosts(t, reg, 12)
+	b.budget = time.Minute
+	others := make(chan struct{}, len(hosts))
+	b.storeFor = storesOf(map[string]release.Store{"hib": &readGate{Store: s, enter: func(ctx context.Context, host string) {
+		if host != hosts[0] {
+			others <- struct{}{}
+			return
+		}
+		for range hosts[1:] {
+			select {
+			case <-others:
+			case <-time.After(20 * time.Second):
+				t.Error("the other hosts were not read while the first one's read was held")
+				return
+			}
+		}
+	}}})
+	if skipped := b.refreshAll(context.Background()); skipped != 0 {
+		t.Fatalf("skipped %d, want 0", skipped)
+	}
+	for _, h := range hosts {
+		rt, err := reg.Get(h)
+		if err != nil || rt == nil {
+			t.Fatalf("%s: %v", h, err)
+		}
+		if c, _ := release.ParseBuildStateCopy(rt.BuildState); !c.Known || c.ReadErr != "" {
+			t.Errorf("%s has no good copy when the refresh returned: %+v", h, c)
+		}
+	}
+}
+
+// Exactly atOnce hosts are being read until fewer than that are left.
+func TestRefreshAllKeepsToItsReadsAtOnce(t *testing.T) {
+	t.Parallel()
+	b, s, reg := testBuildStates(t)
+	hosts := refreshHosts(t, reg, 8)
+	synctest.Test(t, func(t *testing.T) {
+		b.budget, b.atOnce = time.Minute, 3
+		var reading atomic.Int32
+		finish := make(chan struct{})
+		b.storeFor = storesOf(map[string]release.Store{"hib": &readGate{Store: s, enter: func(context.Context, string) {
+			reading.Add(1)
+			<-finish
+			reading.Add(-1)
+		}}})
+		skipped := make(chan int, 1)
+		go func() { skipped <- b.refreshAll(context.Background()) }()
+		for left := len(hosts); left > 0; left-- {
+			synctest.Wait()
+			if got, want := int(reading.Load()), min(3, left); got != want {
+				t.Errorf("%d hosts being read with %d left, want %d", got, left, want)
+			}
+			finish <- struct{}{}
+		}
+		if n := <-skipped; n != 0 {
+			t.Errorf("skipped %d, want 0", n)
+		}
+	})
+}
+
+// A host still waiting for its lock when the budget ends was not reached: it
+// keeps its last copy, with no failure recorded, and the next refresh reads
+// it. The hosts behind it are read meanwhile.
+func TestRefreshAllLeavesAHostItNeverGotTheLockOf(t *testing.T) {
+	t.Parallel()
+	b, s, reg := testBuildStates(t)
+	refreshHosts(t, reg, 5)
+	ctx := context.Background()
+	if err := put(t, b, ctx, "c.example.com", release.BuildState{LastExecuted: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	column := func() string {
+		rt, err := reg.Get("c.example.com")
+		if err != nil || rt == nil {
+			t.Fatalf("c.example.com: %v", err)
+		}
+		return rt.BuildState
+	}
+	before := column()
+	synctest.Test(t, func(t *testing.T) {
+		b.hosts = nil // the locks, made again inside the bubble
+		b.budget, b.atOnce = time.Minute, 2
+		var mu sync.Mutex
+		var read []string
+		b.storeFor = storesOf(map[string]release.Store{"hib": &readGate{Store: s, enter: func(_ context.Context, host string) {
+			mu.Lock()
+			defer mu.Unlock()
+			read = append(read, strings.TrimSuffix(host, ".example.com"))
+		}}})
+		wake := b.hostLock("c.example.com")
+		wake.Lock()
+		if n := b.refreshAll(ctx); n != 1 {
+			t.Errorf("skipped %d, want 1", n)
+		}
+		if got := strings.Join(slices.Sorted(slices.Values(read)), " "); got != "a b d e" {
+			t.Errorf("read %q, want every host but the held one", got)
+		}
+		if after := column(); after != before {
+			t.Errorf("the held host's copy changed: %s -> %s", before, after)
+		}
+		wake.Unlock()
+		read = nil
+		if n := b.refreshAll(ctx); n != 0 {
+			t.Errorf("skipped %d once the lock was free, want 0", n)
+		}
+		if got := strings.Join(slices.Sorted(slices.Values(read)), " "); got != "a b c d e" {
+			t.Errorf("read %q once the lock was free, want every host", got)
+		}
+	})
+}
+
+// Rotation (ruling R-REFRESH-ROTATE) with several readers: the budget ends
+// once two hosts are being read, and the next refresh starts at the third.
+func TestRefreshAllRotatesPastEveryHostItStarted(t *testing.T) {
+	t.Parallel()
+	b, s, reg := testBuildStates(t)
+	refreshHosts(t, reg, 5)
+	b.budget, b.atOnce = time.Minute, 2
+	for i, want := range []string{"a b", "c d", "a e", "b c"} {
+		ctx, spend := context.WithCancel(context.Background())
+		var mu sync.Mutex
+		var read []string
+		b.storeFor = storesOf(map[string]release.Store{"hib": &readGate{Store: s, enter: func(ctx context.Context, host string) {
+			mu.Lock()
+			read = append(read, strings.TrimSuffix(host, ".example.com"))
+			if len(read) == 2 {
+				spend()
+			}
+			mu.Unlock()
+			<-ctx.Done()
+		}}})
+		skipped := b.refreshAll(ctx)
+		spend()
+		sort.Strings(read)
+		if got := strings.Join(read, " "); got != want || skipped != 3 {
+			t.Fatalf("refresh %d read %q and skipped %d, want %q and 3", i, got, skipped, want)
+		}
+	}
+}
+
+// The rotation's promise, for any mix of hosts whose lock is held for the
+// whole budget and hosts whose read eats it: a host that is neither held nor
+// out of turn is read at least once in every hosts/atOnce refreshes, rounded
+// up. Astra's round 2 case is among them: "a" held each time and "b" eating
+// the budget must not keep "c" waiting.
+func TestRefreshAllReachesEveryHostWhateverHoldsItUp(t *testing.T) {
+	t.Parallel()
+	b, s, reg := testBuildStates(t)
+	hosts := refreshHosts(t, reg, 7)
+	check := func(t *testing.T, name string, atOnce, rounds int, held, eats func(host string) bool) {
+		synctest.Test(t, func(t *testing.T) {
+			b.hosts, b.resume = nil, "" // the locks, made again inside the bubble
+			b.budget, b.atOnce = time.Minute, atOnce
+			var mu sync.Mutex
+			last := map[string]int{}
+			pass := 0
+			b.storeFor = storesOf(map[string]release.Store{"hib": &readGate{Store: s, enter: func(ctx context.Context, host string) {
+				mu.Lock()
+				last[host] = pass
+				eat := eats(host)
+				mu.Unlock()
+				if eat {
+					<-ctx.Done()
+				}
+			}}})
+			within := (len(hosts) + atOnce - 1) / atOnce
+			for pass = 1; pass <= rounds; pass++ {
+				var locked []hostMutex
+				for _, h := range hosts {
+					if held(h) {
+						m := b.hostLock(h)
+						m.Lock()
+						locked = append(locked, m)
+						last[h] = pass // not the rotation's to reach this time
+					}
+				}
+				b.refreshAll(context.Background())
+				for _, m := range locked {
+					m.Unlock()
+				}
+				for _, h := range hosts {
+					if pass-last[h] >= within {
+						t.Errorf("%s: after refresh %d, %s was last read in %d, want one in every %d", name, pass, h, last[h], within)
+						return
+					}
+				}
+			}
+		})
+	}
+	is := func(names ...string) func(string) bool {
+		return func(h string) bool { return slices.Contains(names, strings.TrimSuffix(h, ".example.com")) }
+	}
+	check(t, "a held, every other read eats the budget", 2, 8, is("a"), is("b", "c", "d", "e", "f", "g"))
+	for seed := range uint64(40) {
+		rng := rand.New(rand.NewPCG(seed, 1866))
+		h, e := rng.Float64()/2, rng.Float64()
+		check(t, fmt.Sprintf("seed %d", seed), 1+rng.IntN(4), 8,
+			func(string) bool { return rng.Float64() < h }, func(string) bool { return rng.Float64() < e })
 	}
 }
