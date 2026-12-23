@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -125,6 +126,96 @@ func TestEnforceIgnoresRatesBelowTheSendFloor(t *testing.T) {
 	}
 	if paused {
 		t.Fatal("paused on a 2-message day — the send floor is not being applied")
+	}
+}
+
+// A rate pause needs a real number of bounces or complaints as well as the
+// rate. The figures are written out, not read from the constants, so moving
+// a constant fails here.
+func TestEnforceRateBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		counts MailCounts
+		want   string // the pause's reason, or "" for none
+	}{
+		{"19 bounces in 50", MailCounts{Sends: 50, Bounces: 19}, ""},
+		{"20 bounces in 50", MailCounts{Sends: 50, Bounces: 20}, "bounce rate"},
+		{"20 bounces in 49", MailCounts{Sends: 49, Bounces: 20}, ""},
+		{"20 bounces in 399", MailCounts{Sends: 399, Bounces: 20}, "bounce rate"},
+		{"20 bounces in 400", MailCounts{Sends: 400, Bounces: 20}, ""},
+		{"2 complaints in 50", MailCounts{Sends: 50, Complaints: 2}, ""},
+		{"3 complaints in 50", MailCounts{Sends: 50, Complaints: 3}, "complaint rate"},
+		{"3 complaints in 49", MailCounts{Sends: 49, Complaints: 3}, ""},
+		{"3 complaints in 2999", MailCounts{Sends: 2999, Complaints: 3}, "complaint rate"},
+		{"3 complaints in 3000", MailCounts{Sends: 3000, Complaints: 3}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, now := mailFixture(t)
+			mail.ApplyGrant(context.Background(), fx.rel, release.OpsAccount, "harbourmail",
+				[]string{"x.com"}, 100000, "operator", "owner@example.test", now)
+			seedCounts(t, fx, now.UTC().Format("2006-01-02"), tc.counts)
+			paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if paused != (tc.want != "") || !strings.HasPrefix(reason, tc.want) {
+				t.Fatalf("paused = %v (%s), want %q", paused, reason, tc.want)
+			}
+		})
+	}
+}
+
+// Out-of-office replies and other transient bounces are logged, never
+// counted; a bounce that means a dead address, or whose type SES left out,
+// counts. Both ways an event is charged are covered: by the caller SES
+// names, and by the sending domain when it names nobody. An uncounted
+// bounce still runs the limits: here, the cap the sender is already at.
+func TestTransientBouncesAreLoggedNotCounted(t *testing.T) {
+	for _, tc := range []struct {
+		typ, sub string
+		want     int
+	}{
+		{"Transient", "AutoReply", 0},
+		{"Transient", "MailboxFull", 0},
+		{"Permanent", "OnAccountSuppressionList", 0},
+		{"Permanent", "NoEmail", 1},
+		{"Undetermined", "Undetermined", 1},
+		{"", "", 1},
+	} {
+		for _, caller := range []string{mail.UserName(release.OpsAccount, "harbourmail"), ""} {
+			t.Run(fmt.Sprintf("%s/%s caller=%q", tc.typ, tc.sub, caller), func(t *testing.T) {
+				fx, now := mailFixture(t)
+				ctx := context.Background()
+				_, etag, err := mail.GetDomain(ctx, fx.rel, release.OpsAccount, "x.com")
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := &mail.DomainRecord{Domain: "x.com", Apps: []string{"harbourmail"},
+					Regions: map[string]*mail.RegionState{"eu-west-1": {Status: mail.StatusVerified}}}
+				if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, d, etag); err != nil {
+					t.Fatal(err)
+				}
+				seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50}) // the fixture's cap
+				fx.srv.recordAndEnforceMail(ctx, mail.Event{Type: mail.EventBounce, Domain: "x.com", Caller: caller,
+					MessageID: "m1", At: now, SentAt: now, Outcomes: []mail.Outcome{{Recipient: "ann@example.com"}},
+					Detail: mail.EventDetail{BounceType: tc.typ, BounceSubType: tc.sub}}, "sns-1")
+				c, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, now.UTC().Format("2006-01-02"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.Bounces != tc.want {
+					t.Errorf("bounces = %d, want %d", c.Bounces, tc.want)
+				}
+				evs, err := fx.st.MailEvents(ctx, release.OpsAccount, "harbourmail", MailEventQuery{MessageID: "m1"}, now)
+				if err != nil || len(evs) != 1 || evs[0].Recipient != "ann@example.com" {
+					t.Errorf("logged = %+v, %v; want the one bounce", evs, err)
+				}
+				rec, _, err := mail.Get(ctx, fx.rel, release.OpsAccount, "harbourmail")
+				if err != nil || rec.Provisioned.Active {
+					t.Errorf("still active at its cap (%v): the limits did not run", err)
+				}
+			})
+		}
 	}
 }
 

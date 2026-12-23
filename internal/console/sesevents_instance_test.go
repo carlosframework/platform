@@ -51,13 +51,13 @@ func TestEventsChargeOnlyTheTaggedInstance(t *testing.T) {
 			Caller: "carlos-mailer-eu-west-1", Tags: tags}
 		fx.srv.recordAndEnforceMail(ctx, ev, fmt.Sprintf("sns-send-%d", i))
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < MinBouncesForRate; i++ {
 		ev := bounceTo(fmt.Sprintf("r%d@example.com", i), fmt.Sprintf("m-bounce-%d", i), now)
 		ev.Caller = "carlos-mailer-eu-west-1"
 		ev.Tags = tags
 		fx.srv.recordAndEnforceMail(ctx, ev, fmt.Sprintf("sns-bounce-%d", i))
 	}
-	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "shop", "a.shop.example", day); c.Sends != MinSendsForRates || c.Bounces != 3 {
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "shop", "a.shop.example", day); c.Sends != MinSendsForRates || c.Bounces != MinBouncesForRate {
 		t.Fatalf("A counts %+v", c)
 	}
 	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "shop", "b.shop.example", day); c.Sends != 0 || c.Bounces != 0 {

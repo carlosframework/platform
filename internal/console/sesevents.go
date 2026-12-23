@@ -617,7 +617,7 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 					s.mailCallerGaps.flush(ctx, s.store.RecordMailCallerSend)
 				}
 			}
-			if err := s.store.RecordMailEvent(ctx, callerAcct, callerApp, callerSender, day, ev.Type); err != nil {
+			if err := s.store.countMailEvent(ctx, callerAcct, callerApp, callerSender, day, ev); err != nil {
 				log.Printf("console: ses events: recording %s for %s/%s/%s -> %v", ev.Type, callerAcct, callerApp, callerSender, err)
 				return
 			}
@@ -666,7 +666,7 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 				if logHere {
 					s.recordMailMessage(ctx, a.Sqid, app, key, ev, false, now)
 				}
-				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, mail.SenderAppID, day, ev.Type); err != nil {
+				if err := s.store.countMailEvent(ctx, a.Sqid, app, mail.SenderAppID, day, ev); err != nil {
 					log.Printf("console: ses events: recording %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
 					continue
 				}

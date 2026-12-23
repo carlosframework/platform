@@ -22,7 +22,9 @@ import (
 
 // MailCounts is one app's activity for one UTC day.
 type MailCounts struct {
-	Sends      int
+	Sends int
+	// Bounces leaves out those that say nothing about the address list
+	// (uncountedBounce).
 	Bounces    int
 	Complaints int
 	Rejects    int
@@ -58,7 +60,25 @@ const (
 	// MinSendsForRates stops a single bounce on a two-message day reading
 	// as a 50% bounce rate and pausing a healthy tenant.
 	MinSendsForRates = 50
+	// MinBouncesForRate is how many bounces a day it takes before the rate
+	// can pause a sender. A rate pause stays until an operator lifts it, so
+	// a handful of bad addresses in a small send must not cause one.
+	MinBouncesForRate = 20
+	// MinComplaintsForRate is the same floor for complaints. One complaint
+	// is over ComplaintThreshold for any sender under 1,000 emails a day.
+	MinComplaintsForRate = 3
 )
+
+// uncountedBounce says a bounce is no sign of a bad address list, so it is
+// logged but never counted: anything SES calls transient (an out-of-office
+// reply, a full mailbox), and an address SES did not try because it is on
+// our own suppression list. SES leaves both out of the bounce rate it
+// reviews us on. A bounce with no type, or one SES could not determine,
+// still counts.
+func uncountedBounce(ev mail.Event) bool {
+	return ev.Type == mail.EventBounce &&
+		(ev.Detail.BounceType == "Transient" || ev.Detail.BounceSubType == "OnAccountSuppressionList")
+}
 
 // TierCap is the daily send cap for a tier.
 //
@@ -126,6 +146,14 @@ ON CONFLICT(account, app, sender, day) DO UPDATE SET %s = %s + 1`, col, col, col
 		_, err := v.db.ExecContext(ctx, q, acct, app, sender, day)
 		return err
 	})
+}
+
+// countMailEvent is RecordMailEvent less the bounces that are not counted.
+func (s *Store) countMailEvent(ctx context.Context, acct, app, sender, day string, ev mail.Event) error {
+	if uncountedBounce(ev) {
+		return nil
+	}
+	return s.RecordMailEvent(ctx, acct, app, sender, day, ev.Type)
 }
 
 // mailHour is t's UTC hour as mail_hour_sends keys it.
@@ -396,11 +424,11 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 		kind = mail.PauseKindCap
 	// The send floor is what stops one bounce on a two-message morning
 	// reading as a 50% bounce rate and pausing a healthy tenant.
-	case c.Sends >= MinSendsForRates && c.BounceRate() > BounceThreshold:
+	case c.Sends >= MinSendsForRates && c.Bounces >= MinBouncesForRate && c.BounceRate() > BounceThreshold:
 		reason = fmt.Sprintf("bounce rate %.1f%% over %.0f%% (%d of %d)",
 			c.BounceRate()*100, BounceThreshold*100, c.Bounces, c.Sends)
 		kind = mail.PauseKindRate
-	case c.Sends >= MinSendsForRates && c.ComplaintRate() > ComplaintThreshold:
+	case c.Sends >= MinSendsForRates && c.Complaints >= MinComplaintsForRate && c.ComplaintRate() > ComplaintThreshold:
 		reason = fmt.Sprintf("complaint rate %.2f%% over %.1f%% (%d of %d)",
 			c.ComplaintRate()*100, ComplaintThreshold*100, c.Complaints, c.Sends)
 		kind = mail.PauseKindRate
