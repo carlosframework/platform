@@ -3,6 +3,63 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.68.0",
+      "date": "2026-12-23",
+      "sha": "a7547357ca1c09e4e46c6d533f2c7724b50ed11d",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.68.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Apps can use the TLS certificate for their own hostname.** Some apps handle encrypted connections themselves, such as a mail server on ports 993 and 465. They can now read the certificate CARLOS already keeps for their hostname. Add `\"tls_cert\": true` to the app's capabilities and ask your operator to allow it. The app gets the path to the file in `CARLOS_TLS_FILE`. Renewals replace the file without restarting the app, so read it again to pick up the new one.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **Allow an app its certificate with `carlos route --host mail.example.com --grant tls-cert`.** The app can then read the private key for that hostname, so allow it only for apps you trust with it. The route has to use `--backing unit`. The hostname needs its own certificate: one covered only by a wildcard gets nothing.\n- **Update the console and every box before a release asks for `tls_cert`.** Older versions refuse it. Before you roll a box back to an older version, take the permission away with `--revoke tls-cert`, because the older version can't remove the key."
+      },
+      "changes": [
+        {
+          "sha": "a7547357ca1c09e4e46c6d533f2c7724b50ed11d",
+          "date": "2026-12-22",
+          "subject": "docs: add v0.66.2 and v0.67.0 to the platform changelog",
+          "branch": "changelog-v0.67.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.67.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "b0333674e070dda3fabdde18b3c0ae90cff91455",
+          "date": "2026-12-22",
+          "subject": "Let an app read the TLS certificate of its own hostname (#2082)",
+          "branch": "app-tls-cert",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/app-tls-cert",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2082,
+              "title": "Granted raw ports need a TLS certificate for the app's own host",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.67.0",
       "date": "2026-12-22",
       "sha": "4885615f384d0d484648241683a74fc183f12fb3",
