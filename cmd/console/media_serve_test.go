@@ -9,13 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -180,14 +180,44 @@ func (w mediaWitness) env(dir, addr string, extra ...string) []string {
 	}, extra...)
 }
 
-func freeLoopbackAddr(t *testing.T) string {
+// holdLoopbackAddr picks a free loopback address and keeps it for the test's
+// life, for a serve the test starts to listen on or as an address where
+// nothing listens. Choosing a port and letting it go left a gap in which
+// anything else on the machine could take it before serve did (discussion
+// 2030).
+//
+// The socket is bound with SO_REUSEADDR and never listens. While it is open
+// Linux gives the port to no automatic bind and no outgoing connection, but
+// lets another SO_REUSEADDR socket, as Go's listeners are, bind it by number.
+// Elsewhere that second bind is refused, so there the port is let go at once.
+func holdLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	syscall.ForkLock.RLock()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err == nil {
+		syscall.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	return ln.Addr().String()
+	release := func() { _ = syscall.Close(fd) }
+	if runtime.GOOS == "linux" {
+		t.Cleanup(release)
+	} else {
+		defer release()
+	}
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	sa, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", sa.(*syscall.SockaddrInet4).Port)
 }
 
 // mintMediaToken makes the operator's CLI token in the database the console
@@ -248,7 +278,7 @@ func (c *runningConsole) output() string {
 func (w mediaWitness) boot(t *testing.T, extra ...string) *runningConsole {
 	t.Helper()
 	dir := t.TempDir()
-	addr := freeLoopbackAddr(t)
+	addr := holdLoopbackAddr(t)
 	c := &runningConsole{addr: addr, token: mintMediaToken(t, filepath.Join(dir, "console.db")), lines: make(chan struct{}, 1)}
 	if w.seed != nil {
 		w.seed(t, filepath.Join(dir, "console.db"))
@@ -422,7 +452,7 @@ func (w mediaWitness) refusal(t *testing.T, extra ...string) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, w.bin, "serve")
 	cmd.Dir = dir
-	cmd.Env = w.env(dir, freeLoopbackAddr(t), extra...)
+	cmd.Env = w.env(dir, holdLoopbackAddr(t), extra...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("serve did not stop:\n%s", out)
@@ -571,7 +601,7 @@ func TestServeMediaWiring(t *testing.T) {
 		w := mediaWitness{bin: bin, stub: newMediaCloudStub(t)}
 		// Nothing listens here, and the SDK's error quotes the request URL.
 		c := w.boot(t, "CARLOS_STORE_CONVERSION=1", "CARLOS_MEDIA_ENGINE="+testMediaEngine(t, nil),
-			"AWS_ENDPOINT_URL_STS=http://"+freeLoopbackAddr(t)+"/"+mediaCloudSecret)
+			"AWS_ENDPOINT_URL_STS=http://"+holdLoopbackAddr(t)+"/"+mediaCloudSecret)
 		if got := c.status(t); got.Configured {
 			t.Fatalf("status = %+v", got)
 		}
