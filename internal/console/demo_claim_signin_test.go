@@ -57,7 +57,7 @@ func claimSigninCallback(t *testing.T, b *claimBrowser, fk *fakeKeymail, start *
 
 func TestDemoClaimSigninAuthorize(t *testing.T) {
 	s, fk, b := claimSigninFixture(t)
-	for _, next := range []string{"/demo/claim", "", "/auth/cli", "/demo/claim/", "/demo/claim?x=1", "/demo/claim#x", "//evil.example/demo/claim"} {
+	for _, next := range []string{"/demo/claim", "/auth/cli", "/auth/cli?code=ABCD-EFGH", "", "/auth/cli/tokens", "/auth/client", "/demo/claim/", "/demo/claim?x=1", "/demo/claim#x", "//evil.example/demo/claim"} {
 		t.Run(next, func(t *testing.T) {
 			w := b.request("GET", "/auth/signin?next="+url.QueryEscape(next), nil)
 			if w.Code != 303 {
@@ -69,7 +69,7 @@ func TestDemoClaimSigninAuthorize(t *testing.T) {
 			}
 			c := b.cookies[authCookie]
 			parts := strings.Split(c.Value, ".")
-			fresh := next == "/demo/claim"
+			fresh := next == "/demo/claim" || next == "/auth/cli" || next == "/auth/cli?code=ABCD-EFGH"
 			wantParts := 2
 			if fresh {
 				wantParts = 3
@@ -91,6 +91,63 @@ func TestDemoClaimSigninAuthorize(t *testing.T) {
 			}
 			if !reflect.DeepEqual(u.Query(), want) || u.String() != fk.srv.URL+"/oauth/authorize?"+want.Encode() {
 				t.Fatalf("authorize = %s, want %v", u, want)
+			}
+		})
+	}
+}
+
+// Following a `carlos auth login` link while signed out costs one passkey
+// touch: the sign-in's own gesture satisfies Approve. A gesture that is
+// missing or too old does not, and Approve asks for one.
+func TestCLILinkSigninApprovesWithOneGesture(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		age     time.Duration
+		zero    bool
+		oneTime bool
+	}{
+		{name: "fresh", age: 9 * time.Second, oneTime: true},
+		{name: "missing", zero: true},
+		{name: "stale", age: StepUpWindow + time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, fk, b := claimSigninFixture(t)
+			userCode, deviceCode, err := s.store.NewCLIAuth("agent@laptop", "192.0.2.1", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			link := "/auth/cli?code=" + url.QueryEscape(userCode)
+			authTime := time.Now().Add(-tc.age).Truncate(time.Second)
+			if tc.zero {
+				authTime = time.Time{}
+			}
+			w := claimSigninCallback(t, b, fk, b.request("GET", "/auth/signin?next="+url.QueryEscape(link), nil), authTime, "")
+			if w.Code != 303 || w.Header().Get("Location") != "/?next="+url.QueryEscape(link) || b.session == "" {
+				t.Fatalf("callback: %d %s", w.Code, w.Header().Get("Location"))
+			}
+			if w = b.request("GET", w.Header().Get("Location"), nil); w.Header().Get("Location") != link {
+				t.Fatalf("landing: %d %s", w.Code, w.Header().Get("Location"))
+			}
+			if status, _, _, err := s.store.PollCLIAuth(deviceCode, time.Now()); err != nil || status != CLIAuthPending {
+				t.Fatalf("signing in alone moved the login to %q, %v", status, err)
+			}
+			w = b.post("/auth/cli/approve", url.Values{"code": {userCode}, "action": {"approve"}})
+			if tc.oneTime {
+				if w.Code != 200 || claimBrowserCount(t, s, "pending_actions") != 0 {
+					t.Fatalf("approve asked for a second gesture: %d %s", w.Code, w.Header().Get("Location"))
+				}
+				// A failed approval also answers 200, so ask the CLI's side.
+				status, token, address, err := s.store.PollCLIAuth(deviceCode, time.Now())
+				if err != nil || status != CLIAuthApproved || token == "" || address != "claimant@keymail.dev" {
+					t.Fatalf("approved login = %q, token %t, %q, %v", status, token != "", address, err)
+				}
+				return
+			}
+			if w.Code != 303 || !strings.HasPrefix(w.Header().Get("Location"), fk.srv.URL+"/oauth/authorize?") {
+				t.Fatalf("approve without a fresh gesture: %d %s", w.Code, w.Header().Get("Location"))
+			}
+			if status, token, _, err := s.store.PollCLIAuth(deviceCode, time.Now()); err != nil || status != CLIAuthPending || token != "" {
+				t.Fatalf("login without a fresh gesture = %q, token %t, %v", status, token != "", err)
 			}
 		})
 	}

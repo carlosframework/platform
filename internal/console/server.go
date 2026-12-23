@@ -3852,13 +3852,13 @@ func (s *Server) handleSignin(w http.ResponseWriter, r *http.Request) {
 	next := safeNext(r.URL.Query().Get("next"))
 	auth := state + "." + verifier
 	target := s.km.AuthorizeURL(state, ChallengeS256(verifier))
-	// The claim sign-in asks for a fresh gesture so the claim's own step-up
-	// is satisfied by this one ceremony. Only a deployment that advertises
+	// A sign-in on the way to an action that needs a step-up asks for a fresh
+	// gesture, so this one ceremony satisfies both. Only a deployment that advertises
 	// re-authentication is asked (as stepUpGate does); any other gets the
-	// ordinary sign-in and the claim's step-up asks as before. The asking is
+	// ordinary sign-in and the action's step-up asks as before. The asking is
 	// not the proof: handleCallback records presence only from a reported
 	// auth_time inside the step-up window.
-	if next == "/demo/claim" && s.claimSigninCanAskFresh(r) {
+	if signinLeadsToStepUp(next) && s.signinCanAskFresh(r) {
 		auth += ".f"
 		target = s.km.FreshSigninURL(state, ChallengeS256(verifier), StepUpWindow)
 	}
@@ -3873,14 +3873,22 @@ func (s *Server) handleSignin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
-// claimSigninCanAskFresh is the capability check before a fresh-gesture
+// signinLeadsToStepUp reports whether next is a page whose whole purpose is
+// an action behind the passkey step-up: claiming a demo, or approving a
+// `carlos auth login` (with or without its code). Signing in for one of these
+// without a fresh gesture asks for the passkey twice in a row.
+func signinLeadsToStepUp(next string) bool {
+	return next == "/demo/claim" || next == "/auth/cli" || strings.HasPrefix(next, "/auth/cli?")
+}
+
+// signinCanAskFresh is the capability check before a fresh-gesture
 // sign-in. An error or a "no" falls back to the ordinary sign-in.
-func (s *Server) claimSigninCanAskFresh(r *http.Request) bool {
+func (s *Server) signinCanAskFresh(r *http.Request) bool {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	ok, err := s.km.SupportsStepUp(ctx)
 	if err != nil {
-		log.Printf("console: claim sign-in capability check: %v", err)
+		log.Printf("console: sign-in capability check: %v", err)
 	}
 	return err == nil && ok
 }
