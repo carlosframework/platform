@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1251,5 +1252,29 @@ func TestMovesPassSeedNoticeOnlyOnParticipants(t *testing.T) {
 	h.targetPass(t, c)
 	if strings.Contains(logs(), provision.SeedMoveSentence(provision.SeedMoveUnplaced)) {
 		t.Fatalf("a bystander logged the seed: %q", logs())
+	}
+}
+
+// The agent's start sweeps a staged copy's leftover trial restore (#2053,
+// round 6): armMovesPass runs in the activator's Configure, before the
+// startup latch lets any wake through, and it clears PromoteProofDir under
+// the data directory the exec backend writes it in.
+func TestArmMovesPassSweepsLeftoverTrialRestores(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the agent runs on Linux")
+	}
+	prev := armedMovesWorker.Load()
+	t.Cleanup(func() { armedMovesWorker.Store(prev) })
+	dd := t.TempDir()
+	left := filepath.Join(dd, activator.PromoteProofDir, "0123456789abcdef0123456789abcdef.db")
+	if err := os.MkdirAll(filepath.Dir(left), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileForTest(left, "tenant data"); err != nil {
+		t.Fatal(err)
+	}
+	armMovesPass(activator.Config{}, dd, nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil)
+	if fileExistsForTest(left) {
+		t.Fatalf("%s outlived the agent's start", left)
 	}
 }

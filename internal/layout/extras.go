@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/layout/pubclass"
 )
 
@@ -312,6 +313,14 @@ var platformNames = map[string]bool{
 	// The escrow ledgers: each host's last committed files manifest
 	// (activator escrow.go, durability 3a).
 	".escrow": true,
+	// When each host's unrestorable-backup page was last delivered
+	// (activator unrestorable.go, #2053): one file per host, named by a
+	// hash of the host.
+	activator.UnrestorablePagedDir: true,
+	// A staged copy's trial restore before it is promoted (activator
+	// promote_guard.go, #2053 round 5): one file per host while it is
+	// proven, named by a hash of the host, removed again on every path.
+	activator.PromoteProofDir: true,
 }
 
 // UnattributedEntries lists the entries directly under dataDir that no

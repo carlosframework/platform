@@ -507,8 +507,17 @@ type ExecBackend struct {
 	TerminationProofs *lease.TerminationProofAdapter
 	// Page sends proof refusals through the host paging sinks. Nil disables paging.
 	Page func(ctx context.Context, level, subject, body string) error
+	// PageDelivered pages as Page does, answering as alerting.PageDelivered
+	// does: alerting.ErrNoSink when no sink is configured, and
+	// alerting.ErrPartlyDelivered joined in when one sink accepted the page
+	// and another refused it. The unrestorable-backup page bounds itself on
+	// it (unrestorable.go); nil falls back to Page.
+	PageDelivered func(ctx context.Context, level, subject, body string) error
 	// takeover is the takeover proof's log throttle (hatakeover.go).
 	takeover takeoverState
+	// unrestorable is the unrestorable-replica page's throttle
+	// (unrestorable.go).
+	unrestorable unrestorableState
 	// sameBox is the same-box recovery's state (hasamebox.go): the hosts
 	// this process has acquired (acquiredHere).
 	sameBox        sameBoxState
@@ -1088,8 +1097,21 @@ func (l *execLease) Lost() <-chan struct{} { return l.held.Lost() }
 // placeable (ready, swapped or placed) or committed goes through the seed
 // fallback (seedplace.go), which never reports fresh; every other row
 // restores plainly. A seed column that does not parse fails the wake:
-// reading it as "no seed" would boot a seeded instance empty.
+// reading it as "no seed" would boot a seeded instance empty. A replica
+// with files but nothing a restore can start from fails the wake too, and
+// pages (alarmUnrestorable).
 func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
+	fresh, err := b.restoreRow(ctx, rt)
+	if err != nil {
+		b.alarmUnrestorable(ctx, rt, err)
+	} else {
+		b.clearUnrestorable(rt.Host)
+	}
+	return fresh, err
+}
+
+// restoreRow is Restore's body.
+func (b *ExecBackend) restoreRow(ctx context.Context, rt registry.Route) (bool, error) {
 	if rt.IsDemo() {
 		return b.restoreDemoLocal(ctx, rt)
 	}
@@ -4412,17 +4434,33 @@ func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (ma
 	} else if has {
 		return nil, fmt.Errorf("%s/%s: %w", b.Cfg.Bucket, own, lease.ErrGenerationsMove)
 	}
-	log.Printf("activator: %s: promoting %d staged object(s) from %s (residence move landing)", host, len(staged), MovesPrefix(host))
+	// The promotion invariant (promote_guard.go, #2053): judged and proven
+	// by a trial restore before anything is written, and the mirror acts
+	// on the judged listing only, deleting nothing unless every copy
+	// landed.
+	judged, err := b.judgeStagedCopy(ctx, host, staged)
+	if err != nil {
+		return nil, fmt.Errorf("promote staged replica for %s: %w", host, err)
+	}
+	if judged.ownNoOp {
+		log.Printf("activator: %s: staged copy already promoted (no-op), restoring once without a trial restore", host)
+	} else {
+		log.Printf("activator: %s: promoting %d staged object(s) from %s (residence move landing)", host, len(staged), MovesPrefix(host))
+	}
 	// No receipts: a staged object is the source box's single-part copy,
 	// and an in-bucket copy of it keeps its ETag, so plain ETag equality
 	// is exact here. A deferred object (staging overwritten mid-promote,
 	// which nothing should do once the move has cut) fails the wake
-	// rather than restoring from a promotion that is not byte-final.
-	round, err := lease.MirrorPrefix(ctx, b.Mirror, b.Cfg.Bucket, MovesPrefix(host), b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), lease.Receipts{})
+	// rather than restoring from a promotion that is not byte-final, and
+	// in promotion mode it does so before deleting anything.
+	round, err := lease.MirrorPrefixPromote(ctx, judged, b.Cfg.Bucket, MovesPrefix(host), b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), lease.Receipts{})
 	if err != nil {
 		return nil, err
 	}
 	if round.Deferred > 0 {
+		// Defensive only: MirrorPrefixPromote returns ErrPromotionIncomplete
+		// for a deferred copy before its delete phase, so this is not
+		// reached while that contract holds.
 		return nil, fmt.Errorf("promote staged replica for %s: %d staged object(s) changed during the copy; retrying on the next wake", host, round.Deferred)
 	}
 	return staged, nil

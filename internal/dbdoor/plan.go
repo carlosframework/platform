@@ -10,6 +10,8 @@ import (
 
 	"github.com/benbjohnson/litestream"
 	"github.com/superfly/ltx"
+
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // RestorePlan is what a restore will read and produce, known before
@@ -40,10 +42,16 @@ type RestorePlan struct {
 // header of the last planned file with a ranged open of its first
 // ltx.HeaderSize bytes. A target older than the retained history, or one
 // no retained chain of files ends at, is ErrHistoryGone; a replica with
-// nothing in it is ErrNothingReplicated, with or without a target.
+// nothing in it is ErrNothingReplicated, with or without a target. A
+// replica with files but no chain a restore can start from is
+// lease.ErrNoRestorableBackup for the latest copy, and ErrHistoryGone for
+// a target, which no chain ends at (#2053).
 func PlanRestore(ctx context.Context, c *Client, target uint64) (RestorePlan, error) {
 	if target != 0 {
 		latest, err := PlanRestore(ctx, c, 0)
+		if errors.Is(err, lease.ErrNoRestorableBackup) {
+			return RestorePlan{}, ErrHistoryGone
+		}
 		if err != nil {
 			return RestorePlan{}, err
 		}
@@ -57,7 +65,7 @@ func PlanRestore(ctx context.Context, c *Client, target uint64) (RestorePlan, er
 		if target != 0 {
 			return RestorePlan{}, ErrHistoryGone
 		}
-		return RestorePlan{}, ErrNothingReplicated
+		return RestorePlan{}, nothingOrUnrestorable(ctx, c)
 	case err != nil:
 		return RestorePlan{}, err
 	case len(infos) == 0:

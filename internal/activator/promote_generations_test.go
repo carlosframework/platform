@@ -47,16 +47,19 @@ func (m *recMirrorStore) Delete(ctx context.Context, bucket, key string) error {
 }
 
 type promoteGen struct {
-	b    *ExecBackend
-	m    *recMirrorStore
-	asks []string
-	fail error
+	b     *ExecBackend
+	m     *recMirrorStore
+	asks  []string
+	fail  error
+	pages *pageClock // the unrestorable pages' timers
 }
 
 func newPromoteGen(t *testing.T) *promoteGen {
 	p := &promoteGen{b: testExecBackend(t), m: &recMirrorStore{fakeMirrorStore: newFakeMirrorStore()}}
 	p.b.Cfg.Region = "eu-west-1"
 	p.b.Mirror = p.m
+	p.pages = newPageClock()
+	p.b.unrestorable = unrestorableState{now: p.pages.clock, after: p.pages.after}
 	p.b.HasHead = func(_ context.Context, bucket, loc, region string) (bool, error) {
 		p.asks = append(p.asks, bucket+"/"+loc+"/head.json@"+region)
 		if p.fail != nil {

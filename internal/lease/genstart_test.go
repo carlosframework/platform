@@ -566,7 +566,7 @@ func TestCopyStartRefusesABadDestination(t *testing.T) {
 // empty replica boots fresh today), unless a clean marker records a TXID.
 func TestPlanStartHeadAbsentEmptyRootStartsFresh(t *testing.T) {
 	m := newGenBucket()
-	for _, k := range []string{"lock.json", "files/0/manifest.json", "0000/notltx.txt", "generations/x"} {
+	for _, k := range []string{"lock.json", "files/0/manifest.json", "0000/notltx.txt", "generations/x", "generations/zz/wal/00000001_00000000.wal.lz4"} {
 		m.Put(gsBucket, gsLoc+"/"+k, []byte("x"))
 	}
 	cs := newCounting(m)
@@ -587,6 +587,30 @@ func TestPlanStartHeadAbsentEmptyRootStartsFresh(t *testing.T) {
 	putLTX(m, replicagen.Root, ltxSpec{9, 1, 5})
 	_, err = lease.PlanStart(ctx, m, gsBucket, gsLoc, lease.Head{}, false, 0)
 	wantRefusal(t, err, "no_l0")
+}
+
+// No head.json and no root LTX file, but litestream v0.3 backup files at
+// the root (a snapshot or a WAL segment under generations/<id>/): the
+// location held a backup that an empty successor generation cannot prove
+// absent (#2053). Refused, nothing copied. The unrelated objects above,
+// "generations/x" among them, still start fresh.
+func TestPlanStartRefusesAnEmptyStartOverAV3Backup(t *testing.T) {
+	for name, key := range map[string]string{
+		"a v0.3 WAL segment": "generations/0123456789abcdef/wal/00000001_00000000.wal.lz4",
+		"a v0.3 snapshot":    "generations/0123456789abcdef/snapshots/00000001.snapshot.lz4",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newGenBucket()
+			m.Put(gsBucket, gsLoc+"/lock.json", []byte("x"))
+			m.Put(gsBucket, gsLoc+"/"+key, []byte("x"))
+			cs := newCounting(m)
+			_, err := lease.PlanStart(context.Background(), cs, gsBucket, gsLoc, lease.Head{}, false, 0)
+			wantRefusal(t, err, "v03_backup")
+			if lists, copies, other := cs.snapshot(); lists != 1 || copies != 0 || other != 0 {
+				t.Fatalf("requests: %d lists, %d copies, %d other; want one list", lists, copies, other)
+			}
+		})
+	}
 }
 
 // No head.json and no root LTX file, but a g-* subtree under the location

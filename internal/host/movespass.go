@@ -282,6 +282,11 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // rollout sink, which the move log tells the app's members through (Plan 6
 // Task 3).
 func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink, carry func(ctx context.Context, host, bucket, prefix string) error, judge *provision.LifetimeJudge) {
+	// A move landing's trial restore that an earlier agent left mid-proof
+	// (#2053, round 6): swept here, in the activator's Configure, before
+	// the startup latch lets any wake through. dataDir is still the exec
+	// backend's own data directory at this point.
+	activator.SweepPromoteProofs(dataDir)
 	dataDir = movesDataDir(dataDir)
 	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
 	if !ok {

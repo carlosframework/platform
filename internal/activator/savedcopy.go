@@ -90,7 +90,7 @@ func (a *Service) noteStartRefusal(ctx context.Context, rt registry.Route, rec *
 	var empty emptyStartRefusal
 	reason := ""
 	switch {
-	case errors.Is(err, errReplicaCorrupt):
+	case errors.Is(err, errReplicaCorrupt), errors.Is(err, lease.ErrNoRestorableBackup):
 		reason = RefusedUnusableCopy
 	case !errors.As(err, &empty):
 		return

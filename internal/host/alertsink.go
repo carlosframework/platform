@@ -338,7 +338,12 @@ func buildAlertSinks(ctx context.Context, getenv func(string) string, counts *al
 	default:
 		log.Printf("agent: alerts: delivering to webhook")
 	}
-	return newAlertSinks(webhook, httpPostWebhook, topic, pub, counts)
+	a := newAlertSinks(webhook, httpPostWebhook, topic, pub, counts)
+	// A bounded page's post ends with its context (#2053, round 12; only
+	// alerting.PageDeliveredBounded uses it): one given up on is not
+	// delivered after all.
+	a.sinks.PostContext = alerting.PostJSONContext
+	return a
 }
 
 // formatAlert renders one transition as an email: a one-line subject and a

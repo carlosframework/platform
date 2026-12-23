@@ -183,6 +183,27 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 // LTX files and nothing else this way. A nil keep admits every key, which
 // is MirrorPrefix.
 func MirrorPrefixKeep(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string, rc Receipts, keep func(rel string) bool) (MirrorRound, error) {
+	return mirrorPrefix(ctx, m, srcBucket, srcPrefix, dstBucket, dstPrefix, rc, keep, false)
+}
+
+// ErrPromotionIncomplete is MirrorPrefixPromote's refusal to delete: a
+// copy was deferred because its source changed (ErrCopySourceChanged,
+// which it wraps), so the destination is not yet the source, and nothing
+// the source lacks has been deleted from it.
+var ErrPromotionIncomplete = fmt.Errorf("mirror: a source object changed during the copy, so nothing was deleted from the destination: %w", ErrCopySourceChanged)
+
+// MirrorPrefixPromote is MirrorPrefix for a promotion, which replaces the
+// destination with the source (#2053, review round 5): the delete phase
+// runs only once every copy landed. A copy that failed stops the round
+// before it, as in every round; a copy deferred because its source changed
+// does too, with ErrPromotionIncomplete, where an ordinary round counts it
+// in Deferred and deletes anyway, for its next round to finish. The copies
+// that did land stay, with their receipts.
+func MirrorPrefixPromote(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string, rc Receipts) (MirrorRound, error) {
+	return mirrorPrefix(ctx, m, srcBucket, srcPrefix, dstBucket, dstPrefix, rc, nil, true)
+}
+
+func mirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string, rc Receipts, keep func(rel string) bool, promote bool) (MirrorRound, error) {
 	// Both prefixes are DIRECTORY boundaries, normalized here to end in
 	// "/": activator.HibernatePrefix carries none (path.Join), MovesPrefix
 	// carries one, and relative-key math over a slashless prefix would both
@@ -328,6 +349,10 @@ func MirrorPrefixKeep(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, 
 	if err != nil {
 		book.save(ctx) // best effort: what already landed keeps its receipts
 		return round, err
+	}
+	if promote && round.Deferred > 0 {
+		book.save(ctx)
+		return round, fmt.Errorf("%w (%d object(s))", ErrPromotionIncomplete, round.Deferred)
 	}
 	// The deletes, only once every copy has landed (as before), and side
 	// by side among themselves: their order never mattered.
@@ -566,6 +591,32 @@ func (l *receiptLedger) save(ctx context.Context) error {
 // beside every replica. MirrorPrefix's exclusion of it is lease POLICY, not
 // generic mirroring — which is why the mirror lives in this package.
 const leaseLockName = "lock.json"
+
+// MirrorIsNoOp reports whether a mirror round from the listing src (keys
+// under srcPrefix) onto the listing dst (keys under dstPrefix) would
+// replace nothing: the same keys under each prefix, each with the same
+// ETag, the lease's lock.json left out on both sides exactly as
+// MirrorPrefix leaves it out. Such a round deletes nothing and changes no
+// object's bytes (#2053, round 6). Both prefixes end in "/".
+func MirrorIsNoOp(srcPrefix string, src map[string]MirrorObject, dstPrefix string, dst map[string]MirrorObject) bool {
+	n := 0
+	for k, o := range src {
+		r, ok := strings.CutPrefix(k, srcPrefix)
+		if !ok || r == leaseLockName {
+			continue
+		}
+		if d, ok := dst[dstPrefix+r]; !ok || d.ETag != o.ETag {
+			return false
+		}
+		n++
+	}
+	for k := range dst {
+		if r, ok := strings.CutPrefix(k, dstPrefix); ok && r != leaseLockName {
+			n--
+		}
+	}
+	return n == 0
+}
 
 // DeletePrefix removes every object under prefix (the lease lock included:
 // a deleted staging area holds nothing back). The two callers are abort's

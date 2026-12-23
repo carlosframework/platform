@@ -790,6 +790,10 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 		switch {
 		case errors.Is(err, dbdoor.ErrNothingReplicated):
 			return restoreResult{kind: restoreNothing, err: err}
+		case errors.Is(err, lease.ErrNoRestorableBackup):
+			// Backup files with no chain a restore can start from: proven
+			// damage, a failure, never "no replica yet" (#2053).
+			return restoreResult{kind: restoreFailed, err: fmt.Errorf("plan: %w", err)}
 		case err != nil && ctx.Err() == nil && errors.Is(err, os.ErrNotExist):
 			last = restoreResult{kind: restorePlanMoved, err: fmt.Errorf("plan: %w", err)}
 			continue

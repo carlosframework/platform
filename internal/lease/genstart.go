@@ -40,6 +40,7 @@ const (
 	RefuseEmptyPlanWithData  = "empty_plan_with_data"  // no plan files while G holds LTX files
 	RefuseFileOver5GiB       = "file_over_5gib"        // a planned file exceeds the single-part copy limit
 	RefuseHeadMissing        = "head_missing"          // no head.json and no root LTX file, but g-* subtrees under the location
+	RefuseV3Backup           = "v03_backup"            // no head.json and no root LTX file, but litestream v0.3 backup files at the root
 )
 
 // StartRefusal is a take that must not start a generation from G: the
@@ -99,12 +100,17 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 	// subtrees: with no head the listing is the whole location, and any
 	// entry under a g-* directory (current or not) means generations were
 	// written here once.
-	subtrees := false
+	// v3: a current litestream v0.3 snapshot or WAL segment at the root,
+	// which this plan cannot copy and an empty start would hide (#2053).
+	subtrees, v3 := false, false
 	for _, v := range listed {
 		if !headFound {
 			if rel, ok := strings.CutPrefix(v.Key, prefix); ok {
 				if dir, _, ok := strings.Cut(rel, "/"); ok && strings.HasPrefix(dir, "g-") {
 					subtrees = true
+				}
+				if v.IsLatest && !v.DeleteMarker && isV3BackupKey(rel) {
+					v3 = true
 				}
 			}
 		}
@@ -130,6 +136,11 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 			// from a generations host: never guess which one is current.
 			if subtrees {
 				return StartPlan{}, refuse(RefuseHeadMissing, "%s has no head.json and no root LTX file, but generation subtrees", loc)
+			}
+			// v0.3 backup files are a backup an empty successor cannot
+			// prove absent: never start it empty over them.
+			if v3 {
+				return StartPlan{}, refuse(RefuseV3Backup, "%s has no head.json and no root LTX file, but litestream v0.3 backup files", loc)
 			}
 			if cleanTXID > 0 {
 				return StartPlan{}, refuse(RefuseCleanMarkerAboveL0, "%s is empty but its clean marker records TXID %d", from, cleanTXID)
@@ -292,6 +303,27 @@ func parseLTXKey(prefix, key string) (ltxPos, bool) {
 		return ltxPos{}, false
 	}
 	return ltxPos{level: int(level), min: uint64(min), max: uint64(max)}, true
+}
+
+// isV3BackupKey reports whether rel, a key relative to a replica's root,
+// is a litestream v0.3 snapshot or WAL segment: generations/<id>/snapshots/
+// <index>.snapshot.lz4 or generations/<id>/wal/<index>_<offset>.wal.lz4,
+// named as litestream's own parsers accept them. Anything else under
+// generations/ is not a backup file.
+func isV3BackupKey(rel string) bool {
+	parts := strings.Split(rel, "/")
+	if len(parts) != 4 || parts[0] != litestream.GenerationsDirV3 || !litestream.IsGenerationIDV3(parts[1]) {
+		return false
+	}
+	switch parts[2] {
+	case litestream.SnapshotsDirV3:
+		_, err := litestream.ParseSnapshotFilenameV3(parts[3])
+		return err == nil
+	case litestream.WALDirV3:
+		_, _, err := litestream.ParseWALSegmentFilenameV3(parts[3])
+		return err == nil
+	}
+	return false
 }
 
 // pinnedLTX is a ReplicaClient over a fixed set of listed files, for

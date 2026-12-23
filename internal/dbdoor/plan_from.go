@@ -213,6 +213,9 @@ func planFrom(ctx context.Context, l *listing, at time.Time) (RestorePlan, error
 			}
 			return RestorePlan{}, err
 		}
+		if ts.IsZero() {
+			return RestorePlan{}, nothingOrUnrestorable(ctx, l)
+		}
 		return RestorePlan{}, ErrNothingReplicated
 	case err != nil:
 		return RestorePlan{}, err

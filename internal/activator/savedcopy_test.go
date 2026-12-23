@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -60,12 +61,15 @@ func TestStartRefusalReasons(t *testing.T) {
 		hasErr  error
 		local   bool // an unmarked copy is on this box, which the wake sets aside
 		corrupt bool
-		want    string
+		// unrestorable: the replica holds files but no chain to start from
+		unrestorable bool
+		want         string
 	}{
 		{name: "no copy anywhere", want: RefusedNoSavedCopy},
 		{name: "a copy is set aside", local: true, want: RefusedSetAside},
 		{name: "a replica that restored nothing", has: true, want: RefusedUnusableCopy},
 		{name: "a replica that restored corrupt", corrupt: true, want: RefusedUnusableCopy},
+		{name: "a replica with files and no chain start", unrestorable: true, want: RefusedUnusableCopy},
 		{name: "the bucket cannot say", hasErr: errors.New("unreachable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,11 +79,16 @@ func TestStartRefusalReasons(t *testing.T) {
 			if tc.local {
 				localCopy(t, rt.DBPath, "")
 			}
-			if tc.corrupt {
+			switch {
+			case tc.unrestorable:
+				swapRestoreReplica(t, func(context.Context, string, string, string, string) (bool, error) {
+					return false, fmt.Errorf("restore: %w", lease.ErrNoRestorableBackup)
+				})
+			case tc.corrupt:
 				swapRestoreReplica(t, func(_ context.Context, dbPath, _, _, _ string) (bool, error) {
 					return true, os.WriteFile(dbPath, []byte("not a database"), 0o600)
 				})
-			} else {
+			default:
 				replicaCalls(t, false)
 			}
 			swapHasReplica(t, func(string) (bool, error) { return tc.has, tc.hasErr })

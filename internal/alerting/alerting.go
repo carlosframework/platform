@@ -55,8 +55,13 @@ const subjectLimit = 100
 type Sinks struct {
 	WebhookURL string
 	Post       func(url string, body []byte) error
-	TopicARN   string
-	Pub        Publisher
+	// PostContext, when set, is the post PageBounded uses: one that ends
+	// when ctx does (PostJSONContext), so a page given up on is not
+	// delivered after all (#2053, round 12). Page never uses it (round 13):
+	// a caller that records an attempt before paging keeps its post.
+	PostContext func(ctx context.Context, url string, body []byte) error
+	TopicARN    string
+	Pub         Publisher
 
 	WebhookFailed func()
 	SNSFailed     func()
@@ -148,6 +153,92 @@ func (s *Sinks) Page(ctx context.Context, level, subject, body string) error {
 	return errors.Join(errs...)
 }
 
+// PageBounded is Page for the unrestorable-backup page (#2053), which is
+// sent again unless it is known delivered: the sinks run side by side,
+// each bounded by ctx (review round 5: one after the other, a webhook that
+// hung for its own timeout handed SNS a spent context), the webhook post
+// itself ends with ctx through PostContext when set, and a page one sink
+// accepted and another refused is joined with ErrPartlyDelivered.
+func (s *Sinks) PageBounded(ctx context.Context, level, subject, body string) error {
+	if !s.HasWebhook() && !s.HasSNS() {
+		if !noSinkLogged.Swap(true) {
+			log.Printf("alerting: page not delivered, no sink configured (set CARLOS_ALERT_SNS_TOPIC_ARN or CARLOS_ALERT_WEBHOOK): %s", fitSubject(subject))
+		}
+		return nil
+	}
+	var webhookErr, snsErr error
+	var wg sync.WaitGroup
+	if s.HasWebhook() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			webhookErr = s.pageWebhook(ctx, level, subject, body)
+		}()
+	}
+	if s.HasSNS() {
+		subj := fitSubject(subject)
+		in := &sns.PublishInput{TopicArn: &s.TopicARN, Subject: &subj, Message: &body,
+			MessageAttributes: map[string]snstypes.MessageAttributeValue{"level": {DataType: aws.String("String"), StringValue: aws.String(level)}}}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			snsErr = s.publish(ctx, in)
+		}()
+	}
+	wg.Wait()
+	var errs []error
+	sent := 0
+	for _, r := range []struct {
+		on   bool
+		name string
+		err  error
+	}{{s.HasWebhook(), "webhook", webhookErr}, {s.HasSNS(), "sns", snsErr}} {
+		switch {
+		case !r.on:
+		case r.err != nil:
+			errs = append(errs, fmt.Errorf("%s: %w", r.name, r.err))
+		default:
+			sent++
+		}
+	}
+	if sent > 0 && len(errs) > 0 {
+		errs = append(errs, ErrPartlyDelivered)
+	}
+	return errors.Join(errs...)
+}
+
+// pageWebhook is PageBounded's webhook post, waited for no longer than
+// ctx. Through PostContext the post itself ends with ctx. Post takes no
+// context, so through it the page is counted failed with ctx's error when
+// ctx ends first, and the post runs on until its own timeout (PostJSON's
+// five seconds) with nothing left waiting on it.
+func (s *Sinks) pageWebhook(ctx context.Context, level, subject, body string) error {
+	var b []byte
+	if IsSlackWebhook(s.WebhookURL) {
+		b = SlackBody(subject, body)
+	} else {
+		var err error
+		if b, err = json.Marshal(pagePayload{Kind: "page", Level: level, Subject: subject, Body: body}); err != nil {
+			return err
+		}
+	}
+	if s.PostContext != nil {
+		err := s.PostContext(ctx, s.WebhookURL, b)
+		if err != nil && s.WebhookFailed != nil {
+			s.WebhookFailed()
+		}
+		return err
+	}
+	done := make(chan error, 1) // buffered: a post that outlives ctx does not block
+	go func() { done <- s.PostWebhook(b) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("gave up waiting for the post: %w", ctx.Err())
+	}
+}
+
 // fitSubject makes a subject SNS accepts: printable ASCII, no line break,
 // under 100 characters. A line break becomes a space and anything else
 // outside printable ASCII a question mark.
@@ -187,6 +278,12 @@ func Arm(s *Sinks) {
 	noSinkLogged.Store(false)
 }
 
+// ErrPartlyDelivered is joined into PageBounded's error when at least one sink
+// accepted the page and another refused it: the page reached someone, and
+// a caller that bounds its pages counts it as sent. The failure is joined
+// beside it, as before.
+var ErrPartlyDelivered = errors.New("alerting: the page reached some sinks, not all")
+
 // ErrNoSink is PageDelivered's answer when no sink is armed: nothing was
 // delivered, so a caller that records delivery must try again later.
 var ErrNoSink = errors.New("alerting: no sink configured, page not delivered")
@@ -194,14 +291,23 @@ var ErrNoSink = errors.New("alerting: no sink configured, page not delivered")
 // PageDelivered is Page for callers that record a page as delivered: with no
 // armed sink it returns ErrNoSink instead of nil.
 func PageDelivered(ctx context.Context, level, subject, body string) error {
+	return pageDelivered(ctx, level, subject, body, (*Sinks).Page)
+}
+
+// PageDeliveredBounded is PageDelivered through PageBounded.
+func PageDeliveredBounded(ctx context.Context, level, subject, body string) error {
+	return pageDelivered(ctx, level, subject, body, (*Sinks).PageBounded)
+}
+
+func pageDelivered(ctx context.Context, level, subject, body string, page func(*Sinks, context.Context, string, string, string) error) error {
 	armedMu.RLock()
 	s := armed
 	armedMu.RUnlock()
 	if !s.HasWebhook() && !s.HasSNS() {
-		_ = s.Page(ctx, level, subject, body)
+		_ = page(s, ctx, level, subject, body)
 		return ErrNoSink
 	}
-	return s.Page(ctx, level, subject, body)
+	return page(s, ctx, level, subject, body)
 }
 
 // Page pages an operator on the armed sinks (Sinks.Page).
@@ -226,7 +332,7 @@ func FromEnv(ctx context.Context, getenv func(string) string, newClient func(con
 	}
 	s := &Sinks{}
 	if url := strings.TrimSpace(getenv("CARLOS_ALERT_WEBHOOK")); url != "" {
-		s.WebhookURL, s.Post = url, PostJSON
+		s.WebhookURL, s.Post, s.PostContext = url, PostJSON, PostJSONContext
 	}
 	if topic := strings.TrimSpace(getenv("CARLOS_ALERT_SNS_TOPIC_ARN")); topic != "" {
 		region, err := ParseTopicARN(topic)
@@ -277,11 +383,23 @@ func SlackBody(subject, body string) []byte {
 // errors, so the *url.Error the client returns (whose text is the method,
 // the whole URL and the cause) is cut down to its cause.
 func PostJSON(endpoint string, body []byte) error {
+	return PostJSONContext(context.Background(), endpoint, body)
+}
+
+// PostJSONContext is PostJSON ending when ctx does, whichever of the two
+// comes first: the request is abandoned, not left to run on.
+func PostJSONContext(ctx context.Context, endpoint string, body []byte) error {
 	client := &http.Client{
 		Timeout:       5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(body))
+	// As client.Post does it, a request that cannot be built included.
+	var resp *http.Response
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err == nil {
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = client.Do(req)
+	}
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {

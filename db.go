@@ -36,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbquery"
 	"github.com/carlosframework/platform/internal/dbreads"
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 const dbUsage = `usage: carlos db <verb> --app <a> [--instance <host>] [flags]
@@ -238,6 +239,10 @@ func dbRestoreError(host string, err error) error {
 	case errors.Is(err, dbdoor.ErrNothingReplicated):
 		return fmt.Errorf("the platform has no copy of %s's database yet. Nothing has been replicated. "+
 			"If the app replicates its own database (replicate: \"app\"), the platform never will", host)
+	case errors.Is(err, lease.ErrNoRestorableBackup):
+		// Pending copy approval (#2053).
+		return fmt.Errorf("%s's backup has files, but no snapshot or first file to restore from, so there is no copy to read. "+
+			"The backup needs repairing before it can be read", host)
 	case errors.Is(err, dbdoor.ErrCheckFailed):
 		return fmt.Errorf("the copy of %s's database failed its integrity check, so it was not kept: %v", host, err)
 	case errors.Is(err, os.ErrNotExist):

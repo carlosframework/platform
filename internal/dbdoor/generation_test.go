@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/replicagen"
 )
 
@@ -518,7 +519,9 @@ func TestDoorPartialRetirementChecksTheBindingAndRestarts(t *testing.T) {
 }
 
 // A live binding that finds no plan is the plain answer, after one check;
-// a check the door cannot answer is an error, never "not gone".
+// a check the door cannot answer is an error, never "not gone". The gapped
+// replica keeps files without their chain start, so the plain answer is
+// lease.ErrNoRestorableBackup, never "nothing replicated" (#2053).
 func TestDoorBindingCheckOnNoPlan(t *testing.T) {
 	gapped := func(t *testing.T) *genDoor {
 		d := newGenDoor(t)
@@ -532,8 +535,8 @@ func TestDoorBindingCheckOnNoPlan(t *testing.T) {
 	t.Run("live", func(t *testing.T) {
 		d := gapped(t)
 		_, err := RestoreTo(context.Background(), NewClient(d.do), t.TempDir())
-		if !errors.Is(err, ErrNothingReplicated) {
-			t.Fatalf("restore = %v, want ErrNothingReplicated", err)
+		if !errors.Is(err, lease.ErrNoRestorableBackup) || errors.Is(err, ErrNothingReplicated) {
+			t.Fatalf("restore = %v, want lease.ErrNoRestorableBackup", err)
 		}
 		if n := unbound(d.requests()); n != 1 {
 			t.Fatalf("%d unbound requests, want one: no restart", n)
@@ -580,4 +583,35 @@ func TestDoorBindingCheckReadsItsListing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A bound read that finds no plan lists the replica to tell an empty copy
+// from a broken one (#2053), and only then runs its binding check, so the
+// check covers that listing (review round 2). When the generation retires
+// as that listing is answered, the check finds it retired and the
+// read takes its one restart onto the generation head.json names now,
+// rather than reporting the retired generation's remains as a broken
+// backup.
+func TestDoorClassifyingNoPlanRestartsWhenTheGenerationRetires(t *testing.T) {
+	d := newGenDoor(t)
+	d.replica(genOne, 3)
+	d.replica(genTwo, 5)
+	d.head = genOne
+	if err := os.Remove(d.gens[genOne].LTXFilePath(0, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	// The restore lists levels 9 to 0 and finds no plan; the second bound
+	// level-0 listing is the classification's. The generation retires
+	// as that listing is answered.
+	l0 := 0
+	d.after = func(d *genDoor, _ int, tail string) {
+		if strings.HasPrefix(tail, ListTail(0)+"?") && genQuery(tail).Get(GenParam) == genOne && genQuery(tail).Get(CheckParam) == "" {
+			if l0++; l0 == 2 {
+				d.retired[genOne] = true
+				d.head = genTwo
+			}
+		}
+	}
+	got, err := RestoreTo(context.Background(), NewClient(d.do), t.TempDir())
+	checkG2(t, d, got, err)
 }

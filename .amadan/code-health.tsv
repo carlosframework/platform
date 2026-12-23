@@ -2198,7 +2198,7 @@ func-lines	internal/release	adoptHost	-	494
 func-lines	internal/team	TestFixture	-	421
 file-lines	.	apimode.go	-	4011
 file-lines	.	apimode_test.go	-	3500	# raised: fdc912b (batch 2, #1123) landed before the ratchet; tests for the system update refusals
-file-lines	internal/activator	activator.go	-	3752	# raised: the Service.ConfigBeforeWake field and doWakeOnce's one call to it (the body lives in configbeforewake.go); before it, #1290 step 2c
+file-lines	internal/activator	activator.go	-	3756	# raised: #2053 rounds 9 and 11, Service.Start's one call to the unusable-backup pages' lifetime and Service.Shutdown's three (stop, end deferred, and the wakes joined; the bodies live in unrestorable.go); before it, the Service.ConfigBeforeWake field and doWakeOnce's one call to it (configbeforewake.go)
 file-lines	internal/activator	activator_test.go	-	5471
 file-lines	internal/console	server.go	-	3996	# raised: #1743 merge of main, four Server fields the branch added (processSizeHooks, psBeforePersist and policyBeforeForget, nil test seams in production, and policyDiscoveredGen, the PZ-59 work list generation); main lowered the record to 4019 meanwhile
 file-lines	internal/provision	reconcile_test.go	-	3094

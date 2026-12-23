@@ -597,7 +597,11 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		confirmer := haOwnerConfirmer()
 		eb.OwnerTerminated = confirmer.Terminated
 		eb.LiveHolderProof = confirmer
-		eb.Page = PageOperator
+		// PageDelivered: the unrestorable-backup page (#2053) bounds itself
+		// on what was delivered; no sink, or one of two, is not "nothing sent".
+		// Bounded: its webhook post ends with its context (round 13), as it
+		// is sent again unless known delivered.
+		eb.Page, eb.PageDelivered = PageOperator, alerting.PageDeliveredBounded
 		processSuspectHolders.Store(eb)
 		defer processSuspectHolders.CompareAndSwap(eb, nil)
 		if fs, err := newProductionFilesStore(agentCtx, cfg.Bucket, cfg.Region); err != nil {

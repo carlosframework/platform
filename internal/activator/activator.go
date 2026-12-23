@@ -5791,6 +5791,10 @@ func (a *Service) Start() {
 	// marks the publication dirty for the sweep to retry; it never fails or
 	// blocks Start.
 	_ = a.persistGenerations()
+	// The unusable-backup pages live as long as the Service (#2053): what
+	// an earlier agent left owed is paged now, with no wake. Off a.mu; a
+	// Shutdown already begun has stopped them, and they set no timer then.
+	a.startUnrestorablePaging()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.shuttingDown {
@@ -6575,6 +6579,13 @@ func (a *Service) Quiesced(host string) bool {
 // incarnation's spawns). Blocks until all stops complete or ctx expires.
 func (a *Service) Shutdown(ctx context.Context) {
 	a.CloseTenantAdmission()
+	// The unusable-backup pages stop here without waiting and send
+	// nothing more (#2053, round 12): their worker writes every debt the
+	// disk refused so far, joins a page in flight, and once the wakes
+	// below have joined writes again, for what they owed. A debt a file
+	// records is paged at the next start.
+	pages := a.stopUnrestorablePaging(ctx)
+	defer pages.end()
 	// mesh seam — drain step 1, order-pinned: Eleven left the mesh membership
 	// FIRST — the heartbeat is deleted before any checkpoint or lease release
 	// below, so peers stop proxying here immediately and their wakes succeed
@@ -6698,6 +6709,7 @@ func (a *Service) Shutdown(ctx context.Context) {
 		}
 		a.mu.Unlock()
 	}
+	pages.wakesJoined()
 	// A stop left over its unproven fleet checkpoint (checkpointLeft) is
 	// not waited for: nothing more will happen to it before the process
 	// exits, and its lease runs to its TTL (M1 cut, 8a3d302).

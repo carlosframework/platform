@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // fixtureDB writes a small database the way a restore leaves one: WAL mode,
@@ -261,6 +263,9 @@ func TestDBRestoreErrorsNameTheirCause(t *testing.T) {
 		// the status still has to reach the person.
 		{&dbdoor.DoorError{Status: 502}, "502"},
 		{dbdoor.ErrNothingReplicated, `replicate: "app"`},
+		// Files with no chain start are a damaged backup, never "nothing
+		// replicated" (#2053).
+		{fmt.Errorf("dbdoor: %w", lease.ErrNoRestorableBackup), "no snapshot or first file"},
 		{dbdoor.ErrCheckFailed, "integrity check"},
 		{os.ErrNotExist, "changed while it was being read"},
 	}

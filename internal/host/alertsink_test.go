@@ -637,3 +637,13 @@ func TestFormatAlertApprovedCopy(t *testing.T) {
 		}
 	}
 }
+
+// #2053 round 12: the agent's own sinks post a page under its context, so
+// a page given up on is not delivered after all (alerting.PostJSONContext).
+func TestBuildAlertSinksPostsPagesUnderTheirContext(t *testing.T) {
+	env := func(k string) string { return map[string]string{"CARLOS_ALERT_WEBHOOK": "http://example.test/hook"}[k] }
+	sinks := buildAlertSinks(context.Background(), env, &alertCounters{}, (&fakeClientFactory{}).build)
+	if sinks.sinks.PostContext == nil {
+		t.Fatal("the agent's webhook posts pages with no context")
+	}
+}

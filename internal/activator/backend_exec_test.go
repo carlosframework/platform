@@ -34,6 +34,10 @@ func testExecBackend(t *testing.T) *ExecBackend {
 		DataDir:     t.TempDir(),
 		// The root layout: nil would be lease.HasHead, a real S3 GET.
 		HasHead: func(context.Context, string, string, string) (bool, error) { return false, nil },
+		// No page window's timer runs in a test: an unrestorable-backup
+		// page waits for ever unless the test puts the pages on a
+		// pageClock and advances it (unrestorable_group_test.go).
+		unrestorable: unrestorableState{after: func(time.Duration, func()) func() bool { return func() bool { return false } }},
 	}
 }
 

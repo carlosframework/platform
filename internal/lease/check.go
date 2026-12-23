@@ -112,11 +112,13 @@ func (rr *recordedRead) Read(p []byte) (int, error) {
 
 // restoreFrom restores client's replica into out through transaction txid,
 // with litestream's own restore (RestoreOptions.TXID); zero is the newest
-// copy. With txid zero, a replica with nothing to restore is restored=false
-// and a nil error, Restore's "boot fresh". A pinned txid the replica cannot
-// reach is an error wrapping litestream.ErrTxNotAvailable instead: the
-// caller planned that transaction from a listing, so its absence is
-// something that changed, never "nothing replicated yet".
+// copy. With txid zero, a replica that holds no recognised backup file is
+// restored=false and a nil error, Restore's "boot fresh"; one that holds
+// backup files but no chain a restore can start from is ErrNoRestorableBackup
+// (nothingOrUnrestorable). A pinned txid the replica cannot reach is an
+// error wrapping litestream.ErrTxNotAvailable instead: the caller planned
+// that transaction from a listing, so its absence is something that
+// changed, never "nothing replicated yet".
 // pageSizeSwapGuidance is a restore's refusal over a replica that mixes
 // two page sizes (#1786, #1787). Copy approved by a Luna pass.
 const pageSizeSwapGuidance = "The replica contains files with two page sizes. The database file changed while no changes were replicated, so the restore was refused. Nothing was restored or overwritten, and no wrong data was returned. Do not delete replica files. Points before the swap still restore with `carlos db pull --at <time>`. Report this in discussion #1787."
@@ -130,7 +132,7 @@ func restoreFrom(ctx context.Context, client litestream.ReplicaClient, out strin
 	opt.TXID = txid
 	if err := r.Restore(ctx, opt); err != nil {
 		if txid == 0 && (errors.Is(err, litestream.ErrTxNotAvailable) || errors.Is(err, litestream.ErrNoSnapshots)) {
-			return false, nil
+			return false, nothingOrUnrestorable(ctx, client, err)
 		}
 		if txid != 0 && errors.Is(err, litestream.ErrTxNotAvailable) {
 			return false, fmt.Errorf("transaction %s is not restorable: %w", txid, err)
@@ -138,9 +140,89 @@ func restoreFrom(ctx context.Context, client litestream.ReplicaClient, out strin
 		if errors.Is(err, ltx.ErrMismatchedPageSizes) {
 			return false, fmt.Errorf("%s Details: %w", pageSizeSwapGuidance, err)
 		}
+		if txid == 0 && plannerSaysGap(err) {
+			return false, confirmGap(ctx, client, err)
+		}
 		return false, err
 	}
 	return true, nil
+}
+
+// confirmGap is restoreFrom's answer when litestream's restore of the
+// newest copy failed in words that name a gap in the chain (#2053, review
+// round 5): ErrChainGap, an ErrNoRestorableBackup, only when the planner
+// says so again over a listing of the replica fed through pinnedLTX. That
+// client serves the listing and nothing else, with no storage behind it,
+// so the words can only be litestream's planner's own, never a storage
+// or transport error that happens to contain them. A listing that fails,
+// or a plan that no longer finds the gap, leaves restoreErr as it was: an
+// ordinary error.
+func confirmGap(ctx context.Context, client ltxLister, restoreErr error) error {
+	infos, err := listLTXInfos(ctx, client)
+	if err != nil {
+		return restoreErr
+	}
+	if _, perr := planOver(ctx, infos); !plannerSaysGap(perr) {
+		return restoreErr
+	}
+	return fmt.Errorf("%w: %w", restoreErr, ErrChainGap)
+}
+
+// listLTXInfos lists every LTX file of every level client holds.
+func listLTXInfos(ctx context.Context, client ltxLister) ([]ltx.FileInfo, error) {
+	var infos []ltx.FileInfo
+	for level := 0; level <= litestream.SnapshotLevel; level++ {
+		itr, err := client.LTXFiles(ctx, level, 0, false)
+		if err != nil {
+			return nil, err
+		}
+		for itr.Next() {
+			infos = append(infos, *itr.Item())
+		}
+		ierr := itr.Err()
+		cerr := itr.Close()
+		if ierr != nil {
+			return nil, ierr
+		}
+		if cerr != nil {
+			return nil, cerr
+		}
+	}
+	return infos, nil
+}
+
+// nothingOrUnrestorable is restoreFrom's answer when litestream's restore
+// of the newest copy found nothing to restore (restoreErr): nil, "boot
+// fresh", only when the replica holds no recognised backup file, and
+// ErrNoRestorableBackup when it holds backup files but no chain a restore
+// can start from. A recognised backup file is one litestream lists: an
+// LTX file named as litestream names them, at any level, or a v0.3
+// snapshot or WAL segment. Other objects under the prefix are not backups
+// and do not count: the lease's own lock.json is one, and so is a stray
+// or misnamed file litestream's listing skips (review round 1, P3).
+//
+// litestream's error cannot tell the two apart. Its LTX restore answers
+// ErrTxNotAvailable both for an empty replica and for one whose snapshot
+// and first files are gone, because CalcRestorePlan finds no file
+// starting at TXID 1 either way, and it never checks the files after them
+// unless a chain started. So the replica is listed: any LTX file at any
+// level means a backup exists. ErrNoSnapshots comes only from litestream's
+// v0.3 restore, which it takes only when v0.3 snapshots or WAL segments
+// exist (shouldUseV3Restore), so it always means files without a start.
+// A listing that fails is that error: "we could not tell" is never
+// "there was nothing there".
+func nothingOrUnrestorable(ctx context.Context, client litestream.ReplicaClient, restoreErr error) error {
+	if errors.Is(restoreErr, litestream.ErrNoSnapshots) {
+		return fmt.Errorf("litestream v0.3 files without a snapshot: %w: %w", ErrNoChainStart, restoreErr)
+	}
+	has, err := hasReplicaIn(ctx, client)
+	if err != nil {
+		return fmt.Errorf("lease: the restore found nothing to start from, and listing the replica to tell an empty one from a broken one failed: %w", err)
+	}
+	if has {
+		return fmt.Errorf("LTX files: %w: %w", ErrNoChainStart, restoreErr)
+	}
+	return nil
 }
 
 // ErrNoReplica reports that a prefix holds no backup at all — a brand-new
@@ -148,6 +230,14 @@ func restoreFrom(ctx context.Context, client litestream.ReplicaClient, out strin
 // must keep the two apart: "nothing to restore yet" is not a failure, and
 // reporting it as one would train operators to ignore the alarm.
 var ErrNoReplica = errors.New("no replica in prefix")
+
+// ErrNoRestorableBackup reports a replica that holds backup files but no
+// chain a restore can start from: its snapshot, or the first files of its
+// chain, are gone. It is never "nothing to restore". An instance whose
+// replica answers it must stay stopped with the files kept, because booting
+// it fresh would serve an empty database and then replicate that over the
+// backup that is left.
+var ErrNoRestorableBackup = errors.New("lease: the replica holds backup files, but none a restore can start from")
 
 // CheckDB opens path read-only and proves it is a sane SQLite database:
 // integrity_check == ok and at least one table present. It is the one check a
@@ -466,6 +556,16 @@ func HasReplica(ctx context.Context, bucket, prefix, region string) (bool, error
 		return true, nil
 	}
 	return hasReplicaIn(ctx, r.Client)
+}
+
+// HasReplicaFiles reports whether client lists a recognised LTX file at
+// any level, the test restoreFrom uses to tell an empty replica from a
+// broken one, for a caller holding its own client (dbdoor's latest-copy
+// reads). A listing error is returned, never read as "no files".
+func HasReplicaFiles(ctx context.Context, client interface {
+	LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error)
+}) (bool, error) {
+	return hasReplicaIn(ctx, client)
 }
 
 // ltxLister is the one replica-client method HasReplica needs.

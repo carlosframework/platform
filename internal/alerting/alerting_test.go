@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 )
@@ -123,6 +126,26 @@ func TestPageFailureIsCountedAndReturned(t *testing.T) {
 	}
 	if len(posts) != 1 || len(pub.in) != 1 || webhookFailed != 1 || snsFailed != 1 {
 		t.Fatalf("posts %d publishes %d failures %d/%d", len(posts), len(pub.in), webhookFailed, snsFailed)
+	}
+}
+
+// A bounded page one sink accepted and another refused says so
+// (ErrPartlyDelivered), beside the failure, so a caller that bounds its
+// pages can count it as delivered (#2053); one every sink refused does not.
+func TestPageBoundedPartlyDeliveredSaysSo(t *testing.T) {
+	var posts []posted
+	s := &Sinks{WebhookURL: "http://example.test/hook", Post: poster(&posts, nil), TopicARN: testTopicARN, Pub: &fakeSNS{err: errors.New("AccessDenied")}}
+	err := s.PageBounded(context.Background(), LevelIncident, "s", "b")
+	if !errors.Is(err, ErrPartlyDelivered) || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("webhook ok, SNS refused: err = %v, want ErrPartlyDelivered and the SNS failure", err)
+	}
+	s = &Sinks{WebhookURL: "http://example.test/hook", Post: poster(&posts, errors.New("boom")), TopicARN: testTopicARN, Pub: &fakeSNS{}}
+	if err := s.PageBounded(context.Background(), LevelIncident, "s", "b"); !errors.Is(err, ErrPartlyDelivered) {
+		t.Fatalf("webhook refused, SNS ok: err = %v, want ErrPartlyDelivered", err)
+	}
+	s = &Sinks{WebhookURL: "http://example.test/hook", Post: poster(&posts, errors.New("boom")), TopicARN: testTopicARN, Pub: &fakeSNS{err: errors.New("AccessDenied")}}
+	if err := s.PageBounded(context.Background(), LevelIncident, "s", "b"); err == nil || errors.Is(err, ErrPartlyDelivered) {
+		t.Fatalf("both refused: err = %v, want a failure that is not ErrPartlyDelivered", err)
 	}
 }
 
@@ -435,5 +458,127 @@ func TestVerifyReasonValuesRoundTrip(t *testing.T) {
 		if tx := BoxRuleText[rule]; tx.Title == "" || tx.HowLong == "" || tx.WhatToDo == "" {
 			t.Errorf("%s has no rule text: %+v", rule, tx)
 		}
+	}
+}
+
+// ctxSNS publishes only while the page's context is alive, as the SDK
+// does, and records what it was handed.
+type ctxSNS struct {
+	published atomic.Int32
+	expired   atomic.Int32
+}
+
+func (f *ctxSNS) Publish(ctx context.Context, _ *sns.PublishInput, _ ...func(*sns.Options)) (*sns.PublishOutput, error) {
+	if err := ctx.Err(); err != nil {
+		f.expired.Add(1)
+		return nil, err
+	}
+	f.published.Add(1)
+	return &sns.PublishOutput{}, nil
+}
+
+// A webhook that hangs cannot starve SNS on a bounded page (#2053, review
+// round 5, P2-2): the sinks run side by side, each within the page's own
+// context, so SNS publishes on a live context and PageBounded returns once
+// that context ends, with the webhook's failure joined to
+// ErrPartlyDelivered.
+func TestPageBoundedAHangingWebhookDoesNotStarveSNS(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	pub := &ctxSNS{}
+	s := &Sinks{
+		WebhookURL: "https://hooks.example.com/x",
+		Post: func(string, []byte) error {
+			select {
+			case <-release:
+			case <-time.After(2 * time.Second):
+			}
+			return errors.New("webhook: post: timeout")
+		},
+		TopicARN: "arn:aws:sns:eu-west-1:000000000000:alerts",
+		Pub:      pub,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := s.PageBounded(ctx, LevelIncident, "subject", "body")
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("PageBounded took %v with a 200ms budget", took)
+	}
+	if pub.published.Load() != 1 || pub.expired.Load() != 0 {
+		t.Fatalf("SNS published %d, handed an expired context %d times; want one publish", pub.published.Load(), pub.expired.Load())
+	}
+	if !errors.Is(err, ErrPartlyDelivered) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PageBounded = %v, want the webhook's deadline joined with ErrPartlyDelivered", err)
+	}
+}
+
+// hangingHook is a real webhook that holds each post until the client goes
+// away (gone) or the test ends; arrived closes as the first post comes in.
+func hangingHook(t *testing.T) (s *Sinks, arrived, gone chan struct{}) {
+	arrived, gone = make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body) // the server notices a client gone only once the body is read
+		once.Do(func() { close(arrived) })
+		select {
+		case <-r.Context().Done(): // the client went away
+			close(gone)
+		case <-release:
+		}
+	}))
+	t.Cleanup(hook.Close)
+	t.Cleanup(func() { close(release) }) // runs first
+	return FromEnv(context.Background(), func(k string) string {
+		if k == "CARLOS_ALERT_WEBHOOK" {
+			return hook.URL
+		}
+		return ""
+	}, nil), arrived, gone
+}
+
+// #2053 round 12 (Astra P2-4): a bounded page's webhook post ends with its
+// context, against a real server that hangs. Before, the post ran on for
+// its own five seconds after the page had given up, and a sink that
+// answered in that time delivered a page its caller had counted as failed.
+func TestPageBoundedPostEndsWithItsContext(t *testing.T) {
+	s, arrived, gone := hangingHook(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- s.PageBounded(ctx, LevelIncident, "subject", "body") }()
+	<-arrived
+	cancel()
+	if err := <-errc; err == nil {
+		t.Fatal("a page whose context ended reports delivered")
+	}
+	select {
+	case <-gone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the webhook post ran on after the page's context ended")
+	}
+}
+
+// Round 13 (Astra P2): an ordinary page behaves as on main, result
+// included: with its context already ended it still reaches the webhook,
+// and a webhook that answers 200 makes it nil, so a caller that records
+// the attempt does not count a delivered page as failed and repeat it.
+func TestPageWithAnEndedContextStillPosts(t *testing.T) {
+	var posts atomic.Int32
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		posts.Add(1)
+	}))
+	t.Cleanup(hook.Close)
+	s := FromEnv(context.Background(), func(k string) string {
+		if k == "CARLOS_ALERT_WEBHOOK" {
+			return hook.URL
+		}
+		return ""
+	}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Page(ctx, LevelIncident, "subject", "body"); err != nil || posts.Load() != 1 {
+		t.Fatalf("Page with an ended context: err %v, %d posts; want nil and the one post the webhook answered 200", err, posts.Load())
 	}
 }

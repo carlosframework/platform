@@ -19,9 +19,13 @@ import (
 )
 
 var (
-	// ErrNothingReplicated: the replica holds no restorable state yet.
-	// litestream says so two ways (ErrNoSnapshots, ErrTxNotAvailable), the
-	// pair lease.Restore already treats as "nothing to restore".
+	// ErrNothingReplicated: the replica holds no backup file yet. litestream
+	// says "no plan" two ways (ErrNoSnapshots, ErrTxNotAvailable), and says
+	// it the same way for a replica whose files survive without their
+	// chain start, so a latest-copy read that finds no plan lists the
+	// replica before it says this (nothingOrUnrestorable): files there are
+	// lease.ErrNoRestorableBackup instead, as lease.Restore tells them
+	// apart (#2053).
 	ErrNothingReplicated = errors.New("dbdoor: nothing has been replicated yet")
 	// ErrCheckFailed: the copy restored, but lease.CheckDB refused it. It
 	// is never handed over.
@@ -196,6 +200,21 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 		// retired part way through its listings (an empty snapshot level,
 		// a compacted file gone, L0 still there): no download failed, so
 		// nothing said so. Ask before reporting "nothing to restore".
+		//
+		// The newest copy first tells an empty replica from a broken one
+		// (nothingOrUnrestorable, #2053), and does it BEFORE the binding
+		// check, so the check covers that listing too: a generation that
+		// retires under it still takes the one restart below (review
+		// round 2).
+		var classified error
+		if !gone && !vanished && ctx.Err() == nil && noPlan(err) {
+			if target == 0 && at.IsZero() {
+				classified = nothingOrUnrestorable(ctx, c)
+				if c.gen.takeGone() || errors.Is(classified, ErrGenerationGone) {
+					gone, err = true, classified
+				}
+			}
+		}
 		if !gone && !vanished && ctx.Err() == nil && noPlan(err) {
 			switch cerr := c.checkBinding(ctx); {
 			case errors.Is(cerr, ErrGenerationGone):
@@ -239,6 +258,14 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 					return nil, &BeforeHistoryError{Oldest: historyBoundary(oldest)}
 				}
 				return nil, err
+			}
+			if classified != nil {
+				return nil, classified
+			}
+			if at.IsZero() {
+				// Not classified above (a vanished file on the last
+				// attempt): ask now, never assume nothing is there.
+				return nil, nothingOrUnrestorable(ctx, c)
 			}
 			return nil, ErrNothingReplicated
 		case vanished && !errors.Is(err, os.ErrNotExist):
@@ -571,4 +598,23 @@ func transientOpen(err error) bool {
 		return false
 	}
 	return true
+}
+
+// nothingOrUnrestorable is a latest-copy read's answer when litestream
+// found no plan: ErrNothingReplicated only when the replica lists no
+// backup file at any level, and lease.ErrNoRestorableBackup when it lists
+// files but none a restore can start from (#2053). A listing that fails
+// is that error, never "nothing replicated". A read as of a time or at a
+// pinned target keeps its own answers; only the newest copy asks.
+func nothingOrUnrestorable(ctx context.Context, rd interface {
+	LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error)
+}) error {
+	has, err := lease.HasReplicaFiles(ctx, rd)
+	switch {
+	case err != nil:
+		return fmt.Errorf("dbdoor: no restore plan, and listing the replica to tell an empty one from a broken one failed: %w", err)
+	case has:
+		return fmt.Errorf("dbdoor: the replica holds backup files, but no snapshot or first file to restore from: %w", lease.ErrNoRestorableBackup)
+	}
+	return ErrNothingReplicated
 }
