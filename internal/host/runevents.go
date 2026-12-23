@@ -30,6 +30,16 @@ func runStartedLine(req runs.Request) string {
 	return fmt.Sprintf("run %s started by %s", req.ID, req.By)
 }
 
+// runSupersededLine is the line for a run that keeps its build after a
+// deploy or restart switched its instance to another (#2090).
+func runSupersededLine(id, kept, live string) string {
+	if kept == live {
+		// A restart or a config change: new processes, the same build.
+		return fmt.Sprintf("run %s keeps running as it started. the instance restarted", id)
+	}
+	return fmt.Sprintf("run %s keeps running build %s. build %s is now live", id, kept, live)
+}
+
 // runEndedLine is the line for a run's result, whatever ended it. started
 // says whether RunCmd handed back a running unit: a result written before
 // that (a refusal, a cancel or a timeout during the wake or the staging, a

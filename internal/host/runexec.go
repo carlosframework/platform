@@ -25,7 +25,8 @@ var (
 	runPollRetry    = time.Second
 	runRecheckEvery = 30 * time.Second
 	// runInterruptEvery is how often follow asks the handle whether an
-	// instance stop or a retired generation interrupted the run, and
+	// instance stop interrupted the run (a swap's switch no longer does,
+	// #2090), and
 	// runInterruptGrace how long it then waits for the unit's own done
 	// status, which wins if the command had already finished (re-review 6).
 	runInterruptEvery = 250 * time.Millisecond
@@ -191,6 +192,10 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 	// (re-review 7).
 	prepRefused := false
 	var recheckErr error
+	// The run's "keeps its build" line goes between its start and end
+	// lines, once (#2090).
+	var notice supersedeGate
+	tell := func(kept, live string) { w.runEvent(rec, runSupersededLine(req.ID, kept, live)) }
 	spec := activator.CmdSpec{
 		RunID:  req.ID,
 		Args:   req.Argv,
@@ -212,6 +217,9 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 		// calls this on a path that starts nothing, and otherwise the
 		// settle that proves the unit gone does, however late.
 		AfterSettled: func() { w.removeRunDir(rec, req) },
+		// A deploy or restart that switches the instance to another build
+		// leaves the run on its own (#2090): `carlos logs` says so.
+		OnSuperseded: func(kept, live string) { notice.notify(kept, live, tell) },
 	}
 	// The launch runs under the run's deadline and its cancel, the whole
 	// admission through (re-review 5): the wake, Prepare, a wait for a
@@ -222,6 +230,7 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 	launchEnded := lctx.Err()
 	lcancel()
 	if err != nil {
+		notice.end()
 		bound := time.AfterFunc(runOutputGrace, endOutput)
 		defer bound.Stop()
 		if notOurs || errors.Is(err, errRunNotOurs) {
@@ -254,8 +263,10 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 	}
 	log.Printf("agent: runs: %s: run %s started (%s)", rec.Host, req.ID, handle.Invocation())
 	w.runEvent(rec, runStartedLine(req))
+	notice.start(tell)
 	res := runs.Result{Started: w.now().UTC()}
 	status, doneAt := w.follow(ctx, rec, req, handle, h, &res)
+	notice.end()
 	dropped := relayDropped()
 	bound := time.AfterFunc(runOutputGrace, endOutput)
 	defer bound.Stop()

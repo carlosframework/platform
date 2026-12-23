@@ -50,11 +50,13 @@ type SwapBackend interface {
 	// the socket's mode (issue #103), as the live-link spawn's health tail
 	// does. A swap's successor gets the same from GenSwitched.
 	GenReady(rt registry.Route, g Gen, p Proc)
-	// RaiseGenParent sets the host's cgroup parent to the incumbent's tier
-	// plus the successor's, before the successor spawns (spec §7.3).
+	// RaiseGenParent sets the host's cgroup parent to the incumbent's share
+	// (its tier, or the larger one a command on an older build kept, #2090)
+	// plus the successor's tier, before the successor spawns (spec §7.3).
 	RaiseGenParent(ctx context.Context, rt registry.Route, incumbent, successor cgroup.Limit) error
 	// RestoreGenParent sets the parent back to tier, the current
-	// generation's captured tier, once every other generation is empty.
+	// generation's captured tier or the larger one a run or session on an
+	// older build kept (#2090), once every other generation is empty.
 	RestoreGenParent(ctx context.Context, rt registry.Route, tier cgroup.Limit) error
 	// GenSwitched runs under the entry lock at the switch (spec §7.5 step
 	// 5), before the in-memory switch. It points the canonical path at the
@@ -341,7 +343,8 @@ func (b *ExecBackend) RaiseGenParent(ctx context.Context, rt registry.Route, inc
 	return b.ParentLimit(ctx, rt, cgroup.OverlapLimit(incumbent, successor))
 }
 
-// RestoreGenParent puts the parent back at the current generation's tier.
+// RestoreGenParent puts the parent back at tier: the current generation's,
+// or the larger one a command on an older build kept (#2090).
 func (b *ExecBackend) RestoreGenParent(ctx context.Context, rt registry.Route, tier cgroup.Limit) error {
 	return b.ParentLimit(ctx, rt, tier)
 }

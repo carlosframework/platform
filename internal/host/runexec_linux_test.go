@@ -35,6 +35,8 @@ type fakeHandle struct {
 	// succeeds calls once, as the activator's proving settle does.
 	afterSettled func()
 	settledOnce  sync.Once
+	// beforePoll, when set, is called once, before the first poll.
+	beforePoll func()
 }
 
 func (h *fakeHandle) interrupt(why string) {
@@ -46,6 +48,12 @@ func (h *fakeHandle) interrupt(why string) {
 func (h *fakeHandle) Invocation() string { return "inv1" }
 func (h *fakeHandle) Poll(ctx context.Context) (instancectl.CmdStatus, error) {
 	h.mu.Lock()
+	if f := h.beforePoll; f != nil {
+		h.beforePoll = nil
+		h.mu.Unlock()
+		f()
+		h.mu.Lock()
+	}
 	if h.stops > 0 {
 		st := instancectl.CmdStatus{State: instancectl.CmdGone}
 		if h.afterStop != nil {
@@ -105,6 +113,9 @@ type fakeLauncher struct {
 	handle       *fakeHandle
 	out          string
 	errOut       string
+	// supersede, when set, is passed to the started run's OnSuperseded
+	// before its first poll, as a swap's switch would (#2090).
+	supersede *[2]string
 }
 
 // settled calls spec's AfterSettled, as the activator does on a path that
@@ -148,6 +159,10 @@ func (l *fakeLauncher) RunCmd(ctx context.Context, rt registry.Route, spec activ
 	io.WriteString(spec.Stderr, l.errOut)
 	l.handle.mu.Lock()
 	l.handle.afterSettled = spec.AfterSettled
+	if l.supersede != nil && spec.OnSuperseded != nil {
+		kept, live := l.supersede[0], l.supersede[1]
+		l.handle.beforePoll = func() { spec.OnSuperseded(kept, live) }
+	}
 	l.handle.mu.Unlock()
 	return l.handle, nil
 }
@@ -500,8 +515,9 @@ func TestRunFinishedBeforeAnInstanceStopKeepsItsExit(t *testing.T) {
 	}
 }
 
-// A run interrupted by a retired generation while its unit is still
-// running, and whose stop keeps failing, ends interrupted (exit 125) as
+// A run interrupted by an instance stop (a deploy that stops the instance
+// first) while its unit is still running, and whose stop keeps failing,
+// ends interrupted (exit 125) as
 // soon as the interruption is seen: the worker does not follow the command
 // to its own end or its timeout (re-review 6). Its directory stays until
 // the unit is proven gone (Plan 6 Task 7a, INV-2).
@@ -520,7 +536,7 @@ func TestRunInterruptedWhileItsStopIsRetriedEndsAt125(t *testing.T) {
 		t.Fatalf("the run directory went while the unit's stop is unproven: %v", err)
 	}
 	if res.Interrupted != activator.StopRelease || res.TimedOut || res.Cancelled {
-		t.Fatalf("result %+v, want interrupted by the retirement", res)
+		t.Fatalf("result %+v, want interrupted by the instance stop", res)
 	}
 	if took := time.Since(start); took > runInterruptGrace+5*time.Second {
 		t.Fatalf("the result took %s", took)

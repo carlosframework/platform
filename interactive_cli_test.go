@@ -1109,3 +1109,48 @@ func TestSessionLimitSentenceUsesDetail(t *testing.T) {
 		}
 	}
 }
+
+// TestSessionPrintsANewerBuildNotice: Status superseded, once the session
+// has started, prints one line naming the build now live and the build the
+// session keeps (#2090), on a line of its own in the raw terminal, and the
+// session goes on. Before the start, or without its builds, it is ignored.
+func TestSessionPrintsANewerBuildNotice(t *testing.T) {
+	r := newRig(t)
+	door := newFakeDoor(t, func(t *testing.T, ws *websocket.Conn, o interactive.Open) {
+		superseded := interactive.Status{State: interactive.StateSuperseded, Build: "v1", Live: "v2"}
+		interactive.SendJSON(ws, interactive.KindStatus, superseded) // before the start: ignored
+		started(t, ws)
+		interactive.SendJSON(ws, interactive.KindStatus, interactive.Status{State: interactive.StateSuperseded})
+		interactive.SendJSON(ws, interactive.KindStatus, superseded)
+		interactive.Send(ws, interactive.KindData, []byte("still here"))
+		sendEnd(ws, interactive.End{Reason: interactive.EndExited})
+	})
+	if code := r.run(door.doorURL(), door.url, argvOpen("sh")); code != 0 {
+		t.Fatalf("code %d; stderr %q", code, r.log.stderr())
+	}
+	line := fmt.Sprintf(sessionSupersededMsg, ixCLIHost, "v2", "v1")
+	if got := r.log.stderr(); strings.Count(got, line) != 1 || !strings.Contains(got, "\r\n"+line+"\r\n") {
+		t.Fatalf("stderr %q, want %q once, on its own line", got, line)
+	}
+	if got := r.out.String(); got != "still here" {
+		t.Fatalf("stdout %q", got)
+	}
+}
+
+// TestSessionPrintsARestartNotice: the same build on both sides is a
+// restart or a config change, and gets its own line (#2090).
+func TestSessionPrintsARestartNotice(t *testing.T) {
+	r := newRig(t)
+	door := newFakeDoor(t, func(t *testing.T, ws *websocket.Conn, o interactive.Open) {
+		started(t, ws)
+		interactive.SendJSON(ws, interactive.KindStatus, interactive.Status{State: interactive.StateSuperseded, Build: "v1", Live: "v1"})
+		sendEnd(ws, interactive.End{Reason: interactive.EndExited})
+	})
+	if code := r.run(door.doorURL(), door.url, argvOpen("sh")); code != 0 {
+		t.Fatalf("code %d; stderr %q", code, r.log.stderr())
+	}
+	line := fmt.Sprintf(sessionRestartedMsg, ixCLIHost)
+	if got := r.log.stderr(); !strings.Contains(got, "\r\n"+line+"\r\n") || strings.Contains(got, "is now live") {
+		t.Fatalf("stderr %q, want %q on its own line", got, line)
+	}
+}

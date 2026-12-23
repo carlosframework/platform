@@ -83,7 +83,10 @@ type straySidecar struct {
 // set with no member, no overlap is admitted. restoring marks a retry in
 // flight, and restoreDone closes when it has finished: the retry is a
 // lifecycle operation of the entry, joined by the barrier like a member
-// (final review R2-2).
+// (final review R2-2). A clear raised does not mean the parent is at the
+// current generation's tier: after a switch that left a run or session on
+// an older, larger build, it stays at that build's tier until the next
+// overlap or cold start (#2090, restoreTierLocked; no shrink follows).
 //
 // resizing marks a live size change in flight (#329, retrySizeLocked), and
 // resizeDone closes when it has finished. It writes the host's slice (CPU
@@ -532,7 +535,12 @@ func (a *Service) dropMember(e *actEntry, m *genMember) bool {
 // the parent again in between (spec §7.3: the restore happens after the
 // retiring child is empty). The restore is to the CURRENT generation's
 // captured tier (spec §7.3): the incumbent's after a failed successor, the
-// successor's after a switch. done closes last.
+// successor's after a switch. When a run or session still runs on an older
+// build, the restore is to the larger tier it kept (#2090,
+// restoreTierLocked), and the parent stays there: nothing shrinks it when
+// that command ends; only the next overlap's raise and restore, or the
+// instance's next cold start (cgroup.ensureParent), set it again. done
+// closes last.
 //
 // A restore that fails keeps raised (final review F11): the member still
 // leaves, since its termination is proven, but the obligation stays on the
@@ -540,7 +548,7 @@ func (a *Service) dropMember(e *actEntry, m *genMember) bool {
 func (a *Service) leaveSet(e *actEntry, m *genMember) {
 	a.mu.Lock()
 	restore := e.ops.raised && len(e.ops.members) == 1 && e.ops.members[m.gen.N] == m
-	rt, tier := e.route, e.gen.Tier
+	rt, tier := e.route, a.restoreTierLocked(e)
 	a.mu.Unlock()
 	restored := false
 	if restore {
@@ -564,6 +572,21 @@ func (a *Service) leaveSet(e *actEntry, m *genMember) {
 		// Its child is proven gone: its build is no longer referenced.
 		_ = a.persistGenerations()
 	}
+}
+
+// restoreTierLocked is the tier e's parent goes back to once no
+// generation overlaps: the current generation's own, or the larger tier
+// a run or session still on an older build kept from its generation at
+// the switch (#2090, keptTier). A command that outlives its generation
+// never loses the memory it was running in. The caller holds a.mu.
+func (a *Service) restoreTierLocked(e *actEntry) cgroup.Limit {
+	tier := e.gen.Tier
+	for _, h := range holdsLocked(e) {
+		if h.gen.N != e.gen.N {
+			tier = cgroup.MaxLimit(tier, h.keptTier)
+		}
+	}
+	return tier
 }
 
 // restoreParent puts rt's parent back at tier, and reports whether it did.
@@ -607,6 +630,9 @@ func parentUntouched(err error) bool {
 // forgets the entry or installs a pinned replacement. The launch and the
 // state change to stopping are both under a.mu, so a stop either sees the
 // retry or the retry is never launched.
+//
+// The retry restores to restoreTierLocked as it is when it launches, as
+// leaveSet does (#2090).
 func (a *Service) retryParentRestoreLocked(e *actEntry) {
 	if !e.ops.raised || e.ops.restoring || len(e.ops.members) > 0 {
 		return
@@ -616,7 +642,7 @@ func (a *Service) retryParentRestoreLocked(e *actEntry) {
 	}
 	done := make(chan struct{})
 	e.ops.restoring, e.ops.restoreDone = true, done
-	rt, tier := e.route, e.gen.Tier
+	rt, tier := e.route, a.restoreTierLocked(e)
 	go func() {
 		ok := a.restoreParent(rt, tier)
 		a.mu.Lock()

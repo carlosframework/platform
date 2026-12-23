@@ -693,7 +693,9 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	// from the build it runs, the successor's from the attempt's build.
 	// Neither is read from the live link, which root may repoint. They size
 	// the overlap parent, the successor's child, and the restore (leaveSet
-	// restores to the current generation's Tier).
+	// restores to the current generation's Tier, or to the larger tier a
+	// run or session still on an older build kept, #2090
+	// restoreTierLocked).
 	if incumbent.Tier == (cgroup.Limit{}) {
 		incumbent.Tier = gb.GenTier(wakeRt, incumbent.Build)
 	}
@@ -707,8 +709,9 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	// runs at, and a swap is how a growth lands.
 	// The raise and the restore then never lower memory: a shrink waits for
 	// a cold start. It is conditional so that a host with no operator size
-	// keeps each artifact's own tier, byte-identical to main: a release that
-	// drops children still restores to 512 MiB at the swap.
+	// keeps each artifact's own tier: a release that drops children still
+	// restores to 512 MiB at the swap, unless a run or session on the older
+	// build is still open (#2090), when it stays at that build's tier.
 	if rt.Size != "" || incumbent.Tier != gb.GenTier(rt, incumbent.Build) {
 		succTier = cgroup.MaxLimit(succTier, incumbent.Tier)
 	}
@@ -747,10 +750,14 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	// raise that wrote memory.max and then failed a later write has changed
 	// it, and the member's cleanup (leaveSet) must restore it (final review
 	// F11).
+	// The incumbent's share of the raise covers what the parent holds now:
+	// its own tier, or the larger one a run or session on an older build
+	// kept (#2090, restoreTierLocked), so the overlap never lowers it.
 	a.mu.Lock()
 	e.ops.raised = true
+	incumbentShare := cgroup.MaxLimit(incumbent.Tier, a.restoreTierLocked(e))
 	a.mu.Unlock()
-	if err := gb.RaiseGenParent(ctx, rt, incumbent.Tier, succTier); err != nil {
+	if err := gb.RaiseGenParent(ctx, rt, incumbentShare, succTier); err != nil {
 		if parentUntouched(err) {
 			// Refused before any write: there is nothing to restore.
 			a.mu.Lock()
@@ -884,11 +891,10 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		a.installProcLocked(e, nil, m.proc, m.gen)
 		e.spawnVersion, e.staleSince, e.spawnedAt = m.gen.Build, time.Time{}, a.now()
 		a.noteCurrent(e) // plan 1's cache generation (C4), and the page cache's inputs
-		// Runs admitted against the retiring generation are interrupted
-		// with it, as a scheduled restart's stop interrupts them (merge
-		// ruling M2): a command never outlives the build it was started
-		// from as that build retires.
-		a.interruptCmdsLocked(e, retiring.gen.N, stopWhyFor(at.Cause))
+		// Runs and sessions admitted against the retiring generation keep
+		// its build until they end (#2090): the switch neither stops them
+		// nor waits for them, and each is told the build now live.
+		a.supersedeCmdsLocked(e, retiring.gen, m.gen)
 		switched = true
 		return nil
 	})

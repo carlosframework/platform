@@ -50,6 +50,13 @@ const (
 	sessionWaitingMsg   = "%s: waiting for its box to open the session"
 	sessionStartingMsg  = "%s: starting the session. a sleeping instance wakes first"
 	sessionConnectedMsg = "%s: connected. the session ends when the command exits"
+	// The session keeps its build after a deploy or restart switched its
+	// instance to another (#2090), printed once in the raw terminal: the
+	// host, the build now live, the build the session keeps.
+	sessionSupersededMsg = "%s: build %s is now live. this session keeps running build %s until it ends"
+	// The same after a restart or a config change (the same build on both
+	// sides): the host.
+	sessionRestartedMsg = "%s: the instance restarted. this session keeps running as it started until it ends"
 	// RFS-6-C16: the dial failed. The console, then the error.
 	sessionDialMsg = "could not open a session connection to %s: %v"
 	// RFS-6-C17: the connection to the console went with no End. The
@@ -327,6 +334,18 @@ func (s *session) run(ctx context.Context) int {
 					s.c.say(fmt.Sprintf(sessionApprovalMsg, s.host, st.URL, st.Code))
 				case interactive.StateOwnerApproval:
 					s.c.say(fmt.Sprintf(sessionOwnerApprovalMsg, s.host, st.URL, st.Code))
+				case interactive.StateSuperseded:
+					// Only within a running session, and only with both
+					// builds named. The terminal is raw, so the line
+					// carries its own carriage returns.
+					if !started || st.Build == "" || st.Live == "" {
+						continue
+					}
+					line := fmt.Sprintf(sessionSupersededMsg, s.host, st.Live, st.Build)
+					if st.Live == st.Build {
+						line = fmt.Sprintf(sessionRestartedMsg, s.host)
+					}
+					fmt.Fprint(s.c.errw, "\r\n"+line+"\r\n")
 				case interactive.StateStarted:
 					if started {
 						continue

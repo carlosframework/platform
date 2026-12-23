@@ -394,6 +394,12 @@ type sessionRun struct {
 
 	ws     *websocket.Conn
 	sendMu sync.Mutex
+	// ended is set, under sendMu, as the End is sent: nothing is sent
+	// after it (a notice from the activator may come late, #2090).
+	ended bool
+	// notice places the "keeps its build" notice between the Started
+	// frame and the End (#2090).
+	notice supersedeGate
 
 	// The reader's outputs. activity is a keystroke (idle reset); in is
 	// the terminal's input; readDone closes when the reader stops, with
@@ -449,6 +455,7 @@ func (s *sessionRun) run(old *sessionRun) {
 	if end.Ended.IsZero() {
 		end.Ended = w.now().UTC()
 	}
+	s.notice.end()
 	_ = s.sendJSON(interactive.KindEnd, end)
 	// The End is the last frame: the connection closes, and with it the
 	// reader.
@@ -552,11 +559,21 @@ func (s *sessionRun) read() {
 	}
 }
 
+// errSessionEnded is send's refusal of a frame after the End.
+var errSessionEnded = errors.New("host: the session's End was sent")
+
 // send writes one frame, one writer at a time, bounded by KeepaliveLost. A
-// failed write ends the connection, so the reader stops too.
+// failed write ends the connection, so the reader stops too. The End is
+// the last frame: anything after it is refused with errSessionEnded.
 func (s *sessionRun) send(kind byte, payload []byte) error {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
+	if s.ended {
+		return errSessionEnded
+	}
+	if kind == interactive.KindEnd {
+		s.ended = true
+	}
 	_ = s.ws.SetWriteDeadline(time.Now().Add(s.w.lost))
 	err := interactive.Send(s.ws, kind, payload)
 	if err != nil {
@@ -696,7 +713,8 @@ func (s *sessionRun) serve(open interactive.Open) (interactive.End, bool) {
 	spec := activator.CmdSpec{RunID: s.g.ID, Process: open.Process, Args: open.Argv,
 		TTY:          &activator.TTYSpec{Term: open.Term, Cols: uint16(open.Cols), Rows: uint16(open.Rows)},
 		Incarnation:  s.rec.Incarnation,
-		AfterSettled: func() { s.settledOnce.Do(func() { close(s.settled) }) }}
+		AfterSettled: func() { s.settledOnce.Do(func() { close(s.settled) }) },
+		OnSuperseded: s.superseded}
 	handle, err := w.launch.RunCmd(lctx, rt, spec)
 	close(launched)
 	ended := lctx.Err() != nil
@@ -724,9 +742,27 @@ func (s *sessionRun) serve(open interactive.Open) (interactive.End, bool) {
 	log.Printf("agent: interactive: %s: session %s started (%s)", s.rec.Host, s.g.ID, handle.Invocation())
 	w.event(s.rec, sessionStartedLine(s.g.ID, s.g.By))
 	_ = s.sendJSON(interactive.KindStatus, interactive.Status{State: interactive.StateStarted})
+	s.notice.start(s.tellSuperseded)
 	end := s.bridge(handle)
 	end.Started = started
 	return end, true
+}
+
+// superseded is the session's CmdSpec.OnSuperseded (#2090): a deploy or
+// restart switched the instance to build live while the session keeps
+// running build kept. The person is told once, after the Started frame
+// and before the End (supersedeGate), by a Status frame their CLI prints,
+// and `carlos logs` gets a line between the session's own two.
+func (s *sessionRun) superseded(kept, live string) {
+	s.notice.notify(kept, live, s.tellSuperseded)
+}
+
+// tellSuperseded logs the notice and sends it. The gate calls it. The log
+// line does not depend on the frame: a connection that fails as the
+// notice is sent still leaves the line in `carlos logs`.
+func (s *sessionRun) tellSuperseded(kept, live string) {
+	s.w.event(s.rec, sessionSupersededLine(s.g.ID, kept, live))
+	_ = s.sendJSON(interactive.KindStatus, interactive.Status{State: interactive.StateSuperseded, Build: kept, Live: live})
 }
 
 // awaitSettled waits for the activator's proof that the session's unit is
@@ -1005,6 +1041,16 @@ wait:
 // sessionStartedLine is RFS-6-C48.
 func sessionStartedLine(id, by string) string {
 	return fmt.Sprintf("interactive session %s opened by %s", id, by)
+}
+
+// sessionSupersededLine is the line for a session that keeps its build
+// after a deploy or restart switched its instance to another (#2090).
+func sessionSupersededLine(id, kept, live string) string {
+	if kept == live {
+		// A restart or a config change: new processes, the same build.
+		return fmt.Sprintf("interactive session %s keeps running as it started. the instance restarted", id)
+	}
+	return fmt.Sprintf("interactive session %s keeps running build %s. build %s is now live", id, kept, live)
 }
 
 // sessionEndedLine is how the session ended: RFS-6-C49 for an exit, C50

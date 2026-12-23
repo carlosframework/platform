@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2276,5 +2277,79 @@ func TestInteractiveWorkerRequestBudget(t *testing.T) {
 	other.pass(context.Background())
 	if got := count.take(); len(got) != 0 {
 		t.Fatalf("a box that does not own the row: %q", got)
+	}
+}
+
+// A session whose generation a swap retires keeps running (#2090), and the
+// worker tells the person on the other end: one Status frame naming the
+// build the session keeps and the build now live, and one line in
+// `carlos logs`. The session then ends as it would have.
+// A session whose connection fails as the notice is sent still gets its
+// line in `carlos logs` (#2090), once, between its own two.
+func TestInteractiveWorkerLogsTheNoticeWhenItsFrameFails(t *testing.T) {
+	wd := newIxWorld(t)
+	var live atomic.Pointer[sessionRun]
+	wd.w.afterOpen = func(s *sessionRun) { live.Store(s) }
+	rec, _ := wd.session()
+	wd.door.wantStatus(t, interactive.StateStarting)
+	wd.door.wantStatus(t, interactive.StateStarted)
+	calls := wd.launch.calls()
+	if len(calls) != 1 || calls[0].OnSuperseded == nil {
+		t.Fatalf("the launch carries no OnSuperseded: %d launches", len(calls))
+	}
+	s := live.Load()
+	s.sendMu.Lock()
+	s.ws.Close()
+	s.sendMu.Unlock()
+	calls[0].OnSuperseded("v1", "v2")
+	wd.launch.handle.finish(instancectl.CmdStatus{State: instancectl.CmdDone, Code: "exited", Status: "0"})
+	wd.launch.handle.term.(*ixTerm).outW.Close()
+	wd.wait()
+	want := "interactive session " + rec.Interactive.ID + " keeps running build v1. build v2 is now live"
+	msgs := wd.eventMsgs()
+	at := slices.Index(msgs, want)
+	if at <= 0 || at == len(msgs)-1 || slices.Index(msgs[at+1:], want) >= 0 {
+		t.Fatalf("events %q, want %q once between the session's own lines", msgs, want)
+	}
+}
+
+func TestInteractiveWorkerTellsASessionANewerBuildIsLive(t *testing.T) {
+	wd := newIxWorld(t)
+	rec, _ := wd.session()
+	wd.door.wantStatus(t, interactive.StateStarting)
+	wd.door.wantStatus(t, interactive.StateStarted)
+	calls := wd.launch.calls()
+	if len(calls) != 1 || calls[0].OnSuperseded == nil {
+		t.Fatalf("the launch carries no OnSuperseded: %d launches", len(calls))
+	}
+	calls[0].OnSuperseded("v1", "v2")
+	f := wd.door.next(t)
+	var st interactive.Status
+	if f.kind != interactive.KindStatus || json.Unmarshal(f.payload, &st) != nil ||
+		st.State != interactive.StateSuperseded || st.Build != "v1" || st.Live != "v2" {
+		t.Fatalf("frame %q %s, want Status superseded v1 -> v2", f.kind, f.payload)
+	}
+	wd.launch.handle.finish(instancectl.CmdStatus{State: instancectl.CmdDone, Code: "exited", Status: "0"})
+	wd.launch.handle.term.(*ixTerm).outW.Close()
+	if e := wd.door.wantEnd(t); e.Reason != interactive.EndExited {
+		t.Fatalf("end %+v", e)
+	}
+	wd.wait()
+	msgs := wd.eventMsgs()
+	want := "interactive session " + rec.Interactive.ID + " keeps running build v1. build v2 is now live"
+	if len(msgs) != 3 || msgs[1] != want {
+		t.Fatalf("events %q, want %q second", msgs, want)
+	}
+	// Told after its End, the session sends nothing more.
+	calls[0].OnSuperseded("v1", "v3")
+	select {
+	case f := <-wd.door.frames:
+		if f.kind != interactive.KindAlive {
+			t.Fatalf("a frame after the End: %q %s", f.kind, f.payload)
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+	if n := len(wd.eventMsgs()); n != 3 {
+		t.Fatalf("%d events after a notice past the End, want 3", n)
 	}
 }

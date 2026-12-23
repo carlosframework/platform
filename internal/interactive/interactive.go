@@ -208,7 +208,8 @@ func (o Open) Check() error {
 }
 
 // Status is a KindStatus frame: how far the session has got before its
-// command runs.
+// command runs, and, after Started, StateSuperseded (#2090) when the
+// instance moves to a newer build or restarts while the session runs.
 type Status struct {
 	State string `json:"state"`
 	// URL, Code and Expires come with StateApproval and StateOwnerApproval:
@@ -217,6 +218,11 @@ type Status struct {
 	URL     string    `json:"url,omitempty"`
 	Code    string    `json:"code,omitempty"`
 	Expires time.Time `json:"expires,omitzero"`
+	// Build and Live come with StateSuperseded: the build the session
+	// keeps running and the build its instance serves now. Every other
+	// state leaves them out.
+	Build string `json:"build,omitempty"`
+	Live  string `json:"live,omitempty"`
 }
 
 const (
@@ -229,6 +235,11 @@ const (
 	// StateOwnerApproval: the requester approved, and the session now waits
 	// for another owner of the account, who approves at URL.
 	StateOwnerApproval = "owner-approval"
+	// StateSuperseded: after StateStarted, a deploy or restart switched the
+	// instance to a newer build (Live) and the session keeps running its
+	// own (Build) until it ends (#2090). The box sends it at most once. A
+	// CLI that does not know the state ignores it.
+	StateSuperseded = "superseded"
 )
 
 // End is a KindEnd frame, the last frame of a session: why it ended and,

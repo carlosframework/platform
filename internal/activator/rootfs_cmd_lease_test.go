@@ -1430,3 +1430,34 @@ func TestASessionLeaseKillHoldsOnlyTheTTYUnit(t *testing.T) {
 		t.Fatalf("events %v: the lease was given back before the tty kill returned", ev)
 	}
 }
+
+// A run that kept its build through a switch (#2090) is still the lease's:
+// with the entry already on a newer generation, the loss kills the run's
+// unit and the run reads as interrupted by the lost lease (C7).
+func TestResidentLeaseLossKillsARunOnAnOlderGeneration(t *testing.T) {
+	host := "shop.example.com"
+	a, b, _ := runLeaseService(t, residentRoute(host))
+	rep := ownedRepUntil(b, func() time.Time { return time.Now().Add(time.Hour) })
+	startResident(t, a, host)
+	run, err := a.RunCmd(context.Background(), residentRoute(host), CmdSpec{RunID: "run_a"})
+	if err != nil {
+		t.Fatalf("RunCmd: %v", err)
+	}
+	// What a switch leaves: the entry serves a newer generation, and the
+	// run's hold still names the one it was admitted against.
+	a.mu.Lock()
+	e := a.entries[host]
+	old := e.gen.N
+	e.gen.N++
+	a.mu.Unlock()
+	if g := a.runGenOf(run); g.N != old {
+		t.Fatalf("the run's generation is %d, want %d", g.N, old)
+	}
+	rep.Load().lose(errors.New("renew: the lock was taken"))
+	waitFor(t, "the run's kill at the loss", func() bool { return len(b.oneShotKills()) > 0 })
+	waitFor(t, "the run interrupted", func() bool {
+		why, _ := run.Interrupted()
+		return why == StopLeaseLost
+	})
+	run.Release()
+}

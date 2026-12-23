@@ -3,12 +3,14 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -164,19 +166,36 @@ func TestARunWaitsForAPendingSwitch(t *testing.T) {
 	}
 }
 
-// A running command on a generation a swap retires is interrupted and
-// settled, and the run reads why: a new release for a release attempt, a
-// restart for a scheduled restart or config change (exit 125, RUN-C75;
-// merge ruling M2).
-func TestARunOnARetiredGenerationIsInterrupted(t *testing.T) {
+// supersededLog records a hold's OnSuperseded calls (#2090).
+type supersededLog struct {
+	mu    sync.Mutex
+	calls [][2]string
+}
+
+func (l *supersededLog) note(kept, live string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, [2]string{kept, live})
+}
+
+func (l *supersededLog) got() [][2]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.calls)
+}
+
+// A running command on a generation a swap retires keeps running that
+// generation's build until it ends on its own (#2090): the swap neither
+// stops it nor waits for it, whatever the swap's cause, and the command is
+// told once which build it keeps and which is live now. The instance
+// serves the new build throughout.
+func TestARunOnARetiredGenerationKeepsRunningItsBuild(t *testing.T) {
 	t.Parallel()
-	for _, c := range []struct {
-		cause Cause
-		why   string
-	}{{CauseRelease, StopRelease}, {CauseRestart, StopRestart}, {CauseConfig, StopRestart}} {
-		t.Run(string(c.cause), func(t *testing.T) {
+	for _, cause := range []Cause{CauseRelease, CauseRestart, CauseConfig} {
+		t.Run(string(cause), func(t *testing.T) {
 			f, cb := newCmdSwapFixture(t)
-			h, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_a"})
+			var log supersededLog
+			h, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_a", OnSuperseded: log.note})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -184,35 +203,50 @@ func TestARunOnARetiredGenerationIsInterrupted(t *testing.T) {
 				t.Fatalf("the run was admitted against %+v, want the incumbent", g)
 			}
 			at := f.attempt(ModeOverlap)
-			at.Cause = c.cause
+			at.Cause = cause
 			if res := f.a.Swap(context.Background(), at, f.newest); res.Outcome != SwapDone {
 				t.Fatalf("Swap = %+v", res)
 			}
-			waitFor(t, "the run interrupted and settled", func() bool {
-				n, _ := cb.unit.stopped()
-				return n == 1 && h.(*cmdRun).h.provenSettled()
-			})
-			if why, at := h.Interrupted(); why != c.why || at.IsZero() {
-				t.Fatalf("Interrupted() = %q at %v, want %q", why, at, c.why)
+			waitFor(t, "the run told it was superseded", func() bool { return len(log.got()) == 1 })
+			if got, want := log.got()[0], [2]string{f.incumbent.Build, at.Build}; got != want {
+				t.Fatalf("OnSuperseded(%q, %q), want (%q, %q)", got[0], got[1], want[0], want[1])
 			}
-			if f.a.entryCount() != 1 {
-				t.Fatal("interrupting the run stopped the instance")
+			// The switch asks for no stop: nothing can be in flight.
+			if askedStop(h) {
+				t.Fatal("the swap asked the run's unit to stop")
+			}
+			if n, _ := cb.unit.stopped(); n != 0 {
+				t.Fatalf("the swap stopped the run's unit %d times", n)
+			}
+			if why, at := h.Interrupted(); why != "" || !at.IsZero() {
+				t.Fatalf("Interrupted() = %q at %v, want none", why, at)
+			}
+			if f.a.runGenOf(h).N != f.incumbent.N {
+				t.Fatal("the run's generation changed under it")
+			}
+			if err := h.Stop(context.Background()); err != nil {
+				t.Fatal(err)
 			}
 			h.Release()
+			if f.a.entryCount() != 1 {
+				t.Fatal("the run's end stopped the instance")
+			}
+			if n := len(log.got()); n != 1 {
+				t.Fatalf("OnSuperseded called %d times, want once", n)
+			}
 		})
 	}
 }
 
 // A run on a retired generation keeps that generation's build in the
-// generations file until the run is proven settled, so root neither
-// restages nor sweeps the bytes the command runs; the settle that proves
-// it releases the pin (merge ruling M2).
+// generations file while it runs and until it is proven settled, so root
+// neither restages nor sweeps the bytes the command runs; the settle that
+// proves it releases the pin (merge ruling M2, #2090).
 func TestARetiredRunKeepsItsBuildPinnedUntilItSettles(t *testing.T) {
 	t.Parallel()
 	f, cb := newCmdSwapFixture(t)
 	path := release.GenerationsPath(t.TempDir())
 	f.a.GenerationsFile = path
-	cb.unit.setSettleErr(errors.New("processes remained"))
 	h, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_a"})
 	if err != nil {
 		t.Fatal(err)
@@ -221,18 +255,20 @@ func TestARetiredRunKeepsItsBuildPinnedUntilItSettles(t *testing.T) {
 	if res.Outcome != SwapDone {
 		t.Fatalf("Swap = %+v", res)
 	}
-	// The count rises as the settle begins; Stop below must not join it.
-	waitFor(t, "the interrupt's failed settle", func() bool {
-		n, _ := cb.unit.stopped()
-		return n >= 1 && h.(*cmdRun).h.settlingDone()
-	})
+	// The file as production last wrote it: never rewritten here, so the
+	// pin's release below is the settle's own republication (onProven).
 	pinned := func() bool { return slices.Contains(readPinPaths(t, path, f.host), f.incumbent.StagedPath) }
-	if err := f.a.persistGenerations(); err != nil {
-		t.Fatal(err)
-	}
 	_, members := f.a.genStateForTest(f.host)
 	if len(members) != 0 {
 		t.Fatalf("the retiring generation is still a member: %v", members)
+	}
+	if !pinned() {
+		t.Fatal("the retired build went from the generations file while its run still ran")
+	}
+	// The run's own stop fails once: the build stays pinned.
+	cb.unit.setSettleErr(errors.New("processes remained"))
+	if err := h.Stop(context.Background()); err == nil {
+		t.Fatal("Stop succeeded with a failing settle")
 	}
 	if !pinned() {
 		t.Fatal("the retired build went from the generations file while its run was unsettled")
@@ -328,11 +364,11 @@ func TestARunEndedDuringASwitchWaitNeverStarts(t *testing.T) {
 	}
 }
 
-// A run on a generation a swap retires, whose interruption's stop fails
-// once while the instance stays awake: the sweeps alone retry the settle,
-// actStopTimeout apart, prove it, drop the retired build's pin, and the
-// next run is admitted. The run's handle and the pin stay until then
-// (re-review 6).
+// A run on a generation a swap retired, whose own stop (its command ended,
+// or reached its timeout) fails once while the instance stays awake: the
+// sweeps alone retry the settle, actStopTimeout apart, prove it, drop the
+// retired build's pin, and the next run is admitted. The run's handle and
+// the pin stay until then (re-review 6, #2090).
 func TestARetiredRunsFailedStopIsSettledBySweeps(t *testing.T) {
 	t.Parallel()
 	for _, released := range []bool{false, true} {
@@ -340,7 +376,6 @@ func TestARetiredRunsFailedStopIsSettledBySweeps(t *testing.T) {
 			f, cb := newCmdSwapFixture(t)
 			path := release.GenerationsPath(t.TempDir())
 			f.a.GenerationsFile = path
-			cb.unit.setSettleErr(errors.New("instance control: 502 mid-roll"))
 			h, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_a"})
 			if err != nil {
 				t.Fatal(err)
@@ -348,23 +383,23 @@ func TestARetiredRunsFailedStopIsSettledBySweeps(t *testing.T) {
 			if res := f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest); res.Outcome != SwapDone {
 				t.Fatalf("Swap = %+v", res)
 			}
-			waitFor(t, "the interruption's failed stop", func() bool {
-				n, _ := cb.unit.stopped()
-				return n == 1 && h.(*cmdRun).h.settlingDone()
-			})
-			if why, _ := h.Interrupted(); why != StopRelease {
-				t.Fatalf("Interrupted() = %q, want %q", why, StopRelease)
+			cb.unit.setSettleErr(errors.New("instance control: 502 mid-roll"))
+			if err := h.Stop(context.Background()); err == nil {
+				t.Fatal("Stop succeeded with a failing settle")
+			}
+			if n, _ := cb.unit.stopped(); n != 1 {
+				t.Fatalf("stops %d, want the run's own", n)
+			}
+			if why, _ := h.Interrupted(); why != "" {
+				t.Fatalf("Interrupted() = %q, want none: the run ended on its own", why)
 			}
 			if released {
-				h.Release() // the worker wrote 125 and let go, its own Stop failed too
+				h.Release() // the worker wrote its result and let go
 			}
 			if _, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_b"}); !errors.Is(err, ErrCmdBusy) {
 				t.Fatalf("a run while the retired one is unproven: %v, want ErrCmdBusy", err)
 			}
 			pinned := func() bool {
-				if err := f.a.persistGenerations(); err != nil {
-					t.Fatal(err)
-				}
 				return slices.Contains(readPinPaths(t, path, f.host), f.incumbent.StagedPath)
 			}
 			if !pinned() {
@@ -382,9 +417,7 @@ func TestARetiredRunsFailedStopIsSettledBySweeps(t *testing.T) {
 			if n, _ := cb.unit.stopped(); n != 2 {
 				t.Fatalf("stops %d, want the failed one and the sweep's", n)
 			}
-			if pinned() {
-				t.Fatal("the retired build is still pinned after its run was proven stopped")
-			}
+			waitFor(t, "the pin released", func() bool { return !pinned() })
 			if !released {
 				h.Release()
 			}
@@ -398,6 +431,14 @@ func TestARetiredRunsFailedStopIsSettledBySweeps(t *testing.T) {
 			}
 		})
 	}
+}
+
+// askedStop reports whether a stop was ever asked for h's unit.
+func askedStop(h CmdHandle) bool {
+	hold := h.(*cmdRun).h
+	hold.mu.Lock()
+	defer hold.mu.Unlock()
+	return hold.asked
 }
 
 // settlingDone reports whether no settle attempt is in flight.
@@ -560,20 +601,21 @@ func TestARunWhoseBuildRecordFailsOrIsOvertakenNeverStarts(t *testing.T) {
 	})
 }
 
-// Rootfs apps Plan 6 Task 9: a session on a generation a swap retires is
-// interrupted and settled as a run is (interruptCmdsLocked), and reads
-// why. Its interruption's settle fails once: the retired build stays
-// pinned in the generations file, a run is still admitted beside it (the
-// session holds the tty unit, not the cmd unit), and the sweeps alone
-// retry the settle while the instance stays awake, prove it and drop the
-// pin. The cmd unit is never touched.
-func TestASessionIsInterruptedWhenItsGenerationRetires(t *testing.T) {
+// A session on a generation a swap retires keeps running that build
+// (#2090), as a run does, and is told so once. A run is still admitted
+// beside it (the session holds the tty unit, not the cmd unit). Its own
+// stop fails once: the retired build stays pinned in the generations file,
+// and the sweeps alone retry the settle while the instance stays awake,
+// prove it and drop the pin. The cmd unit is never touched by any of it.
+func TestASessionKeepsRunningWhenItsGenerationRetires(t *testing.T) {
 	t.Parallel()
 	f, cb := newCmdSwapFixture(t)
 	path := release.GenerationsPath(t.TempDir())
 	f.a.GenerationsFile = path
-	cb.ttyUnit.setSettleErr(errors.New("instance control: 502 mid-roll"))
-	h, err := f.a.RunCmd(context.Background(), testRoute(f.host), sessionSpec("ses_a"))
+	var log supersededLog
+	spec := sessionSpec("ses_a")
+	spec.OnSuperseded = log.note
+	h, err := f.a.RunCmd(context.Background(), testRoute(f.host), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,17 +627,24 @@ func TestASessionIsInterruptedWhenItsGenerationRetires(t *testing.T) {
 	if res := f.a.Swap(context.Background(), at, f.newest); res.Outcome != SwapDone {
 		t.Fatalf("Swap = %+v", res)
 	}
-	waitFor(t, "the interruption's failed stop", func() bool {
-		n, _ := cb.ttyUnit.stopped()
-		return n == 1 && h.(*cmdRun).h.settlingDone()
-	})
-	if why, at := h.Interrupted(); why != StopRelease || at.IsZero() {
-		t.Fatalf("Interrupted() = %q at %v, want %q", why, at, StopRelease)
+	waitFor(t, "the session told it was superseded", func() bool { return len(log.got()) == 1 })
+	if got, want := log.got()[0], [2]string{f.incumbent.Build, at.Build}; got != want {
+		t.Fatalf("OnSuperseded(%q, %q), want (%q, %q)", got[0], got[1], want[0], want[1])
+	}
+	if askedStop(h) {
+		t.Fatal("the swap asked the session's unit to stop")
+	}
+	if n, _ := cb.ttyUnit.stopped(); n != 0 {
+		t.Fatalf("the swap stopped the session's unit %d times", n)
+	}
+	if why, _ := h.Interrupted(); why != "" {
+		t.Fatalf("Interrupted() = %q, want none", why)
+	}
+	cb.ttyUnit.setSettleErr(errors.New("instance control: 502 mid-roll"))
+	if err := h.Stop(context.Background()); err == nil {
+		t.Fatal("Stop succeeded with a failing settle")
 	}
 	pinned := func() bool {
-		if err := f.a.persistGenerations(); err != nil {
-			t.Fatal(err)
-		}
 		return slices.Contains(readPinPaths(t, path, f.host), f.incumbent.StagedPath)
 	}
 	if !pinned() {
@@ -615,12 +664,49 @@ func TestASessionIsInterruptedWhenItsGenerationRetires(t *testing.T) {
 	waitFor(t, "the sweep's retry proving the session stopped", func() bool { return h.(*cmdRun).h.provenSettled() })
 	waitFor(t, "the pin released", func() bool { return !pinned() })
 	if f.a.entryCount() != 1 {
-		t.Fatal("interrupting the session stopped the instance")
+		t.Fatal("the session's end stopped the instance")
 	}
 	if n, _ := cb.unit.stopped(); n != 1 {
 		t.Fatalf("the cmd unit was stopped %d times, want once (the run's own Stop)", n)
 	}
 	h.Release()
+}
+
+// What a swap leaves running, a stop of the instance itself still ends
+// (#2090): a session and a run that kept their build through a switch are
+// interrupted by the next instance stop, with its reason, and settled
+// before the instance is released.
+func TestAnInstanceStopEndsCommandsAKeptBuildLeftRunning(t *testing.T) {
+	t.Parallel()
+	f, cb := newCmdSwapFixture(t)
+	ses, err := f.a.RunCmd(context.Background(), testRoute(f.host), sessionSpec("ses_a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest); res.Outcome != SwapDone {
+		t.Fatalf("Swap = %+v", res)
+	}
+	f.a.Bounce(f.host)
+	waitFor(t, "the instance stopped", func() bool { return f.a.entryCount() == 0 })
+	for name, h := range map[string]CmdHandle{"session": ses, "run": run} {
+		if !h.(*cmdRun).h.provenSettled() {
+			t.Fatalf("the %s is not proven settled after the instance stopped", name)
+		}
+		if why, _ := h.Interrupted(); why != StopRestart {
+			t.Fatalf("the %s's Interrupted() = %q, want %q", name, why, StopRestart)
+		}
+		h.Release()
+	}
+	if n, _ := cb.ttyUnit.stopped(); n != 1 {
+		t.Fatalf("the tty unit was stopped %d times, want once", n)
+	}
+	if n, _ := cb.unit.stopped(); n != 1 {
+		t.Fatalf("the cmd unit was stopped %d times, want once", n)
+	}
 }
 
 // A session's start in flight refuses an overlap swap's admission, as a
@@ -652,4 +738,202 @@ func TestASessionStartInFlightRefusesAnOverlapSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.h.Release()
+}
+
+// A session that keeps its build through a switch keeps the memory its
+// generation ran in (#2090): a release that drops from the 1 GiB children
+// tier to 512 MiB restores the parent to 1 GiB while the session may run.
+// A second overlap with the session still open raises from that 1 GiB,
+// not from the incumbent's own 512 MiB, and restores to 1 GiB again.
+// Nothing shrinks the parent when the session ends; the next overlap after
+// that raises and restores at the successor's own tier.
+func TestACommandOnARetiredGenerationKeepsItsMemory(t *testing.T) {
+	t.Parallel()
+	const gib, half = int64(1 << 30), int64(1 << 29)
+	f, _ := newCmdSwapFixture(t)
+	f.b.tiers = map[string]cgroup.Limit{"v1": cgroup.TierChildren, "v2": cgroup.TierDefault}
+	count := func(ev string) int {
+		n := 0
+		for _, e := range f.b.events() {
+			if e == ev {
+				n++
+			}
+		}
+		return n
+	}
+	restoreGib, restoreHalf := fmt.Sprintf("restore:%d", gib), fmt.Sprintf("restore:%d", half)
+	h, err := f.a.RunCmd(context.Background(), testRoute(f.host), sessionSpec("ses_a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest); res.Outcome != SwapDone {
+		t.Fatalf("Swap = %+v", res)
+	}
+	if count(restoreGib) != 1 || count(restoreHalf) != 0 {
+		t.Fatalf("events %v: want one %s and no %s while the session runs", f.b.events(), restoreGib, restoreHalf)
+	}
+	f.a.sweepOnce()
+	restart := func() {
+		t.Helper()
+		at := f.attempt(ModeOverlap)
+		at.Cause = CauseRestart
+		if res := f.a.Swap(context.Background(), at, f.newest); res.Outcome != SwapDone {
+			t.Fatalf("restart Swap = %+v", res)
+		}
+	}
+	restart()
+	// The first swap's incumbent was v1 itself; the restart's is v2.
+	if count(fmt.Sprintf("raise:%d+%d", gib, half)) != 2 || count(fmt.Sprintf("raise:%d+%d", half, half)) != 0 {
+		t.Fatalf("events %v: want the restart's raise to keep the session's 1 GiB as the incumbent's share", f.b.events())
+	}
+	if count(restoreGib) != 2 || count(restoreHalf) != 0 {
+		t.Fatalf("events %v: want the second restore at 1 GiB too", f.b.events())
+	}
+	if err := h.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	f.a.sweepOnce()
+	if n := count(restoreHalf); n != 0 {
+		t.Fatalf("events %v: the parent was shrunk when the session ended", f.b.events())
+	}
+	restart()
+	if n := count(fmt.Sprintf("raise:%d+%d", half, half)); n != 1 {
+		t.Fatalf("events %v: want the next overlap to raise from the successor's own tier", f.b.events())
+	}
+	if n := count(restoreHalf); n != 1 {
+		t.Fatalf("events %v: want the next overlap to restore to 512 MiB", f.b.events())
+	}
+}
+
+// A restore that fails under a session kept on a larger build is retried
+// by the sweep at that build's tier (#2090), never at the successor's
+// smaller one, and nothing shrinks the parent after the session ends.
+func TestAFailedRestoreUnderAKeptCommandIsRetriedAtItsTier(t *testing.T) {
+	t.Parallel()
+	const gib, half = int64(1 << 30), int64(1 << 29)
+	f, _ := newCmdSwapFixture(t)
+	f.b.tiers = map[string]cgroup.Limit{"v1": cgroup.TierChildren, "v2": cgroup.TierDefault}
+	f.b.restoreFails = 1
+	count := func(ev string) int {
+		n := 0
+		for _, e := range f.b.events() {
+			if e == ev {
+				n++
+			}
+		}
+		return n
+	}
+	restoreGib, restoreHalf := fmt.Sprintf("restore:%d", gib), fmt.Sprintf("restore:%d", half)
+	h, err := f.a.RunCmd(context.Background(), testRoute(f.host), sessionSpec("ses_a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest); res.Outcome != SwapDone {
+		t.Fatalf("Swap = %+v", res)
+	}
+	if count(restoreGib) != 1 {
+		t.Fatalf("events %v: want the failed restore at 1 GiB", f.b.events())
+	}
+	raised := func() bool {
+		f.a.mu.Lock()
+		defer f.a.mu.Unlock()
+		e := f.a.entries[f.host]
+		return e.ops.raised || e.ops.restoring
+	}
+	if !raised() {
+		t.Fatal("a failed restore cleared raised")
+	}
+	f.a.sweepOnce()
+	waitFor(t, "the sweep's retry", func() bool { return !raised() })
+	if count(restoreGib) != 2 || count(restoreHalf) != 0 {
+		t.Fatalf("events %v: want the retry at 1 GiB and nothing at 512 MiB", f.b.events())
+	}
+	if err := h.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.Release()
+	f.a.sweepOnce()
+	if raised() || count(restoreHalf) != 0 {
+		t.Fatalf("events %v: the sweep touched the parent after the session ended", f.b.events())
+	}
+}
+
+// Two switches in a row (#2090): a release v1 -> v2, then a restart on v2.
+// A session on generation 1 is told once, at the first switch, keeps
+// generation 1's build pinned through both, and does not hold up the
+// second swap's admission. A session admitted on generation 2 is told at
+// the restart, with the same build on both sides. A run whose stop was
+// asked before a switch is told nothing.
+func TestCommandsThroughTwoSwitches(t *testing.T) {
+	t.Parallel()
+	f, cb := newCmdSwapFixture(t)
+	path := release.GenerationsPath(t.TempDir())
+	f.a.GenerationsFile = path
+	var first supersededLog
+	spec := sessionSpec("ses_a")
+	spec.OnSuperseded = first.note
+	ses, err := f.a.RunCmd(context.Background(), testRoute(f.host), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A run asked to stop before the switch, its settle still failing.
+	var asked supersededLog
+	cb.unit.setSettleErr(errors.New("processes remained"))
+	run, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_a", OnSuperseded: asked.note})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Stop(context.Background()); err == nil {
+		t.Fatal("Stop succeeded with a failing settle")
+	}
+	if res := f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest); res.Outcome != SwapDone {
+		t.Fatalf("release Swap = %+v", res)
+	}
+	waitFor(t, "the first notice", func() bool { return len(first.got()) == 1 })
+	if got := first.got()[0]; got != [2]string{f.incumbent.Build, "v2"} {
+		t.Fatalf("first notice %q", got)
+	}
+	// The asked run settles on the sweep's retry, freeing the cmd slot for
+	// a run on generation 2 (the session keeps the tty slot).
+	cb.unit.setSettleErr(nil)
+	run.Release()
+	f.clk.advance(actStopTimeout)
+	f.a.sweepOnce()
+	waitFor(t, "the asked run settled", func() bool { return run.(*cmdRun).h.provenSettled() })
+	var second supersededLog
+	run2, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_b", OnSuperseded: second.note})
+	if err != nil {
+		t.Fatalf("a run on generation 2: %v", err)
+	}
+	at := f.attempt(ModeOverlap)
+	at.Cause = CauseRestart
+	if res := f.a.Swap(context.Background(), at, f.newest); res.Outcome != SwapDone {
+		t.Fatalf("restart Swap with a generation-1 session open = %+v", res)
+	}
+	waitFor(t, "the restart's notice", func() bool { return len(second.got()) == 1 })
+	if got := second.got()[0]; got != [2]string{"v2", "v2"} {
+		t.Fatalf("restart notice %q, want the same build on both sides", got)
+	}
+	if n := len(first.got()); n != 1 {
+		t.Fatalf("the generation-1 session was told %d times, want once", n)
+	}
+	if n := len(asked.got()); n != 0 {
+		t.Fatalf("a run already asked to stop was told %d times", n)
+	}
+	if !slices.Contains(readPinPaths(t, path, f.host), f.incumbent.StagedPath) {
+		t.Fatal("generation 1's build lost its pin while its session runs")
+	}
+	if askedStop(ses) || askedStop(run2) {
+		t.Fatal("a switch asked a surviving command to stop")
+	}
+	for _, h := range []CmdHandle{ses, run2} {
+		if err := h.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		h.Release()
+	}
+	waitFor(t, "generation 1's pin released", func() bool {
+		return !slices.Contains(readPinPaths(t, path, f.host), f.incumbent.StagedPath)
+	})
 }

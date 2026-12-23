@@ -85,8 +85,8 @@ type CmdSpec struct {
 	// returns on every path that starts no unit (each refusal, an abandon,
 	// a start that returned no unit). Otherwise the settle that first
 	// proves the unit gone calls it, after that proof is published (the
-	// run's own Stop, the instance's stop, a swap's interruption, the
-	// sweep's retry, the lease-loss stop), in the settle's own goroutine:
+	// run's own Stop, the instance's stop, the sweep's retry, the
+	// lease-loss stop), in the settle's own goroutine:
 	// a Stop returns once termination is proven and does not wait for it
 	// (fix round 2). It is never called while the proof is missing: an
 	// agent that exits first leaves the files to the next agent's boot
@@ -94,6 +94,16 @@ type CmdSpec struct {
 	// Stop or the Service's Shutdown: a stop or shutdown may be waiting on
 	// the run it is called for.
 	AfterSettled func()
+	// OnSuperseded, when set, is called at most once, with no lock held and
+	// on its own goroutine, when an overlap swap switches the instance to a
+	// newer generation while this run or session still runs the one it
+	// was admitted against (#2090). The command is not stopped: it keeps
+	// its build (kept) until it ends, and the instance serves live from
+	// then on. kept equals live after a restart or a config change: the
+	// instance has new processes on the same build, and the command keeps
+	// the processes' settings it started with. Neither is ever empty. It
+	// must not call the run's Stop or the Service's Shutdown.
+	OnSuperseded func(kept, live string)
 
 	// serving is the serving generation's staged build, set by RunCmd at its
 	// last awake check when that generation names one, generations on or

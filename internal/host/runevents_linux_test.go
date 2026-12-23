@@ -47,6 +47,38 @@ func TestRunLogsItsStartAndItsEnd(t *testing.T) {
 	}
 }
 
+// A run whose generation a swap retires keeps running its build (#2090),
+// and says so in `carlos logs` between its start and its end.
+func TestRunThatKeepsItsBuildAfterASwitchSaysSo(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	rec, req := pickedRun(t, s, 60)
+	h := &fakeHandle{polls: make(chan instancectl.CmdStatus, 1)}
+	h.polls <- instancectl.CmdStatus{State: instancectl.CmdDone, InvocationID: "inv1", Result: "success", Status: "0", Code: "0"}
+	var events eventLog
+	w := execWorker(t, s, &fakeLauncher{handle: h, supersede: &[2]string{"v1", "v2"}}, "boot-1")
+	w.events = &events
+	runOn(t, w, s, rec, req, newRunHandle())
+	ev := events.all()
+	if len(ev) != 3 {
+		t.Fatalf("events %+v, want a start, the notice and an end", ev)
+	}
+	want := loggedEvent{rec.Account, rec.App, rec.Host, applog.LevelInfo, "run " + req.ID + " keeps running build v1. build v2 is now live"}
+	if ev[1] != want {
+		t.Errorf("notice %+v, want %+v", ev[1], want)
+	}
+}
+
+// After a restart or a config change the build is the same on both sides,
+// and the line says the instance restarted instead (#2090).
+func TestRunSupersededLineAfterARestart(t *testing.T) {
+	if got, want := runSupersededLine("run_a", "v1", "v1"), "run run_a keeps running as it started. the instance restarted"; got != want {
+		t.Fatalf("%q, want %q", got, want)
+	}
+	if got, want := sessionSupersededLine("tty_a", "v1", "v1"), "interactive session tty_a keeps running as it started. the instance restarted"; got != want {
+		t.Fatalf("%q, want %q", got, want)
+	}
+}
+
 // A run the box does not start logs only that it did not start, and why.
 func TestRunNotStartedLogsOnlyItsEnd(t *testing.T) {
 	cases := []struct {

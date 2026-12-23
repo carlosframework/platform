@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/registry"
@@ -155,10 +156,21 @@ type cmdHold struct {
 	// gen is the generation the run was admitted against (merge ruling
 	// M2): its number and its exe pin. RunCmd sets it under a.mu with
 	// starting, and it is never written again. The command execs gen's
-	// build; a swap or a scheduled restart that retires gen interrupts
-	// the run (interruptCmdsLocked), and the generations file names gen's
-	// build until the run is proven settled (entryGenerationsLocked).
+	// build and keeps it when an overlap swap or a scheduled restart
+	// retires gen (#2090; supersedeCmdsLocked), and the generations file
+	// names gen's build until the run is proven settled
+	// (entryGenerationsLocked).
 	gen Gen
+	// onSuperseded is the run's CmdSpec.OnSuperseded, called at most once
+	// (supersededOnce) when gen retires while the hold may be running. Set
+	// before the hold is attached and never written again.
+	onSuperseded   func(kept, live string)
+	supersededOnce sync.Once
+	// keptTier is the retiring generation's tier, written under a.mu at
+	// the switch that leaves this command on gen's build (#2090): the
+	// parent is not restored below it while the hold may run
+	// (restoreTierLocked). Zero until then.
+	keptTier cgroup.Limit
 	// onProven, when set, runs once a settle has proven the unit gone,
 	// with no lock held: RunCmd's republication of the generations file,
 	// whose pin for gen may have been this run's alone. Set before the
@@ -499,25 +511,42 @@ func cmdOwnershipLocked(a *Service, e *actEntry) string {
 // besides the successor's own done.
 var cmdSwitchPoll = 100 * time.Millisecond
 
-// interruptCmdsLocked interrupts every run and session of e admitted
-// against generation n, which is retiring (merge ruling M2): each unit is
-// stopped and settled off a.mu, and the command learns why, which the
-// member reads as interrupted (exit 125, RUN-C75). A settle that fails
-// leaves the hold unproven: its own Stop or the instance's next stop
-// tries again, and the generations file keeps naming n's build until one
-// succeeds. The caller holds a.mu.
-func (a *Service) interruptCmdsLocked(e *actEntry, n uint64, why string) {
+// supersedeCmdsLocked is a switch from generation retiring to live
+// reaching the runs and sessions of e admitted against retiring (#2090).
+// None is stopped: a command keeps the build it started on until it ends
+// on its own, at its own limits, or at a stop of the instance itself, as
+// a one-off process survives a release. The generations file keeps naming
+// retiring's build until each is proven settled (entryGenerationsLocked),
+// so the bytes it runs stay on disk. Each hold whose command has not been
+// asked to stop is told once, through its OnSuperseded, on its own
+// goroutine. kept and live are the same build after a restart or a config
+// change, which swaps processes without a new build. Until #2090 this
+// stopped them (merge ruling M2's "a command never outlives the build it
+// was started from"). The caller holds a.mu.
+func (a *Service) supersedeCmdsLocked(e *actEntry, retiring, live Gen) {
 	for _, h := range holdsLocked(e) {
-		if h.gen.N != n {
+		if h.gen.N != retiring.N {
 			continue
 		}
-		go func(h *cmdHold) {
-			ctx, cancel := context.WithTimeout(context.Background(), cmdStopBound)
-			defer cancel()
-			if err := h.stop(ctx, why); err != nil {
-				log.Printf("activator: %s: run %s on retired generation %d is not proven stopped: %v; the sweep tries again", e.host, h.runID, n, err)
-			}
-		}(h)
+		h.keptTier = cgroup.MaxLimit(h.keptTier, retiring.Tier)
+		if h.onSuperseded == nil {
+			continue
+		}
+		h.mu.Lock()
+		asked := h.asked
+		h.mu.Unlock()
+		// A command already asked to stop is ending; and with no build
+		// name on either side there is nothing true to tell.
+		if asked || retiring.Build == "" || live.Build == "" {
+			continue
+		}
+		// Counted like a settle's callbacks (Service.background): a test
+		// waits for it before its files go.
+		a.background.Add(1)
+		go func() {
+			defer a.background.Add(-1)
+			h.supersededOnce.Do(func() { h.onSuperseded(retiring.Build, live.Build) })
+		}()
 	}
 }
 
@@ -661,7 +690,7 @@ func (a *Service) oneShotHeadroom(rep Rep) error {
 
 // retryCmdSettlesLocked is the sweep's retry of every run and session of
 // e whose stop was asked for and is not proven (re-review 6): one
-// interrupted when a swap retired its generation, one whose own Stop
+// interrupted by a stop of the instance, one whose own Stop
 // failed, and a released one left unsettled. It runs whatever state e is
 // in, pending stop or awake, so an instance that stays awake still gets
 // its commands proven, their pins dropped and later ones admitted. Each
@@ -786,6 +815,7 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 	h := newCmdHold(spec.RunID, role, pcancel, a.now)
 	h.settles = &a.background
 	h.afterSettled = spec.AfterSettled
+	h.onSuperseded = spec.OnSuperseded
 	a.mu.Lock()
 	e := a.entries[rt.Host]
 	switch {
