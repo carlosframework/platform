@@ -164,10 +164,7 @@ func TestOneChannelAppKeepsCanariesAndRollback(t *testing.T) {
 	if !strings.Contains(main, `/apps/solocan/rollback"`) {
 		t.Errorf("one-channel app page hides the rollback control:\n%s", main)
 	}
-	if !strings.Contains(main, "Roll back") {
-		t.Errorf("one-channel app page has no rollback button:\n%s", main)
-	}
-	if n := strings.Count(main, ">Roll back</button>"); n != 1 {
+	if n := strings.Count(main, ">Roll back to v1</button>"); n != 1 {
 		t.Errorf("one-channel app page has %d Roll back buttons, want 1:\n%s", n, main)
 	}
 	// And still none of the vocabulary the one-channel rule hides: no ladder
@@ -183,17 +180,11 @@ func TestOneChannelAppKeepsCanariesAndRollback(t *testing.T) {
 	}
 }
 
-// TestOneChannelAppOverviewHidesFlowDiagram pins the CRITICAL finding from
-// the Task 9 review: the OVERVIEW page (/a/{sqid}/apps/{app}, what spec §5
-// calls "the app page") draws its own release-flow diagram
-// (app_overview.html's {{template "flow" .}}, flow.go), completely
-// independent of the Releases tab's ladder card — and flow.go hardcoded the
-// legacy edge/beta/live path unconditionally. A one-channel pipeline must
-// hide it exactly as it hides the ladder card, and with real content on the
-// entry channel (a fresh, truly empty app never shows the diagram at all,
-// legacy or not — Show only goes true once something is actually held or
-// addressed — so this only proves the fix with something to leak).
-func TestOneChannelAppOverviewHidesFlowDiagram(t *testing.T) {
+// TestOneChannelAppOverviewHidesTheLegacyPath: the Overview draws the app's
+// release path (releaseSteps), and a one-channel app has one step, never the
+// legacy edge/beta/live. With real content on the entry channel, so there is
+// something to leak.
+func TestOneChannelAppOverviewHidesTheLegacyPath(t *testing.T) {
 	fx := newConsoleFixture(t)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-hide-flow")
 	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
@@ -209,16 +200,15 @@ func TestOneChannelAppOverviewHidesFlowDiagram(t *testing.T) {
 		t.Fatalf("app overview page = %d", status)
 	}
 	assertNoChannelVocabulary(t, body)
-	if strings.Contains(body, "Promoting is what moves it") {
-		t.Errorf("one-channel app overview page still draws the flow diagram:\n%s", body)
+	if path := section(t, body, `<ol class="path">`, "</ol>"); strings.Count(path, "<li ") != 1 {
+		t.Errorf("a one-channel app's path has more than its one step:\n%s", path)
 	}
 }
 
-// TestMultiChannelFlowDrawsPipelineChannels pins the other half of the same
-// CRITICAL finding: a MULTI-channel pipelined app's flow diagram must draw
-// the app's OWN declared channels, in order — not the frozen edge/beta/live
-// path, which a pipeline named edge/production simply does not have.
-func TestMultiChannelFlowDrawsPipelineChannels(t *testing.T) {
+// TestMultiChannelPathDrawsPipelineChannels: a multi-channel pipelined app's
+// path is its OWN declared channels, in order, not the frozen edge/beta/live,
+// which a pipeline named edge/production does not have.
+func TestMultiChannelPathDrawsPipelineChannels(t *testing.T) {
 	fx := newConsoleFixture(t)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-flow-multi")
 	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new",
@@ -237,18 +227,13 @@ func TestMultiChannelFlowDrawsPipelineChannels(t *testing.T) {
 
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/multiflow"))
-	edgeLabel, prodLabel := `<p class="flow-label">edge</p>`, `<p class="flow-label">production</p>`
-	if !strings.Contains(body, edgeLabel) {
-		t.Fatalf("flow diagram does not draw the entry channel:\n%s", body)
+	path := section(t, body, `<ol class="path">`, "</ol>")
+	i, j := strings.Index(path, `data-step="edge"`), strings.Index(path, `data-step="production"`)
+	if i < 0 || j < i {
+		t.Fatalf("the path does not show edge before production:\n%s", path)
 	}
-	if !strings.Contains(body, prodLabel) {
-		t.Fatalf("flow diagram does not draw the app's own second channel:\n%s", body)
-	}
-	if strings.Contains(body, `<p class="flow-label">beta</p>`) || strings.Contains(body, `<p class="flow-label">live</p>`) {
-		t.Fatalf("flow diagram still draws the legacy edge/beta/live path for a pipelined app:\n%s", body)
-	}
-	if i, j := strings.Index(body, edgeLabel), strings.Index(body, prodLabel); i < 0 || j < 0 || i > j {
-		t.Fatalf("channels are not drawn in pipeline order (edge before production):\n%s", body)
+	if n := strings.Count(path, "data-step="); n != 2 {
+		t.Fatalf("the path has %d steps, want the app's own two:\n%s", n, path)
 	}
 }
 
@@ -411,7 +396,7 @@ func TestPendingCardShowsQuorumProgress(t *testing.T) {
 		t.Fatalf("propose promote = %d", status)
 	}
 
-	_, _, body := get(t, c, fx.u("/apps/queue"))
+	_, _, body := get(t, c, fx.u("/apps/queue/releases"))
 	card := section(t, body, `<section class="banner pending-promote"`, "</section>")
 	if !strings.Contains(card, "<code>v1</code>") || !strings.Contains(card, `<span class="chip chip-env">prod</span>`) {
 		t.Fatalf("pending card does not name the proposed change:\n%s", body)
@@ -430,7 +415,11 @@ func TestPendingCardShowsQuorumProgress(t *testing.T) {
 	fx.setUser("sam@keymail.dev")
 	cm := newBrowser(t)
 	signUp(t, fx, cm, "code-sam-confirm")
-	_, _, mbody := get(t, cm, fx.u("/apps/queue"))
+	// The Overview tells them there is something to approve, and where.
+	if _, _, ov := get(t, cm, fx.u("/apps/queue")); !strings.Contains(ov, stateCopy["lead.approval"]) || !strings.Contains(ov, "/apps/queue/releases#pending-") {
+		t.Fatalf("the Overview does not ask the second member for their approval:\n%s", ov)
+	}
+	_, _, mbody := get(t, cm, fx.u("/apps/queue/releases"))
 	id := pendingIDFromBody(t, mbody)
 	status2, _, _ := postGated(t, fx, cm, fx.u("/apps/queue/pending/"+id+"/confirm"),
 		url.Values{"csrf": {sessionToken(t, fx, cm)}})
@@ -440,7 +429,7 @@ func TestPendingCardShowsQuorumProgress(t *testing.T) {
 	if p := fx.channelVersion(t, "queue", "prod"); p.Version != "v1" {
 		t.Fatalf("prod = %s after quorum was met, want v1", p.Version)
 	}
-	_, _, doneBody := get(t, c, fx.u("/apps/queue"))
+	_, _, doneBody := get(t, c, fx.u("/apps/queue/releases"))
 	if strings.Contains(doneBody, `class="banner pending-promote"`) || strings.Contains(doneBody, " of 2 confirmed") {
 		t.Fatalf("pending card still shows the change after it was carried out:\n%s", doneBody)
 	}

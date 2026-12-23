@@ -53,8 +53,8 @@ func TestJourneyCreate(t *testing.T) {
 	}
 	_, _, body = get(t, c, fx.ts.URL+loc+"?app=wrong&account=wrong&console=wrong")
 	cmd := "carlos deploy --console " + fx.srv.cfg.Origin + " --account-id bab --app shop"
-	pageHas(t, "first release", body, `data-stage="ready"`, journeyCopy["agent"], journeyCopy["manual"], cmd+" --version 1 --kind static ./public", cmd+" --version 1 --kind binary ./app-linux-arm64", "carlos auth login --console "+fx.ts.URL+" --no-wait", "--wait", journeyCopy["skills"], "Recent activity", "Runs in London (UK).")
-	pageLacks(t, "first release", body, "--host ", "--console wrong", `href="https://shop.bab.example.com"`, "it&#39;s yours", "Vital statistics")
+	pageHas(t, "first release", body, esc(say("new", "app", "shop")), journeyCopy["agent"], journeyCopy["manual"], cmd+" --version 1 --kind static ./public", cmd+" --version 1 --kind binary ./app-linux-arm64", "carlos auth login --console "+fx.ts.URL+" --no-wait", "--wait", journeyCopy["skills"], stateCopy["new.line"])
+	pageLacks(t, "first release", body, "--host ", "--console wrong", `href="https://shop.bab.example.com"`, "it&#39;s yours", `class="slots"`)
 	_, _, body = get(t, c, fx.u("/apps/shop/releases"))
 	pageHas(t, "releases", body, "/apps/shop?guide=1#deploy")
 	pageLacks(t, "releases", body, "carlos ship --app shop")
@@ -101,11 +101,11 @@ func TestJourneyReleaseObservations(t *testing.T) {
 	rt.Status = "ready"
 	fx.addRoute(t, rt)
 	body = overview("")
-	pageHas(t, "live", body, `data-stage="live"`, `href="https://shop.bab.example.com"`, journeyCopy["how"], "--host shop.bab.example.com", "Vital statistics")
+	pageHas(t, "live", body, `data-stage="live"`, `href="https://shop.bab.example.com"`, journeyCopy["how"], "--host shop.bab.example.com", `class="slots"`)
 	pageLacks(t, "live", body, "--version 1")
 	fx.srv.opNow = func() time.Time { return time.Now().Add(25 * time.Hour) }
 	body = overview("?guide=1")
-	pageHas(t, "settled", body, `id="deploy" open`, journeyCopy["how"], "Vital statistics")
+	pageHas(t, "settled", body, `id="deploy" open`, journeyCopy["how"], `class="slots"`)
 	pageLacks(t, "settled", body, `data-stage="`, "--version 1")
 	fx.srv.opNow = nil
 	rt.Host = "second.example.com"
@@ -136,7 +136,7 @@ func TestJourneyIncompleteReads(t *testing.T) {
 	_, _, body := get(t, c, fx.u("/apps/new"))
 	pageLacks(t, "no domain", body, `id="app-suffix"`, journeyCopy["address"])
 	_, _, body = get(t, c, fx.u("/apps/shop"))
-	pageHas(t, "no domain", body, journeyCopy["ready"], journeyCopy["noHost"])
+	pageHas(t, "no domain", body, esc(say("new", "app", "shop")), journeyCopy["noHost"])
 	pageLacks(t, "no domain", body, "--kind static", "--kind binary")
 	fx.srv.cfg.Releases = journeyListFailure{fx.rel, release.ReleasesPrefix(fx.sqid, "shop")}
 	for _, path := range []string{"/apps/shop", "/apps/shop/releases"} {
@@ -205,7 +205,7 @@ func TestJourneyHostClaim(t *testing.T) {
 		t.Fatalf("host claim = %d -> %s", st, loc)
 	}
 	_, _, body := get(t, w.browser, w.ts.URL+loc)
-	pageHas(t, "host claim", body, journeyCopy["ready"])
+	pageHas(t, "host claim", body, esc(say("new", "app", "newshop")))
 }
 
 func TestJourneyAnalyticsUnread(t *testing.T) {
@@ -234,7 +234,7 @@ func TestJourneyResumeAndMember(t *testing.T) {
 		t.Fatalf("member create = %d", st)
 	}
 	_, _, body = get(t, c, s.fx.ts.URL+loc)
-	pageHas(t, "member", body, journeyCopy["ready"], "in account “shop”", "--account-id "+s.sqid+" --app shop", journeyCopy["approval"])
+	pageHas(t, "member", body, esc(say("new", "app", "shop")), "in account “shop”", "--account-id "+s.sqid+" --app shop", journeyCopy["approval"])
 }
 
 func TestJourneyRefusedReadsAndRace(t *testing.T) {
@@ -284,6 +284,8 @@ func TestJourneyBinaryAndAliases(t *testing.T) {
 	rt.Version = "older"
 	pageLacks(t, "wrong observation", getPage(), `data-stage="`)
 	rt.Version = "build"
+	pageLacks(t, "installed, not seen serving", getPage(), `data-stage="`)
+	rt.ServingVersion = "build"
 	alias := "shop.shopteam." + nsApps
 	body := getPage()
 	pageHas(t, "alias", body, `data-stage="live"`, `href="https://`+alias+`"`, appSqidURLLabelCopy, "--host "+rt.Host)

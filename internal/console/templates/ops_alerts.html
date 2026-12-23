@@ -15,7 +15,7 @@
 <table co-table co-phone-rows>
   <tr>
     <th>{{alertText "conn.col.name"}}</th><th co-m-hide>{{alertText "conn.col.kind"}}</th>
-    <th co-m-hide>{{alertText "conn.col.target"}}</th><th co-m-val>{{alertText "conn.col.status"}}</th><th co-m-hide></th>
+    <th co-m-hide>{{alertText "conn.col.target"}}</th><th co-m-val>{{alertText "conn.col.status"}}</th><th co-act co-m-hide></th>
   </tr>
   {{range .Connectors}}
   <tr id="connector-{{.ID}}">
@@ -23,7 +23,7 @@
     <td co-m-hide>{{.Kind}}</td>
     <td co-m-hide>{{emptyOrDash .Target}}</td>
     <td co-m-val>{{template "op_status" (opPill .Status .Tone)}}</td>
-    <td co-m-line><div co-actions>
+    <td co-act co-m-line><div co-actions>
       <form method="post" action="/fleet/alerts/connectors/{{.ID}}/test">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <button rst-btn type="submit">{{alertText "conn.btn.test"}}</button>

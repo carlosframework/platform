@@ -8,7 +8,7 @@
 {{/* A failed read resolves to the defaults, which say "off": offering the
      switch then would be a guess, so the error stands alone. */}}
 {{if and (not .AnalyticsErr) (not .AnalyticsWin.On)}}
-<div class="an-off">
+<div class="unit an-off">
 <p><strong>Analytics is off for this app.</strong>
 When analytics is on, the edge counts HTML page views and daily visitors. No JavaScript, no cookie, no stored IP.</p>
 {{if .IsOwner}}
@@ -29,7 +29,7 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
 {{/* The period row is part of what refreshes: a page left open across
      midnight must name the day its numbers are for. */}}
 {{with .AnalyticsLive}}{{if and .Win (or .Win.On .Win.HasData)}}
-<div class="an-live" data-live="{{.Src}}">{{template "analyticsdata" .}}</div>
+<div class="unit an-live" data-live="{{.Src}}">{{template "analyticsdata" .}}</div>
 {{template "analyticsscript"}}
 {{else}}{{template "analyticsnav" .}}{{end}}{{end}}
 {{template "bottom" .}}{{end}}
@@ -126,20 +126,22 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
 {{end}}{{end}}
 
 {{/* The Overview's traffic card body, refreshed the same way. */}}
-{{define "trafficcard"}}
-{{if .Slow}}
-<p class="small">Traffic is still loading. Reload this page, or check the <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">Analytics</a> tab.</p>
-{{else}}{{with .Win}}
-{{if or .On .HasData}}
-{{template "trafficfigures" .}}
-{{if .Chart}}{{template "trafficchart" .Chart}}{{else}}<p class="an-empty">No page views in the last 7 days.</p>{{end}}
+{{define "trafficcard"}}{{$link := printf "%s/apps/%s/analytics" .Nav .AppName}}
+{{with .Win}}{{if .HasData}}
+<div class="unit-head"><h2 id="an-overview-head">{{$.ViewsTitle}}</h2><a href="{{$link}}?range=7d">{{$.Say "views.link"}}</a></div>
+{{if .Chart}}{{template "trafficchart" .Chart}}<p class="an-foot"><span>{{$.FirstDay}}</span><span>{{$.TodayText}}</span></p>{{end}}
 {{if not .On}}<p class="small">Analytics is off for this app. These are the numbers counted while it was on.</p>{{end}}
+{{else if .On}}
+<div class="unit-head"><h2 id="an-overview-head">{{$.ViewsTitle}}</h2><a href="{{$link}}?range=7d">{{$.Say "views.link"}}</a></div>
+<p class="soft">No page views in the last 7 days.</p>
 {{else}}
-<p class="small">Analytics is off for this app. Turn it on from the <a href="{{$.Nav}}/apps/{{$.AppName}}/analytics">Analytics</a> tab to see page views and visitors here.</p>
+<div class="unit-head"><h2 id="an-overview-head">Page views</h2><a href="{{$link}}">{{$.Say "views.link"}}</a></div>
+<p class="soft">{{$.Say "views.off"}}</p>
 {{end}}
 {{else}}
-<p class="small">Traffic could not be read just now. Check the <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">Analytics</a> tab.</p>
-{{end}}{{end}}
+<div class="unit-head"><h2 id="an-overview-head">Page views</h2><a href="{{$link}}?range=7d">{{.Say "views.link"}}</a></div>
+<p class="soft">{{if .Slow}}Traffic is still loading. Reload this page, or check the Analytics tab.{{else}}Traffic could not be read just now. Check the Analytics tab.{{end}}</p>
+{{end}}
 {{end}}
 
 {{/* The three numbers a reader came for, then the chart. Visitors are

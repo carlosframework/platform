@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="origin">
 <title>{{.Copy.title}}</title>
-<style>{{template "console_styles" .}}
+{{if eq .Chrome.Theme "carloku"}}{{template "carloku_head" .}}{{end}}<style>{{template "console_styles" .}}{{if eq .Chrome.Theme "carloku"}}{{template "carloku_brand" .}}{{template "carloku_console" .}}{{end}}
 #claim { max-width: 38rem; overflow-wrap: anywhere; }
 #claim .claim-summary { margin: 0 0 2rem; }
 #claim .claim-summary strong, #claim .claim-summary a { display: block; }
@@ -161,7 +161,14 @@
  #claim .claim-track i, #claim .claim-burst, #claim.is-celebrating .claim-address .claim-old { display: none; }
  #claim.is-celebrating #claim-finished { animation: claim-fade .2s ease both !important; }
 }
-{{if .Footer.On}}#claim .claim-footer { display: flex; flex-wrap: wrap; gap: 0 1.5rem; margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--rule); font-size: .85rem; color: var(--muted); }
+{{if eq .Chrome.Theme "carloku"}}/* One unit on the grey page, as the doorway cards are. */
+#claim { margin: 1rem auto 3rem; padding: 2rem; background: var(--rst-surface); border: 1px solid var(--rst-line); border-radius: var(--rst-radius); }
+#claim :is(.claim-ticket, .claim-tile, .claim-card, .claim-paste, .claim-stuck, .claim-proof input:not([type=hidden]), button, .btn, .claim-transit > span) { border-radius: var(--rst-radius); }
+#claim .claim-ticket { border-color: var(--rst-line); }
+#claim :is(.claim-tile, .claim-transit .claim-home) { color: var(--rst-on-accent-fill); }
+#claim legend { font: 600 1rem var(--sans); text-transform: none; letter-spacing: 0; color: var(--ink); }
+@media (max-width: 40rem) { #claim { padding: 1.5rem 1.25rem; } }
+{{end}}{{if .Footer.On}}#claim .claim-footer { display: flex; flex-wrap: wrap; gap: 0 1.5rem; margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--rule); font-size: .85rem; color: var(--muted); }
 #claim .claim-footer p { min-width: 0; overflow-wrap: anywhere; margin: 0; color: var(--muted); }
 #claim .claim-footer a { display: inline-block; max-width: 100%; padding-block: .6rem; }
 {{end}}</style>

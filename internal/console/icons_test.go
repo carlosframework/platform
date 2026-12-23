@@ -65,9 +65,9 @@ func TestSwitcherChromeIsInlineSVGNotTextGlyphs(t *testing.T) {
 // may load only its embedded demo_claim.js through the same asset helper.
 // Its shared console styles are inline and covered by an exact CSP hash.
 // The DPA PDF's page header (dpa_pdf_header.html) may carry its one logo
-// image, whose src is always a data: URI built in dpapdf.go. The doorway
-// (door.html) may carry the Carloku theme's icon, font preload and mark,
-// each exactly as doorAssetTags spells it, once.
+// image, whose src is always a data: URI built in dpapdf.go. The Carloku
+// theme's icon, font and mark are allowed where themeAssetTags names them,
+// each exactly as spelled there, once.
 func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
 	err := fs.WalkDir(tmplFS, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -141,46 +141,53 @@ func TestConsoleTemplatesOffOriginCheckAllowsOnlyThePDFLogo(t *testing.T) {
 	}
 }
 
-// doorAssetTags are the only subresources door.html may name: three tags and
-// the font face's source.
-var doorAssetTags = []string{
-	`<link rel="icon" href="{{asset "carloku/mark.svg"}}" type="image/svg+xml">`,
-	`<link rel="preload" href="{{asset "carloku/Geologica-Variable.woff2"}}" as="font" type="font/woff2" crossorigin>`,
-	`<img src="{{asset "carloku/mark.svg"}}" alt="" width="32" height="32">`,
-	`src: url("{{asset "carloku/Geologica-Variable.woff2"}}") format("woff2");`,
+// themeAssetTags are the Carloku theme's subresources, by the one template
+// that may name each, exactly as spelled and once (carloku.html).
+var themeAssetTags = map[string][]string{
+	"templates/carloku.html": {
+		`<link rel="icon" href="{{asset "carloku/mark.svg"}}" type="image/svg+xml">`,
+		`<link rel="preload" href="{{asset "carloku/SchibstedGrotesk-Variable.woff2"}}" as="font" type="font/woff2" crossorigin>`,
+		`src: url("{{asset "carloku/SchibstedGrotesk-Variable.woff2"}}") format("woff2");`,
+	},
+	"templates/door.html":           {`<img src="{{asset "carloku/mark.svg"}}" alt="" width="32" height="32">`},
+	"templates/console_chrome.html": {`<img src="{{asset "carloku/mark.svg"}}" alt="" width="32" height="32">`},
+	"templates/opshell.html":        {`<img src="{{asset "carloku/mark.svg"}}" alt="">`},
 }
 
-// The doorway's allowance is those four spellings, exactly: anything else in
-// door.html, a tag twice, or one of them in another template still fails.
-func TestConsoleTemplatesOffOriginCheckAllowsOnlyTheDoorAssets(t *testing.T) {
-	b, err := tmplFS.ReadFile("templates/door.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	door := string(b)
-	for _, tag := range doorAssetTags {
-		if !strings.Contains(door, tag) {
-			t.Errorf("door.html no longer has %s, which the allowance names", tag)
+// The theme's allowance is those spellings, exactly: anything else in the
+// same templates, a tag twice, or one of them in another template fails.
+func TestConsoleTemplatesOffOriginCheckAllowsOnlyTheThemeAssets(t *testing.T) {
+	for path, tags := range themeAssetTags {
+		b, err := tmplFS.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if got := offOriginFetches("templates/door.html", door); len(got) != 0 {
-		t.Fatalf("the shipped door.html should pass, found %q", got)
-	}
-	for _, tc := range []struct{ name, path, src string }{
-		{"https image", "templates/door.html", door + `<img src="https://example.com/x.png">`},
-		{"https stylesheet", "templates/door.html", door + `<link rel="stylesheet" href="https://example.com/x.css">`},
-		{"another asset", "templates/door.html", door + `<img src="{{asset "ops.css"}}">`},
-		{"a second url on the mark", "templates/door.html", door + `<img srcset="//example.com/x.png" src="{{asset "carloku/mark.svg"}}" alt="" width="32" height="32">`},
-		{"a quoted https font", "templates/door.html", strings.Replace(door, doorAssetTags[3], `src: url("https://example.com/x.woff2") format("woff2");`, 1)},
-		{"a quoted protocol-relative font", "templates/door.html", strings.Replace(door, doorAssetTags[3], `src: url("//example.com/x.woff2") format("woff2");`, 1)},
-		{"the mark twice", "templates/door.html", door + doorAssetTags[2]},
-		{"the mark in another template", "templates/layout.html", doorAssetTags[2]},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := offOriginFetches(tc.path, tc.src); len(got) == 0 {
-				t.Errorf("%s passed the off-origin check", tc.name)
+		page := string(b)
+		if got := offOriginFetches(path, page); len(got) != 0 {
+			t.Fatalf("the shipped %s should pass, found %q", path, got)
+		}
+		bad := map[string]string{
+			"https image":              page + `<img src="https://example.com/x.png">`,
+			"https stylesheet":         page + `<link rel="stylesheet" href="https://example.com/x.css">`,
+			"another asset":            page + `<img src="{{asset "ops.css"}}">`,
+			"a second url on the mark": page + `<img srcset="//example.com/x.png" src="{{asset "carloku/mark.svg"}}" alt="">`,
+			"a quoted https font":      page + `src: url("https://example.com/x.woff2") format("woff2");`,
+			"a protocol-relative font": page + `src: url("//example.com/x.woff2") format("woff2");`,
+		}
+		for _, tag := range tags {
+			if !strings.Contains(page, tag) {
+				t.Errorf("%s no longer has %s, which the allowance names", path, tag)
 			}
-		})
+			bad["twice: "+tag] = page + tag
+			if got := offOriginFetches("templates/layout.html", tag); len(got) == 0 {
+				t.Errorf("%s passed the off-origin check in layout.html", tag)
+			}
+		}
+		for name, src := range bad {
+			if got := offOriginFetches(path, src); len(got) == 0 {
+				t.Errorf("%s: %s passed the off-origin check", path, name)
+			}
+		}
 	}
 }
 
@@ -191,8 +198,8 @@ func offOriginFetches(path, src string) []string {
 		"<link ",      // stylesheets, fonts, preconnects, prefetches
 		"src=",        // no <img>, <iframe> or <source> of any origin
 		"@import",     // a stylesheet importing another
-		"url(http",    // a CSS-referenced asset...
-		"url(//",      // ...and the protocol-relative spelling of one
+		"url(",        // a CSS-referenced asset of any origin
+		"image-set(",  // ...and the other spelling of one
 		`href="//`,    // protocol-relative, dodging the "http" ban entirely
 		"cdn.",        // any CDN host, spelled anywhere at all
 		"lucide.dev",  // the icons are vendored; the source URL lives in a Go comment
@@ -209,11 +216,8 @@ func offOriginFetches(path, src string) []string {
 	if path == "templates/dpa_pdf_header.html" {
 		src = strings.Replace(src, dpaPDFHeaderLogoTag, "", 1)
 	}
-	if path == "templates/door.html" {
-		for _, tag := range doorAssetTags {
-			src = strings.Replace(src, tag, "", 1)
-		}
-		banned = append(banned, "url(", "image-set(")
+	for _, tag := range themeAssetTags[path] {
+		src = strings.Replace(src, tag, "", 1)
 	}
 	var found []string
 	for _, bad := range banned {

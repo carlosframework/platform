@@ -25,7 +25,7 @@ type deployJourney struct {
 // configuration must not put shell syntax in a paste box.
 var commandOrigin = regexp.MustCompile(`^https?://[a-zA-Z0-9.-]+(:[0-9]+)?$`)
 
-func (s *Server) deploymentGuide(r *http.Request, p *page, recordsOK bool) deployJourney {
+func (s *Server) deploymentGuide(r *http.Request, p *page, recordsOK bool, tallies map[string]*copyTally) deployJourney {
 	c := journeyCopy
 	v := p.Detail
 	acct := p.Account.Sqid
@@ -70,10 +70,6 @@ func (s *Server) deploymentGuide(r *http.Request, p *page, recordsOK bool) deplo
 	j.First = first
 	if first && len(routes) <= 1 && p.AppNameURL() == "" {
 		j.Stage = "ready"
-		j.Title, j.Line = c["ready"], c["nothing"]
-		if p.StoredRegion.Known {
-			j.Line += " " + fmt.Sprintf(c["place"], p.StoredRegion.Text())
-		}
 		j.Compact = len(v.Routes) == 0 && p.Overview.CopiesDesired == 0 && p.Traffic != nil && !p.Traffic.HasData()
 	} else if len(p.Versions) > 0 && p.Versions[0].Err == "" && len(v.Channels) == 0 {
 		j.Candidate = fmt.Sprintf(c["candidate"], p.Versions[0].Version)
@@ -89,7 +85,7 @@ func (s *Server) deploymentGuide(r *http.Request, p *page, recordsOK bool) deplo
 	case len(routes) == 1 && controlname.ValidHostShape(routes[0].Host) && (routes[0].Kind == "" || routes[0].Kind == "instance" || routes[0].Kind == "static"):
 		// Record identity, never a public alias or the request Host.
 		base += " --host " + routes[0].Host
-		j.observe(p, routes[0], s.now())
+		j.observe(p, routes[0], tallies, s.now())
 	case len(routes) != 0 || j.Suffix == "" || (len(v.Channels) == 0 && v.Pipeline == nil):
 		j.HostHint = c["noHost"]
 	}
@@ -116,7 +112,7 @@ func settingUp(status string) bool {
 
 // A single recent release, a single matching promotion without history,
 // and one owned address. More complicated rollouts keep the health view.
-func (j *deployJourney) observe(p *page, rt RouteView, now time.Time) {
+func (j *deployJourney) observe(p *page, rt RouteView, tallies map[string]*copyTally, now time.Time) {
 	v := p.Detail
 	if len(p.Versions) != 1 || len(v.Channels) != 1 || len(p.Pending) > 0 || !p.ExpiresAt.IsZero() || rt.unknown || rt.Moving != "" {
 		return
@@ -141,7 +137,10 @@ func (j *deployJourney) observe(p *page, rt RouteView, now time.Time) {
 	if rt.Status != "ready" || p.Overview.Verdict != "ok" || !appIsLive(summarize(*v, p.Account.Sqid), *v, p.Account.Sqid) {
 		return
 	}
-	if rt.Kind != "static" && rt.Version != ch.Version {
+	// A static site's only version is what its address serves, if anything.
+	// Asleep on the first version ever is as good as awake: there is no
+	// other to wake on.
+	if t := tallies[ch.Name]; rt.Kind != "static" && (t == nil || !t.serves(ch.Version) && t.restsOn() != ch.Version) {
 		return
 	}
 	j.Stage, j.Title, j.Line = "live", c["live"], fmt.Sprintf(c["version"], ch.Version)

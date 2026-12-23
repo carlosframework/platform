@@ -2,48 +2,44 @@
 {{if .Welcome}}<p class="banner">Account created — welcome! You signed up as <strong>{{.Address}}</strong>.</p>{{end}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-<div class="pagehead">
-  <p class="eyebrow">Account · {{.Account.Name}}</p>
+<div class="pagehead"><div class="say">
 {{if .Apps}}
-  <h1>Apps</h1>
-</div>
-{{template "getting_started" .}}
-<form class="app-filter" method="get" action="{{.Base}}/">
-<label for="app-filter">{{.AppListCopy.Filter}}</label>
-<input id="app-filter" name="q" type="search" value="{{.AppFilter}}" placeholder="{{.AppListCopy.FilterPlaceholder}}" autocomplete="off" aria-controls="app-lists">
-<button type="submit">{{.AppListCopy.Filter}}</button></form>
-{{if .AppSummary}}<div class="app-summary"><h2 class="visually-hidden">{{.AppListCopy.Summary}}</h2><p>{{range .AppSummary}}<span class="chip chip-health-{{.Verdict}}">{{.Text}}</span>{{end}}</p></div>{{end}}
-<div id="app-lists">
-{{if .StarredApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Starred}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .StarredApps)}}</ul></div></section>{{end}}
-{{if .DeployedApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Deployed}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .DeployedApps)}}</ul></div></section>{{end}}
-{{if .TemporaryApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Temporary}}</h2><div class="tablewrap app-list"><ul role="list">{{template "app_rows" ($.RowsOf .TemporaryApps)}}</ul></div></section>{{end}}
-{{if .UndeployedApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.NotDeployed}}</h2><ul class="app-undeployed" role="list">
-{{range .UndeployedApps}}<li data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}"><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a>{{if .URL}}<a class="small app-undeployed-host" href="https://{{.URL}}">{{.URL}}</a>{{end}}{{if .CanaryN}}<span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</li>
-{{end}}</ul><p class="small">{{.AppListCopy.NotDeployedHelp}}</p></section>{{end}}
-</div><p id="app-no-matches" role="status" {{if or .StarredApps .DeployedApps .TemporaryApps .UndeployedApps}}hidden{{end}}>{{.AppListCopy.NoMatches}}</p>
+  <div class="say-text"><h1>{{.AppsHead.Title}}</h1>{{with .AppsHead.Line}}<p>{{.}}</p>{{end}}</div>
+  <div class="acts">
+    <form class="find" method="get" action="{{.Base}}/" role="search">{{icon "search"}}<input id="app-filter" name="q" type="search" value="{{.AppFilter}}" placeholder="{{.AppListCopy.Filter}}" aria-label="{{.AppListCopy.Filter}}" autocomplete="off"></form>
+    <a class="btn" href="{{.Nav}}/apps/new?repeat=1">{{.AppListCopy.New}}</a>
+  </div>
 {{else}}
-  <h1>Welcome to {{.ConsoleName}}</h1>
-</div>
+  <div class="say-text"><h1>Welcome to {{.ConsoleName}}</h1></div>
+  <div class="acts"><a class="btn" href="{{.Nav}}/apps/new">{{.AppListCopy.New}}</a></div>
+{{end}}
+</div></div>
+{{template "needs" .}}
 {{template "getting_started" .}}
+{{if .Apps}}
+<div id="app-lists">
+{{template "app_group" (.Group .AppListCopy.Starred .StarredApps)}}
+{{template "app_group" (.Group .AppListCopy.Deployed .DeployedApps)}}
+{{template "app_group" (.Group .AppListCopy.Temporary .TemporaryApps)}}
+{{template "app_group" (.Group .AppListCopy.NotDeployed .UndeployedApps)}}
+</div>
+{{if not (or .StarredApps .DeployedApps .TemporaryApps .UndeployedApps)}}<p id="app-no-matches" role="status">{{.AppListCopy.NoMatches}}</p>{{end}}
 {{end}}
 {{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a>: deleted apps you can still
   restore, each until the date shown there.</p>{{end}}
 {{template "getting_started_show" .}}
-<p><a class="btn" href="{{.Nav}}/apps/new{{if .Apps}}?repeat=1{{end}}">Create app</a></p>
-
 {{template "bottom" .}}{{end}}
 
-{{define "app_rows"}}{{$p := .Page}}{{range .Rows}}<li class="app-row{{if eq .Verdict "attention"}} app-row-attention{{end}}" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
-  {{template "app_mark" .App}}<a class="app-name" href="{{$p.Nav}}/apps/{{.App}}"><span class="app-label">{{.App}}</span></a>
-  <span class="app-sub{{if not .ExpiresAt.IsZero}} app-sub-expiring{{end}}">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{end}}{{if not .ExpiresAt.IsZero}}<span class="app-expiry">{{if .URL}}<span class="app-dot">· </span>{{end}}{{$p.AppListCopy.ExpiresBefore}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>{{$p.AppListCopy.ExpiresAfter}}</span>{{end}}</span>
-  <span class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span>{{if .CanaryN}}<span class="app-test">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</span>
-  <span class="app-region">{{if or .ServedFrom .Region.Known}}<span class="visually-hidden">{{$p.RegionCopy.PickerLabel}}</span> {{end}}{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<span class="small" title="{{.Line}}">{{.Line}}</span>{{end}}{{end}}</span>
-  <span class="app-observed">{{if or .Deployment.Mixed .Deployment.UniformVersion}}<span class="visually-hidden">{{$p.StatusCopy.ObservedLabel}}</span> {{end}}{{if .Deployment.Mixed}}{{$p.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code title="{{.Deployment.UniformVersion}}">{{.Deployment.UniformVersion}}</code>{{end}}</span>
-  <a class="app-traffic" href="{{$p.Nav}}/apps/{{.App}}/analytics" aria-label="{{$p.AppListCopy.AnalyticsFor .App}}"><svg viewBox="0 0 60 20" aria-hidden="true">{{if .Traffic}}<polyline points="{{.Traffic.Spark}}"/>{{else}}<path d="M2 10H58"/>{{end}}</svg></a>
+{{define "app_group"}}{{if .Rows}}{{$p := .Page}}{{$c := .Page.AppListCopy}}<section class="app-group"><h2>{{.Title}} <span class="soft">{{len .Rows}}</span></h2><ul class="app-list" role="list">
+{{range .Rows}}<li class="app-row{{if eq .Lamp "off"}} app-row-off{{end}}" data-app-name="{{.App}}">
+  {{template "app_mark" .App}}<a class="app-name" href="{{$p.Nav}}/apps/{{.App}}">{{.App}}</a>
+  <div class="app-sub">{{if .URL}}<span><a href="https://{{.URL}}">{{.URL}}</a></span>{{end}}{{if .ServedFrom}}<span>{{.ServedFrom}}</span>{{else if and .Region.Known (ne .Verdict "notdeployed")}}<span><span class="visually-hidden">{{$p.RegionCopy.PickerLabel}} </span>{{.Region.Text}}</span>{{range .Elsewhere}}<span>{{.Line}}</span>{{end}}{{end}}{{if .CanaryN}}<span>{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}{{if not .ExpiresAt.IsZero}}<span>{{$c.ExpiresBefore}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}" title="{{fmtTime .ExpiresAt}}">{{$p.OnDate .ExpiresAt}}</time>{{$c.ExpiresAfter}}</span><form method="post" action="{{$p.Base}}/apps/{{.App}}/keep"><input type="hidden" name="csrf" value="{{$p.CSRF}}"><button class="linkish" type="submit">{{$c.Keep}}<span class="visually-hidden">: {{.App}}</span></button></form>{{else if eq .Verdict "notdeployed"}}<span>{{$c.Empty}}</span>{{end}}</div>
+  <span class="ver"{{with .Version}} title="{{.}}"{{end}}>{{with .Version}}<span class="visually-hidden">{{$p.StatusCopy.ObservedLabel}} </span>{{.}}{{end}}</span>
+  <span class="lamp lamp-{{.Lamp}}">{{.State}}</span>
   <form class="app-star" method="post" action="{{$p.Base}}/apps/{{.App}}/star">
     <input type="hidden" name="csrf" value="{{$p.CSRF}}"><input type="hidden" name="q" value="{{$p.AppFilter}}">
     <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
-    <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$p.AppListCopy.UnstarFor .App}}{{else}}{{$p.AppListCopy.StarFor .App}}{{end}}" aria-pressed="{{.Starred}}">{{icon "star"}}</button>
+    <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$c.UnstarFor .App}}{{else}}{{$c.StarFor .App}}{{end}}" aria-pressed="{{.Starred}}">{{icon "star"}}</button>
   </form>
 </li>
-{{end}}{{end}}
+{{end}}</ul></section>{{end}}{{end}}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -117,65 +119,182 @@ func partitionApps(rows []appRow) (starred, deployed, temporary, undeployed []ap
 	return append(starAttention, starred...), append(attention, deployed...), temporary, undeployed
 }
 
-// appSummaryItem is one count on the line above the lists. Verdict picks
-// the lamp (the chip-health tone); Text is the approved wording with the
-// count filled in.
-type appSummaryItem struct {
-	Verdict, Text string
+// listStates is what the app list knows about its apps beyond their routes.
+type listStates struct {
+	copyReadings
+	pending map[string][]PendingChangeView
+	// complete is false when a reading failed or did not arrive in time:
+	// nothing then says an app is fine that nobody could look at.
+	complete bool
 }
 
-// summarizeApps counts every app by verdict, in the order the line shows
-// them, and leaves out the counts that are zero.
-func summarizeApps(rows []appRow, c appListCopy) []appSummaryItem {
-	n := map[string]int{}
-	for _, r := range rows {
-		n[r.Verdict]++
-	}
-	count := func(tmpl string, k int) string { return strings.ReplaceAll(tmpl, "{n}", strconv.Itoa(k)) }
-	var out []appSummaryItem
-	if k := n["attention"]; k == 1 {
-		out = append(out, appSummaryItem{"attention", c.CountAttentionOne})
-	} else if k > 1 {
-		out = append(out, appSummaryItem{"attention", count(c.CountAttentionMany, k)})
-	}
-	for _, v := range []struct {
-		verdict, tmpl string
-	}{{"unknown", c.CountUnknown}, {"ok", c.CountDeployed}, {"notdeployed", c.CountNotDeployed}} {
-		if k := n[v.verdict]; k > 0 {
-			out = append(out, appSummaryItem{v.verdict, count(v.tmpl, k)})
+// readListStates reads every app's copies in one pass, and the changes
+// waiting for approval.
+func (s *Server) readListStates(ctx context.Context, acct *Account, views []AppView) listStates {
+	read := s.readCopies(ctx, acct, views, appsReadTimeout)
+	out := listStates{pending: map[string][]PendingChangeView{}}
+	apps, err := s.store.appsWithPendingChanges(ctx, acct.ID, s.now())
+	pendingOK := err == nil
+	for i := range views {
+		v := &views[i]
+		if !apps[v.App] {
+			continue
 		}
+		pcs, perr := s.store.PendingChangesForContext(ctx, acct.ID, v.App, s.now())
+		if perr != nil {
+			err, pendingOK = perr, false
+			continue
+		}
+		out.pending[v.App] = s.pendingChangeViews(ctx, pcs, v.Pipeline, v.Channels)
 	}
+	if err != nil {
+		log.Printf("console: app list %s: pending changes: %v", acct.Sqid, err)
+	}
+	out.copyReadings = read()
+	out.complete = out.swept && pendingOK
 	return out
 }
 
+// judge gives a row its state from what its copies report. A copy counts as
+// down only on somebody's word (tallyCopies), so what the hub or a box says
+// stands without the sweep; for the rest a row then keeps what summarize
+// could tell from the routes.
+func (l listStates) judge(row *appRow, v *AppView, acct, base, viewer string, now time.Time) {
+	tallies := tallyCopies(v, acct, l.copyReadings)
+	row.Version = runningVersions(tallies, v)
+	pending := l.pending[row.App]
+	row.Approval = len(pending) > 0
+	problems := appProblems(v, acct, tallies, waitingOn(pending, viewer))
+	row.Needs = listNeeds(row.App, base, v.liveChannel(), viewer, problems, now)
+	row.Unseen = v.blind()
+	if row.Verdict == "notdeployed" {
+		if v.partial {
+			row.Verdict, row.VerdictLabel = "unknown", healthUnknown
+		}
+		return
+	}
+	broken, unknown, starting := false, false, false
+	for _, p := range problems {
+		broken = broken || p.Kind != problemApproval
+	}
+	for _, t := range tallies {
+		unknown = unknown || t.Unknown > 0
+		starting = starting || t.Starting > 0
+		row.Unseen = row.Unseen || t.Unsampled+t.Starting+t.Unversioned > 0 || t.Asleep > sum(t.Resting)
+	}
+	row.Unseen = row.Unseen || unknown || v.unreadDomains(acct) > 0
+	switch {
+	case broken:
+		row.Verdict, row.VerdictLabel = "attention", "Needs attention"
+	case !l.swept:
+	case unknown:
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
+	case starting:
+		// Not up yet: summarize's word for it stands.
+	default:
+		row.Verdict, row.VerdictLabel = "ok", "Deployed"
+	}
+}
+
+// runningVersions is the versions the live copies serve, or wake on when none
+// is awake, or the ones on any channel when nothing is live. "" when nobody
+// says.
+func runningVersions(tallies map[string]*copyTally, v *AppView) string {
+	t := tallies[v.liveChannel()]
+	if t == nil {
+		for _, name := range slices.Sorted(maps.Keys(tallies)) {
+			t = tallies[name]
+			break
+		}
+	}
+	if t == nil {
+		return ""
+	}
+	if t.Up == 0 {
+		return t.restsOn()
+	}
+	return hostList(names(t.Versions))
+}
+
+// Lamp and State are the row's one status: a lamp's tone and its words.
+func (r appRow) Lamp() string {
+	switch {
+	case r.Verdict == "attention":
+		return "bad"
+	case r.Verdict == "notdeployed":
+		return "off"
+	case r.Approval:
+		return "wait"
+	case r.Verdict == "unknown":
+		return "unknown"
+	}
+	return "ok"
+}
+
+func (r appRow) State() string {
+	if r.Lamp() == "wait" {
+		return stateCopy["lead.approval"]
+	}
+	return r.VerdictLabel
+}
+
+// appsHead is the list's heading and its "needs you" panel. It says all is
+// well only when every app was looked at and every one is.
+func appsHead(rows []appRow, complete bool) ([]needItem, pageHead) {
+	var needs []needItem
+	n, apps := map[string]int{}, 0
+	for _, r := range rows {
+		complete = complete && !r.Unseen
+		n[r.Lamp()]++
+		if len(r.Needs) > 0 {
+			apps++
+		}
+		needs = append(needs, r.Needs...)
+	}
+	slices.SortStableFunc(needs, func(a, b needItem) int { return strings.Compare(a.Tone, b.Tone) })
+	h := pageHead{Title: stateCopy["list.plain"]}
+	switch {
+	case apps > 0 && len(rows) == 1:
+		h.Title = say("list.need.only", "app", rows[0].App)
+	case apps > 0:
+		h.Title = sayN("list.need", apps, "total", strconv.Itoa(len(rows)))
+	case complete && n["bad"]+n["unknown"]+n["wait"] == 0 && n["ok"] > 0:
+		h.Title = stateCopy["list.fine"]
+	}
+	var counts []string
+	for _, c := range []struct{ lamp, tmpl string }{
+		{"ok", approvedAppListCopy.CountDeployed}, {"unknown", approvedAppListCopy.CountUnknown}, {"off", approvedAppListCopy.CountNotDeployed},
+	} {
+		if k := n[c.lamp]; k > 0 {
+			counts = append(counts, strings.ReplaceAll(c.tmpl, "{n}", strconv.Itoa(k)))
+		}
+	}
+	h.Line = strings.Join(counts, ", ")
+	return needs, h
+}
+
 // fillAppLists marks p.Apps with the viewer's stars and each temporary
-// app's expiry, then fills the page's four lists from the rows q keeps
-// and the count line from all of them.
+// app's expiry, then fills the page's four lists from the rows q keeps.
 // p.Apps stays every live app, so the page can tell "no apps" from "no
-// matches". It returns the apps due a traffic read; the handler queues
-// them once the page has done all its own queries.
-func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) (map[string]bool, error) {
+// matches".
+func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) error {
 	lives, err := s.store.AppLivesIn(ctx, acct.ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	stars, err := s.store.StarredLifetimes(ctx, acct.ID, addr)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	lifeOf := make(map[string]AppLife, len(lives))
 	for _, l := range lives {
 		lifeOf[l.App] = l
 	}
-	now := s.now()
-	_, to := appTrafficWindow(now)
-	due := map[string]bool{}
 	for i := range p.Apps {
 		l, ok := lifeOf[p.Apps[i].App]
 		if !ok {
 			continue
 		}
-		s.setTraffic(acct, &p.Apps[i], l, to.Format(appTrafficDay), now, due)
 		p.Apps[i].Starred = l.Lifetime != "" && stars[l.Lifetime]
 		if l.Temporary() {
 			p.Apps[i].ExpiresAt = time.Unix(l.ExpiresAt, 0).UTC()
@@ -183,8 +302,7 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 	}
 	p.AppFilter = appFilter(q)
 	p.StarredApps, p.DeployedApps, p.TemporaryApps, p.UndeployedApps = partitionApps(filterApps(p.Apps, p.AppFilter))
-	p.AppSummary = summarizeApps(p.Apps, approvedAppListCopy)
-	return due, nil
+	return nil
 }
 
 // appFilter reads the q filter: trimmed, lower-cased, bounded.
@@ -353,12 +471,16 @@ func (s *Server) handleAppExtend(w http.ResponseWriter, r *http.Request) {
 	back("ok", strings.NewReplacer("{app}", app, "{date}", exp.UTC().Format("2006-01-02 15:04 UTC")).Replace(approvedAppListRefusals.ExtendSuccess))
 }
 
-// appRowsView is one list on the account home with the page around it, so
+// appGroupView is one list on the account home with the page around it, so
 // the shared row template can reach the CSRF token, the filter and the copy.
-type appRowsView struct {
-	Page page
-	Rows []appRow
+type appGroupView struct {
+	Page  page
+	Title string
+	Rows  []appRow
 }
 
-// RowsOf hands a list to the "app_rows" template.
-func (p page) RowsOf(rows []appRow) appRowsView { return appRowsView{Page: p, Rows: rows} }
+// Group hands a list to the "app_group" template.
+func (p page) Group(title string, rows []appRow) appGroupView { return appGroupView{p, title, rows} }
+
+// OnDate is a future day in a line of its own: "29 December".
+func (page) OnDate(t time.Time) string { return t.UTC().Format("2 January") }

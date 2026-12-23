@@ -1,5 +1,5 @@
 {{define "getting_started"}}{{with .GettingStarted}}{{$c := .Copy}}
-<section class="confirm-card gs-card" id="getting-started" aria-labelledby="gs-title">
+<section class="unit gs-card" id="getting-started" aria-labelledby="gs-title">
 <div class="sectionhead"><h2 id="gs-title">{{$c.Title}}</h2>
 <form method="post" action="{{$.Base}}/getting-started/hide"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="linkish" type="submit">{{$c.Hide}}</button></form></div>
 <ol class="gs-steps">
@@ -23,11 +23,11 @@
 {{end}}</ol>
 </section>
 <style>
-/* The card borrows .confirm-card's frame but not its 40rem cap: it sits
-   above the app list and spans the same width. Prose and the paste box
-   keep a readable measure inside it. */
-.gs-card { margin: 1rem 0 1.5rem; max-width: none; }
-.gs-card .sectionhead { margin: 0; }
+/* A panel as wide as the app list under it. Prose and the paste box keep a
+   readable measure inside it. */
+.gs-card { margin-bottom: 1.5rem; }
+.gs-card .sectionhead { margin: 0; align-items: center; }
+.gs-card .sectionhead h2 { margin: 0; }
 .gs-card .sectionhead form { margin: 0; }
 .gs-card .sectionhead button.linkish { min-height: 40px; min-width: 40px; }
 .gs-steps { margin: 0.5rem 0 0; padding-left: 1.5rem; }

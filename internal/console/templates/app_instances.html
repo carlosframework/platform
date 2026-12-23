@@ -82,10 +82,10 @@ against that copy's own peak.</p>
 
 {{define "instance_row"}}
 <tr>
-  <td class="instance-address"><a href="{{.Page.Nav}}/apps/{{.Page.AppName}}/instances/{{.Row.Host}}{{.Page.InstanceQuerySuffix}}">{{.Row.ShownHost}}</a> <a class="instance-open" href="https://{{.Row.ShownHost}}" aria-label="{{.Page.InstanceCopy.Open}} {{.Row.ShownHost}}">{{icon "external-link"}}</a></td>
+  <td class="instance-address"><a href="{{.Page.Nav}}/apps/{{.Page.AppName}}/instances/{{.Row.Host}}{{.Page.InstanceQuerySuffix}}">{{.Row.ShownHost}}</a>{{if not .Row.Worker}} <a class="instance-open" href="https://{{.Row.ShownHost}}" aria-label="{{.Page.InstanceCopy.Open}} {{.Row.ShownHost}}">{{icon "external-link"}}</a>{{end}}</td>
   <td>{{if .Row.Region}}{{.Row.Region}}{{else}}—{{end}}{{if .Row.Moving}}<br><span class="small">{{.Row.Moving}}</span>{{end}}</td>
   <td><span class="chip chip-health-{{healthTone .Row.HealthWord}}">{{.Row.HealthWord}}</span></td>
-  <td>{{if .Row.Version}}<code>{{.Row.Version}}</code>{{else}}—{{end}}</td>
+  <td>{{if .Row.Serving}}<code>{{.Row.Serving}}</code>{{else}}—{{end}}</td>
   <td><code>{{.Row.Channel}}</code></td>
   {{if .Row.Metrics.Reporting}}
   <td><span class="cell-value">{{pct .Row.Metrics.CPUFrac}}</span>{{if .Row.Metrics.SparkCPU}}<svg class="cellspark" aria-hidden="true" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Row.Metrics.SparkCPU}}"/></svg>{{end}}</td>

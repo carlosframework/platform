@@ -2,17 +2,8 @@
   "approved_by": "Paul",
   "approved_on": "2026-12-13",
   "source": "copy review ygv6hxjuy5kum3wdloqtlfheuy (generation 2), approved unedited",
-  "note": "File is repo-root relative and is where the plan's tasks put each string. Placeholders in braces are filled in by code. applist.analytics (the visible word Analytics on each app row) was retired on 2026-12-14: Paul asked for the traffic graph to replace that link, and it keeps the label below.",
+  "note": "File is repo-root relative and is where the plan's tasks put each string. Placeholders in braces are filled in by code. applist.analytics (the visible word Analytics on each app row) was retired on 2026-12-14: Paul asked for the traffic graph to replace that link, and the graph kept applist.analytics.label. That was retired in turn when the graph left the row (console pages review, approved 2026-12-23).",
   "entries": [
-    {
-      "id": "applist.analytics.label",
-      "file": "internal/console/applistcopy.go",
-      "text": "Analytics for {app}",
-      "section": "Apps list",
-      "label": "Screen reader name of the Analytics link",
-      "context": "What a screen reader announces for the Analytics link above, so a list of rows does not read as Analytics, Analytics, Analytics. {app} is the app's name, for example shop.",
-      "notes": "Must start with the visible link text, so voice control users can say what they see."
-    },
     {
       "id": "applist.star",
       "file": "internal/console/applistcopy.go",

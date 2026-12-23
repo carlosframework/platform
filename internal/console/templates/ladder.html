@@ -85,7 +85,7 @@ Promoting moves it one step up; whatever follows that step picks it up.</p>
         {{if .Routes}}
         <ul class="routes">
           {{range .Routes}}
-          <li><a href="https://{{.ShownHost}}">{{.ShownHost}}</a>
+          <li>{{if .Worker}}{{.ShownHost}}{{else}}<a href="https://{{.ShownHost}}">{{.ShownHost}}</a>{{end}}
             <span class="chip chip-env">{{icon "layers"}} {{if .Environment}}{{.Environment}}{{else}}default{{end}}</span>
             {{if .ProdWired}}<span class="chip chip-prod">{{icon "triangle-alert"}} canary in front of everybody</span>
             {{else if .Canary}}<span class="chip chip-canary">{{icon "flask-conical"}} canary</span>{{end}}

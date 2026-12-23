@@ -145,6 +145,9 @@ func (tb *twoBoxes) reconcile(t *testing.T, version string) {
 				if err := box.reg.SetVersions(rt.Host, version, ""); err != nil {
 					t.Fatal(err)
 				}
+				if err := box.reg.SetServingVersion(rt.Host, version); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 	}
@@ -277,7 +280,7 @@ func TestRemoteInstancePages(t *testing.T) {
 			t.Fatalf("overview still says %q:\n%s", bad, ov)
 		}
 	}
-	for _, want := range []string{"4.0 KB", "DNS &amp; certs OK"} {
+	for _, want := range []string{"4.0 KB", "1 <small>ready</small>"} {
 		if !strings.Contains(ov, want) {
 			t.Fatalf("overview is missing %q:\n%s", want, ov)
 		}
@@ -310,12 +313,11 @@ func TestRemoteInstancePages(t *testing.T) {
 		t.Fatalf("settings domains does not list the remote host with B's cert date:\n%s", set)
 	}
 
-	// Releases' Live now (the retired Deployments tab's table) counts it
-	// on stable at v3. (The count is followed by its regions, RC-20.)
+	// Releases' Running now counts it on stable at v3.
 	dep := tb.page(t, "/apps/shop/releases")
-	if !strings.Contains(dep, "1 × <a href=\"/a/"+tb.sqid+"/apps/shop/releases#version-v3\"><code>v3</code>") ||
-		!strings.Contains(dep, "<td><a href=\"/a/"+tb.sqid+"/apps/shop/instances?channel=stable\">1</a>") {
-		t.Fatalf("releases' Live now does not count the remote instance:\n%s", dep)
+	if !strings.Contains(dep, "<a class=\"ver\" href=\"/a/"+tb.sqid+"/apps/shop/releases#version-v3\"") ||
+		!strings.Contains(dep, "<a href=\"/a/"+tb.sqid+"/apps/shop/instances?channel=stable\">1 of 1 copy</a>") {
+		t.Fatalf("releases' Running now does not count the remote instance:\n%s", dep)
 	}
 
 	// Fleet tab: one app on the shared fleet.
@@ -514,7 +516,7 @@ func TestRemoteRecordsAccountFilter(t *testing.T) {
 			{Host: "sibling.example.com", App: "web", Account: "a"},
 		}, nil
 	}, facts: func(app string) appFacts { return factsOf(fleetReports{complete: true}, "a", app) }}
-	routes, domains := addRemoteRows(remote, "a", "shop", map[string]bool{}, nil, nil, DNSTargets{})
+	routes, domains, _ := addRemoteRows(remote, "a", "shop", map[string]bool{}, nil, nil, DNSTargets{})
 	if len(routes) != 1 || routes[0].Host != "mine.example.com" || len(domains) != 1 {
 		t.Fatalf("rows = %+v", routes)
 	}

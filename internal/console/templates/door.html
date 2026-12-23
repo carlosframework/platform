@@ -12,9 +12,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} · {{.Brand}}</title>
-{{if eq .Theme "carloku"}}<link rel="icon" href="{{asset "carloku/mark.svg"}}" type="image/svg+xml">
-<link rel="preload" href="{{asset "carloku/Geologica-Variable.woff2"}}" as="font" type="font/woff2" crossorigin>
-{{end}}<style>{{template "console_styles" .}}{{template "door_styles" .}}{{if eq .Theme "carloku"}}{{template "door_carloku" .}}{{end}}</style>
+{{if eq .Theme "carloku"}}{{template "carloku_head" .}}{{end}}<style>{{template "console_styles" .}}{{template "door_styles" .}}{{if eq .Theme "carloku"}}{{template "door_carloku" .}}{{end}}</style>
 </head>
 <body class="door">
 <header>
@@ -115,44 +113,13 @@
 {{end}}
 
 {{define "door_carloku"}}
-  /* Carloku on the doorway, from carloku.com's site.css: parchment and navy,
-     purple links, the Geologica face, square flat buttons (gold on navy in
-     the dark). Tokens go on :root because the console's own (--accent, --bg)
-     are resolved there. */
-  @font-face {
-    font-family: "Geologica"; font-weight: 100 900; font-style: normal; font-display: swap;
-    src: url("{{asset "carloku/Geologica-Variable.woff2"}}") format("woff2");
-  }
-  :root {
-    --sans: "Geologica", ui-sans-serif, system-ui, -apple-system, sans-serif;
-    --door-page: light-dark(#f4efe3, #0a1226);
-    --rst-bg: light-dark(#f4efe3, #0a1226);
-    --rst-surface: light-dark(#fdfaf2, #0f1933);
-    --rst-surface-2: light-dark(#ece6d6, #16234a);
-    --rst-text: light-dark(#17223b, #efe8d4);
-    --rst-text-muted: light-dark(#454e66, #b6b8c6);
-    --rst-line: light-dark(#d9d3c6, #2b3550);
-    --rst-line-strong: light-dark(#777c88, #858a9c);
-    --rst-accent: light-dark(#5b3e96, #c4b3ff);
-    --rst-accent-strong: light-dark(#4c3380, #d8ccff);
-    --rst-accent-soft: light-dark(rgba(91, 62, 150, 0.07), rgba(196, 179, 255, 0.1));
-    --rst-accent-fill: light-dark(#17223b, #ecca7c);
-    --rst-accent-fill-hover: light-dark(#5b3e96, #f6dda0);
-    --rst-accent-fill-edge: var(--rst-accent-fill);
-    --rst-accent-fill-edge-hover: var(--rst-accent-fill-hover);
-    --rst-on-accent-fill: light-dark(#f4efe3, #0a1226);
-    --rst-control-border: light-dark(#a19f9b, #596178);
-    --rst-control-border-hover: light-dark(#17223b, #efe8d4);
-    --rst-control-face-hover: light-dark(#ece6d6, #16234a);
-    --rst-radius: 3px; --rst-radius-sm: 3px;
-    --rack-edge: transparent; --shadow-inset: none; --shadow-raised: none;
-    --field: light-dark(#ffffff, #0a1226);
-  }
-  .door { font-weight: 350; }
-  .door ::selection { background: var(--ink); color: var(--bg); }
-  .door h1 { font-weight: 450; }
-  .door > header .brand a { font-weight: 500; font-size: 1.35rem; }
-  .door-card button, .door-card .btn { background-image: none; box-shadow: none; font-weight: 500; }
-  .door-card button:not(:disabled):active, .door-card .btn:active { box-shadow: none; }
-  .door-card .btn-secondary, .door-card button.btn-secondary { --btn-ink: var(--ink); }
+  /* Carloku on the doorway: one unit on the console's grey page. */
+  {{template "carloku_brand" .}}
+  {{template "carloku_buttons" .}}
+  :root { --door-page: var(--rst-bg); }
+  .door-card { border-color: var(--rst-line); --bg: var(--rst-surface); }
+  .door h1 { font-weight: 600; }
+  .door > header .brand a { font-weight: 600; font-size: 1.35rem; }
+  .door > header .profile > summary { background: var(--rst-surface); border-color: var(--rst-line); }
+  .door-card a:not(.btn) { color: var(--ink); text-decoration-color: var(--underline); text-decoration-thickness: 1.5px; text-underline-offset: 0.24em; }
 {{end}}

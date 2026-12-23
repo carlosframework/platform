@@ -493,7 +493,7 @@ func TestLinkedAppOverview(t *testing.T) {
 		base + `/instances"`, base + `/releases"`, base + `/logs"`,
 		base + `/errors"`, base + `/availability"`, base + `/activity"`,
 		base + `/settings"`, base + `/settings/domains"`, base + `/settings/index"`,
-		journeyCopy["how"], journeyCopy["ready"], "carlos deploy --console", "Safety delay", "Web addresses", "Resources", esc(regionCopy.PickerLabel), esc(deploymentsCopy.Title),
+		journeyCopy["how"], stateCopy["new.line"], "carlos deploy --console", "Safety delay", "Web addresses", "Resources", esc(regionCopy.PickerLabel), esc(deploymentsCopy.Title),
 	}
 	status, _, page := get(t, browser, fx.u("/apps/shop"))
 	if status != http.StatusOK {
@@ -503,7 +503,7 @@ func TestLinkedAppOverview(t *testing.T) {
 		esc(linkCopy(copyLD31, "home", "shop-home")),
 		esc(linkCopy(copyLinkedOverviewManaged, "app", "shop", "home", "shop-home")),
 		esc(copyLinkedOverviewAddress), `href="https://`+linkHost(fx, "shop")+`"`, esc(copyLD18),
-		base+`/analytics"`, base+`/protection"`, "Traffic, last 7 days")
+		base+`/analytics"`, base+`/protection"`, `id="an-overview-head"`)
 	pageLacks(t, "the linked overview", page, refused...)
 	for _, tab := range []string{"/apps/shop/analytics", "/apps/shop/protection", "/apps/shop/index"} {
 		status, _, page := get(t, browser, fx.u(tab))
@@ -526,6 +526,6 @@ func TestLinkedAppOverview(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, page = get(t, browser, fx.u("/apps/blog"))
-	pageHas(t, "an ordinary overview", page, `/apps/blog/releases"`, `/apps/blog/settings"`, journeyCopy["ready"])
+	pageHas(t, "an ordinary overview", page, `/apps/blog/releases"`, `/apps/blog/settings"`, stateCopy["new.line"])
 	pageLacks(t, "an ordinary overview", page, esc(copyLinkedOverviewAddress))
 }

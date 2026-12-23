@@ -197,7 +197,7 @@ func TestAnalyticsLiveFailedRead(t *testing.T) {
 	}
 }
 
-func TestOverviewTrafficSitsUnderStatus(t *testing.T) {
+func TestOverviewTrafficFollowsReleases(t *testing.T) {
 	s := newShopFixture(t)
 	// A fresh app without any traffic omits the empty dashboard.
 	seedAppAnalytics(t, s.fx, s.sqid, "web", seedTime())
@@ -205,52 +205,34 @@ func TestOverviewTrafficSitsUnderStatus(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("status %d", status)
 	}
-	st := strings.Index(body, `aria-label="App status"`)
+	head := strings.Index(body, "<h1")
+	rel := strings.Index(body, `id="overview-releases"`)
 	tr := strings.Index(body, `id="an-overview-head"`)
-	vs := strings.Index(body, `aria-label="Vital statistics"`)
-	if !(0 <= st && st < tr && tr < vs) {
-		t.Fatalf("want status < traffic < vitals, got %d %d %d", st, tr, vs)
-	}
-	if fl := strings.Index(body, `class="flow"`); fl >= 0 && fl < tr {
-		t.Fatalf("release flow (%d) before traffic card (%d)", fl, tr)
+	if !(0 <= head && head < rel && rel < tr) {
+		t.Fatalf("want heading < releases < page views, got %d %d %d", head, rel, tr)
 	}
 	if n := strings.Count(body, `id="an-overview-head"`); n != 1 {
-		t.Fatalf("traffic card appears %d times", n)
+		t.Fatalf("the page views panel appears %d times", n)
 	}
 }
 
-// TestAppRowsLinkToAnalytics: through the fixture. The list renders the
-// links without touching analytics, and the link opens a working page.
-func TestAppRowsLinkToAnalytics(t *testing.T) {
+// TestAppListReadsNoAnalytics: the list never touches the analytics store,
+// however many apps it has.
+func TestAppListReadsNoAnalytics(t *testing.T) {
 	s := newShopFixture(t)
 	// Star web (never deployed) so it sits in Starred.
 	postForm(t, s.c, s.u("/apps/web/star"), url.Values{"csrf": {s.csrf}, "starred": {"true"}})
 	var touched atomic.Int32
-	real := s.fx.srv.cfg.Releases
-	s.fx.srv.cfg.Releases = analyticsFailStore{Store: real, touched: &touched}
+	s.fx.srv.cfg.Releases = analyticsFailStore{Store: s.fx.srv.cfg.Releases, touched: &touched}
 	status, _, home := get(t, s.c, s.u("/"))
 	if status != http.StatusOK || touched.Load() != 0 {
 		t.Fatalf("status=%d, analytics reads=%d", status, touched.Load())
 	}
 	c := approvedAppListCopy
-	for _, want := range []string{
-		`/apps/web/analytics" aria-label="` + c.AnalyticsFor("web") + `"><svg`,
-		`/apps/preview/analytics" aria-label="` + c.AnalyticsFor("preview") + `"><svg`,
-		`aria-label="` + c.UnstarFor("web") + `"`,
-		`aria-label="` + c.StarFor("preview") + `"`,
-	} {
+	for _, want := range []string{`aria-label="` + c.UnstarFor("web") + `"`, `aria-label="` + c.StarFor("preview") + `"`} {
 		if !strings.Contains(home, want) {
 			t.Fatalf("Apps page lacks %s", want)
 		}
-	}
-	s.fx.srv.cfg.Releases = real
-	m := regexp.MustCompile(`href="([^"]+/apps/web/analytics)"`).FindStringSubmatch(home)
-	if m == nil {
-		t.Fatal("no analytics link for web")
-	}
-	status, _, page := get(t, s.c, s.fx.ts.URL+m[1])
-	if status != http.StatusOK || !strings.Contains(page, "Analytics is off for this app.") || !strings.Contains(page, "Turn on analytics") {
-		t.Fatalf("the link did not open the analytics page: status=%d", status)
 	}
 }
 
@@ -265,13 +247,7 @@ func TestAppListStylesAreShared(t *testing.T) {
 	}
 	s := newShopFixture(t)
 	_, _, body := get(t, s.c, s.u("/"))
-	if !strings.Contains(cssBlock(t, body, ".app-traffic path"), "var(--rst-line-strong)") {
-		t.Fatal("the dashed line is not drawn in the strong line colour")
-	}
-	if !strings.Contains(cssBlock(t, body, ".app-traffic"), "z-index: 2") {
-		t.Fatal("the graph link does not stack above the row's name link")
-	}
-	for _, old := range []string{".app-analytics", ".app-facts", ".app-who"} {
+	for _, old := range []string{".app-analytics", ".app-facts", ".app-who", ".app-traffic", ".app-observed", ".flow-stage"} {
 		if strings.Contains(body, old) {
 			t.Fatalf("the stylesheet still has rules for %s", old)
 		}
@@ -290,43 +266,22 @@ func TestAppRowVersionIsCutWithItsFullTitle(t *testing.T) {
 	}
 	defer reg.Close()
 	if err := reg.Upsert(registry.Route{Host: "web.example.com", Account: s.sqid, Kind: "instance", Status: "ready",
-		Version: version, App: "web", Channel: "stable", Addr: "127.0.0.1:9001"}); err != nil {
+		Version: version, App: "web", Channel: "stable", Addr: "127.0.0.1:9001", Provisioned: true, Hibernate: true, ServingVersion: version}); err != nil {
 		t.Fatal(err)
 	}
 	_, _, body := get(t, s.c, s.u("/"))
-	if want := `<code title="` + version + `">` + version + `</code>`; !strings.Contains(body, want) {
-		t.Errorf("Apps page lacks %s", want)
+	if !strings.Contains(body, `title="`+version+`"`) || !strings.Contains(body, version+"</span>") {
+		t.Error("the Apps page does not carry the whole version with its title")
 	}
-	block := cssBlock(t, body, ".app-row .app-observed code")
-	if !strings.Contains(block, "max-width: 100%") {
-		t.Error("the version's rule lacks max-width: 100%")
-	}
-	cut := cssBlock(t, body, ".app-row .app-label, .app-row .app-sub a, .app-row .app-region, .app-row .app-observed, .app-row .app-observed code, .app-row .app-test")
+	cut := cssBlock(t, body, ".ver")
 	for _, want := range []string{"overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap"} {
 		if !strings.Contains(cut, want) {
-			t.Errorf("the rule that cuts the row's lines lacks %q", want)
+			t.Errorf("the rule that cuts the version lacks %q", want)
 		}
 	}
 	// The row's link covers the row at z-index 1; a title under it never shows.
-	if !strings.Contains(spacesRE.ReplaceAllString(body, " "), "@media (hover: hover) { .app-row .app-observed code { position: relative; z-index: 2; } }") {
+	if !strings.Contains(spacesRE.ReplaceAllString(body, " "), "@media (hover: hover) { .app-row > .ver { position: relative; z-index: 2; } }") {
 		t.Error("the version sits under the row's link, so its title cannot show")
-	}
-}
-
-// TestAppRowsStayCompactUntilTheGridFits: the row's desktop columns leave
-// the app's name about 14rem only past 1040px, so the compact row holds to
-// there. The page's other phone rules keep 800px.
-func TestAppRowsStayCompactUntilTheGridFits(t *testing.T) {
-	s := newShopFixture(t)
-	_, _, body := get(t, s.c, s.u("/"))
-	css := spacesRE.ReplaceAllString(body, " ")
-	for _, want := range []string{
-		"@media (max-width: 800px) { .app-group { margin: 20px 0; } }",
-		"@media (max-width: 1040px) { .app-row { --line: max(22px, 1.375rem); grid-template-columns: 2rem minmax(0, 1fr) 10rem 4rem;",
-	} {
-		if !strings.Contains(css, want) {
-			t.Errorf("the stylesheet lacks %q", want)
-		}
 	}
 }
 

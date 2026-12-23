@@ -1,0 +1,211 @@
+{{/* The units every console page is built from: a heading that says what is
+     true and what to do about it, panels in even slots, rows, and one square
+     lamp with a word for every status. Layout only; the colours are the
+     tokens, so the neutral look and the Carloku look share all of it. */}}
+{{define "units_styles"}}
+  /* The heading: the app's mark, the sentence, then what to do. */
+  .say { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem 1rem; }
+  .say-text { flex: 1 1 20rem; min-width: 0; }
+  .say-text h1, .say-text p { margin: 0; overflow-wrap: anywhere; }
+  .say-text p { color: var(--muted); }
+  .say-text p > span { display: inline-block; }
+  .acts { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+  .pagehead .acts form { margin: 0; }
+  .acts :is(.btn, button) { margin: 0; white-space: nowrap; }
+  .btn .icon { vertical-align: -.125em; }
+
+  /* Panels, four, two or one to a row. */
+  .slots { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--slot, .75rem); margin: 0 0 var(--slot, .75rem); }
+  .slots > * { grid-column: 1 / -1; }
+  .slots > .q { grid-column: span 1; }
+  .slots > .h { grid-column: span 2; }
+  .unit { min-width: 0; margin: 0 0 var(--slot, .75rem); padding: 1.1rem var(--unit-pad, 1.25rem); background: var(--rst-surface); border: 1px solid var(--rule); border-radius: var(--rst-radius); }
+  .unit-head { display: flex; align-items: baseline; gap: 1rem; margin: 0 0 .7rem; }
+  .unit-head h2 { margin: 0; }
+  .unit-head > :last-child:not(h2) { margin-left: auto; font-size: .92rem; white-space: nowrap; }
+  .slots > .unit { margin: 0; }
+  .unit > :first-child { margin-top: 0; }
+  .unit > :last-child { margin-bottom: 0; }
+  .soft { color: var(--muted); }
+
+  /* Rows of a panel: what it is, then its state at the right edge. */
+  .rows { list-style: none; margin: 0; padding: 0; }
+  .rows > * { display: flex; align-items: center; gap: .9rem; padding: .6rem 0; border-top: 1px solid var(--rule); min-width: 0; }
+  .rows > :first-child { border-top: 0; padding-top: 0; }
+  .rows > :last-child { padding-bottom: 0; }
+  .rows .end { display: flex; align-items: center; gap: 1.1rem; margin-left: auto; white-space: nowrap; }
+  .rows a, .rows b { overflow-wrap: anywhere; min-width: 0; }
+  .rows form { margin: 0; }
+  .rows code, .ver { font-family: inherit; font-size: inherit; background: none; padding: 0; }
+  .ver { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+  /* A status: a square lamp and its word. The tone is never the only sign. */
+  .lamp { display: inline-flex; align-items: center; gap: .5rem; white-space: nowrap; }
+  .lamp::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--good); }
+  .lamp-bad { color: var(--bad); font-weight: 600; }
+  .lamp-bad::before { background: var(--bad); }
+  .lamp-wait { color: var(--warn, #a6790f); font-weight: 600; }
+  .lamp-wait::before { background: var(--warn, #a6790f); }
+  .lamp-off, .lamp-unknown { color: var(--muted); }
+  .lamp-off::before, .lamp-unknown::before { background: none; box-shadow: inset 0 0 0 1.5px currentColor; }
+
+  /* What needs somebody. */
+  .needs { margin-bottom: 1.5rem; }
+  .needs .lamp { min-width: 11rem; color: var(--ink); font-weight: 600; white-space: normal; }
+  .needs .why { flex: 1 1 auto; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+
+  /* One number a panel. */
+  .fact { display: block; color: var(--ink); text-decoration: none; padding-block: .85rem .95rem; }
+  a.fact:hover { border-color: var(--accent); }
+  .fact h2 { margin: 0; font: 400 .97rem/1.5 var(--sans); color: var(--muted); letter-spacing: 0; text-transform: none; display: flex; justify-content: space-between; align-items: center; }
+  .fact p { margin: .1rem 0 0; font-size: 1.35rem; font-weight: 600; letter-spacing: -.02em; line-height: 1.25; }
+  .fact small { font-size: .92rem; font-weight: 400; letter-spacing: 0; color: var(--muted); }
+  .fact.bad p { color: var(--bad); }
+
+  /* The steps a version passes through, first to last. */
+  .path { display: flex; flex-wrap: wrap; gap: 1rem 0; list-style: none; margin: 0; padding: 0; }
+  .path > li { flex: 1 1 7rem; min-width: 0; padding: 0 .75rem 0 1.1rem; border-left: 1px solid var(--rule); line-height: 1.45; }
+  .path > li:first-child { padding-left: 0; border-left: 0; }
+  .path b { display: block; font-weight: 600; }
+  .path .ver { display: block; font-size: 1.5rem; font-weight: 600; letter-spacing: -.02em; line-height: 1.3; }
+  .path .ver.long { font-size: 1.1rem; line-height: 1.77; }
+  .path small { display: block; font-size: .92rem; color: var(--muted); }
+
+  .path + .beside { margin-top: .9rem; padding-top: .6rem; border-top: 1px solid var(--rule); }
+  .what { min-width: 0; overflow-wrap: anywhere; }
+
+  /* Running now and Versions: a name, a version, what happened, an action. */
+  .now > li { display: grid; grid-template-columns: 6.5rem minmax(0, 7rem) minmax(0, 1fr) auto; min-height: 3.3rem; }
+  .now .ver, .versions .ver { font-size: 1.1rem; font-weight: 600; text-decoration: none; }
+  .now .ver:hover { text-decoration: underline; }
+  .now .said > span::after { content: "."; }
+  .now form, .versions form { justify-self: end; }
+  .versions > li { display: grid; grid-template-columns: minmax(0, 7rem) minmax(0, 1fr) auto minmax(14rem, auto); min-height: 3.3rem; }
+  .versions p { margin: 0; }
+  .versions .marks { display: flex; flex-wrap: wrap; gap: .25rem .4rem; }
+  .versions .chip { margin: 0; }
+  .versions .about { min-width: 0; overflow-wrap: anywhere; }
+  .versions .do { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: .4rem .75rem; }
+  .menu { position: relative; }
+  .menu > summary { list-style: none; cursor: pointer; }
+  .menu > summary::-webkit-details-marker { display: none; }
+  .menu > form { position: absolute; z-index: 10; right: 0; top: calc(100% + .25rem); display: grid; min-width: 11rem; padding: .3rem; background: var(--rst-surface); border: 1px solid var(--rule); border-radius: var(--rst-radius); box-shadow: 0 8px 24px -10px rgb(10 18 38 / .45); }
+  .menu > form button { margin: 0; padding: .5rem .7rem; border: 0; background: none; box-shadow: none; color: var(--ink); font-weight: 500; text-align: left; justify-content: flex-start; }
+  .menu > form button:hover { background: var(--rst-surface-2); }
+  .pager { display: flex; justify-content: space-between; margin: .9rem 0 0; }
+
+  /* A setting: what it is on the left, the control on the right. */
+  .field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: .75rem 3rem; margin: 0; padding: 1.1rem 0; border: 0; border-top: 1px solid var(--rule); min-width: 0; }
+  .field:last-child { padding-bottom: 0; }
+  .field h3 { margin: 0; font-size: 1rem; font-weight: 600; }
+  .field h3 label { font: inherit; color: inherit; margin: 0; }
+  .field p { margin: 0 0 .35rem; }
+  .field h3 + p, .radios span { color: var(--muted); }
+  .field .settings-row { margin: .35rem 0; }
+  .radios { display: grid; gap: .9rem; }
+  .radios label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 .65rem; margin: 0; color: var(--ink); cursor: pointer; }
+  .radios b { font-weight: 600; }
+  .radios span { grid-column: 2; }
+  .field input[type=radio] { width: 18px; height: 18px; margin: 3px 0 0; accent-color: var(--accent); }
+  .field input[type=number] { width: 6rem; min-height: 2.5rem; padding: 0 .75rem; font-size: 1rem; }
+  .save { display: flex; justify-content: flex-end; align-items: center; gap: .9rem; padding-top: 1rem; border-top: 1px solid var(--rule); }
+  .save button { margin: 0; }
+
+  /* Things few people need, a line each until opened. */
+  .folds > .reveal { margin: 0; padding: .75rem 0; border-top: 1px solid var(--rule); }
+  .folds > .unit-head + .reveal { border-top: 0; padding-top: 0; }
+  .folds > .reveal:last-child { padding-bottom: 0; }
+  .folds .reveal > summary { display: grid; grid-template-columns: 11rem minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; list-style: none; font-size: 1rem; font-weight: 400; }
+  .folds .reveal > summary::-webkit-details-marker { display: none; }
+  .folds .reveal > summary b { font-weight: 600; }
+  .folds .reveal[open] > summary { margin-bottom: 1rem; }
+  .folds .reveal[open] > summary .icon { transform: rotate(180deg); }
+
+  /* Find an app. */
+  .find { display: flex; align-items: center; gap: .5rem; min-height: 2.5rem; margin: 0; padding: 0 .75rem; color: var(--muted); background: var(--rst-control-face); border: 1px solid var(--rst-control-border); border-radius: var(--rst-radius-sm); }
+  .find:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .find input { width: 11rem; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: var(--ink); font: inherit; font-size: 1rem; outline: 0; }
+
+  /* The app list: a panel an app, under its group's name. */
+  .app-group { margin: 1.4rem 0; }
+  .app-group h2 { margin: 0 .25rem .5rem; font-size: 1rem; }
+  .app-group h2 .soft { font-weight: 400; margin-left: .25rem; }
+  .app-list { list-style: none; display: grid; gap: 4px; margin: 0; padding: 0; }
+  .app-row { position: relative; display: grid; align-items: center; grid-template-columns: auto minmax(0, 1.1fr) minmax(0, 1.8fr) minmax(0, 6.5rem) 10rem 2.75rem; gap: 0 .9rem; padding: .45rem .5rem .45rem var(--unit-pad, 1.25rem); min-height: 3.5rem; background: var(--rst-surface); border: 1px solid var(--rule); border-radius: var(--rst-radius); }
+  @media (hover: hover) { .app-row:has(.app-name:hover) { border-color: var(--accent); } }
+  .app-name { min-width: 0; font-weight: 600; font-size: 1.05rem; text-decoration: none; overflow-wrap: anywhere; }
+  /* The name's link covers the row; the address, Keep and the star sit above
+     it, and the rest of that line lets a press through to it. */
+  .app-name::after { content: ""; position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
+  .app-name:focus-visible { outline: none; }
+  .app-name:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+  /* Each fact has its dot in a gutter that is clipped at the left edge, so
+     neither the first one nor one that starts a new line shows it. */
+  .app-sub { --dot: .95em; position: relative; z-index: 2; pointer-events: none; display: flex; flex-wrap: wrap; min-width: 0; margin-left: calc(-1 * var(--dot)); clip-path: inset(-6px -6px -6px calc(var(--dot) - 3px)); color: var(--muted); }
+  .app-sub > * { position: relative; padding-left: var(--dot); overflow-wrap: anywhere; }
+  .app-sub > :not(form)::before { content: "·"; position: absolute; left: .3em; }
+  .app-sub a { color: var(--muted); }
+  .app-sub :is(a, button) { pointer-events: auto; }
+  .app-sub form { margin: 0; }
+  .app-row > .ver { color: var(--muted); }
+  @media (hover: hover) { .app-row > .ver { position: relative; z-index: 2; } }
+  .app-star { margin: 0; position: relative; z-index: 2; justify-self: end; }
+  .app-star button { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0; background: none; border: 0; color: var(--accent); font-size: 1.125rem; }
+  .app-star button[aria-pressed="false"] { color: var(--muted); }
+  .app-star button[aria-pressed="true"] svg { fill: currentColor; }
+
+  @media (max-width: 800px) {
+    .say-text { flex-basis: 12rem; }
+    .acts { width: 100%; }
+    .say > .app-mark { align-self: flex-start; }
+    .acts > * { flex: 1 1 auto; }
+    .acts form { display: flex; }
+    .acts :is(.btn, button) { flex: 1 1 auto; min-height: 2.75rem; display: inline-flex; align-items: center; justify-content: center; gap: .35rem; text-align: center; }
+    .find { flex-basis: 100%; }
+    .find input { width: 100%; }
+    .slots { grid-template-columns: 1fr 1fr; }
+    .slots > .h { grid-column: 1 / -1; }
+    .fact { padding-inline: .9rem; }
+    .fact small { display: block; }
+    .needs .rows > li { flex-wrap: wrap; gap: .25rem .75rem; }
+    .needs .lamp { min-width: 0; flex: 1 1 auto; }
+    .needs .why { order: 3; flex: 1 1 100%; }
+    .rows .end { gap: .65rem; }
+    #overview-copies .ver { display: none; }
+    #overview-copies li { flex-wrap: wrap; gap: .1rem .75rem; }
+    /* A step a line, its copies at the right edge. */
+    .path { display: block; }
+    .path > li { display: grid; grid-template-columns: 4rem minmax(0, 1fr) auto; align-items: baseline; gap: 0 .75rem; padding: .6rem 0; border-left: 0; border-top: 1px solid var(--rule); }
+    .path > li:first-child { border-top: 0; padding-top: 0; }
+    .path > li:last-child { padding-bottom: 0; }
+    .path .ver, .path .ver.long { font-size: 1.1rem; line-height: 1.45; }
+    .path small { grid-column: 2 / -1; }
+    .now > li { grid-template-columns: 4rem minmax(0, 1fr) auto; gap: .1rem .75rem; min-height: 0; }
+    .now .said { grid-column: 1 / -1; grid-row: 2; }
+    .now > li > form { grid-column: 3; grid-row: 1; }
+    .versions > li { grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; gap: .1rem .75rem; min-height: 0; }
+    .versions .ver { max-width: 9rem; }
+    .versions .when { grid-column: 2; grid-row: 1; }
+    .versions .do { grid-column: 3; grid-row: 1; }
+    .versions .about { grid-column: 1 / -1; grid-row: 2; }
+    .folds .reveal > summary { grid-template-columns: minmax(0, 1fr) auto; }
+    .folds .reveal > summary .soft { grid-row: 2; }
+    .field { grid-template-columns: minmax(0, 1fr); }
+    .field input[type=number], .save button { min-height: 2.75rem; }
+    .save { justify-content: space-between; }
+    main { text-wrap: pretty; }
+    .app-row { grid-template-columns: auto minmax(0, auto) auto minmax(0, 1fr); gap: .1rem .6rem; padding: .7rem var(--unit-pad, 1rem); }
+    .app-row > .app-star { grid-column: 3; grid-row: 1; justify-self: start; }
+    .app-star button { min-width: 36px; margin: -4px 0; }
+    .app-row > .lamp { grid-column: 4; grid-row: 1; justify-self: end; }
+    .app-row > .app-sub { grid-column: 1 / -1; grid-row: 2; }
+    .app-row > .ver { display: none; }
+  }
+{{end}}
+
+{{define "needs"}}{{if .Needs}}<section class="unit needs" aria-labelledby="needs-title">
+  <div class="unit-head"><h2 id="needs-title">{{.NeedTitle}}</h2></div>
+  <ul class="rows" role="list">
+    {{range .Needs}}<li><span class="lamp lamp-{{.Tone}}">{{.Lead}}</span><span class="why">{{.Line}}</span><a class="btn btn-sm{{if not .Main}} btn-secondary{{end}}" href="{{.Href}}">{{.Label}}</a></li>
+    {{end}}</ul>
+</section>{{end}}{{end}}

@@ -1,9 +1,9 @@
 {{/* An alert link's page (/alerts/confirm, /alerts/unsubscribe,
-     /alerts/snooze; alertpages.go), for whoever holds the link: no
-     operator chrome. Before anything is done it is a heading and a button
+     /alerts/snooze; alertpages.go), for whoever holds the link: a
+     doorway card (door.html). Before anything is done it is a heading and a button
      that POSTs back to the same link; after, what was done; or why the link
      was refused. */}}
-{{define "alert_door"}}{{template "top" .}}
+{{define "alert_door"}}{{template "door_top" .}}
 {{with .AlertDoor}}
 {{if .Error}}<h1>{{alertText "door.title"}}</h1>
 <p>{{.Error}}</p>
@@ -18,4 +18,4 @@
 {{end}}</form>
 <p class="small">{{alertText "door.scanner"}}</p>
 {{end}}{{end}}
-{{template "bottom" .}}{{end}}
+{{template "door_bottom" .}}{{end}}

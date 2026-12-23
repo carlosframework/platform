@@ -239,6 +239,26 @@ ORDER BY created_at, id`, accountID, app, now.Unix())
 	return out, nil
 }
 
+// appsWithPendingChanges is the account's apps that have a change waiting:
+// one read for a page that lists them all, where nearly none has any.
+func (s *Store) appsWithPendingChanges(ctx context.Context, accountID int64, now time.Time) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT app FROM pending_changes
+WHERE account_id = ? AND executed_at = 0 AND expires_at > ?`, accountID, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var app string
+		if err := rows.Scan(&app); err != nil {
+			return nil, err
+		}
+		out[app] = true
+	}
+	return out, rows.Err()
+}
+
 // PendingChange fetches one change, excluding executed and expired rows —
 // both read as (nil, nil), the same "not found" a caller gets for an id that
 // was never proposed at all.

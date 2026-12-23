@@ -219,6 +219,8 @@
 [co-table] th, [co-table] td { border-block-end: 1px solid var(--rst-line); padding: 0.55rem 1rem; text-align: start; vertical-align: top; white-space: nowrap; }
 [co-table] th { color: var(--rst-text-faint); font-size: var(--rst-fs-xs); font-weight: 550; letter-spacing: 0.05em; text-transform: uppercase; }
 [co-table] tr:last-child > td { border-block-end: 0; }
+[co-table] [co-act] { text-align: end; }
+[co-act] > [co-actions] { justify-content: flex-end; }
 
 /* The dashboard's needs-attention list, inside Rastrillo's callout. */
 [co-attention] { margin: 0; padding-inline-start: 1.1rem; }

@@ -8,11 +8,11 @@
 </div>
 <div class="tablewrap">
 <table>
-  <tr><th>Address</th><th>Role</th>{{if .IsOwner}}<th></th>{{end}}</tr>
+  <tr><th>Address</th><th>Role</th>{{if .IsOwner}}<th class="act"></th>{{end}}</tr>
   {{range .Members}}<tr>
     <td>{{.Name}}</td>
     <td>{{.Role}}</td>
-    {{if $.IsOwner}}<td>
+    {{if $.IsOwner}}<td class="act">
       {{if ne .Name $.Address}}
       <form method="post" action="{{$.Base}}/members/role">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -49,13 +49,13 @@
 {{if .Invites}}
 <div class="tablewrap">
 <table>
-  <tr><th>Invited</th><th>By</th><th>Expires</th><th></th></tr>
+  <tr><th>Invited</th><th>By</th><th>Expires</th><th class="act"></th></tr>
   {{range .Invites}}
   <tr>
     <td>{{.Address}}</td>
     <td>{{.InvitedBy}}</td>
     <td>{{fmtTime .ExpiresAt}}</td>
-    <td>
+    <td class="act">
       <form method="post" action="{{$.Base}}/invite/revoke">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="token" value="{{.Token}}">

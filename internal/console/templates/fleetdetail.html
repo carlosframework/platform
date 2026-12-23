@@ -25,7 +25,7 @@
   <tr>
     <th>Label</th><th>Status</th><th>Tags</th><th>Tunnel</th>
     <th>Memory free</th><th>Load</th><th>Disk free</th><th>Release</th>
-    {{if .IsOwner}}<th></th>{{end}}
+    {{if .IsOwner}}<th class="act"></th>{{end}}
   </tr>
   {{range .FleetBoxes}}
   <tr>
@@ -44,7 +44,7 @@
     <td colspan="5" class="small">no heartbeat yet — unreachable (age unknown)</td>
     {{end}}
     {{if $.IsOwner}}
-    <td>
+    <td class="act">
       <form method="post" action="{{$.Base}}/fleets/{{$.FleetDetail.Name}}/rotate">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="label" value="{{.Label}}">

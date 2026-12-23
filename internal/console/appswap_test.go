@@ -22,7 +22,7 @@ func TestAppSettingsShowsTheSwapCard(t *testing.T) {
 		t.Fatalf("settings = %d", code)
 	}
 	for _, want := range []string{swapCopy.Heading, `action="/a/` + fx.sqid + `/apps/kass/swap"`,
-		`<option value="hold" selected>`, `name="swap_concurrency"`, `value="3"`} {
+		`name="swap" value="hold" checked>`, `name="swap_concurrency"`, `value="3"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("settings page lacks %q", want)
 		}

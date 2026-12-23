@@ -229,11 +229,10 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 			st.DomainTotal++
 			if domainNeedsAttention(view.Domains[i]) {
 				st.DomainAttention++
-			} else if rt.remote && view.Domains[i].DNS == "" && view.Domains[i].TLS == "" {
-				st.DomainUnknown++
 			}
 		}
 	}
+	st.DomainUnknown = view.unreadDomains(acct)
 	st.ReleaseCount = len(versions)
 	st.ReleasesCapped = len(versions) == versionsCap
 	if len(versions) > 0 {
@@ -300,6 +299,22 @@ func domainNeedsAttention(d DomainView) bool {
 	return true
 }
 
+// unreadDomains counts the account's domains on other boxes that no box
+// report says anything of. Routes and Domains are parallel slices.
+func (v AppView) unreadDomains(acct string) int {
+	n := 0
+	if len(v.Domains) != len(v.Routes) {
+		return 0
+	}
+	for i, rt := range v.Routes {
+		d := v.Domains[i]
+		if rt.Account == acct && !rt.Platform && rt.remote && d.DNS == "" && d.TLS == "" && !domainNeedsAttention(d) {
+			n++
+		}
+	}
+	return n
+}
+
 // InstanceRow is one line of the Instances tab's table: a route joined with
 // its readings from the shared sweep. The join key is the host — the one name
 // owners have for an instance.
@@ -310,7 +325,8 @@ type InstanceRow struct {
 	// detail path, logs and form actions keep Host.
 	PublicHost string
 	Channel    string
-	Version    string // what the route reports it is running, "" unknown
+	Version    string // the build installed for the route, "" unknown
+	Serving    string // the build its running process serves, "" unknown
 	Kind       string
 	Status     string // registry status; "" means ready
 	Hibernate  bool
@@ -325,6 +341,12 @@ type InstanceRow struct {
 	Region string
 	Moving string
 }
+
+// Worker is a row that is only a process: its host names it and answers to
+// nobody, so no page links it.
+func (r InstanceRow) Worker() bool { return isWorker(r.Kind) }
+
+func isWorker(kind string) bool { return kind == "sidecar" }
 
 // ShownHost is the host the Running tab and the instance page show and
 // link to.
@@ -359,7 +381,9 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 		}
 		health := healthWord(rt.Kind, status, rt.Hibernate, byHost[rt.Host].Reporting() || rt.boxAwake,
 			expectsReadings(rt.Provisioned, rt.Unit, rt.Backing))
-		if rt.unknown {
+		if rt.unknown || metrics == nil && !rt.remote && (health == "Asleep" || health == "Not responding" || health == "Crashed" && status != "failed") {
+			// Nobody vouches for it, or no sweep answered: silence is then
+			// neither sleep nor an outage.
 			health = healthUnknown
 		}
 		rows = append(rows, InstanceRow{
@@ -367,6 +391,7 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 			PublicHost:  rt.PublicHost,
 			Channel:     rt.Channel,
 			Version:     rt.Version,
+			Serving:     rt.serving,
 			Kind:        rt.Kind,
 			Status:      status,
 			Hibernate:   rt.Hibernate,

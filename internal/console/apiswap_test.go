@@ -103,7 +103,7 @@ func TestDeploysCardSaveButtonIsInTheCard(t *testing.T) {
 		t.Fatal("no Deploys card in app_settings.html")
 	}
 	card, _, _ = strings.Cut(card, "</form>")
-	if !strings.Contains(card, `<button type="submit" class="btn-sm">Save</button>`) {
+	if !strings.Contains(card, `<button type="submit">Save</button>`) {
 		t.Fatalf("the Deploys card has no Save button:\n%s", card)
 	}
 }

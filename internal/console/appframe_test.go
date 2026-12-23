@@ -355,9 +355,8 @@ func TestOverviewReadsPipelineOnce(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("overview = %d:\n%s", status, body)
 	}
-	// A promote renders as the waiting-for-approval card (#1776), not a
-	// line in the Pending changes list.
-	if !strings.Contains(body, `class="banner pending-promote"`) || !strings.Contains(body, "<code>v1</code>") {
+	// It is something that needs you, leading to its card on Releases.
+	if !strings.Contains(body, stateCopy["lead.approval"]) || !strings.Contains(body, `/apps/kass/releases#pending-`) {
 		t.Fatalf("the seeded pending change is not on the Overview:\n%s", body)
 	}
 	if got := reqs.count(); got != 1 {
@@ -456,7 +455,7 @@ func TestAppFrameOwnWriteVisible(t *testing.T) {
 			name: "production switch",
 			// The safety-delay line is the legacy ladder's: no pipeline.
 			setup: func(t *testing.T, fx *consoleFixture) { deleteKey(t, fx, release.PipelineKey(fx.sqid, "kass")) },
-			page:  "/apps/kass", path: "/apps/kass/production",
+			page:  "/apps/kass/releases", path: "/apps/kass/production",
 			form: url.Values{"production": {"on"}},
 			landed: func(t *testing.T, fx *consoleFixture) {
 				if f := productionFlag(t, fx, "kass"); f == nil || !f.Production {

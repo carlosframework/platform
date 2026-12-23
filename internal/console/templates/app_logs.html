@@ -48,8 +48,8 @@
   </label>
   {{if .LogLegacyGrep}}<input type="hidden" name="grep" value="{{.LogLegacyGrep}}">{{end}}
   <button type="submit" class="btn-sm">Update</button>
-  <button type="button" class="btn-sm" id="log-follow">{{.LogCopy.Follow}}</button>
-  <button type="button" class="btn-sm" id="log-pause" hidden>{{.LogCopy.Pause}}</button>
+  <button type="button" class="btn-sm btn-secondary" id="log-follow">{{.LogCopy.Follow}}</button>
+  <button type="button" class="btn-sm btn-secondary" id="log-pause" hidden>{{.LogCopy.Pause}}</button>
 </form>
 
 {{if .LogTruncated}}<p class="small">Showing the newest {{len .LogRows}} lines of this window — narrow the window, or use <code>carlos logs</code> for more.</p>{{end}}

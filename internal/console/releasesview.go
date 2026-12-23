@@ -19,7 +19,7 @@ import (
 // "" on an app with several. On a one-channel app only that channel marks a
 // row: its Make live posts to that channel and nowhere else, so a canary/*
 // serving another build must neither mark that row Live (which drops its
-// Make live) nor lend it a Before (liveNowTargets filters the same way).
+// Make live) nor lend it a Before.
 //
 // Previous is marked only on a one-channel app: with several channels "the
 // build before" is per channel, and the Live now table already shows it

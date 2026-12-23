@@ -3,6 +3,6 @@
 <form class="signin" method="post" action="/auth/email/link">
   <input type="hidden" name="t" value="{{.LinkToken}}">
   <input type="hidden" name="nonce" value="{{.LinkNonce}}">
-  <button type="submit" data-busy>{{if .StepUpLink}}{{.SigninCopy.StepUpLinkButton}}{{else}}{{.SigninCopy.LinkButton}}{{end}}</button>
+  <button type="submit" data-busy>{{if .LinkButton}}{{.LinkButton}}{{else if .StepUpLink}}{{.SigninCopy.StepUpLinkButton}}{{else}}{{.SigninCopy.LinkButton}}{{end}}</button>
 </form>
 {{template "door_bottom" .}}{{end}}

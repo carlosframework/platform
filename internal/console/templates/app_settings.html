@@ -9,33 +9,49 @@
 </nav>
 <div class="settings-content">
 {{if eq .SettingsSection "general"}}
-<h2>Identity</h2>
-<div class="tablewrap">
-<table>
-  <tr><th>App</th><th>Account</th></tr>
-  <tr><td><code>{{.Detail.App}}</code></td><td>{{.Account.Name}} <code>{{.Account.Sqid}}</code></td></tr>
-</table>
-</div>
-<p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Release pipeline</a> — the channels a
-release moves through, and what each one takes to promote onto.</p>
-{{if not .ExpiresAt.IsZero}}
-<h2>{{.AppListCopy.Expires}}</h2>
-<p><time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time></p>
-{{if .IsOwner}}
-<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/extend" class="settings-row">
+<section class="unit" id="new-versions">
+<div class="unit-head"><h2>{{.SwapCopy.Heading}}</h2></div>
+{{if .SwapUnread}}<p class="soft">{{.SwapCopy.Unread}}</p>
+{{else}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/swap" data-save>
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label for="extend-days">{{.AppListCopy.Extend}}</label>
-  <select id="extend-days" name="days">
-    <option value="1">{{.AppListCopy.OneDay}}</option>
-    <option value="7" selected>{{.AppListCopy.SevenDays}}</option>
-    <option value="30">{{.AppListCopy.ThirtyDays}}</option>
-  </select>
-  <button type="submit" class="btn-sm">{{.AppListCopy.Extend}}</button>
+  <fieldset class="field"><legend class="visually-hidden">{{.SwapCopy.SwapLabel}}</legend>
+    <div><h3>{{.SwapCopy.SwapLabel}}</h3><p>{{.SwapCopy.Intro}}</p></div>
+    <div class="radios">
+      <label><input type="radio" name="swap" value="overlap"{{if ne .SwapPolicy.Swap "hold"}} checked{{end}}><b>{{.SwapCopy.OverlapOption}}</b><span>{{.SwapCopy.OverlapLine}}</span></label>
+      <label><input type="radio" name="swap" value="hold"{{if eq .SwapPolicy.Swap "hold"}} checked{{end}}><b>{{.SwapCopy.HoldOption}}</b><span>{{.SwapCopy.HoldLine}}</span></label>
+    </div>
+  </fieldset>
+  <div class="field"><div><h3><label for="swap-concurrency">{{.SwapCopy.ConcurrencyLabel}}</label></h3><p id="swap-concurrency-line">{{.Say "batch.line"}}</p></div>
+    <div><input type="number" id="swap-concurrency" name="swap_concurrency" min="1" step="1" value="{{.SwapPolicy.Concurrency}}" aria-describedby="swap-concurrency-line" required></div></div>
+  <div class="save"><span class="soft" data-save-state data-clean="{{.SwapCopy.Clean}}" data-dirty="{{.SwapCopy.Dirty}}" aria-live="polite"></span><button type="submit">Save</button></div>
 </form>
-<p class="small">{{.AppListCopy.ExtensionHelp}}</p>
+<script>
+// The button is live only while something differs from what was loaded.
+// Without this script it always is.
+(function () {
+  var form = document.querySelector("form[data-save]");
+  if (!form) return;
+  var state = form.querySelector("[data-save-state]"), button = form.querySelector("button[type=submit]");
+  function show() {
+    var dirty = Array.prototype.some.call(form.elements, function (el) {
+      return el.type === "radio" ? el.checked !== el.defaultChecked : el.name && el.value !== el.defaultValue;
+    });
+    button.disabled = !dirty;
+    state.textContent = state.getAttribute(dirty ? "data-dirty" : "data-clean");
+  }
+  form.addEventListener("input", show);
+  window.addEventListener("pageshow", show);
+  show();
+})();
+</script>
 {{end}}
-{{end}}
-<h2>{{.RegionCopy.PickerLabel}}</h2>
+</section>
+
+<section class="unit" id="about-app">
+<div class="unit-head"><h2>{{.Say "about"}}</h2></div>
+<div class="field"><div><h3>{{.RegionCopy.PickerLabel}}</h3><p>{{.Say "region.line"}}</p></div>
+<div>
 {{if .StoredRegion.Known}}
 <p>{{.StoredRegion.Sentence}}{{with .StoredRegion.SourceSentence}} {{.}}{{end}}</p>
 {{with .HAStatus}}<p>{{.}}</p>
@@ -43,21 +59,41 @@ release moves through, and what each one takes to promote onto.</p>
 {{if and .CanSetRegion .RegionOptions}}
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/region" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label for="app-region">{{.AppRegionSetCopy.ControlLabel}}</label>
+  <label class="visually-hidden" for="app-region">{{.AppRegionSetCopy.ControlLabel}}</label>
   <select id="app-region" name="region">
     {{range .RegionOptions}}<option value="{{.Value}}"{{if eq .Value $.StoredRegion.Code}} selected{{end}}>{{.Label}}</option>{{end}}
   </select>
-  <button type="submit" class="btn-sm">{{.AppRegionSetCopy.ControlButton}}</button>
+  <button type="submit" class="btn-sm btn-secondary">{{.AppRegionSetCopy.ControlButton}}</button>
 </form>
 <p class="small">{{.AppRegionSetCopy.ControlNote}}</p>
 {{end}}
 {{else}}
-<p class="small">Could not read where this app runs.</p>
+<p>Could not read where this app runs.</p>
 {{with .HAStatus}}<p>{{.}}</p>
 {{end}}{{end}}
+</div></div>
+<div class="field"><div><h3>{{.Say "account"}}</h3><p>{{.Say "account.line"}}</p></div><div><p>{{.Account.Name}} <code>{{.Account.Sqid}}</code></p></div></div>
+{{if not .ExpiresAt.IsZero}}
+<div class="field"><div><h3>{{.AppListCopy.Expires}}</h3>{{if .IsOwner}}<p>{{.AppListCopy.ExtensionHelp}}</p>{{end}}</div>
+<div><p><time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time></p>
 {{if .IsOwner}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/extend" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label class="visually-hidden" for="extend-days">{{.AppListCopy.Extend}}</label>
+  <select id="extend-days" name="days">
+    <option value="1">{{.AppListCopy.OneDay}}</option>
+    <option value="7" selected>{{.AppListCopy.SevenDays}}</option>
+    <option value="30">{{.AppListCopy.ThirtyDays}}</option>
+  </select>
+  <button type="submit" class="btn-sm btn-secondary">{{.AppListCopy.Extend}}</button>
+</form>
+{{end}}</div></div>
+{{end}}
+<div class="field"><div><h3>{{.Say "steps"}}</h3><p>{{.Say "steps.line"}}</p></div><div><p><a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Release pipeline</a></p></div></div>
+{{if .IsOwner}}
+<div class="field"><div><h3>Name</h3></div><div>
 {{if .Settings.ControlPlane}}
-<p class="small">This app is marked as the <strong>control plane</strong> — it
+<p>This app is marked as the <strong>control plane</strong>: it
 is this deployment&rsquo;s own platform. Renaming, moving and deleting it are
 refused while the flag is set, and a service credential cannot promote it.</p>
 {{else if .Settings.CanRename}}
@@ -66,16 +102,16 @@ refused while the flag is set, and a service credential cannot promote it.</p>
   <label for="rename-to">New name</label>
   <input type="text" id="rename-to" name="to" value="{{.SettingsRenameTo}}" placeholder="new-name"
     required pattern="[A-Za-z][A-Za-z0-9-]{0,31}" maxlength="32">
-  <button type="submit" class="btn-sm">Rename</button>
+  <button type="submit" class="btn-sm btn-secondary">Rename</button>
 </form>
 <p class="small">This app has never shipped, so its name is still only a
-record here — after the first ship, the name is wired into addresses and
+record here. After the first ship, the name is wired into addresses and
 bucket keys and stays.</p>
 {{else}}
-<p class="small">Renaming: {{.Settings.RenameBlocked}}</p>
+<p>{{.Detail.App}}</p><p class="small">Renaming: {{.Settings.RenameBlocked}}</p>
+{{end}}</div></div>
 {{end}}
-{{end}}
-
+</section>
 {{end}}
 {{if eq .SettingsSection "domains"}}
 <h2>Domains &amp; TLS</h2>
@@ -193,12 +229,12 @@ page asking for it and stay signed in for a week. It is set per instance.</p>
 {{else if .Settings.Gates}}
 <div class="tablewrap">
 <table>
-  <tr><th>Host</th><th>State</th><th></th></tr>
+  <tr><th>Host</th><th>State</th><th class="act"></th></tr>
   {{range $i, $g := .Settings.Gates}}
   <tr>
     <td><code>{{$g.Host}}</code></td>
     <td>{{if $g.SignIn}}{{else if $g.Gated}}Password set{{else}}Open{{end}}</td>
-    <td>
+    <td class="act">
       {{if and $.Settings.Signin $.Settings.Signin.Locked}}{{if not $.Settings.Signin.Unavailable}}<span class="small">Turn the sign-in gate off first.</span>{{end}}{{else}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/gate" class="settings-row">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -288,7 +324,7 @@ hibernated instance state stays in the old placement's bucket.</p>
 {{end}}
 {{end}}
 {{if eq .SettingsSection "general"}}
-{{if and .Settings .Settings.MismatchTarget}}
+{{if and .Settings .Settings.MismatchTarget}}<section class="unit">
 <h2>Account</h2>
 <p>This app's hosts read releases from account
 <code>{{.Settings.MismatchTarget}}</code>, but the console's record says
@@ -306,16 +342,18 @@ console does not know{{else}}You are not a member of that account{{end}} —
 the operator path is <code>console migrate-app --app {{.Detail.App}} --to
 {{.Settings.MismatchTarget}}</code> on the console's box.</p>
 {{end}}
-{{else if .AccountReview.NoInstances}}
+</section>
+{{else if .AccountReview.NoInstances}}<section class="unit">
 <h2>Account</h2>
 <p>{{.MismatchCopy.NoInstances}} <a href="{{.Nav}}/apps/{{.Detail.App}}/instances">Running</a></p>
-{{else}}{{if .IsOwner}}
+</section>
+{{else}}{{if .IsOwner}}<section class="unit">
 <h2>Account</h2>
 <p class="small">This app deploys from {{.Account.Name}}. Moving an app to a
 different account moves its bucket objects and re-stamps its routes —
 <code>carlos accounts migrate</code>, an operator act; once run, this page
 offers the final console-record step.</p>
-{{end}}{{end}}
+</section>{{end}}{{end}}
 {{end}}
 {{if eq .SettingsSection "environments"}}
 {{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot read config</p>{{end}}
@@ -508,29 +546,6 @@ JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes eve
 joined across days. Whether that needs consent where your visitors are is your call. New accounts
 start with analytics on.</p>
 {{end}}
-{{if eq .SettingsSection "general"}}
-<h2>{{.SwapCopy.Heading}}</h2>
-{{if .SwapUnread}}
-<p class="small">{{.SwapCopy.Unread}}</p>
-{{else}}
-<p class="small">{{.SwapCopy.Intro}}</p>
-<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/swap" class="settings-row">
-  <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <label>{{.SwapCopy.SwapLabel}}
-    <select name="swap">
-      <option value="overlap"{{if eq .SwapPolicy.Swap "overlap"}} selected{{end}}>{{.SwapCopy.OverlapOption}}</option>
-      <option value="hold"{{if eq .SwapPolicy.Swap "hold"}} selected{{end}}>{{.SwapCopy.HoldOption}}</option>
-    </select>
-  </label>
-  <label>{{.SwapCopy.ConcurrencyLabel}}
-    <input type="number" name="swap_concurrency" min="1" step="1" value="{{.SwapPolicy.Concurrency}}" required>
-  </label>
-  <button type="submit" class="btn-sm">Save</button>
-</form>
-<p class="small">{{.SwapCopy.MigrationsNote}}</p>
-{{end}}
-
-{{end}}
 {{if eq .SettingsSection "features"}}
 {{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot read features</p>{{end}}
 {{if .Settings.FeaturesUnavailable}}<p class="banner error">Could not read platform state. Please try again.</p>{{end}}
@@ -626,7 +641,7 @@ none on the record; it was handed over once, at creation.</p>
 {{end}}
 {{if eq .SettingsSection "general"}}
 {{if and .Settings .IsOwner}}
-
+<section class="unit">
 <h2 class="danger-head">Control plane</h2>
 {{if .Settings.ControlPlane}}
 <p class="small">{{.Detail.App}} is marked as the control plane: it is what
@@ -649,11 +664,12 @@ shorten its release history. A person with ops membership still deploys it
 exactly as before.</p>
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/control-plane/set" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <button type="submit" class="btn-sm">Mark as control plane</button>
+  <button type="submit" class="btn-sm btn-secondary">Mark as control plane</button>
 </form>
 <p class="small">No passkey: marking only adds refusals, and it is undone from
 this same card.</p>
 {{end}}
+</section>
 {{end}}
 {{end}}
 {{if eq .SettingsSection "delete"}}

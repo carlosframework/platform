@@ -6,14 +6,16 @@ import (
 )
 
 // zddCopyIDs is the zero-downtime plan 6 copy inventory, pinned as a literal:
-// the 149 strings Paul approved on 2026-10-11, and zdd.state.held-because,
-// approved on 2026-10-30 (its entry says so). The record must name every one,
+// the strings Paul approved on 2026-10-11, and the later ones whose entries
+// carry their own date. The console pages review of 2026-12-23 split
+// zdd.settings.migrations-note between the two options and reworded the rest
+// of that form. The record must name every one,
 // once, and nothing else. A record that loses an entry fails here even though
 // every entry left in it is applied.
 var zddCopyIDs = []string{
 	"zdd.settings.heading", "zdd.settings.intro", "zdd.settings.swap-label",
 	"zdd.settings.overlap-option", "zdd.settings.hold-option", "zdd.settings.concurrency-label",
-	"zdd.settings.migrations-note", "zdd.settings.save", "zdd.settings.saved", "zdd.settings.invalid",
+	"zdd.settings.save", "zdd.settings.saved", "zdd.settings.invalid",
 	"zdd.settings.store-failed", "zdd.settings.rate-limited", "zdd.settings.unread",
 	"zdd.settings.no-bucket", "zdd.instance.installed", "zdd.instance.serving", "zdd.instance.hold",
 	"zdd.instance.hold-text", "zdd.instance.hold-down-text", "zdd.instance.promote-retry",

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} · {{.Brand}}</title>
-<style>{{template "console_styles" .}}</style>
+{{if eq .Theme "carloku"}}{{template "carloku_head" .}}{{end}}<style>{{template "console_styles" .}}{{if eq .Theme "carloku"}}{{template "carloku_brand" .}}{{template "carloku_console" .}}{{end}}</style>
 </head>
 <body{{with .MobileView}} data-view="{{.}}"{{end}}>
 {{template "console_header" .}}

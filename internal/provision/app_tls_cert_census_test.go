@@ -2,7 +2,7 @@ package provision
 
 // appTLSCertWriteCensusInventory is the record-write census for branch
 // app-tls-cert (#2082: a route granted tls-cert reads its own hostname's
-// certificate), layered on doorReferrerWriteCensusInventory, main's newest.
+// certificate), layered on importNameCheckWriteCensusInventory, main's newest.
 // No record field, record writer or write site is new.
 //
 // Re-pinned, class and kinds unchanged:
@@ -10,7 +10,7 @@ package provision
 //   - bootstrapWithGroup stages one more directory, etc/carlos/tls (0750);
 //   - tmpfilesConf gains the line for it.
 func appTLSCertWriteCensusInventory() []censusEntry {
-	entries := append([]censusEntry(nil), doorReferrerWriteCensusInventory()...)
+	entries := append([]censusEntry(nil), importNameCheckWriteCensusInventory()...)
 	for _, r := range []censusEntry{
 		{"cli.go", "runRoute", "key-site", "lit:instances", "071514f8305ed98c72ef919fcc0f66189f49381b36ccb6ae7a24aebce8466b7c"},
 		{"internal/host/bootstrap.go", "bootstrapWithGroup", "key-site", "lit:instances", "c6350e359869807f7f00b959960a79e6266d9481664b3d51ca068277a66640ea"},

@@ -29,7 +29,8 @@
 <link rel="stylesheet" href="{{asset "fiesta/2.1.0/day.css"}}">
 <link rel="stylesheet" href="{{asset "fiesta/2.1.0/shell-console.css"}}">
 <link rel="stylesheet" href="{{asset "ops.css"}}">
-<script defer src="{{asset "fiesta/2.1.0/fiesta.js"}}"></script>
+{{if eq .Theme "carloku"}}{{template "carloku_head" .}}<style>{{template "carloku_brand" .}}{{template "carloku_ops" .}}</style>
+{{end}}<script defer src="{{asset "fiesta/2.1.0/fiesta.js"}}"></script>
 <script defer src="{{asset "fiesta/2.1.0/anchor.js"}}"></script>
 <script defer blocking="render" src="{{asset "fiesta/2.1.0/shell.js"}}"></script>
 </head>
@@ -39,7 +40,7 @@
 <header rst-shell-bar>
 <a rst-shell-up href="{{.Op.Up}}" rel="up" aria-label="Back">{{icon "chevron-left"}}</a>
 {{if eq .Op.View "index"}}<h1 rst-shell-title><span><a rst-shell-brand href="/fleet">CARLOS operator</a></span><span>{{.Title}}</span></h1>
-{{end}}<a rst-shell-brand href="/fleet">CARLOS operator</a>
+{{end}}<a rst-shell-brand href="/fleet">{{if eq .Theme "carloku"}}<img src="{{asset "carloku/mark.svg"}}" alt="">{{end}}CARLOS operator</a>
 <details rst-dropdown rst-shell-account name="rst-shell-menu">
 <summary><span rst-shell-avatar>{{template "op_profile" .}}</span><span rst-shell-account-label>{{.Address}}</span><span rst-caret aria-hidden="true">{{icon "chevron-down"}}</span></summary>
 <div rst-dropdown-menu>

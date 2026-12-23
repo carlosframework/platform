@@ -4,11 +4,11 @@ package console
 // 2026-10-26). An app whose every instance runs on another box takes no
 // readings on the console's box (appResourceMetrics skips remote rows), so
 // the metrics read is nil. That nil used to read as a failed sweep, and the
-// tile said "?" and "no data right now" while the Running tab and
+// tile said "no data right now" while the Running tab and
 // `carlos instances list` said Running. The tile now counts a remote
 // instance from the one box report remoteFacts accepts for it: awake is
 // running, a hibernating one that is not awake is asleep. No remote metrics
-// sample is read, and "?" stays for state nobody can vouch for.
+// sample is read, and a dash stays for state nobody can vouch for.
 
 import (
 	"strings"
@@ -22,18 +22,16 @@ import (
 
 const asleepHost = "eu2.shop.example.com"
 
-// runningTile is the overview's Running tile, value and detail.
+// overviewFact is one of the overview's facts, value and detail.
+func overviewFact(t *testing.T, ov, title string) string {
+	t.Helper()
+	return section(t, ov, "<h2>"+title+"</h2>", "</a>")
+}
+
+// runningTile is the overview's Copies running fact.
 func runningTile(t *testing.T, ov string) string {
 	t.Helper()
-	i := strings.Index(ov, "<h2>Running</h2>")
-	if i < 0 {
-		t.Fatalf("no Running tile:\n%s", ov)
-	}
-	j := strings.Index(ov[i:], "</a>")
-	if j < 0 {
-		t.Fatalf("Running tile not closed:\n%s", ov[i:])
-	}
-	return ov[i : i+j]
+	return overviewFact(t, ov, stateCopy["fact.copies"])
 }
 
 // TestRunningTileCountsInstancesOnOtherBoxes: two instances on box B, one
@@ -71,14 +69,14 @@ func TestRunningTileCountsInstancesOnOtherBoxes(t *testing.T) {
 
 	ov := tb.page(t, "/apps/shop")
 	tile := runningTile(t, ov)
-	if !strings.Contains(tile, `<p class="tile-value">1 of 2</p>`) || !strings.Contains(tile, "copies reporting · 1 asleep") {
+	if !strings.Contains(tile, "<p>1 <small>of 2</small></p>") || !strings.Contains(ov, "1 of 2 live copies report v3. 1 asleep.") {
 		t.Fatalf("Running tile for one awake and one asleep remote instance:\n%s", tile)
 	}
-	if strings.Contains(tile, "?") || strings.Contains(tile, "no data right now") {
+	if strings.Contains(tile, "—") || strings.Contains(tile, "no data right now") {
 		t.Fatalf("Running tile says it cannot tell:\n%s", tile)
 	}
 	// The verdict follows the tile: every instance accounted for.
-	if strings.Contains(ov, "Can&#39;t tell right now") {
+	if strings.Contains(ov, "We can&#39;t tell how") {
 		t.Fatalf("overview says it can't tell with every remote state known:\n%s", ov)
 	}
 	// The samples are untagged (remote-instance-metrics): no remote reading.
@@ -93,9 +91,9 @@ func TestRunningTileCountsInstancesOnOtherBoxes(t *testing.T) {
 	}
 	// The sweep was read (remote rows read it too since
 	// remote-instance-metrics) and none of its samples is tagged with this
-	// tenant: no readings, "no recent data", not a failed sweep.
-	if i := strings.Index(ov, "<h2>Resources</h2>"); i < 0 || !strings.Contains(ov[i:], "— · —</p>\n    <p class=\"tile-detail\">no recent data</p>") {
-		t.Fatalf("Resources tile changed:\n%s", ov)
+	// tenant: no readings, so no memory figure.
+	if mem := overviewFact(t, ov, stateCopy["fact.memory"]); !strings.Contains(mem, "<p>— <small>no data right now</small></p>") {
+		t.Fatalf("Memory in use claims a reading nobody took:\n%s", mem)
 	}
 }
 
@@ -104,7 +102,7 @@ func TestRunningTileAwakeRemoteInstance(t *testing.T) {
 	tb := newTwoBoxes(t)
 	tb.setUp(t, false)
 	tile := runningTile(t, tb.page(t, "/apps/shop"))
-	if !strings.Contains(tile, `<p class="tile-value">1 of 1</p>`) || !strings.Contains(tile, "copies reporting") || strings.Contains(tile, "asleep") {
+	if !strings.Contains(tile, "<p>1 <small>of 1</small></p>") {
 		t.Fatalf("Running tile for one awake remote instance:\n%s", tile)
 	}
 }
@@ -121,7 +119,7 @@ func TestRunningTileOtherAccountsReportOnly(t *testing.T) {
 	}
 	report(t, tb.fx.rel, tb.regB, "box-b", "uk", time.Now(), map[string]bool{remoteHost: true}, 4096)
 	tile := runningTile(t, tb.page(t, "/apps/shop"))
-	if !strings.Contains(tile, `<p class="tile-value">?</p>`) || !strings.Contains(tile, "no data right now") {
+	if !strings.Contains(tile, "<p>— <small>") || !strings.Contains(tile, "no data right now") {
 		t.Fatalf("Running tile with only another account's report:\n%s", tile)
 	}
 }
@@ -177,12 +175,12 @@ func TestRunningTileSettingUpIsNotAsleep(t *testing.T) {
 		t.Fatalf("Running row for an unminted remote instance = %s", row)
 	}
 	// For its first 15 minutes the Overview says only that it is on its way.
-	if ov := tb.page(t, "/apps/shop"); !strings.Contains(ov, journeyCopy["rising"]) || strings.Contains(ov, "<h2>Running</h2>") {
+	if ov := tb.page(t, "/apps/shop"); !strings.Contains(ov, journeyCopy["rising"]) || strings.Contains(ov, stateCopy["fact.copies"]) {
 		t.Fatal("a first release no box reports yet is not shown as on its way")
 	}
 	tb.fx.srv.opNow = func() time.Time { return time.Now().Add(16 * time.Minute) }
 	tile := runningTile(t, tb.page(t, "/apps/shop"))
-	if !strings.Contains(tile, `<p class="tile-value">?</p>`) || !strings.Contains(tile, "no data right now") || strings.Contains(tile, "asleep") {
+	if !strings.Contains(tile, "<p>— <small>") || !strings.Contains(tile, "no data right now") || strings.Contains(tile, "asleep") {
 		t.Fatalf("Running tile for an instance no box reports yet:\n%s", tile)
 	}
 	pending := RouteView{Host: "p.example.com", Account: "x", Kind: "instance", Hibernate: true, Status: "pending", remote: true}

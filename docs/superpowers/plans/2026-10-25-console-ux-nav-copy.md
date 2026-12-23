@@ -53,19 +53,19 @@ The rules:
 | NAV-C14 | templates/account_review.html (banner link) | Instances | Running | TestRunningLeftoversNameTheTab | approved |
 | NAV-C15 | templates/app_settings.html (General, Account, no-instances link) | Instances | Running | TestRunningLeftoversNameTheTab | approved |
 | NAV-C16 | templates/fleet_byo.html ("Then") | The box appears on your fleet page within minutes — it self-reports on a heartbeat cadence, not instantly. From there, place an app on it with `carlos apps place` or from the app's Instances tab. | The box appears on your fleet page within minutes. It reports in on a heartbeat, so the page does not update instantly. From there, place an app on it with `carlos apps place`, or in the app's Settings under Placement. | TestRunningLeftoversNameTheTab | approved |
-| NAV-C21 | templates/app_releases.html (callout heading) | (new) | What's next | gate | approved |
-| NAV-C22 | templates/app_releases.html (section heading) | (new) | Live now | gate | approved |
-| NAV-C23 | deployments.go (`Target`, Live now column) | Target version | Should run | TestReleasesPageOrder | approved |
-| NAV-C24 | deployments.go (`Observed`, Live now column) | Observed versions | Running | TestReleasesPageOrder | approved |
-| NAV-C25 | deployments.go (`NoTarget`) | No target published | Nothing published yet | gate | approved |
-| NAV-C26 | deployments.go (`NoChannels`, Live now empty state) | Open Release history for the commands to publish your first version. | Nothing is live yet. Ship your first version with the commands under Versions. | gate | approved |
+| NAV-C21 | templates/app_releases.html (callout heading) | (new) | (removed: the console pages of 2026-12 replaced it, copy review r5uqlcpitur4e46toanlu3il4i) | TestReleasesPageOrder | removed |
+| NAV-C22 | templates/app_releases.html (section heading) | (new) | (removed: the console pages of 2026-12 replaced it, copy review r5uqlcpitur4e46toanlu3il4i) | TestReleasesPageOrder | removed |
+| NAV-C23 | deployments.go (`Target`, Live now column) | Target version | (removed: the console pages of 2026-12 replaced it, copy review r5uqlcpitur4e46toanlu3il4i) | TestReleasesPageOrder | removed |
+| NAV-C24 | deployments.go (`Observed`, Live now column) | Observed versions | (removed: the console pages of 2026-12 replaced it, copy review r5uqlcpitur4e46toanlu3il4i) | TestReleasesPageOrder | removed |
+| NAV-C25 | deployments.go (`NoTarget`) | No target published | (removed: the console pages of 2026-12 replaced it, copy review r5uqlcpitur4e46toanlu3il4i) | TestReleasesPageOrder | removed |
+| NAV-C26 | deployments.go (`NoChannels`, Live now empty state) | Open Release history for the commands to publish your first version. | (removed: the console pages of 2026-12 replaced it, copy review r5uqlcpitur4e46toanlu3il4i) | TestReleasesPageOrder | removed |
 | NAV-C27 | deployments.go (`Instances`, link text in the Instances cell) | View instances | (removed: the count itself links to Running) | TestReleasesPageOrder | removed |
 | NAV-C28 | templates/app_releases.html (under Live now; reworded for #1776 once Live now gained a Before column, approved in copy review nnoahsipml5f4ljk77zlbwtubm, 2026-12-09) | Roll back puts the previous build back straight away and skips the safety delay. You confirm first and see which build it lands on. | Roll back puts the build before back straight away and skips the safety delay. You confirm first. | gate | approved |
 | NAV-C29 | templates/app_releases.html (section heading) | All versions (`<n>`) | Versions | TestReleasesTab | approved |
 | NAV-C30 | templates/app_releases.html (link under Versions when an older page exists) | (new) | Older versions | TestReleasesOlderVersionsAreReachable | approved |
 | NAV-C35 | templates/app_releases.html (link under Versions on page 2 and later) | (new) | Newer versions | TestReleasesOlderVersionsAreReachable | approved |
 | NAV-C45 | templates/app_releases.html (Versions, a page past the last one) | (new) | No versions on this page. | gate | approved |
-| NAV-C31 | templates/app_releases.html (fold) | Release pipeline — channels, test versions, and the promotion ladder | Channels and the promotion ladder | gate | approved |
+| NAV-C31 | templates/app_releases.html (fold) | Release pipeline — channels, test versions, and the promotion ladder | (removed: the console pages of 2026-12 replaced it, copy review r5uqlcpitur4e46toanlu3il4i) | TestReleasesPageOrder | removed |
 | NAV-C32 | templates/app_releases.html (fold; was a heading, and part of "Test versions and rolling back") | Canaries | Canaries | TestReleasesPageOrder | approved |
 | NAV-C33 | templates/app_releases.html (fold; was a heading) | Tags | Tags | TestReleasesPageOrder | approved |
 | NAV-C34 | templates/app_releases.html (one-channel fold, and the "Rolling back" heading) | Test versions and rolling back / Rolling back | (removed) | TestOneChannelAppKeepsCanariesAndRollback | removed |

@@ -24,9 +24,8 @@ const navCopyDeckPath = "../../docs/superpowers/plans/2026-10-25-console-ux-nav-
 // and any other row's named test must exist.
 var navCopyBuilt = map[string]bool{
 	"NAV-C01": true, "NAV-C02": true, "NAV-C03": true, "NAV-C04": true,
-	"NAV-C21": true, "NAV-C22": true, "NAV-C23": true, "NAV-C24": true,
-	"NAV-C25": true, "NAV-C26": true, "NAV-C27": true, "NAV-C28": true,
-	"NAV-C29": true, "NAV-C30": true, "NAV-C31": true, "NAV-C32": true,
+	"NAV-C27": true, "NAV-C28": true,
+	"NAV-C29": true, "NAV-C30": true, "NAV-C32": true,
 	"NAV-C33": true, "NAV-C34": true, "NAV-C35": true, "NAV-C36": true,
 	"NAV-C37": true, "NAV-C38": true, "NAV-C39": true, "NAV-C40": true,
 	"NAV-C41": true, "NAV-C42": true, "NAV-C43": true, "NAV-C44": true,

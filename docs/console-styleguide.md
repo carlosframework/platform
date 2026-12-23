@@ -170,8 +170,8 @@ Short status labels inside a sentence or a table cell.
   always there.
 - `.chip-canary` is the accent outline: something worth noticing, not
   wrong.
-- The `.chip-health-*` set is the app health vocabulary. Use exactly these
-  four; do not make a fifth.
+- The `.chip-health-*` set draws as a status lamp, with no pill. New pages
+  use `.lamp` (Status lamps, below).
 - `.chip-stale` and `.chip-expired` are the warning outline: trust this
   less. `.chip-prod` is the only filled red chip; keep it for a real
   outage.
@@ -232,7 +232,8 @@ success beside it.
 Every table sits in a `.tablewrap`: it gives the card edge and scrolls the
 table sideways on a narrow screen instead of the page. Put identifiers in
 `<code>`. Keep row actions to `.btn-sm` or `.linkish` buttons in the last
-cell. A list of two or three facts reads better as a paragraph than as a
+cell, and give that cell and its heading `class="act"` so the actions sit at
+the table's right edge. A list of two or three facts reads better as a paragraph than as a
 table.
 
 ## Toolbar
@@ -517,38 +518,106 @@ keep the one-line Pending changes list.
 The buttons post to the pending doors, which decide who may confirm or
 reject; the card only draws them.
 
-## Version rows
+## Heading that says what is true
 
-The Releases tab's Versions table says what each build is to the app.
-The live row is tinted (`.is-live`) and has no Make live; the build before
-and a proposed build carry a chip. Times are words with the exact UTC time
-in the title, and nothing in a version or time cell wraps.
+An app's Overview and Releases, and the apps list, open with a sentence
+about the state of things, then what to do about it. `appHead` in
+`appstatewords.go` picks the words. It says only what the copies report:
+with no readings it says so, and never that all is well.
 
 ```html
-<div class="tablewrap">
-<table class="versions">
-  <thead><tr><th scope="col">Version</th><th scope="col">Built</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
-  <tbody>
-  <tr id="version-82baf000-jit" class="is-live">
-    <td><div class="verline"><code>82baf000-jit</code><span class="chip chip-canary">Live</span></div></td>
-    <td><time datetime="2026-12-07T11:26:16Z" title="2026-12-07 11:26 UTC">3 hours ago</time></td>
-    <td></td>
-  </tr>
-  <tr id="version-dc6cbf47-jit">
-    <td><div class="verline"><code>dc6cbf47-jit</code><span class="chip chip-env">Before</span></div></td>
-    <td><time datetime="2026-12-07T09:58:03Z" title="2026-12-07 09:58 UTC">4 hours ago</time></td>
-    <td><button type="submit" class="btn-sm btn-secondary" aria-label="Make dc6cbf47-jit live">Make live</button></td>
-  </tr>
-  </tbody>
-</table>
+<div class="pagehead say">
+  <div class="say-text"><h1>shop is running v7</h1><p>All 3 live copies report v7. Checked just now.</p></div>
+  <div class="acts"><a class="btn btn-secondary" href="https://shop.example.com">Open shop</a></div>
 </div>
 ```
 
-Use `.chip-canary` for Live (one "Live on <channel>" chip per channel on
-an app with several), `.chip-env` for Before and for JIT (a release
-shipped with `--jit`, after the other chips), and `.chip-stale` for
-Proposed. Hide a label that only repeats the version, and show a Kind
-column only when the page holds more than one kind.
+One filled button a page at most, and only when something needs doing.
+Every other button is `.btn-secondary`.
+
+## Panels
+
+`.unit` is the flat panel everything on a page sits in. No shadow, no
+raised edge. `.slots` lays panels out four, two or one to a row: `.q` takes
+a quarter, `.h` a half, and a panel with neither takes the row. On a phone
+a quarter becomes a half and a half becomes the row.
+
+```html
+<div class="slots">
+  <section class="unit h"><div class="unit-head"><h2>Releases</h2><a href="/a/shop/apps/shop/releases">All releases</a></div>
+    <ol class="path"><li><b>Edge</b><span class="ver">v8</span><span class="lamp lamp-off">No copies</span><small>Sent today</small></li><li><b>Live</b><span class="ver">v7</span><span class="lamp">3 of 3 copies</span></li></ol></section>
+  <section class="unit h"><div class="unit-head"><h2>Running live</h2></div>
+    <ul class="rows" role="list"><li><a href="https://shop.example.com">shop.example.com</a><span class="end"><span class="ver">v7</span><span class="lamp">Running</span></span></li></ul></section>
+  <a class="unit fact q" href="/a/shop/apps/shop/instances"><h2>Copies running</h2><p>3 <small>of 3</small></p></a>
+</div>
+```
+
+`.rows` is a list with the state at the right edge (`.end`). `.fact` is one
+number a panel. A number nobody could read is a dash with "no data right
+now", never a zero.
+
+## Status lamps
+
+One square and one word. The word carries the status; the colour repeats
+it.
+
+```html
+<span class="lamp">Running</span>
+<span class="lamp lamp-wait">Waiting for approval</span>
+<span class="lamp lamp-bad">Not responding</span>
+<span class="lamp lamp-off">No copies</span>
+<span class="lamp lamp-unknown">Not reporting</span>
+```
+
+Red is something that should answer and doesn't. A hollow lamp is nothing
+there (`.lamp-off`) or nobody can say (`.lamp-unknown`).
+
+## What needs somebody
+
+Shown only when something does. One row a problem: what, where, and the
+page that fixes it.
+
+```html
+<section class="unit needs" aria-labelledby="needs-title">
+  <div class="unit-head"><h2 id="needs-title">One thing needs you</h2></div>
+  <ul class="rows" role="list">
+    <li><span class="lamp lamp-bad">Not responding</span><span class="why">eu.shop.example.com, in Ireland</span><a class="btn btn-sm btn-secondary" href="/a/shop/apps/shop/instances">Open Running</a></li>
+  </ul>
+</section>
+```
+
+## Version rows
+
+The Releases tab's Versions panel says what each build is to the app: its
+version, when it was built, where it is, and one action. The live version
+has a lamp in place of the action.
+
+```html
+<section class="unit"><div class="unit-head"><h2>Versions</h2><span class="soft">Newest first</span></div>
+<ol class="rows versions" role="list">
+  <li id="version-v8"><span class="ver">v8</span>
+    <div class="about"><p>Faster checkout</p><p class="marks"><span class="chip chip-env">Beta</span></p></div>
+    <span class="when soft"><time datetime="2026-12-07T11:26:16Z" title="2026-12-07 11:26 UTC">3 hours ago</time></span>
+    <div class="do"><button type="submit" class="btn-sm btn-secondary">Make live</button></div></li>
+</ol></section>
+```
+
+Use `.chip-env` for the steps a version is on. Show a Kind only when the
+page holds more than one kind.
+
+## Settings
+
+What the setting is on the left, its control on the right, one Save under
+them. On a phone the control goes underneath.
+
+```html
+<form class="unit" method="post">
+  <div class="unit-head"><h2>New versions</h2></div>
+  <fieldset class="field"><div><h3>Changing over</h3><p>What happens to the old version while the new one starts.</p></div>
+    <div class="radios"><label><input type="radio" name="swap" checked><b>Overlap</b><span>The old version keeps running until the new one is ready.</span></label></div></fieldset>
+  <div class="save"><button type="submit">Save</button></div>
+</form>
+```
 
 ## Done page
 

@@ -220,6 +220,9 @@ func TestDemoClaimBrowserEmailCompletion(t *testing.T) {
 				if ck == nil {
 					t.Fatal("no link nonce")
 				}
+				if got := w.Header().Get("Content-Security-Policy"); got != emailLinkCSP || !strings.HasPrefix(got, "default-src 'none'; ") {
+					t.Fatalf("link page CSP %q", got)
+				}
 				r := httptest.NewRequest("POST", "/auth/email/link", strings.NewReader(url.Values{"t": {link}, "nonce": {ck.Value}}.Encode()))
 				r.Header.Set("Origin", s.cfg.Origin)
 				r.Header.Set("Content-Type", "application/x-www-form-urlencoded")

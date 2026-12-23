@@ -150,8 +150,9 @@ type perfHotRoute struct {
 //     conditional read once its ETag is known), and the same box reports.
 //     14.
 //   - the account home, warm: nothing (every app's frame and records are
-//     held). Cold, it reads every app's frame and records, the box reports
-//     and the edge-address fold: see TestPerfHotRoutesReadEachObjectOnce
+//     held). Cold, it reads every app's frame and records, the box reports,
+//     the metrics sweep (two listings and each box's newest chunk, behind
+//     the page after appsReadTimeout) and the edge-address fold: see TestPerfHotRoutesReadEachObjectOnce
 //     for the one read it repeats.
 //   - Dashboard and Boxes: status/fleet.json, the platform's box reports
 //     and the storage queue (a listing and one entitlement). 12.
@@ -159,7 +160,7 @@ func perfHotRoutes(fx *consoleFixture) []perfHotRoute {
 	return []perfHotRoute{
 		{"instances list", "/api/cli/apps/" + fx.sqid + "/" + perfFlagshipApp + "/instances", true, 80, 80},
 		{"system status", "/api/cli/system/status", true, 14, 14},
-		{"account home", fx.path("/"), false, 113, 0},
+		{"account home", fx.path("/"), false, 117, 0},
 		{"fleet", "/fleet", false, 12, 12},
 		{"fleet boxes", "/fleet/boxes", false, 12, 12},
 	}

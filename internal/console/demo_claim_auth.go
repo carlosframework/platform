@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -474,11 +473,19 @@ func (s *Server) demoClaimLinkPage(w http.ResponseWriter, r *http.Request, link 
 		return
 	}
 	s.setCookie(w, linkConfirmCookie, nonce, int(ConfirmationTTL.Seconds()))
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Referrer-Policy", "origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><title>%s</title><h1>%s</h1><form method="post" action="/auth/email/link"><input type="hidden" name="t" value="%s"><input type="hidden" name="nonce" value="%s"><button>%s</button></form></html>`, html.EscapeString(demoClaimLinkTitle), html.EscapeString(demoClaimLinkTitle), html.EscapeString(link), html.EscapeString(nonce), html.EscapeString(demoClaimLinkButton))
+	w.Header().Set("Content-Security-Policy", emailLinkCSP)
+	s.render(w, http.StatusOK, "email_link", page{
+		Title:      demoClaimLinkTitle,
+		LinkToken:  link,
+		LinkNonce:  nonce,
+		LinkButton: demoClaimLinkButton,
+	})
 }
+
+// emailLinkCSP is the demo claim's email page: the doorway card's own inline
+// style and scripts, its font and mark, and the one form.
+const emailLinkCSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
 func (s *Server) demoClaimLink(w http.ResponseWriter, r *http.Request, link string, peek *EmailChallenge, now time.Time) {
 	if !s.demoClaimGate(w, r) {

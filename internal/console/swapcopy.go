@@ -5,48 +5,51 @@ package console
 // serving facts, failure hold and Retry action on an instance page. Every
 // string is approved copy, pinned by the zero-downtime copy record.
 type swapCopyStrings struct {
-	Heading              string
-	Intro                string
-	SwapLabel            string
-	OverlapOption        string
-	HoldOption           string
-	ConcurrencyLabel     string
-	MigrationsNote       string
-	Saved                string
-	Invalid              string
-	StoreFailed          string
-	RateLimited          string
-	Unread               string
-	NoBucket             string
-	Installed            string
-	Serving              string
-	Hold                 string
-	HoldText             string
-	HoldDownText         string
-	HoldDeclinedText     string
-	HoldDeclinedDownText string
-	PromoteRetry         string
-	RetryButton          string
-	Rolling              string
-	Asleep               string
-	RetryTitle           string
-	RetryLine            string
-	RetryLineDeclined    string
-	RetryDone            string
-	RetryFailed          string
-	RetryLimited         string
-	NotHeld              string
-	Audit                string
+	Heading                             string
+	Intro                               string
+	SwapLabel                           string
+	OverlapOption                       string
+	HoldOption                          string
+	ConcurrencyLabel                    string
+	OverlapLine, HoldLine, Clean, Dirty string
+	Saved                               string
+	Invalid                             string
+	StoreFailed                         string
+	RateLimited                         string
+	Unread                              string
+	NoBucket                            string
+	Installed                           string
+	Serving                             string
+	Hold                                string
+	HoldText                            string
+	HoldDownText                        string
+	HoldDeclinedText                    string
+	HoldDeclinedDownText                string
+	PromoteRetry                        string
+	RetryButton                         string
+	Rolling                             string
+	Asleep                              string
+	RetryTitle                          string
+	RetryLine                           string
+	RetryLineDeclined                   string
+	RetryDone                           string
+	RetryFailed                         string
+	RetryLimited                        string
+	NotHeld                             string
+	Audit                               string
 }
 
 var swapCopy = swapCopyStrings{
-	Heading:          "Deploys",
-	Intro:            "When a new build reaches a running instance, the old instance keeps running until the new one is ready.",
-	SwapLabel:        "Swap mode:",
-	OverlapOption:    "overlap (default)",
-	HoldOption:       "hold",
-	ConcurrencyLabel: "Instances that swap at once on each box:",
-	MigrationsNote:   "With overlap, the old and new builds share the instance's database for a few seconds. Migrations need to be backward compatible to ensure the old version keeps working. Use hold when a release cannot do that.",
+	Heading:          "New versions",
+	Intro:            "What happens to the old version while the new one starts.",
+	SwapLabel:        "Changing over",
+	OverlapOption:    "Overlap",
+	HoldOption:       "Stop first",
+	ConcurrencyLabel: "How many at once",
+	OverlapLine:      "The old version keeps running until the new one is ready. Both use the database for a few seconds, so database changes must work with the old version too.",
+	HoldLine:         "The old version stops before the new one starts, so the app is down for a moment. Choose this when a database change would break the old version.",
+	Clean:            "Nothing to save",
+	Dirty:            "You have unsaved changes",
 	Saved:            "Swap policy saved: %s, %d at a time on each box.",
 	Invalid:          "Choose overlap or hold, and a whole number of 1 or more.",
 	StoreFailed:      "Could not save the swap policy. Try again.",

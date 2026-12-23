@@ -54,7 +54,7 @@ A 500 is the app answering, and stays on Errors. A visitor who left within five 
 </div>
 <p class="small">Times are UTC. The same view from a terminal: <code>carlos availability --app {{.AppName}} --since {{.ErrSince}}</code>.</p>
 {{else if not .ErrsErr}}
-<p>No availability problems in this window.</p>
-<p class="small">The same view from a terminal: <code>carlos availability --app {{.AppName}}</code>.</p>
+<div class="unit"><p>No availability problems in this window.</p>
+<p class="small">The same view from a terminal: <code>carlos availability --app {{.AppName}}</code>.</p></div>
 {{end}}
 {{template "bottom" .}}{{end}}

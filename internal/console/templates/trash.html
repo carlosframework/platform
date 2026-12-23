@@ -24,14 +24,14 @@
 {{end}}
 <div class="tablewrap">
 <table>
-  <tr><th>App</th><th>Deleted by</th><th>Deleted</th><th>Destroyed on</th><th></th></tr>
+  <tr><th>App</th><th>Deleted by</th><th>Deleted</th><th>Destroyed on</th><th class="act"></th></tr>
   {{range .Trashed}}
   <tr>
     <td>{{.App}}</td>
     <td>{{emptyOrDash .Actor}}</td>
     <td>{{fmtTime .DeletedAt}}</td>
     <td>{{fmtTime .PurgesAt}}</td>
-    <td>
+    <td class="act">
       <form method="post" action="{{$.Base}}/trash/restore">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="app" value="{{.App}}">

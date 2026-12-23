@@ -122,7 +122,7 @@ func TestRemoteHeldDownIsUnhealthy(t *testing.T) {
 	if strings.Contains(inst, "wakes on the next request") || !strings.Contains(inst, "<dt>Health</dt><dd>Failed</dd>") {
 		t.Fatalf("instance page for a held-down remote instance:\n%s", inst)
 	}
-	if ov := tb.page(t, "/apps/shop"); strings.Contains(ov, "All good") || !strings.Contains(ov, "Needs attention") {
+	if ov := tb.page(t, "/apps/shop"); strings.Contains(ov, "shop is running") || !strings.Contains(ov, "shop isn&#39;t responding") || !strings.Contains(ov, stateCopy["lead.failed"]) {
 		t.Fatalf("overview for a held-down remote instance:\n%s", ov)
 	}
 	if status, _, out := rawReq(t, http.MethodGet, instancesURL(tb.fx, tb.sqid, "shop"), tb.token, ""); status != http.StatusOK || !strings.Contains(out, `"health":"Failed"`) {

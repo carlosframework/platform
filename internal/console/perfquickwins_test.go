@@ -421,7 +421,7 @@ func TestSettingsSectionReadsOnlyItsOwn(t *testing.T) {
 		want    []string // what the rendered page must carry
 	}{
 		{"general", "/apps/kass/settings", nil,
-			[]string{"<h2>Identity</h2>", "Renaming: ", "Deploys"}},
+			[]string{"<h2>About kass</h2>", "Renaming: ", swapCopy.Heading}},
 		{"environments", "/apps/kass/settings/environments", []string{"environments", "stores"},
 			[]string{`<h3 class="envhead">staging</h3>`, `<h3 class="envhead">production</h3>`, `<code class="envvar-name">APP_ORIGIN</code>`, `<code class="envvar-name">API_KEY</code>`, "carlos-"}},
 		{"storage", "/apps/kass/settings/storage", []string{"stores"},

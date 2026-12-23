@@ -28,7 +28,7 @@
 {{if .Tokens}}
 <div class="tablewrap">
 <table>
-  <tr><th>Terminal</th><th>From</th><th>Signed in</th><th>Last used</th><th>Expires</th><th></th></tr>
+  <tr><th>Terminal</th><th>From</th><th>Signed in</th><th>Last used</th><th>Expires</th><th class="act"></th></tr>
   {{range .Tokens}}
   <tr>
     <td>{{if .IsService}}{{.Name}} <span class="small">(service credential{{if .App}} · {{.App}}{{end}})</span>{{else}}{{emptyOrDash .Label}}{{if .IsApp}} <span class="small">(app token{{if .App}} · {{.App}}{{end}})</span>{{end}}{{end}}</td>
@@ -36,7 +36,7 @@
     <td>{{fmtTime .CreatedAt}}</td>
     <td>{{if .LastUsed.IsZero}}—{{else}}{{fmtTime .LastUsed}}{{end}}</td>
     <td>{{if .NeverExpires}}Never{{else}}{{fmtTime .ExpiresAt}}{{end}}</td>
-    <td>
+    <td class="act">
       {{if .IsService}}
       {{$sqid := index $.ServiceAccounts .AccountID}}
       {{if $sqid}}<span class="small">lives on account <a href="/a/{{$sqid}}/settings">{{$sqid}}</a> — manage there</span>

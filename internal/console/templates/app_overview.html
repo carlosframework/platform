@@ -15,139 +15,56 @@
   {{if .UsageHref}}<p class="small"><a href="{{.UsageHref}}">{{.UsageText}}</a></p>{{end}}
 </section>
 {{end}}
-{{template "overviewtraffic" .}}
+<section class="unit an-overview" aria-labelledby="an-overview-head">{{template "overviewtraffic" .}}</section>
 {{else}}
 {{if .HasClaimedSource}}<section class="card"><p><a class="btn btn-secondary" href="/a/{{.Account.Sqid}}/apps/{{.AppName}}/source">Download source</a></p><p>Download the source saved when you kept this app. Later deployments do not update it.</p></section>{{end}}
-
 {{template "accountreviewbanner" .}}
 {{with .Journey.Candidate}}<p class="banner">{{.}} <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">{{$.JourneyCopy.review}}</a></p>{{end}}
-{{$live := eq .Journey.Stage "live"}}
-{{if $live}}
-<section class="tiles stat-tiles" aria-label="Vital statistics">
-  {{template "overview_running" .}}
-  {{template "overview_region_releases" .}}
-</section>
-{{end}}
-{{template "deploy_guide" .}}
+{{if .Journey.First}}{{template "deploy_guide" .}}{{end}}
 {{if not .Journey.Compact}}
-{{if or (not $live) .Overview.Deployment.HasReportable}}{{with .Overview}}
-<section class="pagehead" aria-label="App status">
-  <p><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></p>
-  <h2>{{$.StatusCopy.ObservedLabel}}</h2>
-  {{if not .Deployment.HasRoutes}}
-  <p>{{$.StatusCopy.NoInstances}}</p>
-  {{else if not .Deployment.HasReportable}}
-  <p>—</p>
-  {{else if not .Deployment.HasReportedVersion}}
-  <p>{{$.StatusCopy.NoVersion}}</p>
-  {{else}}
-  <p>{{.Deployment.ReportingText}}</p>
-  <ul class="version-list" role="list">{{range .Deployment.Versions}}<li><code>{{.Version}}</code></li>{{end}}</ul>
-  {{if .Deployment.UnknownCount}}<p>{{$.StatusCopy.Partial}}</p>{{end}}
+{{$tab := printf "%s/apps/%s" .Nav .AppName}}
+<div class="slots">
+  {{template "needs" .}}
+  <section class="unit{{if .LiveCopies}} h{{end}}" id="overview-releases">
+    <div class="unit-head"><h2>{{.Say "releases"}}</h2><a href="{{$tab}}/releases">{{.Say "releases.all"}}</a></div>
+    <ol class="path">
+      {{range .Steps}}<li data-step="{{.Channel}}"><b>{{.Name}}</b>{{template "step_state" .}}{{if .When}}<small title="{{fmtTime .At}}">{{.When}}</small>{{end}}</li>
+      {{end}}</ol>
+    {{if .BesideSteps}}<ul class="rows beside" role="list">
+      {{range .BesideSteps}}<li data-step="{{.Channel}}"><span>{{.Name}}</span><span class="end">{{if .Err}}<span class="error">{{.Err}}</span>{{else}}<span class="ver soft">{{.Version}}</span>{{end}}<span class="lamp lamp-{{.Tone}}">{{.Copies}}</span></span></li>
+      {{end}}</ul>{{end}}
+  </section>
+  {{if .LiveCopies}}<section class="unit h" id="overview-copies">
+    <div class="unit-head"><h2>{{if .HasLive}}{{.Say "live.title"}}{{else}}{{.Say "now.title"}}{{end}}</h2><a href="{{$tab}}/instances">{{.Say "live.all"}}</a></div>
+    <ul class="rows" role="list">
+      {{range .LiveCopies}}<li>{{if .Worker}}<span>{{.Host}}</span>{{else}}<a href="https://{{.Host}}">{{.Host}}</a>{{end}}<span class="end">{{with .Version}}<span class="ver soft" title="{{.}}">{{.}}</span>{{end}}<span class="lamp lamp-{{.Tone}}">{{.Word}}</span></span></li>
+      {{end}}</ul>
+    {{with .AppPermanentURL}}<p class="small">{{$.SqidURLLabel}}: <a href="https://{{.}}">{{.}}</a></p>{{end}}
+  </section>{{end}}
+  {{$two := lt (len .Facts) 4}}{{range .Facts}}<a class="unit fact {{if $two}}h{{else}}q{{end}}{{if .Bad}} bad{{end}}" href="{{.Href}}"><h2>{{.Title}}</h2><p>{{.Value}} <small>{{.Detail}}</small></p></a>
   {{end}}
-</section>
-{{end}}{{end}}
-{{template "overviewtraffic" .}}
-{{template "flow" .}}
-{{with .Overview}}
-<div class="tiles stat-tiles"{{if not $live}} role="region" aria-label="Vital statistics"{{end}}>
-  {{if not $live}}{{template "overview_running" $}}{{end}}
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>Resources</h2>
-    <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
-    <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the copies responding{{else if .ResourcesUnavailable}}no data right now{{else}}no recent data{{end}}</p>
-  </a>
-  {{/* Sizes come from the routes, not the metrics sweep: a sleeping copy's
-       database is still on disk. Hidden for apps that run nothing. */}}
-  {{if or .DBSizeSum .InstanceExpected}}
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>Database</h2>
-    <p class="tile-value">{{bytesOrDash .DBSizeSum}}</p>
-    <p class="tile-detail">{{if .DBSizeSum}}on disk, including copies that are asleep{{else}}no size reported yet{{end}}</p>
-  </a>
-  {{end}}
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings/domains">
-    <h2>Web addresses</h2>
-    <p class="tile-value">{{.DomainTotal}}</p>
-    <p class="tile-detail">{{if eq .DomainTotal 0}}one appears after your first deploy{{else if .DomainAttention}}<span class="error">{{.DomainAttention}} need{{if eq .DomainAttention 1}}s{{end}} attention</span>{{else if .DomainUnknown}}no data right now{{else}}DNS &amp; certs OK{{end}}</p>
-  </a>
-  {{if not $live}}{{template "overview_region_releases" $}}{{end}}
+  {{if .Events}}<section class="unit h" id="overview-activity">
+    <div class="unit-head"><h2>{{.Say "lately"}}</h2><a href="{{$tab}}/activity">{{.Say "lately.all"}}</a></div>
+    <ul class="rows" role="list">
+      {{range .Events}}<li><span class="what">{{$.WhoIs .Address}}: {{auditText .Action .Detail}}</span><time class="end soft" datetime="{{(.CreatedAt.UTC).Format "2006-01-02T15:04:05Z"}}" title="{{fmtTime .CreatedAt}}">{{$.DayAgo .CreatedAt}}</time></li>
+      {{end}}</ul>
+  </section>{{end}}
+  <section class="unit{{if or .Events $two}} h{{end}} an-overview" aria-labelledby="an-overview-head">{{template "overviewtraffic" .}}</section>
 </div>
 {{end}}
-{{end}}
-{{/* The legacy safety-delay flag: legacy-path-only, exactly as ladder.html
-     skips this same block in pipeline mode. A pipelined app's bake story is
-     its own per-channel windows (spec §3) — this global on/off line would
-     dangle or actively mislead once ladder.html stopped offering the
-     control it points at. */}}
-{{if not .Detail.Pipeline}}
-{{with .Detail.Production}}
-{{if .Err}}
+{{/* The legacy safety delay is set on Releases. Only a setting nobody can
+     read is worth a line here, and only where no pipeline replaces it. */}}
+{{if not .Detail.Pipeline}}{{if .Detail.Production.Err}}
 <p class="small error">Safety delay: this app's setting can't be read right now, so the delay stays on. Repair it on the <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">{{$.DeploymentsCopy.Title}}</a> tab.</p>
-{{else if .On}}
-<p class="small">Safety delay: <strong>on</strong>. New versions wait before going live. Managed on <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">{{$.DeploymentsCopy.Title}}</a>.</p>
-{{else if .TurningOff}}
-<p class="small">Safety delay: <strong>turning off</strong> — in effect until ~{{fmtTime .EffectiveAt}}.</p>
-{{else}}
-<p class="small">Safety delay: off. New versions go live when you make them live, without a delay.{{if .Nudge}} {{icon "triangle-alert"}} This app looks like it's serving real users. Consider turning it on from <a href="{{$.Nav}}/apps/{{$.AppName}}/releases">{{$.DeploymentsCopy.Title}}</a>.{{end}}</p>
-{{end}}
-{{end}}
-{{end}}
-{{template "pending" .}}
-{{if .Events}}
-<h2>Recent activity</h2>
-<ul class="feed">
-  {{range .Events}}
-  <li><span class="small" title="{{fmtTime .CreatedAt}}">{{ago .CreatedAt}}</span> {{.Address}} — {{auditText .Action .Detail}}</li>
-  {{end}}
-</ul>
-<p class="small"><a href="{{.Nav}}/apps/{{.AppName}}/activity">All activity</a></p>
-{{end}}
+{{end}}{{end}}
+{{if not .Journey.First}}{{template "deploy_guide" .}}{{end}}
 {{if not .CanPromote}}<p class="small">{{.JourneyCopy.unsigned}}</p>{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}
 
-{{define "overviewtraffic"}}
-{{/* Traffic: the Analytics tab's 7-day window, read beside the rest of this
-     page under its own deadline (handleApp). Off shows where to turn it on;
-     a failed read says so rather than showing zeros. */}}
-<section class="an-overview" aria-labelledby="an-overview-head">
-  <div class="an-overview-head">
-    <h2 id="an-overview-head">Traffic, last 7 days</h2>
-    <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">View analytics</a>
-  </div>
-  {{with .TrafficLive}}<div class="an-live" data-live="{{.Src}}">{{template "trafficcard" .}}</div>
-  {{template "analyticsscript"}}{{end}}
-</section>
-{{end}}
+{{/* The Analytics tab's 7-day window, read beside the rest of this page under
+     its own deadline (handleApp). */}}
+{{define "overviewtraffic"}}{{with .TrafficLive}}<div class="an-live" data-live="{{.Src}}">{{template "trafficcard" .}}</div>
+{{template "analyticsscript"}}{{end}}{{end}}
 
-
-{{define "overview_running"}}{{with .Overview}}
-  {{/* "Running" answers health, not headcount: the count this tile used to
-       show was byte-for-byte the Web addresses count beside it, under a name
-       ("Machines") that also implied one computer per row when several rows
-       routinely share a box. */}}
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
-    <h2>Running</h2>
-    <p class="tile-value">{{if eq .InstanceTotal 0}}—{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}Served{{else if .MetricsUnavailable}}?{{else if eq .InstanceCounted 0}}?{{else}}{{.InstanceReporting}} of {{.InstanceCounted}}{{end}}</p>
-    <p class="tile-detail">{{if eq .InstanceTotal 0}}nothing running yet{{else if and (eq .InstanceExpected 0) (eq .InstanceUnknown 0)}}{{if eq $.Journey.Stage "live"}}{{$.JourneyCopy.static}}{{else}}static — the platform serves it, nothing to run{{end}}{{else if or .MetricsUnavailable (and (eq .InstanceCounted 0) .InstanceUnknown)}}no data right now{{else if eq .InstanceCounted 0}}no readings for {{.InstanceNoReadings}} copies — stamp their units to see health{{else}}copies reporting{{if .InstanceAsleep}} · {{.InstanceAsleep}} asleep{{end}}{{if .InstanceNoReadings}} · {{.InstanceNoReadings}} no readings{{end}}{{end}}</p>
-    {{/* The hub's live count of an app whose instances run more than one
-         copy: SR-4-C01 when every copy has a reading, SR-4-C54 when any
-         does not, so a copy nobody can vouch for is never counted as
-         stopped. */}}
-    {{if .CopiesDesired}}<p class="tile-detail">{{if .CopiesUnknown}}{{.CopiesUnknown}} of {{.CopiesDesired}} copies have unknown status; {{.CopiesRunning}} are known to be running{{else}}{{.CopiesRunning}} of {{.CopiesDesired}} copies running{{end}}</p>{{end}}
-  </a>
-{{end}}{{end}}
-
-{{define "overview_region_releases"}}{{with .Overview}}
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings">
-    <h2>{{$.RegionCopy.PickerLabel}}</h2>
-    <p class="tile-value">{{if $.StoredRegion.Known}}{{$.StoredRegion.Text}}{{else}}—{{end}}</p>
-    <p class="tile-detail">{{range $i, $c := $.StoredElsewhere}}{{if $i}} · {{end}}{{$c.Line}}{{end}}</p>
-  </a>
-  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/releases">
-    <h2>{{$.DeploymentsCopy.Title}}</h2>
-    <p class="tile-value">{{.ReleaseCount}}{{if .ReleasesCapped}}+{{end}}</p>
-    <p class="tile-detail">{{if .LatestVersion}}latest <code>{{.LatestVersion}}</code>{{else}}nothing shipped yet{{end}}</p>
-  </a>
-{{end}}{{end}}
+{{define "step_state"}}{{if .Err}}<span class="error">{{.Err}}</span>{{else}}<span class="ver{{if gt (len .Version) 8}} long{{end}}{{if not .Version}} soft long{{end}}" title="{{.Version}}">{{or .Version "Nothing yet"}}</span>{{end}}<span class="lamp lamp-{{.Tone}}">{{.Copies}}</span>{{end}}

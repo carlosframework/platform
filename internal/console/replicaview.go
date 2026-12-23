@@ -119,6 +119,14 @@ func replicatedRecord(rec provision.Record) bool {
 	return a != nil && a.Desired > 1
 }
 
+// desiredCopies is how many copies a replicated record asks for, else 0.
+func desiredCopies(rec provision.Record) int {
+	if !replicatedRecord(rec) {
+		return 0
+	}
+	return rec.ReplicaAssignment.Desired
+}
+
 // replicaSnapshots is the hub's live copy table: the test hook when set,
 // else the private socket.
 func (s *Server) replicaSnapshots(ctx context.Context) (map[string]replicas.Snapshot, error) {
@@ -233,6 +241,18 @@ func copiesRunning(v replicas.Snapshot) int {
 		}
 	}
 	return min(n, v.Desired)
+}
+
+// copyVersions is the version each of a view's running copies serves, ""
+// for one that names none. It has copiesRunning entries.
+func copyVersions(v replicas.Snapshot) []string {
+	var out []string
+	for _, c := range v.Copies {
+		if c.Healthy && c.Box != "" {
+			out = append(out, c.Version)
+		}
+	}
+	return out[:copiesRunning(v)]
 }
 
 // copiesUnknown is how many of a view's assigned copies have no live

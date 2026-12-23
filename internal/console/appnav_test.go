@@ -5,6 +5,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -227,8 +228,16 @@ func TestLogsToolbar(t *testing.T) {
 		for _, part := range strings.Split(form, "<button")[1:] {
 			buttons++
 			tag, _, _ := strings.Cut(part, ">")
-			if !strings.Contains(tag, `class="btn-sm"`) {
+			_, class, _ := strings.Cut(tag, `class="`)
+			class, _, _ = strings.Cut(class, `"`)
+			classes := strings.Fields(class)
+			if !slices.Contains(classes, "btn-sm") {
 				t.Errorf("%s: button <button%s> lacks class btn-sm", tab, tag)
+			}
+			// Filter is the form's one action; the rest are secondary.
+			follow := strings.Contains(tag, `id="log-follow"`) || strings.Contains(tag, `id="log-pause"`)
+			if follow != slices.Contains(classes, "btn-secondary") {
+				t.Errorf("%s: button <button%s> secondary = %v, want %v", tab, tag, !follow, follow)
 			}
 		}
 		if buttons == 0 {
@@ -282,8 +291,9 @@ func TestPageHeadsOnAccountPages(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("GET / = %d", status)
 	}
-	if !pageHeadBefore(body, "<h1>Apps</h1>") || !strings.Contains(body, eyebrow) {
-		t.Errorf("Apps page lacks the page head, the Apps h1 or the eyebrow %q:\n%s", eyebrow, body)
+	// The Apps page's heading is how the apps are doing (appsHead).
+	if n := strings.Count(body, "<h1>"); n != 1 || !pageHeadBefore(body, "<h1>") {
+		t.Errorf("Apps page has %d headings, or none in the page head:\n%s", n, body)
 	}
 
 	fx2, c2, _ := trashPageFixture(t)

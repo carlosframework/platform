@@ -42,6 +42,7 @@ type PendingChangeView struct {
 	Summary   string
 	Confirmed int
 	Needed    int
+	Confirms  []string // who has said yes
 
 	// A promote (or rollback) proposal also carries what the Releases tab
 	// draws as a handover (#1776): the pinned Version and Channel, Hotfix
@@ -82,7 +83,7 @@ func (s *Server) pendingChangeViews(ctx context.Context, pcs []PendingChange, pi
 		confirmed, needed := s.pendingTally(ctx, pc, pipe)
 		out[i] = PendingChangeView{
 			ID: pc.ID, Kind: pc.Kind, Summary: pendingSummary(pc),
-			Confirmed: confirmed, Needed: needed,
+			Confirmed: confirmed, Needed: needed, Confirms: pc.Confirms,
 			Proposer: pc.Proposer, CreatedAt: pc.CreatedAt, ExpiresAt: pc.ExpiresAt,
 		}
 		var pp promotePayload

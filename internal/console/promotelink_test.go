@@ -48,6 +48,10 @@ func formFields(t *testing.T, markup string) (action string, form url.Values) {
 	for _, m := range regexp.MustCompile(`<input type="hidden" name="([^"]+)" value="([^"]*)">`).FindAllStringSubmatch(f, -1) {
 		form.Set(m[1], m[2])
 	}
+	// The button a person presses can carry a value of its own.
+	if m := regexp.MustCompile(`<button type="submit"[^>]* name="([^"]+)" value="([^"]*)"`).FindStringSubmatch(f); m != nil {
+		form.Set(m[1], m[2])
+	}
 	return action, form
 }
 
@@ -97,7 +101,7 @@ func TestOneChannelPasskeyAppIsPromotableFromReleases(t *testing.T) {
 	c := signInPaul(t, fx)
 
 	_, _, body := get(t, c, fx.u("/apps/billing/releases"))
-	row := section(t, body, `<tr id="version-v2">`, "</tr>")
+	row := section(t, body, `<li id="version-v2">`, "</li>")
 	if !strings.Contains(row, ">Make live</button>") {
 		t.Fatalf("v2's row has no control to make it live — a passkey-gated one-channel app cannot be finished anywhere:\n%s", row)
 	}
@@ -234,7 +238,7 @@ func TestOneChannelApprovalsAppIsPromotableFromReleases(t *testing.T) {
 	shipVersion(t, fx, "quorum", "v2")
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/quorum/releases"))
-	if row := section(t, body, `<tr id="version-v2">`, "</tr>"); !strings.Contains(row, ">Make live</button>") {
+	if row := section(t, body, `<li id="version-v2">`, "</li>"); !strings.Contains(row, ">Make live</button>") {
 		t.Fatalf("approvals-gated one-channel app offers no control:\n%s", row)
 	}
 	assertNoChannelVocabulary(t, body)

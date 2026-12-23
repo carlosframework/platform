@@ -138,13 +138,8 @@ func TestRemoteMetricsShowTheOwnersTaggedSamples(t *testing.T) {
 		t.Fatalf("CPU graph has %d points, want the 3 tagged samples: %q", n, m.SparkCPU)
 	}
 	ov := tb.page(t, "/apps/shop")
-	for _, want := range []string{"27%", "3.0 MB"} {
-		if !strings.Contains(ov, want) {
-			t.Fatalf("overview is missing %q:\n%s", want, ov)
-		}
-	}
-	if strings.Contains(ov, "no data right now") {
-		t.Fatalf("overview still says no data:\n%s", ov)
+	if mem := overviewFact(t, ov, stateCopy["fact.memory"]); !strings.Contains(mem, "3.0 MB") {
+		t.Fatalf("overview is missing the memory reading:\n%s", mem)
 	}
 	row := instanceRow(t, tb.page(t, "/apps/shop/instances"), remoteHost)
 	if !strings.Contains(row, "Running") || !strings.Contains(row, "27%") || !strings.Contains(row, "<polyline") {

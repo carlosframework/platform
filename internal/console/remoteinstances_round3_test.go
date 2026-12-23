@@ -84,7 +84,7 @@ func TestRemoteHeldDownWithSampleIsNotAllGood(t *testing.T) {
 	sweep(t, tb.fx.rel, status.Label("box-b"), map[string]metrics.UnitSample{
 		"carlos-exec@" + remoteHost: {CPUFrac: p(0.27), MemBytes: pi64(3 << 20)},
 	})
-	if ov := tb.page(t, "/apps/shop"); strings.Contains(ov, "All good") || !strings.Contains(ov, "Needs attention") {
+	if ov := tb.page(t, "/apps/shop"); strings.Contains(ov, "shop is running") || !strings.Contains(ov, "shop isn&#39;t responding") || !strings.Contains(ov, stateCopy["lead.failed"]) {
 		t.Fatalf("overview for a held-down instance with a reading:\n%s", ov)
 	}
 }

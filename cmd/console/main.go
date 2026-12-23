@@ -2402,9 +2402,6 @@ func startPostClaimWork(work *workers, cfg console.Config, srv *console.Server) 
 	if cfg.InstanceUsage {
 		work.Go("RunUsageFrom", srv.RunUsageFrom)
 	}
-	// The Apps list's traffic counts: one worker, reading only for accounts
-	// whose list was opened. After the swap, so it reads the final store.
-	work.Go("RunAppTraffic", srv.RunAppTraffic)
 }
 
 // hostsCheckStartWait is the most a start holds the listener for the

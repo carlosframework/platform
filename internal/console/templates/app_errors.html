@@ -73,7 +73,7 @@ Counts are to the nearest flush. Messages are redacted for addresses and credent
 </div>
 <p class="small">Times are UTC. The same view from a terminal: <code>carlos errors --app {{.AppName}} --since {{.ErrSince}}</code>.</p>
 {{else if not .ErrsErr}}
-<p>No errors in this window.</p>
-<p class="small">Log lines at <code>{{.ErrWin.LogLevel}}</code> and above and the app's own 500s appear here on their own (a 502, 503 or 504 is on <a href="{{.Nav}}/apps/{{.AppName}}/availability">Availability</a>); a JavaScript or server-side error needs the hook (coming in a later step). The level is set in <a href="{{.Nav}}/apps/{{.AppName}}/settings/errors-analytics">Settings, under Errors and analytics</a>. The same view from a terminal: <code>carlos errors --app {{.AppName}}</code>.</p>
+<div class="unit"><p>No errors in this window.</p>
+<p class="small">Log lines at <code>{{.ErrWin.LogLevel}}</code> and above and the app's own 500s appear here on their own (a 502, 503 or 504 is on <a href="{{.Nav}}/apps/{{.AppName}}/availability">Availability</a>); a JavaScript or server-side error needs the hook (coming in a later step). The level is set in <a href="{{.Nav}}/apps/{{.AppName}}/settings/errors-analytics">Settings, under Errors and analytics</a>. The same view from a terminal: <code>carlos errors --app {{.AppName}}</code>.</p></div>
 {{end}}
 {{template "bottom" .}}{{end}}

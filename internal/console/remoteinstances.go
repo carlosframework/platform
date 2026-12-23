@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/metrics"
@@ -86,25 +87,27 @@ type pageRecordsKey struct {
 
 type heldRecords struct {
 	recs []provision.Record
-	at   time.Time
+	// whole is false when a record in the listing would not read.
+	whole bool
+	at    time.Time
 }
 
 // heldRecordsMax bounds the held record reads; past it, expired ones go.
 const heldRecordsMax = 4096
 
-func (c *boxReportCache) heldRecords(k pageRecordsKey) ([]provision.Record, bool) {
+func (c *boxReportCache) heldRecords(k pageRecordsKey) (heldRecords, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	h, ok := c.records[k]
 	if !ok || c.clock().Sub(h.at) >= boxReportTTL {
-		return nil, false
+		return heldRecords{}, false
 	}
-	return h.recs, true
+	return h, true
 }
 
 // holdRecords holds a record read that began at generation gen, unless an
 // invalidation came since.
-func (c *boxReportCache) holdRecords(gen uint64, k pageRecordsKey, recs []provision.Record) {
+func (c *boxReportCache) holdRecords(gen uint64, k pageRecordsKey, recs []provision.Record, whole bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if gen != c.gen {
@@ -121,7 +124,7 @@ func (c *boxReportCache) holdRecords(gen uint64, k pageRecordsKey, recs []provis
 			}
 		}
 	}
-	c.records[k] = heldRecords{recs: recs, at: now}
+	c.records[k] = heldRecords{recs: recs, whole: whole, at: now}
 }
 
 func (c *boxReportCache) generation() uint64 {
@@ -231,6 +234,9 @@ type hostReport struct {
 	// version is the box's registry Version for the host (RouteVersions),
 	// the same column a local row's Version reads.
 	version string
+	// serving is the build the box says it last started for the host
+	// (RouteServing): what runs, where version is what is installed.
+	serving string
 	dbBytes *int64
 	// reading is the host's own DNS and certificate reading (an Aliases
 	// entry whose Route is the host itself), nil when the box has none.
@@ -315,8 +321,8 @@ func foldFleetReports(boxes []status.Box, complete bool, now time.Time) fleetRep
 		for host, v := range m.RouteVersions {
 			get(host).version = v
 		}
-		for host := range m.RouteServing {
-			get(host)
+		for host, v := range m.RouteServing {
+			get(host).serving = v
 		}
 		for host, n := range m.RouteDBBytes {
 			get(host).dbBytes = &n
@@ -517,6 +523,7 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 		tenant:      metrics.Owner{Account: rec.Account, App: rec.App},
 		since:       rec.CreatedAt,
 		bounded:     true,
+		desired:     desiredCopies(rec),
 	}
 	typ := "custom"
 	if strings.HasPrefix(ch, "canary/") {
@@ -526,7 +533,7 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 	switch {
 	case rep != nil:
 		rv.Status = "ready"
-		rv.Version = rep.version
+		rv.Version, rv.serving = rep.version, rep.serving
 		rv.box = rep.box
 		rv.dbBytes = rep.dbBytes
 		rv.aliases = rep.aliases
@@ -573,13 +580,22 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 // incarnation slot, one GET each. A record that will not read is logged
 // and left out; one deleted since the listing is simply gone.
 func (s *Server) pageRecords(ctx context.Context, acct, app string) ([]provision.Record, error) {
+	recs, _, err := s.pageRecordsWhole(ctx, acct, app)
+	return recs, err
+}
+
+// errRecordsUnread comes with the records that did read when some did not.
+var errRecordsUnread = errors.New("some of the app's instance records could not be read")
+
+// pageRecordsWhole is pageRecords, and whether every listed record read.
+func (s *Server) pageRecordsWhole(ctx context.Context, acct, app string) (recs []provision.Record, whole bool, err error) {
 	if s.cfg.Releases == nil {
-		return nil, nil
+		return nil, true, nil
 	}
 	judge := provision.JudgeFrom(ctx)
 	k := pageRecordsKey{acct: acct, app: app, judged: judge != nil}
-	if recs, ok := s.boxReports.heldRecords(k); ok {
-		return slices.Clone(recs), nil
+	if h, ok := s.boxReports.heldRecords(k); ok {
+		return slices.Clone(h.recs), h.whole, nil
 	}
 	gen := s.boxReports.generation()
 	store := s.cfg.Releases
@@ -591,7 +607,7 @@ func (s *Server) pageRecords(ctx context.Context, acct, app string) ([]provision
 	prefix := provision.RecordsPrefix(acct, app)
 	keys, err := store.List(ctx, prefix)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var hosts []string
 	for _, key := range keys {
@@ -609,24 +625,27 @@ func (s *Server) pageRecords(ctx context.Context, acct, app string) ([]provision
 	// Each host's record (and, judged, its slot after it) is read on its
 	// own, readConcurrency hosts at a time; recs keeps host order.
 	read := make([]*provision.Record, len(hosts))
+	var unread atomic.Bool
 	forEachLimit(len(hosts), readConcurrency, func(i int) {
 		rec, _, err := provision.ReadRecordJudged(ctx, store, judge, acct, app, hosts[i])
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 		case err != nil:
 			log.Printf("console: instance record %s/%s/%s: %v", acct, app, hosts[i], err)
+			unread.Store(true)
 		default:
 			read[i] = rec
 		}
 	})
-	recs := make([]provision.Record, 0, len(hosts))
+	recs = make([]provision.Record, 0, len(hosts))
 	for _, rec := range read {
 		if rec != nil {
 			recs = append(recs, *rec)
 		}
 	}
-	s.boxReports.holdRecords(gen, k, slices.Clone(recs))
-	return recs, nil
+	whole = !unread.Load()
+	s.boxReports.holdRecords(gen, k, slices.Clone(recs), whole)
+	return recs, whole, nil
 }
 
 // remoteSource builds Assemble's remote input for one page view of acct.
@@ -638,7 +657,11 @@ func (s *Server) remoteSource(ctx context.Context, acct string) *remoteRows {
 		records: func(app string) ([]provision.Record, error) {
 			rctx, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
 			defer cancel()
-			return s.pageRecords(rctx, acct, app)
+			recs, whole, err := s.pageRecordsWhole(rctx, acct, app)
+			if err == nil && !whole {
+				err = errRecordsUnread
+			}
+			return recs, err
 		},
 		facts:  func(app string) appFacts { return s.remoteFacts(ctx, acct, app) },
 		labels: true,

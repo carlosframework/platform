@@ -2,6 +2,7 @@ package console
 
 import (
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,6 +49,14 @@ func doorPages(t *testing.T, theme string) map[string]string {
 	check.CodeError = copyText("check.code_wrong")
 	pg("check-error", "check", check)
 	pg("email-link", "email_link", page{Title: copyText("link.title", "address", "you@example.com")})
+	pg("email-link-demo", "email_link", page{Title: demoClaimLinkTitle, LinkButton: demoClaimLinkButton})
+	alert := func(name string, v alertDoorView) {
+		pg(name, "alert_door", page{Title: alertPageCopy["door.title"], AlertDoor: &v})
+	}
+	alert("alert", alertDoorView{Heading: "Snooze disk nearly full on box-1", Body: "No emails about it until then.", Action: "/alerts/snooze/x",
+		Buttons: []alertDoorButton{{Label: "1 hour", For: "1h"}, {Label: "1 day", For: "24h"}}})
+	alert("alert-done", alertDoorView{Done: "Alerts to you@example.com are on."})
+	alert("alert-refused", alertDoorView{Error: alertPageCopy["door.err.failed"]})
 	step := base(copyText("stepup.title"))
 	step.CheckSent = copyText("stepup.sent", "address", "you@example.com")
 	pg("stepup", "stepup_email", step)
@@ -89,20 +98,20 @@ func TestDoorPages(t *testing.T) {
 			if strings.Count(body, `<body class="door">`) != 1 || strings.Count(body, `<div class="door-card">`) != 1 || strings.Count(body, "<h1") != 1 {
 				t.Errorf("theme %q, %s: not one doorway card with one heading", theme, name)
 			}
-			for _, file := range []string{"carloku/mark.svg", "carloku/Geologica-Variable.woff2"} {
+			for _, file := range []string{"carloku/mark.svg", "carloku/SchibstedGrotesk-Variable.woff2"} {
 				if got := strings.Contains(body, assetURL(file)); got != (theme == themeCarloku) {
 					t.Errorf("theme %q, %s: links %s = %v", theme, name, file, got)
 				}
 			}
 			// The preload names the font too, so check the rendered rule itself.
-			face := `src: url("` + assetURL("carloku/Geologica-Variable.woff2") + `") format("woff2")`
+			face := `src: url("` + assetURL("carloku/SchibstedGrotesk-Variable.woff2") + `") format("woff2")`
 			if got := strings.Contains(body, face); got != (theme == themeCarloku) {
 				t.Errorf("theme %q, %s: loads the brand font = %v", theme, name, got)
 			}
 			if strings.Contains(body, "ZgotmplZ") {
 				t.Errorf("theme %q, %s: a value was refused by the template escaper", theme, name)
 			}
-			if signedIn := strings.Contains(body, `id="profile"`); signedIn != !(strings.HasPrefix(name, "home") || strings.HasPrefix(name, "check") || name == "email-link") {
+			if signedIn := strings.Contains(body, `id="profile"`); signedIn != !(strings.HasPrefix(name, "home") || strings.HasPrefix(name, "check") || strings.HasPrefix(name, "email-link") || strings.HasPrefix(name, "alert")) {
 				t.Errorf("theme %q, %s: profile menu = %v", theme, name, signedIn)
 			}
 		}
@@ -133,7 +142,21 @@ func TestDoorPreview(t *testing.T) {
 	}
 	hashed := regexp.MustCompile(`/static/[0-9a-f]{12}/`)
 	for _, theme := range []string{"", themeCarloku} {
-		for name, body := range doorPages(t, theme) {
+		pages := doorPages(t, theme)
+		for name, data := range footerTemplateCases() {
+			var b strings.Builder
+			data.Chrome = page{Brand: "Carloku", Theme: theme}
+			data.Footer = demoClaimFooter{TermsURL: "https://example.com/terms"}
+			if data.DemoName = "shop"; data.State == "claimed" {
+				data.AccountSqid, data.ConsoleURL, data.SourceSteps = "k3x9", "/a/k3x9/apps/shop", claimSourceSteps("shop", "k3x9", "https://console.example.com")
+			}
+			data.DemoHost, data.TimeLeft = "shop-demo.example.com", "50 minutes left"
+			if err := demoClaimPageTemplate.ExecuteTemplate(&b, "demo_claim.html", data); err != nil {
+				t.Fatal(err)
+			}
+			pages["claim-"+strings.TrimPrefix(name, "template-")] = b.String()
+		}
+		for name, body := range pages {
 			if theme == "" {
 				name = "neutral-" + name
 			}
@@ -145,52 +168,86 @@ func TestDoorPreview(t *testing.T) {
 	}
 }
 
-// TestDoorPagesKeepTheirURLToThemselves: a sign-in token and an approval code
-// ride in a doorway page's URL, so the page's own requests must not carry it.
-// The origin still goes, for the forms' origin checks.
-func TestDoorPagesKeepTheirURLToThemselves(t *testing.T) {
+// TestPagesKeepTheirURLToThemselves: a page's URL can hold a sign-in token or
+// an approval code, and a themed page loads its face and mark from this
+// origin, so no page sends more than the origin as Referer.
+func TestPagesKeepTheirURLToThemselves(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.consoleTheme = themeCarloku
-	policy := func(c *http.Client, path string) string {
-		t.Helper()
+	c := signInPaul(t, fx)
+	for _, path := range []string{fx.path("/apps/kass"), "/auth/cli?code=WXYZ-4823", "/sessions/approve?code=WXYZ-4823"} {
 		resp, err := c.Get(fx.ts.URL + path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
 		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if door := strings.Contains(string(body), `<body class="door">`); door != (path != "/settings") {
-			t.Fatalf("GET %s: a doorway page = %v", path, door)
+		if !strings.Contains(string(body), assetURL("carloku/mark.svg")) {
+			t.Errorf("GET %s: not a themed page", path)
 		}
-		return resp.Header.Get("Referrer-Policy")
-	}
-	if got := policy(newBrowser(t), "/"); got != doorReferrerPolicy {
-		t.Errorf("signed-out front page: Referrer-Policy %q", got)
-	}
-	c, _ := signInAs(t, fx, "you@example.com", "code-door-referrer")
-	for path, want := range map[string]string{
-		"/auth/cli?code=WXYZ-4823":         doorReferrerPolicy,
-		"/sessions/approve?code=WXYZ-4823": doorReferrerPolicy,
-		"/settings":                        defaultReferrerPolicy,
-	} {
-		if got := policy(c, path); got != want {
-			t.Errorf("GET %s: Referrer-Policy %q, want %q", path, got, want)
+		if got := resp.Header.Get("Referrer-Policy"); got != "strict-origin" {
+			t.Errorf("GET %s: Referrer-Policy %q", path, got)
 		}
 	}
-	// The emailed link's confirm page and any other: the rule is the body.
-	for _, stricter := range []string{"no-referrer", "origin"} {
-		h := http.Header{"Referrer-Policy": {stricter}}
-		doorReferrer(h, doorBody)
-		if got := h.Get("Referrer-Policy"); got != stricter {
-			t.Errorf("a handler's %q became %q", stricter, got)
+}
+
+// TestWorkspaceTheme: the workspace and operator pages wear the brand only on
+// a console that asks for it, and never the doorway's parchment.
+func TestWorkspaceTheme(t *testing.T) {
+	for _, theme := range []string{"", themeCarloku} {
+		fx := newConsoleFixture(t)
+		fx.srv.consoleTheme = theme
+		c := signInPaul(t, fx)
+		if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+			t.Fatal(err)
+		}
+		for _, u := range []string{fx.u("/"), fx.u("/apps/kass"), fx.ts.URL + "/fleet", fx.ts.URL + "/fleet/index"} {
+			status, _, body := get(t, c, u)
+			if status != http.StatusOK {
+				t.Fatalf("GET %s = %d", u, status)
+			}
+			face := `src: url("` + assetURL("carloku/SchibstedGrotesk-Variable.woff2") + `") format("woff2")`
+			for _, want := range []string{face, `<img src="` + assetURL("carloku/mark.svg") + `"`} {
+				if got := strings.Contains(body, want); got != (theme == themeCarloku) {
+					t.Errorf("theme %q, %s: has %s = %v", theme, u, want, got)
+				}
+			}
+			if strings.Contains(body, "--door-page") || strings.Contains(body, "ZgotmplZ") {
+				t.Errorf("theme %q, %s: the doorway's ground, or a refused value", theme, u)
+			}
 		}
 	}
-	h := http.Header{"Referrer-Policy": {defaultReferrerPolicy}}
-	doorReferrer(h, []byte(doorPages(t, themeCarloku)["email-link"]))
-	if got := h.Get("Referrer-Policy"); got != doorReferrerPolicy {
-		t.Errorf("the emailed link's page: Referrer-Policy %q", got)
+}
+
+// TestRowActionsSitAtTheRightEdge: a table column with no heading whose cells
+// hold a form is a column of row actions, and carries the class that
+// right-aligns it.
+func TestRowActionsSitAtTheRightEdge(t *testing.T) {
+	table := regexp.MustCompile(`(?s)<table.*?</table>`)
+	files, err := fs.Glob(tmplFS, "templates/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marked := 0
+	for _, f := range files {
+		raw, err := fs.ReadFile(tmplFS, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range table.FindAllString(string(raw), -1) {
+			marked += strings.Count(m, `<td class="act">`)
+			if strings.Contains(m, "<th></th>") && (strings.Contains(m, "<form") || strings.Contains(m, "<button")) {
+				t.Errorf("%s: the actions column needs class=\"act\" on its heading and cells", f)
+			}
+			if strings.Count(m, `class="act"`)%2 != 0 {
+				t.Errorf("%s: class=\"act\" is on the heading or the cells, not both", f)
+			}
+		}
+	}
+	if marked == 0 {
+		t.Fatal("found no action columns")
 	}
 }

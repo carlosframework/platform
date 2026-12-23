@@ -103,7 +103,7 @@
 <table>
   <tr>
     <th>Name</th><th>Role</th><th>Scope</th><th>Rungs</th><th>Commands</th><th>Team scope</th><th>Label</th>
-    <th>Secret since</th><th>Last used</th><th>Minted by</th><th></th>
+    <th>Secret since</th><th>Last used</th><th>Minted by</th><th class="act"></th>
   </tr>
   {{range .Services}}
   <tr>
@@ -117,7 +117,7 @@
     <td>{{if .RotatedAt.IsZero}}—{{else}}{{fmtTime .RotatedAt}}{{end}}</td>
     <td>{{if .LastUsed.IsZero}}—{{else}}{{fmtTime .LastUsed}}{{end}}</td>
     <td>{{emptyOrDash .Address}}</td>
-    <td>
+    <td class="act">
       {{if .Name}}
       <form method="post" action="{{$.Base}}/services/rotate">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">

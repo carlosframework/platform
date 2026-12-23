@@ -1041,7 +1041,7 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 	// Before the tightening the card reads 1 of 2 — pending.html's own format,
 	// asserted here so the checks after the tightening are known to be
 	// looking at the card and not at some flash that happens to say "of".
-	_, _, body := get(t, c, fx.u("/apps/widget"))
+	_, _, body := get(t, c, fx.u("/apps/widget/releases"))
 	if !strings.Contains(body, "1 of 2 confirmed") {
 		t.Fatalf("card does not show 1 of 2 confirmed before the tightening:\n%s", body)
 	}
@@ -1051,7 +1051,7 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 3}})
 
 	// The card.
-	_, _, body = get(t, c, fx.u("/apps/widget"))
+	_, _, body = get(t, c, fx.u("/apps/widget/releases"))
 	if !strings.Contains(body, "1 of 3 confirmed") {
 		t.Errorf("card shows the stored quorum, not the one execution now requires:\n%s", body)
 	}
@@ -1087,7 +1087,7 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 		fx.u("/apps/widget/pending/"+pending[0].ID+"/confirm"), url.Values{"csrf": {kimCSRF}}); status != http.StatusSeeOther {
 		t.Fatalf("second confirmation = %d -> %q:\n%s", status, loc, body)
 	}
-	_, _, kimBody := get(t, kim, fx.u("/apps/widget"))
+	_, _, kimBody := get(t, kim, fx.u("/apps/widget/releases"))
 	if !strings.Contains(kimBody, "2 of 3 confirmed") {
 		t.Errorf("after the second confirmation the card does not read 2 of 3:\n%s", kimBody)
 	}
@@ -1109,7 +1109,7 @@ func TestPendingTalliesShowWhatExecutionRequires(t *testing.T) {
 	if err := fx.st.RemoveMember(OpsAccountID, "kim@keymail.dev"); err != nil {
 		t.Fatal(err)
 	}
-	_, _, body = get(t, c, fx.u("/apps/widget"))
+	_, _, body = get(t, c, fx.u("/apps/widget/releases"))
 	if !strings.Contains(body, "1 of 3 confirmed") {
 		t.Errorf("card counts a departed member's confirmation:\n%s", body)
 	}

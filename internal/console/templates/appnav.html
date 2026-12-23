@@ -1,16 +1,21 @@
 {{define "appnav"}}
-{{if .Journey.Stage}}{{template "journey_header" .}}{{else}}
+{{if and .Journey.Stage (ne .Journey.Stage "ready")}}{{template "journey_header" .}}{{else}}
 <div class="pagehead">
-  <p class="eyebrow">App · {{.Account.Name}}</p>
-  <h1>{{.AppName}}</h1>
-  {{with .MobileTitle}}<h1 class="mobile-title">{{.}}</h1>{{end}}
-  {{with .AppNameURL}}<p><a href="https://{{.}}">{{.}}</a></p>
-  <p class="small">{{$.SqidURLLabel}}: <a href="https://{{$.AppPermanentURL}}">{{$.AppPermanentURL}}</a></p>{{end}}
+  <p class="eyebrow">{{if .Head.Title}}{{.AppName}}{{else}}App{{end}} · {{.Account.Name}}</p>
+  <div class="say{{if eq .Journey.Stage "ready"}} is-new{{end}}">
+  {{template "app_mark" .AppName}}
+  {{if .Head.Title}}<div class="say-text"><h1>{{if and (eq .ActiveTab "settings") .MobileTitle}}<span class="wide-title">{{.Head.Title}}</span><span class="mobile-title">{{.MobileTitle}}</span>{{else}}{{.Head.Title}}{{end}}</h1>{{with .Head.Line}}<p>{{.}}</p>{{end}}{{if eq .ActiveTab "settings"}}{{template "app_address" .}}{{end}}</div>
+  {{with .Head.Actions}}<div class="acts">{{range .}}{{if .Version}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/promote">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="channel" value="{{.Channel}}"><input type="hidden" name="version" value="{{.Version}}"><input type="hidden" name="back" value="releases">
+    <button type="submit"{{if not .Main}} class="btn-secondary"{{end}}>{{.Label}}</button></form>{{else}}<a class="btn{{if not .Main}} btn-secondary{{end}}" href="{{.Href}}">{{.Label}}{{if .Out}} {{icon "external-link"}}{{end}}</a>{{end}}{{end}}</div>{{end}}
+  {{else}}<div class="say-text"><h1>{{if .MobileTitle}}<span class="wide-title">{{.AppName}}</span><span class="mobile-title">{{.MobileTitle}}</span>{{else}}{{.AppName}}{{end}}</h1>
+  {{template "app_address" .}}</div>{{end}}
+  </div>
   {{if not .ExpiresAt.IsZero}}
   <p class="small">Temporary. It moves to the Trash on {{fmtTime .ExpiresAt}}, and is deleted 3 days after that.</p>
   <form method="post" action="{{.Base}}/apps/{{.AppName}}/keep">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <button type="submit">Keep this app</button>
+    <button type="submit" class="btn-secondary">Keep this app</button>
   </form>
   {{end}}
 </div>
@@ -20,3 +25,5 @@
   {{end}}
 </nav>
 {{end}}
+{{define "app_address"}}{{with .AppNameURL}}<p><a href="https://{{.}}">{{.}}</a></p>
+  <p class="small">{{$.SqidURLLabel}}: <a href="https://{{$.AppPermanentURL}}">{{$.AppPermanentURL}}</a></p>{{end}}{{end}}

@@ -20,12 +20,12 @@ import (
 
 const demoClaimBrowserCookie = "carlos_demo_claim_flow"
 
-var demoClaimPageTemplate = template.Must(template.New("demo_claim.html").Funcs(template.FuncMap{"asset": assetURL, "icon": icon}).ParseFS(tmplFS, "templates/demo_claim.html", "templates/console_chrome.html", "templates/fiesta.html"))
+var demoClaimPageTemplate = template.Must(template.New("demo_claim.html").Funcs(template.FuncMap{"asset": assetURL, "icon": icon}).ParseFS(tmplFS, "templates/demo_claim.html", "templates/console_chrome.html", "templates/units.html", "templates/fiesta.html", "templates/carloku.html"))
 
-// demoClaimStyleHashFor hashes the page's inline style as sent. The footer adds
-// CSS only when it renders, so the two states have two hashes and the CSP
-// carries the one that matches. With no footer the style (and its hash) is
-// exactly the pre-footer one.
+// demoClaimStyleHashFor hashes the page's inline style as sent. The footer and
+// the brand add CSS only when they render, so each state has its own hash and
+// the CSP carries the one that matches. With neither, the style (and its hash)
+// is exactly the plain one.
 func demoClaimStyleHashFor(p demoClaimPageData) string {
 	// Hash the style in its HTML context: html/template removes CSS comments
 	// inside <style>, so the standalone template's bytes are not the sent bytes.
@@ -39,10 +39,22 @@ func demoClaimStyleHashFor(p demoClaimPageData) string {
 	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
 }
 
-var (
-	demoClaimStyleHash       = demoClaimStyleHashFor(demoClaimPageData{})
-	demoClaimFooterStyleHash = demoClaimStyleHashFor(demoClaimPageData{Footer: demoClaimFooter{TermsURL: "https://example.com/"}})
-)
+// demoClaimStyle is what decides the page's inline style.
+type demoClaimStyle struct {
+	theme  string
+	footer bool
+}
+
+var demoClaimStyleHashes = func() map[demoClaimStyle]string {
+	hashes := map[demoClaimStyle]string{}
+	for _, theme := range []string{"", "carloku"} {
+		p := demoClaimPageData{Chrome: page{Theme: theme}}
+		hashes[demoClaimStyle{theme, false}] = demoClaimStyleHashFor(p)
+		p.Footer = demoClaimFooter{TermsURL: "https://example.com/"}
+		hashes[demoClaimStyle{theme, true}] = demoClaimStyleHashFor(p)
+	}
+	return hashes
+}()
 
 type demoClaimPageData struct {
 	SourceSteps                                  []claimSourceStep
@@ -79,9 +91,10 @@ type demoClaimPageData struct {
 }
 
 func (s *Server) demoClaimPageHeaders(w http.ResponseWriter, keymailOrigin string) {
-	styleHash := demoClaimStyleHash
-	if s.demoClaimFooter().On() {
-		styleHash = demoClaimFooterStyleHash
+	styleHash := demoClaimStyleHashes[demoClaimStyle{s.consoleTheme, s.demoClaimFooter().On()}]
+	brand := ""
+	if s.consoleTheme != "" {
+		brand = " font-src 'self'; img-src 'self';" // the brand's face and mark
 	}
 	formAction := "'self'"
 	if keymailOrigin != "" {
@@ -89,14 +102,15 @@ func (s *Server) demoClaimPageHeaders(w http.ResponseWriter, keymailOrigin strin
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src "+styleHash+"; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src "+styleHash+";"+brand+" form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 }
 
 // renderDemoClaimPage is the one way this flow writes the page, so the footer
-// follows the same configuration that picked the CSP style hash.
+// and the brand follow the same configuration that picked the CSP style hash.
 func (s *Server) renderDemoClaimPage(w io.Writer, p demoClaimPageData) error {
 	p.Footer = s.demoClaimFooter()
+	p.Chrome.Theme = s.consoleTheme
 	return demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", p)
 }
 

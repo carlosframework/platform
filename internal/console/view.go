@@ -77,6 +77,9 @@ type AppView struct {
 	// home page never renders Ladder or Pipeline.
 	Pipeline    *release.Pipeline
 	PipelineErr string
+	// partial is set when the app's copies elsewhere could not all be read:
+	// some may be missing from Routes (AppView.blind).
+	partial bool
 }
 
 // OneChannelPipeline reports whether this app has opted into a pipeline with
@@ -381,6 +384,16 @@ type RouteView struct {
 	// no move. Both are zero on a view assembled without a remote source.
 	Region regionlabel.Label
 	Moving string
+
+	// serving is the build the agent last started for the row's process and
+	// saw take connections, "" when nobody says: the registry's
+	// ServingVersion, or a remote row's box report. Version is only the
+	// installed build. The adopt pass can stamp it with an old process still
+	// running, for a systemd unit too, so no page may say it runs.
+	serving string
+	// desired is how many copies the row's record asks for, 0 unless it asks
+	// for more than one. Only the hub then says how they are.
+	desired int
 
 	// remote marks a row built from a bucket instance record whose route is
 	// on another box (remoteinstances.go), not from the console box's own
@@ -729,6 +742,7 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 			Caps:        capsFor,
 			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned, Replica: rt.Replica, SignIn: rt.SignIn != "",
 			Restartable: release.Adoptable(rt),
+			serving:     rt.ServingVersion,
 		}
 		if remote != nil && remote.labels {
 			// The row's own label; addRemoteRows replaces it with the
@@ -748,8 +762,9 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 			continue
 		}
 		seen[app] = true
+		partial := false
 		if remote != nil {
-			byApp[app], domainsByApp[app] = addRemoteRows(remote, acct, app, localHosts, byApp[app], domainsByApp[app], dns)
+			byApp[app], domainsByApp[app], partial = addRemoteRows(remote, acct, app, localHosts, byApp[app], domainsByApp[app], dns)
 		}
 		f := frame(app)
 		channels := assembleChannels(f, now)
@@ -780,6 +795,7 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 			Production:  pv,
 			Pipeline:    f.Pipeline,
 			PipelineErr: f.PipelineErr,
+			partial:     partial,
 			routeFleet:  fleetFromRoutes(routes, acct, app),
 		})
 	}
@@ -788,14 +804,15 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 
 // addRemoteRows appends a row for each of acct/app's records whose host the
 // console box's registry does not have, keeping Routes and Domains parallel
-// and in host order (assembleOverview joins them by index).
+// and in host order (assembleOverview joins them by index). partial says some
+// record did not read, so a copy may be missing.
 //
 // The account check on each record is the tenant boundary and is made here
 // again, not trusted to the reader: a record is acct's only when it sits
 // under apps/<acct>/<app>/ AND says so (provision.GetRecord refuses one that
 // disagrees with its own path; this refuses one a reader handed over from
 // anywhere else).
-func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]bool, routes []RouteView, domains []DomainView, dns DNSTargets) ([]RouteView, []DomainView) {
+func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]bool, routes []RouteView, domains []DomainView, dns DNSTargets) (_ []RouteView, _ []DomainView, partial bool) {
 	ownLocal := make(map[string]int, len(routes))
 	for i, rt := range routes {
 		ownLocal[rt.Host] = i
@@ -807,7 +824,7 @@ func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]b
 	recs, err := remote.records(app)
 	if err != nil {
 		log.Printf("console: instance records %s/%s: %v", acct, app, err)
-		return routes, domains
+		partial = true
 	}
 	added := false
 	for _, rec := range recs {
@@ -827,6 +844,7 @@ func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]b
 				if rec.SignIn != nil {
 					routes[i].SignIn = true
 				}
+				routes[i].desired = desiredCopies(rec)
 				if remote.labels {
 					// The record says where the instance is, and carries
 					// its move.
@@ -858,7 +876,7 @@ func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]b
 		}
 		routes, domains = r2, d2
 	}
-	return routes, domains
+	return routes, domains, partial
 }
 
 // assembleCanaries derives the canary list: every canary/* channel, with the
@@ -877,7 +895,7 @@ func assembleCanaries(channels []ChannelView, routes []RouteView) []CanaryView {
 			Err:        ch.Err,
 		}
 		for _, rt := range routes {
-			if rt.Channel == ch.Name {
+			if rt.Channel == ch.Name && !isWorker(rt.Kind) {
 				cv.Hosts = append(cv.Hosts, rt.Host)
 			}
 		}
@@ -922,6 +940,10 @@ func tagByRelease(ctx context.Context, s release.Store, acct, app string) (map[s
 	return tagIndex(tags), nil
 }
 
+// allChannels names the one row of a channel listing that could not be read:
+// its error is every channel's (AppView.channel).
+const allChannels = "(all)"
+
 // assembleChannels turns the frame's channel pointers (the app's
 // account-qualified channels, listed and resolved by loadAppFrame) into the
 // view's rows. An app whose objects are still at the legacy unqualified keys
@@ -930,7 +952,7 @@ func tagByRelease(ctx context.Context, s release.Store, acct, app string) (map[s
 // read-fallback used to create.
 func assembleChannels(f appFrame, now time.Time) []ChannelView {
 	if f.ChannelsErr != "" {
-		return []ChannelView{{Name: "(all)", Err: "listing channels: " + f.ChannelsErr}}
+		return []ChannelView{{Name: allChannels, Err: "listing channels: " + f.ChannelsErr}}
 	}
 	var out []ChannelView
 	for _, fc := range f.Channels {

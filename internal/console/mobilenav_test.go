@@ -13,7 +13,7 @@ var (
 	indexLinkRE  = regexp.MustCompile(`(?s)<a id="nav-([^"]+)" href="([^"]+)"[^>]*>(.*?)</a>`)
 	indexLabelRE = regexp.MustCompile(`<span class="index-label">([^<]+)</span>`)
 	mobileBackRE = regexp.MustCompile(`<div class="mobile-back"><a href="([^"]+)" rel="up">([^<]+)</a></div>`)
-	mobileHeadRE = regexp.MustCompile(`<h1 class="mobile-title">([^<]+)</h1>`)
+	mobileHeadRE = regexp.MustCompile(`<span class="mobile-title">([^<]+)</span></h1>`)
 )
 
 type indexRow struct{ key, href, label string }
@@ -233,7 +233,7 @@ func TestMobileBackTargets(t *testing.T) {
 		{"/trash", "/", "Apps", ""},
 		{"/fleet/byo", "/fleet", "Fleet", ""},
 		{"/settings", "/index#nav-settings", name, ""},
-		{"/apps/kass", "/apps/kass/index#nav-overview", "kass", "Overview"},
+		{"/apps/kass", "/apps/kass/index#nav-overview", "kass", ""},
 		{"/apps/kass/logs", "/apps/kass/index#nav-logs", "kass", "Logs"},
 		{"/apps/kass/settings", "/apps/kass/settings/index#nav-general", "Settings", "General"},
 		{"/apps/kass/settings/domains", "/apps/kass/settings/index#nav-domains", "Settings", "Domains"},
@@ -258,8 +258,11 @@ func TestMobileBackTargets(t *testing.T) {
 		case tc.title != "" && (len(heads) != 1 || heads[0][1] != tc.title):
 			t.Errorf("%s phone heading = %v, want %q", tc.path, heads, tc.title)
 		}
-		// The desktop heading is the app's name, as it was.
-		if tc.title != "" && !strings.Contains(body, "<h1>kass</h1>") {
+		if n := strings.Count(body, "<h1"); n != 1 {
+			t.Errorf("%s has %d h1 headings, want one", tc.path, n)
+		}
+		// The desktop heading names the app.
+		if tc.title != "" && !strings.Contains(body, `<h1><span class="wide-title">kass</span>`) && !strings.Contains(body, `<h1><span class="wide-title">kass settings</span>`) {
 			t.Errorf("%s lost its desktop heading", tc.path)
 		}
 	}
@@ -290,8 +293,8 @@ func TestAppHeadKeepsExpiryOnPhones(t *testing.T) {
 	if err := templates.ExecuteTemplate(&out, "appnav", p); err != nil {
 		t.Fatal(err)
 	}
-	head, _, _ := strings.Cut(out.String(), "</div>")
-	for _, need := range []string{`<h1>web</h1>`, `<h1 class="mobile-title">Logs</h1>`,
+	head, _, _ := strings.Cut(out.String(), "<nav")
+	for _, need := range []string{`<h1><span class="wide-title">web</span><span class="mobile-title">Logs</span></h1>`,
 		`action="/a/bab/apps/web/keep"`, `>Keep this app</button>`} {
 		if !strings.Contains(head, need) {
 			t.Errorf("the app head lacks %q:\n%s", need, head)

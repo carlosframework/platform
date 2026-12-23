@@ -4,7 +4,7 @@
 {{template "appnav" .}}
 <p><a href="{{.InstanceListURL}}">Running</a></p>
 {{with .InstanceDetail}}
-<h2 class="instance-address">{{.Row.ShownHost}} <a class="instance-open" href="https://{{.Row.ShownHost}}" aria-label="{{$.InstanceCopy.Open}} {{.Row.ShownHost}}">{{icon "external-link"}}</a></h2>
+<h2 class="instance-address">{{.Row.ShownHost}}{{if not .Row.Worker}} <a class="instance-open" href="https://{{.Row.ShownHost}}" aria-label="{{$.InstanceCopy.Open}} {{.Row.ShownHost}}">{{icon "external-link"}}</a>{{end}}</h2>
 {{with .StartAdvice}}
 <section class="start-refusal" aria-labelledby="start-refusal-heading">
   <h3 id="start-refusal-heading">{{.Heading}}</h3>
@@ -31,7 +31,7 @@
   {{if .Rollout}}<dt>{{$.SwapCopy.Installed}}</dt><dd><code>{{.Rollout.Installed}}</code></dd>
   <dt>{{$.SwapCopy.Serving}}</dt><dd>{{if .Rollout.Serving}}<code>{{.Rollout.Serving}}</code>{{else}}—{{end}}</dd>
   {{if .HoldText}}<dt>{{$.SwapCopy.Hold}}</dt><dd>{{.HoldText}}</dd>{{end}}
-  {{else}}<dt>{{$.InstanceCopy.Observed}}</dt><dd>{{if .Row.Version}}<code>{{.Row.Version}}</code>{{else}}—{{end}}</dd>{{end}}
+  {{else}}<dt>{{$.InstanceCopy.Observed}}</dt><dd>{{if .Row.Serving}}<code>{{.Row.Serving}}</code>{{else}}—{{end}}</dd>{{end}}
   <dt>{{$.InstanceCopy.Target}}</dt><dd>{{if .TargetErr}}Can't tell right now{{else if .TargetVersion}}<code>{{.TargetVersion}}</code>{{else}}—{{end}}</dd>
   <dt>CPU</dt><dd>{{pct .Row.Metrics.CPUFrac}}{{if .Row.Metrics.SparkCPU}}<svg class="cellspark" aria-hidden="true" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Row.Metrics.SparkCPU}}"/></svg>{{end}}</dd>
   <dt>Memory</dt><dd>{{bytesOrDash .Row.Metrics.MemBytes}}{{if .Row.Metrics.SparkMem}}<svg class="cellspark" aria-hidden="true" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Row.Metrics.SparkMem}}"/></svg>{{end}}</dd>
@@ -46,7 +46,7 @@
 {{with .RolloutNote}}<p class="small">{{.}}</p>{{end}}
 {{if eq .Row.HealthWord "No readings"}}<p class="small">{{$.InstanceCopy.NoReadings}}</p>{{end}}
 {{if eq .Row.HealthWord "Asleep"}}<p class="small">wakes on the next request</p>{{end}}
-{{if and .Row.Version .TargetVersion (not .TargetErr) (ne .Row.Version .TargetVersion)}}<p class="small">{{$.InstanceCopy.PendingVersion}}</p>{{end}}
+{{if and .Row.Serving .TargetVersion (not .TargetErr) (ne .Row.Serving .TargetVersion)}}<p class="small">{{$.InstanceCopy.PendingVersion}}</p>{{end}}
 {{with .Updates}}
 <section class="updates">
   <h3>{{$.UpdatesText "settings.page.heading"}}</h3>

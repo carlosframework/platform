@@ -21,128 +21,86 @@
 
 {{template "pending" .}}
 
-{{with .ReleaseSummary}}{{if .NextVersion}}<section class="banner" id="whats-next">
-  <h2>What's next</h2>
-  <p>{{.CandidateText}}</p>
-  {{if and $.CanPromote $.IsOwner}}
-  <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
-    <input type="hidden" name="csrf" value="{{$.CSRF}}">
-    <input type="hidden" name="channel" value="stable">
-    <input type="hidden" name="version" value="{{.NextVersion}}">
-    <input type="hidden" name="back" value="releases">
-    <button type="submit" class="btn">Make {{.NextVersion}} live</button>
-  </form>
-  {{else if $.CanPromote}}
-  <p class="small">Only an account owner can make it live.</p>
-  {{end}}
-</section>{{end}}{{end}}
-
-{{/* Live now: one row per channel, and the page's only Roll back. A
-     one-channel app gets no Channel column (liveNowTargets keeps its one
-     declared channel); the rollback form still names it in a hidden field,
-     the door's parameter rather than a word on the page. */}}
-<section id="live-now">
-<h2>Live now</h2>
-{{if .DeploymentTargets}}
-<div class="tablewrap">
-<table class="livenow">
- <thead><tr>{{if not .Detail.OneChannelPipeline}}<th scope="col">Channel</th>{{end}}<th scope="col">{{.DeploymentsCopy.Target}}</th><th scope="col">Before</th><th scope="col">{{.DeploymentsCopy.Observed}}</th><th scope="col">Instances</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
- <tbody>
- {{range .DeploymentTargets}}
- <tr>
-  {{if not $.Detail.OneChannelPipeline}}<td><code>{{.Channel}}</code></td>{{end}}
-  <td>{{if .TargetErr}}Can't tell right now{{else if .Target}}<a href="{{$.Nav}}/apps/{{$.AppName}}/releases#version-{{.Target}}"><code>{{.Target}}</code></a>{{if not .PromotedAt.IsZero}}<p class="small"><time datetime="{{(.PromotedAt.UTC).Format "2006-01-02T15:04:05Z"}}" title="{{fmtTime .PromotedAt}}">{{$.AgoWords .PromotedAt}}</time>{{with .Actor}} by {{.}}{{end}}</p>{{end}}{{else}}{{$.DeploymentsCopy.NoTarget}}{{end}}</td>
-  <td>{{if and .Previous (not .TargetErr)}}<a href="{{$.Nav}}/apps/{{$.AppName}}/releases#version-{{.Previous}}"><code>{{.Previous}}</code></a>{{else}}—{{end}}</td>
-  <td>{{range .Versions}}<div>{{.Count}} × <a href="{{$.Nav}}/apps/{{$.AppName}}/releases#version-{{.Version}}"><code>{{.Version}}</code></a></div>{{end}}{{if .Unknown}}<div>{{.Unknown}} × —</div>{{end}}{{if eq .Total 0}}—{{end}}</td>
-  <td><a href="{{$.Nav}}/apps/{{$.AppName}}/instances?channel={{.Channel}}">{{.Total}}</a>{{with .RegionsText}}<br><span class="small">{{.}}</span>{{end}}</td>
-  <td>{{if and $.CanPromote .HasHistory (not .TargetErr) (or $.Detail.Pipeline $.IsOwner (ne .Channel "stable"))}}
-   <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/rollback">
+{{$tab := printf "%s/apps/%s" .Nav .AppName}}
+{{/* Running now: a row a step, live first, each with its one next action.
+     Live's is Roll back; the other steps' Roll back is in Release steps. */}}
+<section class="unit" id="live-now">
+<div class="unit-head"><h2>{{.Say "now.title"}}</h2></div>
+<ul class="rows now" role="list">
+ {{range .NowRows}}<li data-step="{{.Channel}}">
+  {{if .Live}}<span class="lamp lamp-{{.Tone}}">{{.Name}}</span>{{else}}<span>{{.Name}}</span>{{end}}
+  {{if .Err}}<span class="error">{{.Err}}</span>{{else if .Version}}<a class="ver" href="{{$tab}}/releases#version-{{.Version}}" title="{{.Version}}">{{.Version}}</a>{{else}}<span class="soft">Nothing yet</span>{{end}}
+  <span class="soft said">{{with .Line}}<span>{{.}}</span> {{end}}<a href="{{$tab}}/instances?channel={{.Channel}}">{{.Copies}}</a></span>
+  {{if .Rollback}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/rollback">
     <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="channel" value="{{.Channel}}"><input type="hidden" name="back" value="releases">
-    <button type="submit" class="btn-sm btn-danger">Roll back</button>
-   </form>
-  {{end}}</td>
- </tr>
- {{end}}
- </tbody>
-</table>
-</div>
-{{if .CanPromote}}<p class="small">Roll back puts the build before back straight away and skips the safety delay. You confirm first.</p>{{end}}
-{{else}}<p class="small">{{.DeploymentsCopy.NoChannels}}</p>{{end}}
+    <button type="submit" class="btn-sm btn-secondary">{{if .RollTo}}Roll back to {{.RollTo}}{{else}}Roll back{{end}}</button>
+  </form>{{else if .To}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/promote">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="channel" value="{{.To}}"><input type="hidden" name="version" value="{{.Version}}"><input type="hidden" name="back" value="releases">
+    <button type="submit" class="btn-sm btn-secondary">{{.ToLabel}}</button>
+  </form>{{end}}
+ </li>
+ {{end}}</ul>
 </section>
 
-{{/* Versions: versionsCap rows a page, newest first; ?page= walks older
-     ones. What's next, Live now and the folds render the same on every page. */}}
-<section id="versions">
-<h2>Versions</h2>
-{{if .RetentionKeep}}
-<p class="small">Retention: the newest {{.RetentionKeep}} releases are kept; older releases not promoted, tagged, or recently shipped are pruned automatically.</p>
-{{end}}
+{{/* Versions: versionsCap rows a page, newest first; ?page= walks older ones. */}}
+<section class="unit" id="versions">
+<div class="unit-head"><h2>{{.Say "versions"}}</h2><span class="soft">{{.Say "versions.order"}}</span></div>
 {{if .Versions}}
-<div class="tablewrap">
-<table class="versions">
-  <thead><tr><th scope="col">Version</th>{{if .VersionsShowKind}}<th scope="col">Kind</th>{{end}}<th scope="col">Built</th>{{if .ShowPromoteColumn}}<th scope="col">{{if .Detail.OneChannelPipeline}}<span class="visually-hidden">Actions</span>{{else}}Promote{{end}}</th>{{end}}</tr></thead>
-  <tbody>
-  {{range .Versions}}
-  <tr id="version-{{.Version}}"{{if .Live}} class="is-live"{{end}}>
-    <td><div class="verline"><code>{{.Version}}</code>{{if .Tag}}<span class="chip chip-env">{{.Tag}}</span>{{end}}{{if $.Detail.OneChannelPipeline}}{{if .Live}}<span class="chip chip-canary">Live</span>{{end}}{{else}}{{range .LiveOn}}<span class="chip chip-canary">Live on {{.}}</span>{{end}}{{end}}{{if .Previous}}<span class="chip chip-env">Before</span>{{end}}{{if .Proposed}}<span class="chip chip-stale">Proposed</span>{{end}}{{/* COPY: BJ-C7 */}}{{if .JIT}}<span class="chip chip-env">JIT</span>{{end}}</div>
-    {{if .Err}}<p class="error">{{.Err}}</p>{{else}}{{if and .Label (not .LabelRepeats)}}<p class="small">{{.Label}}</p>{{end}}{{if .Notes}}
-      <details><summary class="small">notes</summary><pre class="changelog">{{.Notes}}</pre></details>{{end}}{{end}}</td>
-    {{if $.VersionsShowKind}}<td>{{.Kind}}</td>{{end}}
-    <td>{{if not .Built.IsZero}}<time datetime="{{(.Built.UTC).Format "2006-01-02T15:04:05Z"}}" title="{{fmtTime .Built}}">{{$.AgoWords .Built}}</time>{{else if .BuiltAt}}{{.BuiltAt}}{{else}}—{{end}}</td>
-    {{if $.ShowPromoteColumn}}<td>
-      {{if $.Detail.OneChannelPipeline}}{{if not .Live}}<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="version" value="{{.Version}}">
-        <input type="hidden" name="back" value="releases">
-        <input type="hidden" name="channel" value="{{$.Detail.OneChannelName}}">
-        <button type="submit" class="btn-sm btn-secondary" aria-label="Make {{.Version}} live">Make live</button>
-      </form>{{end}}
-      {{else}}<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
-        <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="version" value="{{.Version}}">
-        <input type="hidden" name="back" value="releases">
-        <select name="channel" aria-label="Channel to promote {{.Version}} to">
-          {{range $.PromoteChannels}}<option value="{{.}}">{{.}}</option>{{end}}
-        </select>
-        <button type="submit" class="btn-sm">Promote</button>
-      </form>{{end}}
-    </td>{{end}}
-  </tr>
+<ul class="rows versions" role="list">
+  {{range .Versions}}{{$live := $.IsLive .LiveOn}}
+  <li id="version-{{.Version}}"{{if $live}} class="is-live"{{end}}>
+    <span class="ver" title="{{.Version}}">{{.Version}}</span>
+    <div class="about">{{if .Err}}<p class="error">{{.Err}}</p>{{else}}{{if and .Label (not .LabelRepeats)}}<p>{{.Label}}</p>{{end}}{{end}}
+      {{$steps := $.OtherSteps .LiveOn}}{{if or .Tag $steps .Previous .Proposed .JIT $.VersionsShowKind}}<p class="marks">{{if .Tag}}<span class="chip chip-env">{{.Tag}}</span>{{end}}{{range $steps}}<span class="chip chip-env">{{.}}</span>{{end}}{{if .Previous}}<span class="chip chip-env">Before</span>{{end}}{{if .Proposed}}<span class="chip chip-stale">Proposed</span>{{end}}{{/* COPY: BJ-C7 */}}{{if .JIT}}<span class="chip chip-env">JIT</span>{{end}}{{if and $.VersionsShowKind .Kind}}<span class="chip chip-env">{{.Kind}}</span>{{end}}</p>{{end}}
+      {{if and .Notes (not .Err)}}<details><summary class="small">Notes</summary><pre class="changelog">{{.Notes}}</pre></details>{{end}}</div>
+    <span class="soft when">{{if not .Built.IsZero}}<time datetime="{{(.Built.UTC).Format "2006-01-02T15:04:05Z"}}" title="{{fmtTime .Built}}">{{$.DayAgo .Built}}</time>{{else}}{{.BuiltAt}}{{end}}</span>
+    <div class="do">{{if $live}}<span class="lamp lamp-{{$.LiveMark.Tone}}">{{$.LiveMark.Word}}</span>{{else if $.ShowPromoteColumn}}{{if $.Detail.OneChannelPipeline}}<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="version" value="{{.Version}}"><input type="hidden" name="back" value="releases">
+        <button type="submit" class="btn-sm btn-secondary" name="channel" value="{{$.Detail.OneChannelName}}" aria-label="Make {{.Version}} live">Make live</button>
+      </form>{{else}}{{template "promote_menu" ($.PromoteMenu .Version .LiveOn)}}{{end}}{{end}}{{if and $live $.ShowPromoteColumn (not $.Detail.OneChannelPipeline)}}{{template "promote_menu" ($.PromoteMenu .Version .LiveOn)}}{{end}}</div>
+  </li>
   {{end}}
-  </tbody>
-</table>
-</div>
+</ul>
 {{else if gt .VersionsPageNum 1}}
 <p>No versions on this page.</p>
 {{else if .ReleasesListed}}
 <p>{{.JourneyCopy.shipped}} {{if not .LinkedApp}}<a href="{{.Nav}}/apps/{{.AppName}}?guide=1#deploy">{{.JourneyCopy.first}}</a>{{end}}</p>
 {{else if not .FlashErr}}<p>{{.JourneyCopy.unavailable}}</p>
 {{end}}
-{{if or .VersionsOlderLink (gt .VersionsPageNum 1)}}<p class="small">
+{{if or .VersionsOlderLink (gt .VersionsPageNum 1)}}<p class="pager">
 {{if gt .VersionsPageNum 1}}<a href="{{.Nav}}/apps/{{.AppName}}/releases{{if gt .VersionsNewerPage 1}}?page={{.VersionsNewerPage}}{{end}}#versions" rel="prev">Newer versions</a>{{end}}
 {{if .VersionsOlderLink}}<a href="{{.Nav}}/apps/{{.AppName}}/releases?page={{.VersionsOlderPage}}#versions" rel="next">Older versions</a>{{end}}
 </p>{{end}}
+{{if .RetentionKeep}}
+<p class="small">Retention: the newest {{.RetentionKeep}} releases are kept; older releases not promoted, tagged, or recently shipped are pruned automatically.</p>
+{{end}}
 </section>
 
+<section class="unit folds">
+<div class="unit-head"><h2>{{.Say "more"}}</h2></div>
 {{if not .Detail.OneChannelPipeline}}
 <details class="reveal" id="channels-ladder">
-<summary><h2>Channels and the promotion ladder</h2></summary>
+<summary><b>{{.Say "steps"}}</b><span class="soft">{{.Say "steps.line"}}</span>{{icon "chevron-down"}}</summary>
 {{template "ladder" .}}
 
 <h2>Channels</h2>
 {{if .Detail.Channels}}
 <div class="tablewrap">
 <table>
-  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Goes live</th></tr>
+  <tr><th>Channel</th><th>Version</th><th>Promoted</th><th>Goes live</th><th class="act"><span class="visually-hidden">Actions</span></th></tr>
   {{range .Detail.Channels}}
   <tr>
     <td>{{.Name}}</td>
     {{if .Err}}
-    <td colspan="3" class="error">{{.Err}}</td>
+    <td colspan="4" class="error">{{.Err}}</td>
     {{else}}
     <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
-    <td>{{if .BakedUntil.IsZero}}live now{{else}}in {{until .BakedUntil}}{{end}}{{if .FastTrack}} · delay skipped{{end}}</td>
+    <td>{{if not .BakedUntil.IsZero}}in {{until .BakedUntil}}{{else if index $.Adopted .Name}}live now{{else}}—{{end}}{{if .FastTrack}} · delay skipped{{end}}</td>
+    <td class="act">{{if and .HasHistory ($.CanMove .Name) (ne .Name $.Detail.LiveName)}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/rollback">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="channel" value="{{.Name}}"><input type="hidden" name="back" value="releases">
+      <button type="submit" class="btn-sm btn-secondary">{{if .Previous}}Roll back to {{.Previous}}{{else}}Roll back{{end}}</button>
+    </form>{{end}}</td>
     {{end}}
   </tr>
   {{end}}
@@ -154,6 +112,8 @@
 {{end}}
 {{template "canaries" .}}
 {{template "apptags" .}}
+</section>
+{{if .CanPromote}}<p class="small">Roll back puts the build before back straight away and skips the safety delay. You confirm first.</p>{{end}}
 {{if .Detail.OneChannelGated}}
 <p class="small">Making a build live on this app needs your passkey, so you do it here, from Versions above.
 <a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Pipeline settings</a></p>
@@ -169,11 +129,11 @@ add more.</p>
      app shapes get them, each in its own closed fold: canary/* lives outside
      the pipeline entirely and is always allowed (release pipelines v2 §2),
      and a tag names a release, not a rung. */}}
-{{define "canaries"}}<details class="reveal" id="canaries"><summary><h2>Canaries</h2></summary>
+{{define "canaries"}}<details class="reveal" id="canaries"><summary><b>{{.Say "tests"}}</b><span class="soft">{{.Say "tests.line"}}</span>{{icon "chevron-down"}}</summary>
 {{if .Detail.Canaries}}
 <div class="tablewrap">
 <table>
-  <tr><th>Name</th><th>Channel</th><th>Version</th><th>Created</th><th>URL</th><th></th></tr>
+  <tr><th>Name</th><th>Channel</th><th>Version</th><th>Created</th><th>URL</th><th class="act"></th></tr>
   {{range .Detail.Canaries}}
   <tr>
     <td>{{.Name}}</td>
@@ -185,7 +145,7 @@ add more.</p>
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
     <td>{{if .Hosts}}{{range .ShownHosts}}<a href="https://{{.}}">{{.}}</a> {{end}}{{else}}no host yet{{end}}</td>
     {{end}}
-    <td>{{if $.CanPromote}}
+    <td class="act">{{if $.CanPromote}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/canary/retire">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="name" value="{{.Name}}">
@@ -202,8 +162,8 @@ add more.</p>
 <form class="signin" method="post" action="{{.Base}}/apps/{{.Detail.App}}/canary">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <input type="hidden" name="back" value="releases">
-  <input type="text" name="name" placeholder="rc-2">
-  <select name="version">
+  <input type="text" name="name" placeholder="rc-2" aria-label="Name">
+  <select name="version" aria-label="Version">
     {{range .CanaryVersions}}<option value="{{.}}">{{.}}</option>{{end}}
   </select>
   <button type="submit" class="btn-sm">Create canary</button>
@@ -218,7 +178,7 @@ add more.</p>
 {{end}}</details>{{end}}
 
 {{define "apptags"}}{{if .Tags}}
-<details class="reveal" id="tags"><summary><h2>Tags</h2></summary>
+<details class="reveal" id="tags"><summary><b>{{.Say "tags"}}</b><span class="soft">{{.Say "tags.line"}}</span>{{icon "chevron-down"}}</summary>
 {{range .Tags}}
 <details>
   <summary><code>{{.Version}}</code> — <code>{{.Release}}</code>{{if .Actor}} · {{.Actor}}{{end}}</summary>
@@ -227,3 +187,10 @@ add more.</p>
 {{end}}
 </details>
 {{end}}{{end}}
+
+{{/* A small menu: one button a step the version is not on already. */}}
+{{define "promote_menu"}}{{if .To}}<details class="menu"><summary class="btn btn-sm btn-secondary" aria-label="Promote {{.Version}}">Promote {{icon "chevron-down"}}</summary>
+  <form method="post" action="{{.Page.Base}}/apps/{{.Page.AppName}}/promote">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}"><input type="hidden" name="version" value="{{.Version}}"><input type="hidden" name="back" value="releases">
+    {{range .To}}<button type="submit" name="channel" value="{{.}}">{{$.Page.PromoteTo .}}</button>{{end}}
+  </form></details>{{end}}{{end}}

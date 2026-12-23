@@ -464,7 +464,7 @@ func TestConsoleE2E(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("/apps/kass/releases = %d", status)
 	}
-	for _, want := range []string{"canary/x", "v2", "in ~", "<td>live now</td>", "estimates"} {
+	for _, want := range []string{"canary/x", "v2", "in ~", "<td>—</td>", "estimates"} {
 		if !strings.Contains(rbody, want) {
 			t.Fatalf("/apps/kass/releases missing %q in:\n%s", want, rbody)
 		}
@@ -557,7 +557,7 @@ func TestEmptyStateWelcomesNewUser(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Account created", "Welcome to the CARLOS platform",
-		"bob@keymail.dev", "Create app", `href="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
+		"bob@keymail.dev", approvedAppListCopy.New, `href="` + strings.TrimSuffix(home, "/") + `/apps/new"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("empty state missing %q in:\n%s", want, body)
@@ -590,7 +590,7 @@ func TestCreateApp(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("/apps/zephyr = %d", status)
 	}
-	for _, want := range []string{journeyCopy["ready"], journeyCopy["agent"], journeyCopy["manual"]} {
+	for _, want := range []string{stateCopy["new.line"], journeyCopy["agent"], journeyCopy["manual"]} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/apps/zephyr missing %q in:\n%s", want, body)
 		}
@@ -678,16 +678,14 @@ func TestOverviewIsALadderNotAnEverythingPage(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	// The redesign moved the ladder itself, and the full listing sections it
-	// used to sit beside (Channels, Canaries, the Releases table), off
-	// Overview entirely — it is now a stats dashboard of tiles, not a second
-	// copy of the Releases tab.
-	for _, gone := range []string{`class="ladder"`, "<table", "<h2>Channels</h2>", "<h2>Canaries</h2>"} {
+	// The ladder and the full listings (Channels, test versions, the versions)
+	// are the Releases tab's. Overview is panels that lead to the tabs.
+	for _, gone := range []string{`class="ladder"`, "<table", "<h2>Channels</h2>", `id="canaries"`} {
 		if strings.Contains(body, gone) {
 			t.Fatalf("overview still renders %q", gone)
 		}
 	}
-	for _, want := range []string{`class="tiles stat-tiles"`, "Running", "Web addresses", `/apps/kass/releases`} {
+	for _, want := range []string{`class="slots"`, stateCopy["fact.copies"], stateCopy["fact.domains"], `/apps/kass/releases`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("overview missing %q", want)
 		}
@@ -704,7 +702,7 @@ func TestReleasesTab(t *testing.T) {
 	}
 	for _, want := range []string{
 		`/apps/kass/releases" aria-current="page">`,
-		"<h2>Channels</h2>", "<h2>Canaries</h2>", "<h2>Versions</h2>",
+		"<h2>Channels</h2>", `id="canaries"`, "<h2>Versions</h2>",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("releases tab missing %q", want)
@@ -712,30 +710,30 @@ func TestReleasesTab(t *testing.T) {
 	}
 	// Every mutation form on the tab carries a back=releases hidden field, so
 	// its redirect returns here rather than to the overview. The fixture's
-	// count of 4 is 2 promote forms (one per version, v1 and v2) + 1 create-
-	// canary form + 1 retire-canary form (canary/x) — the rollback form
-	// contributes 0 because fixture stable is v1 with no history yet.
-	if n := strings.Count(body, `name="back" value="releases"`); n != 4 {
-		t.Fatalf(`releases tab has %d back=releases fields, want exactly 4`, n)
+	// count of 3 is v1's promote menu + 1 create-canary form + 1 retire-canary
+	// form (canary/x). v2 is on canary/x alone, which the ladder lets go
+	// nowhere else, so it has no menu; and the rollback form contributes 0
+	// because fixture stable is v1 with no history yet.
+	if n := strings.Count(body, `name="back" value="releases"`); n != 3 {
+		t.Fatalf(`releases tab has %d back=releases fields, want exactly 3`, n)
 	}
 	assertNonMember404(t, fx, "/apps/kass/releases")
 }
 
-// TestReleaseSummaryStripRenders pins the Make-live strip's form (M6, final
-// review): an owner with beta ahead of stable gets a real promote form
-// (channel=stable, version=beta's), a non-owner member sees no form at all —
-// just the "Only an account owner can make it live." note, since the fixture
-// is keyed and CanPromote is true either way.
-func TestReleaseSummaryStripRenders(t *testing.T) {
+// TestReleasesMakeLiveIsTheOwners: an owner with beta ahead of stable gets a
+// real promote form (channel=stable, version=beta's), a non-owner member sees
+// no way to make anything live — just the "Only an account owner can make it
+// live." note, since the fixture is keyed and CanPromote is true either way.
+func TestReleasesMakeLiveIsTheOwners(t *testing.T) {
 	fx := newConsoleFixture(t)
 	shipVersion(t, fx, "kass", "v3")
 	seedChannel(t, fx, "kass", "beta", "v3")
+	seedChannel(t, fx, "kass", "edge", "v2") // may move to beta, by anybody
 
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
-	// The hidden channel=stable input is unique to the make-live strip's form
-	// (the per-row promote forms elsewhere on this tab use a <select>, not a
-	// hidden "stable" input), so its presence pins that specific form.
+	// The hidden channel=stable input is unique to the make-live forms (the
+	// versions' own menus use a button per step), so it pins those.
 	if !strings.Contains(body, `<input type="hidden" name="channel" value="stable">`) {
 		t.Fatal("owner view missing the make-live promote form's channel=stable input")
 	}
@@ -756,8 +754,13 @@ func TestReleaseSummaryStripRenders(t *testing.T) {
 	member := newBrowser(t)
 	signUp(t, fx, member, "code-kim-release-strip")
 	_, _, mBody := get(t, member, fx.u("/apps/kass/releases"))
-	if strings.Contains(mBody, `<input type="hidden" name="channel" value="stable">`) {
-		t.Fatal("member view rendered the owner-only make-live form")
+	for _, form := range []string{`<input type="hidden" name="channel" value="stable">`, `<button type="submit" name="channel" value="stable">`} {
+		if strings.Contains(mBody, form) {
+			t.Fatalf("member view rendered an owner-only make-live control: %s", form)
+		}
+	}
+	if !strings.Contains(mBody, `<button type="submit" name="channel" value="beta">`) {
+		t.Fatal("the member lost the promotions they may make")
 	}
 	if !strings.Contains(mBody, "Only an account owner can make it live.") {
 		t.Fatal("member view missing the owner-only note")
@@ -765,8 +768,9 @@ func TestReleaseSummaryStripRenders(t *testing.T) {
 }
 
 // TestFirstPromoteChannelOptions (I4, final review): a fresh app has shipped
-// a release but has zero channels yet — the per-row promote select must
-// still offer the ladder rungs, so the first promotion has somewhere to go.
+// a release but has zero channels yet — the per-row promote menu must
+// still offer the step a fresh build may enter, so the first promotion has
+// somewhere to go, and none of those the promote door would refuse.
 func TestFirstPromoteChannelOptions(t *testing.T) {
 	fx := newConsoleFixture(t)
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "freshapp", "paul@keymail.dev", time.Now()); err != nil {
@@ -776,9 +780,10 @@ func TestFirstPromoteChannelOptions(t *testing.T) {
 
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/freshapp/releases"))
-	want := `<option value="edge">edge</option><option value="beta">beta</option><option value="stable">stable</option>`
-	if !strings.Contains(body, want) {
-		t.Fatalf("promote select missing the ladder-rung options in order:\n%s", body)
+	for ch, want := range map[string]bool{"edge": true, "beta": false, "stable": false} {
+		if got := strings.Contains(body, `<button type="submit" name="channel" value="`+ch+`">`); got != want {
+			t.Fatalf("the promote menu offers %s = %v, want %v:\n%s", ch, got, want, body)
+		}
 	}
 	// The now-true copy this union restores: still says "ship a release, then
 	// promote it below" even though there IS a release, because the promote
@@ -1076,7 +1081,7 @@ func TestRollbackFlow(t *testing.T) {
 	// Fixture stable is v1 with no history: no rollback button for it (nor
 	// for the single-promote canary), and a forced POST politely refuses.
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
-	if strings.Contains(body, `name="channel" value="stable"`) || strings.Contains(body, `name="channel" value="canary/x"`) {
+	if strings.Contains(body, `/apps/kass/rollback"`) {
 		t.Fatal("rollback button rendered for a channel with no history")
 	}
 	postForm(t, c, fx.u("/apps/kass/rollback"), url.Values{"csrf": {csrf}, "channel": {"canary/x"}})
@@ -1089,7 +1094,7 @@ func TestRollbackFlow(t *testing.T) {
 	// primitive rather than promoted through the console, because this test is
 	// about rollback and the ladder has its own (TestLadderRefusesASkip).
 	seedChannel(t, fx, "kass", "stable", "v2")
-	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); !strings.Contains(body, `name="channel" value="stable"`) {
+	if _, _, body := get(t, c, fx.u("/apps/kass/releases")); !strings.Contains(section(t, body, `/apps/kass/rollback"`, "</form>"), `name="channel" value="stable"`) {
 		t.Fatal("no rollback button after stable gained history")
 	}
 	// stable is gated (owner + step-up, mirroring promoteGate's legacy path
@@ -1214,6 +1219,10 @@ func (fx *consoleFixture) addRoute(t *testing.T, rt registry.Route) {
 		t.Fatal(err)
 	}
 	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	// Upsert leaves an existing row's stamp alone, as it must for the agent.
+	if err := reg.SetServingVersion(rt.Host, rt.ServingVersion); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1524,7 +1533,7 @@ func TestAppSettingsTab(t *testing.T) {
 		t.Fatalf("GET app settings = %d", status)
 	}
 	for _, want := range []string{
-		`aria-current="page">Settings</a>`, "<h2>Identity</h2>",
+		`aria-current="page">Settings</a>`, "<h2>About kass</h2>",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("app settings missing %q", want)
@@ -2635,7 +2644,7 @@ func TestReleasesPageShowsLabelsAndTags(t *testing.T) {
 	}
 	// The Tags section below the Releases table carries the compiled
 	// changelog — the same notes text, reached a different way.
-	if !strings.Contains(body, "<h2>Tags</h2>") {
+	if !strings.Contains(section(t, body, `id="tags"`, "</section>"), "- x") {
 		t.Fatalf("no Tags section in:\n%s", body)
 	}
 }

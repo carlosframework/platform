@@ -76,6 +76,9 @@ type LadderRoute struct {
 	// PublicHost is Host as the platform shows it (canonical.go); "" when
 	// the ladder was built from routes without one.
 	PublicHost string
+	// Worker is a route that is only a process: nothing answers at its host,
+	// so it is not linked.
+	Worker bool
 	// Environment is the named config bundle this route is wired to — ""
 	// (rendered "default" in ladder.html) means the app's default bundle
 	// alone. Independent of the channel it is listed under (spec §4a).
@@ -159,6 +162,7 @@ func assembleLadder(channels []ChannelView, routes []RouteView, pipeline *releas
 		byChannel[rt.Channel] = append(byChannel[rt.Channel], LadderRoute{
 			Host:        rt.Host,
 			PublicHost:  rt.PublicHost,
+			Worker:      isWorker(rt.Kind),
 			Environment: rt.Environment,
 			Canary:      ok && rung == release.RungCanary,
 			ProdWired:   prod[rt.Host],
@@ -256,7 +260,7 @@ func assemblePipelineLadder(p *release.Pipeline, channels []ChannelView, routes 
 	byRoute := map[string][]LadderRoute{}
 	for _, rt := range routes {
 		byRoute[rt.Channel] = append(byRoute[rt.Channel], LadderRoute{
-			Host: rt.Host, PublicHost: rt.PublicHost, Environment: rt.Environment,
+			Host: rt.Host, PublicHost: rt.PublicHost, Worker: isWorker(rt.Kind), Environment: rt.Environment,
 			ProdWired: prod[rt.Host], Caps: rt.Caps,
 		})
 	}

@@ -13,19 +13,19 @@ import (
 
 // The digests are the claim page with no footer, retaken when the page itself,
 // its script or the console chrome's CSS changes (the script tag carries the
-// asset hash; last: the create-app journey). With
+// asset hash; last: the console's flat panels). With
 // neither item configured (or both invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-KgxygIPBGH8UxDjfsN61LaFQ9tFQttXt0nbxJqwSkSg='"
+const demoClaimFooterBaseStyleHash = "'sha256-VEDMQhQJE+ehqDlGCvOhUO8WpV2S0g20b7s+JzCwgKE='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "3b89be66d8b1ec9bb5a7bd97426c505aed4b9448cc2406b14d5e9387dbff0ed9",
-	"template-missing": "807426700730546a5c8aeb9b5c993d29bc490be58922770f664276c135b44a4e",
-	"template-error":   "2a029131e6d2fce965d4b70a16b18c133e0cc0b43710e568b04fa26158527282",
-	"template-claimed": "8c8a4bdc25c51a714ca2bf76d61a4dc7d8a2e918abba505e6bd65c57d6d3da80",
-	"template-proof":   "5760401b1a27374d8fedd1fc75eb1467a308d2245befe2dc4c575c0feceb39d0",
-	"error-page":       "58047b4085879b4654fb819a884509c6e23761e5027b0b1dba4356381b09bfb5",
-	"get-claim":        "026f53222dff6441c5aad5cb95623baea74884edbe26f56cd9b7d0b1966611d2",
-	"get-kept":         "2e9657a0b6ef922734f03f1953bf302ae1290a6faf5d0e5dcbb37c6f2f12d3ab",
+	"template-zero":    "030f382676a597e18fb2e9ea3cc3e4db22cd8d0dff7555f07126d0d161a01b4e",
+	"template-missing": "9c0017d130c4d93d5781ac4fb23d5af0880a1d27dfc6129706e88f20061998d6",
+	"template-error":   "f1e360601b8d9f2bcb1096052878951ffbfa4036f3d6e1f57625723ff0a46c71",
+	"template-claimed": "e6b5b0eae5589adac3e7089d8759da0f54f45d1a079b200a1933bb991705a807",
+	"template-proof":   "97c582ea5dea13c516d39d82db652f017fb374c41b4033806dc10d51c7dba034",
+	"error-page":       "7ae5c27e6d3afc7888bf1ce61456986d19a91d60cbaddabbe5c51f8f2f8ad132",
+	"get-claim":        "376cd489134010143d24d59ec638158730a45d20cf6f9efdd282137ca26f40ea",
+	"get-kept":         "2c7c4fa980e6fe4d07d6e5ac2b05fe95fc34147cd1d9df7d39866f4dbddecb87",
 }
 
 const (

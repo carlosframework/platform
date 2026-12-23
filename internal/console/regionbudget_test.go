@@ -144,14 +144,16 @@ func measureBudget(t *testing.T, tb *twoBoxes) map[string]map[string]int {
 // when that was merged (the Deployments tab became Releases). The account
 // home's "Get apps" is 5, not 4, since console-perf-quick-wins: its first
 // (cold) view reads each app's frame (appframe.go), which carries the
-// pipeline the home did not read before; a warm view reads none of it.
+// pipeline the home did not read before; a warm view reads none of it. Its
+// "metrics" and "alerts" reads are the shared, cached sweep: the list says
+// which apps have copies not responding, and waits appsReadTimeout for it.
 var regionBudgetBaseline = map[string]map[string]int{
 	"CLI /api/cli/apps/{sqid}/list":                               {},
 	"CLI /api/cli/apps/{sqid}/shop/instances":                     {"Get apps": 3, "Get control": 3, "Get status": 2, "List apps": 1, "List control": 1, "List status": 1},
 	"CLI /api/cli/apps/{sqid}/shop/instances/eu.shop.example.com": {"Get apps": 1, "Get control": 3, "List control": 1},
 	"CLI /api/cli/apps/{sqid}/shop/regions":                       {"Get apps": 1, "Get control": 9, "Get status": 4, "List control": 3, "List status": 2},
 	"CLI /api/cli/apps/{sqid}/shop/routes":                        {"Get status": 2, "List status": 1},
-	"GET /a/{sqid}/":                                              {"Get apps": 5, "Get status": 2, "List apps": 2, "List status": 1},
+	"GET /a/{sqid}/":                                              {"Get apps": 5, "Get metrics": 48, "Get status": 2, "List alerts": 1, "List apps": 2, "List metrics": 1, "List status": 1},
 	// The Overview's traffic card (console-analytics-ui, 2026-10-28) adds the
 	// account's analytics setting and the listing of the app's analytics
 	// boxes; the labels add nothing.

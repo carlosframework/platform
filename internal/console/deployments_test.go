@@ -15,33 +15,6 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-func TestDeploymentTargetsKeepObservationSeparate(t *testing.T) {
-	view := &AppView{
-		Channels: []ChannelView{{Name: "edge", Version: "new"}, {Name: "stable", Err: "unavailable"}, {Name: "empty"}},
-		Routes: []RouteView{
-			{Account: "ours", Channel: "edge", Version: "alias", Platform: true},
-			{Account: "ours", Channel: "edge", Version: "new", Kind: "static"},
-			{Account: "ours", Channel: "edge", Version: "old", Kind: "service"},
-			{Account: "ours", Channel: "edge", Version: "old"},
-			{Account: "ours", Channel: "edge", Version: "new"},
-			{Account: "ours", Channel: "edge", Version: "old"},
-			{Account: "ours", Channel: "edge"},
-			{Account: "ours", Channel: "canary/custom", Version: "custom"},
-			{Account: "ours", Version: "running"},
-			{Account: "theirs", Channel: "foreign", Version: "secret"},
-		},
-	}
-	want := []deploymentTarget{
-		{Channel: "canary/custom", Total: 1, Versions: []deploymentObservedVersion{{Version: "custom", Count: 1}}},
-		{Channel: "edge", Target: "new", Total: 6, Unknown: 3, Versions: []deploymentObservedVersion{{Version: "new", Count: 1}, {Version: "old", Count: 2}}},
-		{Channel: "empty"},
-		{Channel: "stable", TargetErr: "unavailable", Total: 1, Versions: []deploymentObservedVersion{{Version: "running", Count: 1}}},
-	}
-	if got := assembleDeploymentTargets(view, "ours"); !reflect.DeepEqual(got, want) {
-		t.Fatalf("targets = %#v, want %#v", got, want)
-	}
-}
-
 func TestDeploymentRoutesAndHistory(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
@@ -75,8 +48,8 @@ func TestReleaseBackTabOnlyAcceptsLocalDestinations(t *testing.T) {
 func navPath(p string) string { return "/a/ops" + p }
 
 // releasesPageFixture is the Releases page's full shape: beta ahead of
-// stable (so What's next has a candidate), stable with a history (so Live
-// now has its one Roll back), the fixture's canary, and a tag.
+// stable (so Beta has a build to make live), stable with a history (so live
+// has its Roll back), the fixture's canary, and a tag.
 func releasesPageFixture(t *testing.T) *consoleFixture {
 	t.Helper()
 	fx := newConsoleFixture(t)
@@ -118,7 +91,7 @@ func TestReleasesPageOrder(t *testing.T) {
 		t.Fatalf("releases = %d", status)
 	}
 	last := -1
-	for _, id := range []string{`id="whats-next"`, `id="live-now"`, `id="versions"`, `id="channels-ladder"`, `id="canaries"`, `id="tags"`} {
+	for _, id := range []string{`id="live-now"`, `id="versions"`, `id="channels-ladder"`, `id="canaries"`, `id="tags"`} {
 		i := strings.Index(body, id)
 		if i < 0 {
 			t.Fatalf("page has no %s", id)
@@ -135,36 +108,44 @@ func TestReleasesPageOrder(t *testing.T) {
 	}
 	live := section(t, body, `id="live-now"`, `id="versions"`)
 	for _, want := range []string{
-		"<th scope=\"col\">Live</th>", "<th scope=\"col\">Before</th>", "<th scope=\"col\">Running</th>",
 		`href="` + navPath("/apps/kass/instances?channel=stable") + `"`,
+		`href="` + navPath("/apps/kass/releases#version-v2") + `"`,
+		">Make live</button>",
 	} {
 		if !strings.Contains(live, want) {
-			t.Errorf("Live now missing %q:\n%s", want, live)
+			t.Errorf("Running now missing %q:\n%s", want, live)
 		}
 	}
-	if strings.Contains(live, "View instances") {
-		t.Error("Live now still says View instances")
+	// Live leads.
+	if s, b := strings.Index(live, `data-step="stable"`), strings.Index(live, `data-step="beta"`); s < 0 || b < s {
+		t.Errorf("live (%d) does not come before beta (%d)", s, b)
 	}
 }
 
-func TestReleasesPageHasOneRollBack(t *testing.T) {
+// Live has one Roll back, beside what is live and naming where it lands.
+// The other steps' sit in the closed Release steps fold.
+func TestReleasesPageHasOneLiveRollBack(t *testing.T) {
 	fx := releasesPageFixture(t)
+	seedChannel(t, fx, "kass", "beta", "v2")
+	seedChannel(t, fx, "kass", "beta", "v3")
 	c := signInPaul(t, fx)
 	_, _, body := get(t, c, fx.u("/apps/kass/releases"))
-	_, main, _ := strings.Cut(body, "<main>")
-	if n := strings.Count(main, ">Roll back</button>"); n != 1 {
-		t.Fatalf("%d Roll back buttons, want 1", n)
+	live := section(t, body, `id="live-now"`, `id="versions"`)
+	if n := strings.Count(live, `/rollback"`); n != 1 {
+		t.Fatalf("%d rollback forms in Running now, want 1", n)
 	}
-	at := strings.Index(main, ">Roll back</button>")
-	if live, versions := strings.Index(main, `id="live-now"`), strings.Index(main, `id="versions"`); at < live || at > versions {
-		t.Errorf("the Roll back sits at %d, outside Live now (%d to %d)", at, live, versions)
+	form := section(t, live, `/rollback"`, "</form>")
+	for _, want := range []string{`name="back" value="releases"`, `name="channel" value="stable"`, ">Roll back to v1</button>"} {
+		if !strings.Contains(form, want) {
+			t.Errorf("the rollback form lacks %s:\n%s", want, form)
+		}
 	}
-	if n := strings.Count(main, `/rollback"`); n != 1 {
-		t.Fatalf("%d rollback forms, want 1", n)
+	_, rest, _ := strings.Cut(body, `id="versions"`)
+	if n := strings.Count(rest, `/rollback"`); n != 1 {
+		t.Fatalf("%d rollback forms after Running now, want beta's one", n)
 	}
-	form := section(t, main, `/rollback"`, "</form>")
-	if !strings.Contains(form, `name="back" value="releases"`) {
-		t.Errorf("the rollback form does not come back to releases:\n%s", form)
+	if fold := section(t, rest, `id="channels-ladder"`, `id="canaries"`); !strings.Contains(fold, `/rollback"`) || strings.Contains(section(t, fold, `/rollback"`, "</form>"), `value="stable"`) {
+		t.Errorf("beta's Roll back is not in Release steps:\n%s", fold)
 	}
 }
 
@@ -196,7 +177,7 @@ func TestReleasesLiveNowSurvivesListingFailure(t *testing.T) {
 	}
 }
 
-var versionRowRE = regexp.MustCompile(`<tr id="version-([^"]+)"`)
+var versionRowRE = regexp.MustCompile(`<li id="version-([^"]+)"`)
 
 func versionRows(body string) []string {
 	var out []string
@@ -272,7 +253,7 @@ func TestReleasesOlderVersionsAreReachable(t *testing.T) {
 }
 
 // TestNoLinkPointsAtDeployments: no tab links the retired /deployments
-// path, and the Overview tile names the Releases tab.
+// path, and the Overview's Releases panel links the Releases tab.
 func TestNoLinkPointsAtDeployments(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
@@ -286,20 +267,9 @@ func TestNoLinkPointsAtDeployments(t *testing.T) {
 		}
 	}
 	_, _, overview := get(t, c, fx.u("/apps/kass"))
-	tile := section(t, overview, `<a class="tile" href="`+navPath("/apps/kass/releases")+`">`, "</a>")
-	if !strings.Contains(tile, "<h2>Releases</h2>") {
-		t.Errorf("the Releases tile is not headed Releases:\n%s", tile)
-	}
-}
-
-func TestLiveNowTargetsHidesUndeclaredChannelsOnOneChannelApps(t *testing.T) {
-	targets := []deploymentTarget{{Channel: "canary/rc1"}, {Channel: "edge"}}
-	one := &AppView{Pipeline: &release.Pipeline{Channels: []release.PipelineChannel{{Name: "edge"}}}}
-	if got := liveNowTargets(one, targets); !reflect.DeepEqual(got, []deploymentTarget{{Channel: "edge"}}) {
-		t.Errorf("one-channel app keeps %v, want edge only", got)
-	}
-	if got := liveNowTargets(&AppView{}, targets); !reflect.DeepEqual(got, targets) {
-		t.Errorf("no pipeline keeps %v, want both", got)
+	panel := section(t, overview, `id="overview-releases"`, "</section>")
+	if !strings.Contains(panel, "<h2>Releases</h2>") || !strings.Contains(panel, `href="`+navPath("/apps/kass/releases")+`"`) {
+		t.Errorf("the Releases panel does not lead to Releases:\n%s", panel)
 	}
 }
 

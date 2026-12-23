@@ -144,7 +144,7 @@ func onlyShopHost(t *testing.T, rows []listedInstance) listedInstance {
 	return found[0]
 }
 
-// copiesLine is the overview's copies line for shop, as paul sees it.
+// copiesLine is the overview's Copies running fact for shop, as paul sees it.
 func copiesLine(t *testing.T, fx *interactiveFx, browser *http.Client) string {
 	t.Helper()
 	fx.srv.boxReports.invalidate()
@@ -176,7 +176,7 @@ func TestReplicaVisibilityPrefersLiveHealth(t *testing.T) {
 	if got.Health != "Running" {
 		t.Fatalf("health %q, want Running while one copy is", got.Health)
 	}
-	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "1 of 2 copies running") {
+	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "<p>1 <small>of 2</small></p>") {
 		t.Fatalf("overview tile, want 1 of 2 copies running:\n%s", tile)
 	}
 
@@ -192,13 +192,13 @@ func TestReplicaVisibilityPrefersLiveHealth(t *testing.T) {
 		t.Fatalf("health %q with no hub reading, want %q", got.Health, healthUnknown)
 	}
 	tile := copiesLine(t, fx, browser)
-	if strings.Contains(tile, "copies running") || !strings.Contains(tile, "2 of 2 copies have unknown status; 0 are known to be running") {
+	if !strings.Contains(tile, "<p>— <small>no data right now</small></p>") {
 		t.Fatalf("overview tile with no hub reading, want every copy unknown and no running count:\n%s", tile)
 	}
 
 	// One copy read, one not: the known one is counted, the other unknown.
 	hubSays(fx, rec, nil, hubCopy(rec, "b1", "running", true, "v2", 2, 2))
-	if tile := copiesLine(t, fx, browser); strings.Contains(tile, "copies running") || !strings.Contains(tile, "1 of 2 copies have unknown status; 1 are known to be running") {
+	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "<p>1 <small>of 2, 1 not reporting</small></p>") {
 		t.Fatalf("overview tile with one copy unread:\n%s", tile)
 	}
 
@@ -242,7 +242,7 @@ func TestReplicaVisibilityStartingIsNotFailed(t *testing.T) {
 	if got.Health != "Running" {
 		t.Fatalf("health %q, want Running while one copy is", got.Health)
 	}
-	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "1 of 2 copies have unknown status; 1 are known to be running") {
+	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "<p>1 <small>of 2, 1 not reporting</small></p>") {
 		t.Fatalf("overview tile with one copy starting:\n%s", tile)
 	}
 
@@ -256,7 +256,7 @@ func TestReplicaVisibilityStartingIsNotFailed(t *testing.T) {
 	if got.Health != healthUnknown {
 		t.Fatalf("health %q with one copy failed and one starting, want %q", got.Health, healthUnknown)
 	}
-	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "1 of 2 copies have unknown status; 0 are known to be running") {
+	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "<p>0 <small>of 2, 1 not reporting</small></p>") {
 		t.Fatalf("overview tile with one copy failed and one starting:\n%s", tile)
 	}
 }
@@ -283,7 +283,7 @@ func TestReplicaVisibilityShowsMissingSlots(t *testing.T) {
 	if c := got.Copies[2]; c.Box != "" || c.State != "missing" || c.Healthy {
 		t.Fatalf("third copy %+v, want missing with no box", c)
 	}
-	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "2 of 3 copies running") {
+	if tile := copiesLine(t, fx, browser); !strings.Contains(tile, "<p>2 <small>of 3</small></p>") {
 		t.Fatalf("overview tile, want 2 of 3 copies running:\n%s", tile)
 	}
 }

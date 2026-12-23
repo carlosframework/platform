@@ -50,7 +50,7 @@ func (tb *twoBoxes) text(t *testing.T, path string) string {
 	return html.UnescapeString(tb.page(t, path))
 }
 
-func TestRegionLabelsOnRunningInstanceAndFlow(t *testing.T) {
+func TestRegionLabelsOnRunningAndInstance(t *testing.T) {
 	tb := newTwoBoxes(t)
 	tb.setUp(t, true)
 	publishRegionEdges(t, tb)
@@ -63,9 +63,6 @@ func TestRegionLabelsOnRunningInstanceAndFlow(t *testing.T) {
 	}
 	if inst := tb.text(t, "/apps/shop/instances/"+remoteHost); !strings.Contains(inst, "<dt>Region</dt><dd>London (UK)") {
 		t.Fatalf("instance page lacks the Region fact:\n%s", inst)
-	}
-	if ov := tb.text(t, "/apps/shop"); !strings.Contains(ov, remoteHost) || !strings.Contains(ov, "London (UK)") {
-		t.Fatalf("overview addresses lack the label:\n%s", ov)
 	}
 }
 
@@ -99,7 +96,7 @@ func TestRegionLabelsBeforeTheMapIsRead(t *testing.T) {
 	}
 }
 
-func TestRegionLabelsOnAccountOverviewSettingsDeployments(t *testing.T) {
+func TestRegionLabelsOnAccountAndSettings(t *testing.T) {
 	tb := newTwoBoxes(t)
 	tb.setUp(t, true)
 	now := time.Now()
@@ -111,15 +108,9 @@ func TestRegionLabelsOnAccountOverviewSettingsDeployments(t *testing.T) {
 	home := tb.text(t, "/")
 	// The row's region fact carries its hidden "Region" label, the stored
 	// region and the instances elsewhere.
-	for _, want := range []string{`<span class="visually-hidden">Region</span> Dublin (IE)`, "also in London (UK): 1 instance", "London (UK)"} {
+	for _, want := range []string{`<span class="visually-hidden">Region </span>Dublin (IE)`, "also in London (UK): 1 instance", "London (UK)"} {
 		if !strings.Contains(home, want) {
 			t.Fatalf("account app list lacks %q:\n%s", want, home)
-		}
-	}
-	ov := tb.text(t, "/apps/shop")
-	for _, want := range []string{"<h2>Region</h2>", "Dublin (IE)", "also in London (UK): 1 instance"} {
-		if !strings.Contains(ov, want) {
-			t.Fatalf("overview lacks %q:\n%s", want, ov)
 		}
 	}
 	if st := tb.text(t, "/apps/shop/settings"); !strings.Contains(st, "This app's region is Dublin (IE).") ||
@@ -129,19 +120,6 @@ func TestRegionLabelsOnAccountOverviewSettingsDeployments(t *testing.T) {
 	if st := tb.text(t, "/apps/blog/settings"); !strings.Contains(st, "This app's region is London (UK).") ||
 		!strings.Contains(st, "From your timezone when the app was created.") {
 		t.Fatalf("blog's Settings lacks its region and source:\n%s", st)
-	}
-	if dep := tb.text(t, "/apps/shop/releases"); !strings.Contains(dep, "1 in Dublin (IE), 1 in London (UK)") {
-		t.Fatalf("Deployments lacks the regions with the count:\n%s", dep)
-	}
-}
-
-// TestDeploymentsNameTheOneRegion (labels 9): one region still says where.
-func TestDeploymentsNameTheOneRegion(t *testing.T) {
-	tb := newTwoBoxes(t)
-	tb.setUp(t, false)
-	publishRegionEdges(t, tb)
-	if dep := tb.text(t, "/apps/shop/releases"); !strings.Contains(dep, "1 in London (UK)") {
-		t.Fatalf("Deployments with one region:\n%s", dep)
 	}
 }
 
@@ -165,16 +143,13 @@ func TestLegacyFleetPlacementOnPages(t *testing.T) {
 	if home := tb.text(t, "/"); !strings.Contains(home, "fleet private") {
 		t.Fatalf("account app list:\n%s", home)
 	}
-	if ov := tb.text(t, "/apps/legacy"); !strings.Contains(ov, "fleet private") {
-		t.Fatalf("overview:\n%s", ov)
-	}
 	if st := tb.text(t, "/apps/legacy/settings"); !strings.Contains(st, "This app runs on your fleet private.") {
 		t.Fatalf("Settings:\n%s", st)
 	}
 }
 
 // TestStoredRegionUnknownOnPages (spec §3.4): a stored region that cannot be
-// read is a dash in the account list and the overview tile, and Settings
+// read is left out of the account list, and Settings
 // says it could not read where the app runs; never the home, never a stale
 // guess. A registry that cannot be read fails these pages in Assemble before
 // any label, exactly as at the base (Declined plan findings, #2); /list's
@@ -188,12 +163,8 @@ func TestStoredRegionUnknownOnPages(t *testing.T) {
 	}
 	home := tb.text(t, "/")
 	if !strings.Contains(home, `data-app-name="shop"`) || strings.Contains(home, "Dublin (IE)") || strings.Contains(home, "also in") ||
-		strings.Contains(home, `<span class="visually-hidden">Region</span>`) {
+		strings.Contains(home, `<span class="visually-hidden">Region </span>`) {
 		t.Fatalf("account list with the stored region unread:\n%s", home)
-	}
-	ov := tb.text(t, "/apps/shop")
-	if !strings.Contains(ov, "<h2>Region</h2>\n    <p class=\"tile-value\">—</p>") {
-		t.Fatalf("overview tile with the stored region unread:\n%s", ov)
 	}
 	st := tb.text(t, "/apps/shop/settings")
 	if !strings.Contains(st, "Could not read where this app runs.") || strings.Contains(st, "This app's region is") {

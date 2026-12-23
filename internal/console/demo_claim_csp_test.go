@@ -152,3 +152,36 @@ func TestDemoClaimCommandMarkup(t *testing.T) {
 		t.Error("clipboard must follow fragment clearing and use textContent")
 	}
 }
+
+// TestDemoClaimPageThemed: the brand's CSS is part of the inline style, so a
+// themed console's pages carry their own hash and may load the brand's face
+// and mark, and nothing wider.
+func TestDemoClaimPageThemed(t *testing.T) {
+	for _, terms := range []string{"", "https://example.com/terms"} {
+		t.Run("terms "+terms, func(t *testing.T) { testDemoClaimPageThemed(t, terms) })
+	}
+}
+
+func testDemoClaimPageThemed(t *testing.T, terms string) {
+	s, _, token := claimTestServer(t)
+	s.consoleTheme, s.cfg.DemoTermsURL = "carloku", terms
+	b := newClaimBrowser(t, s, token)
+	w := b.request("GET", "/demo/claim", nil)
+	refused := httptest.NewRecorder()
+	s.demoClaimBrowserError(refused, 403, demoClaimWrongSite)
+	for name, w := range map[string]*httptest.ResponseRecorder{"claim": w, "refused": refused} {
+		body, csp := w.Body.String(), w.Header().Get("Content-Security-Policy")
+		if strings.Contains(body, "https://example.com/terms") != (terms != "") {
+			t.Errorf("%s: the footer does not follow the setting", name)
+		}
+		if !strings.Contains(body, "Schibsted Grotesk") || !strings.Contains(body, "carloku/mark") {
+			t.Errorf("%s: no brand on the page", name)
+		}
+		_, rest, _ := strings.Cut(body, "<style>")
+		css, _, _ := strings.Cut(rest, "</style>")
+		sum := sha256.Sum256([]byte(css))
+		if want := "style-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'; font-src 'self'; img-src 'self'; form-action"; !strings.Contains(csp, want) {
+			t.Errorf("%s: CSP %q does not carry %q", name, csp, want)
+		}
+	}
+}

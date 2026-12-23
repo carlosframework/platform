@@ -16,8 +16,9 @@
      no tallies says so, and never that nothing was caught: that would be a
      claim about requests nobody counted. */}}
 {{if .Err}}<p class="banner error">{{.Err}}</p>
-{{else if not .Sum.Checked}}<p class="an-empty">No protection counts yet for this app. Counting starts once the servers that run it take the release that adds it, and only while protection is on.</p>
+{{else if not .Sum.Checked}}<p class="unit soft">No protection counts yet for this app. Counting starts once the servers that run it take the release that adds it, and only while protection is on.</p>
 {{else}}
+<div class="unit">
 <p class="an-insights"><strong>{{if and .Sum.Watch (not .Sum.Block)}}{{if eq .Sum.Watch 1}}In the last {{.Days}} days, 1 request to this app looked like an attack. Protection recorded it and let it through while we check it never stops a real visitor.{{else}}In the last {{.Days}} days, {{count .Sum.Watch}} requests to this app looked like attacks. Protection is recording them and letting them through while we check it never stops a real visitor.{{end}}
 {{- else if and .Sum.Block (not .Sum.Watch)}}{{if eq .Sum.Block 1}}In the last {{.Days}} days, protection blocked 1 request to this app.{{else}}In the last {{.Days}} days, protection blocked {{count .Sum.Block}} requests to this app.{{end}}
 {{- else if .Caught}}{{if eq .Sum.Block 1}}In the last {{.Days}} days, protection blocked 1 request to this app and recorded {{count .Sum.Watch}} more.{{else}}In the last {{.Days}} days, protection blocked {{count .Sum.Block}} requests to this app and recorded {{count .Sum.Watch}} more.{{end}}
@@ -48,12 +49,13 @@
 <p><a href="{{.LogsURL}}">See these requests in Logs</a>{{if eq .Range "30d"}} <span class="small">Logs keep these requests for 7 days, so older ones are counted here but no longer listed.</span>{{end}}</p>
 {{template "analyticsscript"}}
 {{end}}
+</div>
 {{end}}
 {{/* The record-only switch (probe-burst spec §5a), for owners, whatever
      the counts say: it is the way out when protection stops something
      real. One button, naming what it will do. */}}
 {{if and $.IsOwner .RecordOnlyKnown}}
-<section aria-labelledby="pt-record-only">
+<section class="unit" aria-labelledby="pt-record-only">
   <h3 id="pt-record-only">Record only</h3>
   <p>When this is on, protection records what it would have blocked on this app and blocks nothing. Use it if protection is stopping something real while you fix it.</p>
   <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/protection/setting">
@@ -63,7 +65,7 @@
     <button type="submit">Let protection block again</button>
     {{- else}}
     <input type="hidden" name="mode" value="record">
-    <button type="submit">Record only for this app</button>
+    <button type="submit" class="btn-secondary">Record only for this app</button>
     {{- end}}
   </form>
 </section>

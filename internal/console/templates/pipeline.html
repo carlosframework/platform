@@ -20,11 +20,11 @@ this at all — the vocabulary only shows up once you add a second.</p>
 <div class="tiles">
   <form method="post" action="{{.Base}}/apps/{{.AppName}}/pipeline" class="inline">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <button type="submit" name="action" value="template-edge-production" class="btn-sm">Edge → Production</button>
+    <button type="submit" name="action" value="template-edge-production" class="btn-sm btn-secondary">Edge → Production</button>
   </form>
   <form method="post" action="{{.Base}}/apps/{{.AppName}}/pipeline" class="inline">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <button type="submit" name="action" value="template-full-ladder" class="btn-sm">Full ladder</button>
+    <button type="submit" name="action" value="template-full-ladder" class="btn-sm btn-secondary">Full ladder</button>
   </form>
 </div>
 <p class="small">Pick a starting point, then save it or edit it further below — or build your own
@@ -39,7 +39,7 @@ from scratch with the row below. Nothing is written until you press Save.</p>
   <button type="submit" name="action" value="save" class="visually-hidden" tabindex="-1" aria-hidden="true"></button>
   <div class="tablewrap">
   <table>
-    <tr><th>Channel</th><th>Bake</th><th>Passkey</th><th>Promote approvals</th><th>Change approvals</th><th></th></tr>
+    <tr><th>Channel</th><th>Bake</th><th>Passkey</th><th>Promote approvals</th><th>Change approvals</th><th class="act"></th></tr>
     {{range $i, $row := .PipelineRows}}
     <tr>
       <td><input type="text" name="ch.{{$i}}.name" value="{{$row.Name}}" placeholder="channel-name"
@@ -52,13 +52,13 @@ from scratch with the row below. Nothing is written until you press Save.</p>
         aria-label="Channel {{$i}} promote approvals"></td>
       <td><input type="number" min="0" name="ch.{{$i}}.change_approvals" value="{{$row.ChangeApprovals}}"
         aria-label="Channel {{$i}} change approvals"></td>
-      <td><button type="submit" name="action" value="remove-{{$i}}" class="btn-sm btn-danger">Remove</button></td>
+      <td class="act"><button type="submit" name="action" value="remove-{{$i}}" class="btn-sm btn-danger">Remove</button></td>
     </tr>
     {{end}}
   </table>
   </div>
-  <button type="submit" name="action" value="add" class="btn-sm">Add channel</button>
-  <button type="submit" name="action" value="save" class="btn">Save</button>
+  <div class="acts settings-row"><button type="submit" name="action" value="add" class="btn-sm btn-secondary">Add channel</button>
+  <button type="submit" name="action" value="save" class="btn-sm">Save</button></div>
 </form>
 {{end}}
 <p class="small">Promoting into a channel with rules follows the order above; <code>-hotfix</code>

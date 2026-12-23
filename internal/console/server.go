@@ -178,22 +178,7 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
-	"bytesOrDash": func(v *int64) string {
-		if v == nil {
-			return "—"
-		}
-		b := float64(*v)
-		switch {
-		case b >= 1<<30:
-			return fmt.Sprintf("%.1f GB", b/(1<<30))
-		case b >= 1<<20:
-			return fmt.Sprintf("%.1f MB", b/(1<<20))
-		case b >= 1<<10:
-			return fmt.Sprintf("%.1f KB", b/(1<<10))
-		default:
-			return fmt.Sprintf("%d B", *v)
-		}
-	},
+	"bytesOrDash": bytesOrDash,
 	// loadOrDash renders a 1-minute load average: an absolute number of
 	// runnable tasks, not a fraction, so pct (which multiplies by 100 and
 	// stamps a %) would be a lie about the same *float64. nil is the same
@@ -1784,8 +1769,6 @@ type Server struct {
 	// opNow is the operator pages' clock seam (Server.now, opboxes.go):
 	// nil means time.Now. Tests set it; nothing in production does.
 	opNow func() time.Time
-	// appTraffic is the Apps list's page views by app (apptraffic.go).
-	appTraffic appTrafficCache
 
 	// recordView is the record view the run and seed sweeps read through
 	// (recordview.go), set by SetRecordView when CARLOS_CHANGE_INDEX=read
@@ -2384,9 +2367,15 @@ func normalizeHost(host string) string {
 
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
-	Create           createView
-	Journey          deployJourney
-	ReleasesListed   bool
+	Create         createView
+	Journey        deployJourney
+	ReleasesListed bool
+	// LiveMark is the lamp beside the live version on the Releases tab.
+	LiveMark liveMark
+	// Adopted is the channels whose version visitors are known to get.
+	Adopted map[string]bool
+	// CanConfirm is whether this console could carry out a pending change.
+	CanConfirm       bool
 	HasClaimedSource bool
 	RegionPicker     *regionPickerView // new-app page: nil = no picker
 	// NewAppAnalytics is the new-app page's analytics checkbox: nil = no
@@ -2432,7 +2421,6 @@ type page struct {
 	InstanceChannels       []string
 	InstanceUnknownChannel bool
 	InstanceListURL        string
-	DeploymentTargets      []deploymentTarget
 
 	// Op frames an operator page in the operator shell (opshell.go); nil
 	// on every customer page.
@@ -2479,7 +2467,9 @@ type page struct {
 	// its form POSTs; StepUpLink when the link re-confirms a session
 	// rather than signing in.
 	LinkToken, LinkNonce string
-	StepUpLink           bool
+	// LinkButton replaces the button of an email link that is not a sign-in.
+	LinkButton string
+	StepUpLink bool
 	// ConfirmNote is the team page's note on actions that ask you to
 	// confirm it's you (team.confirm_note).
 	ConfirmNote string
@@ -2522,12 +2512,24 @@ type page struct {
 	// (AppFilter), split into the viewer's starred apps (whatever their
 	// state), then of the rest the deployed permanent apps (attention
 	// first), the temporary apps and the permanent apps never deployed.
-	// Apps stays every live app; AppSummary counts all of them, whatever
-	// the filter.
+	// Apps stays every live app; AppsHead and Needs speak for all of them,
+	// whatever the filter.
 	StarredApps, DeployedApps, TemporaryApps, UndeployedApps []appRow
-	AppSummary                                               []appSummaryItem
 	AppFilter                                                string
-	AppListCopy                                              appListCopy
+	AppsHead                                                 pageHead
+	// Needs is the "needs you" panel: the account's apps on its list, one
+	// app's own troubles on its page (appstatewords.go).
+	Needs []needItem
+	// The overview's parts (fillOverview): the path to live and the channels
+	// beside it, what runs live (or, HasLive false, anywhere) and four facts.
+	Steps, BesideSteps []releaseStep
+	LiveCopies         []liveCopy
+	HasLive            bool
+	Facts              []fact
+	// Head replaces an app page's heading, its name, with what is true of
+	// it now. Zero on the tabs that keep the name.
+	Head        pageHead
+	AppListCopy appListCopy
 	// AccountSubdomain is the account's subdomain on the settings page
 	// ("" for none), read-only (account subdomains spec §4.8);
 	// AccountSubdomainKnown is false when that could not be told, and the
@@ -2548,9 +2550,8 @@ type page struct {
 	// CanaryVersions is the create-canary form's choices: page 1's
 	// versions, whichever page of Versions is shown.
 	CanaryVersions []string
-	// ReleaseSummary is the Releases tab's lede strip: what is live and
-	// what is next, folded from Detail.Channels once the tab has them.
-	ReleaseSummary ReleaseSummary
+	// NowRows is the Releases tab's "Running now" (releasesnow.go).
+	NowRows []nowRow
 	// PromoteChannels is the per-row promote select's option list: the
 	// ladder rungs (edge, beta, stable) so a fresh app with zero channels
 	// still has somewhere to promote its first release, unioned with any
@@ -2731,10 +2732,6 @@ type page struct {
 	// App Overview: the dashboard's vital statistics (overview.go), derived
 	// from reads the page does anyway.
 	Overview OverviewStats
-
-	// App Overview: the same reads drawn as the pipeline they describe
-	// (flow.go). Zero-valued (Show false) renders nothing at all.
-	Flow FlowView
 
 	// App Instances: the one table — routes joined with their readings.
 	InstanceRows  []InstanceRow
@@ -2928,15 +2925,9 @@ type appLogsCopy struct {
 // IsOwner is the template's one permission question.
 func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
-// appRow is one line of the "your apps" table: the app, where it's running,
-// whether anything the REGISTRY tracks needs attention, and what its owned
-// routes report serving.
-// The verdict here is registry-scope by design — process liveness only
-// exists in the per-app metrics sweep, which is too heavy to run across a
-// whole account's list. So the healthy word is "Deployed", never "All
-// good": the list claims exactly what it knows, and the app's Overview
-// (which has the sweep) gives the full verdict. Publishing per-app liveness
-// into the aggregate feed so this list can say more is a filed follow-up.
+// appRow is one app on the account's list. summarize gives it what its
+// routes say; listStates.judge then what its copies report, so the healthy
+// word is still "Deployed": the list does not claim more than it looked at.
 type appRow struct {
 	App          string
 	URL          string // apex host, "" when no routes
@@ -2955,8 +2946,15 @@ type appRow struct {
 	// temporary app's expiry, zero for a permanent app.
 	Starred   bool
 	ExpiresAt time.Time
-	// Traffic is the app's page views on the last seven full days (apptraffic.go).
-	Traffic *appTraffic
+	// Version is what the app's live copies report, or last reported.
+	Version string
+	// Approval is set when a proposed change waits for a yes, and Needs is
+	// what about the app needs the viewer (applist.go).
+	Approval bool
+	// Unseen is an app with something nobody could vouch for: a copy, the
+	// version it serves, or a domain.
+	Unseen bool
+	Needs  []needItem
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
@@ -3003,7 +3001,6 @@ func (s *Server) writeTemplate(w http.ResponseWriter, status int, name string, d
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return err
 	}
-	doorReferrer(w.Header(), buf.Bytes())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	// The headers have gone, so a failed write can only be logged and
@@ -4119,7 +4116,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// live is the apps appIsLive calls live, over every app.
-	live, trafficDue := map[string]bool{}, map[string]bool(nil)
+	live := map[string]bool{}
 	if len(apps) > 0 {
 		views, err := s.assembleAppsNamed(r.Context(), acct.Sqid, acct.Name, apps)
 		if err != nil {
@@ -4133,7 +4130,9 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("console: app list %s: linked apps: %v", acct.Sqid, err)
 		}
-		for _, v := range views {
+		read := s.readListStates(r.Context(), acct, views)
+		for i := range views {
+			v := views[i]
 			row := summarize(v, acct.Sqid)
 			// Assemble listed the registry: its rows give the legacy fleet.
 			row.Region = s.regionFactsFor(r.Context(), acct, v.App, v.routeFleet, true)
@@ -4141,14 +4140,17 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			if home, ok := homes[v.App]; ok {
 				row.ServedFrom = linkCopy(copyLD31, "home", home)
 			}
-			p.Apps = append(p.Apps, row)
-			// Over every app, before the q filter narrows the lists.
+			// Over every app, before the q filter narrows the lists, and
+			// before today's trouble: a first deploy stays done.
 			if appIsLive(row, v, acct.Sqid) {
 				live[v.App] = true
 			}
+			read.judge(&row, &v, acct.Sqid, p.Nav+"/apps/"+url.PathEscape(v.App), addr, s.now())
+			p.Apps = append(p.Apps, row)
 		}
+		p.Needs, p.AppsHead = appsHead(p.Apps, read.complete)
 		// The viewer's stars, the expiries and the q filter (applist.go).
-		if trafficDue, err = s.fillAppLists(r.Context(), &p, acct, addr, r.URL.Query().Get("q")); err != nil {
+		if err = s.fillAppLists(r.Context(), &p, acct, addr, r.URL.Query().Get("q")); err != nil {
 			log.Printf("console: app list %s: %v", acct.Sqid, err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 			return
@@ -4162,8 +4164,6 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		p.TrashN = len(trashed)
 	}
 	s.fillGettingStarted(r.Context(), &p, acct, addr, role, live)
-	// Last, after the page's own queries: the worker shares the database.
-	s.queueTraffic(acct, trafficDue)
 	s.render(w, http.StatusOK, "apps", p)
 }
 
@@ -4309,6 +4309,9 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	}
 	p.ActiveTab = tab
 	p.Title = appDocTitle(p.appLinkLabel(tab), app, acct.Name)
+	if tab == "settings" {
+		p.Head.Title = p.Say("settings")
+	}
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
 	p.StoredRegion = s.regionFactsFor(r.Context(), acct, app, views[0].routeFleet, true)
@@ -4417,46 +4420,58 @@ func (s *Server) applyPipelineView(view *AppView, acct *Account) {
 // with (the half-migrated state AccountMismatch describes) yields no
 // metrics rather than someone else's.
 func (s *Server) appResourceMetrics(ctx context.Context, view *AppView, acct *Account) []InstanceMetrics {
-	hosts := make([]string, 0, len(view.Routes))
-	hib := make(map[string]bool, len(view.Routes))
-	unitByHost := make(map[string]string, len(view.Routes))
-	sinceByHost := map[string]time.Time{}
-	tenantByHost := map[string]metrics.Owner{}
-	for _, rt := range view.Routes {
-		if rt.Account != acct.Sqid {
-			continue
-		}
-		// An instance on another box reads only samples its box tagged
-		// with this record's account and app: its host name alone is not
-		// this tenant's, since the name changes hands and another box may
-		// serve it for someone else (remoteinstances.go,
-		// docs/superpowers/notes/remote-instance-metrics.md).
-		if rt.remote {
-			tenantByHost[rt.Host] = rt.tenant
-		}
-		// History starts when this owner came to have the host: samples
-		// from a previous tenant of the same hostname are not theirs. A
-		// remote row, and a local row that is provisioned or has a record,
-		// is bounded (RouteView.bounded); only a hand route with no record
-		// is not.
-		if rt.bounded {
-			sinceByHost[rt.Host] = rt.since
-		}
-		hosts = append(hosts, rt.Host)
-		hib[rt.Host] = rt.Hibernate
-		if rt.Unit != "" {
-			unitByHost[rt.Host] = rt.Unit
-		}
-	}
-	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost, tenantByHost)
+	am, err := s.ownMetrics(ctx, []AppView{*view}, acct)
 	if err != nil {
 		log.Printf("console: app metrics %s: %v", view.App, err)
 		return nil
 	}
+	return am
+}
+
+// ownMetrics is appResourceMetrics' read for several of the account's apps
+// at once: one pass over the shared sweep, with the same allowlist.
+func (s *Server) ownMetrics(ctx context.Context, views []AppView, acct *Account) ([]InstanceMetrics, error) {
+	var hosts []string
+	hib := map[string]bool{}
+	unitByHost := map[string]string{}
+	sinceByHost := map[string]time.Time{}
+	tenantByHost := map[string]metrics.Owner{}
+	for _, view := range views {
+		for _, rt := range view.Routes {
+			if rt.Account != acct.Sqid {
+				continue
+			}
+			// An instance on another box reads only samples its box tagged
+			// with this record's account and app: its host name alone is not
+			// this tenant's, since the name changes hands and another box may
+			// serve it for someone else (remoteinstances.go,
+			// docs/superpowers/notes/remote-instance-metrics.md).
+			if rt.remote {
+				tenantByHost[rt.Host] = rt.tenant
+			}
+			// History starts when this owner came to have the host: samples
+			// from a previous tenant of the same hostname are not theirs. A
+			// remote row, and a local row that is provisioned or has a record,
+			// is bounded (RouteView.bounded); only a hand route with no record
+			// is not.
+			if rt.bounded {
+				sinceByHost[rt.Host] = rt.since
+			}
+			hosts = append(hosts, rt.Host)
+			hib[rt.Host] = rt.Hibernate
+			if rt.Unit != "" {
+				unitByHost[rt.Host] = rt.Unit
+			}
+		}
+	}
+	am, err := s.ownerAppMetricsFrom(ctx, hosts, unitByHost, sinceByHost, tenantByHost)
+	if err != nil {
+		return nil, err
+	}
 	for i := range am {
 		am[i].Hibernate = hib[am[i].Host]
 	}
-	return am
+	return am, nil
 }
 
 // handleApp is the Overview dashboard: the vital statistics, from reads the
@@ -4519,22 +4534,15 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	// The copy counts read the records this page view already holds
 	// (pageRecords' held read) and the hub's live table: no bucket cadence.
 	recordsOK := false
+	var copies map[string]replicas.Snapshot
 	if recs, err := s.pageRecords(r.Context(), acct.Sqid, app); err != nil {
 		log.Printf("console: overview copies %s/%s: %v", acct.Sqid, app, err)
 	} else {
-		recordsOK = true
-		p.Overview.countCopies(s.replicaViewsLogged(r.Context(), recs))
+		recordsOK = !p.Detail.partial
+		copies = s.replicaViewsLogged(r.Context(), recs)
+		p.Overview.countCopies(copies)
 	}
-	// The diagram is drawn from the SAME tenant-filtered rows the Running tab
-	// renders, so the two can never disagree about which addresses exist or
-	// how they are doing — see flow.go's package comment for why it is not
-	// built from Detail.Routes.
 	p.InstanceRows = assembleInstanceRows(p.Detail, acct, metrics)
-	var latest, latestAt string
-	if len(versions) > 0 {
-		latest, latestAt = versions[0].Version, versions[0].BuiltAt
-	}
-	p.Flow = assembleFlow(p.Detail, p.InstanceRows, latest, latestAt, p.Nav+"/apps/"+p.AppName+"/instances")
 	end := perf.Span(r, "db")
 	events, err := s.store.EventsContext(r.Context(), acct.ID, app, overviewActivityCap)
 	end()
@@ -4567,39 +4575,65 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	wait.Stop()
 	end()
 	p.TrafficLive = trafficCardLive(p.Traffic, p.TrafficSlow, p.AppName, p.Nav, time.Now())
-	p.Journey = s.deploymentGuide(r, &p, recordsOK)
+	tallies := tallyCopies(p.Detail, acct.Sqid, readings(metrics, copies))
+	p.Journey = s.deploymentGuide(r, &p, recordsOK, tallies)
+	s.fillOverview(&p, acct.Sqid, tallies, copies)
 	s.render(w, http.StatusOK, "app_overview", p)
+}
+
+// fillOverview words what handleApp read: the heading and what to do next,
+// what needs somebody, the steps to live, what runs there and the numbers.
+func (s *Server) fillOverview(p *page, acct string, tallies map[string]*copyTally, copies map[string]replicas.Snapshot) {
+	v, now := p.Detail, s.now()
+	base := p.Nav + "/apps/" + url.PathEscape(p.AppName)
+	live := v.liveChannel()
+	p.Needs = pageNeeds(base, live, p.Address, appProblems(v, acct, tallies, waitingOn(p.Pending, p.Address)), now)
+	p.Steps, p.BesideSteps = releaseSteps(v, tallies, now)
+	p.LiveCopies, p.HasLive = liveCopies(p.InstanceRows, live, copies)
+	p.Facts = overviewFacts(p.Overview, tallies, base)
+
+	title, line, state := appHead(p.AppName, tallies[live], v.channel(live), now)
+	p.Head = pageHead{Title: title, Line: line}
+	if p.Journey.Stage == "ready" {
+		p.Head.Title, p.Head.Line = say("new", "app", p.AppName), stateCopy["new.line"]
+		return
+	}
+	next, _ := v.nextLive(p.Versions)
+	switch {
+	case state == "bad":
+		p.Head.Actions = []headAction{{Label: stateCopy["logs"], Href: base + "/logs"}, {Label: stateCopy["availability"], Href: base + "/availability", Main: true}}
+		return
+	case state == "rolling":
+		p.Head.Actions = []headAction{{Label: stateCopy["watch"], Href: base + "/releases", Main: true}}
+	case next != "" && p.canMakeLive():
+		p.Head.Actions = []headAction{{Label: say("make.live", "v", next), Version: next, Channel: live, Main: true}}
+	}
+	if host := summarize(*v, acct).URL; host != "" && state != "none" {
+		p.Head.Actions = append([]headAction{{Label: say("open", "app", p.AppName), Href: "https://" + host, Out: true}}, p.Head.Actions...)
+	}
 }
 
 // overviewActivityCap bounds the Overview's recent-activity strip; the
 // Activity tab has the room this strip never will.
 const overviewActivityCap = 5
 
-// handleAppReleases is the deploy surface, one page: What's next (the
-// candidate), Live now (one row per channel, with the page's only Roll
-// back), Versions (paged by ?page=), then folds for the channels and the
-// ladder, canaries and tags.
+// handleAppReleases is the deploy surface, one page: a heading that says
+// whether something waits to go live, Running now (a row a step), Versions
+// (paged by ?page=), then folds for the steps, test versions and tags.
 //
-// Its data, in one place for perf plan 2's cache. From appPage's p.Detail:
-// Channels (Live now targets, What's next, the Channels fold, promote
-// options), Routes (Live now's running versions and instance counts),
-// Pipeline and OneChannelPipeline (Live now's columns and rows, the folds,
-// the pending card's quorum), Canaries (the Canaries fold) and Production
-// (the ladder). Read here, per request: PendingChangesForContext (the
-// pending card),
-// versionsPage (Versions, and from the same listing page 1's names for the
-// canary form, whatever ?page= is), release.ListTags (tag pills and the
-// Tags fold), release.GetRetention (the retention line) and attachHint (the
-// canary form's copy). Live now reads only p.Detail, so a failed version
-// listing costs the Versions part and nothing else; Versions reads only
-// versionsPage and ListTags. Every page costs one release listing and at
-// most versionsCap manifest reads; the canary choices add none.
+// Its data: appPage's p.Detail (channels, routes, pipeline, test versions,
+// the safety delay); the copies' readings (readCopies, bounded, caches);
+// PendingChangesForContext; versionsPage (Versions, and from the same
+// listing page 1's names for the test-version form, whatever ?page= is);
+// release.ListTags; release.GetRetention; and attachHint. A failed version
+// listing costs the Versions part and nothing else. Every page costs one
+// release listing and at most versionsCap manifest reads.
 func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	p, acct, ok := s.appPage(w, r, "releases")
 	if !ok {
 		return
 	}
-	p.DeploymentTargets = liveNowTargets(p.Detail, assembleDeploymentTargets(p.Detail, acct.Sqid))
+	copies := s.readCopies(r.Context(), acct, []AppView{*p.Detail}, copyReadTimeout)
 	end := perf.Span(r, "db")
 	pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, p.AppName, time.Now())
 	end()
@@ -4608,7 +4642,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	} else if len(pcs) > 0 {
 		p.Pending = s.pendingChangeViews(r.Context(), pcs, p.Detail.Pipeline, p.Detail.Channels)
 	}
-	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
+	p.CanConfirm = s.cfg.Key != nil && s.cfg.Releases != nil
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
 	p.PromoteLink = s.promoteLinkFor(r.Context(), r, &p, acct)
 	p.VersionsPageNum = versionsPageParam(r)
@@ -4666,6 +4700,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	// per app page, not carried by appPage), but the same fill the Instances
 	// tab's empty state shows: attachHint below.
 	p.AttachCmd, p.AttachEnable = s.attachHint(r.Context(), acct.Sqid, p.AppName, "canary/<name>")
+	s.fillReleases(&p, acct, copies())
 	s.render(w, http.StatusOK, "app_releases", p)
 }
 
@@ -6641,7 +6676,9 @@ func summarize(v AppView, acct string) appRow {
 	deployment := observedDeployment(v.Routes, acct)
 	// The apex is picked among the hosts as they are (a custom domain keeps
 	// its precedence) and then shown as the platform shows it (canonical.go).
-	row := appRow{App: v.App, URL: shownRouteHost(mine, apexHost(mine)), Deployment: deployment}
+	// A worker's host only names it: nothing answers there.
+	addressed := slices.DeleteFunc(slices.Clone(mine), func(rt RouteView) bool { return isWorker(rt.Kind) })
+	row := appRow{App: v.App, URL: shownRouteHost(mine, apexHost(addressed)), Deployment: deployment}
 	attention, unknown := false, false
 	for _, rt := range mine {
 		if !rt.Platform && rt.Status == "failed" {
@@ -6673,4 +6710,22 @@ func summarize(v AppView, acct string) appRow {
 		row.Verdict, row.VerdictLabel = "ok", "Deployed"
 	}
 	return row
+}
+
+// bytesOrDash is the template func: see its entry in templates.
+func bytesOrDash(v *int64) string {
+	if v == nil {
+		return "—"
+	}
+	b := float64(*v)
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1f GB", b/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1f MB", b/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KB", b/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", *v)
+	}
 }

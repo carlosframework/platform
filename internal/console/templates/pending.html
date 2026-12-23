@@ -6,21 +6,21 @@
 <section class="banner pending-promote" id="pending-{{.ID}}">
   <h2>Waiting for approval</h2>
   <div class="handover">
-    <div><p class="small">Live now</p><p>{{if .LiveVersion}}<code>{{.LiveVersion}}</code>{{else}}—{{end}}</p></div>
+    <div><p class="small">{{$.NowOn .Channel}}</p><p>{{if .LiveVersion}}<code>{{.LiveVersion}}</code>{{else}}—{{end}}</p></div>
     {{icon "arrow-right"}}
     <div><p class="small">Proposed</p><p><code>{{.Version}}</code>{{if not $.Detail.OneChannelPipeline}} <span class="chip chip-env">{{.Channel}}</span>{{end}}</p></div>
   </div>
   {{if .Hotfix}}<p class="small">{{.Summary}}</p>{{end}}
   <p class="small">Proposed by {{.Proposer}} <time datetime="{{(.CreatedAt.UTC).Format "2006-01-02T15:04:05Z"}}" title="{{fmtTime .CreatedAt}}">{{$.AgoWords .CreatedAt}}</time>. {{.Confirmed}} of {{.Needed}} confirmed. Expires in {{$.InWords .ExpiresAt}}.</p>
   <div class="actions">
-    <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/confirm" class="inline">
+    {{if $.CanConfirm}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/confirm" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <button type="submit" class="btn-sm" aria-label="Confirm making {{.Version}} live">Confirm</button>
-    </form>
-    <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/reject" class="inline">
+    </form>{{end}}
+    {{if $.CanReject .}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/reject" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <button type="submit" class="btn-sm btn-secondary" aria-label="Reject making {{.Version}} live">Reject</button>
-    </form>
+    </form>{{end}}
   </div>
 </section>
 {{end}}{{end}}
@@ -31,16 +31,16 @@
 withdraw it. A change nobody acts on expires on its own after 7 days.</p>
 <ul class="feed">
   {{range .Pending}}{{if not .Promote}}
-  <li>
+  <li id="pending-{{.ID}}">
     <p><span class="chip chip-env">{{.Kind}}</span> {{.Summary}} <span class="small">— {{.Confirmed}}/{{.Needed}} confirmed</span></p>
-    <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/confirm" class="inline">
+    {{if $.CanConfirm}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/confirm" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <button type="submit" class="btn-sm">Confirm</button>
-    </form>
-    <form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/reject" class="inline">
+    </form>{{end}}
+    {{if $.CanReject .}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/pending/{{.ID}}/reject" class="inline">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <button type="submit" class="btn-sm btn-danger">Reject</button>
-    </form>
+    </form>{{end}}
   </li>
   {{end}}{{end}}
 </ul>

@@ -197,30 +197,41 @@ func TestPartitionApps(t *testing.T) {
 	}
 }
 
-func TestSummarizeApps(t *testing.T) {
-	c := approvedAppListCopy
-	text := func(items []appSummaryItem) string {
-		var n []string
-		for _, i := range items {
-			n = append(n, i.Verdict+"="+i.Text)
+func TestAppsHeadSpeaksForEveryApp(t *testing.T) {
+	ok := appRow{App: "a", Verdict: "ok"}
+	draft := appRow{App: "b", Verdict: "notdeployed"}
+	bad := appRow{App: "c", Verdict: "attention", Needs: []needItem{{Lead: "c", Tone: "bad"}}}
+	wait := appRow{App: "d", Verdict: "ok", Approval: true, Needs: []needItem{{Lead: "d", Tone: "wait"}}}
+	blind := appRow{App: "e", Verdict: "unknown"}
+	for _, c := range []struct {
+		name        string
+		rows        []appRow
+		complete    bool
+		title, line string
+		needs       string
+	}{
+		{"fine", []appRow{ok, ok, draft}, true, "Everything looks good", "2 deployed, 1 not deployed yet", ""},
+		{"not everything was read", []appRow{ok, ok}, false, "Apps", "2 deployed", ""},
+		{"one cannot be told", []appRow{ok, blind}, true, "Apps", "1 deployed, 1 not reporting", ""},
+		{"somebody else must confirm", []appRow{ok, {App: "d", Verdict: "ok", Approval: true}}, true, "Apps", "1 deployed", ""},
+		{"only drafts", []appRow{draft}, true, "Apps", "1 not deployed yet", ""},
+		{"one", []appRow{ok, wait}, true, "1 of 2 apps needs you", "1 deployed", "d"},
+		{"the broken ones first", []appRow{wait, bad, ok}, true, "2 of 3 apps need you", "1 deployed", "c,d"},
+		{"the only app", []appRow{bad}, true, "c needs you", "", "c"},
+	} {
+		needs, h := appsHead(c.rows, c.complete)
+		var leads []string
+		for _, n := range needs {
+			leads = append(leads, n.Lead)
 		}
-		return strings.Join(n, "|")
-	}
-	rows := []appRow{{Verdict: "ok"}, {Verdict: "notdeployed"}, {Verdict: "attention"}, {Verdict: "ok"}}
-	if got := text(summarizeApps(rows, c)); got != "attention=1 needs attention|ok=2 deployed|notdeployed=1 not deployed" {
-		t.Fatalf("summary = %q", got)
-	}
-	rows = []appRow{{Verdict: "attention"}, {Verdict: "attention"}, {Verdict: "unknown"}}
-	if got := text(summarizeApps(rows, c)); got != "attention=2 need attention|unknown=1 not reporting" {
-		t.Fatalf("summary = %q", got)
-	}
-	if got := summarizeApps(nil, c); len(got) != 0 {
-		t.Fatalf("empty account summary = %v", got)
+		if h.Title != c.title || h.Line != c.line || strings.Join(leads, ",") != c.needs {
+			t.Errorf("%s: %q / %q / %q", c.name, h.Title, h.Line, leads)
+		}
 	}
 }
 
 // The account home fills the three lists from the viewer's stars and the
-// rows' expiries, filters by q, keeps Apps whole and counts all of it.
+// rows' expiries, filters by q and keeps Apps whole.
 func TestAccountHomePartitionsByViewer(t *testing.T) {
 	fx := newConsoleFixture(t)
 	exp := time.Now().Add(48 * time.Hour).Truncate(time.Second)
@@ -250,7 +261,7 @@ func TestAccountHomePartitionsByViewer(t *testing.T) {
 		for _, a := range []appRow{{App: "kass", Verdict: "ok"}, {App: "titogo", Verdict: "attention"}, {App: "tmp-a", Verdict: "ok"}, {App: "tmp-b", Verdict: "notdeployed"}} {
 			p.Apps = append(p.Apps, a)
 		}
-		if _, err := fx.srv.fillAppLists(context.Background(), &p, acct, addr, q); err != nil {
+		if err := fx.srv.fillAppLists(context.Background(), &p, acct, addr, q); err != nil {
 			t.Fatal(err)
 		}
 		return p
@@ -264,18 +275,7 @@ func TestAccountHomePartitionsByViewer(t *testing.T) {
 		}
 		return strings.Join(n, ",")
 	}
-	summary := func(p page) string {
-		var n []string
-		for _, i := range p.AppSummary {
-			n = append(n, i.Text)
-		}
-		return strings.Join(n, "|")
-	}
-	const allCounts = "1 needs attention|2 deployed|1 not deployed"
 	got := lists("paul@keymail.dev", "")
-	if summary(got) != allCounts {
-		t.Fatalf("counts = %q", summary(got))
-	}
 	if names(got.StarredApps) != "kass,tmp-a" || names(got.DeployedApps) != "titogo" || names(got.TemporaryApps) != "tmp-b" || len(got.UndeployedApps) != 0 {
 		t.Fatalf("paul's lists = %q %q %q %q", names(got.StarredApps), names(got.DeployedApps), names(got.TemporaryApps), names(got.UndeployedApps))
 	}
@@ -285,14 +285,14 @@ func TestAccountHomePartitionsByViewer(t *testing.T) {
 	if !got.StarredApps[1].ExpiresAt.Equal(exp) || !got.StarredApps[0].ExpiresAt.IsZero() {
 		t.Fatalf("expiries = %v %v", got.StarredApps[1].ExpiresAt, got.StarredApps[0].ExpiresAt)
 	}
-	// The filter narrows the lists, never the counts.
+	// The filter narrows the lists, never Apps.
 	got = lists("paul@keymail.dev", " TMP ")
-	if got.AppFilter != "tmp" || len(got.Apps) != 4 || names(got.StarredApps) != "tmp-a" || len(got.DeployedApps) != 0 || names(got.TemporaryApps) != "tmp-b" || summary(got) != allCounts {
-		t.Fatalf("filtered = %q %d %q %q %q %q", got.AppFilter, len(got.Apps), names(got.StarredApps), names(got.DeployedApps), names(got.TemporaryApps), summary(got))
+	if got.AppFilter != "tmp" || len(got.Apps) != 4 || names(got.StarredApps) != "tmp-a" || len(got.DeployedApps) != 0 || names(got.TemporaryApps) != "tmp-b" {
+		t.Fatalf("filtered = %q %d %q %q %q", got.AppFilter, len(got.Apps), names(got.StarredApps), names(got.DeployedApps), names(got.TemporaryApps))
 	}
 	got = lists("paul@keymail.dev", "nothing-matches")
-	if len(got.StarredApps)+len(got.DeployedApps)+len(got.TemporaryApps)+len(got.UndeployedApps) != 0 || summary(got) != allCounts {
-		t.Fatalf("no-match = %q %q", names(got.DeployedApps), summary(got))
+	if len(got.StarredApps)+len(got.DeployedApps)+len(got.TemporaryApps)+len(got.UndeployedApps) != 0 {
+		t.Fatalf("no-match = %q", names(got.DeployedApps))
 	}
 	got = lists("kim@keymail.dev", "")
 	if len(got.StarredApps) != 0 || names(got.DeployedApps) != "titogo,kass" || names(got.TemporaryApps) != "tmp-a,tmp-b" || starred(got.DeployedApps)+starred(got.TemporaryApps) != "" {

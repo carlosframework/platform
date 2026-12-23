@@ -74,7 +74,7 @@ func TestRemoteRowsNeverCarrySamples(t *testing.T) {
 	if row := instanceRow(t, tb.page(t, "/apps/shop/instances"), remoteHost); strings.Contains(row, "Running") || strings.Contains(row, "<polyline") {
 		t.Fatalf("a sample made the remote row Running or drew its graph: %s", row)
 	}
-	if ov := tb.page(t, "/apps/shop"); !strings.Contains(ov, "12%") {
+	if ov := tb.page(t, "/apps/shop"); !strings.Contains(overviewFact(t, ov, stateCopy["fact.memory"]), "<small>1 copy</small>") {
 		t.Fatalf("overview lost the local row's reading:\n%s", ov)
 	}
 	// Two records, and only the local one is Running from its sample.

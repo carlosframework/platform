@@ -237,12 +237,53 @@ func seedOperatorShotRows(t *testing.T, fx *consoleFixture, w operatorWorld) {
 	fpGuard(t, fx.rel, "box-1", "notes.example.com", w.notes.Sqid, "notes", 120, 3, 0)
 }
 
+// shotFront serves the console at target for the screenshot browser, signed
+// in with cookies. The dark one marks every HTML page data-theme="dark".
+func shotFront(t *testing.T, target *url.URL, cookies []*http.Cookie, dark bool) *httptest.Server {
+	t.Helper()
+	proxy := opShotsProxy(target, cookies)
+	if dark {
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+				return nil
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				return err
+			}
+			body = bytes.Replace(body, []byte(`<html lang="en"`), []byte(`<html lang="en" data-theme="dark"`), 1)
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			resp.ContentLength = int64(len(body))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			return nil
+		}
+	}
+	srv := httptest.NewServer(proxy)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// shotTheme puts $CONSOLE_SHOTS_THEME on a screenshot console, with the
+// name a branded deployment gives it. Unset is the neutral look.
+func shotTheme(t *testing.T, s *Server) {
+	t.Helper()
+	theme, err := parseConsoleTheme(os.Getenv("CONSOLE_SHOTS_THEME"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.consoleTheme = theme; theme == themeCarloku {
+		s.consoleNameCfg = "Carloku"
+	}
+}
+
 // TestOperatorScreenshots is a review aid, not acceptance: it renders every
 // operator page on the seeded world at 1280, 1024 (the rail beside a
 // narrow main column), 390 and 320 px wide, light and dark, with headless
 // Chromium, into $CONSOLE_OPS_SHOTS_DIR as <page>-<width>-<scheme>.png.
 // $CONSOLE_OPS_SHOTS_PAGES, a comma-separated list of shot names, narrows
-// it to those pages. It is skipped unless that directory is set and
+// it to those pages, and $CONSOLE_SHOTS_THEME sets the brand (shotTheme).
+// It is skipped unless that directory is set and
 // chromium is on the PATH.
 //
 // Two servers on 127.0.0.1 stand in front of the console: each adds Paul's
@@ -259,6 +300,7 @@ func TestOperatorScreenshots(t *testing.T) {
 		t.Skip("no chromium on the PATH")
 	}
 	fx := newConsoleFixture(t)
+	shotTheme(t, fx.srv)
 	enableBilling(t, fx.srv)
 	w := seedOperatorWorld(t, fx)
 	seedOperatorShotExtras(t, fx)
@@ -283,33 +325,10 @@ func TestOperatorScreenshots(t *testing.T) {
 	if len(cookies) == 0 {
 		t.Fatal("the signed-in browser holds no cookie")
 	}
-	front := func(dark bool) *httptest.Server {
-		proxy := opShotsProxy(target, cookies)
-		if dark {
-			proxy.ModifyResponse = func(resp *http.Response) error {
-				if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
-					return nil
-				}
-				body, err := io.ReadAll(resp.Body)
-				resp.Body.Close()
-				if err != nil {
-					return err
-				}
-				body = bytes.Replace(body, []byte(`<html lang="en"`), []byte(`<html lang="en" data-theme="dark"`), 1)
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
-				resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-				return nil
-			}
-		}
-		srv := httptest.NewServer(proxy)
-		t.Cleanup(srv.Close)
-		return srv
-	}
 	schemes := []struct {
 		name string
 		srv  *httptest.Server
-	}{{"light", front(false)}, {"dark", front(true)}}
+	}{{"light", shotFront(t, target, cookies, false)}, {"dark", shotFront(t, target, cookies, true)}}
 
 	only := map[string]bool{}
 	for _, name := range strings.Split(os.Getenv("CONSOLE_OPS_SHOTS_PAGES"), ",") {

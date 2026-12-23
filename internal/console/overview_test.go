@@ -400,10 +400,10 @@ func TestExpectsReadings(t *testing.T) {
 	}
 }
 
-// The Overview page is the tiles, and only the tiles: the ladder moved to the
+// The Overview page is panels, and only panels: the ladder moved to the
 // Releases tab, and a copy left behind here would be two places to read the
 // same state from.
-func TestOverviewPageRendersTiles(t *testing.T) {
+func TestOverviewPageRendersPanels(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 
@@ -411,35 +411,21 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("overview page = %d:\n%s", status, body)
 	}
-	if !strings.Contains(body, `class="tile"`) {
-		t.Fatalf("no tiles on the Overview:\n%s", body)
+	for _, want := range []string{`class="slots"`, "<h2>" + stateCopy["fact.copies"] + "</h2>", "<h2>" + stateCopy["fact.domains"] + "</h2>"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("the Overview lacks %q:\n%s", want, body)
+		}
 	}
-	// The fixture's stable holds v1 — the number the headline exists to show.
-	if !strings.Contains(body, "<code>v1</code>") {
-		t.Fatalf("the headline does not show what stable serves:\n%s", body)
-	}
-	// A channel pointer's promotion time does not say when each route adopted
-	// it, so the observed deployment summary must not present that timestamp
-	// as adoption provenance.
-	if strings.Contains(body, "published") {
-		t.Fatalf("the observed deployment invents provenance from a channel pointer:\n%s", body)
-	}
-	// The fixture's two domains need attention, which outranks everything
-	// else in healthVerdict — the headline verdict this page exists to show.
-	if !strings.Contains(body, "Needs attention") {
-		t.Fatalf("the headline verdict is missing:\n%s", body)
-	}
-	if !strings.Contains(body, "<h2>Running</h2>") {
-		t.Fatalf("no Running tile on the Overview:\n%s", body)
+	// The fixture's copies have never been sampled: nobody can say how the
+	// app is, so the heading must not say it is running.
+	head := section(t, body, `<div class="say-text">`, "</div>")
+	if !strings.Contains(head, "We can&#39;t tell how kass is doing") {
+		t.Fatalf("the heading claims more than anybody knows:\n%s", head)
 	}
 	// "Machines" implied one computer per row when several rows routinely
-	// share a box, and its count was byte-for-byte the Web addresses count
-	// beside it. Both the word and the duplicate are meant to stay gone.
+	// share a box. The word is meant to stay gone.
 	if strings.Contains(body, "Machines") || strings.Contains(body, "machines") {
 		t.Fatalf("the Overview still talks about machines:\n%s", body)
-	}
-	if strings.Contains(body, "stable pointer unreadable") {
-		t.Fatalf("stale tile copy still rendered:\n%s", body)
 	}
 	if strings.Contains(body, "Supply-chain bake") {
 		t.Fatalf("the Overview still says Supply-chain bake:\n%s", body)
@@ -449,63 +435,34 @@ func TestOverviewPageRendersTiles(t *testing.T) {
 	}
 }
 
-// flowSection returns just the diagram's markup. The console inlines its
-// whole stylesheet into every page, so `.flow-stage.is-carried` and friends
-// are present in the CSS on a page that draws no diagram at all — an
-// unscoped Contains would assert on the rules instead of the drawing.
-func flowSection(t *testing.T, page string) string {
-	t.Helper()
-	i := strings.Index(page, `<section class="flow"`)
-	if i < 0 {
-		t.Fatalf("no flow diagram on the page:\n%s", page)
-	}
-	j := strings.Index(page[i:], "</section>")
-	if j < 0 {
-		t.Fatalf("the flow section is never closed:\n%s", page[i:])
-	}
-	return page[i : i+j]
-}
-
-// The flow diagram is the Overview's answer to "what is going on" — the
-// release path drawn as a path, with each address hanging off the channel
-// that feeds it. These assertions cover what a reader has to be able to see;
-// flow_test.go covers what the drawing is allowed to claim.
-func TestOverviewDrawsTheFlow(t *testing.T) {
+// The Releases panel is the release path, first step to last, each with the
+// version it runs and how its copies are; Running live lists the copies.
+// appstate_test.go covers what each may claim.
+func TestOverviewDrawsThePath(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
 	_, _, page := get(t, c, fx.u("/apps/kass"))
-
-	// Scoped to the section, deliberately: the page carries its stylesheet
-	// inline, so every class name this test looks for also appears in the
-	// CSS above it, and a whole-body assertion would pass on the rules
-	// rather than on the drawing.
-	body := flowSection(t, page)
-	// The whole path, including the steps this app has not reached: a path
-	// drawn only as far as the app has travelled reads as a path with no
-	// further to go.
-	for _, label := range []string{"you shipped", "edge", "beta", "live"} {
-		if !strings.Contains(body, `<p class="flow-label">`+label+"</p>") {
-			t.Fatalf("the flow is missing its %q box:\n%s", label, body)
+	panel := section(t, page, `id="overview-releases"`, "</section>")
+	// The whole path, including the steps this app has not reached.
+	at := -1
+	for _, step := range []string{`data-step="edge"><b>Edge</b>`, `data-step="beta"><b>Beta</b>`, `data-step="stable"><b>Live</b>`} {
+		i := strings.Index(panel, step)
+		if i <= at {
+			t.Fatalf("the path does not show %s in its place:\n%s", step, panel)
 		}
+		at = i
 	}
-	// The addresses hang off the diagram, each with the same health word the
-	// Running tab would give it — and as real links, since the point of an
-	// address is that you can go to it.
-	if !strings.Contains(body, `<a href="https://kass.carlosapp.dev">kass.carlosapp.dev</a>`) {
-		t.Fatalf("the flow does not show the app's address as a link:\n%s", body)
+	if live := panel[at:]; !strings.Contains(live, `title="v1">v1</span>`) {
+		t.Fatalf("Live does not show what it serves:\n%s", live)
 	}
-	// The fixture's silent host carries no Backing/Unit/Provisioned — a
-	// manually-added-shaped route the sweep was never told how to sample —
-	// so its silence is honest ignorance ("No readings"/idle), not an
-	// outage ("Not responding"/bad); TestFlowTonesAddressHealth in
-	// flow_test.go pins the "Not responding" -> bad mapping directly.
-	if !strings.Contains(body, `class="flow-addr flow-tone-idle"`) {
-		t.Fatalf("the fixture's silent, unstamped host should be toned idle (honest ignorance):\n%s", body)
+	// The copies are real links with an honest state: the fixture's silent
+	// hosts were never sampled, which is not an outage.
+	copies := section(t, page, `id="overview-copies"`, "</section>")
+	if !strings.Contains(copies, `<a href="https://kass.carlosapp.dev">kass.carlosapp.dev</a>`) {
+		t.Fatalf("Running live does not show the app's address as a link:\n%s", copies)
 	}
-	// The fixture ships v2 but only has v1 live, so nothing has travelled the
-	// whole path: no step may claim it has.
-	if strings.Contains(body, "is-carried") {
-		t.Fatalf("v2 is not live, so no step carried it:\n%s", body)
+	if strings.Contains(copies, "lamp-bad") || !strings.Contains(copies, `lamp-unknown">No readings`) {
+		t.Fatalf("the fixture's silent, unstamped host should read as unknown:\n%s", copies)
 	}
 }
 
@@ -614,8 +571,8 @@ func TestStaticPlusSilentInstanceIsUnknownOnBothPages(t *testing.T) {
 	if row.Verdict != "unknown" || overview.Verdict != "unknown" {
 		t.Fatalf("list=%q overview=%q, want unknown on both pages", row.Verdict, overview.Verdict)
 	}
-	if got := overview.Deployment.ReportingText(); got != "0 of 1 instances report a version." {
-		t.Fatalf("reporting text = %q", got)
+	if d := overview.Deployment; d.ReportedCount != 0 || d.ReportableCount != 1 {
+		t.Fatalf("%d of %d instances report a version, want 0 of 1", d.ReportedCount, d.ReportableCount)
 	}
 }
 
@@ -735,7 +692,7 @@ func TestAppPageShowsPartialMismatchNotFullAlarm(t *testing.T) {
 	}
 }
 
-// TestAppOverviewDatabaseTileRenders: the tile shows the sized database from
+// TestAppOverviewDatabaseTileRenders: the fact shows the sized database from
 // a fresh box's status, and says so plainly when nothing has been sized.
 func TestAppOverviewDatabaseTileRenders(t *testing.T) {
 	fx := newConsoleFixture(t)
@@ -744,8 +701,8 @@ func TestAppOverviewDatabaseTileRenders(t *testing.T) {
 	c := signInPaul(t, fx)
 
 	_, _, body := get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "<h2>Database</h2>") || !strings.Contains(body, "no size reported yet") {
-		t.Fatalf("unsized app: want the Database tile saying no size yet in:\n%s", body)
+	if !strings.Contains(body, "<h2>Database</h2>") || !strings.Contains(body, stateCopy["fact.none"]) {
+		t.Fatalf("unsized app: want the Database fact saying it has no data in:\n%s", body)
 	}
 
 	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
@@ -757,7 +714,7 @@ func TestAppOverviewDatabaseTileRenders(t *testing.T) {
 	// (pageBoxReports); a new report shows once that read ages out.
 	fx.srv.boxReports.expire()
 	_, _, body = get(t, c, fx.u("/apps/kass"))
-	if !strings.Contains(body, "3.0 MB") || !strings.Contains(body, "on disk, including copies that are asleep") {
-		t.Fatalf("sized app: want 3.0 MB on the Database tile in:\n%s", body)
+	if !strings.Contains(body, "3.0 MB <small>"+stateCopy["fact.db.disk"]+"</small>") {
+		t.Fatalf("sized app: want 3.0 MB on the Database fact in:\n%s", body)
 	}
 }
