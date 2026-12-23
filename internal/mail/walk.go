@@ -1357,7 +1357,7 @@ var ErrPerInstance = errors.New("mail: the app sender is in per-instance mode")
 func claimUnserializedSetPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
 
-	sn, err := SetSenderPaused(ctx, s, p, acct, app, SenderAppID, paused, kind, now)
+	sn, err := setSenderPausedAdmitted(ctx, s, p, acct, app, SenderAppID, paused, kind, now, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2317,6 +2317,13 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 
 func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
+	defer lockMailApp(acct, app)()
+	return setPausedAdmitted(ctx, s, p, acct, app, paused, kind, now)
+}
+
+// setPausedAdmitted is SetPaused for a caller holding the app lock.
+func setPausedAdmitted(ctx context.Context, s release.Store, p Provisioner,
+	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedSetPaused(ctx, s, p, acct, app, paused, kind, now)
 	}
@@ -2348,7 +2355,20 @@ var ErrNotEligible = errors.New("mail: sender no longer eligible for this change
 // sender as read inside the mutation (nil: always). Automatic pauses and
 // resumes use it so that their decision rests on current state, not on a
 // listing taken earlier.
+//
+// Every pause and resume holds the app lock from that read through the key
+// changes to the write. The write's CAS cannot undo a key change made
+// before it: without the lock, an automatic resume that lost to a manual
+// pause would leave the record paused and the key active.
 func SetSenderPausedIf(ctx context.Context, s release.Store, p Provisioner,
+	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (*Sender, error) {
+	defer lockMailApp(acct, app)()
+	return setSenderPausedAdmitted(ctx, s, p, acct, app, sender, paused, kind, now, eligible)
+}
+
+// setSenderPausedAdmitted is SetSenderPausedIf for a caller holding the app
+// lock.
+func setSenderPausedAdmitted(ctx context.Context, s release.Store, p Provisioner,
 	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (*Sender, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedSetSenderPaused(ctx, s, p, acct, app, sender, paused, kind, now, eligible)

@@ -43,7 +43,7 @@ type Declared struct {
 }
 
 // GrantBlock is the authorisation half. Source records WHY the grant exists
-// ("tier:free", "tier:pro", "operator") so a cap can be recomputed when a
+// ("tier:free", "plan", "operator") so a cap can be recomputed when a
 // tier changes without silently discarding an operator's deliberate
 // override (spec §10).
 type GrantBlock struct {
@@ -179,7 +179,8 @@ func (r *Record) EffectivePause() *mailwire.Pause {
 // never carried filled in.
 func (r *Record) legacySender() *Sender {
 	return &Sender{Schema: Schema, ID: SenderAppID, Scope: ScopeApp, Source: SourceDomain,
-		Declared: r.Declared, Grant: r.Grant, Provisioned: r.Provisioned, Standalone: r.Standalone}
+		Declared: r.Declared, Grant: r.Grant, Provisioned: r.Provisioned, Standalone: r.Standalone,
+		Environments: r.Environments}
 }
 
 // Key is the app sender's object. It moved from email.json to
@@ -318,6 +319,16 @@ func claimUnserializedPutSender(ctx context.Context, s release.Store, acct, app 
 // legacy record describes, because the status reply reads this on every call
 // and an unmigrated app must not read as an app with no senders at all.
 func ListSenders(ctx context.Context, s release.Store, acct, app string) ([]*Sender, error) {
+	out, err := ReadableSenders(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReadableSenders is ListSenders for work done one sender at a time: when
+// the app sender cannot be read it returns the others beside the error.
+func ReadableSenders(ctx context.Context, s release.Store, acct, app string) ([]*Sender, error) {
 	keys, err := s.List(ctx, SendersPrefix(acct, app))
 	if err != nil {
 		return nil, err
@@ -355,16 +366,16 @@ func ListSenders(ctx context.Context, s release.Store, acct, app string) ([]*Sen
 		}
 		rest = append(rest, &sn)
 	}
+	sort.Slice(rest, func(i, j int) bool { return rest[i].ID < rest[j].ID })
 	if appSender == nil {
 		if appSenderErr != nil {
-			return nil, fmt.Errorf("mail: %s: %w", appKey, appSenderErr)
+			return rest, fmt.Errorf("mail: %s: %w", appKey, appSenderErr)
 		}
 		appSender, _, err = GetSender(ctx, s, acct, app, SenderAppID)
 		if err != nil {
-			return nil, err
+			return rest, err
 		}
 	}
-	sort.Slice(rest, func(i, j int) bool { return rest[i].ID < rest[j].ID })
 	out := make([]*Sender, 0, len(rest)+1)
 	if appSender != nil {
 		out = append(out, appSender)

@@ -228,19 +228,6 @@ func (s *Server) mailPauseTarget(w http.ResponseWriter, r *http.Request) (*Accou
 	return acct, app, true
 }
 
-// mailBillingTier is the account's billing tier, as TierCap wants it.
-//
-// THERE IS NO BILLING-TIER FIELD ON Account YET (issue #226). The design
-// spec is explicit that this ships before that work lands: "an account with
-// no tier defaults to free, so this ships whether or not [#226] lands"
-// (design doc §10). Every account therefore reads as "free" until #226
-// wires a real value through here — acct is already the right shape to
-// extend this with when it does, so no caller has to change.
-func mailBillingTier(acct *Account) string {
-	_ = acct
-	return "free"
-}
-
 // mailEffectivePrefix mirrors storeEffectivePrefix: the prefix a record's
 // variables are delivered under, falling back to the default only when no
 // declaration has named one.
@@ -1328,7 +1315,7 @@ func (s *Server) mailFromConflictMessage(ctx context.Context, acct *Account, app
 // handleAPIEmailEnable answers `carlos email enable`: provision the
 // declared app's credential against its verified domains and deliver it.
 //
-// F2 (controller ruling): the tier's cap is applied via mail.ApplyGrant
+// F2 (controller ruling): the plan's cap (senderCapFor) is applied via mail.ApplyGrant
 // BEFORE mail.Enable runs, never after. enforceMailLimits (mailcounts.go)
 // reads rec.Grant.DailyCap on every SES event this app generates — if
 // Enable delivered a credential before a grant existed, the FIRST message
@@ -1357,7 +1344,12 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), mailEnableTimeout)
 	defer cancel()
 
-	tier := mailBillingTier(acct)
+	senderCap, capSource, err := s.senderCapFor(ctx, acct)
+	if err != nil {
+		log.Printf("console: api email enable %s/%s: plan limits: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not authorise sending for this app — try again")
+		return
+	}
 	domains, err := s.mailAppDomains(ctx, acct, app)
 	if err != nil {
 		log.Printf("console: api email enable %s/%s: listing domains: %v", acct.Sqid, app, err)
@@ -1369,7 +1361,7 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 		names = append(names, d.Domain)
 	}
 	sort.Strings(names)
-	if _, err := mail.ApplyGrant(ctx, s.claimMailStore(), acct.Sqid, app, names, TierCap(tier), "tier:"+tier, addr, time.Now()); err != nil {
+	if _, err := mail.ApplyGrant(ctx, s.claimMailStore(), acct.Sqid, app, names, senderCap, capSource, addr, time.Now()); err != nil {
 		if errors.Is(err, mail.ErrNotDeclared) {
 			jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
 			return
@@ -1377,6 +1369,10 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: api email enable %s/%s: apply grant: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not authorise sending for this app — try again")
 		return
+	}
+	// The plan may have changed since senderCap was read.
+	if _, err := s.settlePlanCap(ctx, acct, app, mail.SenderAppID); err != nil {
+		log.Printf("console: api email enable %s/%s: plan cap: %v", acct.Sqid, app, err)
 	}
 
 	rec, err := mail.Enable(ctx, s.claimMailStore(), s.cfg.MailProvisioner, sealer, s.cfg.MailDeployment, acct.Sqid, app, time.Now())

@@ -16,7 +16,12 @@ package mail
 // while holding a domain lock, so the two cannot deadlock. The locks are
 // never held across a call that takes them again.
 
-import "sync"
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
 
 var (
 	mailAppLocks    sync.Map // "<acct>/<app>" -> *sync.Mutex
@@ -38,8 +43,24 @@ func lockFrom(m *sync.Map, key string) func() {
 }
 
 // lockMailApp serializes every address transition, instance sender create
-// and removal, per-instance switch and teardown of one app.
+// and removal, per-instance switch, pause, resume, plan cap and teardown of
+// one app.
 func lockMailApp(acct, app string) func() { return lockFrom(&mailAppLocks, acct+"/"+app) }
+
+// lockMailAppContext is lockMailApp for work that can be left for later: it
+// gives up when ctx ends.
+func lockMailAppContext(ctx context.Context, acct, app string) (func(), error) {
+	v, _ := mailAppLocks.LoadOrStore(acct+"/"+app, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	for !mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("mail: %s/%s: waiting for the app's mail lock: %w", acct, app, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return mu.Unlock, nil
+}
 
 // lockMailDomain serializes a domain's address pin with any app joining it.
 func lockMailDomain(acct, domain string) func() { return lockFrom(&mailDomainLocks, acct+"/"+domain) }

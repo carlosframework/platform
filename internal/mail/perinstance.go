@@ -175,7 +175,7 @@ func SetAppPause(ctx context.Context, s release.Store, p Provisioner, acct, app 
 		rec, _, err := Get(ctx, s, acct, app)
 		return rec, err
 	}
-	return SetPaused(ctx, s, p, acct, app, paused, "", now)
+	return setPausedAdmitted(ctx, s, p, acct, app, paused, "", now)
 }
 
 // SetInstancesPauseIf writes (or, nil, clears) the app sender's hold over

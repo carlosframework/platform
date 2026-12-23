@@ -305,7 +305,7 @@ func TestPlanExemptHasNoBilling(t *testing.T) {
 var planExemptSites = []string{
 	// Limits (req 1). EffectiveLimits is a wrapper over
 	// EffectiveLimitsContext, which asks.
-	"EnsureDefaultPlans", "publishAccountLimits", "EffectiveLimitsContext",
+	"EnsureDefaultPlans", "publishAccountLimits", "limitsAndCeilings",
 	// Caps and lifecycle (req 2).
 	"checkMemberCap", "pdfPlanCheck", "mediaAllowance", "lapseEligible", "planBanner", "writePlanWarnings",
 	"transitionAccountPlan",
@@ -367,7 +367,7 @@ func buildsPlanCap(fd *ast.FuncDecl) bool {
 
 // planExemptFindings: every named site asks planExempt; every function that
 // refuses with a plan cap or writes a limits record asks planExempt or
-// reads EffectiveLimits (which asks it). It answers the findings and the
+// reads EffectiveLimits (which asks it, through limitsAndCeilings). It answers the findings and the
 // sites it found.
 func planExemptFindings(files map[string]*ast.File, sites []string) (findings, found []string) {
 	for _, f := range files {
@@ -413,12 +413,12 @@ func (s *Server) checkNewThing(acct *Account) error { return &planCapError{msg: 
 func (s *Server) publishSideways(ctx int) { plans.PutLimits(nil, nil, nil, "") }
 func (s *Server) checkCounted(acct *Account) error { s.EffectiveLimits(acct); return &planCapError{msg: "x"} }
 func (s *Server) checkCountedCtx(acct *Account) error { s.EffectiveLimitsContext(nil, acct); return &planCapError{msg: "x"} }
-func (s *Server) EffectiveLimitsContext(acct *Account) {}
+func (s *Server) limitsAndCeilings(acct *Account) {}
 `)
 	got, _ := planExemptFindings(planted, planExemptSites)
 	want := []string{
-		"EffectiveLimitsContext does not ask planExempt",
 		"checkNewThing applies a plan without asking planExempt or EffectiveLimits",
+		"limitsAndCeilings does not ask planExempt",
 		"publishSideways applies a plan without asking planExempt or EffectiveLimits",
 	}
 	if !slices.Equal(got, want) {

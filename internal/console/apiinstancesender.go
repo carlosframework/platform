@@ -233,7 +233,47 @@ func (s *Server) handleAPIInstanceSenderCreate(w http.ResponseWriter, r *http.Re
 		s.writeInstanceSenderError(w, app, host, err)
 		return
 	}
+	sn = s.startOnPlanCap(ctx, acct, app, sn)
 	s.answerInstanceSender(ctx, w, acct.Sqid, app, sn)
+}
+
+// planCapReplyReserve is the time startOnPlanCap leaves of the request's own
+// to answer the create that already succeeded.
+const planCapReplyReserve = instanceSenderTimeout / 3
+
+// startOnPlanCap puts a new instance sender on the plan's daily cap at once.
+// A failure leaves it on the default until the hourly pass
+// (convergeSenderCap), so it is logged and the create still stands; the
+// sender returned names the cap in force either way. With host claims on
+// the hourly pass does it all: a claim's release can outlast the time this
+// request has left.
+func (s *Server) startOnPlanCap(ctx context.Context, acct *Account, app string, sn *mail.Sender) *mail.Sender {
+	if _, claims := s.claimMailStore().(mail.ClaimMailStore); claims {
+		return sn
+	}
+	if by, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, by.Add(-planCapReplyReserve))
+		defer cancel()
+	}
+	wrote, err := 0, ctx.Err()
+	if err == nil {
+		wrote, err = s.settlePlanCap(ctx, acct, app, sn.ID)
+	}
+	if err != nil {
+		log.Printf("console: instance sender %s/%s: plan cap: %v", app, sn.Host, err)
+	}
+	// Read again: the hourly pass may have set the cap first.
+	if fresh, _, err := mail.GetSender(ctx, s.cfg.Releases, acct.Sqid, app, sn.ID); err == nil && fresh != nil {
+		return fresh
+	}
+	if wrote == 0 || sn.Grant == nil {
+		return sn
+	}
+	set, grant := *sn, *sn.Grant
+	grant.DailyCap, grant.Source = wrote, mail.GrantSourcePlan
+	set.Grant = &grant
+	return &set
 }
 
 func (s *Server) answerInstanceSender(ctx context.Context, w http.ResponseWriter, acct, app string, sn *mail.Sender) {

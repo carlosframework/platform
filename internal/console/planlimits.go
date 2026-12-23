@@ -139,13 +139,20 @@ func (s *Server) EffectiveLimits(acct *Account) (*plans.Limits, error) {
 // nil when plans are off or the account is exempt (planExempt). An account
 // with no row is on the default plan. Its read runs under ctx.
 func (s *Server) EffectiveLimitsContext(ctx context.Context, acct *Account) (*plans.Limits, error) {
+	l, _, err := s.limitsAndCeilings(ctx, acct)
+	return l, err
+}
+
+// limitsAndCeilings is EffectiveLimitsContext and planCeilings from one read
+// of the account's plan, so the two always belong to the same plan.
+func (s *Server) limitsAndCeilings(ctx context.Context, acct *Account) (*plans.Limits, plans.Limits, error) {
 	cat := s.cfg.PlanCatalog
 	if cat == nil || s.store.planExempt(acct.ID) {
-		return nil, nil
+		return nil, plans.Limits{}, nil
 	}
 	row, err := s.store.AccountPlanContext(ctx, acct.ID)
 	if err != nil {
-		return nil, err
+		return nil, plans.Limits{}, err
 	}
 	plan, packs := cat.DefaultPlan, map[string]int(nil)
 	var sponsored, kept *plans.Limits
@@ -154,10 +161,10 @@ func (s *Server) EffectiveLimitsContext(ctx context.Context, acct *Account) (*pl
 	}
 	l, err := cat.Effective(plan, packs, sponsored)
 	if err != nil {
-		return nil, err
+		return nil, plans.Limits{}, err
 	}
 	l = l.WithKept(kept)
-	return &l, nil
+	return &l, cat.CeilingsFor(plan), nil
 }
 
 // planCeilings is the ceilings of acct's plan (Catalog.CeilingsFor): the

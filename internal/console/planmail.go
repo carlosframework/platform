@@ -180,9 +180,15 @@ func (s *Server) recordMailHourSend(ctx context.Context, acct, app, evType strin
 // plan pauses from an earlier UTC hour (#1076), on every sender of the
 // account. A paused sender sends nothing, so no SES event would ever resume
 // it; the hourly grace pass does. An account whose day's sends are still at
-// the day's pause is paused again for the day straight after.
+// the day's pause is paused again for the day straight after. It also keeps
+// every sender's daily cap at the plan's (convergeSenderCap), on a plan
+// change and on each hourly pass.
 func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Time) error {
 	apps, err := s.store.AppsIn(acct.ID)
+	if err != nil {
+		return err
+	}
+	senderCap, source, err := s.senderCapFor(ctx, acct)
 	if err != nil {
 		return err
 	}
@@ -191,12 +197,21 @@ func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Tim
 		if err := s.resumePlanInstancesPause(ctx, acct, app, now); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", app, err))
 		}
-		senders, err := mail.ListSenders(ctx, s.cfg.Releases, acct.Sqid, app)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", app, err))
-			continue
+		// A sender that cannot be read costs the others nothing but the
+		// lifting of their pauses: their caps still follow the plan.
+		senders, listErr := mail.ReadableSenders(ctx, s.cfg.Releases, acct.Sqid, app)
+		if listErr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", app, listErr))
 		}
 		for _, sn := range senders {
+			if source == mail.GrantSourcePlan {
+				if err := s.convergeSenderCap(ctx, acct, app, sn, senderCap, now); err != nil {
+					errs = append(errs, fmt.Errorf("%s/%s: daily cap: %w", app, sn.ID, err))
+				}
+			}
+			if listErr != nil {
+				continue
+			}
 			if _, _, err := s.resumeStaleCapPause(ctx, acct.Sqid, app, sn.ID, sn, now); err != nil {
 				errs = append(errs, fmt.Errorf("%s/%s: %w", app, sn.ID, err))
 			}

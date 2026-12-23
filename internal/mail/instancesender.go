@@ -149,7 +149,9 @@ func claimUnserializedSetInstanceSenderCap(ctx context.Context, s release.Store,
 		if sn.Grant == nil {
 			sn.Grant = &GrantBlock{}
 		}
-		if sn.Grant.DailyCap == dailyCap {
+		// The same number from the plan is still a change: it becomes the
+		// operator's, which no plan change rewrites.
+		if sn.Grant.DailyCap == dailyCap && sn.Grant.Source == "operator" {
 			return false
 		}
 		sn.Grant.DailyCap = dailyCap
