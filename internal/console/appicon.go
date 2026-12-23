@@ -228,7 +228,8 @@ func (s *Server) changeIcon(ctx context.Context, by iconSender, detail string, w
 	})
 }
 
-// handleAppIconSet is the Settings row's form: an upload, or a removal.
+// handleAppIconSet is the Settings row's form: an upload, a removal, or a
+// look at the app's own site.
 func (s *Server) handleAppIconSet(w http.ResponseWriter, r *http.Request) {
 	var adm appAdmission
 	r = withAppAdmission(r, &adm)
@@ -256,7 +257,7 @@ func (s *Server) handleAppIconSet(w http.ResponseWriter, r *http.Request) {
 	by := iconSender{acct, adm, addr, "console"}
 	whole := r.Body
 	r.Body = http.MaxBytesReader(w, whole, iconFormMax)
-	// A plain form is the removal; only the upload is multipart.
+	// Only the upload is multipart.
 	if err := r.ParseMultipartForm(iconFormMax); err != nil && !errors.Is(err, http.ErrNotMultipart) {
 		if tooBig := new(http.MaxBytesError); errors.As(err, &tooBig) {
 			// Read the rest away, within reason: a browser still sending a
@@ -278,6 +279,20 @@ func (s *Server) handleAppIconSet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		back("ok", say("icon.removed"))
+		return
+	}
+	if r.PostFormValue("refresh") != "" {
+		looks, err := s.lookAgain(r.Context(), by)
+		if err != nil {
+			log.Printf("console: icon look %s/%s: %v", acct.Sqid, app, err)
+			back("err", say("icon.failed"))
+			return
+		}
+		if !looks {
+			back("", "") // the page no longer offers it
+			return
+		}
+		back("ok", say("icon.looking", "app", app))
 		return
 	}
 	data, err := iconUpload(r)
@@ -407,15 +422,23 @@ func appIconURL(sqid, app string, i AppIcon) string {
 	return "/a/" + url.PathEscape(sqid) + "/apps/" + url.PathEscape(app) + "/icon/" + i.Hash
 }
 
-// loadAppIcon fills an app page's icon. A page never fails for want of one:
-// it shows the mark.
+// loadAppIcon fills an app page's icon.
 func (s *Server) loadAppIcon(ctx context.Context, p *page, acct *Account) {
-	p.IconSVG = s.cfg.PDFEngine != ""
-	i, err := s.store.AppIconOf(ctx, acct.ID, p.AppName)
+	s.showAppIcon(p, acct, s.appIcon(ctx, acct, p.AppName))
+}
+
+// appIcon is the app's icon. A page never fails for want of one: it shows
+// the mark.
+func (s *Server) appIcon(ctx context.Context, acct *Account, app string) AppIcon {
+	i, err := s.store.AppIconOf(ctx, acct.ID, app)
 	if err != nil {
-		log.Printf("console: icon %s/%s: %v", acct.Sqid, p.AppName, err)
-		return
+		log.Printf("console: icon %s/%s: %v", acct.Sqid, app, err)
 	}
+	return i
+}
+
+func (s *Server) showAppIcon(p *page, acct *Account, i AppIcon) {
+	p.IconSVG, p.IconFinds = s.cfg.PDFEngine != "", s.findsIcons()
 	p.AppIcon, p.AppIconURL = i, appIconURL(acct.Sqid, p.AppName, i)
 }
 
@@ -424,8 +447,11 @@ func (s *Server) loadAppIcon(ctx context.Context, p *page, acct *Account) {
 func (p page) IconSetByHand() bool { return p.AppIcon.Source == iconSet }
 
 func (p page) IconState() string {
-	if !p.IconSetByHand() {
+	switch p.AppIcon.Source {
+	case "":
 		return say("icon.none")
+	case iconFound:
+		return say("icon.found", "when", agoWords(p.AppIcon.At, time.Now()))
 	}
 	return say("icon.set", "when", agoWords(p.AppIcon.At, time.Now()))
 }

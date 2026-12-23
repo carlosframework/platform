@@ -756,6 +756,7 @@ func (s *Store) migrateFeatures() error {
 		// The app list's personal stars (applist.go), for the same reason.
 		s.migrateAppStars,
 		s.migrateAppIcons,
+		s.migrateIconLooks,
 		// The Getting started checklist's personal marks (gettingstarted_store.go).
 		s.migrateGettingStarted,
 		// Plans 6b's seat count on the plan row (planmembers.go).

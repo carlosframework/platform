@@ -83,6 +83,7 @@ var jobPassFuncs = map[string][]string{
 	"SigninRevocationSweep":         {"sweepSigninRevocations"},
 	"SigninDrain":                   {"signinDrainRun", "signinDrainAccount", "publishSigninList", "publishSigninListOnce"},
 	"SigninRenew":                   {"signinRenewAttempt", "publishSigninList", "publishSigninListOnce"},
+	"IconFinder":                    {"findIcon"},
 	"SigninFinish":                  {"signinFinishSweep", "signinFinishRun", "signinFinish", "signinFinishSteps", "signinClearMarker"},
 	"StartInferencePublisher":       {"inferencePublisherPass", "publishInference", "inferenceResume", "inferenceResumeRow", "inferenceDrift", "inferenceDriftTick"},
 }

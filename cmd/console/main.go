@@ -1018,6 +1018,9 @@ func serve() {
 	// account's limits record. A no-op with CARLOS_PLAN_CATALOG unset.
 	startClaimWorker("StartPlanLimitsPass")
 	startClaimWorker("StartPlanGracePass")
+	// Looks for apps' icons on their own sites as pages report them awake
+	// (internal/console/appicon_find.go). Off on a host-claim console.
+	startClaimWorker("IconFinder")
 	// The billing sync (internal/console/billingpass.go, plans 6a): returns
 	// at once with CARLOS_BILLING off.
 	startClaimWorker("StartBillingSyncPass")

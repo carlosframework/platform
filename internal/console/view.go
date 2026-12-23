@@ -338,7 +338,9 @@ type RouteView struct {
 	// SignIn is a host with a sign-in gate (registry.Route.SignIn, or the
 	// host's record, which wins over a local row not yet converged): shown
 	// by its record host, never its name host (advertisesName).
-	SignIn      bool
+	SignIn bool
+	// Gated is a host behind a password or a sign-in gate, read as SignIn is.
+	Gated       bool
 	Hibernate   bool
 	Platform    bool
 	Restartable bool
@@ -406,6 +408,8 @@ type RouteView struct {
 	dbBytes  *int64
 	aliases  []string
 	boxAwake bool
+	// boxAt is when the box wrote that report.
+	boxAt time.Time
 	// unknown says the row's process state is not known (remoteRoute):
 	// its health reads "Can't tell right now".
 	unknown bool
@@ -740,7 +744,7 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 			Account:     rtAcct,
 			Environment: rt.Environment,
 			Caps:        capsFor,
-			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned, Replica: rt.Replica, SignIn: rt.SignIn != "",
+			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned, Replica: rt.Replica, SignIn: rt.SignIn != "", Gated: rt.Gated(),
 			Restartable: release.Adoptable(rt),
 			serving:     rt.ServingVersion,
 		}
@@ -843,6 +847,9 @@ func addRemoteRows(remote *remoteRows, acct, app string, localHosts map[string]b
 				// so the row is shown by its record host (advertisesName).
 				if rec.SignIn != nil {
 					routes[i].SignIn = true
+				}
+				if recordGated(rec) {
+					routes[i].Gated = true
 				}
 				routes[i].desired = desiredCopies(rec)
 				if remote.labels {

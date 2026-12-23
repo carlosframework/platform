@@ -102,8 +102,9 @@
   .field p { margin: 0 0 .35rem; }
   .field h3 + p, .radios span { color: var(--muted); }
   .field .settings-row { margin: .35rem 0; }
-  .icon-now { display: flex; align-items: center; gap: .75rem; min-height: 2.5rem; }
-  .icon-now p { flex: 1; margin: 0; }
+  .icon-now { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; min-height: 2.5rem; }
+  .icon-now p { flex: 1 1 auto; max-width: calc(100% - 3rem); margin: 0; }
+  .icon-acts { display: flex; gap: .75rem; }
   .icon-pick { position: relative; display: inline-flex; }
   .icon-pick input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 0; }
   .icon-pick label { margin: 0; line-height: normal; pointer-events: none; }

@@ -96,6 +96,7 @@ var claimWorkerProbes = map[string]claimProbe{
 	"worker SigninAttemptSweep":    claimLogWorkerProbe("SigninAttemptSweep", nil, "Sign-in attempt cleanup", claimSigninUnsupportedMsg),
 	"worker SigninRevocationSweep": claimLogWorkerProbe("SigninRevocationSweep", nil, "Old member removals cleanup", claimSigninUnsupportedMsg),
 	"worker SigninDrain":           claimLogWorkerProbe("SigninDrain", nil, "Member removals to boxes", claimSigninUnsupportedMsg),
+	"worker IconFinder":            claimLogWorkerProbe("IconFinder", nil, "App icons", "off on a host-claim console"),
 	"worker SigninRenew":           claimLogWorkerProbe("SigninRenew", nil, "Member list renewal", claimSigninUnsupportedMsg),
 	"worker SigninFinish":          claimLogWorkerProbe("SigninFinish", nil, "Sign-in gate switching", claimSigninUnsupportedMsg),
 	"worker StartMediaPass": claimLogWorkerProbe("StartMediaPass", func(t *testing.T, cx *claimCase) {

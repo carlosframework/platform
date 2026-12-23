@@ -15,11 +15,14 @@ const (
 	iconFound = "found"
 )
 
-// AppIcon is an app's stored icon, without its picture.
+// AppIcon is an app's stored icon, without its picture. An app without one
+// has only its Lifetime and the last look for it.
 type AppIcon struct {
-	Source string // iconSet or iconFound
-	Hash   string // names the picture in its URL
-	At     time.Time
+	Lifetime string // the app row's
+	Source   string // iconSet or iconFound
+	Hash     string // names the picture in its URL
+	At       time.Time
+	looked   iconLooked
 }
 
 // migrateAppIcons creates the icons table. It is keyed by the app row's
@@ -41,8 +44,12 @@ func (s *Store) migrateAppIcons() error {
 // source of the account's app with this lifetime. An app that is trashed,
 // gone or another account's now is errAppLifetimeNone.
 func (s *Store) SetAppIcon(ctx context.Context, accountID int64, lifetime, source string, png []byte, now time.Time) error {
+	return putAppIcon(ctx, s.db, accountID, lifetime, source, png, now)
+}
+
+func putAppIcon(ctx context.Context, db execer, accountID int64, lifetime, source string, png []byte, now time.Time) error {
 	sum := sha256.Sum256(png)
-	res, err := s.db.ExecContext(ctx, `INSERT INTO app_icons (lifetime, source, png, hash, at)
+	res, err := db.ExecContext(ctx, `INSERT INTO app_icons (lifetime, source, png, hash, at)
 SELECT lifetime, ?, ?, ?, ? FROM apps WHERE account_id = ? AND lifetime = ? AND lifetime != '' AND deleted_at = 0
 ON CONFLICT (lifetime, source) DO UPDATE SET png = excluded.png, hash = excluded.hash, at = excluded.at`,
 		source, png, hex.EncodeToString(sum[:8]), now.Unix(), accountID, lifetime)
@@ -78,7 +85,8 @@ func (s *Store) appNameNow(ctx context.Context, accountID int64, lifetime string
 	return app, err
 }
 
-// AppIconsIn is the icon each live app of the account shows, by app name.
+// AppIconsIn is the icon each live app of the account shows, by app name, and
+// the last look for one.
 func (s *Store) AppIconsIn(ctx context.Context, accountID int64) (map[string]AppIcon, error) {
 	return s.appIcons(ctx, `a.account_id = ?`, accountID)
 }
@@ -90,8 +98,9 @@ func (s *Store) AppIconOf(ctx context.Context, accountID int64, app string) (App
 }
 
 func (s *Store) appIcons(ctx context.Context, where string, args ...any) (map[string]AppIcon, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.app, i.source, i.hash, i.at
-FROM apps a JOIN app_icons i ON i.lifetime = a.lifetime
+	rows, err := s.db.QueryContext(ctx, `SELECT a.app, a.lifetime, COALESCE(i.source, ''), COALESCE(i.hash, ''), COALESCE(i.at, 0),
+COALESCE(l.version, ''), COALESCE(l.tries, 0), COALESCE(l.at, 0), COALESCE(l.found_version, '')
+FROM apps a LEFT JOIN app_icons i ON i.lifetime = a.lifetime LEFT JOIN app_icon_looks l ON l.lifetime = a.lifetime
 WHERE a.deleted_at = 0 AND `+where, args...)
 	if err != nil {
 		return nil, err
@@ -101,11 +110,11 @@ WHERE a.deleted_at = 0 AND `+where, args...)
 	for rows.Next() {
 		var app string
 		var i AppIcon
-		var at int64
-		if err := rows.Scan(&app, &i.Source, &i.Hash, &at); err != nil {
+		var at, looked int64
+		if err := rows.Scan(&app, &i.Lifetime, &i.Source, &i.Hash, &at, &i.looked.version, &i.looked.tries, &looked, &i.looked.foundVersion); err != nil {
 			return nil, err
 		}
-		i.At = time.Unix(at, 0).UTC()
+		i.At, i.looked.at = time.Unix(at, 0).UTC(), time.Unix(looked, 0)
 		if out[app].Source != iconSet {
 			out[app] = i
 		}

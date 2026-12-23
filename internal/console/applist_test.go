@@ -261,7 +261,7 @@ func TestAccountHomePartitionsByViewer(t *testing.T) {
 		for _, a := range []appRow{{App: "kass", Verdict: "ok"}, {App: "titogo", Verdict: "attention"}, {App: "tmp-a", Verdict: "ok"}, {App: "tmp-b", Verdict: "notdeployed"}} {
 			p.Apps = append(p.Apps, a)
 		}
-		if err := fx.srv.fillAppLists(context.Background(), &p, acct, addr, q); err != nil {
+		if err := fx.srv.fillAppLists(context.Background(), &p, acct, nil, addr, q); err != nil {
 			t.Fatal(err)
 		}
 		return p

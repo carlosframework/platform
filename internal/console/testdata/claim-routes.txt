@@ -492,6 +492,7 @@ route PUT /api/cli/system/geoip
 route PUT /api/cli/system/managed-fleets
 route PUT /api/cli/system/upload
 worker FleetRelabel
+worker IconFinder
 worker LinkSync
 worker LogPlacementDiscrepancies
 worker ManagedFleets

@@ -50,17 +50,19 @@
 
 <section class="unit" id="about-app">
 <div class="unit-head"><h2>{{.Say "about"}}</h2></div>
-<div class="field"><div><h3>{{.Say "icon"}}</h3><p>{{.Say "icon.line"}}</p></div>
+<div class="field"><div><h3>{{.Say "icon"}}</h3><p>{{.Say "icon.line"}}{{if .IconFinds}} {{.Say "icon.auto"}}{{end}}</p></div>
 <div>
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/icon" enctype="multipart/form-data" class="icon-now">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   {{template "app_mark" .Mark}}<p>{{.IconState}}</p>
-  <span class="icon-pick"><input type="file" id="app-icon" name="icon" accept="{{.IconAccept}}" aria-describedby="app-icon-line" required>
+  <span class="icon-acts"><span class="icon-pick"><input type="file" id="app-icon" name="icon" accept="{{.IconAccept}}" aria-describedby="app-icon-line" required>
   <label for="app-icon" class="btn btn-sm btn-secondary">{{.Say "icon.upload"}}<span class="visually-hidden">: {{.Say "icon"}}</span></label></span>
-  <noscript><style>.icon-now { flex-wrap: wrap; } .icon-pick input { position: static; width: auto; height: auto; opacity: 1; font-size: .9rem; } .icon-pick label { display: none; }</style><button type="submit" class="btn-sm btn-secondary">{{.Say "icon.upload"}}</button></noscript>
-  {{if .IconSetByHand}}<button type="submit" form="icon-remove" class="btn-sm btn-secondary">{{.Say "icon.remove"}}<span class="visually-hidden">: {{.Say "icon"}}</span></button>{{end}}
+  <noscript><style>.icon-acts { flex-wrap: wrap; } .icon-pick input { position: static; width: auto; height: auto; opacity: 1; font-size: .9rem; } .icon-pick label { display: none; }</style><button type="submit" class="btn-sm btn-secondary">{{.Say "icon.upload"}}</button></noscript>
+  {{if .IconSetByHand}}<button type="submit" form="icon-remove" class="btn-sm btn-secondary">{{.Say "icon.remove"}}<span class="visually-hidden">: {{.Say "icon"}}</span></button>
+  {{else if .IconFinds}}<button type="submit" form="icon-refresh" class="btn-sm btn-secondary">{{.Say "icon.refresh"}}<span class="visually-hidden">: {{.Say "icon"}}</span></button>{{end}}</span>
 </form>
-{{if .IconSetByHand}}<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/icon" id="icon-remove"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="remove" value="1"></form>{{end}}
+{{if .IconSetByHand}}<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/icon" id="icon-remove"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="remove" value="1"></form>
+{{else if .IconFinds}}<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/icon" id="icon-refresh"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="refresh" value="1"></form>{{end}}
 <p class="small" id="app-icon-line">{{.IconFormats}}</p>
 <script>
 // Choosing a picture is the whole job: send it.

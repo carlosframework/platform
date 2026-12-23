@@ -33,14 +33,26 @@ slower pages; no app woken, slowed or failed because of an icon.
 
 ## Finding it
 
-- A console worker looks at each app once per live version, when a copy is
-  known to be serving that version (`copyTally.serves`) or, for a static site,
-  once per promoted version. It never looks at a sleeping app. Apps already
-  running are covered by the same rule, so no separate first pass is needed.
+- A console worker looks at each app once per live version. The look is asked
+  for by a page that has just read the app's copies (the apps list, the
+  Overview, Check again) and found one awake on that version
+  (`copyTally.serves`), or a static site's release at least two minutes old.
+  No page waits, and finding icons reads nothing from storage of its own: a
+  pass over every app would have. The cost is that an icon appears on the page
+  after the first one that shows the app.
+- **Not waking apps.** An app that sleeps when idle is asked only within two
+  minutes of the reading that said it was awake; a look still under way then
+  stops. Boxes send readings every
+  five minutes, so some page views ask for nothing and a later one does.
+  Nothing can ask an address without waking what is behind it, so an app that
+  fell asleep in those two minutes is woken by its look: at most once for each
+  try, and an app whose icon is found is not asked again on that version.
 - Skipped: workers, apps behind a password or sign-in gate, unclaimed demos,
   and apps with an icon set by hand.
-- One app at a time. A failure is tried again after 10 minutes and after an
-  hour, then left until the next version. The last found icon stays.
+  Settings does not offer Check again where every address is skipped.
+- A version rolled back to is not asked again when the icon is from it.
+- One app at a time. A failure is owed another try after 10 minutes and after
+  an hour, then left until the next version. The last found icon stays.
 - The request goes to the app's public address like any visitor's, with no
   cookies or credentials and a user agent the visit counts treat as a bot.
 - Limits: public addresses only, checked at connect time (the guarded client
@@ -67,8 +79,9 @@ slower pages; no app woken, slowed or failed because of an icon.
 ## Setting it by hand
 
 - Settings has an Icon row: the current picture, where it came from, Upload,
-  Remove, and Look again.
-- `carlos apps icon set <file>`, `remove`, `refresh`, over the same API.
+  Remove, and Check again.
+- `carlos apps icon set <app> <file>` and `remove <app>`, over an API of their
+  own. Check again is in Settings only.
 - The same roles that may change the app's other settings. Each change is in
   Activity.
 - New wording goes through copy review before it ships.

@@ -15,17 +15,17 @@ import (
 // its script or the console chrome's CSS changes (the script tag carries the
 // asset hash; last: the app icon's Settings row). With
 // neither item configured (or both invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-BrlIB7u4dvu3tFA94xl3ALMjXNYxLVOO2BgkGY1Ymoc='"
+const demoClaimFooterBaseStyleHash = "'sha256-XGQZpuR7Go6fNoMD9z/hSgdOFWzavomoD3PBlMqmyXk='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "59dba0b67607fe6bc6fd02088e76894f5d4c5f8a12be6be96d25fac35fe057d4",
-	"template-missing": "82a0a6dc2ad97797268f3d3a236455955e6f1e86b43ec26c8a57a857f18f64a6",
-	"template-error":   "770cb339b03dc78af02c89046d172c1708a3ee90071ae5dd2402dd82322b14de",
-	"template-claimed": "4d7bac6fbf0a9f8d1005cda48becfe6011a47eaa20ee41fab29bdf1541236044",
-	"template-proof":   "f6f4504325526a6b9a322d8e6d71b6d9b86b849552c9dc071b30afc3ef04de94",
-	"error-page":       "3d503b75f5c4837e01ac012b804dd9de6e5d1d4b5c376d6bd4a4735ce1f43644",
-	"get-claim":        "b113d78608ed9f51f776e2e6fbb2a5703a75f50c90eec7f51636d279cead8ed0",
-	"get-kept":         "6cb8034af51c3b953be9779d15e979e067062e5a1c7a864b33aa410d2aeef013",
+	"template-zero":    "5bfba29e81164409805e4df6eaad9f219766830617508959766b6940ff46e0b0",
+	"template-missing": "55155a2409ef8c4b11ac51416af0d9468a3d60ce3be27459759b64e4ba52ebd6",
+	"template-error":   "0b4455e5d08c909e1124967fe4303406a429d11e866c49cb9ba403b0b067d070",
+	"template-claimed": "840dabe7595cdd04a1b64be4ff395dcf9d111a6ad8a5bae36ec9c75e11be34e4",
+	"template-proof":   "686006b730520d8354c33cafc8f474df9c6a7d65444405f93ec27a4304d0a2d9",
+	"error-page":       "2424d85d980fe33bfe542f0971e7fdaf42f4f0d5f7114141bc96d97788a7090e",
+	"get-claim":        "09b38bfb9c413bf5b85156c181231d9dcb8479902544447d5e241b53fbb70e33",
+	"get-kept":         "3c8bd01ad4ef6768bb73e9763bd2b3d35edce953684fbd1b6c60f6d33d8e9025",
 }
 
 const (

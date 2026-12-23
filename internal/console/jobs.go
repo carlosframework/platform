@@ -385,6 +385,7 @@ var jobLabels = map[string]string{
 	"SigninDrain":                   "Member removals to boxes",    // copy id jobs.signin_drain
 	"SigninRenew":                   "Member list renewal",         // copy id jobs.signin_renew
 	"SigninFinish":                  "Sign-in gate switching",      // copy id jobs.signin_finish
+	"IconFinder":                    "App icons",
 	// A request job (requestJobs).
 	"InstanceUsageRead": "Instance usage reads",
 }

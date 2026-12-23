@@ -2990,6 +2990,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker SigninAttemptSweep":            claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and writes nothing"),
 	"worker SigninRevocationSweep":         claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and writes nothing"),
 	"worker SigninDrain":                   claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and publishes nothing"),
+	"worker IconFinder":                    claimRead("off on a host-claim console: it logs that and looks at nothing"),
 	"worker SigninRenew":                   claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and publishes nothing"),
 	"worker SigninFinish":                  claimRead("off on a host-claim console: sign-in gates need the lifetimes mode; it logs that and writes nothing"),
 	"worker StartMediaPass":                claimRead("off on a host-claim console: media conversion refuses claims mode and the worker returns at once"),

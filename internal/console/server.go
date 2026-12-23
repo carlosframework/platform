@@ -1205,6 +1205,8 @@ type Server struct {
 	iconDrawing     chan struct{}
 	iconDecode      chan struct{}
 	iconBusy        sync.Map
+	iconLooks       chan iconLook // for StartIconFinder
+	iconHTTP        *http.Client
 	alertSeal       atomic.Pointer[connectorSeal]
 	alertTests      alertTestWindow
 	alertClock      func() time.Time
@@ -2126,6 +2128,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		dpaPDFHTTP:  newDPAPDFClient(),
 		iconDrawing: make(chan struct{}, iconDraws),
 		iconDecode:  make(chan struct{}, iconDecodes),
+		iconLooks:   make(chan iconLook, iconLooksQueued),
+		iconHTTP:    newIconHTTPClient(),
 		signin:      newSigninState(),
 	}
 	s.initMedia()
@@ -2453,6 +2457,7 @@ type page struct {
 	AppIcon    AppIcon
 	AppIconURL string
 	IconSVG    bool // this console can draw an SVG icon
+	IconFinds  bool // and looks for apps' icons on their sites
 	// IndexOf marks a phone index page (mobilenav.go): "accounts", "account", "app" or
 	// "settings"; "" on every other page.
 	IndexOf      string
@@ -2943,6 +2948,7 @@ func (p page) IsOwner() bool { return p.Role == RoleOwner }
 type appRow struct {
 	App          string
 	Icon         string // where its icon is served, "" for none (appicon.go)
+	iconSite     iconSite
 	URL          string // apex host, "" when no routes
 	Verdict      string // ok | attention | notdeployed | unknown
 	VerdictLabel string // Deployed | Needs attention | Not deployed yet | Can't tell right now
@@ -4131,6 +4137,11 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	// live is the apps appIsLive calls live, over every app.
 	live := map[string]bool{}
 	if len(apps) > 0 {
+		icons, err := s.store.AppIconsIn(r.Context(), acct.ID)
+		if err != nil {
+			// The list shows the plain marks rather than failing for a picture.
+			log.Printf("console: icons %s: %v", acct.Sqid, err)
+		}
 		views, err := s.assembleAppsNamed(r.Context(), acct.Sqid, acct.Name, apps)
 		if err != nil {
 			log.Printf("console: assemble: %v", err)
@@ -4163,7 +4174,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Needs, p.AppsHead = appsHead(p.Apps, read.complete)
 		// The viewer's stars, the expiries and the q filter (applist.go).
-		if err = s.fillAppLists(r.Context(), &p, acct, addr, r.URL.Query().Get("q")); err != nil {
+		if err = s.fillAppLists(r.Context(), &p, acct, icons, addr, r.URL.Query().Get("q")); err != nil {
 			log.Printf("console: app list %s: %v", acct.Sqid, err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 			return
@@ -4323,6 +4334,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	// bucket hiccup there is deliberately non-fatal, and this is where it gets
 	// another chance. Best-effort — a page view never fails on it.
 	s.ensureAccountManifest(r.Context(), acct)
+	icon := s.appIcon(r.Context(), acct, app) // before the view (queueIconLook)
 	views, err := s.assembleAppsNamed(r.Context(), acct.Sqid, acct.Name, []string{app})
 	if err != nil || len(views) != 1 {
 		log.Printf("console: assemble %s: %v", app, err)
@@ -4331,7 +4343,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.AppName = app
-	s.loadAppIcon(r.Context(), &p, acct)
+	s.showAppIcon(&p, acct, icon)
 	p.LinkedApp = s.linkedAppPage(r.Context(), acct, app)
 	if role == RoleOwner || role == RoleMember {
 		p.HasClaimedSource, _ = s.store.hasClaimedSource(r.Context(), acct.ID, app)
@@ -4343,6 +4355,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	}
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	p.IconFinds = p.IconFinds && p.Detail.mayHaveIcon(acct.Sqid)
 	p.StoredRegion = s.regionFactsFor(r.Context(), acct, app, views[0].routeFleet, true)
 	p.StoredElsewhere = elsewhereCounts(views[0].Routes, acct.Sqid, p.StoredRegion)
 	end := perf.Span(r, "db")
@@ -4604,9 +4617,11 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	wait.Stop()
 	end()
 	p.TrafficLive = trafficCardLive(p.Traffic, p.TrafficSlow, p.AppName, p.Nav, time.Now())
-	tallies := tallyCopies(p.Detail, acct.Sqid, readings(metrics, copies))
+	read := readings(metrics, copies)
+	tallies := tallyCopies(p.Detail, acct.Sqid, read)
 	p.Journey = s.deploymentGuide(r, &p, recordsOK, tallies)
 	s.fillOverview(&p, acct.Sqid, tallies, copies)
+	s.queueIconLook(acct, app, p.AppIcon, iconSiteOf(p.Detail, acct.Sqid, tallies, read, s.now()))
 	s.render(w, http.StatusOK, "app_overview", p)
 }
 

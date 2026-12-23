@@ -42,6 +42,7 @@ func (s *Server) registerClaimWorkers() {
 		"SigninDrain":                   s.StartSigninDrain,
 		"SigninRenew":                   s.StartSigninRenew,
 		"SigninFinish":                  s.StartSigninFinish,
+		"IconFinder":                    s.StartIconFinder,
 	} {
 		s.jobs.declare(name)
 		e := claimEntry{Kind: "worker", Pattern: name, Handler: claimHandlerName(h)}

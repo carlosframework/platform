@@ -519,6 +519,7 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 		Provisioned: true,
 		Replica:     rec.Role == "replica",
 		SignIn:      rec.SignIn != nil,
+		Gated:       recordGated(rec),
 		remote:      true,
 		tenant:      metrics.Owner{Account: rec.Account, App: rec.App},
 		since:       rec.CreatedAt,
@@ -534,7 +535,7 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 	case rep != nil:
 		rv.Status = "ready"
 		rv.Version, rv.serving = rep.version, rep.serving
-		rv.box = rep.box
+		rv.box, rv.boxAt = rep.box, rep.at
 		rv.dbBytes = rep.dbBytes
 		rv.aliases = rep.aliases
 		switch {

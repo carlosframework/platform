@@ -234,6 +234,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"demo_settings":         {NonApp: "deployment salt for anonymous admission and the demo boxes' sandbox intent; names no app"},
 	"getting_started_marks": {NonApp: "personal onboarding checklist marks keyed by account and address; grants no app authority"},
 	"app_icons":             {NonApp: "pictures shown beside an app on the console's pages, keyed by app lifetime; names no app or account and grants no app authority"},
+	"app_icon_looks":        {NonApp: "when the console last looked for an app's icon and where it found one, keyed by app lifetime; names no app or account and grants no app authority"},
 	"app_stars":             {NonApp: "personal bookmarks keyed by account, address and app lifetime; grants no app authority"},
 	// ---- app-scoped: gated ----
 	"apps": {Account: "account_id", App: "app", AppID: "app_id", Terminal: claimAppsTerminal},

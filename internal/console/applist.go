@@ -162,6 +162,7 @@ func (s *Server) readListStates(ctx context.Context, acct *Account, views []AppV
 func (l listStates) judge(row *appRow, v *AppView, acct, base, viewer string, now time.Time) {
 	tallies := tallyCopies(v, acct, l.copyReadings)
 	row.Version = runningVersions(tallies, v)
+	row.iconSite = iconSiteOf(v, acct, tallies, l.copyReadings, now)
 	pending := l.pending[row.App]
 	row.Approval = len(pending) > 0
 	problems := appProblems(v, acct, tallies, waitingOn(pending, viewer))
@@ -276,8 +277,8 @@ func appsHead(rows []appRow, complete bool) ([]needItem, pageHead) {
 // fillAppLists marks p.Apps with their icons, the viewer's stars and each
 // temporary app's expiry, then fills the page's four lists from the rows q keeps.
 // p.Apps stays every live app, so the page can tell "no apps" from "no
-// matches".
-func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) error {
+// matches". icons were read before the rows were (queueIconLook).
+func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, icons map[string]AppIcon, addr, q string) error {
 	lives, err := s.store.AppLivesIn(ctx, acct.ID)
 	if err != nil {
 		return err
@@ -285,11 +286,6 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 	stars, err := s.store.StarredLifetimes(ctx, acct.ID, addr)
 	if err != nil {
 		return err
-	}
-	icons, err := s.store.AppIconsIn(ctx, acct.ID)
-	if err != nil {
-		// The list shows the plain marks rather than failing for a picture.
-		log.Printf("console: icons %s: %v", acct.Sqid, err)
 	}
 	lifeOf := make(map[string]AppLife, len(lives))
 	for _, l := range lives {
@@ -301,6 +297,7 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 			continue
 		}
 		p.Apps[i].Icon = appIconURL(acct.Sqid, l.App, icons[l.App])
+		s.queueIconLook(acct, l.App, icons[l.App], p.Apps[i].iconSite)
 		p.Apps[i].Starred = l.Lifetime != "" && stars[l.Lifetime]
 		if l.Temporary() {
 			p.Apps[i].ExpiresAt = time.Unix(l.ExpiresAt, 0).UTC()
