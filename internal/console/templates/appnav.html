@@ -3,7 +3,7 @@
 <div class="pagehead">
   <p class="eyebrow">{{if .Head.Title}}{{.AppName}}{{else}}App{{end}} · {{.Account.Name}}</p>
   <div class="say{{if eq .Journey.Stage "ready"}} is-new{{end}}">
-  {{template "app_mark" .AppName}}
+  {{template "app_mark" .Mark}}
   {{if .Head.Title}}<div class="say-text"><h1>{{if and (eq .ActiveTab "settings") .MobileTitle}}<span class="wide-title">{{.Head.Title}}</span><span class="mobile-title">{{.MobileTitle}}</span>{{else}}{{.Head.Title}}{{end}}</h1>{{with .Head.Line}}<p>{{.}}</p>{{end}}{{if eq .ActiveTab "settings"}}{{template "app_address" .}}{{end}}</div>
   {{with .Head.Actions}}<div class="acts">{{range .}}{{if .Version}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/promote">
     <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="channel" value="{{.Channel}}"><input type="hidden" name="version" value="{{.Version}}"><input type="hidden" name="back" value="releases">

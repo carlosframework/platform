@@ -10,12 +10,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Status | Rows |
 |---|---:|
-| both | 49 |
+| both | 50 |
 | partial | 10 |
 | gap | 82 |
 | cli-only | 23 |
 | console-only | 22 |
-| Total | 186 |
+| Total | 187 |
 
 ## account
 
@@ -43,6 +43,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | apps-region | both | `apps region` | `GET /a/{sqid}/apps/{app}/settings`<br>`GET /a/{sqid}/apps/{app}/settings/{section}`<br>`POST /a/{sqid}/apps/{app}/region` |  |  |
 | apps-build-probe | gap | `apps build-probe` |  | [wp-settings](#wp-settings) |  |
 | apps-swap | both | `apps set [--swap,--swap-concurrency]` | `POST /a/{sqid}/apps/{app}/swap`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
+| apps-icon | both | `apps icon set`<br>`apps icon remove` | `POST /a/{sqid}/apps/{app}/icon`<br>`GET /a/{sqid}/apps/{app}/icon/{hash}` |  |  |
 | apps-interactive | gap | `apps set [--interactive,--interactive-passkey,--interactive-owner-approval,--interactive-limit]`<br>`apps interactive` |  | [wp-settings](#wp-settings) |  |
 | apps-copies | gap | `apps set [--copies]` |  | [wp-settings](#wp-settings) | The overview shows copy counts only. |
 | apps-update-defaults | gap | `apps set [--instance-control,--default-updates,--default-major,--default-channel]` |  | [wp-settings](#wp-settings) | Instance pages set updates one instance at a time. |

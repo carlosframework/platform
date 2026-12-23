@@ -251,6 +251,7 @@ func (s *Server) handleAppIndex(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = appDocTitle("", app, acct.Name)
 	p.AppName = app
+	s.loadAppIcon(r.Context(), &p, acct)
 	p.LinkedApp = s.linkedAppPage(r.Context(), acct, app)
 	p.ActiveNav = "apps"
 	p.IndexOf = indexApp
@@ -265,6 +266,7 @@ func (s *Server) handleAppSettingsIndex(w http.ResponseWriter, r *http.Request) 
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.AppName = app
+	s.loadAppIcon(r.Context(), &p, acct)
 	p.Title = appDocTitle(p.appLinkLabel("settings"), app, acct.Name)
 	p.ActiveNav = "apps"
 	p.ActiveTab = "settings"

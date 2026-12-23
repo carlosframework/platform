@@ -32,7 +32,7 @@
 
 {{define "app_group"}}{{if .Rows}}{{$p := .Page}}{{$c := .Page.AppListCopy}}<section class="app-group"><h2>{{.Title}} <span class="soft">{{len .Rows}}</span></h2><ul class="app-list" role="list">
 {{range .Rows}}<li class="app-row{{if eq .Lamp "off"}} app-row-off{{end}}" data-app-name="{{.App}}">
-  {{template "app_mark" .App}}<a class="app-name" href="{{$p.Nav}}/apps/{{.App}}">{{.App}}</a>
+  {{template "app_mark" .Mark}}<a class="app-name" href="{{$p.Nav}}/apps/{{.App}}">{{.App}}</a>
   <div class="app-sub">{{if .URL}}<span><a href="https://{{.URL}}">{{.URL}}</a></span>{{end}}{{if .ServedFrom}}<span>{{.ServedFrom}}</span>{{else if and .Region.Known (ne .Verdict "notdeployed")}}<span><span class="visually-hidden">{{$p.RegionCopy.PickerLabel}} </span>{{.Region.Text}}</span>{{range .Elsewhere}}<span>{{.Line}}</span>{{end}}{{end}}{{if .CanaryN}}<span>{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}{{if not .ExpiresAt.IsZero}}<span>{{$c.ExpiresBefore}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}" title="{{fmtTime .ExpiresAt}}">{{$p.OnDate .ExpiresAt}}</time>{{$c.ExpiresAfter}}</span><form method="post" action="{{$p.Base}}/apps/{{.App}}/keep"><input type="hidden" name="csrf" value="{{$p.CSRF}}"><button class="linkish" type="submit">{{$c.Keep}}<span class="visually-hidden">: {{.App}}</span></button></form>{{else if eq .Verdict "notdeployed"}}<span>{{$c.Empty}}</span>{{end}}</div>
   <span class="ver"{{with .Version}} title="{{.}}"{{end}}>{{with .Version}}<span class="visually-hidden">{{$p.StatusCopy.ObservedLabel}} </span>{{.}}{{end}}</span>
   <span class="lamp lamp-{{.Lamp}}">{{.State}}</span>

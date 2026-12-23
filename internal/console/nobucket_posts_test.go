@@ -38,6 +38,7 @@ var noBucketPostAllowed = map[string]string{
 	"POST /a/{sqid}/apps/{app}/extend":                           "console database only; settleApp skips the bucket when there is none",
 	"POST /a/{sqid}/apps/{app}/keep":                             "console database only; settleApp skips the bucket when there is none",
 	"POST /a/{sqid}/apps/{app}/star":                             "console database only",
+	"POST /a/{sqid}/apps/{app}/icon":                             "console database only",
 	"POST /a/{sqid}/apps/{app}/control-plane/clear":              "console database only",
 	"POST /a/{sqid}/apps/{app}/control-plane/set":                "console database only",
 	"POST /a/{sqid}/apps/{app}/pending/{id}/reject":              "console database only",

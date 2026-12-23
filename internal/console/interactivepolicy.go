@@ -224,7 +224,7 @@ func (s *Store) PutInteractivePolicy(ctx context.Context, lifetime string, p Int
 
 // forgetDeadLifetimesTx removes, inside tx, the state of every app lifetime
 // that no longer names an app row: its interactive policy row, its live
-// approvals (cancelled), and its process sizes with their publication state
+// approvals (cancelled), its icons (appicon_store.go), and its process sizes with their publication state
 // (processsizes_store.go). Each path that deletes an app row runs it in
 // the transaction of the delete, after it; the sweep runs it as the
 // backstop. A lifetime that still names a row, trashed included, is not
@@ -233,6 +233,10 @@ func (s *Store) PutInteractivePolicy(ctx context.Context, lifetime string, p Int
 func forgetDeadLifetimesTx(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM interactive_policies
 WHERE NOT EXISTS (SELECT 1 FROM apps WHERE apps.lifetime = interactive_policies.lifetime)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_icons
+WHERE NOT EXISTS (SELECT 1 FROM apps WHERE apps.lifetime = app_icons.lifetime)`); err != nil {
 		return err
 	}
 	if err := forgetDeadProcessSizesTx(ctx, tx); err != nil {

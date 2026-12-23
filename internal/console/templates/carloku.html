@@ -151,11 +151,15 @@
   footer { max-width: 69rem; }
 
   /* An app is a small block with eyes, shut while nothing is deployed. */
-  .app-mark { position: relative; width: 2.125rem; height: 1.75rem; border: 0; border-radius: 4px; background: #b9a1ea; font-size: 0; box-shadow: none; }
-  .app-mark > * { display: none; }
-  .app-mark::before, .app-mark::after { content: ""; position: absolute; top: 36%; left: 27%; width: 10%; height: 25%; background: #17223b; }
-  .app-mark::after { left: auto; right: 27%; }
-  :is(.app-row-off, .is-new) .app-mark::before, :is(.app-row-off, .is-new) .app-mark::after { top: 54%; width: 17%; height: 7%; }
+  .app-mark:not(.app-mark-icon), .app-mark-eyes { position: relative; width: 2.125rem; height: 1.75rem; border: 0; border-radius: 4px; background: #b9a1ea; font-size: 0; box-shadow: none; }
+  .app-mark:not(.app-mark-icon) > * { display: none; }
+  :is(.app-mark:not(.app-mark-icon), .app-mark-eyes)::before, :is(.app-mark:not(.app-mark-icon), .app-mark-eyes)::after { content: ""; position: absolute; top: 36%; left: 27%; width: 10%; height: 25%; background: #17223b; }
+  :is(.app-mark:not(.app-mark-icon), .app-mark-eyes)::after { left: auto; right: 27%; }
+  :is(.app-row-off, .is-new) :is(.app-mark:not(.app-mark-icon), .app-mark-eyes)::before, :is(.app-row-off, .is-new) :is(.app-mark:not(.app-mark-icon), .app-mark-eyes)::after { top: 54%; width: 17%; height: 7%; }
+  /* With an icon of its own, the app wears the eyes on its corner. */
+  .app-mark-icon { width: 2.125rem; height: 2.125rem; }
+  .app-mark-icon img { border-radius: 4px; }
+  .app-mark-eyes { position: absolute; right: -4px; bottom: -4px; width: 1rem; height: .8125rem; border-radius: 3px; outline: 2px solid var(--rst-surface); }
 
   @media (max-width: 800px) {
     :root { --unit-pad: 1rem; --slot: 6px; }

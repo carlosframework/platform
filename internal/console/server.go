@@ -1199,7 +1199,12 @@ type Server struct {
 	// dpaPDFHTTP posts the DPA PDF's HTML to the PDF engine
 	// (dpapdfroute.go): newDPAPDFClient, set in NewServer; a test may
 	// replace it.
-	dpaPDFHTTP      *http.Client
+	dpaPDFHTTP *http.Client
+	// Turns at drawing and decoding icons, and the accounts with one being
+	// set now (appicon.go).
+	iconDrawing     chan struct{}
+	iconDecode      chan struct{}
+	iconBusy        sync.Map
 	alertSeal       atomic.Pointer[connectorSeal]
 	alertTests      alertTestWindow
 	alertClock      func() time.Time
@@ -2119,6 +2124,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		seen:        map[string]time.Time{},
 		legalHTTP:   newLegalHTTPClient(),
 		dpaPDFHTTP:  newDPAPDFClient(),
+		iconDrawing: make(chan struct{}, iconDraws),
+		iconDecode:  make(chan struct{}, iconDecodes),
 		signin:      newSigninState(),
 	}
 	s.initMedia()
@@ -2441,6 +2448,11 @@ type page struct {
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
+	// AppIcon is the app's icon and AppIconURL where it is served, "" for an
+	// app with none (appicon.go).
+	AppIcon    AppIcon
+	AppIconURL string
+	IconSVG    bool // this console can draw an SVG icon
 	// IndexOf marks a phone index page (mobilenav.go): "accounts", "account", "app" or
 	// "settings"; "" on every other page.
 	IndexOf      string
@@ -2930,6 +2942,7 @@ func (p page) IsOwner() bool { return p.Role == RoleOwner }
 // word is still "Deployed": the list does not claim more than it looked at.
 type appRow struct {
 	App          string
+	Icon         string // where its icon is served, "" for none (appicon.go)
 	URL          string // apex host, "" when no routes
 	Verdict      string // ok | attention | notdeployed | unknown
 	VerdictLabel string // Deployed | Needs attention | Not deployed yet | Can't tell right now
@@ -4240,7 +4253,16 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 	}
 	app = r.PathValue("app")
 	end := perf.Span(r, "db")
-	has, err := s.store.HasAppInContext(r.Context(), acct.ID, app)
+	// A request that carries an admission (withAppAdmission) is admitted by
+	// the read that gives its identity, as on the API (admitAppIdentity).
+	adm, identify := r.Context().Value(appAdmissionKey{}).(*appAdmission)
+	var has bool
+	var err error
+	if identify {
+		adm.life, adm.link, has, err = s.store.appIdentity(acct.ID, app)
+	} else {
+		has, err = s.store.HasAppInContext(r.Context(), acct.ID, app)
+	}
 	end()
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
@@ -4252,7 +4274,13 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 	}
 	// A linked app (spec §6.0) is managed at home: every method, reads
 	// included, by the door's own policy (linkedpolicy.go).
-	if ref := s.linkedAppRefusal(r, acct, app); ref != nil {
+	var ref *doorRefusal
+	if identify {
+		ref = s.linkedRefusalOf(r.Context(), acct, app, linkedAppPolicy(r.Pattern), adm.link)
+	} else {
+		ref = s.linkedAppRefusal(r, acct, app)
+	}
+	if ref != nil {
 		s.renderMessage(w, r, ref.Status, "Refused", ref.Msg)
 		return "", "", nil, "", "", false
 	}
@@ -4303,6 +4331,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	}
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.AppName = app
+	s.loadAppIcon(r.Context(), &p, acct)
 	p.LinkedApp = s.linkedAppPage(r.Context(), acct, app)
 	if role == RoleOwner || role == RoleMember {
 		p.HasClaimedSource, _ = s.store.hasClaimedSource(r.Context(), acct.ID, app)

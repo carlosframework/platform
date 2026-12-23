@@ -324,6 +324,15 @@ Shows whether interactive sessions are on for an app, who approves each session,
 carlos apps interactive shop
 ```
 
+#### carlos apps icon
+
+Sets the picture shown beside an app in the console. It can be a PNG, JPEG, GIF, WebP, ICO or SVG of up to 512 KB, and a square one works best. `carlos apps icon remove` takes it away again. You can also do both on the app's Settings page. A console you host yourself needs the PDF service to accept an SVG.
+
+```sh
+carlos apps icon set shop logo.png
+carlos apps icon remove shop
+```
+
 ### carlos ship
 
 Ship with --stateless when your app keeps its data outside its box. The release gets no local database, CARLOS_DB or Litestream. You provide and operate its database and other data services.

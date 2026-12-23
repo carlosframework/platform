@@ -1,1 +1,1 @@
-{{define "app_mark"}}<span class="app-mark" aria-hidden="true">{{if .}}{{printf "%.1s" .}}{{else}}{{icon "layers"}}{{end}}</span>{{end}}
+{{define "app_mark"}}<span class="app-mark{{if .Icon}} app-mark-icon{{end}}" aria-hidden="true">{{if .Icon}}<img src="{{.Icon}}" alt="" loading="lazy" decoding="async"><i class="app-mark-eyes"></i>{{else if .Name}}{{printf "%.1s" .Name}}{{else}}{{icon "layers"}}{{end}}</span>{{end}}

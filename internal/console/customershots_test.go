@@ -1,7 +1,11 @@
 package console
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"net/url"
 	"os"
 	"os/exec"
@@ -34,6 +38,7 @@ var customerShotPages = []struct{ name, path string }{
 	{"trash", "/trash"},
 	{"shop", "/apps/shop"},
 	{"shop-releases", "/apps/shop/releases"},
+	{"shop-settings", "/apps/shop/settings"},
 	{"shop-running", "/apps/shop/instances"},
 	{"draft", "/apps/draft"},
 	{"availability", "/apps/kass/availability"},
@@ -48,13 +53,15 @@ var customerShotPages = []struct{ name, path string }{
 
 // seedShotApps gives the account an app in each state the list shows, beside
 // the fixture's kass: shop has three copies reporting, blog sleeps, tmp-demo
-// is temporary and draft was never deployed.
+// is temporary and draft was never deployed. shop and blog have icons.
 func seedShotApps(t *testing.T, fx *consoleFixture) {
 	t.Helper()
 	for _, app := range []string{"shop", "blog", "draft"} {
 		freshApp(t, fx, app)
 	}
 	tempApp(t, fx, "tmp-demo", time.Now().Add(50*time.Hour))
+	seedShotIcon(t, fx, "shop", color.NRGBA{0x1f, 0x9d, 0x6b, 0xff})
+	seedShotIcon(t, fx, "blog", color.NRGBA{0xe0, 0x5a, 0x2b, 0xff})
 	units := map[string]metrics.UnitSample{}
 	for _, r := range []registry.Route{
 		{Host: "shop.example.com", App: "shop"}, {Host: "eu.shop.example.com", App: "shop"}, {Host: "us.shop.example.com", App: "shop"},
@@ -79,6 +86,26 @@ func seedShotApps(t *testing.T, fx *consoleFixture) {
 	if err := telemetry.Update(context.Background(), fx.rel, telemetry.AppKey(fx.sqid, "shop"), func(st *telemetry.Settings) {
 		st.Analytics = &telemetry.Analytics{Count: telemetry.CountEdge}
 	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedShotIcon gives app an icon: a disc of white on c.
+func seedShotIcon(t *testing.T, fx *consoleFixture, app string, c color.NRGBA) {
+	t.Helper()
+	m := image.NewNRGBA(image.Rect(0, 0, 96, 96))
+	for i := range 96 * 96 {
+		x, y, at := i%96, i/96, c
+		if (x-48)*(x-48)+(y-48)*(y-48) < 26*26 {
+			at = color.NRGBA{0xff, 0xff, 0xff, 0xff}
+		}
+		m.SetNRGBA(x, y, at)
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.SetAppIcon(context.Background(), OpsAccountID, lifetimeOf(t, fx, app), iconSet, b.Bytes(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }

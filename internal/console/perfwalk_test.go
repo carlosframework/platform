@@ -562,6 +562,8 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"instances", "logs", "logs/data", "protection", "protection/data", "settings"} {
 		m["GET /a/{sqid}/apps/{app}/"+tab] = ok(app + "/" + tab)
 	}
+	// An app's icon by a hash it does not have: the same read as one it has.
+	m["GET /a/{sqid}/apps/{app}/icon/{hash}"] = []perfTarget{{Path: app + "/icon/0000000000000000", Expect: http.StatusNotFound}}
 	// The live door (analyticslive.go): the tab's numbers part and the
 	// Overview card's, each read through the traffic memo.
 	m["GET /a/{sqid}/apps/{app}/analytics/live"] = []perfTarget{

@@ -360,6 +360,10 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /a/{sqid}/apps/{app}/ratelimit", Handler: (*Server).handleAppRateLimit},
 	// The Deploys card's form (appswap.go): member-gated, like the gate.
 	{Pattern: "POST /a/{sqid}/apps/{app}/swap", Handler: (*Server).handleAppSwap},
+	// The app's icon (appicon.go): its form in Settings and the picture, both
+	// any member's.
+	{Pattern: "POST /a/{sqid}/apps/{app}/icon", Handler: (*Server).handleAppIconSet},
+	{Pattern: "GET /a/{sqid}/apps/{app}/icon/{hash}", Handler: (*Server).handleAppIcon},
 	{Pattern: "POST /a/{sqid}/apps/{app}/rename", Handler: (*Server).handleAppRename},
 	{Pattern: "POST /a/{sqid}/apps/{app}/region", Handler: (*Server).handleAppRegionSet},
 	{Pattern: "POST /a/{sqid}/apps/{app}/keep", Handler: (*Server).handleAppKeep},
@@ -1168,6 +1172,10 @@ var routeDecls = []routeDecl{
 	// must not choose what its own migrations run beside.
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/copies", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPICopies},
 	{Pattern: "PUT /api/cli/apps/{account}/{app}/swap", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISwapPut},
+	// `carlos apps icon` (appicon.go). The ZERO Set, like the other settings
+	// a person changes: a deploy credential has no business with it.
+	{Pattern: "PUT /api/cli/apps/{account}/{app}/icon", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIIconSet},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/icon", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIIconRemove},
 	// The interactive sessions setting (rootfs apps spec §5.10,
 	// apiinteractivesetting.go). The ZERO Set: a session is a live shell
 	// into production data, and a credential the app holds must not open

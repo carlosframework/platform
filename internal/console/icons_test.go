@@ -65,7 +65,8 @@ func TestSwitcherChromeIsInlineSVGNotTextGlyphs(t *testing.T) {
 // may load only its embedded demo_claim.js through the same asset helper.
 // Its shared console styles are inline and covered by an exact CSP hash.
 // The DPA PDF's page header (dpa_pdf_header.html) may carry its one logo
-// image, whose src is always a data: URI built in dpapdf.go. The Carloku
+// image, whose src is always a data: URI built in dpapdf.go. The app mark
+// (appmark.html) may show the app's icon (appIconTag). The Carloku
 // theme's icon, font and mark are allowed where themeAssetTags names them,
 // each exactly as spelled there, once.
 func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
@@ -141,6 +142,10 @@ func TestConsoleTemplatesOffOriginCheckAllowsOnlyThePDFLogo(t *testing.T) {
 	}
 }
 
+// appIconTag is the app_mark template's icon, whose src is always a path on
+// this origin built by appIconURL (appicon.go).
+const appIconTag = `<img src="{{.Icon}}" alt="" loading="lazy" decoding="async">`
+
 // themeAssetTags are the Carloku theme's subresources, by the one template
 // that may name each, exactly as spelled and once (carloku.html).
 var themeAssetTags = map[string][]string{
@@ -215,6 +220,9 @@ func offOriginFetches(path, src string) []string {
 	}
 	if path == "templates/dpa_pdf_header.html" {
 		src = strings.Replace(src, dpaPDFHeaderLogoTag, "", 1)
+	}
+	if path == "templates/appmark.html" {
+		src = strings.Replace(src, appIconTag, "", 1)
 	}
 	for _, tag := range themeAssetTags[path] {
 		src = strings.Replace(src, tag, "", 1)

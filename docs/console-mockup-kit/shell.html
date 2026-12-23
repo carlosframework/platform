@@ -888,6 +888,12 @@
   .field p { margin: 0 0 .35rem; }
   .field h3 + p, .radios span { color: var(--muted); }
   .field .settings-row { margin: .35rem 0; }
+  .icon-now { display: flex; align-items: center; gap: .75rem; min-height: 2.5rem; }
+  .icon-now p { flex: 1; margin: 0; }
+  .icon-pick { position: relative; display: inline-flex; }
+  .icon-pick input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 0; }
+  .icon-pick label { margin: 0; line-height: normal; pointer-events: none; }
+  .icon-pick input:focus-visible + label { outline: 2px solid var(--accent); outline-offset: 2px; }
   .radios { display: grid; gap: .9rem; }
   .radios label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 .65rem; margin: 0; color: var(--ink); cursor: pointer; }
   .radios b { font-weight: 600; }
@@ -1298,6 +1304,8 @@
   .index-meta code { font-size: 0.75rem; }
   .app-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 2rem; height: 2rem; border-radius: 0.6rem; font: 600 1rem/1 var(--mono); text-transform: uppercase; color: var(--accent-strong); background: var(--accent-soft); border: 1px solid var(--rack-edge); box-shadow: var(--shadow-raised); }
   .app-mark .icon { width: 1rem; height: 1rem; }
+  .app-mark-icon { position: relative; background: none; border: 0; box-shadow: none; }
+  .app-mark-icon img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: 0.4rem; }
   .index-context > .app-mark { width: 2.75rem; height: 2.75rem; font-size: 1.25rem; }
   .index-context-icon { display: flex; align-items: center; justify-content: center; flex: none; width: 2.75rem; height: 2.75rem; color: var(--accent-strong); background: var(--accent-soft); border: 1px solid var(--rack-edge); border-radius: 0.75rem; box-shadow: var(--shadow-raised); }
   .index-context-icon .icon { width: 1.4rem; height: 1.4rem; }

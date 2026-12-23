@@ -97,6 +97,10 @@ const appsUsage = `usage: carlos apps <create|place|build-probe|set|interactive|
   interactive <app>   whether interactive sessions are on, who approves
                   each session, and how long one may last. any member
 
+  icon set <app> <file>   show a picture of yours beside the app in the
+                  console: a PNG, JPEG, GIF, WebP, ICO or SVG, up to 512 KB
+  icon remove <app>       stop showing it
+
   show <app>      the app's egress allow and sizes. system operators only
 
   delete [flags] <app>    move an app to the Trash: every route drops
@@ -171,6 +175,7 @@ func appsCommand() *clireg.Node {
 			raw("build-probe", cust, runAppsBuildProbe),
 			rawErr("set", cust, runAppsSet),
 			rawErr("interactive", cust, runAppsInteractive),
+			appsIconCommand(),
 			raw("show", op, runAppsShow),
 			raw("delete", cust, runAppsDelete),
 			raw("restore", cust, runAppsRestore),

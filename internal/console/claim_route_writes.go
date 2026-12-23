@@ -65,7 +65,8 @@ type appAdmission struct{ life, link string }
 // appAdmissionKey carries the *appAdmission a request asks its gate to fill.
 type appAdmissionKey struct{}
 
-// withAppAdmission is r asking its gate (apiAccountAppSaying) to admit the
+// withAppAdmission is r asking its gate (apiAccountAppSaying, or accountApp
+// for a browser's) to admit the
 // app by its identity and store it in dst, for appSettingMutationAs: the
 // edge-rules PUT (#1689) takes it in the read that admits the app, before
 // its body is read, so an app replaced after the gate, or while the body

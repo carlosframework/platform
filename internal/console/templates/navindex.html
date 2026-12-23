@@ -3,7 +3,7 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 <div class="index-context">
-  {{if eq .IndexOf "accounts"}}<span class="index-context-icon" aria-hidden="true">{{icon "user-round"}}</span>{{else if eq .IndexOf "account"}}<span class="index-context-icon" aria-hidden="true">{{icon "layers"}}</span>{{else}}{{template "app_mark" .AppName}}{{end}}
+  {{if eq .IndexOf "accounts"}}<span class="index-context-icon" aria-hidden="true">{{icon "user-round"}}</span>{{else if eq .IndexOf "account"}}<span class="index-context-icon" aria-hidden="true">{{icon "layers"}}</span>{{else}}{{template "app_mark" .Mark}}{{end}}
   <div class="index-context-copy">
     {{if eq .IndexOf "accounts"}}
     <h1 id="index-title">Accounts</h1>

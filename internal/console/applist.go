@@ -273,8 +273,8 @@ func appsHead(rows []appRow, complete bool) ([]needItem, pageHead) {
 	return needs, h
 }
 
-// fillAppLists marks p.Apps with the viewer's stars and each temporary
-// app's expiry, then fills the page's four lists from the rows q keeps.
+// fillAppLists marks p.Apps with their icons, the viewer's stars and each
+// temporary app's expiry, then fills the page's four lists from the rows q keeps.
 // p.Apps stays every live app, so the page can tell "no apps" from "no
 // matches".
 func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr, q string) error {
@@ -286,6 +286,11 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 	if err != nil {
 		return err
 	}
+	icons, err := s.store.AppIconsIn(ctx, acct.ID)
+	if err != nil {
+		// The list shows the plain marks rather than failing for a picture.
+		log.Printf("console: icons %s: %v", acct.Sqid, err)
+	}
 	lifeOf := make(map[string]AppLife, len(lives))
 	for _, l := range lives {
 		lifeOf[l.App] = l
@@ -295,6 +300,7 @@ func (s *Server) fillAppLists(ctx context.Context, p *page, acct *Account, addr,
 		if !ok {
 			continue
 		}
+		p.Apps[i].Icon = appIconURL(acct.Sqid, l.App, icons[l.App])
 		p.Apps[i].Starred = l.Lifetime != "" && stars[l.Lifetime]
 		if l.Temporary() {
 			p.Apps[i].ExpiresAt = time.Unix(l.ExpiresAt, 0).UTC()

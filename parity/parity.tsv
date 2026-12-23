@@ -10,6 +10,7 @@ apps-place	apps	both	apps place	POST /a/{sqid}/apps/{app}/place ; POST /a/{sqid}
 apps-region	apps	both	apps region	GET /a/{sqid}/apps/{app}/settings ; GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/region			
 apps-build-probe	apps	gap	apps build-probe		wp-settings		
 apps-swap	apps	both	apps set [--swap,--swap-concurrency]	POST /a/{sqid}/apps/{app}/swap ; GET /a/{sqid}/apps/{app}/settings/{section}			
+apps-icon	apps	both	apps icon set ; apps icon remove	POST /a/{sqid}/apps/{app}/icon ; GET /a/{sqid}/apps/{app}/icon/{hash}			
 apps-interactive	apps	gap	apps set [--interactive,--interactive-passkey,--interactive-owner-approval,--interactive-limit] ; apps interactive		wp-settings		
 apps-copies	apps	gap	apps set [--copies]		wp-settings		The overview shows copy counts only.
 apps-update-defaults	apps	gap	apps set [--instance-control,--default-updates,--default-major,--default-channel]		wp-settings		Instance pages set updates one instance at a time.

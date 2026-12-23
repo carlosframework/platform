@@ -442,3 +442,4 @@ plan14-root-reads-build-states-parallel.tsv	4fbfa657d6d1b67369d8324a8834fd427f37
 plan14-root-reads-lease-unusable-backup-stays-stopped.tsv	0d429d97346ecff451222867815572945013e485005ebe3a215aef47a9357363
 plan14-root-reads-edge-zero-byte-retry.tsv	bac4fcbba595fa82b74b891d35421a237e9721a01481136ea3d7b439217aa4a6
 plan14-root-reads-console-survives-deploys.tsv	10341f72518099e53c32257ed4227221e55308d590ebb44059acefe5a02b8420
+plan14-root-reads-console-app-icons.tsv	511dbd524c7b022ce8d1e7c45ceacc1a59ff155c8cb7cab0fee1fef283acebd0

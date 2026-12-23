@@ -50,6 +50,23 @@
 
 <section class="unit" id="about-app">
 <div class="unit-head"><h2>{{.Say "about"}}</h2></div>
+<div class="field"><div><h3>{{.Say "icon"}}</h3><p>{{.Say "icon.line"}}</p></div>
+<div>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/icon" enctype="multipart/form-data" class="icon-now">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  {{template "app_mark" .Mark}}<p>{{.IconState}}</p>
+  <span class="icon-pick"><input type="file" id="app-icon" name="icon" accept="{{.IconAccept}}" aria-describedby="app-icon-line" required>
+  <label for="app-icon" class="btn btn-sm btn-secondary">{{.Say "icon.upload"}}<span class="visually-hidden">: {{.Say "icon"}}</span></label></span>
+  <noscript><style>.icon-now { flex-wrap: wrap; } .icon-pick input { position: static; width: auto; height: auto; opacity: 1; font-size: .9rem; } .icon-pick label { display: none; }</style><button type="submit" class="btn-sm btn-secondary">{{.Say "icon.upload"}}</button></noscript>
+  {{if .IconSetByHand}}<button type="submit" form="icon-remove" class="btn-sm btn-secondary">{{.Say "icon.remove"}}<span class="visually-hidden">: {{.Say "icon"}}</span></button>{{end}}
+</form>
+{{if .IconSetByHand}}<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/icon" id="icon-remove"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="remove" value="1"></form>{{end}}
+<p class="small" id="app-icon-line">{{.IconFormats}}</p>
+<script>
+// Choosing a picture is the whole job: send it.
+document.getElementById("app-icon").addEventListener("change", function () { if (this.files.length) this.form.submit(); });
+</script>
+</div></div>
 <div class="field"><div><h3>{{.RegionCopy.PickerLabel}}</h3><p>{{.Say "region.line"}}</p></div>
 <div>
 {{if .StoredRegion.Known}}
