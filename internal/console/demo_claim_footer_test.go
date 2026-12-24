@@ -13,19 +13,19 @@ import (
 
 // The digests are the claim page with no footer, retaken when the page itself,
 // its script or the console chrome's CSS changes (the script tag carries the
-// asset hash; last: the app icon's Settings row). With
+// asset hash; last: the apps list's address link). With
 // neither item configured (or both invalid) the page is these exact bytes.
-const demoClaimFooterBaseStyleHash = "'sha256-XGQZpuR7Go6fNoMD9z/hSgdOFWzavomoD3PBlMqmyXk='"
+const demoClaimFooterBaseStyleHash = "'sha256-1FhBoiX64/hLY2u36vGmfTcgfE5F/v+Pcv1HUxA3HME='"
 
 var demoClaimFooterBaseDigests = map[string]string{
-	"template-zero":    "5bfba29e81164409805e4df6eaad9f219766830617508959766b6940ff46e0b0",
-	"template-missing": "55155a2409ef8c4b11ac51416af0d9468a3d60ce3be27459759b64e4ba52ebd6",
-	"template-error":   "0b4455e5d08c909e1124967fe4303406a429d11e866c49cb9ba403b0b067d070",
-	"template-claimed": "840dabe7595cdd04a1b64be4ff395dcf9d111a6ad8a5bae36ec9c75e11be34e4",
-	"template-proof":   "686006b730520d8354c33cafc8f474df9c6a7d65444405f93ec27a4304d0a2d9",
-	"error-page":       "2424d85d980fe33bfe542f0971e7fdaf42f4f0d5f7114141bc96d97788a7090e",
-	"get-claim":        "09b38bfb9c413bf5b85156c181231d9dcb8479902544447d5e241b53fbb70e33",
-	"get-kept":         "3c8bd01ad4ef6768bb73e9763bd2b3d35edce953684fbd1b6c60f6d33d8e9025",
+	"template-zero":    "63036d5b143dbec705a9a388c149d2ffcc291718b1aa28feaaa1739658da457a",
+	"template-missing": "7be7ffc94bc1d88e78b0e7cb11aeb7c8c161e87b2c468fe91feb5cdca869e4b7",
+	"template-error":   "ecd86b8bdac3b044a956f3da4d201ed21ade8bb8d02fc129bf09e6e941b31710",
+	"template-claimed": "ca13cfe4b050868d2e23c04a5f1e938ce9400a0bc761bdb61719a3fb55281d75",
+	"template-proof":   "7989d3a31adf6c52ab5fa6718abfefb84fb24725deeb1577cfc5b7ec4f36ccbc",
+	"error-page":       "c7960c68f7c8831714a53529faf94133ad25fc5b14b98481fea96a0a90186d42",
+	"get-claim":        "c5bae05813955fe91607d93d8b105516051d4abafeebee417f59d4047be1d99d",
+	"get-kept":         "745484b2bd79b655cc98a8f6c3529856daca0d7e7882561918157f73639dd175",
 }
 
 const (

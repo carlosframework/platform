@@ -73,6 +73,22 @@ func TestAppListGroupsRenderExpiryAndControls(t *testing.T) {
 			}
 		}
 	}
+	// The address is its own link with the way-out icon, outside the row's
+	// facts; an app with no address has neither.
+	for app, addr := range map[string]string{"permanent": "permanent.example.com", "tmp-other": "", "starred-draft": ""} {
+		link, facts, ok := strings.Cut(row(app), `<div class="app-sub">`)
+		if !ok {
+			t.Fatalf("%s: the row has no facts", app)
+		}
+		facts, _, _ = strings.Cut(facts, "</div>")
+		if strings.Contains(facts, "<a ") {
+			t.Errorf("%s: the address is still among the facts: %s", app, facts)
+		}
+		want := `<a class="app-open" href="https://` + addr + `"><span>` + addr + `</span>` + string(iconExternalLink) + `</a>`
+		if addr == "" && strings.Contains(link, "app-open") || addr != "" && !strings.Contains(link, want) {
+			t.Errorf("%s: want address %q, got %s", app, addr, link)
+		}
+	}
 	if strings.Contains(row("permanent"), "/keep") {
 		t.Error("a permanent app offers Keep")
 	}
