@@ -101,6 +101,8 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"rollout",
 		// Image resizing at the edge (edge image resize plan 1, Task 14).
 		"images",
+		// The operator pages' reads (#2120 and #2121, slice 1).
+		"operator",
 	}
 	var got []string
 	for _, c := range commandRoot().Children {

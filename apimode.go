@@ -5553,6 +5553,7 @@ type apiServiceView struct {
 	Created  string `json:"created"`
 	Rotated  string `json:"rotated"`
 	LastUsed string `json:"last_used"`
+	Expires  string `json:"expires"` // "" for never, and from an older console
 	MintedBy string `json:"minted_by"`
 	// Rungs is a deploy credential's rungs, canonical order; empty for every
 	// other role (the console never sends null).
@@ -5576,7 +5577,7 @@ type apiServiceView struct {
 // (handleAPIServiceCreate's doorsFor) — read at print time, not
 // hand-maintained here, so this client cannot drift from what the
 // credential will actually be admitted to.
-func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string, rungs []string, commands [][]string, scope string) (token string, doors []string, gotRungs []string, gotCommands [][]string, gotScope string, err error) {
+func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string, rungs []string, commands [][]string, scope string) (token string, doors []string, gotRungs []string, gotCommands [][]string, gotScope, expires string, err error) {
 	in := struct {
 		Name     string     `json:"name"`
 		Role     string     `json:"role"`
@@ -5587,10 +5588,10 @@ func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, a
 	}{name, role, app, rungs, commands, scope}
 	status, body, err := s.postJSON(ctx, servicePath(a, ""), in)
 	if err != nil {
-		return "", nil, nil, nil, "", err
+		return "", nil, nil, nil, "", "", err
 	}
 	if status != http.StatusCreated {
-		return "", nil, nil, nil, "", apiErrorFromBody(status, body)
+		return "", nil, nil, nil, "", "", apiErrorFromBody(status, body)
 	}
 	var res struct {
 		Token    string     `json:"token"`
@@ -5598,6 +5599,7 @@ func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, a
 		Rungs    []string   `json:"rungs"`
 		Commands [][]string `json:"commands"`
 		Scope    string     `json:"scope"`
+		Expires  string     `json:"expires"` // "" for never, and from an older console
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		// The 201 already happened: the credential exists server-side and
@@ -5605,11 +5607,11 @@ func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, a
 		// — was in this unreadable body. Silence here would leave the
 		// operator not knowing the mint even landed. Point at the one way
 		// to recover a working secret for it.
-		return "", nil, nil, nil, "", fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
+		return "", nil, nil, nil, "", "", fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
 			"the credential exists and its only plaintext copy is lost; check `carlos services ls` "+
 			"and rotate it", name, err)
 	}
-	return res.Token, res.Doors, res.Rungs, res.Commands, res.Scope, nil
+	return res.Token, res.Doors, res.Rungs, res.Commands, res.Scope, res.Expires, nil
 }
 
 // listServices asks the console for every LIVE credential the caller's
@@ -5638,21 +5640,22 @@ func (s *apiSession) listServices(ctx context.Context, a apiAcct) ([]apiServiceV
 // OLD secret but does not stop anything already in flight; a credential that
 // may be compromised needs revokeService, not this. RunServices repeats that
 // distinction in its own output, the way printFleetToken does for fleets.
-func (s *apiSession) rotateService(ctx context.Context, a apiAcct, name string) (token string, err error) {
+func (s *apiSession) rotateService(ctx context.Context, a apiAcct, name string) (token, expires string, err error) {
 	status, body, err := s.postJSON(ctx, servicePath(a, "/"+url.PathEscape(name)+"/rotate"), struct{}{})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if status != http.StatusOK {
-		return "", apiErrorFromBody(status, body)
+		return "", "", apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Token string `json:"token"`
+		Token   string `json:"token"`
+		Expires string `json:"expires"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return "", fmt.Errorf("services rotate: unreadable response: %w", err)
+		return "", "", fmt.Errorf("services rotate: unreadable response: %w", err)
 	}
-	return res.Token, nil
+	return res.Token, res.Expires, nil
 }
 
 // revokeService is the hard stop rotation is not: the credential's next call

@@ -193,6 +193,7 @@ func buildCommandRoot() *clireg.Node {
 		noHint(raw("release-keygen", box, runKeygen)),
 		proofCommand(),
 		opsCommand(),
+		operatorCommand(),
 		systemCommand(),
 		moveCommand(),
 		noHint(raw("status", op, RunStatus)),

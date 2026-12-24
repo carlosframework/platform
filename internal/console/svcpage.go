@@ -127,16 +127,6 @@ type ServiceSecretView struct {
 	// App is the app the credential is bound to, "" for account-scoped, so
 	// the deliver-it line can name it rather than printing a placeholder.
 	App string
-	// ScopeKnown says Role and Scope are FACTS rather than defaults.
-	//
-	// Create fills them from the form it just validated, so they are always
-	// known there. Rotate reads them back with findServiceCredential, which
-	// is best-effort by design — and a failed read leaves App "", which
-	// serviceScopeWords renders as "the whole account". That would be a LIE
-	// about an app-scoped credential, on the screen an operator is using to
-	// check what they just re-armed. False beats absent here, so the flag
-	// exists and the template withholds both fields rather than guessing.
-	ScopeKnown bool
 }
 
 // DeliverCommand is the ONE command the pane tells an operator to run to get
@@ -186,9 +176,10 @@ func (s *Server) servicePane(p *page, acct *Account) {
 	// Not the platform role: platform access is API and CLI only (spec
 	// §2), and a platform credential is minted with carlos services. Not
 	// the usage role either, switch on or off: usage credentials are
-	// minted with carlos services too (instance usage design §9).
+	// minted with carlos services too (instance usage design §9). Nor
+	// moderator, the ops account's alone.
 	for _, role := range svcrole.All() {
-		if role == svcrole.Platform || role == svcrole.Usage {
+		if role == svcrole.Platform || role == svcrole.Usage || role == svcrole.Moderator {
 			continue
 		}
 		p.ServiceRoles = append(p.ServiceRoles, string(role))
@@ -303,6 +294,10 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	// The form never offers usage, but a hand-made POST meets the same two
 	// refusals as the API door: the switch (the server's), then the app
 	// (the store's authority, said here before the passkey trip).
+	if role == svcrole.Moderator {
+		back("err", operatorCopy["mint.browser"])
+		return
+	}
 	if err := s.usageMintRefusal(role); err != nil {
 		back("err", usageCopyOff)
 		return
@@ -449,7 +444,7 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	// serviceScopeWords, not a second inline if: the pane, the audit row and
 	// the rotate response all have to say the scope the same way, and the
 	// API's own create door already speaks these exact words.
-	scope := serviceScopeWords(app)
+	scope := serviceScopeWords(string(role), app)
 	// serviceAuditKey, so an app-scoped credential's grant lands in THAT
 	// app's activity feed — the one place its owner looks (C38).
 	detail := "minted service credential " + name + " with role " + string(role) + " over " + scope + " (console)"
@@ -466,7 +461,7 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		Name: name, Role: string(role), Scope: scope, App: app, TeamScope: teamScope,
 		Rungs:    strings.ReplaceAll(canon, ",", ", "),
 		Commands: runs.FormatCommandList(commands),
-		Token:    secret, Doors: s.doorsFor(role), ScopeKnown: true,
+		Token:    secret, Doors: s.doorsFor(role),
 	})
 }
 
@@ -516,9 +511,10 @@ func (s *Server) handleServiceRotatePage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var secret string
+	var row CLIToken
 	err := s.serviceCredentialWrite(r.Context(), acct, serviceHandle{name: name}, "sql.RotateServicePrincipal", func(st *Store) error {
 		var err error
-		secret, err = st.RotateServicePrincipal(acct.ID, name, time.Now())
+		secret, row, err = st.RotateServicePrincipal(acct.ID, name, time.Now())
 		return err
 	})
 	if err != nil {
@@ -530,19 +526,11 @@ func (s *Server) handleServiceRotatePage(w http.ResponseWriter, r *http.Request)
 		back("err", "Could not rotate the credential — try again.")
 		return
 	}
-	// Read back for the audit's filing only (serviceAuditKey), the same
-	// best-effort lookup handleAPIServiceRotate makes: a failed read files
-	// the row under the credential's own name and costs nothing else.
-	row, found := s.findServiceCredential(acct.ID, serviceHandle{name: name})
 	s.audit(acct, serviceAuditKey(name, row.App), addr, "service-rotate",
-		"rotated the secret of service credential "+name+" (console)")
-	// found carries through to ScopeKnown (Minor 4): an operator re-arming a
-	// credential is shown WHAT they re-armed, and a read-back that failed
-	// says so rather than defaulting to "the whole account" — which would be
-	// wrong about exactly the credentials it matters most to be right about.
+		"rotated the secret of service credential "+name+serviceEndWords(row.ExpiresAt)+" (console)")
 	s.renderServiceSecret(w, r, addr, raw, acct, &ServiceSecretView{
-		Name: name, Role: row.Role, Scope: serviceScopeWords(row.App), App: row.App,
-		Token: secret, Rotated: true, ScopeKnown: found,
+		Name: name, Role: row.Role, Scope: serviceScopeWords(row.Role, row.App), App: row.App,
+		Token: secret, Rotated: true,
 	})
 }
 
@@ -651,9 +639,27 @@ func serviceHandleWords(h serviceHandle) string {
 	return h.id
 }
 
+// serviceEndWords is ", expires 2027-03-23" for a credential that ends, for an
+// activity entry, and "" for one that does not.
+func serviceEndWords(at time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	return ", " + serviceExpires(at)
+}
+
+// serviceExpires is the day a credential ends, as the pane and the activity
+// entries say it.
+func serviceExpires(at time.Time) string {
+	return fmt.Sprintf(operatorCopy["cred.expires"], at.UTC().Format("2006-01-02"))
+}
+
 // serviceScopeWords renders a credential's scope in the words the pane and
 // the audit trail both use.
-func serviceScopeWords(app string) string {
+func serviceScopeWords(role, app string) string {
+	if role == string(svcrole.Moderator) {
+		return operatorCopy["cred.scope"]
+	}
 	if app == "" {
 		return "the whole account"
 	}

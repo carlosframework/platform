@@ -39,9 +39,7 @@
 {{end}}
 {{if .IsOwner}}
 <h2>Service credentials</h2>
-<p class="small">Credentials a SERVER holds — a CI runner, a router, a job — not a person. Each one
-  is bound to this account, carries exactly one role, and never expires: revoking is the control,
-  and it works from here.</p>
+<p class="small">Credentials a server holds, such as a CI runner, a router or a job, rather than a person. Each one belongs to this account and has exactly one role. They don't expire, except a moderator credential, which lasts 90 days. To stop one, revoke it here.</p>
 {{/* The once-only secret block. The two "Reloading this page" sentences below
      are a CONTROL, not decoration (C47): this response is a 200 rather than a
      redirect, because a redirect would have to carry the plaintext somewhere
@@ -54,21 +52,13 @@
 {{with .ServiceSecret}}
 <div class="banner">
   {{if .Rotated}}
-  {{if .ScopeKnown}}
   <p><strong>New secret for {{.Name}} — role {{.Role}}, over {{.Scope}}:</strong></p>
-  {{else}}
-  <p><strong>New secret for {{.Name}}:</strong></p>
-  {{end}}
   {{else}}
   {{if .Rungs}}<p><strong>Minted {{.Name}}: role {{.Role}}, over {{.Scope}}, rungs {{.Rungs}}:</strong></p>{{else if .Commands}}<p><strong>Minted {{.Name}}: role {{.Role}}, over {{.Scope}}, commands {{.Commands}}:</strong></p>{{else if .TeamScope}}<p><strong>Minted {{.Name}}: role {{.Role}}, over {{.Scope}}, team scope {{.TeamScope}}:</strong></p>{{else}}<p><strong>Minted {{.Name}} — role {{.Role}}, over {{.Scope}}:</strong></p>{{end}}
   {{end}}
   <p><code>CARLOS_SERVICE_TOKEN={{.Token}}</code></p>
   <p class="small">Shown once. Only its hash is stored — a lost secret means rotate, not another
     look at this page.</p>
-  {{if and .Rotated (not .ScopeKnown)}}
-  <p class="small">This credential's role and scope could not be read back just now, so they are
-    not shown. Only the secret changed — the credential is otherwise exactly what it was.</p>
-  {{end}}
   {{if .Rotated}}
   <p class="small"><strong>Reloading this page rotates again</strong> and retires the secret
     above. Copy it before you reload — if you lose it, rotate once more and redistribute; nothing
@@ -109,12 +99,12 @@
   <tr>
     <td>{{if .Name}}{{.Name}}{{else}}<span class="small">(unnamed)</span>{{end}}</td>
     <td>{{.Role}}</td>
-    <td>{{if .App}}app {{.App}}{{else}}account-wide{{end}}</td>
+    <td>{{if eq .Role "moderator"}}{{serviceScope .Role .App}}{{else if .App}}app {{.App}}{{else}}account-wide{{end}}</td>
     <td>{{emptyOrDash .RungList}}</td>
     <td>{{emptyOrDash .CommandList}}</td>
     <td>{{emptyOrDash .Scope}}</td>
     <td>{{emptyOrDash .Label}}</td>
-    <td>{{if .RotatedAt.IsZero}}—{{else}}{{fmtTime .RotatedAt}}{{end}}</td>
+    <td>{{if .RotatedAt.IsZero}}—{{else}}{{fmtTime .RotatedAt}}{{end}}{{if not .NeverExpires}}<br><span class="small">{{serviceExpires .ExpiresAt}}</span>{{end}}</td>
     <td>{{if .LastUsed.IsZero}}—{{else}}{{fmtTime .LastUsed}}{{end}}</td>
     <td>{{emptyOrDash .Address}}</td>
     <td class="act">

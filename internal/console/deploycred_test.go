@@ -85,7 +85,7 @@ func TestDeployPrincipalReadsBackItsRungs(t *testing.T) {
 		t.Fatalf("CLIPrincipal = %+v, %v", p, ok)
 	}
 	// Review Focus 3: rotation keeps the rungs, and the old secret dies.
-	fresh, err := st.RotateServicePrincipal(1, "ci", now)
+	fresh, _, err := st.RotateServicePrincipal(1, "ci", now)
 	if err != nil {
 		t.Fatal(err)
 	}

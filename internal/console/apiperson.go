@@ -40,7 +40,7 @@ func (s *Server) handleAPIPerson(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	p, err := s.operatorPersonNamed(r.PathValue("address"))
+	p, err := s.operatorPersonNamed(r.Context(), r.PathValue("address"))
 	if err != nil {
 		log.Printf("console: api person: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not read this person. try again")

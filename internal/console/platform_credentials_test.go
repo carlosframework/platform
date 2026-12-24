@@ -714,7 +714,7 @@ func TestCustomerCredentialMintPausedAcrossRevokeAndRegrant(t *testing.T) {
 	var fresh string
 	status, out, _ = pausedMint(t, fx, set, p.Sqid, cust.Sqid, tok5, func() {
 		var err error
-		if fresh, err = fx.st.RotateServicePrincipal(p.ID, "cms-5", time.Now()); err != nil {
+		if fresh, _, err = fx.st.RotateServicePrincipal(p.ID, "cms-5", time.Now()); err != nil {
 			t.Error(err)
 		}
 	})

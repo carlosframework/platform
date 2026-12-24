@@ -171,7 +171,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	// resolved, whatever case it was typed in.
 	var actor, whoHref string
 	if q.Who != "" {
-		person, err := s.operatorPersonNamed(q.Who)
+		person, err := s.operatorPersonNamed(r.Context(), q.Who)
 		if err != nil {
 			log.Printf("console: activity person %q: %v", q.Who, err)
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -188,7 +188,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	f := feedKindOf(q.Kind).filter()
 	f.Actor = actor
 	if q.Account != "" {
-		a, err := s.store.OperatorAccountBySqid(q.Account)
+		a, err := s.store.OperatorAccountBySqidContext(r.Context(), q.Account)
 		if err != nil {
 			log.Printf("console: activity account %q: %v", q.Account, err)
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)

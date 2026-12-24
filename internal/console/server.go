@@ -73,8 +73,10 @@ import (
 var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
-	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
-	"fmtDay":  func(t time.Time) string { return t.UTC().Format("2 Jan 2006") },
+	"serviceScope":   serviceScopeWords,
+	"serviceExpires": serviceExpires,
+	"fmtTime":        func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	"fmtDay":         func(t time.Time) string { return t.UTC().Format("2 Jan 2006") },
 	// billingText is a billing page string (billingpage_copy.go).
 	"billingText": func(key string) string { return billingCopy[key] },
 	// alertText is an Alerts page or alert door string (alertpages.go).

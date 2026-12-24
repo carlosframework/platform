@@ -910,7 +910,7 @@ func TestRotationDoesNotResetTheBudget(t *testing.T) {
 			t.Fatalf("create %d = %d %v", i, status, out)
 		}
 	}
-	fresh, err := fx.st.RotateServicePrincipal(OpsAccountID, "hub", time.Now())
+	fresh, _, err := fx.st.RotateServicePrincipal(OpsAccountID, "hub", time.Now())
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
@@ -1087,7 +1087,7 @@ func TestServiceShipBudgetIsOwnAndKeyedByName(t *testing.T) {
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("service ship over budget = %d %v, want 429", status, out)
 	}
-	fresh, err := fx.st.RotateServicePrincipal(OpsAccountID, "shipper", time.Now())
+	fresh, _, err := fx.st.RotateServicePrincipal(OpsAccountID, "shipper", time.Now())
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}

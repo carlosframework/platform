@@ -422,6 +422,10 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/system/pdf":                      claimAPIRead(nil, "/api/cli/system/pdf", `"configured":false`, `"rendered_24h":0`, `"refused_24h":0`, `"failed_24h":0`),
 	"route GET /api/cli/system/media":                    claimAPIRead(nil, "/api/cli/system/media", `"configured":false`, `"checks":{}`, `"done_24h":0`, `"failed_24h":0`),
 	"route GET /api/cli/system/backups":                  claimAPIRead(nil, "/api/cli/system/backups", `"loaded":false`, `"regions":[`),
+	"route GET /api/cli/operator/people":                 claimAPIRead(nil, "/api/cli/operator/people", `"total":`, `"people":[`),
+	"route GET /api/cli/operator/people/{address}":       claimAPIRead(nil, "/api/cli/operator/people/paul@keymail.dev", `"apps_created":`, `"accounts":[`),
+	"route GET /api/cli/operator/accounts/{account}":     claimAPIRead(nil, "/api/cli/operator/accounts/bab", `"account":"bab"`, `"apps":[`),
+	"route GET /api/cli/operator/activity":               claimAPIRead(nil, "/api/cli/operator/activity", `"entries":[`),
 	"route GET /api/cli/system/incidents":                claimAPIRead(nil, "/api/cli/system/incidents", `"checks":`, `"incidents":[`),
 	"route GET /api/cli/system/geoip": func() claimProbe {
 		p := claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City")

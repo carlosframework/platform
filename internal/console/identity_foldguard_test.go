@@ -492,6 +492,7 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/oplegal.go: svgLogoOK: strings.ToLower(a.Name.Local)":                                                                                  {1, whySVG},
 	"internal/console/oplegal.go: svgLogoOK: strings.ToLower(t.Name.Local)":                                                                                  {1, whySVG},
 	"internal/console/opstore.go: <package>: sql: SELECT COUNT(*) FROM users WHERE address LIKE ?1 ESCAPE '\\'":                                              {1, whyOperatorSearch},
+	"internal/console/opstore.go: <package>: sql: AND (?2 = '' OR address LIKE ?3 ESCAPE '\\') AND (?4 = '' OR address LIKE ?5 ESCAPE '\\')":                 {1, whyOperatorSearch},
 	"internal/console/opstore.go: <package>: sql: WHERE ?1 = '' OR address LIKE ?2 ESCAPE '\\'":                                                              {1, whyOperatorSearch},
 	"internal/console/perfspeed.go: consoleSpeedRoute: strings.ToUpper(pm)":                                                                                  {1, whyURL},
 	"internal/console/plancaps.go: (*Server).customDomain: strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))":                                             {1, whyHost},

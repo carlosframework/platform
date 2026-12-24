@@ -166,6 +166,10 @@ route GET /api/cli/ops/people/{address}
 route GET /api/cli/platform/{account}/customers
 route GET /api/cli/platform/{account}/customers/{customer}
 route GET /api/cli/services/{account}
+route GET /api/cli/operator/accounts/{account}
+route GET /api/cli/operator/activity
+route GET /api/cli/operator/people
+route GET /api/cli/operator/people/{address}
 route GET /api/cli/status/instances
 route GET /api/cli/status/layout
 route GET /api/cli/store/approvals

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"net/url"
@@ -59,17 +60,17 @@ func opCanonicalAddress(address string) string {
 // lower-cased is reached by its own link even beside a lower-cased twin),
 // else the row with the address lower-cased, as canonicalAddress stores a
 // typed one. nil when neither exists.
-func (s *Server) operatorPersonNamed(address string) (*PersonDetail, error) {
+func (s *Server) operatorPersonNamed(ctx context.Context, address string) (*PersonDetail, error) {
 	raw := strings.TrimSpace(address)
 	if raw == "" {
 		return nil, nil
 	}
-	p, err := s.store.OperatorPerson(raw)
+	p, err := s.store.OperatorPerson(ctx, raw)
 	if err != nil || p != nil {
 		return p, err
 	}
 	if canon := opCanonicalAddress(raw); canon != raw {
-		return s.store.OperatorPerson(canon)
+		return s.store.OperatorPerson(ctx, canon)
 	}
 	return nil, nil
 }
@@ -109,7 +110,7 @@ func (s *Server) handlePerson(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	person, err := s.operatorPersonNamed(r.PathValue("address"))
+	person, err := s.operatorPersonNamed(r.Context(), r.PathValue("address"))
 	if err != nil {
 		log.Printf("console: person %q: %v", r.PathValue("address"), err)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)

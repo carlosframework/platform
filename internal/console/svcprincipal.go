@@ -248,6 +248,12 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		if r == svcrole.Mail && app == "" {
 			return Principal{}, false
 		}
+		// A moderator reads across accounts, so its mint rules are read
+		// back here: the ops account's own, bound to no app, and never one
+		// that lives forever.
+		if r == svcrole.Moderator && (accountID != OpsAccountID || app != "" || expires == 0) {
+			return Principal{}, false
+		}
 		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope,
 			CredentialID: credID, Commands: granted, Scope: teamScope}
 		// A platform credential is its own account's, bound to no app,
@@ -299,6 +305,27 @@ var ErrAccountScopedService = errors.New("console: a service-role credential mus
 // ErrAppScopedPlatform is a platform credential minted with an app. It
 // speaks for the whole platform account and is never bound to one app.
 var ErrAppScopedPlatform = errors.New("console: a platform credential is never bound to an app")
+
+// ModeratorTTL is how long a moderator credential lives from its mint and
+// from each rotate. It is the one service role that expires: it reads
+// across every account, so a forgotten one must stop by itself.
+const ModeratorTTL = 90 * 24 * time.Hour
+
+// ErrModeratorOpsOnly is a moderator credential minted outside the ops
+// account.
+var ErrModeratorOpsOnly = errors.New(operatorCopy["mint.ops_only"])
+
+// ErrAppScopedModerator is a moderator credential minted with an app.
+var ErrAppScopedModerator = errors.New(operatorCopy["mint.no_app"])
+
+// credentialExpiry is the expires_at a service credential of role gets when
+// its secret is made at now: 0, never, for every role but moderator.
+func credentialExpiry(role svcrole.Role, now time.Time) int64 {
+	if role == svcrole.Moderator {
+		return now.Add(ModeratorTTL).Unix()
+	}
+	return 0
+}
 
 // The usage mint refusals' sentences (instance usage copy, section G),
 // said verbatim by both mint doors.
@@ -432,7 +459,8 @@ func parseStoredCommands(s string) ([][]string, bool) {
 // what a GOOD name looks like stays at the console API (Task 6); this is
 // only "not empty".
 //
-// The token never expires (expires_at = 0), the same deliberate trade
+// The token never expires (expires_at = 0; a moderator is the exception,
+// credentialExpiry), the same deliberate trade
 // NewAppToken documents: a production path that silently dies on day 91 is a
 // worse failure than a long-lived credential whose rotation is one command.
 // Revocation is the control.
@@ -533,6 +561,12 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	if role == svcrole.Mail && app == "" {
 		return "", ErrAccountScopedMail
 	}
+	if role == svcrole.Moderator && accountID != OpsAccountID {
+		return "", ErrModeratorOpsOnly
+	}
+	if role == svcrole.Moderator && app != "" {
+		return "", ErrAppScopedModerator
+	}
 	canon, err := canonicalRungs(rungs)
 	if err != nil {
 		return "", err
@@ -619,8 +653,8 @@ func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app str
 	if _, err := tx.Exec(`INSERT INTO cli_tokens
 (token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name, rungs,
 credential_id, commands, scope, platform_account_id, platform_generation)
-VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name, canon,
+VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		hashToken(raw), mintedBy, now.Unix(), now.Unix(), credentialExpiry(role, now), cliKindService, accountID, app, string(role), name, canon,
 		credID, cmds, scope, platformAccountID, platformGeneration); err != nil {
 		return "", err
 	}
@@ -735,18 +769,22 @@ ORDER BY created_at DESC, token_hash`, accountID, cliKindService, cliKindApp)
 // is always empty: without it, RotateServicePrincipal(acctID, "") would match that
 // row (or, if the account somehow held more than one, all of them) and
 // rotate a credential the caller never named.
-func (s *Store) RotateServicePrincipal(accountID int64, name string, now time.Time) (string, error) {
+//
+// The second value is the row as rotated, from the same write: its Role, App
+// and ExpiresAt are what the new secret has.
+func (s *Store) RotateServicePrincipal(accountID int64, name string, now time.Time) (string, CLIToken, error) {
 	raw, err := randomToken()
 	if err != nil {
-		return "", err
+		return "", CLIToken{}, err
 	}
-	err = s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET token_hash = ?, rotated_at = ?, last_used = 0
-WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0 RETURNING kind, role, name`,
-		hashToken(raw), now.Unix(), cliKindService, accountID, name)
+	row, err := s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET token_hash = ?, rotated_at = ?, last_used = 0,
+expires_at = CASE WHEN role = ? THEN ? ELSE expires_at END
+WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0 RETURNING kind, role, name, app, expires_at`,
+		hashToken(raw), now.Unix(), string(svcrole.Moderator), credentialExpiry(svcrole.Moderator, now), cliKindService, accountID, name)
 	if err != nil {
-		return "", err
+		return "", CLIToken{}, err
 	}
-	return raw, nil
+	return raw, row, nil
 }
 
 // RevokeServicePrincipal soft-revokes a live, NAMED credential: UPDATE, not
@@ -760,39 +798,42 @@ WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0
 // exactly that reason. The same name != "" guard applies here, for
 // the same reason RotateServicePrincipal needs it.
 func (s *Store) RevokeServicePrincipal(accountID int64, name string, now time.Time) error {
-	return s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET revoked_at = ?
-WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0 RETURNING kind, role, name`,
+	_, err := s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET revoked_at = ?
+WHERE kind = ? AND account_id = ? AND name = ? AND name != '' AND revoked_at = 0 RETURNING kind, role, name, app, expires_at`,
 		now.Unix(), cliKindService, accountID, name)
+	return err
 }
 
 // retireServiceCredential runs a rotate's or a revoke's UPDATE of one
-// credential (update, ending RETURNING kind, role, name) and, in the same
+// credential (update, ending RETURNING kind, role, name, app, expires_at) and, in the same
 // transaction, when that credential is a platform credential, ends every
 // per-customer credential it minted (endPlatformMintsTx): a platform owner
 // rotating or revoking a leaked platform secret also ends what the secret
 // minted (final review, Fable I2). Nothing matched is ErrNoServicePrincipal.
 // The callers take no ctx (pre-flight C11).
-func (s *Store) retireServiceCredential(accountID int64, now time.Time, update string, args ...any) error {
+func (s *Store) retireServiceCredential(accountID int64, now time.Time, update string, args ...any) (CLIToken, error) {
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return CLIToken{}, err
 	}
 	defer tx.Rollback()
-	var kind, role, name string
-	err = tx.QueryRowContext(ctx, update, args...).Scan(&kind, &role, &name)
+	var row CLIToken
+	var expires int64
+	err = tx.QueryRowContext(ctx, update, args...).Scan(&row.Kind, &row.Role, &row.Name, &row.App, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNoServicePrincipal
+		return CLIToken{}, ErrNoServicePrincipal
 	}
 	if err != nil {
-		return err
+		return CLIToken{}, err
 	}
-	if kind == cliKindService && role == string(svcrole.Platform) && name != "" {
-		if err := endPlatformMintsTx(ctx, tx, accountID, name, now); err != nil {
-			return err
+	row.ExpiresAt = timeOrZero(expires)
+	if row.Kind == cliKindService && row.Role == string(svcrole.Platform) && row.Name != "" {
+		if err := endPlatformMintsTx(ctx, tx, accountID, row.Name, now); err != nil {
+			return CLIToken{}, err
 		}
 	}
-	return tx.Commit()
+	return row, tx.Commit()
 }
 
 // endPlatformMintsTx revokes, in tx, every live per-customer credential
@@ -842,9 +883,10 @@ func (s *Store) RevokeAccountToken(accountID int64, id string, now time.Time) er
 	}
 	// A link credential is bound to an account too, and is excluded: only
 	// rotate and unlink end one, because only they also end its channel.
-	return s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET revoked_at = ?
-WHERE token_hash = ? AND account_id = ? AND revoked_at = 0 AND kind != ? RETURNING kind, role, name`,
+	_, err := s.retireServiceCredential(accountID, now, `UPDATE cli_tokens SET revoked_at = ?
+WHERE token_hash = ? AND account_id = ? AND revoked_at = 0 AND kind != ? RETURNING kind, role, name, app, expires_at`,
 		now.Unix(), id, accountID, cliKindLink)
+	return err
 }
 
 // ---- rate limits keyed on the principal (Task 5, issue #220 consequence 1)

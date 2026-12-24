@@ -94,17 +94,25 @@ const (
 	// else; it is inside Admin's union, so every Admin credential reaches
 	// those doors too. It is always bound to one app.
 	Mail Role = "mail"
-	// Admin is the union of every role except Run, Team, Platform and
-	// Usage, plus ledgers, store and place. It is NOT "everything harmless":
+	// Moderator reads the operator doors (people, accounts and activity
+	// across the platform) and nothing else: an agent that watches for
+	// abuse holds it. It is minted only in the ops account, expires, and is
+	// deliberately outside the union Admin stands for, so an Admin
+	// credential never reads another account's people. Allow refuses it (it
+	// panics); a door admits it only through Exactly(Moderator)
+	// (spec 2026-12-23-operator-review-and-suspension-design.md §7).
+	Moderator Role = "moderator"
+	// Admin is the union of every role except Run, Team, Platform, Usage
+	// and Moderator, plus ledgers, store and place. It is NOT "everything harmless":
 	// store grant mints a path-scoped IAM user, which is a real handover.
-	// Run, Platform and Usage are reachable only through Exactly, and Team
+	// Those but Team are reachable only through Exactly, and Team
 	// only through Scoped, so an Admin principal cannot start a run, act for
 	// a platform account, or act inside a team's scope by being Admin.
 	Admin Role = "admin"
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Mail, Run, Team, Platform, Usage, Admin}
+var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Mail, Run, Team, Platform, Usage, Moderator, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.
@@ -182,6 +190,11 @@ func Allow(roles ...Role) Set {
 			// carry Usage at all.
 			panic("svcrole: Allow called with the usage role, which has one door; use Exactly(Usage, ...)")
 		}
+		if r == Moderator {
+			// Run's cut: an administrator must not reach the operator
+			// doors by being Admin.
+			panic("svcrole: Allow called with the moderator role, which Admin must not reach; use Exactly(Moderator)")
+		}
 		if r == Team {
 			// A team door is a scoped door: the console's cliScopedRoute
 			// is the only registration that may admit Team, because it is
@@ -198,7 +211,7 @@ func Allow(roles ...Role) Set {
 
 // Exactly builds the Set for a door that admits ONLY the roles listed. Unlike
 // Allow it does not add Admin: this is how a role outside Admin's union (Run,
-// Platform, Usage) is granted to a door, and how a door says "no administrator either".
+// Platform, Usage, Moderator) is granted to a door, and how a door says "no administrator either".
 //
 // Like Allow, it panics on an unparseable role, for the same reason: a
 // dropped role would be a door silently narrowed. Called with no arguments it

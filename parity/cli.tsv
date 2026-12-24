@@ -220,6 +220,10 @@ move offline start	customer	-	-	-	-	-
 move offline status	customer	-	-	-	-	-
 move resolve	customer	-	-	-	-	-
 move status	customer	-	-	-	-	-
+operator account	operator	-	-	-	-	-
+operator activity	operator	-	-	-	-	-
+operator people	operator	-	-	-	-	-
+operator person	operator	-	-	-	-	-
 ops ha-generations list	box-local	-	-	-	-	-
 ops ha-generations point	box-local	-	-	-	-	-
 ops ha-generations verify	box-local	-	-	-	-	-

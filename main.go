@@ -222,6 +222,7 @@ Your deployment — stand up and administer boxes, routes and accounts
   economics       bill: record the month's AWS bill; backhaul: what region
                    edges cost us this period
   status          --live: what every box last reported; --dry-run: leak check
+  operator        look up people, accounts and activity across the platform
   move            `+moveUsageWrapped()+`
 
 On the host — what systemd runs; rarely typed by hand

@@ -268,6 +268,23 @@ func TestActivityCreateLineNamesTheLabel(t *testing.T) {
 	if err != nil || len(events) == 0 || !strings.Contains(events[0].Detail, "created app cart in London (UK)") {
 		t.Fatalf("activity = %+v %v", events, err)
 	}
+	// The operator doors say it was created, and nothing of its region: that
+	// is a setting (operatorDetailActions).
+	op := cliToken(t, tb.fx, "paul@keymail.dev", "code-labels-operator")
+	if _, err := tb.fx.st.db.Exec(`UPDATE users SET operator = 1 WHERE address = 'paul@keymail.dev'`); err != nil {
+		t.Fatal(err)
+	}
+	var v operatorActivityAnswer
+	opGet(t, tb.fx, op, "activity?account="+tb.sqid, &v)
+	seen := false
+	for _, e := range v.Entries {
+		if e.Action == "create" && e.Untrusted.App == "cart" {
+			seen = e.Untrusted.Who == "paul@keymail.dev" && e.Untrusted.Detail == ""
+		}
+	}
+	if !seen {
+		t.Errorf("operator activity = %+v", v.Entries)
+	}
 }
 
 func TestFleetPagesUseTheBoxMap(t *testing.T) {

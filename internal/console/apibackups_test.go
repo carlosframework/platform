@@ -156,6 +156,8 @@ func backupsToken(t *testing.T, st *Store, accountID int64, name, app string, ro
 		rungs = []string{"edge"}
 	case svcrole.Run:
 		commands = [][]string{{"rake", "db:migrate"}}
+	case svcrole.Moderator:
+		return serviceToken(t, st, OpsAccountID, name, "", role) // the ops account's, never app-bound
 	default:
 		return serviceToken(t, st, accountID, name, app, role)
 	}

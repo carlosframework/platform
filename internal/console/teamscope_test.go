@@ -78,7 +78,7 @@ func TestTeamPrincipalReadsBackItsScopeAndRotationKeepsIt(t *testing.T) {
 	if !ok || p.Role != svcrole.Team || p.App != "docs" || p.Scope != "alta" || p.Rungs != nil || p.Commands != nil {
 		t.Fatalf("CLIPrincipal = %+v, %v", p, ok)
 	}
-	fresh, err := st.RotateServicePrincipal(1, "alta-docs", now)
+	fresh, _, err := st.RotateServicePrincipal(1, "alta-docs", now)
 	if err != nil {
 		t.Fatal(err)
 	}

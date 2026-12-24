@@ -658,6 +658,19 @@ unchanged.
   comparison spelled `"ETag"` matches nothing. Ordering is load-bearing too:
   recorder ABOVE the compressor (cache stores identity), usage counter BELOW it
   (tenants are billed for wire bytes), wrap site AFTER the upgrade branch.
+- **One credential reads across accounts: `moderator`** (accepted by Paul
+  2026-12-23, `docs/superpowers/specs/2026-12-23-operator-review-and-suspension-design.md`
+  §7). An agent that watches for abuse holds it. Its limits: only an owner of
+  the ops account mints one, in the ops account; it expires 90 days after its
+  mint or last rotate; it stops at the doors when its minter stops being an
+  ops owner; it reaches `/api/cli/operator/` and nothing else, and no other
+  role reaches those doors, `admin` included (`TestModeratorDoors`). The doors
+  return no IP address, token, setting, log or app data, and put everything a
+  customer can choose under a key named `untrusted`
+  (`TestOperatorDoorsMarkUntrusted`): a new field a customer can write goes
+  there too. Today it only reads. What it may do later (record verdicts,
+  suspend with evidence up to a private daily limit, never delete, never
+  write to an owner) is in the same section. Widening any of this needs Paul.
 - **A credential never mints a credential, with two exceptions.** The
   services, instance-token, door-key and email-credential doors are closed to
   every role (`closedDoors`, `mintDoors` in

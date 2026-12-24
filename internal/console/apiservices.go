@@ -87,6 +87,9 @@ type serviceView struct {
 	Created  string `json:"created"`
 	Rotated  string `json:"rotated"`
 	LastUsed string `json:"last_used"`
+	// Expires is when the current secret stops working, "" for never. Only
+	// a moderator's does (credentialExpiry).
+	Expires  string `json:"expires"`
 	MintedBy string `json:"minted_by"`
 	// There is deliberately no `revoked` field, though the brief's field
 	// list names one. ServicePrincipals filters revoked_at = 0 (a revoked
@@ -342,7 +345,8 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 	actor := auditActor(p, acct)
 	// Not trimmed: the stored form is the typed form, and a padded scope is
 	// refused by the grammar rather than quietly repaired (teamscope.go).
-	secret, err := s.store.NewServicePrincipalWithScopeContext(r.Context(), acct.ID, name, app, role, req.Rungs, req.Commands, req.Scope, actor, time.Now())
+	now := time.Now()
+	secret, err := s.store.NewServicePrincipalWithScopeContext(r.Context(), acct.ID, name, app, role, req.Rungs, req.Commands, req.Scope, actor, now)
 	if err != nil {
 		// Removed, or stepped down, while the request was in flight: the
 		// family's 404 and the owner gate's 403, as a fresh request gets.
@@ -378,6 +382,9 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, ErrAccountScopedMail):
 			jsonError(w, http.StatusBadRequest, mailInstanceCopy.MailNoApp)
 			return
+		case errors.Is(err, ErrModeratorOpsOnly), errors.Is(err, ErrAppScopedModerator):
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
 		case errors.Is(err, ErrAppScopedPlatform):
 			jsonError(w, http.StatusBadRequest, platformCopy["svc.platform_app"])
 			return
@@ -408,10 +415,7 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusInternalServerError, "could not mint the credential — try again")
 		return
 	}
-	scope := "the whole account"
-	if app != "" {
-		scope = "app " + app
-	}
+	scope := serviceScopeWords(string(role), app)
 	canon, _ := canonicalRungs(req.Rungs) // already validated by the mint
 	rungs := []string{}
 	if canon != "" {
@@ -421,7 +425,8 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 	if role == svcrole.Run {
 		commands = req.Commands // already validated by the mint
 	}
-	detail := "minted service credential " + name + " with role " + string(role) + " over " + scope + " (cli)"
+	ends := timeOrZero(credentialExpiry(role, now))
+	detail := "minted service credential " + name + " with role " + string(role) + " over " + scope + serviceEndWords(ends) + " (cli)"
 	switch role {
 	case svcrole.Deploy:
 		detail = fmt.Sprintf("minted service credential %s with role deploy over app %s, rungs %s (%s)", name, app, canon, "cli")
@@ -438,6 +443,7 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"name":     name,
 		"role":     string(role),
+		"expires":  serviceStamp(ends),
 		"app":      app,
 		"rungs":    rungs,
 		"commands": commands,
@@ -576,6 +582,7 @@ func (s *Server) handleAPIServiceList(w http.ResponseWriter, r *http.Request) {
 			Created:            serviceStamp(t.CreatedAt),
 			Rotated:            serviceStamp(t.RotatedAt),
 			LastUsed:           serviceStamp(t.LastUsed),
+			Expires:            serviceStamp(t.ExpiresAt),
 			MintedBy:           t.Address,
 		})
 	}
@@ -793,9 +800,10 @@ func (s *Server) handleAPIServiceRotate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var secret string
+	var row CLIToken
 	err := s.serviceCredentialWrite(r.Context(), acct, h, "sql.RotateServicePrincipal", func(st *Store) error {
 		var err error
-		secret, err = st.RotateServicePrincipal(acct.ID, name, time.Now())
+		secret, row, err = st.RotateServicePrincipal(acct.ID, name, time.Now())
 		return err
 	})
 	if err != nil {
@@ -811,17 +819,14 @@ func (s *Server) handleAPIServiceRotate(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusInternalServerError, "could not rotate the credential — try again")
 		return
 	}
-	// The row survives a rotation unchanged but for its secret, so this
-	// reads back the app it is scoped to and files the audit row there
-	// (serviceAuditKey). Best-effort: a failed read files under the name.
-	row, _ := s.findServiceCredential(acct.ID, h)
 	actor := auditActor(p, acct)
 	s.audit(acct, serviceAuditKey(name, row.App), actor, "service-rotate",
-		"rotated the secret of service credential "+name+" (cli)")
+		"rotated the secret of service credential "+name+serviceEndWords(row.ExpiresAt)+" (cli)")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":    name,
 		"account": acct.Sqid,
 		"token":   secret,
+		"expires": serviceStamp(row.ExpiresAt),
 	})
 }
 

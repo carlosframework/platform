@@ -197,7 +197,7 @@ func TestRotationKeepsCredentialIDAndCommands(t *testing.T) {
 	if !ok {
 		t.Fatal("does not resolve")
 	}
-	fresh, err := st.RotateServicePrincipal(1, "importer", now.Add(time.Minute))
+	fresh, _, err := st.RotateServicePrincipal(1, "importer", now.Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}

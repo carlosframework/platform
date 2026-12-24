@@ -27,6 +27,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -106,7 +107,7 @@ func TestAPISessionServiceCreateAndList(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	token, doors, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, "")
+	token, doors, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, "")
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -143,7 +144,7 @@ func TestAPISessionServiceCreateExactAccountID(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", "", nil, nil, ""); err != nil {
+	if _, _, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", "", nil, nil, ""); err != nil {
 		t.Fatalf("createService: %v", err)
 	}
 	if gotQuery != "exact=sqid" {
@@ -160,7 +161,7 @@ func TestAPISessionServiceCreateDuplicateName(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, ""); err == nil ||
+	if _, _, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, ""); err == nil ||
 		err.Error() != "a credential named amadan-hub already exists in this account" {
 		t.Fatalf("createService duplicate = %v, want the server's sentence", err)
 	}
@@ -178,7 +179,7 @@ func TestAPISessionServiceRotateAndRevoke(t *testing.T) {
 		gotPath = r.URL.Path
 		switch step {
 		case "rotate":
-			json.NewEncoder(w).Encode(map[string]any{"name": "amadan-hub", "account": "bab", "token": "fresh-secret"})
+			json.NewEncoder(w).Encode(map[string]any{"name": "amadan-hub", "account": "bab", "token": "fresh-secret", "expires": "2027-03-23T12:00:00Z"})
 		case "revoke":
 			json.NewEncoder(w).Encode(map[string]any{"result": "revoked", "matched": matched})
 		}
@@ -187,12 +188,12 @@ func TestAPISessionServiceRotateAndRevoke(t *testing.T) {
 	s := newTestSession(ts.URL)
 	acct := apiAcct{Seg: "bab"}
 
-	tok, err := s.rotateService(context.Background(), acct, "amadan-hub")
+	tok, expires, err := s.rotateService(context.Background(), acct, "amadan-hub")
 	if err != nil {
 		t.Fatalf("rotateService: %v", err)
 	}
-	if gotPath != "/api/cli/services/bab/amadan-hub/rotate" || tok != "fresh-secret" {
-		t.Fatalf("rotateService: path=%s token=%s", gotPath, tok)
+	if gotPath != "/api/cli/services/bab/amadan-hub/rotate" || tok != "fresh-secret" || expires != "2027-03-23T12:00:00Z" {
+		t.Fatalf("rotateService: path=%s token=%s expires=%s", gotPath, tok, expires)
 	}
 
 	step = "revoke"
@@ -225,13 +226,13 @@ func TestAPISessionServiceDoorsSurfaceServerErrors(t *testing.T) {
 	s := newTestSession(ts.URL)
 	acct := apiAcct{Seg: "bab"}
 
-	if _, _, _, _, _, err := s.createService(context.Background(), acct, "x", "publish", "", nil, nil, ""); err == nil {
+	if _, _, _, _, _, _, err := s.createService(context.Background(), acct, "x", "publish", "", nil, nil, ""); err == nil {
 		t.Fatal("createService against a 403 must error")
 	}
 	if _, err := s.listServices(context.Background(), acct); err == nil {
 		t.Fatal("listServices against a 403 must error")
 	}
-	if _, err := s.rotateService(context.Background(), acct, "x"); err == nil {
+	if _, _, err := s.rotateService(context.Background(), acct, "x"); err == nil {
 		t.Fatal("rotateService against a 403 must error")
 	}
 	if _, err := s.revokeService(context.Background(), acct, "x"); err == nil {
@@ -253,7 +254,7 @@ func TestAPISessionServiceCreateUnreadableBodyTellsOperatorToRecover(t *testing.
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, "")
+	_, _, _, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil, nil, "")
 	if err == nil {
 		t.Fatal("createService with an unreadable 201 body must error")
 	}
@@ -317,12 +318,19 @@ func newFakeServicesConsole(t *testing.T) *fakeServicesConsole {
 				{"id": strings.Repeat("d", 64), "name": "mangled", "role": "run", "app": "titogo",
 					"commands": [][]string{}, "commands_unreadable": true,
 					"created": "2026-10-24T00:00:00Z", "minted_by": "paul@keymail.dev"},
+				{"id": strings.Repeat("e", 64), "name": "watcher", "role": "moderator",
+					"created": "2026-12-23T00:00:00Z", "expires": "2027-03-23T00:00:00Z",
+					"minted_by": "owner@example.com"},
 			},
 		})
 	})
 	mux.HandleFunc("POST /api/cli/services/{account}/{name}/rotate", func(w http.ResponseWriter, r *http.Request) {
 		n := fc.tokenSeq.Add(1)
-		json.NewEncoder(w).Encode(map[string]any{"token": tokenFor(n)})
+		res := map[string]any{"token": tokenFor(n)}
+		if r.PathValue("name") == "watcher" {
+			res["expires"] = "2027-03-23T00:00:00Z"
+		}
+		json.NewEncoder(w).Encode(res)
 	})
 	mux.HandleFunc("POST /api/cli/services/{account}/{name}/revoke", func(w http.ResponseWriter, r *http.Request) {
 		fc.lastRevokeName.Store(r.PathValue("name"))
@@ -465,6 +473,65 @@ func TestRunServicesListPrintsEveryRow(t *testing.T) {
 	for _, want := range []string{"amadan-hub", "publish", "titogo", "instance", "router"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("services ls stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestServicesListSaysWhenEachExpires: a moderator's end, and "-" for a
+// credential that has none.
+func TestServicesListSaysWhenEachExpires(t *testing.T) {
+	servicesCLIFixture(t)
+	buf := captureStdout(t)
+	RunServices([]string{"ls", "-account", "bab"})
+	out := buf.String()
+	if !strings.Contains(out, "LAST USED") || !strings.Contains(out, operatorCopy["cred.column"]) {
+		t.Fatalf("no expiry column:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		want := "-"
+		switch f[0] {
+		case "watcher":
+			want = "2027-03-23T00:00:00Z"
+		case "amadan-hub":
+		default:
+			continue
+		}
+		if got := f[len(f)-2]; got != want {
+			t.Errorf("%s expires %q, want %q:\n%s", f[0], got, want, line)
+		}
+	}
+}
+
+// TestServicesModeratorWords: create says what a moderator covers, and
+// rotate says when the new secret ends. Another credential's rotation says
+// nothing about an end.
+func TestServicesModeratorWords(t *testing.T) {
+	servicesCLIFixture(t)
+	buf := captureStdout(t)
+	RunServices([]string{"create", "-role", "moderator", "-account", "bab", "watcher"})
+	if out := buf.String(); !strings.Contains(out, operatorCopy["cred.scope"]) || strings.Contains(out, "account-wide") {
+		t.Errorf("create:\n%s", out)
+	}
+	ends := fmt.Sprintf(operatorCopy["mint.expires"], "2027-03-23")
+	buf.Reset()
+	RunServices([]string{"rotate", "-account", "bab", "watcher"})
+	if !strings.Contains(buf.String(), ends) {
+		t.Errorf("rotate:\n%s", buf)
+	}
+	buf.Reset()
+	RunServices([]string{"rotate", "-account", "bab", "--json", "watcher"})
+	if !strings.Contains(buf.String(), `"expires": "2027-03-23T00:00:00Z"`) {
+		t.Errorf("rotate --json:\n%s", buf)
+	}
+	for _, args := range [][]string{{"rotate", "-account", "bab", "amadan-hub"}, {"rotate", "-account", "bab", "--json", "amadan-hub"}} {
+		buf.Reset()
+		RunServices(args)
+		if out := buf.String(); strings.Contains(strings.ToLower(out), "expires") || strings.HasSuffix(out, "\n\n") {
+			t.Errorf("%q says an end it does not have:\n%s", args, out)
 		}
 	}
 }
@@ -856,7 +923,7 @@ func TestAPISessionServiceCreateCarriesRungs(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, gotRungs, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "ci", "deploy", "hello", []string{"edge", "canary"}, nil, "")
+	_, _, gotRungs, _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "ci", "deploy", "hello", []string{"edge", "canary"}, nil, "")
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -912,7 +979,7 @@ func TestAPISessionServiceCreateCarriesCommands(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, _, gotCommands, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "imp", "run", "hello", nil,
+	_, _, _, gotCommands, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "imp", "run", "hello", nil,
 		[][]string{{"import", "classic"}}, "")
 	if err != nil {
 		t.Fatalf("createService: %v", err)

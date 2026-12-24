@@ -364,7 +364,7 @@ func TestExactlyPlatformAdmitsOnlyPlatform(t *testing.T) {
 }
 
 // The usage role (instance usage design §9): in the catalogue after
-// Platform and before Admin, outside Admin's union, refused by Allow, and
+// Platform and before Moderator, outside Admin's union, refused by Allow, and
 // admitted only by a door registered through Exactly.
 func TestUsageIsInTheCatalogueAndOutsideAdminsUnion(t *testing.T) {
 	got, ok := Parse("usage")
@@ -376,8 +376,8 @@ func TestUsageIsInTheCatalogueAndOutsideAdminsUnion(t *testing.T) {
 	if i < 0 {
 		t.Fatalf("All() = %v; want it to contain usage", all)
 	}
-	if i == 0 || all[i-1] != Platform || i+1 >= len(all) || all[i+1] != Admin {
-		t.Errorf("All() = %v; want usage after platform and before admin", all)
+	if i == 0 || all[i-1] != Platform || i+1 >= len(all) || all[i+1] != Moderator {
+		t.Errorf("All() = %v; want usage after platform and before moderator", all)
 	}
 	if !Exactly(Usage).Permits(Usage) {
 		t.Error("Exactly(Usage).Permits(Usage) = false; want true")
@@ -411,6 +411,41 @@ func TestAllowPanicsOnUsage(t *testing.T) {
 				}
 				if msg, _ := got.(string); !strings.Contains(msg, "Exactly(Usage") {
 					t.Errorf("Allow(%v) panic = %v; want it to say to use Exactly(Usage, ...)", roles, got)
+				}
+			}()
+			Allow(roles...)
+		}()
+	}
+}
+
+// The moderator role (operator review design §7): in the catalogue after
+// Usage and before Admin, outside Admin's union, refused by Allow, and
+// admitted only by a door registered through Exactly.
+func TestModeratorIsOutsideAdminsUnion(t *testing.T) {
+	if got, ok := Parse("moderator"); !ok || got != Moderator {
+		t.Fatalf(`Parse("moderator") = %q, %v; want %q, true`, got, ok, Moderator)
+	}
+	all := All()
+	if i := slices.Index(all, Moderator); i < 1 || all[i-1] != Usage || i+1 >= len(all) || all[i+1] != Admin {
+		t.Errorf("All() = %v; want moderator after usage and before admin", all)
+	}
+	if s := Exactly(Moderator); !s.Permits(Moderator) || s.Permits(Admin) {
+		t.Errorf("Exactly(Moderator) = %v; want moderator alone", s.Roles())
+	}
+	for _, r := range all {
+		switch r {
+		case Run, Team, Platform, Usage, Moderator:
+			continue
+		}
+		if Allow(r).Permits(Moderator) {
+			t.Errorf("Allow(%s) permits moderator", r)
+		}
+	}
+	for _, roles := range [][]Role{{Moderator}, {Admin, Moderator}} {
+		func() {
+			defer func() {
+				if msg, _ := recover().(string); !strings.Contains(msg, "Exactly(Moderator)") {
+					t.Errorf("Allow(%v) panic = %q; want it to say to use Exactly(Moderator)", roles, msg)
 				}
 			}()
 			Allow(roles...)

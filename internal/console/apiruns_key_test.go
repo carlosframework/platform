@@ -501,7 +501,7 @@ func TestRunKeyLookupRoleMatrix(t *testing.T) {
 			continue
 		}
 		app, rungs := "shop", []string(nil)
-		if r == svcrole.Admin {
+		if r == svcrole.Admin || r == svcrole.Moderator {
 			app = ""
 		}
 		if r == svcrole.Deploy {

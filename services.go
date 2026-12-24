@@ -34,7 +34,7 @@ import (
 
 const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
 
-  create --role <publish|deploy|instance|operate|service|mail|run|usage|admin> [--app <app>] [--account <sqid|name>] [--json] <name>
+  create --role <publish|deploy|instance|operate|service|mail|run|usage|moderator|admin> [--app <app>] [--account <sqid|name>] [--json] <name>
                   mint a credential a SERVER holds, bound to this account —
                   not to you. Unlike your own CLI token, its reach is fixed
                   at mint: adding you to another account later does not widen
@@ -50,6 +50,7 @@ const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
                   --role run needs --app and --commands, the command
                   prefixes it may run: --commands "import classic,import sync".
                   mail: give an app's instances their own email senders and addresses. Can't deploy, pause, raise a cap or read who was emailed.
+                  moderator: read people, accounts and activity across the platform. Ops account only. Expires after 90 days.
                   Words are matched exactly, from the start of the command.
                   --json prints one JSON object and nothing else, the bare
                   secret in its "secret" field: carlos services create
@@ -173,8 +174,8 @@ func validServiceHandle(handle string) error {
 // help and create's usage line, at package level so a test can read the
 // role lists they name (TestServicesHelpNamesEveryRole).
 const (
-	servicesCreateRoleHelp = "role: publish, deploy, instance, operate, service, mail, run, team, usage or admin (required)"
-	servicesCreateUsage    = "usage: carlos services create --role <publish|deploy|instance|operate|service|mail|run|team|usage|admin> [--app <app>] " +
+	servicesCreateRoleHelp = "role: publish, deploy, instance, operate, service, mail, run, team, usage, moderator or admin (required)"
+	servicesCreateUsage    = "usage: carlos services create --role <publish|deploy|instance|operate|service|mail|run|team|usage|moderator|admin> [--app <app>] " +
 		"[--rungs <list>] [--commands <list>] [--scope <name>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--json] <name>"
 )
 
@@ -242,7 +243,7 @@ func runServicesCreate(args []string) {
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	}
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	token, doors, gotRungs, gotCommands, gotScope, err := sess.createService(context.Background(), acct, name, roleV, appV, rungsV, commandsV, scopeV)
+	token, doors, gotRungs, gotCommands, gotScope, expires, err := sess.createService(context.Background(), acct, name, roleV, appV, rungsV, commandsV, scopeV)
 	if err != nil {
 		log.Fatalf("services create: %v", err)
 	}
@@ -250,7 +251,7 @@ func runServicesCreate(args []string) {
 		err := writeServiceJSON(jsonOut, serviceCreatedJSON{
 			Name: name, Account: acct.Seg, App: appV, Role: roleV,
 			Rungs: orEmpty(gotRungs), Commands: orEmpty(gotCommands), Scope: gotScope,
-			Doors: orEmpty(doors), Secret: token,
+			Doors: orEmpty(doors), Secret: token, Expires: expires,
 		})
 		if err != nil {
 			log.Fatal(serviceSecretUnwritten("services create", "created", acct.Seg, name, err))
@@ -258,6 +259,7 @@ func runServicesCreate(args []string) {
 		return
 	}
 	printServiceCreated(acct.Seg, name, roleV, appV, gotRungs, gotCommands, gotScope, token, doors)
+	printServiceExpiry(expires)
 }
 
 // roleNames is svcrole's catalogue as strings, read from the package rather
@@ -316,6 +318,9 @@ type serviceCreatedJSON struct {
 	Scope    string     `json:"scope"`
 	Doors    []string   `json:"doors"`
 	Secret   string     `json:"secret"`
+	// Expires is when the credential stops working, RFC 3339; left out for
+	// one that never does.
+	Expires string `json:"expires,omitempty"`
 }
 
 // serviceRotatedJSON is `services rotate --json`. The rotate door answers
@@ -324,6 +329,7 @@ type serviceRotatedJSON struct {
 	Name    string `json:"name"`
 	Account string `json:"account"`
 	Secret  string `json:"secret"`
+	Expires string `json:"expires,omitempty"`
 }
 
 // servicesJSONStdout is --json's stdout discipline: a script reads stdout
@@ -374,7 +380,9 @@ func orEmpty[T any](s []T) []T {
 // the doors it reaches, how to deliver it, and how to revoke it.
 func printServiceCreated(acctSeg, name, role, app string, rungs []string, commands [][]string, teamScope string, token string, doors []string) {
 	scope := "account-wide"
-	if app != "" {
+	if role == string(svcrole.Moderator) {
+		scope = operatorCopy["cred.scope"]
+	} else if app != "" {
 		scope = "app " + app
 	}
 	if role == string(svcrole.Deploy) {
@@ -436,7 +444,7 @@ func runServicesList(args []string) {
 		return
 	}
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tROLE\tAPP\tRUNGS\tCOMMANDS\tSCOPE\tLABEL\tCREATED\tROTATED\tLAST USED\tMINTED BY")
+	fmt.Fprintln(w, "NAME\tROLE\tAPP\tRUNGS\tCOMMANDS\tSCOPE\tLABEL\tCREATED\tROTATED\tLAST USED\t"+operatorCopy["cred.column"]+"\tMINTED BY")
 	for _, r := range rows {
 		name, label, app := r.Name, r.Label, r.App
 		if name == "" {
@@ -469,7 +477,10 @@ func runServicesList(args []string) {
 		if teamScope == "" {
 			teamScope = "-"
 		}
-		created, rotated, lastUsed := r.Created, r.Rotated, r.LastUsed
+		created, rotated, lastUsed, expires := r.Created, r.Rotated, r.LastUsed, r.Expires
+		if expires == "" {
+			expires = "-"
+		}
 		if created == "" {
 			created = "-"
 		}
@@ -479,8 +490,8 @@ func runServicesList(args []string) {
 		if lastUsed == "" {
 			lastUsed = "-"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			name, r.Role, app, rungs, cmds, teamScope, label, created, rotated, lastUsed, r.MintedBy)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			name, r.Role, app, rungs, cmds, teamScope, label, created, rotated, lastUsed, expires, r.MintedBy)
 	}
 	w.Flush()
 }
@@ -513,17 +524,21 @@ func runServicesRotate(args []string) {
 		fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	}
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	token, err := sess.rotateService(context.Background(), acct, name)
+	token, expires, err := sess.rotateService(context.Background(), acct, name)
 	if err != nil {
 		log.Fatalf("services rotate: %v", err)
 	}
 	if *asJSON {
-		if err := writeServiceJSON(jsonOut, serviceRotatedJSON{Name: name, Account: acct.Seg, Secret: token}); err != nil {
+		if err := writeServiceJSON(jsonOut, serviceRotatedJSON{Name: name, Account: acct.Seg, Secret: token, Expires: expires}); err != nil {
 			log.Fatal(serviceSecretUnwritten("services rotate", "rotated", acct.Seg, name, err))
 		}
 		return
 	}
 	printServiceRotated(acct.Seg, name, token)
+	if expires != "" {
+		fmt.Fprintln(stdout)
+		printServiceExpiry(expires)
+	}
 }
 
 // printServiceRotated is the ONE place a rotated secret reaches stdout —

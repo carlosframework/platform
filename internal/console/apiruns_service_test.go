@@ -134,7 +134,7 @@ func TestRunRoleMatrix(t *testing.T) {
 			continue
 		}
 		app, rungs := "shop", []string(nil)
-		if r == svcrole.Admin {
+		if r == svcrole.Admin || r == svcrole.Moderator {
 			app = "" // the widest Admin there is
 		}
 		if r == svcrole.Deploy {
@@ -330,7 +330,7 @@ func TestRunRemintedNameDoesNotInheritRuns(t *testing.T) {
 	third := runServiceToken(t, fx.st, "rotated", "shop", importClassic)
 	fx.transition(t, provision.RunExpire(id))
 	rid := fx.startAs(t, third, serviceMeta())
-	rotated, err := fx.st.RotateServicePrincipal(OpsAccountID, "rotated", time.Now())
+	rotated, _, err := fx.st.RotateServicePrincipal(OpsAccountID, "rotated", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

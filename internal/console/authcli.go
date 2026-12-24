@@ -527,7 +527,7 @@ func (s *Server) cliGateRefused(allow svcrole.Set, h http.HandlerFunc, refused f
 			return
 		}
 		if p.Kind == PrincipalService && !allow.Permits(p.Role) {
-			if demoOperatorPath(r.URL.Path) {
+			if demoOperatorPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, operatorDoorPrefix) {
 				http.NotFound(w, r)
 				return
 			}

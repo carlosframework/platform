@@ -141,7 +141,7 @@ func TestRotateKeepsTheNameAndKillsTheOldSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServicePrincipal: %v", err)
 	}
-	fresh, err := s.RotateServicePrincipal(acct.ID, "hub", now)
+	fresh, _, err := s.RotateServicePrincipal(acct.ID, "hub", now)
 	if err != nil {
 		t.Fatalf("RotateServicePrincipal: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestRotateAndRevokeIgnoreLegacyNamelessRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAppToken: %v", err)
 	}
-	if _, err := s.RotateServicePrincipal(acct.ID, "", now); err == nil {
+	if _, _, err := s.RotateServicePrincipal(acct.ID, "", now); err == nil {
 		t.Fatal("RotateServicePrincipal(\"\") succeeded against a legacy row; want a refusal")
 	}
 	if err := s.RevokeServicePrincipal(acct.ID, "", now); err == nil {
@@ -551,7 +551,7 @@ func TestRotateAdvancesRotatedAtLeavesCreatedAt(t *testing.T) {
 		t.Fatalf("NewServicePrincipal: %v", err)
 	}
 	rotated := minted.Add(48 * time.Hour)
-	if _, err := s.RotateServicePrincipal(acct.ID, "hub", rotated); err != nil {
+	if _, _, err := s.RotateServicePrincipal(acct.ID, "hub", rotated); err != nil {
 		t.Fatalf("RotateServicePrincipal: %v", err)
 	}
 	toks, err := s.ServicePrincipals(acct.ID)
