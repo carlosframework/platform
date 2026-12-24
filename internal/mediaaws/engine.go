@@ -51,10 +51,14 @@ func NewEngine(c Config, api ECSAPI) media.Engine {
 // The execution is both startedBy (how recovery finds the task) and the
 // idempotency token (a retried call cannot start a second task).
 func runTaskInput(c Config, taskDefinition string, req media.RunRequest) *ecs.RunTaskInput {
+	codec := []ecstypes.KeyValuePair{{Name: aws.String(media.PayloadEnv), Value: aws.String(string(req.Payload))}}
+	if req.Progress != "" {
+		codec = append(codec, ecstypes.KeyValuePair{Name: aws.String(media.ProgressEnv), Value: aws.String(req.Progress)})
+	}
 	overrides := &ecstypes.TaskOverride{ContainerOverrides: []ecstypes.ContainerOverride{
 		{
 			Name:        aws.String(media.ContainerCodec),
-			Environment: []ecstypes.KeyValuePair{{Name: aws.String(media.PayloadEnv), Value: aws.String(string(req.Payload))}},
+			Environment: codec,
 		},
 		{
 			Name: aws.String(media.ContainerDeadline),

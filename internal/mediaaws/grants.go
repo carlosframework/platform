@@ -155,12 +155,11 @@ func realPresigner(region, endpoint string, client aws.HTTPClient) presignFunc {
 		if r.Method == http.MethodGet {
 			return pc.PresignGetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(r.Bucket), Key: aws.String(r.Key), IfMatch: aws.String(r.IfMatch)})
 		}
-		return pc.PresignPutObject(ctx, &s3.PutObjectInput{
-			Bucket:      aws.String(r.Bucket),
-			Key:         aws.String(r.Key),
-			IfNoneMatch: aws.String(r.IfNoneMatch),
-			ContentType: aws.String(r.ContentType),
-		}, func(o *s3.PresignOptions) {
+		in := &s3.PutObjectInput{Bucket: aws.String(r.Bucket), Key: aws.String(r.Key), ContentType: aws.String(r.ContentType)}
+		if r.IfNoneMatch != "" {
+			in.IfNoneMatch = aws.String(r.IfNoneMatch) // "" would sign an empty header
+		}
+		return pc.PresignPutObject(ctx, in, func(o *s3.PresignOptions) {
 			o.ClientOptions = append(o.ClientOptions, func(c *s3.Options) {
 				c.APIOptions = append(c.APIOptions, func(stack *middleware.Stack) error {
 					return stack.Build.Add(signContentType{r.ContentType}, middleware.After)
@@ -208,13 +207,14 @@ func marshalPolicy(statements ...policyStatement) (string, error) {
 
 // grantPolicy narrows the conversion role to one execution: read the store's
 // objects, write under its derived/ prefix, and write this execution's one
-// result object.
+// result object and one progress object.
 func grantPolicy(bucket, results, execution string) (string, error) {
 	return marshalPolicy(
 		policyStatement{Effect: "Allow", Action: "s3:GetObject", Resource: "arn:aws:s3:::" + bucket + "/*"},
 		policyStatement{Effect: "Allow", Action: "s3:PutObject", Resource: []string{
 			"arn:aws:s3:::" + bucket + "/" + derivedPrefix + "*",
 			"arn:aws:s3:::" + results + "/" + media.ResultKey(execution),
+			"arn:aws:s3:::" + results + "/" + media.ProgressKey(execution),
 		}},
 	)
 }
@@ -287,7 +287,7 @@ func validETag(s string) bool {
 	return true
 }
 
-// Grant presigns one execution's five transfers with a session narrowed to
+// Grant presigns one execution's transfers with a session narrowed to
 // that execution, and answers them and the session's expiry.
 func (g *grants) Grant(ctx context.Context, r media.GrantRequest) (media.Transfers, time.Time, error) {
 	if err := g.checkStoreBucket(r.Bucket); err != nil {
@@ -306,7 +306,7 @@ func (g *grants) Grant(ctx context.Context, r media.GrantRequest) (media.Transfe
 	}
 	t, err := g.presignAll(ctx, creds, r)
 	if errors.Is(err, errCredentialMoved) {
-		// The five signatures straddled midnight UTC, the credential scope's
+		// The signatures straddled midnight UTC, the credential scope's
 		// date. The next round is on one day.
 		t, err = g.presignAll(ctx, creds, r)
 	}
@@ -334,10 +334,12 @@ func (g *grants) assumeSession(ctx context.Context, name, policy string) (aws.Cr
 	return creds, nil
 }
 
-// errCredentialMoved is five presigned URLs whose shared parameters differ.
+// errCredentialMoved is presigned URLs whose shared parameters differ.
 var errCredentialMoved = &adapterError{op: "grant", what: "the presigned transfers do not share one credential"}
 
-// presignAll presigns the five transfers and compacts them.
+// presignAll presigns the five transfers and the progress object's, and
+// compacts them. The progress PUT is the only one that may overwrite: the
+// codec writes it again as the encode goes, and nothing is decided from it.
 func (g *grants) presignAll(ctx context.Context, creds aws.Credentials, r media.GrantRequest) (media.Transfers, error) {
 	var t media.Transfers
 	sign := func(req presignRequest) (media.Transfer, error) {
@@ -380,6 +382,14 @@ func (g *grants) presignAll(ctx context.Context, creds aws.Credentials, r media.
 		return media.Transfers{}, err
 	}
 	t.Result = result
+	progress, err := sign(presignRequest{Method: http.MethodPut, Bucket: g.c.ResultsBucket, Key: media.ProgressKey(r.Execution), ContentType: "application/json"})
+	if err != nil {
+		return media.Transfers{}, err
+	}
+	if t.ProgressTransfer("").URL != progress.URL {
+		return media.Transfers{}, errPresignShape // the codec could not find it
+	}
+	t.Progress = progress.Query
 	return t, nil
 }
 
@@ -574,14 +584,29 @@ func (g *grants) freshHead(s *headSession) S3API {
 	return nil
 }
 
-// ReadResult reads the result object with the console's role, at most one
-// byte past the limit, so an oversized object is recognised without being
-// read. The range is not trusted to have been honoured.
+// ReadResult reads the result object with the console's role.
 func (g *grants) ReadResult(ctx context.Context, execution string) ([]byte, error) {
+	return g.readBounded(ctx, media.ResultKey(execution), media.MaxResultBytes)
+}
+
+// ReadProgress reads the progress object with the console's role. The key
+// is written into no policy, but an execution that is not one names no
+// object of this deployment's.
+func (g *grants) ReadProgress(ctx context.Context, execution string) ([]byte, error) {
+	if !validExecution(execution) {
+		return nil, media.ErrNotFound
+	}
+	return g.readBounded(ctx, media.ProgressKey(execution), media.MaxProgressBytes)
+}
+
+// readBounded reads one object of the results bucket, at most one byte past
+// limit, so an oversized object is recognised without being read. The range
+// is not trusted to have been honoured.
+func (g *grants) readBounded(ctx context.Context, key string, limit int64) ([]byte, error) {
 	out, err := g.console.GetObject(ctx, &s3.GetObjectInput{
 		Bucket:              aws.String(g.c.ResultsBucket),
-		Key:                 aws.String(media.ResultKey(execution)),
-		Range:               aws.String(fmt.Sprintf("bytes=0-%d", media.MaxResultBytes)),
+		Key:                 aws.String(key),
+		Range:               aws.String(fmt.Sprintf("bytes=0-%d", limit)),
 		ExpectedBucketOwner: aws.String(g.c.AccountID),
 	})
 	switch {
@@ -596,11 +621,11 @@ func (g *grants) ReadResult(ctx context.Context, execution string) ([]byte, erro
 		return nil, opError("s3 GetObject", err)
 	}
 	defer out.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(out.Body, media.MaxResultBytes+1))
+	b, err := io.ReadAll(io.LimitReader(out.Body, limit+1))
 	if err != nil {
 		return nil, opError("s3 GetObject", err)
 	}
-	if len(b) > media.MaxResultBytes {
+	if int64(len(b)) > limit {
 		return nil, media.ErrResultTooLarge
 	}
 	return b, nil

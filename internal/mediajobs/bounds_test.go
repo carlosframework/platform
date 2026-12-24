@@ -53,6 +53,9 @@ func (s *stall) Grant(ctx context.Context, _ media.GrantRequest) (media.Transfer
 func (s *stall) ReadResult(ctx context.Context, _ string) ([]byte, error) {
 	return nil, s.wait(ctx, "ReadResult")
 }
+func (s *stall) ReadProgress(ctx context.Context, _ string) ([]byte, error) {
+	return nil, s.wait(ctx, "ReadProgress")
+}
 func (s *stall) DeleteResult(ctx context.Context, _ string) error { return s.wait(ctx, "DeleteResult") }
 func (s *stall) DeleteOutputs(ctx context.Context, _ string, _ []string) error {
 	return s.wait(ctx, "DeleteOutputs")
@@ -70,7 +73,7 @@ func TestEveryCallIsBounded(t *testing.T) {
 	want := map[string]time.Duration{
 		"Run": EngineCallTimeout, "Describe": EngineCallTimeout, "Stop": EngineCallTimeout, "CheckRevision": EngineCallTimeout,
 		"ListByStartedBy": EngineListTimeout,
-		"Head":            GrantsCallTimeout, "Grant": GrantsCallTimeout, "ReadResult": GrantsCallTimeout,
+		"Head":            GrantsCallTimeout, "Grant": GrantsCallTimeout, "ReadResult": GrantsCallTimeout, "ReadProgress": GrantsCallTimeout,
 		"DeleteResult": GrantsCallTimeout, "DeleteOutputs": GrantsCallTimeout,
 		"Current": StoreCheckTimeout,
 	}
@@ -105,6 +108,7 @@ func TestEveryCallIsBounded(t *testing.T) {
 				"Head":            func() error { _, err := d.Grants.Head(ctx, "b", "k"); return err },
 				"Grant":           func() error { _, _, err := d.Grants.Grant(ctx, media.GrantRequest{}); return err },
 				"ReadResult":      func() error { _, err := d.Grants.ReadResult(ctx, "x"); return err },
+				"ReadProgress":    func() error { _, err := d.Grants.ReadProgress(ctx, "x"); return err },
 				"DeleteResult":    func() error { return d.Grants.DeleteResult(ctx, "x") },
 				"DeleteOutputs":   func() error { return d.Grants.DeleteOutputs(ctx, "b", nil) },
 				"Current":         func() error { _, err := d.Stores.Current(ctx, "a", "p"); return err },

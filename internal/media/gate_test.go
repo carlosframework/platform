@@ -438,9 +438,10 @@ func TestEngineCommandConstants(t *testing.T) {
 // cannot see because it reads the revision, not the run. The console
 // builds every override from RunRequest (plan 3's adapter Run, pinned by
 // its TestRunTaskInput), so RunRequest carries no command: a new field
-// here fails this test and has to be weighed against the gate.
+// here fails this test and has to be weighed against the gate. Progress
+// is the value of one environment variable the codec reads (ProgressEnv).
 func TestRunRequestNamesNoCommand(t *testing.T) {
-	want := []string{"Execution", "Class", "Payload", "DeadlineS", "GrantExpiry", "EphemeralGiB"}
+	want := []string{"Execution", "Class", "Payload", "Progress", "DeadlineS", "GrantExpiry", "EphemeralGiB"}
 	rt := reflect.TypeOf(RunRequest{})
 	var got []string
 	for i := 0; i < rt.NumField(); i++ {

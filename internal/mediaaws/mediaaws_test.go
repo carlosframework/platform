@@ -497,6 +497,19 @@ func TestRunTaskInput(t *testing.T) {
 	if api.runs[1].Overrides.EphemeralStorage != nil {
 		t.Fatal("ephemeral storage sent with no size")
 	}
+
+	// The progress transfer travels beside the payload, which an engine
+	// image from before it decodes strictly.
+	req.Progress = "X-Amz-Signature=abc"
+	if _, err := NewEngine(c, api).Run(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range api.runs[2].Overrides.ContainerOverrides {
+		if aws.ToString(o.Name) == media.ContainerCodec && !reflect.DeepEqual(envOf(o),
+			map[string]string{media.PayloadEnv: string(req.Payload), media.ProgressEnv: req.Progress}) {
+			t.Fatalf("codec environment: %v", envOf(o))
+		}
+	}
 }
 
 // TestRunTaskOverrideFits measures what the real SDK puts on the wire for
@@ -549,7 +562,7 @@ func TestRunTaskOverrideFits(t *testing.T) {
 		return answer(req, 200, map[string]string{"Content-Type": "application/x-amz-json-1.1"}, `{"tasks":[{"taskArn":"arn:task/1"}],"failures":[]}`), nil
 	})
 	_, err = NewEngine(c, client).Run(context.Background(), media.RunRequest{Execution: testExec, Class: media.ClassKey{Preset: media.PresetVideo720p, Class: media.ClassLong},
-		Payload: payload, DeadlineS: 3000, GrantExpiry: expiry, EphemeralGiB: 48})
+		Payload: payload, Progress: transfers.Progress, DeadlineS: 3000, GrantExpiry: expiry, EphemeralGiB: 48})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,7 +1312,8 @@ func TestGrantSessionPolicy(t *testing.T) {
 	want := `{"Version":"2012-10-17","Statement":[` +
 		`{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::carlos-store-abc/*"},` +
 		`{"Effect":"Allow","Action":"s3:PutObject","Resource":["arn:aws:s3:::carlos-store-abc/derived/*",` +
-		`"arn:aws:s3:::carlos-deployment-results/media-results/` + testExec + `.json"]}]}`
+		`"arn:aws:s3:::carlos-deployment-results/media-results/` + testExec + `.json",` +
+		`"arn:aws:s3:::carlos-deployment-results/media-results/` + testExec + `.progress.json"]}]}`
 	if policy != want {
 		t.Fatalf("session policy:\n got %s\nwant %s", policy, want)
 	}
@@ -1468,6 +1482,9 @@ func fakePresigner(mutate func(call int, r presignRequest, p *v4.PresignedHTTPRe
 		}
 		if r.ContentType != "" {
 			h.Set("Content-Type", r.ContentType)
+			if r.IfNoneMatch == "" {
+				signed = "content-type%3B" + signed
+			}
 		}
 		p := &v4.PresignedHTTPRequest{Method: r.Method, SignedHeader: h,
 			URL: "https://" + r.Bucket + ".s3.test/" + url.PathEscape(r.Key) +
@@ -1487,7 +1504,7 @@ func TestGrantPresignsOnceMoreWhenTheCredentialScopeMoves(t *testing.T) {
 	// The first round crosses midnight on its last transfer; the second
 	// round is all on one day.
 	f, calls := fakePresigner(func(n int, _ presignRequest, p *v4.PresignedHTTPRequest) {
-		if n == 5 {
+		if n == 6 {
 			p.URL = strings.Replace(p.URL, "20261118%2F", "20261119%2F", 1)
 		}
 	})
@@ -1495,22 +1512,22 @@ func TestGrantPresignsOnceMoreWhenTheCredentialScopeMoves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 10 {
-		t.Fatalf("presigned %d times, want two rounds of five", calls.Load())
+	if calls.Load() != 12 {
+		t.Fatalf("presigned %d times, want two rounds of six", calls.Load())
 	}
 	if strings.Contains(tr.Shared, "20261119") {
 		t.Fatalf("the shared parameters came from the failed round: %s", tr.Shared)
 	}
 
 	always, calls := fakePresigner(func(n int, _ presignRequest, p *v4.PresignedHTTPRequest) {
-		if n%5 == 0 {
+		if n%6 == 0 {
 			p.URL = strings.Replace(p.URL, "20261118%2F", "20261119%2F", 1)
 		}
 	})
 	if _, _, err := NewGrants(testConfig(), staticAssume(expires), &stubS3{}, withPresigner(always)).Grant(context.Background(), grantRequest()); err == nil {
 		t.Fatal("transfers that never share one credential were granted")
 	}
-	if calls.Load() != 10 {
+	if calls.Load() != 12 {
 		t.Fatalf("presigned %d times, want exactly one more round", calls.Load())
 	}
 }
@@ -1804,7 +1821,7 @@ func TestCompactRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transfers := append(append([]media.Transfer{tr.Source}, tr.Outputs...), tr.Result)
+	transfers := append(append([]media.Transfer{tr.Source}, tr.Outputs...), tr.Result, tr.ProgressTransfer(tr.Progress))
 	if len(originals) != len(transfers) {
 		t.Fatalf("%d presigned, %d transfers", len(originals), len(transfers))
 	}
@@ -1843,6 +1860,33 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += n
 	return n, err
+}
+
+// TestReadProgressBounded: the progress object is read from its own key
+// and never past its small limit; an execution that is not one reads
+// nothing.
+func TestReadProgressBounded(t *testing.T) {
+	var in *s3.GetObjectInput
+	size := media.MaxProgressBytes
+	g := NewGrants(testConfig(), staticAssume(time.Now()), &stubS3{getObject: func(i *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
+		in = i
+		return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(make([]byte, size)))}, nil
+	}})
+	if b, err := g.ReadProgress(context.Background(), testExec); err != nil || len(b) != size {
+		t.Fatalf("ReadProgress = %d bytes, %v", len(b), err)
+	}
+	if aws.ToString(in.Bucket) != testResults || aws.ToString(in.Key) != media.ProgressKey(testExec) ||
+		aws.ToString(in.Range) != "bytes=0-64" || aws.ToString(in.ExpectedBucketOwner) != testAccount {
+		t.Fatalf("GetObject input: %+v", in)
+	}
+	size++
+	if _, err := g.ReadProgress(context.Background(), testExec); !errors.Is(err, media.ErrResultTooLarge) {
+		t.Fatalf("one byte over: %v", err)
+	}
+	in = nil
+	if _, err := g.ReadProgress(context.Background(), "../x"); !errors.Is(err, media.ErrNotFound) || in != nil {
+		t.Fatalf("not an execution: %v, %+v", err, in)
+	}
 }
 
 func TestReadResultBounded(t *testing.T) {
@@ -2922,6 +2966,27 @@ func TestHandlerTransfersAgainstASigningStore(t *testing.T) {
 	key := r.OutputPrefix + "video.mp4"
 	if obj := store.objects["/"+testBucket+"/"+key]; string(obj) != "output video.mp4" {
 		t.Fatalf("stored output: %q", obj)
+	}
+
+	// The progress object's PUT, rebuilt as the codec rebuilds it, is
+	// signed, and is the one that may overwrite.
+	for _, body := range []string{`{"percent":4}`, `{"percent":9}`} {
+		x := tr.ProgressTransfer(tr.Progress)
+		req, err := http.NewRequest(x.Method, tr.URL(x), strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range x.Header {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := store.objects["/"+testResults+"/"+media.ProgressKey(testExec)]; resp.StatusCode != http.StatusOK || string(got) != body {
+			t.Fatalf("progress PUT: %d, stored %q", resp.StatusCode, got)
+		}
 	}
 
 	// A header other than the signed one is refused by the signature.

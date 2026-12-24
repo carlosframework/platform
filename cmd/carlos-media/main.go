@@ -6,7 +6,7 @@
 //     from the environment, media.DeadlineEnv and media.ExpiryEnv, and
 //     takes no argument.
 //   - codec: the conversion handler (internal/mediahandler), reading
-//     media.PayloadEnv and taking no argument.
+//     media.PayloadEnv and media.ProgressEnv and taking no argument.
 //   - selftest <video|audio>, drill <name>: rollout checks (plan 3
 //     Task 7; selftest.go in internal/mediahandler, drill.go here).
 //   - version: prints the build.
@@ -88,10 +88,10 @@ func deadlineCommand(rest []string) int {
 }
 
 // codecCommand is the codec container's entry. It takes no argument
-// (the gate compares the command whole), reads the payload and removes
-// it from the environment, so the job is not inherited by the children
-// the handler starts, and answers mediahandler.Run's exit. Log lines go
-// to stderr, the task's log.
+// (the gate compares the command whole), reads the payload and the
+// progress transfer and removes them from the environment, so the job is
+// not inherited by the children the handler starts, and answers
+// mediahandler.Run's exit. Log lines go to stderr, the task's log.
 //
 // mediahandler.Run catches SIGTERM (ECS stopping the task): it kills
 // ffmpeg and every descendant, writes no result and exits 143.
@@ -104,7 +104,9 @@ func codecCommand(rest []string, stderr io.Writer) int {
 	}
 	payload := os.Getenv(media.PayloadEnv)
 	os.Unsetenv(media.PayloadEnv)
-	cfg := mediahandler.Config{Logf: func(format string, args ...any) {
+	progress := os.Getenv(media.ProgressEnv)
+	os.Unsetenv(media.ProgressEnv)
+	cfg := mediahandler.Config{Progress: progress, Logf: func(format string, args ...any) {
 		fmt.Fprintf(stderr, format+"\n", args...)
 	}}
 	// Background: the task's own end (the deadline container, or ECS

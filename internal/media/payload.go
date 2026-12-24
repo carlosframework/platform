@@ -23,13 +23,17 @@ type Transfer struct {
 	Header map[string]string `json:"h,omitempty"` // the exact signed headers to send
 }
 
-// Transfers are the five presigned requests of one execution.
+// Transfers are the five presigned requests of one execution, and the
+// progress object's.
 type Transfers struct {
 	Shared    string     `json:"s"` // the four shared parameters, raw, joined by "&"
 	Source    Transfer   `json:"src"`
 	OutPrefix string     `json:"op"`
 	Outputs   []Transfer `json:"out"`
 	Result    Transfer   `json:"res"`
+	// Progress is the progress PUT's own query. It travels in ProgressEnv,
+	// never in the payload (progress.go).
+	Progress string `json:"-"`
 }
 
 // URL is the full presigned URL of x: its base (x.URL, or OutPrefix + Name

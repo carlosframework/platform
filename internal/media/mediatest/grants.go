@@ -43,6 +43,7 @@ type FakeGrants struct {
 
 	Objects        map[string]Object
 	Results        map[string][]byte   // execution → result object bytes
+	Progress       map[string][]byte   // execution → progress object bytes
 	Granted        map[string][]string // output "bucket/key" → executions ever granted a PUT on it
 	Deleted        []string            // "bucket/key" of every delete, in order
 	ResultTooLarge map[string]bool     // executions whose ReadResult answers ErrResultTooLarge
@@ -70,6 +71,9 @@ func (g *FakeGrants) init() {
 	}
 	if g.Results == nil {
 		g.Results = map[string][]byte{}
+	}
+	if g.Progress == nil {
+		g.Progress = map[string][]byte{}
 	}
 	if g.Granted == nil {
 		g.Granted = map[string][]string{}
@@ -116,7 +120,7 @@ func (g *FakeGrants) head(bucket, key string) (media.ObjectHead, error) {
 	return media.ObjectHead{Size: o.Size, ETag: o.ETag}, nil
 }
 
-// Grant presigns the five transfers and records each output key as
+// Grant presigns the transfers and records each output key as
 // granted to r.Execution.
 func (g *FakeGrants) Grant(ctx context.Context, r media.GrantRequest) (media.Transfers, time.Time, error) {
 	g.mu.Lock()
@@ -165,6 +169,9 @@ func (g *FakeGrants) Grant(ctx context.Context, r media.GrantRequest) (media.Tra
 		return media.Transfers{}, time.Time{}, err
 	}
 	t.Result = media.Transfer{URL: base, Method: "PUT", Query: rest, Header: map[string]string{"Content-Type": "application/json", "If-None-Match": "*"}}
+	if _, t.Progress, err = split("PUT", g.deploymentBucket(), media.ProgressKey(r.Execution), "PutObject", "content-type%3Bhost", ""); err != nil {
+		return media.Transfers{}, time.Time{}, err
+	}
 	return t, expiry, nil
 }
 
@@ -259,7 +266,8 @@ var ErrPreconditionFailed = errors.New("mediatest: precondition failed")
 // Put is a create-only PUT (If-None-Match: *) of body through a URL built
 // from Grant's transfers, as S3 answers it: ErrDenied for a URL never
 // presigned, or expired; ErrPreconditionFailed when the object exists;
-// otherwise the object is written, a result object into Results. An object
+// otherwise the object is written, a result object into Results. A progress
+// object's PUT is not create-only: it goes into Progress each time. An object
 // that was deleted is absent here, as it is in S3 once every version of
 // it is gone; in a versioned bucket a PUT also succeeds over a delete
 // marker, so it is absent to a create-only PUT either way. It is how a test
@@ -276,6 +284,10 @@ func (g *FakeGrants) Put(rawURL string, body []byte) error {
 		return media.ErrDenied // the source's GET: its signature is for GET
 	}
 	if bucket == g.deploymentBucket() {
+		if execution, ok := strings.CutSuffix(strings.TrimPrefix(key, "media-results/"), ".progress.json"); ok {
+			g.Progress[execution] = append([]byte(nil), body...)
+			return nil
+		}
 		execution := strings.TrimSuffix(strings.TrimPrefix(key, "media-results/"), ".json")
 		if media.ResultKey(execution) != key {
 			return media.ErrDenied
@@ -334,6 +346,19 @@ func (g *FakeGrants) ReadResult(ctx context.Context, execution string) ([]byte, 
 	}
 	if len(b) > media.MaxResultBytes {
 		return nil, media.ErrResultTooLarge
+	}
+	return append([]byte(nil), b...), nil
+}
+
+// ReadProgress answers the execution's progress object: ErrNotFound when
+// absent.
+func (g *FakeGrants) ReadProgress(ctx context.Context, execution string) ([]byte, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.init()
+	b, ok := g.Progress[execution]
+	if !ok {
+		return nil, media.ErrNotFound
 	}
 	return append([]byte(nil), b...), nil
 }

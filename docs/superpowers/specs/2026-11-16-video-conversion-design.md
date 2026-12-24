@@ -1298,6 +1298,39 @@ standing key (R-K).
 11. **Codec licences.** The engine encodes H.264 and AAC with Debian's
     ffmpeg. Accept that position or have it checked before flagship. A
     question, not a recommendation.
+- **A10, how far a video has got** (Paul, 2026-12-24; asked for by
+  Woodstar, whose composer could only spin while a video converted). A
+  `GET` of a running `video-720p` job answers `"percent"`, 0 to 99: how
+  much of the video has been encoded. It is left out until the first 1%
+  is encoded (so while the task starts and downloads), for `audio-aac`,
+  and whenever nothing says. Where this differs from §5.4, §5.5 or A8, it
+  overrides them.
+  - **A hint, not state.** ffmpeg's own report (`-progress pipe:1`) gives
+    the output time so far; over the duration being converted, that is the
+    percentage. The codec PUTs it to `media-results/<execution>.progress.json`
+    when it has grown, at most every 3 seconds, so at most 100 times. No
+    state, charge, cleanup or error is decided from it. A PUT that fails
+    or hangs never delays or fails the job, and three failures in a row
+    end the reporting. The console reads at most 64 bytes of it, when an
+    app asks, and takes only `{"percent": 0..99}`.
+  - **A sixth transfer, the only one that may overwrite.** The session
+    policy names the one extra key; the module's roles already cover
+    `media-results/*`, so no infrastructure changes. Whoever holds the
+    transfer, a compromised codec included, can write that one key until
+    the grant expires, any number of times and at any size a PUT allows.
+    Every other transfer makes one object at most, so this is the one
+    whose total has no bound but the hour: at a sustained 1 Gbit/s,
+    about 450 GB. That gives a wrong percentage and noncurrent versions
+    kept until the results prefix's lifecycle rules remove them (A8).
+    Cleanup does not delete them. Accepted: the cost is small, it is the
+    deployment's own bucket, and nothing reads past its first few bytes.
+  - **Its own environment variable.** The codec decodes the payload
+    strictly, so an image from before this would refuse every job whose
+    payload had a new field. The transfer goes in `CARLOS_MEDIA_PROGRESS`,
+    which such an image ignores: console and image roll in either order,
+    and `percent` appears once both have. Only the presigned query's own
+    part is sent, since the overrides are limited to 8,192 characters; the
+    URL and the shared parameters follow from the result's transfer.
 
 ## 13. Review log
 

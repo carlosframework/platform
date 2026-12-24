@@ -186,6 +186,11 @@ func ResultKey(execution string) string {
 	return "media-results/" + execution + ".json"
 }
 
+// ProgressKey is the progress object's key, beside the result's.
+func ProgressKey(execution string) string {
+	return "media-results/" + execution + ".progress.json"
+}
+
 // ValidKey reports whether key may name a source: non-empty, at most 512
 // bytes, valid UTF-8, no byte below 0x20 and no 0x7f, no "." or ".."
 // segment, and not under derived/.
@@ -348,6 +353,7 @@ const (
 	ContainerDeadline = "deadline"
 
 	PayloadEnv  = "CARLOS_MEDIA_JOB"
+	ProgressEnv = "CARLOS_MEDIA_PROGRESS" // progress.go
 	DeadlineEnv = "CARLOS_MEDIA_DEADLINE_S"
 	ExpiryEnv   = "CARLOS_MEDIA_GRANT_EXPIRY"
 )

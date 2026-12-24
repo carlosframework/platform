@@ -42,6 +42,7 @@ type mediaJobAnswer struct {
 	Preset      string           `json:"preset"`
 	Class       string           `json:"class"`
 	SubmittedAt time.Time        `json:"submitted_at"`
+	Percent     *int             `json:"percent,omitempty"` // GET of a running job, once known
 	Error       *mediaJobError   `json:"error,omitempty"`
 	Source      *mediaJobSource  `json:"source,omitempty"`
 	FFmpeg      string           `json:"ffmpeg,omitempty"`
@@ -465,5 +466,34 @@ func (s *Server) handleAPIMediaGet(w http.ResponseWriter, r *http.Request) {
 		mediaRefuse(w, http.StatusNotFound, "job_not_found", mediaText("media.job_not_found"))
 		return
 	}
-	writeJSON(w, http.StatusOK, s.mediaAnswer(job))
+	a := s.mediaAnswer(job)
+	a.Percent = s.mediaPercent(ctx, job)
+	writeJSON(w, http.StatusOK, a)
+}
+
+// mediaProgressTimeout bounds the read of a running job's progress, which
+// must not hold up the answer it is only a part of.
+const mediaProgressTimeout = 2 * time.Second
+
+// mediaPercent is how much of a running job's video has been encoded, nil
+// when nothing says: no engine, a job that is not running, a preset or an
+// engine image that reports none, an encode not yet begun, or a store that
+// did not answer. The object is a hint (media.Progress), so its absence is
+// never an error, nor logged on every poll.
+func (s *Server) mediaPercent(ctx context.Context, j mediajobs.Job) *int {
+	grants := s.mediaCfg().MediaGrants
+	if grants == nil || j.State != "running" || j.Preset != media.PresetVideo720p || j.Execution == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, mediaProgressTimeout)
+	defer cancel()
+	b, err := grants.ReadProgress(ctx, j.Execution)
+	if err != nil {
+		return nil
+	}
+	p, err := media.ParseProgress(b)
+	if err != nil {
+		return nil
+	}
+	return &p.Percent
 }

@@ -175,6 +175,8 @@ A job is `queued` while it waits for a place, `running` while the engine works o
 
 Encrypted files fail as `unsupported_container`. For `needs_long_class`, send the same `POST` again with `"class": "long"`. That is a new job.
 
+While a `video-720p` job is running, the answer can include `percent`, a whole number from 0 to 99: how much of the video has been encoded. It is missing until encoding starts, and whenever the figure isn't available. Wait for `done` rather than for a number.
+
 ## Serving
 
 The playlist names the video by the relative URL `video.mp4`, and a player looks for it beside wherever the playlist came from. So serve the playlist from your app's own origin, next to a route for the MP4, for example `/media/<id>/video.m3u8` and `/media/<id>/video.mp4`. Never redirect the playlist.

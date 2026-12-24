@@ -12,6 +12,7 @@ type RunRequest struct {
 	Execution    string
 	Class        ClassKey
 	Payload      []byte // JSON of Payload
+	Progress     string // Transfers.Progress, for ProgressEnv; "" for none
 	DeadlineS    int64
 	GrantExpiry  time.Time
 	EphemeralGiB int
@@ -88,12 +89,15 @@ type Grants interface {
 	// Head is the conversion role's HEAD: ErrNotFound, or ErrDenied (an
 	// infected object lands here).
 	Head(ctx context.Context, bucket, key string) (ObjectHead, error)
-	// Grant presigns one execution's five transfers with the conversion
-	// role and answers them and their expiry.
+	// Grant presigns one execution's five transfers, and its progress
+	// object's, with the conversion role and answers them and their expiry.
 	Grant(ctx context.Context, r GrantRequest) (Transfers, time.Time, error)
 	// ReadResult reads the result object with the console's role, bounded
 	// to MaxResultBytes: ErrNotFound, ErrResultTooLarge.
 	ReadResult(ctx context.Context, execution string) ([]byte, error)
+	// ReadProgress reads the progress object with the console's role, at
+	// most a little over MaxProgressBytes: ErrNotFound.
+	ReadProgress(ctx context.Context, execution string) ([]byte, error)
 	// DeleteResult deletes the result object; absent is success.
 	DeleteResult(ctx context.Context, execution string) error
 	// DeleteOutputs deletes outputs with the console's role; absent is

@@ -233,6 +233,27 @@ func (s *s3Server) payload(t *testing.T, preset string, data []byte, limit int64
 	}
 }
 
+// progress presigns the progress object's PUT, on the grant payload made,
+// and answers its own query (media.ProgressEnv's value). Its shared
+// parameters are the payload's: the clock has not moved between them.
+func (s *s3Server) progress(t *testing.T) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := strings.TrimSuffix(resultPath, ".json") + ".progress.json"
+	tr := s.transfers[resultPath]
+	sig := strings.Repeat("5", 64)
+	tr.query = strings.Replace(strings.Replace(tr.query, tr.signature, sig, 1), "%3Bif-none-match", "", 1)
+	tr.signature, tr.signed = sig, []string{"content-type"}
+	tr.values = map[string]string{"content-type": "application/json"}
+	s.transfers[path] = tr
+	_, _, rest, err := media.SplitPresigned(s.srv.URL + path + "?" + tr.query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rest
+}
+
 // secrets are the strings no log line or error may contain.
 func (s *s3Server) secrets() []string {
 	s.mu.Lock()

@@ -10,21 +10,25 @@ import (
 	"github.com/carlosframework/platform/internal/mediahandler"
 )
 
-// TestCodecDispatch: "codec" reads media.PayloadEnv, removes it from the
-// environment (so no child inherits the transfers), logs to stderr and
-// answers the handler's exit; with an argument it is refused before it
+// TestCodecDispatch: "codec" reads media.PayloadEnv and media.ProgressEnv,
+// removes them from the environment (so no child inherits the transfers),
+// logs to stderr and answers the handler's exit; with an argument it is refused before it
 // reads anything.
 func TestCodecDispatch(t *testing.T) {
 	scratch := t.TempDir()
 	t.Setenv(mediahandler.ScratchEnv, scratch)
 
 	t.Setenv(media.PayloadEnv, `{"v":2}`)
+	t.Setenv(media.ProgressEnv, "X-Amz-Signature=ab")
 	var stdout, stderr bytes.Buffer
 	if code := dispatch([]string{media.CodecCommand}, &stdout, &stderr); code != media.ExitFailed {
 		t.Fatalf("codec with a bad payload = %d, want %d", code, media.ExitFailed)
 	}
 	if _, ok := os.LookupEnv(media.PayloadEnv); ok {
 		t.Error("codec left the payload in its environment")
+	}
+	if _, ok := os.LookupEnv(media.ProgressEnv); ok {
+		t.Error("codec left the progress transfer in its environment")
 	}
 	if stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), "codec: payload refused: ") || strings.Count(stderr.String(), "\n") != 1 {
 		t.Errorf("codec printed %q / %q, want one refusal line on stderr", stdout.String(), stderr.String())

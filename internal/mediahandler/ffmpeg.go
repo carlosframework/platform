@@ -239,7 +239,7 @@ func volumeFilter(gainDB float64) string {
 // when the poster was sought past 0, it is taken again from the first
 // frame, and only that run's failure fails the job.
 func encodeVideo(ctx context.Context, cfg Config, p media.Payload, demuxer string, f probeFacts) error {
-	if err := encode(ctx, cfg, "video", videoArgs(cfg, f, p, demuxer)); err != nil {
+	if err := encodeReporting(ctx, cfg, p, f, videoArgs(cfg, f, p, demuxer)); err != nil {
 		return err
 	}
 	poster := outPath(cfg, videoNames[2])

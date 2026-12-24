@@ -531,9 +531,19 @@ func TestGetDoneAnswerShape(t *testing.T) {
 		t.Fatalf("executions %v tasks %v", execs, tasks)
 	}
 	x, arn := execs[0], tasks[0].ARN
-	if r := f.get(sub.job.ID); r.status != 200 || r.job.State != "running" {
+	if r := f.get(sub.job.ID); r.status != 200 || r.job.State != "running" || r.job.Percent != nil {
 		t.Fatalf("running GET %d %s", r.status, r.raw)
 	}
+	// The engine reports how far it has got; anything else at the progress
+	// key leaves the answer as it was.
+	for raw, want := range map[string]string{`{"percent":0}`: `"percent":0`, `{"percent":42}`: `"percent":42`, `{"percent":420}`: "", "<p>": ""} {
+		f.grants.Progress[x] = []byte(raw)
+		r := f.get(sub.job.ID)
+		if r.status != 200 || r.job.State != "running" || strings.Contains(r.raw, "percent") != (want != "") || !strings.Contains(r.raw, want) {
+			t.Fatalf("running GET with progress %s: %d %s", raw, r.status, r.raw)
+		}
+	}
+	f.grants.Progress[x] = []byte(`{"percent":99}`)
 	etag := "9b2cf535f27731c974343645a3985328"
 	prefix := media.OutputPrefix(mediaTestKey, etag, media.PresetVideo720p, x)
 	outs := []media.OutputFact{
@@ -557,6 +567,9 @@ func TestGetDoneAnswerShape(t *testing.T) {
 	f.clock = f.clock.Add(2 * time.Minute)
 	if err := f.srv.media.Pass(ctx, f.clock); err != nil {
 		t.Fatal(err)
+	}
+	if r := f.get(sub.job.ID); r.job.State != "done" || r.job.Percent != nil {
+		t.Fatalf("done GET %d %s", r.status, r.raw)
 	}
 	r := f.get(sub.job.ID)
 	if r.status != 200 || r.job.State != "done" || r.job.Error != nil {

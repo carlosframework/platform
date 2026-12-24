@@ -147,7 +147,7 @@ func (r *Runner) Run(ctx context.Context, req media.RunRequest) (string, error) 
 		Path:      r.Binary,
 		Args:      []string{r.Binary, media.CodecCommand},
 		Dir:       scratch,
-		Env:       codecEnv(r.Env, string(req.Payload), scratch),
+		Env:       codecEnv(r.Env, req, scratch),
 		Stdout:    r.Log,
 		Stderr:    r.Log,
 		WaitDelay: waitDelay,
@@ -207,13 +207,17 @@ func newScratch(root string) (string, error) {
 }
 
 // codecEnv is the codec's whole environment: extra (tests only), then
-// the payload, PATH, the scratch and TMPDIR in it. Nothing of the
-// runner's own environment is passed on, and where extra names one of
-// the four, exec keeps the last value, the runner's.
-func codecEnv(extra []string, payload, scratch string) []string {
+// the payload, the progress transfer when there is one, PATH, the scratch
+// and TMPDIR in it. Nothing of the runner's own environment is passed on,
+// and where extra names one of these, exec keeps the last value, the
+// runner's.
+func codecEnv(extra []string, req media.RunRequest, scratch string) []string {
 	env := append([]string(nil), extra...)
+	if req.Progress != "" {
+		env = append(env, media.ProgressEnv+"="+req.Progress)
+	}
 	return append(env,
-		media.PayloadEnv+"="+payload,
+		media.PayloadEnv+"="+string(req.Payload),
 		codecPath,
 		mediahandler.ScratchEnv+"="+scratch,
 		"TMPDIR="+filepath.Join(scratch, "tmp"),

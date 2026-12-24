@@ -432,6 +432,7 @@ func (j *Jobs) launch(ctx context.Context, l *Launch, now time.Time) (started bo
 		Execution:    job.Execution,
 		Class:        media.ClassKey{Preset: job.Preset, Class: job.Class},
 		Payload:      body,
+		Progress:     transfers.Progress,
 		DeadlineS:    job.DeadlineS,
 		GrantExpiry:  expiry,
 		EphemeralGiB: media.EphemeralGiB(job.Bytes),

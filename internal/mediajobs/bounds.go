@@ -34,7 +34,7 @@ const (
 	// requests in one call: two paginated ListTasks (RUNNING and STOPPED)
 	// and their DescribeTasks. Twice the single-request bound.
 	EngineListTimeout = 60 * time.Second
-	// GrantsCallTimeout bounds one object call: a HEAD, a presign of five
+	// GrantsCallTimeout bounds one object call: a HEAD, a presign of six
 	// transfers (which may first refresh the conversion role's credentials
 	// through STS), a result read of at most media.MaxResultBytes, or a
 	// delete of at most three keys. Each is one or two small S3 or STS
@@ -137,6 +137,12 @@ func (b boundedGrants) ReadResult(ctx context.Context, execution string) ([]byte
 	ctx, cancel := context.WithTimeout(ctx, b.d)
 	defer cancel()
 	return b.g.ReadResult(ctx, execution)
+}
+
+func (b boundedGrants) ReadProgress(ctx context.Context, execution string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.d)
+	defer cancel()
+	return b.g.ReadProgress(ctx, execution)
 }
 
 func (b boundedGrants) DeleteResult(ctx context.Context, execution string) error {

@@ -315,6 +315,7 @@ func TestWorstCasePayloadFits(t *testing.T) {
 	}
 	rb, _, rr := split(presign(deployBucket, media.ResultKey(x), "PutObject", "content-type%3Bhost%3Bif-none-match"))
 	tr.Result = media.Transfer{URL: rb, Method: "PUT", Query: rr, Header: map[string]string{"Content-Type": "application/json", "If-None-Match": "*"}}
+	_, _, progress := split(presign(deployBucket, media.ProgressKey(x), "PutObject", "content-type%3Bhost"))
 	p := media.Payload{
 		V: 1, Execution: x, Preset: media.PresetVideo720p,
 		Limits: media.JobLimits{SourceBytes: 40 << 30, GrantedMS: 7200000, GrantedBy: "allowance", MaxMS: 7200000, MaxHiMS: 1800000, OutputBytes: media.MaxPutBytes},
@@ -340,7 +341,7 @@ func TestWorstCasePayloadFits(t *testing.T) {
 		EphemeralStorage   map[string]int `json:"ephemeralStorage"`
 	}{
 		ContainerOverrides: []container{
-			{Name: media.ContainerCodec, Environment: []env{{media.PayloadEnv, string(payload)}}},
+			{Name: media.ContainerCodec, Environment: []env{{media.PayloadEnv, string(payload)}, {media.ProgressEnv, progress}}},
 			{Name: media.ContainerDeadline, Environment: []env{{media.DeadlineEnv, "3000"}, {media.ExpiryEnv, "1795352400"}}},
 		},
 		EphemeralStorage: map[string]int{"sizeInGiB": 48},

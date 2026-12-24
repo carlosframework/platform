@@ -37,9 +37,10 @@ const ScratchEnv = "CARLOS_MEDIA_SCRATCH"
 // Only tests are meant to set them: the local runner's end-to-end test
 // (plan 3 Task 13) points them at a fake. The console never does: the
 // media-engine module's task definitions give the codec TMPDIR alone,
-// the console's RunTask overrides give it media.PayloadEnv alone (both
-// pinned by their tests, media_engine.tftest.hcl and TestRunTaskInput),
-// and the image's environment is its base image's. That is convention,
+// the console's RunTask overrides give it media.PayloadEnv and
+// media.ProgressEnv alone (both pinned by their tests,
+// media_engine.tftest.hcl and TestRunTaskInput), and the image's
+// environment is its base image's. That is convention,
 // not enforcement: a revision registered by hand could set them, since
 // the refusal gate (media.CheckTaskDefinition) does not read container
 // environment. Refusing them there is deferred hardening (plan 3 Task 13
@@ -60,6 +61,9 @@ const (
 // Scratch: <Scratch>/in/source, <Scratch>/out/<name>, <Scratch>/tmp.
 type Config struct {
 	FFmpeg, FFprobe, Scratch string
+	// Progress is media.ProgressEnv's value: the progress PUT's own query
+	// (media.Transfers.ProgressTransfer). Empty, the encode reports none.
+	Progress string
 	// HTTP makes every transfer. Whatever client is given, each request
 	// asks for identity encoding and follows no redirect (download.go).
 	HTTP *http.Client
