@@ -562,7 +562,7 @@ func (s *apiSession) defaultAccountOnce(ctx context.Context) (apiAcct, error) {
 	}
 	switch len(accts) {
 	case 0:
-		return apiAcct{}, fmt.Errorf("your address belongs to no account on %s — create one with: carlos accounts create --name <name>", s.console)
+		return apiAcct{}, fmt.Errorf("your address belongs to no account on %s. Ask to be invited to one, or create one with: carlos accounts create --name <name>", s.console)
 	case 1:
 		mutedf(stdout, "account: %s (%s)", accts[0].Name, accts[0].Sqid)
 		return apiAcct{Seg: accts[0].Sqid, Exact: true}, nil

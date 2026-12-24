@@ -957,6 +957,7 @@ publish an inflated instance count.
   must set it, after the fleet runs a build that knows pending claims.
   **Unset = false**: attach is first-writer-wins, as before. A value that is
   not a boolean stops the console at boot.
+- `CONSOLE_SIGNUPS`: who can open an account. `open`, the default, gives every person who signs in an account of their own. `closed` lets only an operator open one: an address on `CARLOS_SYSTEM_OPERATORS`, an owner of the ops account, or somebody given `console grant --operator`. Everybody else can still sign in, and joins an account by invitation. Accounts that already exist are not affected. Any other value stops the console at boot.
 - `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
   compare against, read by both the agent (checks) and the console
   (guidance text), so the two can never name different addresses. Default:

@@ -996,6 +996,10 @@ type Config struct {
 	// deployment may want to grant it to different people. Empty is
 	// fail-closed — nobody may rotate.
 	RelayOperators []string
+	// SignupsClosed (CONSOLE_SIGNUPS=closed) lets only an operator open an
+	// account; everybody else needs an invitation (signups.go). False, the
+	// default, gives any person who signs in an account of their own.
+	SignupsClosed bool
 	// SystemOperators are the addresses allowed to roll the platform's own
 	// binary (CARLOS_SYSTEM_OPERATORS, discussion #176): `carlos system
 	// status`, `update` from the signed release feed, its job, and
@@ -1892,6 +1896,7 @@ func (s *Server) chrome(p *page) {
 	p.Brand = s.brandName()
 	p.ConsoleName = s.consoleName()
 	p.Theme = s.consoleTheme
+	p.NoNewAccount = s.cfg.SignupsClosed && p.Address != "" && !s.offersNewAccount(p.Address)
 }
 
 // dnsTargets is what every custom-domain guidance string in this console is
@@ -2382,6 +2387,12 @@ func normalizeHost(host string) string {
 
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
+	// NoNewAccount hides the links to /accounts/new from a person who cannot
+	// open an account here (signups.go).
+	NoNewAccount bool
+	// NoBack leaves "Back to the console" off a message page the front page
+	// itself answers with, where the link would lead back to the message.
+	NoBack         bool
 	Create         createView
 	Journey        deployJourney
 	ReleasesListed bool
@@ -3122,7 +3133,9 @@ func (s *Server) takeFlash(w http.ResponseWriter, r *http.Request) (flash, flash
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	if addr, _, ok := s.session(r); ok {
 		if n := safeNext(r.URL.Query().Get("next")); n != "" {
-			if _, err := s.currentAccount(r.Context(), addr); err != nil {
+			// On a closed console a person with no account still goes on to
+			// next: an invitation link signs people in this way.
+			if _, err := s.currentAccount(r.Context(), addr); err != nil && !errors.Is(err, errSignupsClosed) {
 				log.Printf("console: landing for %s: %v", addr, err)
 				s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
 				return
@@ -3138,9 +3151,20 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 
 // redirectToCurrentAccount sends a signed-in user to the account they were
 // last in — else their first membership by creation order, else a personal
-// account minted on the spot. Nobody signed in ever has nowhere to land.
+// account minted on the spot. Only a closed console (signups.go) leaves a
+// signed-in person nowhere to land, and it tells them so.
 func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request, addr string, code int) {
 	sqid, err := s.currentAccount(r.Context(), addr)
+	if errors.Is(err, errSignupsClosed) {
+		// The front page says so. A POST that got here (deleting a last
+		// account) did what it was asked, so it redirects like any other.
+		if r.URL.Path != "/" {
+			http.Redirect(w, r, "/", code)
+			return
+		}
+		s.renderSignupsClosed(w, r, addr)
+		return
+	}
 	if err != nil {
 		log.Printf("console: landing for %s: %v", addr, err)
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
@@ -3321,87 +3345,6 @@ func (s *Server) handleLegacyApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/a/"+url.PathEscape(sqid)+"/apps/"+url.PathEscape(r.PathValue("app")), http.StatusFound)
-}
-
-// handleNewAccountForm is the "New account" screen: its own gated page at its
-// own URL, linked from the switcher, rather than a text box wedged into the
-// header. It takes no account parameter of any kind — there is nothing here
-// to point at another account, so it cannot become a way to probe one — and
-// it deliberately does NOT record an MRU: you are not "in" an account here,
-// and moving the pointer would send the next sign-in somewhere never chosen.
-func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
-	if !ok {
-		http.Redirect(w, r, "/", http.StatusFound)
-		return
-	}
-	p := page{Title: "New account", Address: addr, CSRF: csrfToken(raw), MobileParent: &navLink{Label: "Accounts", Href: "/accounts#nav-new"}}
-	p.Flash, p.FlashErr = s.takeFlash(w, r)
-	if accts, err := s.store.AccountsForContext(r.Context(), addr); err != nil {
-		log.Printf("console: switcher: %v", err)
-	} else {
-		p.Accounts = accts
-	}
-	chromeAccounts(p.Accounts)
-	// The header chrome wants an account to name in the switcher's trigger.
-	// memberAccount, not currentAccount: looking at this page must never mint.
-	// A user with no memberships at all simply gets the wordmark header.
-	if a, err := s.memberAccount(r.Context(), addr); err != nil {
-		log.Printf("console: new-account chrome: %v", err)
-	} else if a != nil {
-		p.Account = a
-		p.Role = a.Role
-		p.Base = "/a/" + url.PathEscape(a.Sqid)
-		if len(p.Accounts) == 0 {
-			p.Nav = p.Base
-		} else {
-			p.Nav = "/a/" + url.PathEscape(preferredSeg(p.Accounts, a))
-		}
-	}
-	s.render(w, http.StatusOK, "newaccount", p)
-}
-
-// handleNewAccount creates an account for any signed-in user.
-func (s *Server) handleNewAccount(w http.ResponseWriter, r *http.Request) {
-	addr, raw, ok := s.session(r)
-	if !ok {
-		http.Redirect(w, r, "/", http.StatusFound)
-		return
-	}
-	if !csrfFormOK(r, raw) {
-		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
-		return
-	}
-	name := strings.TrimSpace(r.FormValue("name"))
-	if !domains.ValidAccountName(name) {
-		// Back to the screen the mistake was made on, not off to some other
-		// account: the form is a page now, and a page can show its own error.
-		s.setFlash(w, "err", "Account names appear in URLs: 1–63 characters of a-z, 0-9 and hyphen, no leading or trailing hyphen.")
-		http.Redirect(w, r, "/accounts/new", http.StatusSeeOther)
-		return
-	}
-	// Plans 3a: one free account per person, checked at creation only (spec
-	// §8.1). A person's first account, minted on landing, is never refused.
-	defer s.planPersonLock(addr)()
-	if err := s.checkNewFreeAccount(addr); err != nil {
-		var planCap *planCapError
-		if errors.As(err, &planCap) {
-			s.setFlash(w, "err", planCap.Browser())
-			http.Redirect(w, r, "/accounts/new", http.StatusSeeOther)
-			return
-		}
-		log.Printf("console: create account for %s: plan cap: %v", addr, err)
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create the account. Please try again.")
-		return
-	}
-	a, err := s.mintAccount(r.Context(), name, addr)
-	if err != nil {
-		log.Printf("console: create account for %s: %v", addr, err)
-		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create the account. Please try again.")
-		return
-	}
-	s.setFlash(w, "ok", "Created account "+name+" — you're its owner.")
-	http.Redirect(w, r, "/a/"+url.PathEscape(a.Sqid)+"/", http.StatusSeeOther)
 }
 
 // handleInvite creates a single-use invitation and delivers its link:

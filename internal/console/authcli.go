@@ -1654,6 +1654,10 @@ func (s *Server) handleCLINewAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	if errors.Is(s.checkMayOpen(addr), errSignupsClosed) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": copyText("closed.cli"), "code": "signups_closed"})
+		return
+	}
 	// Plans 3a: one free account per person (spec §8.1).
 	defer s.planPersonLock(addr)()
 	if err := s.checkNewFreeAccount(addr); err != nil {
@@ -1666,6 +1670,10 @@ func (s *Server) handleCLINewAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a, err := s.mintAccount(ctx, name, addr)
+	if errors.Is(err, errSignupsClosed) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": copyText("closed.cli"), "code": "signups_closed"})
+		return
+	}
 	if err != nil {
 		// Logged, not returned: every other failure in this console answers a
 		// caller with a fixed sentence and keeps the detail on the box. A

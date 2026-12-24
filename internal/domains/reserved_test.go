@@ -292,7 +292,8 @@ func TestAccountCreationPathsCensus(t *testing.T) {
 		"s.mintAccount(": {
 			"internal/console/authcli.go",           // POST /auth/cli/accounts
 			"internal/console/demo_claim_target.go", // person-locked mint via Server.mintAccount and domains.MintAccount
-			"internal/console/server.go",            // landing mint and POST /accounts/new
+			"internal/console/newaccount.go",        // POST /accounts/new
+			"internal/console/server.go",            // landing mint
 		},
 		".CreateAccount(": {"internal/console/accountmint.go"}, // inside Server.mintAccount only
 	}

@@ -746,6 +746,7 @@ func serve() {
 		Shares:                    shareSettings(),
 		ReservePlatformDomains:    reservePlatformDomains(),
 		DomainProof:               domainProof(),
+		SignupsClosed:             signupsClosed(),
 		Registrar:                 domainRegistrar,
 		ZoneHost:                  domainZones,
 		DomainApex:                domainApex,
@@ -851,6 +852,7 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	srv.WarnSignupsClosed()
 	// A build that is not a release version keeps every release floor off
 	// (#1060): say so once, here, rather than leave each floor to fail
 	// silently.
@@ -1959,6 +1961,27 @@ func domainProof() bool {
 		log.Fatalf("console: CONSOLE_DOMAIN_PROOF %q is not a boolean (use true or false)", v)
 	}
 	return b
+}
+
+// signupsClosed parses CONSOLE_SIGNUPS, who can open an account
+// (console.Config.SignupsClosed). Unset means open. Any other word stops the
+// boot: a typo must not leave a console open that its operator meant to close.
+func signupsClosed() bool {
+	closed, err := parseSignups(os.Getenv("CONSOLE_SIGNUPS"))
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
+	return closed
+}
+
+func parseSignups(v string) (closed bool, err error) {
+	switch strings.TrimSpace(v) {
+	case "", "open":
+		return false, nil
+	case "closed":
+		return true, nil
+	}
+	return false, fmt.Errorf("CONSOLE_SIGNUPS is %q (use open or closed)", v)
 }
 
 // denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and

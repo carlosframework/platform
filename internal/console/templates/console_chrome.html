@@ -1326,8 +1326,8 @@
         {{end}}</li>
         {{end}}
       </ul>
-      <hr>
-      <div class="new"><a href="/accounts/new"><span class="mark">{{icon "plus"}}</span>New account</a></div>
+      {{if not .NoNewAccount}}<hr>
+      <div class="new"><a href="/accounts/new"><span class="mark">{{icon "plus"}}</span>New account</a></div>{{end}}
     </div>
   </details>
   {{else}}

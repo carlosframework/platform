@@ -895,7 +895,9 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		// renderMessage's page, plus Call 1's link to create an account.
 		p := s.basePage(r)
 		p.Title, p.Msg = billingCopy["upgrade.not_owner_title"], billingCopy["upgrade.not_owner"]
-		p.MsgLink, p.MsgLinkText = "/accounts/new", billingCopy["upgrade.new_account"]
+		if s.offersNewAccount(p.Address) {
+			p.MsgLink, p.MsgLinkText = "/accounts/new", billingCopy["upgrade.new_account"]
+		}
 		s.render(w, http.StatusOK, "message", p)
 	case 1:
 		http.Redirect(w, r, withQuery("/a/"+url.PathEscape(owned[0].Sqid)+"/billing", kept), http.StatusSeeOther)

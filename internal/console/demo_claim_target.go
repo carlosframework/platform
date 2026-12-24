@@ -72,6 +72,9 @@ func (s *Server) chooseDemoClaimAccountForBrowser(ctx context.Context, f claimFl
 	}
 	switch len(accounts) {
 	case 0:
+		if err := s.checkMayOpen(fresh.Person); err != nil {
+			return nil, nil, err
+		}
 		if err := s.checkNewFreeAccount(fresh.Person); err != nil {
 			return nil, nil, err
 		}
@@ -304,6 +307,8 @@ func (s *Server) demoClaimAccountError(w http.ResponseWriter, r *http.Request, e
 		http.NotFound(w, r)
 	case isPlanCap(err):
 		demoClaimReply(w, 409, map[string]string{"error": err.Error(), "code": "cap"})
+	case errors.Is(err, errSignupsClosed):
+		demoClaimReply(w, 403, map[string]string{"error": copyText("closed.demo"), "code": "signups_closed"})
 	case errors.Is(err, errDemoClaimPlacement):
 		jsonError(w, 409, demoClaimPlacement)
 	case errors.Is(err, errAppRegionsPending):

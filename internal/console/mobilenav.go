@@ -107,7 +107,9 @@ func (p page) IndexLinks() []navLink {
 		for _, a := range p.Accounts {
 			links = append(links, navLink{Key: a.Sqid, Label: a.Name + " · " + a.Sqid, Href: "/a/" + url.PathEscape(a.Seg) + "/index"})
 		}
-		links = append(links, navLink{Key: "new", Label: "New account", Href: "/accounts/new"})
+		if !p.NoNewAccount {
+			links = append(links, navLink{Key: "new", Label: "New account", Href: "/accounts/new"})
+		}
 	case indexAccount:
 		links = p.AccountLinks()
 	case indexApp:

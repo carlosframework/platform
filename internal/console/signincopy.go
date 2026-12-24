@@ -82,6 +82,9 @@ func copyText(id string, kv ...string) string {
 		text, ok = agentLoginCopy[id]
 	}
 	if !ok {
+		text, ok = signupsCopy[id]
+	}
+	if !ok {
 		panic("console: unknown copy id " + id)
 	}
 	if len(kv)%2 != 0 {

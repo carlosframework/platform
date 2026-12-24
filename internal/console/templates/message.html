@@ -7,5 +7,5 @@
 <h1>{{.Title}}</h1>
 <p>{{.Msg}}</p>
 {{if .MsgLink}}<p><a href="{{.MsgLink}}">{{.MsgLinkText}}</a></p>{{end}}
-<p class="small"><a href="/">Back to the console</a></p>
+{{if not .NoBack}}<p class="small"><a href="/">Back to the console</a></p>{{end}}
 {{end}}

@@ -311,6 +311,10 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 					if len(accounts) > 0 && p.Eligible == 0 {
 						p.State, p.CanClaim = "no_accounts", false
 					}
+					if len(accounts) == 0 && !s.offersNewAccount(address) {
+						p.State, p.CanClaim, p.AutoSubmit = "no_accounts", false, false
+						p.Copy["noAccounts"] = copyText("closed.demo")
+					}
 				}
 			}
 		}
@@ -740,6 +744,8 @@ func (s *Server) demoClaimBrowserAccountError(w http.ResponseWriter, r *http.Req
 		http.NotFound(w, r)
 	case isPlanCap(err):
 		s.demoClaimBrowserError(w, 409, demoClaimAccountCap)
+	case errors.Is(err, errSignupsClosed):
+		s.demoClaimBrowserError(w, 403, copyText("closed.demo"))
 	case errors.Is(err, errDemoClaimPlacement):
 		s.demoClaimBrowserError(w, 409, demoClaimPlacement)
 	case errors.Is(err, errAppRegionsPending):

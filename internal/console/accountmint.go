@@ -19,7 +19,7 @@ import (
 // next rebuild — worse than a "new account" button that reports the outage.
 //
 // The name is NOT validated here: auto-mint names personal accounts by
-// keymail address, and landing must never refuse to mint (spec §1).
+// keymail address, and landing must never refuse a name (spec §1).
 func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Account, error) {
 	// The owner is a STORED principal (a session's or token's address), so it
 	// is used exactly and never canonicalised (identity.go). A legacy
@@ -30,6 +30,11 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 	// the membership are the same exact string.
 	if !isCanonicalIdentity(ownerAddr) {
 		return nil, fmt.Errorf("console: %w: %q", errNonCanonicalOwner, ownerAddr)
+	}
+	// Every door opens an account through here, so this is where a closed
+	// console says no (signups.go).
+	if err := s.checkMayOpen(ownerAddr); err != nil {
+		return nil, err
 	}
 	now := time.Now()
 	id, sqid, err := domains.MintAccount(ctx, s.cfg.Releases, name, ownerAddr, now)
@@ -47,13 +52,12 @@ func (s *Server) mintAccount(ctx context.Context, name, ownerAddr string) (*Acco
 	}
 	if err := s.store.CreateAccount(id, sqid, name, ownerAddr, now); err != nil {
 		// The manifest already landed, so the id is claimed and there is now an
-		// account in the bucket with no console row and no owner. It is
-		// unreachable rather than dangerous (no membership means no access, and
-		// materialization gives it no members either), and the next mint simply
-		// takes the id after it. But without this line the only trace is a 500
-		// in the user's browser: name the sqid so the stranded account can be
-		// found and either adopted with `console member -add … -role owner` or
-		// deleted from the bucket.
+		// account in the bucket with no console row. Nobody can open it until
+		// the next materialization, which adopts the owner the manifest names;
+		// the next mint simply takes the id after it. But without this line the
+		// only trace is a 500 in the user's browser: name the sqid so the
+		// stranded account can be found and either adopted with
+		// `console member -add … -role owner` or deleted from the bucket.
 		log.Printf("console: minted account %s (id %d, %q) into the bucket but could not record it "+
 			"locally: %v — accounts/%s/account.json is stranded with no owner", sqid, id, name, err, sqid)
 		return nil, err
