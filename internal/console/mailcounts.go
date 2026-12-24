@@ -249,6 +249,58 @@ FROM mail_sender_counts WHERE account = ? AND app = ? AND day = ?`
 	return c, nil
 }
 
+// mailSeenColumns are what an operator's resume had already seen of a day's
+// counts: the rate checks look only past them (RestartMailRates).
+var mailSeenColumns = []string{
+	`ALTER TABLE mail_sender_counts ADD COLUMN seen_sends INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE mail_sender_counts ADD COLUMN seen_bounces INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE mail_sender_counts ADD COLUMN seen_complaints INTEGER NOT NULL DEFAULT 0;`,
+}
+
+// RestartMailRates starts a sender's bounce and complaint checks again from
+// here: what its days have counted so far no longer weighs against it. An
+// operator's resume calls it, so the resume holds unless new mail goes
+// wrong. Every day kept is marked, not only today's: a late bounce is
+// judged with the day its message was sent. The counts themselves, and the
+// daily cap that reads them, are untouched.
+func (s *Store) RestartMailRates(ctx context.Context, acct, app, sender string) error {
+	return s.withMailAppSQL(ctx, acct, app, "sql.RestartMailRates", func(v *Store) error {
+		_, err := v.db.ExecContext(ctx, `UPDATE mail_sender_counts
+SET seen_sends = sends, seen_bounces = bounces, seen_complaints = complaints
+WHERE account = ? AND app = ? AND sender = ?`, acct, app, sender)
+		return err
+	})
+}
+
+// mailRateCounts is one sender's day as the rate checks read it: only what
+// was counted since RestartMailRates.
+func (s *Store) mailRateCounts(ctx context.Context, acct, app, sender, day string) (MailCounts, error) {
+	var c MailCounts
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(sends - seen_sends), 0),
+       COALESCE(SUM(bounces - seen_bounces), 0), COALESCE(SUM(complaints - seen_complaints), 0)
+FROM mail_sender_counts WHERE account = ? AND app = ? AND sender = ? AND day = ?`,
+		acct, app, sender, day).Scan(&c.Sends, &c.Bounces, &c.Complaints)
+	return c, err
+}
+
+// mailRateBreach says how a day's counts are past either SES threshold, ""
+// when they are not. The send floor is what stops one bounce on a
+// two-message morning reading as a 50% bounce rate and pausing a healthy
+// tenant.
+func mailRateBreach(c MailCounts) string {
+	switch {
+	case c.Sends < MinSendsForRates:
+		return ""
+	case c.Bounces >= MinBouncesForRate && c.BounceRate() > BounceThreshold:
+		return fmt.Sprintf("bounce rate %.1f%% over %.0f%% (%d of %d)",
+			c.BounceRate()*100, BounceThreshold*100, c.Bounces, c.Sends)
+	case c.Complaints >= MinComplaintsForRate && c.ComplaintRate() > ComplaintThreshold:
+		return fmt.Sprintf("complaint rate %.2f%% over %.1f%% (%d of %d)",
+			c.ComplaintRate()*100, ComplaintThreshold*100, c.Complaints, c.Sends)
+	}
+	return ""
+}
+
 // resumeStaleCapPause is the ONE place the day-roll resume check lives
 // (R2, review follow-up). enforceMailLimits' only production caller is the
 // SES event path (recordAndEnforceMail): a paused app's IAM key is
@@ -278,8 +330,13 @@ FROM mail_sender_counts WHERE account = ? AND app = ? AND day = ?`
 // hand) and whether a resume happened; sn is passed straight back, and
 // resumed is false, in every other case, including sn == nil or a sender
 // that is not paused.
-func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender string, sn *mail.Sender, now time.Time) (*mail.Sender, bool, error) {
-	today := now.UTC().Format("2006-01-02")
+//
+// It takes no time from its caller, and nor does anything else that weighs
+// an account's allowance (planMailSpent): each reads s.now() as it decides,
+// under the app lock where it writes. A caller's own time may be from
+// before a long pass or a wait, in an hour that is over
+// (TestMailDecisionsTakeNoTime).
+func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender string, sn *mail.Sender) (*mail.Sender, bool, error) {
 	// stale is the whole condition, asked first of sn and then again of the
 	// sender as read inside the mutation: sn may be a stale listing, and a
 	// pause taken since (manual, rate) must stay (Astra plans-4b finding 2).
@@ -288,8 +345,8 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 	// untouched. The first two never auto-resume by design; the third must
 	// not, because resuming reactivates every key including the standalones
 	// and the app credential every instance still holds.
-	hour := mailHour(now)
 	stale := func(cur *mail.Sender) bool {
+		now := s.now()
 		pz := mail.EffectivePause(cur)
 		if pz == nil || cur.PerInstance {
 			return false
@@ -305,34 +362,36 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 		// A pause dated earlier TODAY (or a clock oddity puts it in the
 		// future) is not a day roll yet; the plan's hourly pause (#1076)
 		// lifts on the hour roll the same way.
-		return (pz.LiftsAtDayRoll() && pz.At.UTC().Format("2006-01-02") < today) ||
-			(pz.LiftsAtHourRoll() && mailHour(pz.At) < hour)
+		return (pz.LiftsAtDayRoll() && pz.At.UTC().Format("2006-01-02") < now.UTC().Format("2006-01-02")) ||
+			(pz.LiftsAtHourRoll() && mailHour(pz.At) < mailHour(now))
 	}
 	if sn == nil || !stale(sn) {
 		return sn, false, nil
 	}
-	// A plan hold, the day's or the hour's, lifts only under the one resume
-	// rule (planMailSpent; Paul, #1086 decision 6): not while the day's or
-	// the current hour's allowance is spent. This is every resume path's
-	// one check. The account check runs first, so an hourly hold whose day
-	// is spent becomes the day's; the stillStale check inside the write
-	// below then sees the day's hold, and lifts nothing.
+	// An hourly hold whose day is spent becomes the day's first; the check
+	// inside the write below then sees the day's hold, and lifts nothing.
 	if pz := mail.EffectivePause(sn); pz.Kind == mail.PauseKindPlan || pz.LiftsAtHourRoll() {
-		if _, err := s.enforceAccountMail(ctx, acct, now); err != nil {
+		if _, err := s.enforceAccountMail(ctx, acct); err != nil {
 			return nil, false, err
-		}
-		spent, err := s.planMailSpent(ctx, acct, now)
-		if err != nil {
-			return nil, false, err
-		}
-		if spent {
-			return sn, false, nil
 		}
 	}
-	stillStale := stale
-	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, false, "", now, stillStale); err != nil {
+	// No pause lifts while the day's or the current hour's allowance is
+	// spent (planMailSpent; Paul, #1086 decision 6). This is every resume
+	// path's one check, and it is asked under the app lock, where
+	// enforceAccountMail decides too. A send counted before it keeps the
+	// pause; one counted after it finds the sender resumed and pauses it.
+	var spentErr error
+	stillStale := func(cur *mail.Sender) bool {
+		if !stale(cur) {
+			return false
+		}
+		spent, err := s.planMailSpent(ctx, acct)
+		spentErr = err
+		return err == nil && !spent
+	}
+	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, false, "", s.now(), stillStale); err != nil {
 		if errors.Is(err, mail.ErrNotEligible) {
-			return sn, false, nil
+			return sn, false, spentErr
 		}
 		return nil, false, err
 	}
@@ -366,7 +425,10 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 // counts that caused it and surfaced on the app page — a silent pause
 // presents to the member as "email stopped working", which is the failure
 // this whole mechanism is supposed to prevent someone else's tenant causing.
-func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string, now time.Time) (bool, string, error) {
+//
+// sentAt is when the event's message was sent, which picks the day the
+// sender's own checks read.
+func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string, sentAt time.Time) (bool, string, error) {
 	// The account-wide plan pause (plans 4b) runs after the sender's own
 	// checks, whatever they decided: one sender's event can carry the
 	// account past twice its daily limit.
@@ -374,7 +436,7 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 	// earlier day must not pause an account that has since resumed (Astra
 	// plans-4b finding 3). The sender's own counters keep the event's day.
 	defer func() {
-		if _, err := s.enforceAccountMail(ctx, acct, time.Now()); err != nil {
+		if _, err := s.enforceAccountMail(ctx, acct); err != nil {
 			log.Printf("console: plan mail %s: %v", acct, err)
 		}
 	}()
@@ -387,7 +449,12 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 		return false, "", nil
 	}
 	if mail.EffectivePause(sn) != nil {
-		fresh, resumed, err := s.resumeStaleCapPause(ctx, acct, app, sender, sn, now)
+		// A late event says nothing about the allowance now, so it lifts
+		// nothing. The hourly pass does.
+		if mailHour(sentAt) != mailHour(s.now()) {
+			return false, "", nil
+		}
+		fresh, resumed, err := s.resumeStaleCapPause(ctx, acct, app, sender, sn)
 		if err != nil {
 			return false, "", err
 		}
@@ -402,7 +469,7 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 			return false, "", nil
 		}
 	}
-	day := now.UTC().Format("2006-01-02")
+	day := sentAt.UTC().Format("2006-01-02")
 	// The real sender, not "": MailCounts treats "" as every sender the app
 	// has, and this cap belongs to ONE sender — summing every sibling's
 	// traffic into it would let one sender's cap trip on another sender's
@@ -412,40 +479,44 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 	if err != nil {
 		return false, "", err
 	}
+	rate, err := s.store.mailRateCounts(ctx, acct, app, sender, day)
+	if err != nil {
+		return false, "", err
+	}
 	cap := TierCap("")
 	if sn.Grant != nil && sn.Grant.DailyCap > 0 {
 		cap = sn.Grant.DailyCap
 	}
 
-	var reason, kind string
-	switch {
-	case c.Sends >= cap:
-		reason = fmt.Sprintf("daily cap %d reached (%d sent)", cap, c.Sends)
-		kind = mail.PauseKindCap
-	// The send floor is what stops one bounce on a two-message morning
-	// reading as a 50% bounce rate and pausing a healthy tenant.
-	case c.Sends >= MinSendsForRates && c.Bounces >= MinBouncesForRate && c.BounceRate() > BounceThreshold:
-		reason = fmt.Sprintf("bounce rate %.1f%% over %.0f%% (%d of %d)",
-			c.BounceRate()*100, BounceThreshold*100, c.Bounces, c.Sends)
-		kind = mail.PauseKindRate
-	case c.Sends >= MinSendsForRates && c.Complaints >= MinComplaintsForRate && c.ComplaintRate() > ComplaintThreshold:
-		reason = fmt.Sprintf("complaint rate %.2f%% over %.1f%% (%d of %d)",
-			c.ComplaintRate()*100, ComplaintThreshold*100, c.Complaints, c.Sends)
-		kind = mail.PauseKindRate
-	default:
+	reason, kind := mailRateBreach(rate), mail.PauseKindRate
+	if c.Sends >= cap {
+		reason, kind = fmt.Sprintf("daily cap %d reached (%d sent)", cap, c.Sends), mail.PauseKindCap
+	}
+	if reason == "" {
 		return false, "", nil
 	}
 
 	// Asked again of the sender as read inside the mutation: the read above
 	// may be stale, and a pause taken since (a manual one, say) must not be
 	// rewritten as this automatic one, whose kind could lift it at the day
-	// roll. The same rule as the plan pause (planmail.go).
+	// roll. The same rule as the plan pause (planmail.go). The rates are
+	// read again too: an operator may have resumed the sender since, on the
+	// very counts read above.
+	var rateErr error
 	stillUnpaused := func(cur *mail.Sender) bool {
-		return mail.CanSend(cur) && mail.EffectivePause(cur) == nil
+		if !mail.CanSend(cur) || mail.EffectivePause(cur) != nil {
+			return false
+		}
+		if kind == mail.PauseKindCap {
+			return true
+		}
+		rate, rateErr = s.store.mailRateCounts(ctx, acct, app, sender, day)
+		reason = mailRateBreach(rate)
+		return rateErr == nil && reason != ""
 	}
-	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, true, kind, now, stillUnpaused); err != nil {
+	if _, err := mail.SetSenderPausedIf(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, true, kind, sentAt, stillUnpaused); err != nil {
 		if errors.Is(err, mail.ErrNotEligible) {
-			return false, "", nil
+			return false, "", rateErr
 		}
 		return false, "", err
 	}

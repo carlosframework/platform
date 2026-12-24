@@ -43,8 +43,8 @@ func lockFrom(m *sync.Map, key string) func() {
 }
 
 // lockMailApp serializes every address transition, instance sender create
-// and removal, per-instance switch, pause, resume, plan cap and teardown of
-// one app.
+// and removal, per-instance switch, pause, resume, grant, plan cap and
+// teardown of one app.
 func lockMailApp(acct, app string) func() { return lockFrom(&mailAppLocks, acct+"/"+app) }
 
 // lockMailAppContext is lockMailApp for work that can be left for later: it

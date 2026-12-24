@@ -66,8 +66,9 @@ func TestSetPlanCapLosesToAnOperatorMeanwhile(t *testing.T) {
 	mem := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
 	capSender(t, mem, &GrantBlock{Domains: []string{"x.com"}, DailyCap: 50, Source: "tier:free"})
+	// Below the app lock SetPlanCap holds, as a writer in another process is.
 	s := &conflictOnce{Store: mem, edit: func() {
-		if _, err := ApplyGrant(ctx, mem, "bag", "shop", []string{"x.com"}, 7000, "operator", "ops", capNow); err != nil {
+		if _, _, err := claimUnserializedApplyGrant(ctx, mem, "bag", "shop", []string{"x.com"}, 7000, "operator", "ops", capNow); err != nil {
 			t.Error(err)
 		}
 	}}

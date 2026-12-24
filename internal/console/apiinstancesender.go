@@ -499,6 +499,10 @@ func (s *Server) pauseInstanceSender(ctx context.Context, w http.ResponseWriter,
 		}
 	}
 	if paused != nil {
+		if !*paused && !s.restartMailRates(ctx, w, acct, app, id) {
+			notice()
+			return
+		}
 		if sn, err = mail.SetSenderPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, id, *paused, "", time.Now()); err != nil {
 			notice()
 			s.writeInstanceSenderError(w, app, host, err)

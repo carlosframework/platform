@@ -190,7 +190,7 @@ func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now 
 		}
 	}
 	if s.cfg.MailProvisioner != nil {
-		if err := s.resumePlanMail(ctx, acct, now); err != nil {
+		if err := s.resumePlanMail(ctx, acct); err != nil {
 			log.Printf("console: plan grace %s: mail resume: %v", acct.Sqid, err)
 			jobFailed(ctx, fmt.Errorf("plan grace %s: mail resume: %w", acct.Sqid, err))
 		}

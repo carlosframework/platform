@@ -1783,7 +1783,7 @@ type Server struct {
 	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
 	// drive lease expiry with it; nothing in production sets it.
 	relayNow func() time.Time
-	// opNow is the operator pages' clock seam (Server.now, opboxes.go):
+	// opNow is the operator pages' and the email limits' clock seam (Server.now, opboxes.go):
 	// nil means time.Now. Tests set it; nothing in production does.
 	opNow func() time.Time
 

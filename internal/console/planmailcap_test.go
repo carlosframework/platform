@@ -138,6 +138,7 @@ func TestPaidPlanLeavesTodaysCapPauseToTheDayRoll(t *testing.T) {
 	fx, acct := capFixture(t)
 	sends(t, fx, "blog", 50, planMailNow)
 	pauseAs(t, fx, "blog", mail.PauseKindCap)
+	fx.srv.at(planMailNow)
 	setPlan(t, fx, acct, "personal", nil, planMailNow)
 	if g := grantOf(t, fx, "blog", mail.SenderAppID); g.DailyCap != 2000 {
 		t.Fatalf("cap = %d, want it raised while paused", g.DailyCap)
@@ -145,7 +146,7 @@ func TestPaidPlanLeavesTodaysCapPauseToTheDayRoll(t *testing.T) {
 	if !paused(t, fx, "blog") {
 		t.Fatal("lifted the same day")
 	}
-	if err := fx.srv.resumePlanMail(context.Background(), acct, planMailNow.Add(24*time.Hour)); err != nil {
+	if err := fx.srv.at(planMailNow.Add(24*time.Hour)).resumePlanMail(context.Background(), acct); err != nil {
 		t.Fatal(err)
 	}
 	if paused(t, fx, "blog") {
@@ -181,7 +182,7 @@ func TestPlanCapWithoutACatalogChangesNothing(t *testing.T) {
 	catalog := fx.srv.cfg.PlanCatalog
 	converge := func() *mail.GrantBlock {
 		t.Helper()
-		if err := fx.srv.resumePlanMail(context.Background(), acct, planMailNow); err != nil {
+		if err := fx.srv.at(planMailNow).resumePlanMail(context.Background(), acct); err != nil {
 			t.Fatal(err)
 		}
 		return grantOf(t, fx, "blog", mail.SenderAppID)
@@ -275,7 +276,7 @@ func TestOneFailingSenderDoesNotHoldBackTheOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.srv.cfg.Releases = &capStore{Store: fx.rel, failPut: mail.SenderKey(release.OpsAccount, "blog", mail.SenderAppID)}
-	if err := fx.srv.resumePlanMail(context.Background(), acct, planMailNow); err == nil || !strings.Contains(err.Error(), "blog") {
+	if err := fx.srv.at(planMailNow).resumePlanMail(context.Background(), acct); err == nil || !strings.Contains(err.Error(), "blog") {
 		t.Fatalf("err = %v, want blog's failure", err)
 	}
 	if g := grantOf(t, fx, "shop", mail.SenderAppID); g.DailyCap != 2000 {
@@ -303,7 +304,7 @@ func TestAnUnreadableAppSenderDoesNotHoldBackItsInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.srv.cfg.Releases = &capStore{Store: fx.rel, failGet: mail.SenderKey(release.OpsAccount, "shop", mail.SenderAppID)}
-	if err := fx.srv.resumePlanMail(ctx, acct, planMailNow); err == nil || !strings.Contains(err.Error(), "shop") {
+	if err := fx.srv.at(planMailNow).resumePlanMail(ctx, acct); err == nil || !strings.Contains(err.Error(), "shop") {
 		t.Fatalf("err = %v, want shop's failure", err)
 	}
 	got, _, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "shop", id)

@@ -81,7 +81,7 @@ func TestAccountMailPausesEverySenderAt2x(t *testing.T) {
 	fx := planMailFixture(t)
 	sends(t, fx, "blog", 60, planMailNow)
 	sends(t, fx, "shop", 40, planMailNow)
-	paused, err := fx.srv.enforceAccountMail(context.Background(), release.OpsAccount, planMailNow)
+	paused, err := fx.srv.at(planMailNow).enforceAccountMail(context.Background(), release.OpsAccount)
 	if err != nil || !paused {
 		t.Fatalf("enforceAccountMail = %v, %v, want a pause", paused, err)
 	}
@@ -106,7 +106,7 @@ func TestAccountMailPausesEverySenderAt2x(t *testing.T) {
 func TestAccountMailBelow2xLeavesSenders(t *testing.T) {
 	fx := planMailFixture(t)
 	sends(t, fx, "blog", 99, planMailNow)
-	if paused, err := fx.srv.enforceAccountMail(context.Background(), release.OpsAccount, planMailNow); err != nil || paused {
+	if paused, err := fx.srv.at(planMailNow).enforceAccountMail(context.Background(), release.OpsAccount); err != nil || paused {
 		t.Fatalf("enforceAccountMail at 99 = %v, %v", paused, err)
 	}
 	if !senderState(t, fx, "blog").Active {
@@ -118,7 +118,7 @@ func TestAccountMailWithoutACatalogUnchanged(t *testing.T) {
 	fx := planMailFixture(t)
 	fx.srv.cfg.PlanCatalog = nil
 	sends(t, fx, "blog", 500, planMailNow)
-	if paused, _ := fx.srv.enforceAccountMail(context.Background(), release.OpsAccount, planMailNow); paused {
+	if paused, _ := fx.srv.at(planMailNow).enforceAccountMail(context.Background(), release.OpsAccount); paused {
 		t.Fatal("paused with plans off")
 	}
 	if !senderState(t, fx, "shop").Active {
@@ -138,7 +138,7 @@ func TestAccountMailSkipsPerInstanceSenders(t *testing.T) {
 		t.Fatal(err)
 	}
 	sends(t, fx, "blog", 100, planMailNow)
-	fx.srv.enforceAccountMail(ctx, release.OpsAccount, planMailNow)
+	fx.srv.at(planMailNow).enforceAccountMail(ctx, release.OpsAccount)
 	if !senderState(t, fx, "shop").Active {
 		t.Fatal("a per-instance sender was paused")
 	}
@@ -151,15 +151,15 @@ func TestPlanMailPauseResumesOnDayRoll(t *testing.T) {
 	fx := planMailFixture(t)
 	ctx := context.Background()
 	sends(t, fx, "blog", 100, planMailNow)
-	fx.srv.enforceAccountMail(ctx, release.OpsAccount, planMailNow)
+	fx.srv.at(planMailNow).enforceAccountMail(ctx, release.OpsAccount)
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
-	if err := fx.srv.resumePlanMail(ctx, acct, planMailNow.Add(time.Hour)); err != nil {
+	if err := fx.srv.at(planMailNow.Add(time.Hour)).resumePlanMail(ctx, acct); err != nil {
 		t.Fatal(err)
 	}
 	if senderState(t, fx, "blog").Active {
 		t.Fatal("resumed the same day")
 	}
-	if err := fx.srv.resumePlanMail(ctx, acct, planMailNow.Add(13*time.Hour)); err != nil {
+	if err := fx.srv.at(planMailNow.Add(13*time.Hour)).resumePlanMail(ctx, acct); err != nil {
 		t.Fatal(err)
 	}
 	if !senderState(t, fx, "blog").Active || !senderState(t, fx, "shop").Active {
@@ -177,7 +177,7 @@ func TestPlanResumeLeavesOtherPausesAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
-	if err := fx.srv.resumePlanMail(ctx, acct, planMailNow.Add(48*time.Hour)); err != nil {
+	if err := fx.srv.at(planMailNow.Add(48*time.Hour)).resumePlanMail(ctx, acct); err != nil {
 		t.Fatal(err)
 	}
 	if senderState(t, fx, "blog").Active || senderState(t, fx, "shop").Active {
@@ -191,7 +191,7 @@ func TestSESEventTriggersAccountPause(t *testing.T) {
 	fx := planMailFixture(t)
 	now := time.Now().UTC()
 	sends(t, fx, "blog", 100, now)
-	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "blog", mail.SenderAppID, now); err != nil {
+	if _, _, err := fx.srv.at(now).enforceMailLimits(context.Background(), release.OpsAccount, "blog", mail.SenderAppID, now); err != nil {
 		t.Fatal(err)
 	}
 	if senderState(t, fx, "shop").Active {
@@ -211,7 +211,7 @@ func TestPlanResumeRereadsTheSender(t *testing.T) {
 	if _, err := mail.SetSenderPaused(ctx, fx.rel, fx.srv.cfg.MailProvisioner, release.OpsAccount, "blog", mail.SenderAppID, true, "", planMailNow.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := fx.srv.resumeStaleCapPause(ctx, release.OpsAccount, "blog", mail.SenderAppID, stale, planMailNow.Add(48*time.Hour)); err != nil {
+	if _, _, err := fx.srv.at(planMailNow.Add(48*time.Hour)).resumeStaleCapPause(ctx, release.OpsAccount, "blog", mail.SenderAppID, stale); err != nil {
 		t.Fatal(err)
 	}
 	if senderState(t, fx, "blog").Active {
@@ -224,7 +224,7 @@ func TestDelayedSESEventDoesNotRepause(t *testing.T) {
 	fx := planMailFixture(t)
 	yesterday := time.Now().UTC().AddDate(0, 0, -1)
 	sends(t, fx, "blog", 100, yesterday)
-	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "blog", mail.SenderAppID, yesterday); err != nil {
+	if _, _, err := fx.srv.at(time.Now()).enforceMailLimits(context.Background(), release.OpsAccount, "blog", mail.SenderAppID, yesterday); err != nil {
 		t.Fatal(err)
 	}
 	if !senderState(t, fx, "shop").Active {
@@ -244,7 +244,7 @@ func TestAccountMailContinuesPastABrokenApp(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	sends(t, fx, "blog", 100, now)
-	if _, err := fx.srv.enforceAccountMail(ctx, release.OpsAccount, now); err == nil {
+	if _, err := fx.srv.at(now).enforceAccountMail(ctx, release.OpsAccount); err == nil {
 		t.Error("the broken app's error was swallowed")
 	}
 	if senderState(t, fx, "shop").Active || senderState(t, fx, "blog").Active {
@@ -260,7 +260,7 @@ func TestPlanPauseRereadsTheSender(t *testing.T) {
 	sends(t, fx, "blog", 60, planMailNow)
 	sends(t, fx, "shop", 40, planMailNow)
 	manualPauseBetween(t, fx, "blog", planMailNow)
-	if _, err := fx.srv.enforceAccountMail(context.Background(), release.OpsAccount, planMailNow); err != nil {
+	if _, err := fx.srv.at(planMailNow).enforceAccountMail(context.Background(), release.OpsAccount); err != nil {
 		t.Fatal(err)
 	}
 	if p := senderState(t, fx, "blog"); p.Active || p.PauseKind != "" {

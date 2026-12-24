@@ -32,7 +32,8 @@ func planMailPauseAt(l *plans.Limits, ceilings plans.Limits) int64 {
 // shared by every tenant (Paul, 2026-10-25). An app sender in per-instance
 // mode is left alone: it cannot be resumed automatically, and pausing it
 // would deactivate every instance's key.
-func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.Time) (bool, error) {
+func (s *Server) enforceAccountMail(ctx context.Context, acct string) (bool, error) {
+	now := s.now()
 	if s.cfg.PlanCatalog == nil {
 		return false, nil
 	}
@@ -90,7 +91,7 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 		return pz == nil || (kind == mail.PauseKindPlan && pz.LiftsAtHourRoll())
 	}
 	eligible := func(cur *mail.Sender) bool {
-		return mail.CanSend(cur) && free(cur) && !cur.PerInstance
+		return mail.CanSend(cur) && free(cur) && !cur.PerInstance && s.planHoldCurrent(kind, now)
 	}
 	for _, app := range apps {
 		// A per-instance app is held by one write the mailer reads for every
@@ -109,7 +110,9 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 			continue
 		}
 		for _, sn := range senders {
-			if !mail.CanSend(sn) || !free(sn) {
+			// Whether it is already paused is asked only under the app lock
+			// (eligible, below): a resume may be lifting that pause now.
+			if !mail.CanSend(sn) {
 				continue
 			}
 			if sn.PerInstance {
@@ -129,6 +132,16 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 	return paused, errors.Join(errs...)
 }
 
+// planHoldCurrent says the day or hour a plan hold of this kind was measured
+// in, at, is not over. Asked where the hold is written: one that is over
+// would stop an account that has a fresh allowance.
+func (s *Server) planHoldCurrent(kind string, at time.Time) bool {
+	if kind == mail.PauseKindPlanHour {
+		return mailHour(at) == mailHour(s.now())
+	}
+	return usage.DayOf(at) == usage.DayOf(s.now())
+}
+
 // planMailSpent is the one resume rule for plan holds (Paul, #1086
 // decision 6; Astra #1076 R1 and R2 finding 2): a plan hold, the day's or
 // the hour's, may be lifted only while neither the day's allowance (at the
@@ -137,7 +150,8 @@ func (s *Server) enforceAccountMail(ctx context.Context, acct string, now time.T
 // resumeStaleCapPause: the hourly grace pass (resumePlanMail), the SES
 // event path (enforceMailLimits) and `carlos email status`. With plans off
 // or no limit set, nothing is spent.
-func (s *Server) planMailSpent(ctx context.Context, acct string, now time.Time) (bool, error) {
+func (s *Server) planMailSpent(ctx context.Context, acct string) (bool, error) {
+	now := s.now()
 	if s.cfg.PlanCatalog == nil {
 		return false, nil
 	}
@@ -183,7 +197,7 @@ func (s *Server) recordMailHourSend(ctx context.Context, acct, app, evType strin
 // the day's pause is paused again for the day straight after. It also keeps
 // every sender's daily cap at the plan's (convergeSenderCap), on a plan
 // change and on each hourly pass.
-func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Time) error {
+func (s *Server) resumePlanMail(ctx context.Context, acct *Account) error {
 	apps, err := s.store.AppsIn(acct.ID)
 	if err != nil {
 		return err
@@ -194,7 +208,7 @@ func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Tim
 	}
 	var errs []error
 	for _, app := range apps {
-		if err := s.resumePlanInstancesPause(ctx, acct, app, now); err != nil {
+		if err := s.resumePlanInstancesPause(ctx, acct, app); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", app, err))
 		}
 		// A sender that cannot be read costs the others nothing but the
@@ -205,19 +219,19 @@ func (s *Server) resumePlanMail(ctx context.Context, acct *Account, now time.Tim
 		}
 		for _, sn := range senders {
 			if source == mail.GrantSourcePlan {
-				if err := s.convergeSenderCap(ctx, acct, app, sn, senderCap, now); err != nil {
+				if err := s.convergeSenderCap(ctx, acct, app, sn, senderCap, s.now()); err != nil {
 					errs = append(errs, fmt.Errorf("%s/%s: daily cap: %w", app, sn.ID, err))
 				}
 			}
 			if listErr != nil {
 				continue
 			}
-			if _, _, err := s.resumeStaleCapPause(ctx, acct.Sqid, app, sn.ID, sn, now); err != nil {
+			if _, _, err := s.resumeStaleCapPause(ctx, acct.Sqid, app, sn.ID, sn); err != nil {
 				errs = append(errs, fmt.Errorf("%s/%s: %w", app, sn.ID, err))
 			}
 		}
 	}
-	if _, err := s.enforceAccountMail(ctx, acct.Sqid, now); err != nil {
+	if _, err := s.enforceAccountMail(ctx, acct.Sqid); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)

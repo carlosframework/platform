@@ -1400,43 +1400,120 @@ func claimUnserializedSetPaused(ctx context.Context, s release.Store, p Provisio
 // Active, PauseKind and At, so an older console and the credential agree
 // with the record. A sender with neither Provisioned nor a switched app has
 // nothing that can send, and is refused with ErrNotProvisioned.
+//
+// The keys change before the record does, so a pause or resume that fails
+// may have changed them for nothing: many writers of the record (a grant, a
+// rotation, a standalone credential) hold no lock this one holds. A lost
+// write is read and decided again (switchSender), and every error leaves
+// through settleSenderKeys, so the keys always match the record.
 func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (*Sender, error) {
 
-	sn, etag, err := GetSender(ctx, s, acct, app, sender)
+	sn, switched, err := switchSender(ctx, s, p, acct, app, sender, paused, kind, now, eligible)
+	if err != nil && switched {
+		err = settleSenderKeys(ctx, s, p, acct, app, sender, err)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if !CanSend(sn) {
-		return nil, ErrNotProvisioned
+	return sn, nil
+}
+
+// switchSender is the pause or resume itself. switched says it touched a
+// key, so its caller settles the keys on any error.
+func switchSender(ctx context.Context, s release.Store, p Provisioner,
+	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (_ *Sender, switched bool, _ error) {
+
+	for attempt := 0; attempt < 8; attempt++ {
+		sn, etag, err := GetSender(ctx, s, acct, app, sender)
+		if err != nil {
+			return nil, switched, err
+		}
+		if !CanSend(sn) {
+			return nil, switched, ErrNotProvisioned
+		}
+		// The caller's condition is asked of the sender as read HERE, inside
+		// the mutation, not of an earlier listing: a pause taken in between
+		// must never be overwritten by an automatic one (Astra plans-4b
+		// finding 2). The PutSender below is conditional on this read.
+		if eligible != nil && !eligible(sn) {
+			return nil, switched, ErrNotEligible
+		}
+		if !paused && sn.PerInstance {
+			return nil, switched, fmt.Errorf("mail: %s/%s: resume its instance senders instead: %w", acct, app, ErrPerInstance)
+		}
+		switched = true
+		if err := setSenderKeys(ctx, p, sn, !paused); err != nil {
+			return nil, switched, err
+		}
+		for _, env := range sortedEnvironments(sn.record("")) {
+			sn.Environments[env].Active = !paused
+		}
+		if sn.Provisioned != nil {
+			sn.Provisioned.Active = !paused
+			if paused {
+				sn.Provisioned.PauseKind = kind
+			} else {
+				sn.Provisioned.PauseKind = ""
+			}
+			sn.Provisioned.At = now
+		}
+		if paused {
+			sn.Pause = &mailwire.Pause{Kind: kind, At: now}
+		} else {
+			sn.Pause = nil
+		}
+		if _, err := PutSender(ctx, s, acct, app, sn, etag); err != nil {
+			if errors.Is(err, release.ErrCASConflict) {
+				continue
+			}
+			return nil, switched, err
+		}
+		return sn, switched, nil
 	}
-	// The caller's condition is asked of the sender as read HERE, inside
-	// the mutation, not of an earlier listing: a pause taken in between
-	// must never be overwritten by an automatic one (Astra plans-4b
-	// finding 2). The PutSender below is conditional on this read.
-	if eligible != nil && !eligible(sn) {
-		return nil, ErrNotEligible
+	return nil, switched, fmt.Errorf("mail: %s/%s: sender %s kept changing: %w", acct, app, sender, release.ErrCASConflict)
+}
+
+// settleSenderKeys puts a sender's keys back to what its record says, for a
+// pause or resume that changed them and is giving up with cause. It returns cause, or, when the keys could not be put back, an
+// error that is not cause: no caller may take that for an ordinary refusal.
+func settleSenderKeys(ctx context.Context, s release.Store, p Provisioner, acct, app, sender string, cause error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	sn, _, err := GetSender(ctx, s, acct, app, sender)
+	if err == nil && CanSend(sn) {
+		err = setSenderKeys(ctx, p, sn, EffectivePause(sn) == nil)
 	}
-	if !paused && sn.PerInstance {
-		return nil, fmt.Errorf("mail: %s/%s: resume its instance senders instead: %w", acct, app, ErrPerInstance)
+	if err != nil {
+		return fmt.Errorf("mail: %s/%s: sender %s: its keys may not match its record (gave up on: %v): %w", acct, app, sender, cause, err)
 	}
-	if sn.Provisioned != nil {
-		user := sn.Provisioned.IAMUser
-		for _, id := range []string{sn.Provisioned.KeyID, sn.Provisioned.PrevKeyID} {
+	return cause
+}
+
+// setSenderKeys turns every key that sends as sn on or off.
+func setSenderKeys(ctx context.Context, p Provisioner, sn *Sender, active bool) error {
+	set := func(user string, ids ...string) error {
+		for _, id := range ids {
 			if id == "" {
 				continue
 			}
-			if err := p.SetKeyActive(ctx, user, id, !paused); err != nil {
-				return nil, err
+			if err := p.SetKeyActive(ctx, user, id, active); err != nil {
+				return err
 			}
+		}
+		return nil
+	}
+	if sn.Provisioned != nil {
+		if err := set(sn.Provisioned.IAMUser, sn.Provisioned.KeyID, sn.Provisioned.PrevKeyID); err != nil {
+			return err
 		}
 	}
 	// Standalones and owned environments are their own IAM users, so they
 	// are toggled whenever they exist, Provisioned or not: an abuse brake
 	// that left them sending would be no brake.
 	for _, sa := range sn.Standalone {
-		if err := p.SetKeyActive(ctx, sa.IAMUser, sa.KeyID, !paused); err != nil {
-			return nil, err
+		if err := p.SetKeyActive(ctx, sa.IAMUser, sa.KeyID, active); err != nil {
+			return err
 		}
 	}
 	// The app-level pause pauses every owned environment's user too (§3a):
@@ -1444,34 +1521,11 @@ func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Pr
 	// left it sending would be no brake.
 	for _, env := range sortedEnvironments(sn.record("")) {
 		ep := sn.Environments[env]
-		for _, id := range []string{ep.KeyID, ep.PrevKeyID} {
-			if id == "" {
-				continue
-			}
-			if err := p.SetKeyActive(ctx, ep.IAMUser, id, !paused); err != nil {
-				return nil, err
-			}
+		if err := set(ep.IAMUser, ep.KeyID, ep.PrevKeyID); err != nil {
+			return err
 		}
-		ep.Active = !paused
 	}
-	if sn.Provisioned != nil {
-		sn.Provisioned.Active = !paused
-		if paused {
-			sn.Provisioned.PauseKind = kind
-		} else {
-			sn.Provisioned.PauseKind = ""
-		}
-		sn.Provisioned.At = now
-	}
-	if paused {
-		sn.Pause = &mailwire.Pause{Kind: kind, At: now}
-	} else {
-		sn.Pause = nil
-	}
-	if _, err := PutSender(ctx, s, acct, app, sn, etag); err != nil {
-		return nil, err
-	}
-	return sn, nil
+	return nil
 }
 
 // CreateStandalone mints a displayed credential on its OWN IAM principal.
@@ -2273,9 +2327,11 @@ func ApplyGrant(ctx context.Context, s release.Store, acct, app string,
 }
 
 // ReplaceGrant is ApplyGrant that also returns the grant it replaced, nil
-// when there was none.
+// when there was none. It takes the app lock, so it and a pause or resume
+// of the same app follow one another instead of one losing its write.
 func ReplaceGrant(ctx context.Context, s release.Store, acct, app string,
 	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, *GrantBlock, error) {
+	defer lockMailApp(acct, app)()
 	if _, enabled := s.(ClaimMailStore); !enabled {
 		return claimUnserializedApplyGrant(ctx, s, acct, app, domains, dailyCap, source, actor, now)
 	}
@@ -2370,9 +2426,8 @@ var ErrNotEligible = errors.New("mail: sender no longer eligible for this change
 // listing taken earlier.
 //
 // Every pause and resume holds the app lock from that read through the key
-// changes to the write. The write's CAS cannot undo a key change made
-// before it: without the lock, an automatic resume that lost to a manual
-// pause would leave the record paused and the key active.
+// changes to the write, so eligible is also asked under that lock: two
+// decisions about one app are never made at once.
 func SetSenderPausedIf(ctx context.Context, s release.Store, p Provisioner,
 	acct, app, sender string, paused bool, kind string, now time.Time, eligible func(*Sender) bool) (*Sender, error) {
 	defer lockMailApp(acct, app)()

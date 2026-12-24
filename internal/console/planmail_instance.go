@@ -7,6 +7,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -31,7 +32,8 @@ func (s *Server) planPausePerInstanceApp(ctx context.Context, acct *Account, app
 	}
 	wrote := false
 	cond := func(cur *mailwire.Pause) bool {
-		wrote = cur == nil || (cur.Kind == mail.PauseKindPlanHour && kind == mail.PauseKindPlan)
+		wrote = s.planHoldCurrent(kind, now) &&
+			(cur == nil || (cur.Kind == mail.PauseKindPlanHour && kind == mail.PauseKindPlan))
 		return wrote
 	}
 	if _, err := mail.SetInstancesPauseIf(ctx, s.claimMailStore(), acct.Sqid, app, &mailwire.Pause{Kind: kind, At: now}, cond); err != nil {
@@ -49,13 +51,14 @@ func (s *Server) planPausePerInstanceApp(ctx context.Context, acct *Account, app
 // free. The clear re-asks, inside the CAS, that the hold is still exactly
 // the one judged stale, so a hold written meanwhile survives. A manual or
 // rate hold never lifts here.
-func (s *Server) resumePlanInstancesPause(ctx context.Context, acct *Account, app string, now time.Time) error {
+func (s *Server) resumePlanInstancesPause(ctx context.Context, acct *Account, app string) error {
 	sn, _, err := mail.GetSender(ctx, s.cfg.Releases, acct.Sqid, app, mail.SenderAppID)
 	if err != nil || sn == nil || !sn.PerInstance || sn.InstancesPause == nil {
 		return err
 	}
 	seen := *sn.InstancesPause
 	stale := func(pz *mailwire.Pause) bool {
+		now := s.now()
 		return pz != nil &&
 			((pz.Kind == mail.PauseKindPlan && pz.At.UTC().Format("2006-01-02") < now.UTC().Format("2006-01-02")) ||
 				(pz.Kind == mail.PauseKindPlanHour && mailHour(pz.At) < mailHour(now)))
@@ -63,16 +66,19 @@ func (s *Server) resumePlanInstancesPause(ctx context.Context, acct *Account, ap
 	if !stale(&seen) {
 		return nil
 	}
-	spent, err := s.planMailSpent(ctx, acct.Sqid, now)
-	if err != nil || spent {
-		return err
-	}
+	// Asked under the app lock, as resumeStaleCapPause does.
+	var spentErr error
 	cleared := false
 	if _, err := mail.SetInstancesPauseIf(ctx, s.claimMailStore(), acct.Sqid, app, nil, func(cur *mailwire.Pause) bool {
 		cleared = cur != nil && cur.Kind == seen.Kind && cur.At.Equal(seen.At) && stale(cur)
+		if cleared {
+			var spent bool
+			spent, spentErr = s.planMailSpent(ctx, acct.Sqid)
+			cleared = spentErr == nil && !spent
+		}
 		return cleared
-	}); err != nil {
-		return err
+	}); err != nil || spentErr != nil {
+		return errors.Join(err, spentErr)
 	}
 	if cleared {
 		s.audit(acct, app, "ses", "mail.resumed", fmt.Sprintf("%s (every instance): plan hold lifted", app))

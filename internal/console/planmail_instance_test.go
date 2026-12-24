@@ -42,7 +42,7 @@ func TestPlanPausePerInstanceApp(t *testing.T) {
 	_, goodEtag, _ := fx.rel.Get(ctx, mail.SenderKey(release.OpsAccount, "shop", "a.shop.example"))
 
 	sends(t, fx, "blog", 100, planMailNow)
-	if paused, err := fx.srv.enforceAccountMail(ctx, release.OpsAccount, planMailNow); err != nil || !paused {
+	if paused, err := fx.srv.at(planMailNow).enforceAccountMail(ctx, release.OpsAccount); err != nil || !paused {
 		t.Fatalf("enforceAccountMail = %v, %v", paused, err)
 	}
 	app, _, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "shop", mail.SenderAppID)
@@ -60,13 +60,13 @@ func TestPlanPausePerInstanceApp(t *testing.T) {
 	}
 
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
-	if err := fx.srv.resumePlanMail(ctx, acct, planMailNow.Add(time.Hour)); err != nil {
+	if err := fx.srv.at(planMailNow.Add(time.Hour)).resumePlanMail(ctx, acct); err != nil {
 		t.Logf("resume (same day): %v", err)
 	}
 	if app, _, _ := mail.GetSender(ctx, fx.rel, release.OpsAccount, "shop", mail.SenderAppID); app.InstancesPause == nil {
 		t.Fatal("lifted the same day")
 	}
-	if err := fx.srv.resumePlanMail(ctx, acct, planMailNow.Add(13*time.Hour)); err != nil {
+	if err := fx.srv.at(planMailNow.Add(13*time.Hour)).resumePlanMail(ctx, acct); err != nil {
 		t.Logf("resume (next day): %v", err)
 	}
 	if app, _, _ := mail.GetSender(ctx, fx.rel, release.OpsAccount, "shop", mail.SenderAppID); app.InstancesPause != nil {
@@ -114,13 +114,13 @@ func TestPlanPausePreservesStrongerHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
-	if _, err := fx.srv.planPausePerInstanceApp(ctx, acct, "shop", mail.PauseKindPlan, "test", planMailNow); err != nil {
+	if _, err := fx.srv.at(planMailNow).planPausePerInstanceApp(ctx, acct, "shop", mail.PauseKindPlan, "test", planMailNow); err != nil {
 		t.Fatal(err)
 	}
 	if h := instancesHold(t, fx); h == nil || h.Kind != mail.PauseKindRate {
 		t.Fatalf("the rate hold was replaced: %+v", h)
 	}
-	if err := fx.srv.resumePlanInstancesPause(ctx, acct, "shop", planMailNow.Add(24*time.Hour)); err != nil {
+	if err := fx.srv.at(planMailNow.Add(24*time.Hour)).resumePlanInstancesPause(ctx, acct, "shop"); err != nil {
 		t.Fatal(err)
 	}
 	if h := instancesHold(t, fx); h == nil || h.Kind != mail.PauseKindRate {
@@ -130,10 +130,10 @@ func TestPlanPausePreservesStrongerHolds(t *testing.T) {
 	fx2 := planMailFixture(t)
 	perInstanceShop(t, fx2)
 	acct2, _ := fx2.st.AccountBySqid(fx2.sqid)
-	if _, err := fx2.srv.planPausePerInstanceApp(ctx, acct2, "shop", mail.PauseKindPlan, "day", planMailNow); err != nil {
+	if _, err := fx2.srv.at(planMailNow).planPausePerInstanceApp(ctx, acct2, "shop", mail.PauseKindPlan, "day", planMailNow); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx2.srv.planPausePerInstanceApp(ctx, acct2, "shop", mail.PauseKindPlanHour, "hour", planMailNow.Add(time.Minute)); err != nil {
+	if _, err := fx2.srv.at(planMailNow.Add(time.Minute)).planPausePerInstanceApp(ctx, acct2, "shop", mail.PauseKindPlanHour, "hour", planMailNow.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if h := instancesHold(t, fx2); h == nil || h.Kind != mail.PauseKindPlan {
@@ -144,7 +144,7 @@ func TestPlanPausePreservesStrongerHolds(t *testing.T) {
 	perInstanceShop(t, fx3)
 	acct3, _ := fx3.st.AccountBySqid(fx3.sqid)
 	for _, k := range []string{mail.PauseKindPlanHour, mail.PauseKindPlan} {
-		if _, err := fx3.srv.planPausePerInstanceApp(ctx, acct3, "shop", k, k, planMailNow); err != nil {
+		if _, err := fx3.srv.at(planMailNow).planPausePerInstanceApp(ctx, acct3, "shop", k, k, planMailNow); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,18 +206,18 @@ func TestPerInstanceHoldRacesThroughConsoleHelpers(t *testing.T) {
 		{"newer hold after resume's read", stale, func(base release.Store) *holdHookStore {
 			return &holdHookStore{Store: base, op: "Get-after", key: appKey}
 		}, func(fx *consoleFixture, acct *Account) error {
-			return fx.srv.resumePlanInstancesPause(ctx, acct, "shop", planMailNow)
+			return fx.srv.at(planMailNow).resumePlanInstancesPause(ctx, acct, "shop")
 		}, today},
 		{"day's hold after the hour's read", nil, func(base release.Store) *holdHookStore {
 			return &holdHookStore{Store: base, op: "Get-after", key: appKey}
 		}, func(fx *consoleFixture, acct *Account) error {
-			_, err := fx.srv.planPausePerInstanceApp(ctx, acct, "shop", mail.PauseKindPlanHour, "hour", planMailNow)
+			_, err := fx.srv.at(planMailNow).planPausePerInstanceApp(ctx, acct, "shop", mail.PauseKindPlanHour, "hour", planMailNow)
 			return err
 		}, today},
 		{"replacement makes the clear's CAS conflict", stale, func(base release.Store) *holdHookStore {
 			return &holdHookStore{Store: base, op: "Put-before", key: appKey}
 		}, func(fx *consoleFixture, acct *Account) error {
-			return fx.srv.resumePlanInstancesPause(ctx, acct, "shop", planMailNow)
+			return fx.srv.at(planMailNow).resumePlanInstancesPause(ctx, acct, "shop")
 		}, today},
 	}
 	for _, c := range cases {

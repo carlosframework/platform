@@ -558,7 +558,7 @@ func (s *Store) migrate() error {
 	}
 	// Additive column changes land here, forgiving "duplicate column" so
 	// re-running is always safe. The media job table's own come first.
-	for _, stmt := range append(append([]string{}, mediajobs.Migrations...), []string{
+	for _, stmt := range append(append(append([]string{}, mediajobs.Migrations...), mailSeenColumns...), []string{
 		`ALTER TABLE users ADD COLUMN operator INTEGER NOT NULL DEFAULT 0;`,
 		// Pending lifetimes (lifetimes_store.go, merge review 5): the record
 		// key of a stale body under the replaced slot's previous owner, which

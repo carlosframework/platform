@@ -792,7 +792,7 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 	appResumed := false
 	if err == nil {
 		for _, sn := range senders {
-			_, resumed, rerr := s.resumeStaleCapPause(ctx, acct.Sqid, app, sn.ID, sn, time.Now())
+			_, resumed, rerr := s.resumeStaleCapPause(ctx, acct.Sqid, app, sn.ID, sn)
 			if rerr != nil {
 				err = rerr
 				break
@@ -1817,6 +1817,19 @@ func (s *Server) setOperatorCap(ctx context.Context, w http.ResponseWriter, acct
 	return rec, was, true
 }
 
+// restartMailRates makes an operator's resume hold (RestartMailRates). It
+// runs before the resume, so no event between the two judges the resumed
+// sender on the old counts. False has already answered, with nothing
+// resumed.
+func (s *Server) restartMailRates(ctx context.Context, w http.ResponseWriter, acct *Account, app, sender string) bool {
+	if err := s.store.RestartMailRates(ctx, acct.Sqid, app, sender); err != nil {
+		log.Printf("console: api email resume %s/%s/%s: restarting its rates: %v", acct.Sqid, app, sender, err)
+		jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
+		return false
+	}
+	return true
+}
+
 // setOperatorPause pauses or resumes the app's email and audits it. ok false
 // has already answered. It runs ONLY when the caller asked for a pause or a
 // resume (I1): a cap-only change must not touch Active at all.
@@ -1829,6 +1842,9 @@ func (s *Server) setOperatorPause(ctx context.Context, w http.ResponseWriter, ac
 	// SetAppPause decides the target under the app lock the
 	// per-instance switch holds (Paul's ruling on #1581): in
 	// per-instance mode, the hold over every instance.
+	if !paused && !s.restartMailRates(ctx, w, acct, app, mail.SenderAppID) {
+		return nil, false
+	}
 	rec, err := mail.SetAppPause(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, paused, time.Now())
 	switch {
 	case errors.Is(err, mail.ErrNotProvisioned):
