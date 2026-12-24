@@ -36,8 +36,14 @@ func (u *imgUnits) count(context.Context) (int, error) {
 // everything after it, inside synctest.Test.
 func readyAdmission(t *testing.T, slots int) (*imageAdmission, *imgUnits) {
 	t.Helper()
+	return ratedAdmission(t, slots, ImageRates{})
+}
+
+// ratedAdmission is readyAdmission on a box that sets its own rates.
+func ratedAdmission(t *testing.T, slots int, rates ImageRates) (*imageAdmission, *imgUnits) {
+	t.Helper()
 	u := &imgUnits{}
-	a := newImageAdmission(slots, time.Now, u.count)
+	a := newImageAdmission(slots, rates, time.Now, u.count)
 	t.Cleanup(func() { u.endDrain(a) })
 	synctest.Wait()
 	return a, u
@@ -499,7 +505,7 @@ func TestAnExitLostDuringACountWaitsForTheNext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var second func(bool)
 		counts := 0
-		a := newImageAdmission(2, time.Now, func(context.Context) (int, error) {
+		a := newImageAdmission(2, ImageRates{}, time.Now, func(context.Context) (int, error) {
 			counts++
 			if counts == 2 { // the first is the starting drain's
 				second(false)
@@ -583,7 +589,7 @@ func TestStartsDrainingUntilZero(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := &imgUnits{}
 		u.n.Store(1) // a previous agent's worker
-		a := newImageAdmission(4, time.Now, u.count)
+		a := newImageAdmission(4, ImageRates{}, time.Now, u.count)
 		t.Cleanup(func() { u.endDrain(a) })
 		imgRefused(t, a, "abc/a", true)
 		imgPass(5 * time.Second)
@@ -617,7 +623,7 @@ func TestJobHandsExitProofToAdmission(t *testing.T) {
 	t.Parallel()
 	run := func(b imagewiretest.Behaviour) (*imageAdmission, *imgUnits) {
 		u := &imgUnits{}
-		a := newImageAdmission(1, time.Now, u.count)
+		a := newImageAdmission(1, ImageRates{}, time.Now, u.count)
 		t.Cleanup(func() { u.n.Store(0) }) // which ends its drain
 		waitUntil(t, "the starting drain to end", func() bool { return !a.isDraining() })
 		u.n.Store(1)

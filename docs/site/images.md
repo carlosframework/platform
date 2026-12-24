@@ -149,8 +149,8 @@ Resizing reads JPEG, PNG and WebP. Any other file, such as an SVG, a GIF or an a
 | Copy | 4096 pixels a side, 16 MiB |
 | Time to make one copy | 10 seconds |
 | Copies a server makes at once | half its processors, at least 1, unless its operator sets another number |
-| Copies made for one app without a signature | 2 a second on each server, in bursts of up to 10 |
-| Copies made for one app with a signature | 5 a second on each server, in bursts of up to 20 |
+| Copies made for one app without a signature | 2 a second on each server, in bursts of up to 10, unless its operator sets other numbers |
+| Copies made for one app with a signature | 5 a second on each server, in bursts of up to 20, unless its operator sets other numbers |
 
 The limits count copies being made, not copies already kept. While another app is waiting, one app uses at most half of what a server makes at once, and its signed requests go before its unsigned ones. Copies count against the app's share of the server's asset cache.
 

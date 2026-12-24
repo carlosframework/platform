@@ -509,6 +509,17 @@ buckets) is taken before any helper starts, for every helper job.
   another (default 5 a second, burst 20). Anonymous traffic across many
   source URLs can empty the unsigned bucket, never the signed one. Over a
   bucket: 503 as in §6 step 5.
+
+  *2026-12-23 (discussion #2139):* these numbers are defaults a box can
+  change. `CARLOS_IMAGE_RATE_UNSIGNED` and `CARLOS_IMAGE_RATE_SIGNED` in
+  `host.env` are each `<jobs a second>/<burst>`, for example `20/60`: whole
+  numbers from 1 to 1000, the burst at least the rate. One that cannot be
+  read is logged when image resizing arms, and its default is used. A change
+  takes a restart. The slots, the 64 waiting requests, the 2 s wait and the
+  half share do not follow them. At most 32 of the 64 waiting requests may
+  be one app's, whoever else waits, and one more of that app's is told busy
+  at once. So a box with raised rates still has waiting places for its other
+  apps.
 - **Per job:** source at most 32 MiB and 40 megapixels, output at most
   4096 pixels a side and 16 MiB, 10 s, 512 MiB.
 - **Disk:** variants count against the app's asset-cache share and are

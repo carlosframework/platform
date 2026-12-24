@@ -14,15 +14,11 @@ import (
 const (
 	// imageMaxWaiting bounds the requests waiting for a slot on the box.
 	imageMaxWaiting = 64
+	// imageMaxAppWaiting is how many of them may be one app's, whoever else
+	// waits, so a box that raises its rates still has places for the others.
+	imageMaxAppWaiting = imageMaxWaiting / 2
 	// imageSlotWait is how long one waits before it is told busy.
 	imageSlotWait = 2 * time.Second
-
-	// The two buckets an app has on each box, in jobs a second and in burst.
-	// Anonymous traffic empties the unsigned one, never the signed one.
-	imageUnsignedRate  = 2
-	imageUnsignedBurst = 10
-	imageSignedRate    = 5
-	imageSignedBurst   = 20
 
 	// imageDrainPoll is how often a draining box counts its workers, and
 	// imageUnitsTimeout bounds one count.
@@ -47,6 +43,7 @@ const (
 // no worker yet is in no count (Task 9 review, round 2).
 type imageAdmission struct {
 	slots int
+	rates ImageRates // of each app's buckets
 	now   func() time.Time
 	// units counts the carlos-image@ units that are active, activating or
 	// deactivating.
@@ -91,10 +88,10 @@ type imageBucket struct {
 	at     time.Time
 }
 
-// newImageAdmission is an admission with slots slots (at least 1), which
-// starts draining.
-func newImageAdmission(slots int, now func() time.Time, units func(context.Context) (int, error)) *imageAdmission {
-	a := &imageAdmission{slots: max(1, slots), now: now, units: units,
+// newImageAdmission is an admission with slots slots (at least 1) and rates
+// for each app's buckets, which starts draining.
+func newImageAdmission(slots int, rates ImageRates, now func() time.Time, units func(context.Context) (int, error)) *imageAdmission {
+	a := &imageAdmission{slots: max(1, slots), rates: rates, now: now, units: units,
 		held: map[string]int{}, buckets: map[imageBucketKey]*imageBucket{}}
 	a.draining = true
 	go a.drain(0)
@@ -103,10 +100,10 @@ func newImageAdmission(slots int, now func() time.Time, units func(context.Conte
 
 // acquire admits one job of app ("account/app"), waiting up to imageSlotWait
 // for its turn. ok false is busy: the box is draining, the app's bucket for
-// this kind of request is empty, too many requests wait already, no slot came
-// in time, or ctx ended. The caller calls release exactly when the job is
-// over, with whether its worker is known to be gone (true when it started
-// none); a second call does nothing.
+// this kind of request is empty, too many requests wait already (on the box
+// or of this app), no slot came in time, or ctx ended. The caller calls
+// release exactly when the job is over, with whether its worker is known to
+// be gone (true when it started none); a second call does nothing.
 func (a *imageAdmission) acquire(ctx context.Context, app string, signed bool) (release func(proven bool), ok bool) {
 	if ctx.Err() != nil {
 		return nil, false
@@ -120,7 +117,7 @@ func (a *imageAdmission) acquire(ctx context.Context, app string, signed bool) (
 	w.by = a.now().Add(imageSlotWait)
 	a.waiters = append(a.waiters, w)
 	a.grantLocked()
-	if !w.isGranted() && len(a.waiters) > imageMaxWaiting {
+	if !w.isGranted() && (len(a.waiters) > imageMaxWaiting || a.waitingLocked(app) > imageMaxAppWaiting) {
 		a.leaveLocked(w)
 		a.mu.Unlock()
 		return nil, false
@@ -147,6 +144,16 @@ func (a *imageAdmission) acquire(ctx context.Context, app string, signed bool) (
 	}
 	a.leaveLocked(w)
 	return nil, false
+}
+
+// waitingLocked is how many requests of app wait.
+func (a *imageAdmission) waitingLocked(app string) (n int) {
+	for _, w := range a.waiters {
+		if w.app == app {
+			n++
+		}
+	}
+	return n
 }
 
 func (w *imageWaiter) isGranted() bool {
@@ -252,7 +259,7 @@ func (a *imageAdmission) nextLocked() int {
 // takeTokenLocked takes one token from the app's bucket for its kind of
 // request, or reports that there is none.
 func (a *imageAdmission) takeTokenLocked(app string, signed bool) bool {
-	rate, burst := imageBucketLimits(signed)
+	rate, burst := a.rates.limits(signed)
 	now := a.now()
 	a.sweepBucketsLocked(now)
 	k := imageBucketKey{app: app, signed: signed}
@@ -272,13 +279,6 @@ func (a *imageAdmission) takeTokenLocked(app string, signed bool) bool {
 	return true
 }
 
-func imageBucketLimits(signed bool) (rate, burst float64) {
-	if signed {
-		return imageSignedRate, imageSignedBurst
-	}
-	return imageUnsignedRate, imageUnsignedBurst
-}
-
 // sweepBucketsLocked drops, once a minute, every bucket that has refilled: a
 // full bucket is what a new one is, so an app that stopped asking holds
 // nothing.
@@ -288,7 +288,7 @@ func (a *imageAdmission) sweepBucketsLocked(now time.Time) {
 	}
 	a.swept = now
 	for k, b := range a.buckets {
-		if rate, burst := imageBucketLimits(k.signed); b.tokens+rate*now.Sub(b.at).Seconds() >= burst {
+		if rate, burst := a.rates.limits(k.signed); b.tokens+rate*now.Sub(b.at).Seconds() >= burst {
 			delete(a.buckets, k)
 		}
 	}

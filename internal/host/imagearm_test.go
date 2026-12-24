@@ -189,6 +189,48 @@ func TestArmingWithAStubSocketEnables(t *testing.T) {
 	}
 }
 
+// A box's own rates reach the edge, and the arming says which are in force.
+func TestArmingImageRates(t *testing.T) {
+	for _, tc := range []struct {
+		name, unsigned, signed string
+		want                   edge.ImageRates
+		says                   []string
+	}{
+		{"unset", "", "", edge.ImageRates{Unsigned: edge.ImageRate{PerSecond: 2, Burst: 10}, Signed: edge.ImageRate{PerSecond: 5, Burst: 20}},
+			[]string{"image resizing armed (engine e-1, 3 at once, new copies for one app 2/10 unsigned and 5/20 signed)"}},
+		{"set", "4/40", "20/60", edge.ImageRates{Unsigned: edge.ImageRate{PerSecond: 4, Burst: 40}, Signed: edge.ImageRate{PerSecond: 20, Burst: 60}},
+			[]string{"4/40 unsigned and 20/60 signed)"}},
+		// A bad value never keeps the box from arming.
+		{"one bad", "4/40", "60/20", edge.ImageRates{Unsigned: edge.ImageRate{PerSecond: 4, Burst: 40}, Signed: edge.ImageRate{PerSecond: 5, Burst: 20}},
+			[]string{"4/40 unsigned and 5/20 signed)", "agent: CARLOS_IMAGE_RATE_SIGNED "}},
+		{"both bad", "x", "20", edge.ImageRates{Unsigned: edge.ImageRate{PerSecond: 2, Burst: 10}, Signed: edge.ImageRate{PerSecond: 5, Burst: 20}},
+			[]string{"2/10 unsigned and 5/20 signed)", "agent: CARLOS_IMAGE_RATE_UNSIGNED ", "agent: CARLOS_IMAGE_RATE_SIGNED "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The first question fails, so a line logged with each one would
+			// be there twice.
+			h, _ := scriptedHelper(t, "", `{"status":"info","engine":"e-1"}`)
+			f := newFakeCacheEdge()
+			logged := captureLogBuffer(t)
+			env := imagesEnv("CARLOS_IMAGE_RATE_UNSIGNED", tc.unsigned, "CARLOS_IMAGE_RATE_SIGNED", tc.signed)
+			if !armEdgeImageResize(t.Context(), env, h, f.EnableImageResize, f.ArmUnlessStopping) || len(f.images) != 1 {
+				t.Fatalf("armed %d time(s)", len(f.images))
+			}
+			if f.images[0].Rates != tc.want {
+				t.Errorf("armed with %v, want %v", f.images[0].Rates, tc.want)
+			}
+			for _, s := range tc.says {
+				if logged.count(s) != 1 {
+					t.Errorf("want %q once in:\n%s", s, logged)
+				}
+			}
+			if n := logged.count("CARLOS_IMAGE_RATE_"); n != len(tc.says)-1 {
+				t.Errorf("%d complaints about the rates, want %d:\n%s", n, len(tc.says)-1, logged)
+			}
+		})
+	}
+}
+
 // With no asset store there is nowhere to keep a copy, so the helper is not
 // asked.
 func TestArmingNeedsTheAssetStore(t *testing.T) {

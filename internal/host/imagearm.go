@@ -118,12 +118,16 @@ func armEdgeImageResize(ctx context.Context, getenv func(string) string, h image
 		}
 	}
 	slots := imagewire.SlotsFrom(getenv, runtime.NumCPU())
+	rates, badRates := edge.ImageRatesFrom(getenv)
 	if !handOff(handoff, func() {
-		enable(edge.ImageResizeConfig{Helper: h.sock, Slots: slots, Open: open, Units: h.units, Engine: engine})
+		enable(edge.ImageResizeConfig{Helper: h.sock, Slots: slots, Rates: rates, Open: open, Units: h.units, Engine: engine})
 	}) {
 		return false
 	}
-	log.Printf("agent: image resizing armed (engine %s, %d at once)", engine.Engine, slots)
+	for _, bad := range badRates {
+		log.Printf("agent: %s", bad)
+	}
+	log.Printf("agent: image resizing armed (engine %s, %d at once, new copies for one app %s unsigned and %s signed)", engine.Engine, slots, rates.Unsigned, rates.Signed)
 	return true
 }
 
