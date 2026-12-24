@@ -3,6 +3,571 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.69.0",
+      "date": "2026-12-23",
+      "sha": "70022bf0a56b94ed832ffd17e66767d25a331653",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.69.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Clearer console pages.** An app's page now starts with what its running copies report, then anything that needs your attention. Releases says whether a version is waiting to go live. The apps list is grouped, and points out apps that aren't responding or are waiting for an approval.\n- **Your app's icon in the console.** Each app shows the icon from its own website. To use a different one, upload it in the app's Settings or run `carlos apps icon set <app> <file>`. Apps behind a password or sign-in don't show an icon until you upload one.\n- **Deploys no longer cut off your terminal session.** An open `carlos run` command or `-it` session keeps running on the version it started on, and the deploy goes ahead without waiting for it. It still ends if the deploy has to stop the instance before starting the new version, or if the instance moves or its box restarts.\n- **One passkey to log in from the terminal.** If you were signed out of the console, opening the link from `carlos auth login` asked for your passkey twice: once to sign in and once to approve. Now it asks once, as long as you approve within five minutes.\n- **Fewer 502 errors from apps that close idle connections.** If an app closes a connection just as a request is about to use it, CARLOS now sends that request on another connection. It only does this when the app hasn't received any of the request.\n- **Apps can send as many emails a day as your plan allows.** Each app used to stop at 50 a day, whatever your plan's limit was. The limit now changes with your plan. An app that the old limit has already paused starts sending again at midnight UTC.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **`CARLOS_CONSOLE_THEME=carloku` now covers the whole console.** It used to change only the sign-in card. If you don't set it, the console has the new layout in neutral colours.\n- **An instance whose backup can't be restored now stays stopped.** It used to be able to start with an empty database. You get an alert that names the instance, and it stays stopped until you repair the backup or restore from another one. If several instances on a box are affected at once, they share one alert.\n- **You can now limit crawlers when a box is busy.** This applies to requests one box forwards to another. Once a destination's request pool is half full, well-known crawlers and scanners together can hold a quarter of it, and any more get a `429`. Nothing is refused yet: by default, CARLOS only logs what it would have refused. Set `CARLOS_BACKHAUL_CRAWLER_LANE` to `enforce` to turn the limit on, or `off` to stop checking.\n- **The console now visits your apps to find their icons.** It asks each app's public address once for each live version, and calls itself `CarlosIconBot`. An app that has only just gone to sleep can be woken by this. To accept SVG uploads, a console you host yourself needs the PDF service."
+      },
+      "changes": [
+        {
+          "sha": "70022bf0a56b94ed832ffd17e66767d25a331653",
+          "date": "2026-12-23",
+          "subject": "edge: a slow lane for crawlers on forwarded requests (#2043)",
+          "branch": "backhaul-crawler-lane-2043",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/backhaul-crawler-lane-2043",
+          "commits": 16,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2043,
+              "title": "Edge: share forwarding capacity fairly between visitors",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a53a59f01f8ed213dc4a9fde34f874cf7fc72746",
+          "date": "2026-12-23",
+          "subject": "mail: each app's daily email cap follows the account's plan",
+          "branch": "paid-email-caps",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/paid-email-caps",
+          "commits": 8,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "ff157bb61fb1f983cca00fedac39b6d1933fc08a",
+          "date": "2026-12-23",
+          "subject": "readme: end a release with the platform pages check",
+          "branch": "update-platform-pages-latest-release",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/update-platform-pages-latest-release",
+          "commits": 2,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d0fb1a829f6ffc80b0e43ac230563f061d767518",
+          "date": "2026-12-23",
+          "subject": "console: ask for one passkey when a login link needs a sign-in",
+          "branch": "one-passkey-cli-signin",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/one-passkey-cli-signin",
+          "commits": 2,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d06e05f5395538a1d8a225cf4cdfb997f0beca96",
+          "date": "2026-12-23",
+          "subject": "console: apps show the icon from their own site",
+          "branch": "console-app-icons-find",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-app-icons-find",
+          "commits": 5,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "54e711b946969818593155eda16ff4e3d748572a",
+          "date": "2026-12-23",
+          "subject": "console: apps show an icon you upload",
+          "branch": "console-app-icons",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-app-icons",
+          "commits": 10,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 506,
+              "title": "App logos: custom override, cached favicon, and initial fallback",
+              "state": "open"
+            },
+            {
+              "id": 2105,
+              "title": "Design approved by Paul",
+              "state": "closed"
+            },
+            {
+              "id": 2106,
+              "title": "Storage, image handling, set by hand, pages show it",
+              "state": "closed"
+            },
+            {
+              "id": 2107,
+              "title": "Copy review of the Icon settings wording",
+              "state": "closed"
+            },
+            {
+              "id": 2108,
+              "title": "Find the icon automatically",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-apps-icon"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "440c1d14a6717ba25d1ef9e94958135fba2b5ba7",
+          "date": "2026-12-23",
+          "subject": "mail: pause for 20 real bounces or 3 complaints, not a handful",
+          "branch": "bounce-pause-floor",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/bounce-pause-floor",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e35b9fd3d0386fc5499a7d6038a64ab7dc85740e",
+          "date": "2026-12-23",
+          "subject": "docs: plans and spec no longer say a swap stops commands (#2110)",
+          "branch": "console-survives-deploys-docs",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-survives-deploys-docs",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2090,
+              "title": "A deploy ends open console sessions and runs; they should keep their build",
+              "state": "open"
+            },
+            {
+              "id": 2110,
+              "title": "Overlap raise refused on a fleet-sized host while an older session keeps its tier; stale interruptCmdsLocked docs",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "555e3dfd8df8d5440f8161bf53d40370c9f9b671",
+          "date": "2026-12-23",
+          "subject": "activator: a deploy leaves open sessions and runs on their build (#2090)",
+          "branch": "console-survives-deploys",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-survives-deploys",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2090,
+              "title": "A deploy ends open console sessions and runs; they should keep their build",
+              "state": "open"
+            },
+            {
+              "id": 2110,
+              "title": "Overlap raise refused on a fleet-sized host while an older session keeps its tier; stale interruptCmdsLocked docs",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-run"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0307a5b7aa6c6955040ad4a2e7531415f7a5fdae",
+          "date": "2026-12-23",
+          "subject": "docs: add v0.68.0 to the platform changelog",
+          "branch": "changelog-v0.68.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.68.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "886a1738beec5b5f716efe9512823f198515b6be",
+          "date": "2026-12-23",
+          "subject": "console: pages lead with what the copies report",
+          "branch": "console-brand-workspace",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-brand-workspace",
+          "commits": 9,
+          "discussions": [
+            {
+              "id": 2096,
+              "title": "Rebuild Overview, Releases, Settings and the apps list as panels",
+              "state": "closed"
+            },
+            {
+              "id": 2097,
+              "title": "Brand the alert, email link and demo claim pages",
+              "state": "closed"
+            },
+            {
+              "id": 2098,
+              "title": "Console styleguide and mock-up kit",
+              "state": "closed"
+            },
+            {
+              "id": 2099,
+              "title": "Copy review of the remaining strings",
+              "state": "closed"
+            },
+            {
+              "id": 2100,
+              "title": "Astra review",
+              "state": "closed"
+            },
+            {
+              "id": 2101,
+              "title": "CI green, then ask Paul to merge",
+              "state": "closed"
+            },
+            {
+              "id": 2102,
+              "title": "App icons (discussion 506), as its own change after this",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "cc64720360f4293397ea2cc02991316e94c0d74f",
+          "date": "2026-12-23",
+          "subject": "activator, host tests: stop two tests failing on timing (#2001)",
+          "branch": "worker-converge-test-gate",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/worker-converge-test-gate",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 2001,
+              "title": "Flaky: activator respawn/generations tests leave a child or files behind",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "5bccea5aabe56c35e7f31505653da06d89aa30d4",
+          "date": "2026-12-23",
+          "subject": "edge: move an unsent request off a dead app connection (#1942)",
+          "branch": "fix/edge-zero-byte-retry",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fix%2Fedge-zero-byte-retry",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 1942,
+              "title": "Flake: TestReplicaDialHoldEndsAndRefuses/stopped_outside, gap POST answers 502",
+              "state": "closed"
+            },
+            {
+              "id": 1944,
+              "title": "Decide whether the app transport should retry keyed bodyless writes on the same generation",
+              "state": "open"
+            },
+            {
+              "id": 2104,
+              "title": "Fixed-socket proxy: a write that meets a just-closed connection still gets 502",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "09ade19906352ef6894100eccc9a98f95846427c",
+          "date": "2026-12-23",
+          "subject": "activator: an unusable backup keeps an instance stopped (#2053)",
+          "branch": "lease-unusable-backup-stays-stopped",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/lease-unusable-backup-stays-stopped",
+          "commits": 25,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2053,
+              "title": "An unusable backup boots the instance empty instead of keeping it stopped",
+              "state": "closed"
+            },
+            {
+              "id": 2055,
+              "title": "A leftover staged copy can roll an instance back to its move-time state",
+              "state": "open"
+            },
+            {
+              "id": 2056,
+              "title": "Promotion should never touch the old lineage until the replacement is complete",
+              "state": "open"
+            },
+            {
+              "id": 2070,
+              "title": "Unusable backup keeps the instance stopped (#2053)",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "420107b4170b27e4e894b02e77345cfe387515cd",
+          "date": "2026-12-23",
+          "subject": "console tests: hold the port until serve takes it",
+          "branch": "fix/media-serve-port-race",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fix%2Fmedia-serve-port-race",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2030,
+              "title": "TestServeMediaWiring flakes: serve exited before listening",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "39e5452e25abd6e8955049efc954ff2c0d085488",
+          "date": "2026-12-23",
+          "subject": "host: read eight instances' build states at a time (#1866)",
+          "branch": "build-states-parallel",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/build-states-parallel",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 1866,
+              "title": "Make a new instance answer within ~2s of create (today ~10s)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "74944c7b802728d2844a2fad476ecd72ad039356",
+          "date": "2026-12-23",
+          "subject": "activator: hold the together stop until the write fence marks it",
+          "branch": "fix/writefence-together-flake",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/fix%2Fwritefence-together-flake",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2094,
+              "title": "Flaky: TestWriteFenceRequestAndWatcherStopOnce/together times out waiting for the watcher",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "519ed40f99a94536b29afed5350e3c52d839c8fd",
+          "date": "2026-12-22",
+          "subject": "docs: judge the dev wake check by the server's time",
+          "branch": "docs/wakecheck-server-time",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/docs%2Fwakecheck-server-time",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tag": "v0.68.1",
+      "date": "2026-12-23",
+      "sha": "0ee734680226377bfd018aa6b068d658bb35b231",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.68.1",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **A few bounced emails no longer pause your app's email.** Out-of-office replies and full mailboxes don't count as bounces any more. Your app's email is now paused for bounces only when at least 20 emails bounce in a day, and they make up more than 5% of the emails it sent.\n- **One spam complaint no longer pauses your app's email.** It now takes at least 3 in a day, and they have to be more than 0.1% of the emails it sent.\n- **`carlos email status` leaves out-of-office replies and full mailboxes out of its bounce count.** `carlos email events` still lists every one.\n\n#### For operators\n\n- **This release only updates the console.** Your boxes and the CLI stay on v0.68.0.\n- **An app you resume can be paused again the same day.** The day's bounces and complaints count until midnight UTC, so if it's still over the limit, its next email pauses it again."
+      },
+      "changes": [
+        {
+          "sha": "0ee734680226377bfd018aa6b068d658bb35b231",
+          "date": "2026-12-23",
+          "subject": "mail: pause for 20 real bounces or 3 complaints, not a handful",
+          "branch": "bounce-pause-floor",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/bounce-pause-floor",
+          "commits": 12,
+          "discussions": [
+            {
+              "id": 1866,
+              "title": "Make a new instance answer within ~2s of create (today ~10s)",
+              "state": "open"
+            },
+            {
+              "id": 1942,
+              "title": "Flake: TestReplicaDialHoldEndsAndRefuses/stopped_outside, gap POST answers 502",
+              "state": "closed"
+            },
+            {
+              "id": 1944,
+              "title": "Decide whether the app transport should retry keyed bodyless writes on the same generation",
+              "state": "open"
+            },
+            {
+              "id": 2001,
+              "title": "Flaky: activator respawn/generations tests leave a child or files behind",
+              "state": "open"
+            },
+            {
+              "id": 2030,
+              "title": "TestServeMediaWiring flakes: serve exited before listening",
+              "state": "closed"
+            },
+            {
+              "id": 2053,
+              "title": "An unusable backup boots the instance empty instead of keeping it stopped",
+              "state": "closed"
+            },
+            {
+              "id": 2055,
+              "title": "A leftover staged copy can roll an instance back to its move-time state",
+              "state": "open"
+            },
+            {
+              "id": 2056,
+              "title": "Promotion should never touch the old lineage until the replacement is complete",
+              "state": "open"
+            },
+            {
+              "id": 2094,
+              "title": "Flaky: TestWriteFenceRequestAndWatcherStopOnce/together times out waiting for the watcher",
+              "state": "closed"
+            },
+            {
+              "id": 2104,
+              "title": "Fixed-socket proxy: a write that meets a just-closed connection still gets 502",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.68.0",
       "date": "2026-12-23",
       "sha": "a7547357ca1c09e4e46c6d533f2c7724b50ed11d",
