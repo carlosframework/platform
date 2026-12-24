@@ -872,6 +872,7 @@ var alertRuleLevels = map[string]string{
 	"cert_expiring":         alerting.LevelWarning,
 	"alert_delivery_broken": alerting.LevelWarning,
 	"seal_key":              alerting.LevelIncident,
+	consoleBackupRule:       alerting.LevelIncident,
 	"mailer_unarmed":        alerting.LevelWarning,
 	demoSandboxRule:         demoSandboxLevel,
 	copyUnhealthyKind:       alerting.LevelWarning,
@@ -892,7 +893,7 @@ func alertRuleKind(rule string) string {
 // is a box rule, read from the box's alert object.
 var alertConsoleRules = map[string]bool{
 	"box_silent": true, "service_down": true, "cert_expiring": true, "alert_delivery_broken": true, "seal_key": true,
-	"mailer_unarmed": true, demoSandboxRule: true, copyUnhealthyKind: true,
+	consoleBackupRule: true, "mailer_unarmed": true, demoSandboxRule: true, copyUnhealthyKind: true,
 }
 
 // alertBoxRule is whether rule is a box rule, one a box's alert object may

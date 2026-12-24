@@ -36,6 +36,7 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/compute"
+	"github.com/carlosframework/platform/internal/consolebackup"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/dnsrec"
@@ -790,6 +791,10 @@ type Config struct {
 	// keeps a fleet that still runs pre-#215 boxes safe: such a box would
 	// read a pending claim as live. Roll the fleet before turning it on.
 	DomainProof bool
+	// DatabaseBackup is the state of the console database's copy
+	// (internal/consolebackup), for its alert and the backups page. Nil on a
+	// console that keeps no copy (CONSOLE_DB_BACKUP unset).
+	DatabaseBackup func() consolebackup.Status
 	// LookupTXT resolves the ownership-proof records the /domains doors
 	// check (#215: domains.ChallengeName). nil means net.DefaultResolver;
 	// tests set it so no attach ever reaches a real resolver.

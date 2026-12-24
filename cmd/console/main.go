@@ -285,6 +285,8 @@ func main() {
 		migrateApp(os.Args[2:])
 	case "hosts-used":
 		runHostsUsed(os.Args[2:])
+	case "restore":
+		runRestore(os.Args[2:])
 	case "owners":
 		st := openConsoleDB()
 		owners, err := st.Owners()
@@ -308,7 +310,8 @@ func usage() {
 	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners | " +
 		"member -add|-remove <address> <account-sqid> [-role owner|member] | member -list <account-sqid> | " +
 		"migrate-app -app <app> -to <sqid> [-from <sqid>] | " +
-		"hosts-used roster -o <file> | hosts-used activate -roster <file> -listings <file> [-close-fleet <fleet>]... | hosts-used invalidate | hosts-used raise-floor -release <vX.Y.Z> -checkout <dir>")
+		"hosts-used roster -o <file> | hosts-used activate -roster <file> -listings <file> [-close-fleet <fleet>]... | hosts-used invalidate | hosts-used raise-floor -release <vX.Y.Z> -checkout <dir> | " +
+		"restore [-at <time>] [-check] | restore -if-missing | restore -adopt")
 }
 
 // migrateApp completes the second half of `carlos accounts migrate`: that
@@ -822,6 +825,7 @@ func serve() {
 		// is named in any region's ha_pools.
 		HAPoolAccounts: haPoolAccts,
 	}
+	backup := consoleBackup(lockDB, &cfg)
 	// The Phase 1 moves switch (CARLOS_MOVES_PHASE1, off by default, index
 	// D13): applied after the literal so a test can prove it reaches the
 	// config (applyMovesSwitch).
@@ -879,6 +883,7 @@ func serve() {
 		drain:        stopDrainBound,
 		cutGrace:     stopCutGrace,
 		workerWait:   stopWorkerBound,
+		backup:       backup,
 		logf:         log.Printf,
 		now:          time.Now,
 	}
@@ -1111,6 +1116,7 @@ func serve() {
 	// The fleet socket too, answering only the box doors (fleetsocket.go).
 	attachWithFleetSocket(stop, httpSrv)
 	handOff()
+	backup.Start()
 	if err := NotifyReady(); err != nil {
 		log.Printf("console: notifying systemd of readiness: %v", err)
 	}
@@ -1140,12 +1146,24 @@ func openConsoleDB() *console.Store {
 	if hostClaimEnabled(os.Getenv) {
 		opener = console.OpenGated
 	}
-	st, err := opener(envOr("CONSOLE_DB", "/data/console/console.db"))
+	db := envOr("CONSOLE_DB", "/data/console/console.db")
+	lock, err := takeDirLock(db, false)
+	if errors.Is(err, errServeLockHeld) {
+		log.Fatal(msgRestoreRunning)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	dbDirLock = lock
+	st, err := opener(db)
 	if err != nil {
 		log.Fatal(err)
 	}
 	return st
 }
+
+// dbDirLock is held until the process ends.
+var dbDirLock *os.File
 
 // optionalStore is openStore for the verbs that would LIKE the deployment
 // bucket but must work without it. `console member` reads account manifests

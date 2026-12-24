@@ -113,6 +113,7 @@ var alertPageCopy = map[string]string{
 	"rules.when.cert_expiring":         "A served host's certificate expires within the threshold.",
 	"rules.when.alert_delivery_broken": "A box has no place to send its own alerts.",
 	"rules.when.seal_key":              "The console cannot open the key for Slack and webhook connectors, or a connector needs its URL entered again.",
+	"rules.when.console_backup":        "The console's own database hasn't been copied to the bucket for 20 minutes, or its copy belongs to another console.",
 	"rules.when.mailer_unarmed":        "A server hosts an app switched to mail submission and its mailer isn't working.",
 	"rules.when.demo_sandbox":          "A demo box runs a sandbox other than the intended one, or can't confirm which it runs.",
 	"rules.th.disk":                    "Default: 90 percent. Each box can set CARLOS_ALERT_DISK_PCT in its host.env.",
@@ -123,6 +124,7 @@ var alertPageCopy = map[string]string{
 	"rules.th.geoip":                   "Fixed. Not configurable.",
 	"rules.th.engine_silent":           "Fixed at 10 minutes. Not configurable.",
 	"rules.th.restarts":                "Fixed at more than 3 restarts in 10 minutes. Not configurable.",
+	"rules.th.console_backup":          "Fixed at 20 minutes. Not configurable.",
 	"rules.th.readonly":                "Set on each box, not here.",
 	"rules.th.none":                    "No threshold.",
 	"rules.th.box_silent":              "Silent after (minutes)",
@@ -257,7 +259,7 @@ const (
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
 	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed",
 	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", copyUnhealthyKind,
-	"seal_key"}
+	"seal_key", consoleBackupRule}
 
 // alertThresholdBounds are the editable thresholds' whole-number bounds, by
 // kind: box_silent in minutes, cert_expiring in days (ruling R-29),

@@ -216,6 +216,7 @@ func (s *Server) alertEngineStep(ctx context.Context, now time.Time) (open []ale
 	sig.add(alertSignal{Key: alertKey{alertScopeFleet, "seal_key", alertSealSubject}, Level: alertRuleLevel("seal_key"),
 		Firing: e.sealErr != nil || reentry, At: now})
 	sig.cover("seal_key", nil)
+	s.consoleBackupSignal(sig, now)
 
 	inOpen, recent, err := s.store.AlertStepInputs(now)
 	if err != nil {

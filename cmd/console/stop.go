@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/carlosframework/platform/internal/consolebackup"
 )
 
 // How long each step of a graceful stop may take. console.service names no
@@ -19,7 +21,8 @@ import (
 // 90 s later. The adopt pass's `systemctl try-restart` waits for that stop
 // before its settle window starts. The worst case here is drain 20 s + cut
 // grace 2 s + workers 10 s + the policy lease release's own 5 s budget
-// (policyLeaseReleaseBudget) = 37 s, well inside the 90.
+// (policyLeaseReleaseBudget) + the database's last copy 10 s = 47 s, well
+// inside the 90.
 //
 // The drain is the one a roll feels: the listener closes as the stop
 // starts, so for as long as a request is still running the edge in front
@@ -30,6 +33,7 @@ const (
 	stopDrainBound  = 20 * time.Second
 	stopCutGrace    = 2 * time.Second
 	stopWorkerBound = 10 * time.Second
+	stopBackupBound = 10 * time.Second
 )
 
 // consoleStop is the console's graceful stop (SIGTERM or SIGINT), in order:
@@ -42,14 +46,20 @@ const (
 //     same bound. At the bound, whatever still runs is named in the log and
 //     cut: request contexts cancelled, connections closed, and cutGrace for
 //     the handlers to return.
+//
 //  2. Close worker admission (a worker started from here on never runs),
 //     cancel the background workers' context and the HA capacity observer's,
 //     and wait for both for up to workerWait, naming any worker that did not
 //     return.
+//
 //  3. Release the app policy writer lease, so a successor need not wait out
 //     its TTL, and only once the capacity observer has been joined (the
 //     order the stand-down has always kept). An observer still running
 //     leaves the lease to expire instead.
+//
+//  4. Copy the database's last changes to the bucket and release the copy's
+//     lock (internal/consolebackup), when the console keeps a copy. Last,
+//     so nothing is left to write to the database.
 //
 // A second signal stops waiting: what is running is named and cut, and the
 // process exits 1. Taken before the release decision, it also leaves the
@@ -69,6 +79,7 @@ type consoleStop struct {
 	stopCapacity func()
 	capacityDone <-chan struct{}
 	release      func(context.Context)
+	backup       *consolebackup.Runner // nil when the console keeps no copy
 
 	drain, cutGrace, workerWait time.Duration
 	logf                        func(string, ...any)
@@ -222,7 +233,7 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
-// stop runs the three steps and reports whether a second signal cut it short.
+// stop runs the four steps and reports whether a second signal cut it short.
 func (p *consoleStop) stop(sigs <-chan os.Signal) (forced bool) {
 	force, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -231,6 +242,41 @@ func (p *consoleStop) stop(sigs <-chan os.Signal) (forced bool) {
 		r.drainRequests()
 	}
 	capacityJoined := r.stopWorkers()
+	if r.releasePolicy(capacityJoined) || r.stopBackup() {
+		return true
+	}
+	p.logf("console: stopped")
+	return false
+}
+
+// stopBackup is the database's last copy. It reports whether a second signal
+// cut it short; the copy's lock then runs out by itself.
+func (r *stopRun) stopBackup() (forced bool) {
+	if r.backup == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(r.force, stopBackupBound)
+	defer cancel()
+	done := make(chan struct{})
+	var err error
+	go func() {
+		defer close(done)
+		err = r.backup.Stop(ctx)
+	}()
+	if !r.await(r.force, done) || r.forced {
+		r.logf("console: stop: exiting during the database's last copy (second signal)")
+		return true
+	}
+	if err != nil {
+		r.logf("console: stop: the database's last changes may not be in the bucket, and the next start copies them: %v", err)
+	}
+	return false
+}
+
+// releasePolicy is the policy writer lease's release, when it is due one. It
+// reports whether a second signal cut it short.
+func (r *stopRun) releasePolicy(capacityJoined bool) (forced bool) {
+	p := r.consoleStop
 	// The release decision. A second signal queued by now counts.
 	r.pending()
 	switch {
@@ -247,18 +293,14 @@ func (p *consoleStop) stop(sigs <-chan os.Signal) (forced bool) {
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
-		p.release(force)
+		p.release(r.force)
 	}()
-	if !r.await(force, released) || r.forced {
+	if !r.await(r.force, released) || r.forced {
 		p.logf("console: stop: exiting during the policy writer lease release (second signal); a release already sent may still land, otherwise a successor waits out its TTL")
 		return true
 	}
 	r.pending()
-	if r.forced {
-		return true
-	}
-	p.logf("console: stopped")
-	return false
+	return r.forced
 }
 
 // why names what ended a wait early: the second signal, or else the bound.

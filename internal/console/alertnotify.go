@@ -274,6 +274,12 @@ var alertCopy = map[string]string{
 	// Draft, pending Paul's copy review (platform mail submission plan,
 	// Task 6 step 0): not yet in an approved record. So is
 	// rules.when.mailer_unarmed in alertpages.go.
+	"rule.console_backup.title":      "Console database not copied",
+	"rule.console_backup.what":       "The %s has stopped copying its own database to the bucket.",
+	"rule.console_backup.what.none":  "The console has stopped copying its own database to the bucket.",
+	"rule.console_backup.how_long":   "Until it's fixed, losing the console's server loses every account and app change since the last copy.",
+	"rule.console_backup.what_to_do": "Open Backups to see the reason. If the copy belongs to another console, the console's log says how to choose between them.",
+
 	"rule.mailer_unarmed.title":      "Mailer not armed",
 	"rule.mailer_unarmed.what":       "%s hosts an app that sends mail through its mailer, and the mailer isn't working: it has no key, can't load it, is missing its regions, or AWS refuses the key.",
 	"rule.mailer_unarmed.what.none":  "A server hosting an app that sends mail through its mailer has a mailer that isn't working: no key, a key it can't load, missing regions, or a key AWS refuses.",

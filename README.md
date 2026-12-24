@@ -958,6 +958,13 @@ publish an inflated instance count.
   **Unset = false**: attach is first-writer-wins, as before. A value that is
   not a boolean stops the console at boot.
 - `CONSOLE_SIGNUPS`: who can open an account. `open`, the default, gives every person who signs in an account of their own. `closed` lets only an operator open one: an address on `CARLOS_SYSTEM_OPERATORS`, an owner of the ops account, or somebody given `console grant --operator`. Everybody else can still sign in, and joins an account by invitation. Accounts that already exist are not affected. Any other value stops the console at boot.
+- `CONSOLE_DB_BACKUP`: set to `on` to copy the console's own database to the
+  deployment bucket as it changes. It holds the accounts, members, app
+  records and sign-in keys, and so do its copies, so limit who can read
+  `control/console-db/`. Unset or `off`, nothing is copied. Any other value
+  stops the console at boot, and so does `on` without
+  `CARLOS_DEPLOYMENT_BUCKET`. See
+  [The console's database](#the-consoles-database).
 - `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
   compare against, read by both the agent (checks) and the console
   (guidance text), so the two can never name different addresses. Default:
@@ -1361,6 +1368,46 @@ engine.
 The `days/` rollups are written from the first flush onward but nothing
 renders them yet — they are the history a later trend view will read.
 
+## The console's database
+
+With `CONSOLE_DB_BACKUP=on`, the console copies each change to its database
+to `control/console-db/` in the deployment bucket within a second or two. It
+keeps 7 days of history. `/fleet/backups` shows when it last copied, and the
+`console_backup` alert tells you if it stops.
+
+To put a copy back, stop the console and run `console restore` on its server,
+as the user the console runs as:
+
+```
+systemd-run --uid=carlos -p EnvironmentFile=/etc/carlos/console.env \
+  --wait --pipe <path to the console binary> restore
+```
+
+- `console restore` puts back the newest copy.
+- `console restore -at 2026-12-23T14:00:00Z` puts the database back as it was
+  at that time or a little before. It is usually less than an hour before, and
+  never after.
+- `console restore -check` tests that the copy restores, and changes nothing.
+  The console can keep running.
+- `console restore -if-missing` does nothing if the server already has a
+  database or the bucket holds no copy. Run it on a new server before the
+  console first starts.
+- `console restore -adopt` keeps the database on this server and makes it the
+  one the bucket copies. Use it after you move `console.db` by hand.
+
+A restore keeps the database that was there, as
+`console.db.before-restore-<time>`. It doesn't bring back
+`alert-connectors.key`: on a new server, enter each Slack and webhook
+connector again. If the deployment uses platform inference, start the console
+and run `carlos inference authority recover`.
+
+A console never copies over a copy that belongs to another database. A new
+server that starts with an empty database serves, sends the alert and leaves
+the good copy alone until you restore it.
+
+Don't run a separate litestream on `console.db` as well. The console doesn't
+start copying while it finds one.
+
 ## Fleet alerts
 
 The console runs an alert engine. Once a minute it reads every box's alert
@@ -1392,6 +1439,7 @@ with no usable connector appear as notes on that job, not as failures.
 | `cert_expiring` | console | warning | a served host's certificate expires within 14 days, editable from 1 to 60 |
 | `alert_delivery_broken` | console | warning | a box with no sink of its own (`alerts=not-delivered`) |
 | `seal_key` | console | incident | the connector key cannot be used, or a connector needs its URL again |
+| `console_backup` | console | incident | the console's database has not been copied for 20 minutes, or its copy belongs to another console, fixed (`CONSOLE_DB_BACKUP`) |
 
 Box rules keep their thresholds in each box's `host.env`; the page shows
 them read-only with the variable's name. Each rule is on or off. A rule

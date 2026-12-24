@@ -10,6 +10,11 @@
 {{with .FleetBackups}}{{$w := .W}}
 {{template "op_page_header" (opHeader $.Title $w.Lede)}}
 {{with .Banner}}<div rst-callout{{with $.FleetBackups.BannerTone}} rst-tone="{{.}}"{{end}}><span rst-callout-ic aria-hidden="true">{{icon $.FleetBackups.BannerIcon}}</span><div rst-callout-body><p>{{.}}</p></div></div>{{end}}
+{{with .Console}}{{if .Label}}<div rst-card class="co-table-wrap">
+<table co-table co-phone-rows>
+  <tr><td co-wrap>{{.Label}}{{with .Problem}}<p co-note>{{.}}</p>{{end}}</td><td co-m-val>{{if .Tone}}{{template "op_status" (opPill .State .Tone)}}{{else}}{{.State}}{{end}}{{with .Last}} <time datetime="{{$.FleetBackups.Console.At}}">{{.}}</time>{{end}}</td></tr>
+</table>
+</div>{{end}}{{end}}
 {{range $i, $r := .Regions}}
 <section aria-labelledby="fb-region-{{$i}}">
 <h2 co-region id="fb-region-{{$i}}">{{.Heading}}</h2>

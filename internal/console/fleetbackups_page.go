@@ -34,6 +34,8 @@ type fleetBackupsWords struct {
 	BannerFailed                                           string
 	ChipCopied, ChipNotCopied, ChipNotShown                string
 	DailyHeading, DailyResult, DailyCount, DailyCopied     string
+	ConsoleLabel, ConsoleOff, ConsoleStarting              string
+	ConsoleCopied, ConsoleBehind, ConsoleStopped           string
 	reasons                                                map[string]string
 	noCopyOrder, notShownOrder                             []string
 	dailyReasons                                           map[string]string
@@ -97,10 +99,16 @@ var fbCopy = fleetBackupsWords{
 	// The Daily copies table: the approved copy of the plain-backup review
 	// (~/amadan.net/carlos/copy-plain-backup/copy-review/result.json, ids
 	// fleetbackups.daily.*), verbatim, in the approved mockup's row order.
-	DailyHeading: "Daily copies",
-	DailyResult:  "Last attempt",
-	DailyCount:   "Hosts",
-	DailyCopied:  "Copied in the last 2 days",
+	ConsoleLabel:    "Console database",
+	ConsoleOff:      "Not copied by this console",
+	ConsoleStarting: "Starting",
+	ConsoleCopied:   "Copied",
+	ConsoleBehind:   "Behind",
+	ConsoleStopped:  "Not copied",
+	DailyHeading:    "Daily copies",
+	DailyResult:     "Last attempt",
+	DailyCount:      "Hosts",
+	DailyCopied:     "Copied in the last 2 days",
 	dailyReasons: map[string]string{
 		string(plaincopy.Off):              "Switched off on the box",
 		string(plaincopy.Scope):            "Not covered yet",
@@ -128,6 +136,7 @@ var fbCopy = fleetBackupsWords{
 // the failed banner alone (fleetBackupsPageFailed).
 type fleetBackupsPage struct {
 	Banner, BannerTone, BannerIcon string
+	Console                        fleetBackupsPageConsole
 	Regions                        []fleetBackupsPageRegion
 }
 
@@ -190,6 +199,7 @@ func fleetBackupsPageOf(v fleetBackupsView) *fleetBackupsPage {
 	case v.NoRecords:
 		p.Banner, p.BannerIcon = fbCopy.BannerEmpty, "info"
 	}
+	p.Console = fleetBackupsConsoleRow(v.Console)
 	now := v.GeneratedAt
 	for _, g := range v.Regions {
 		r := fleetBackupsPageRegion{
@@ -362,9 +372,14 @@ func (s *Server) handleFleetBackups(w http.ResponseWriter, r *http.Request) {
 	p := s.opPage(addr, raw, "backups")
 	status := http.StatusOK
 	v, err := s.fleetBackups(r.Context(), time.Now())
+	v.Console = s.consoleBackupView(time.Now())
 	if err != nil {
 		log.Printf("console: fleet backups page: %v", err)
 		status, p.FleetBackups = http.StatusBadGateway, fleetBackupsPageFailed()
+		if v.Console != nil {
+			// Known without the bucket, and most wanted when it cannot answer.
+			p.FleetBackups.Console = fleetBackupsConsoleRow(v.Console)
+		}
 	} else {
 		p.FleetBackups = fleetBackupsPageOf(v)
 	}
@@ -382,9 +397,13 @@ func (s *Server) handleAPISystemBackups(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	v, err := s.fleetBackups(r.Context(), time.Now())
+	v.Console = s.consoleBackupView(time.Now())
 	if err != nil {
 		log.Printf("console: api system backups: %v", err)
-		jsonError(w, http.StatusBadGateway, fbCopy.BannerFailed)
+		writeJSON(w, http.StatusBadGateway, struct {
+			Error   string               `json:"error"`
+			Console *fleetBackupsConsole `json:"console_database,omitempty"`
+		}{fbCopy.BannerFailed, v.Console}) // as the page: known without the bucket
 		return
 	}
 	writeJSON(w, http.StatusOK, v)

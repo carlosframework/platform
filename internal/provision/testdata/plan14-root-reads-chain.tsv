@@ -449,3 +449,4 @@ plan14-root-reads-signup-policy.tsv	60377fc1f786dc15a0d813888355c1ba6efdd2ff36fd
 plan14-root-reads-image-rate-setting.tsv	dd168eb9e1561c1a8b02e33940a493a80d2e53a97d3035d89e844a73c28e2756
 plan14-root-reads-operator-see.tsv	dd168eb9e1561c1a8b02e33940a493a80d2e53a97d3035d89e844a73c28e2756
 plan14-root-reads-litestream-checkpoint-gap.tsv	5da2dfedaa577b013ddc6ef84e97ef8ca07a4ddfea8fdfc5f489cf63f7a9e8be
+plan14-root-reads-console-db-backup.tsv	5da2dfedaa577b013ddc6ef84e97ef8ca07a4ddfea8fdfc5f489cf63f7a9e8be

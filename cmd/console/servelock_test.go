@@ -41,6 +41,44 @@ func TestServeLockIsExclusive(t *testing.T) {
 	again.Close()
 }
 
+// A restore and the commands that open the database keep each other out, and
+// those commands do not keep out one another.
+func TestRestoreAndTheOtherVerbsKeepApart(t *testing.T) {
+	bin, dir := buildConsole(t)
+	db := filepath.Join(dir, "console.db")
+	grant := func() string { return runConsole(t, bin, dir, db, "grant", "-operator", "kim@keymail.dev") }
+
+	shared, err := takeDirLock(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := grant(); strings.Contains(out, msgRestoreRunning) {
+		t.Errorf("a grant beside another command: %s", out)
+	}
+	if _, err := os.Stat(db); err != nil {
+		t.Fatalf("the grant made no database: %v", err)
+	}
+	cmd := exec.Command(bin, "restore")
+	cmd.Env = []string{"CONSOLE_DB=" + db, "CARLOS_DEPLOYMENT_BUCKET=none", "AWS_REGION=eu-west-1", "HOME=" + dir}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), msgDatabaseInUse) {
+		t.Errorf("a restore beside another command = %v: %s", err, out)
+	}
+	shared.Close()
+
+	os.Remove(db)
+	alone, err := takeDirLock(db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alone.Close()
+	if out := grant(); !strings.Contains(out, msgRestoreRunning) {
+		t.Errorf("a grant during a restore: %s", out)
+	}
+	if _, err := os.Stat(db); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a grant during a restore made a database: %v", err)
+	}
+}
+
 // buildConsole builds this binary once per test, with any extra go build
 // flags.
 func buildConsole(t *testing.T, flags ...string) (bin, dir string) {
@@ -189,7 +227,7 @@ func TestServeRefusesWithoutTheLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := runConsole(t, bin, dir, db, "serve"); !strings.Contains(out, "another console, or a hosts-used command, holds "+db+".serve.lock") {
+	if out := runConsole(t, bin, dir, db, "serve"); !strings.Contains(out, "another console, or a hosts-used or restore command, holds "+db+".serve.lock") {
 		t.Fatalf("serve with the lock held printed:\n%s", out)
 	}
 	lock.Close()

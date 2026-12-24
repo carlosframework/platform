@@ -27,7 +27,7 @@ import (
 // The approved rework strings (nearest-region-never-reuse-b.md, the rework list).
 const (
 	msgConsoleRunning = "the console is running. stop it, then run this again"                                             // N1
-	msgServeLockHeld  = "another console, or a hosts-used command, holds %s. stop it, then start the console"              // N8
+	msgServeLockHeld  = "another console, or a hosts-used or restore command, holds %s. stop it, then start the console"   // N8
 	msgRosterWritten  = "roster written to %s: %d targets to scan"                                                         // N2
 	msgActivated      = "the hostname history is complete. %d hostnames recorded"                                          // B8
 	msgInvalidated    = "the hostname history is invalidated. new instances are refused until a fresh inventory completes" // B9

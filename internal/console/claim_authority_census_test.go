@@ -55,6 +55,14 @@ import (
 // legalFoldLogo (oplegal.go) opens only the operator's uploaded letterhead
 // logo from the request's own multipart form and reads at most 200 KB + 1;
 // it is a multipart file, not a store, database or claim.
+
+// takeDirLock (cmd/console/servelock_unix.go) opens the directory the
+// console's database is in, read-only, and only to flock it: `console
+// restore` takes it alone, and the commands that open the database through
+// openConsoleDB share it. (A host-claim serve opens the database another
+// way; takeServeLock keeps it and a restore apart.) It reads no file and
+// adds no store, database or claim authority.
+// TestRestoreAndTheOtherVerbsKeepApart covers it.
 func claimAuthoritySites(t *testing.T) []string {
 	t.Helper()
 	selected := map[string]bool{

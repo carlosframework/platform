@@ -15,3 +15,6 @@ var errServeLockHeld = errors.New("held")
 func takeServeLock(db string) (*os.File, error) {
 	return nil, errors.New("the serve lock is not supported on Windows")
 }
+
+// takeDirLock: restore, the one that takes it alone, never gets this far.
+func takeDirLock(db string, alone bool) (*os.File, error) { return nil, nil }

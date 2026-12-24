@@ -61,6 +61,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/consolebackup"
 	"github.com/carlosframework/platform/internal/hostops"
 	"os"
 	"path/filepath"
@@ -478,6 +479,10 @@ func claimSQLCensus(db *sql.DB, tables map[string]claimSQLTable) (map[string]cla
 				continue
 			}
 			spec, ok := tables[o.name]
+			if o.name == "_litestream_seq" || o.name == "_litestream_lock" || o.name == consolebackup.MarkTable {
+				// Made as copying starts, not by the schema, and checked like the rest.
+				spec, ok = claimSQLTable{NonApp: "the database backup's own (internal/consolebackup); names no app"}, true
+			}
 			if !ok {
 				bad("table %q is not classified in claimSQLTables", o.name)
 				continue

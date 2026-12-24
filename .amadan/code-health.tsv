@@ -2203,4 +2203,4 @@ file-lines	internal/activator	activator_test.go	-	5471
 file-lines	internal/console	server.go	-	3996	# raised: #1743 merge of main, four Server fields the branch added (processSizeHooks, psBeforePersist and policyBeforeForget, nil test seams in production, and policyDiscoveredGen, the PZ-59 work list generation); main lowered the record to 4019 meanwhile
 file-lines	internal/provision	reconcile_test.go	-	3094
 file-lines	internal/registry	registry_test.go	-	3261
-release-importers	internal/release	-	-	67	# raised: internal/inferencebox wires release.Store and CARLOS_RELEASE_PUBKEY into the inference gateway (plan 3 R1: core stays free of release)
+release-importers	internal/release	-	-	68	# raised: internal/consolebackup claims the console database's copy with release.Store's conditional write and tells a lost claim by release.ErrCASConflict (#2130); before it, internal/inferencebox wires release.Store and CARLOS_RELEASE_PUBKEY into the inference gateway (plan 3 R1: core stays free of release)

@@ -62,11 +62,14 @@ const (
 // modified. NoRecords is true when the reader has loaded and found no
 // box's record at all: no box has published a restore test yet.
 type fleetBackupsView struct {
-	GeneratedAt time.Time            `json:"generated_at"`
-	Loaded      bool                 `json:"loaded"`
-	Complete    bool                 `json:"complete"`
-	NoRecords   bool                 `json:"no_records"`
-	Regions     []fleetBackupsRegion `json:"regions"`
+	GeneratedAt time.Time `json:"generated_at"`
+	Loaded      bool      `json:"loaded"`
+	Complete    bool      `json:"complete"`
+	NoRecords   bool      `json:"no_records"`
+	// Console is the console's own database copy, set as the view is
+	// answered (consoleBackupView), never cached with the rest.
+	Console *fleetBackupsConsole `json:"console_database,omitempty"`
+	Regions []fleetBackupsRegion `json:"regions"`
 }
 
 // fleetBackupsRegion is one region, keyed in the records' vocabulary: the

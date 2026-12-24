@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/consolebackup"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/plaincopy"
 	"github.com/carlosframework/platform/internal/provision"
@@ -537,6 +538,17 @@ func TestAPISystemBackupsBuildFailed(t *testing.T) {
 	}
 	if got, want := jsonErrorText(t, body), "The restore tests couldn't be read just now. Try again in a minute."; got != want {
 		t.Fatalf("error %q, want %q", got, want)
+	}
+	if strings.Contains(body, "console_database") {
+		t.Errorf("a console with no copy answered %s", body)
+	}
+	// The console's own copy is known without the bucket.
+	fx.srv.cfg.DatabaseBackup = func() consolebackup.Status {
+		return consolebackup.Status{State: consolebackup.Failing, Started: time.Now(), Problem: "no route"}
+	}
+	if st, body = getRaw(t, fx.ts.URL+"/api/cli/system/backups", owner); st != http.StatusBadGateway ||
+		!strings.Contains(body, `"console_database":{"state":"failing","overdue":false,"problem":"no route"}`) {
+		t.Errorf("status %d %s, want the console's copy in it", st, body)
 	}
 }
 

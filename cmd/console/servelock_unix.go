@@ -22,16 +22,37 @@ var errServeLockHeld = errors.New("held")
 // caller treats any error as a refusal: nothing serves, and no offline verb
 // runs, without the lock.
 func takeServeLock(db string) (*os.File, error) {
-	if dir := filepath.Dir(db); dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, err
-		}
+	if err := os.MkdirAll(filepath.Dir(db), 0o755); err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(db+".serve.lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	return flock(f, syscall.LOCK_EX)
+}
+
+// takeDirLock keeps `console restore` and the commands that open the
+// database apart: they share the lock of its directory, and restore takes it
+// alone. The directory's own, so that no command run as root leaves a lock
+// file the console cannot open.
+func takeDirLock(db string, alone bool) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(db), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(filepath.Dir(db))
+	if err != nil {
+		return nil, err
+	}
+	if alone {
+		return flock(f, syscall.LOCK_EX)
+	}
+	return flock(f, syscall.LOCK_SH)
+}
+
+// flock takes f's lock without waiting, or closes f.
+func flock(f *os.File, how int) (*os.File, error) {
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, errServeLockHeld
