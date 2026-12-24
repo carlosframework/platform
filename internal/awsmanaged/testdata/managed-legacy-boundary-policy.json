@@ -1,0 +1,62 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FleetBucket",
+      "Effect": "Allow",
+      "Action": ["s3:GetBucketLocation", "s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::carlos-fleet-*"]
+    },
+    {
+      "Sid": "FleetVersions",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucketVersions"],
+      "Resource": ["arn:aws:s3:::carlos-fleet-*"],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["instances/*", "moves/*", "move-snapshots/*", "_carlos/probes/*", "system/fleet-secrets-key.json"]
+        }
+      }
+    },
+    {
+      "Sid": "FleetData",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:GetObjectVersion",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts"
+      ],
+      "Resource": [
+        "arn:aws:s3:::carlos-fleet-*/instances/*",
+        "arn:aws:s3:::carlos-fleet-*/moves/*",
+        "arn:aws:s3:::carlos-fleet-*/move-snapshots/*"
+      ]
+    },
+    {
+      "Sid": "FleetProbes",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": ["arn:aws:s3:::carlos-fleet-*/_carlos/probes/*"]
+    },
+    {
+      "Sid": "FleetKeyRead",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json"]
+    },
+    {
+      "Sid": "FleetKeyCreate",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject"],
+      "Resource": ["arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json"],
+      "Condition": {
+        "StringEquals": {
+          "s3:if-none-match": ["*"]
+        }
+      }
+    }
+  ]
+}

@@ -268,6 +268,37 @@ run "managed_only" {
   }
 }
 
+# The fleet user boundary holds each user to the bucket its name gives: the
+# legacy boundary's statements, with the bucket named by the prefix and
+# ${aws:username} instead of the prefix and a wildcard.
+run "boundary_names_one_bucket" {
+  command = plan
+  variables {
+    managed_fleets_enabled = true
+  }
+  assert {
+    condition     = length(aws_iam_policy.managed_fleet_user_boundary) == 1 && length(aws_iam_policy.store_user_boundary) == 0
+    error_message = "fleet users have exactly one boundary"
+  }
+  assert {
+    condition = jsonencode([
+      for st in jsondecode(aws_iam_policy.managed_fleet_user_boundary[0].policy).Statement : { for k, v in st : k => v if k != "Resource" }
+      ]) == jsonencode([
+      for st in jsondecode(file("../../../internal/awsmanaged/testdata/managed-legacy-boundary-policy.json")).Statement : { for k, v in st : k => v if k != "Resource" }
+    ])
+    error_message = "the fleet user boundary must keep the legacy boundary's statement IDs, actions and conditions"
+  }
+  assert {
+    condition = alltrue(flatten([
+      for st in jsondecode(aws_iam_policy.managed_fleet_user_boundary[0].policy).Statement : [
+        for r in st.Resource :
+        startswith(r, "arn:aws:s3:::carlos-fleet-$${aws:username}") && !strcontains(r, "carlos-fleet-*")
+      ]
+    ]))
+    error_message = "every boundary resource must name the user's own bucket, never the whole prefix"
+  }
+}
+
 run "enabled_shape" {
   command = plan
   variables {
@@ -351,10 +382,10 @@ run "enabled_shape" {
     condition = alltrue(flatten([
       for st in flatten([for p in aws_iam_policy.host_managed_fleets : jsondecode(p.policy).Statement]) : [
         for a in st.Action :
-        !can(regex("^(iam:(CreateRole|PassRole|AttachUserPolicy|AttachRolePolicy|PutRolePolicy|PutUserPermissionsBoundary|DeleteUserPermissionsBoundary|UpdateUser|DeleteUserPolicy|CreatePolicyVersion|SetDefaultPolicyVersion|AddUserToGroup|CreateLoginProfile|UpdateLoginProfile|CreateInstanceProfile|AddRoleToInstanceProfile)|ssm:.*|ssmmessages:.*|ec2messages:.*|ec2:(DeleteTags|AssociateIamInstanceProfile|ReplaceIamInstanceProfileAssociation|ModifyInstanceAttribute|CreateSecurityGroup|AuthorizeSecurityGroupIngress|CreateSubnet|CreateVpc|CreateKeyPair|ImportKeyPair)|s3:(DeleteBucket|PutBucketPolicy|PutBucketTagging|DeleteObjectVersion|ListBucketMultipartUploads))$", a)) && !strcontains(a, "*")
+        !can(regex("^(iam:(CreateRole|PassRole|AttachUserPolicy|AttachRolePolicy|PutRolePolicy|PutUserPermissionsBoundary|DeleteUserPermissionsBoundary|UpdateUser|TagUser|DeleteUserPolicy|CreatePolicyVersion|SetDefaultPolicyVersion|AddUserToGroup|CreateLoginProfile|UpdateLoginProfile|CreateInstanceProfile|AddRoleToInstanceProfile)|ssm:.*|ssmmessages:.*|ec2messages:.*|ec2:(DeleteTags|AssociateIamInstanceProfile|ReplaceIamInstanceProfileAssociation|ModifyInstanceAttribute|CreateSecurityGroup|AuthorizeSecurityGroupIngress|CreateSubnet|CreateVpc|CreateKeyPair|ImportKeyPair)|s3:(DeleteBucket|PutBucketPolicy|PutBucketTagging|DeleteObjectVersion|ListBucketMultipartUploads))$", a)) && !strcontains(a, "*")
       ]
     ]))
-    error_message = "the grant holds no role, pass-role, profile, SSM, boundary edit, retagging or wildcard action"
+    error_message = "the grant holds no role, pass-role, profile, SSM, boundary edit, user rename, tagging or wildcard action"
   }
   assert {
     condition = anytrue([
@@ -904,8 +935,14 @@ run "legacy_transition" {
     error_message = "with the legacy boundary on, the old boundary stays under its old name"
   }
   assert {
-    condition     = [for p in aws_iam_policy.store_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))]
-    error_message = "with object storage off, the legacy boundary holds exactly the fleet statements"
+    condition     = [for p in aws_iam_policy.store_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-legacy-boundary-policy.json"))]
+    error_message = "with object storage off, the legacy boundary holds exactly the fleet statements over the whole prefix"
+  }
+  # Byte for byte: fleet users bound to it have the old names, which name no
+  # bucket.
+  assert {
+    condition     = aws_iam_policy.store_user_boundary[0].policy == "{\"Statement\":[{\"Action\":[\"s3:GetBucketLocation\",\"s3:ListBucket\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*\"],\"Sid\":\"FleetBucket\"},{\"Action\":[\"s3:ListBucketVersions\"],\"Condition\":{\"StringLike\":{\"s3:prefix\":[\"instances/*\",\"moves/*\",\"move-snapshots/*\",\"_carlos/probes/*\",\"system/fleet-secrets-key.json\"]}},\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*\"],\"Sid\":\"FleetVersions\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\",\"s3:GetObjectVersion\",\"s3:AbortMultipartUpload\",\"s3:ListMultipartUploadParts\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/instances/*\",\"arn:aws:s3:::carlos-fleet-*/moves/*\",\"arn:aws:s3:::carlos-fleet-*/move-snapshots/*\"],\"Sid\":\"FleetData\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/_carlos/probes/*\"],\"Sid\":\"FleetProbes\"},{\"Action\":[\"s3:GetObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json\"],\"Sid\":\"FleetKeyRead\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"StringEquals\":{\"s3:if-none-match\":[\"*\"]}},\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json\"],\"Sid\":\"FleetKeyCreate\"}],\"Version\":\"2012-10-17\"}"
+    error_message = "the legacy boundary changed under the fleet users still bound to it"
   }
   assert {
     condition     = aws_iam_policy.store_user_boundary[0].description == "Permissions ceiling for CARLOS managed fleet users, and for object-store users if object storage is switched on. Intersected with each user's inline policy, which narrows it to that user's one bucket."
@@ -916,7 +953,7 @@ run "legacy_transition" {
       aws_iam_policy.managed_fleet_user_boundary[*].name == ["carlos-test-host-managed-fleet-boundary"] &&
       [for p in aws_iam_policy.managed_fleet_user_boundary : jsondecode(p.policy)] == [jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json"))]
     )
-    error_message = "the fleet user boundary exists beside the legacy one, with the same fleet statements"
+    error_message = "the fleet user boundary exists beside the legacy one, held to each user's own bucket"
   }
   assert {
     condition = [
@@ -949,9 +986,13 @@ run "legacy_transition_with_store" {
         { Effect = "Allow", Action = ["s3:ListBucket", "s3:GetBucketLocation"], Resource = "arn:aws:s3:::carlos-store-test-*" },
         { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], Resource = "arn:aws:s3:::carlos-store-test-*/*" },
       ],
-      jsondecode(file("../../../internal/awsmanaged/testdata/managed-boundary-policy.json")).Statement,
+      jsondecode(file("../../../internal/awsmanaged/testdata/managed-legacy-boundary-policy.json")).Statement,
     )
-    error_message = "with both features on, the legacy boundary is the unchanged store statements followed by the fleet fixture"
+    error_message = "with both features on, the legacy boundary is the unchanged store statements followed by the legacy fleet fixture"
+  }
+  assert {
+    condition     = aws_iam_policy.store_user_boundary[0].policy == "{\"Statement\":[{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:s3:::carlos-store-test-*/*\"},{\"Action\":[\"s3:GetBucketLocation\",\"s3:ListBucket\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*\"],\"Sid\":\"FleetBucket\"},{\"Action\":[\"s3:ListBucketVersions\"],\"Condition\":{\"StringLike\":{\"s3:prefix\":[\"instances/*\",\"moves/*\",\"move-snapshots/*\",\"_carlos/probes/*\",\"system/fleet-secrets-key.json\"]}},\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*\"],\"Sid\":\"FleetVersions\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\",\"s3:GetObjectVersion\",\"s3:AbortMultipartUpload\",\"s3:ListMultipartUploadParts\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/instances/*\",\"arn:aws:s3:::carlos-fleet-*/moves/*\",\"arn:aws:s3:::carlos-fleet-*/move-snapshots/*\"],\"Sid\":\"FleetData\"},{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/_carlos/probes/*\"],\"Sid\":\"FleetProbes\"},{\"Action\":[\"s3:GetObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json\"],\"Sid\":\"FleetKeyRead\"},{\"Action\":[\"s3:PutObject\"],\"Condition\":{\"StringEquals\":{\"s3:if-none-match\":[\"*\"]}},\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json\"],\"Sid\":\"FleetKeyCreate\"}],\"Version\":\"2012-10-17\"}"
+    error_message = "with both features on, the legacy boundary changed under the users bound to it"
   }
 }
 

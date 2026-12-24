@@ -90,14 +90,14 @@ func TestTerminationProofCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	mf := string(fleet)
-	// The fleet user boundary is the managed fleet statements and nothing
-	// else.
+	// The fleet user boundary is the managed fleet statements, with the
+	// bucket named by the user's own name, and nothing else.
 	fstart := strings.Index(mf, `resource "aws_iam_policy" "managed_fleet_user_boundary" {`)
 	if fstart < 0 {
 		t.Fatal("fleet user boundary missing")
 	}
 	fend := strings.Index(mf[fstart:], "\n}\n")
-	if fend < 0 || !strings.Contains(mf[fstart:fstart+fend], "    Statement = local.managed_boundary_statements\n") {
+	if fend < 0 || !strings.Contains(mf[fstart:fstart+fend], "    Statement = local.managed_user_boundary_statements\n") {
 		t.Fatal("fleet user boundary changed; re-evaluate intersection")
 	}
 	for _, pin := range []string{
@@ -105,6 +105,8 @@ func TestTerminationProofCredentials(t *testing.T) {
 		`managed_data_prefixes  = ["instances/*", "moves/*", "move-snapshots/*"]`,
 		`managed_probe_prefix   = "_carlos/probes/*"`,
 		`managed_secrets_object = "system/fleet-secrets-key.json"`,
+		`managed_user_bucket_arn = "arn:aws:s3:::${var.managed_fleet_bucket_prefix}$${aws:username}"`,
+		`managed_user_boundary_statements = jsondecode(replace(jsonencode(local.managed_boundary_statements), local.managed_bucket_arn, local.managed_user_bucket_arn))`,
 	} {
 		if !strings.Contains(mf, pin) {
 			t.Fatalf("fleet boundary changed; re-evaluate intersection: %s", pin)
@@ -187,7 +189,7 @@ func boundaryResources(t *testing.T, tf, open string) []string {
 // Re-pinned for the fleet user boundary (managed fleets 2c-lite Task 10,
 // 2026-11-29): fleet users get their own policy,
 // aws_iam_policy.managed_fleet_user_boundary, now pinned here too, whose
-// Statement is managed_boundary_statements and nothing else (fleet-prefix
+// Statement was managed_boundary_statements and nothing else (fleet-prefix
 // buckets; objects under instances/, moves/, move-snapshots/,
 // _carlos/probes/ and system/fleet-secrets-key.json). The store boundary
 // keeps those same statements only while managed_fleets_legacy_boundary is
@@ -195,12 +197,21 @@ func boundaryResources(t *testing.T, tf, open string) []string {
 // No statement changed, and the prefix validations still keep the fleet
 // prefix off the deployment, data and sibling buckets, so neither boundary
 // reaches control/terminations/.
+//
+// Re-pinned for one bucket per fleet user (#2039 item 6, 2026-12-24): the
+// fleet user boundary's Statement is managed_user_boundary_statements, the
+// same list with the bucket named by the prefix and ${aws:username} instead
+// of the prefix and a wildcard. A user name holds no "/" and no wildcard, so
+// every resource is one the wildcard already matched. managed_boundary_statements
+// and the store boundary did not change.
 var terminationBoundaryWant = map[string]string{
 	"store boundary policy":                     "a96180e5604c0913fa1ab4bd24a0295c9d82fa5d10fcd5cedb28c1bf1422aee8",
 	"store boundary statements":                 "aebfa6af9d9d687802acaaa059e7cb4906001ff2f6f64d642a9d7d0812e4cabf",
 	"fleet boundary statements":                 "9f1f81aaff4e195096dae1b1c086d180071d43c76ef8750b684ea88da862b4c5",
-	"fleet user boundary policy":                "13ed753bde7f0e2955a6fc5c67a2039d57ae39e38bbe4a41b7cad296512d95f7",
+	"fleet user boundary policy":                "5e329c012c300b54eb1bcf80dd1b526fb1e49772e4aad0c33ef79623abd137ca",
 	"fleet bucket local":                        "2825c8094b6fb80aa0a25683134a22a5efb59a1a02227f528dba9a9ecdb15197",
+	"fleet user bucket local":                   "173f88e4d531ebceb9e07d01df0eb47dbbf95e12a14d3e054335ddfddca7c63f",
+	"fleet user boundary statements":            "5280f56431184d55c15d9d37ab48a22a99b40db6e3f29fd554f7e13d50443498",
 	"fleet object locals":                       "db659c3347257caaec610263af06c2126ce8a9b3e96f7c4e88ede9518a2ec6c7",
 	"fleet prefix coverage validation":          "4d1ac1b667f57c84cfedf0d01dbe2ebf6648b179be911d1a26e94638d5c8adb6",
 	"fleet and store prefix overlap validation": "b56a6c3e3f3d42f3bcde8697074d30789ae8f6e299c7823a98a36c7c22401ed8",
@@ -242,7 +253,9 @@ func terminationBoundaryDigests(mainTF, fleetTF, varsTF string) (map[string]stri
 		"fleet user boundary policy": func() (string, error) {
 			return span(fleetTF, `resource "aws_iam_policy" "managed_fleet_user_boundary" {`, "\n}\n")
 		},
-		"fleet bucket local": func() (string, error) { return span(fleetTF, "  managed_bucket_arn ", "\n") },
+		"fleet bucket local":             func() (string, error) { return span(fleetTF, "  managed_bucket_arn ", "\n") },
+		"fleet user bucket local":        func() (string, error) { return span(fleetTF, "  managed_user_bucket_arn ", "\n") },
+		"fleet user boundary statements": func() (string, error) { return span(fleetTF, "  managed_user_boundary_statements ", "\n") },
 		"fleet object locals": func() (string, error) {
 			return span(fleetTF, "  managed_data_prefixes ", "\n  managed_secrets_object = \"system/fleet-secrets-key.json\"\n")
 		},

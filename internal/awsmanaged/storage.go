@@ -28,8 +28,6 @@ var errDrift = errors.New("existing resource does not match this fleet")
 func drift(what string) error { return fmt.Errorf("awsmanaged: %s: %w", what, errDrift) }
 
 const (
-	// fleetUserPrefix names every fleet IAM user; the suffix is the hash.
-	fleetUserPrefix = "managed-fleet-"
 	// appStoreUserPath is the object-storage default user path
 	// (infra/modules/region-host store_user_path). Fleet users never share it.
 	appStoreUserPath = "/carlos-store/"
@@ -152,7 +150,9 @@ func validateStorageConfig(cfg StorageConfig) error {
 }
 
 // fleetResourceNames derives a fleet's bucket and IAM user name from the
-// first 24 hex characters of SHA-256(deployment + "/" + fleet).
+// first 24 hex characters of SHA-256(deployment + "/" + fleet). The user is
+// those characters alone and the bucket is the prefix followed by the user,
+// so a policy can name a user's own bucket through ${aws:username}.
 func fleetResourceNames(cfg StorageConfig, fleet string) (bucket, user string, err error) {
 	if !registry.ValidTunnelName(fleet) || !tagValueRE.MatchString(fleet) {
 		return "", "", errors.New("awsmanaged: fleet name is invalid")
@@ -161,8 +161,8 @@ func fleetResourceNames(cfg StorageConfig, fleet string) (bucket, user string, e
 		return "", "", errors.New("awsmanaged: storage configuration is invalid")
 	}
 	sum := sha256.Sum256([]byte(cfg.Deployment + "/" + fleet))
-	suffix := hex.EncodeToString(sum[:])[:suffixLen]
-	return cfg.BucketPrefix + suffix, fleetUserPrefix + suffix, nil
+	user = hex.EncodeToString(sum[:])[:suffixLen]
+	return cfg.BucketPrefix + user, user, nil
 }
 
 // lockFleet serializes this process's calls for one fleet.

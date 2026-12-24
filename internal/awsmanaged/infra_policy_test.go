@@ -19,7 +19,7 @@ import (
 // managed_fleets.tf). The module's tofu test compares its actual plan output
 // with these same fixtures (ledger ruling P4); this test pins their shape.
 // It is structural: exact sets, ARN classes, required conditions and the
-// boundary as a prefix substitution of the fleet-data policy. It does not
+// boundary as a username substitution of the fleet-data policy. It does not
 // evaluate IAM and says nothing about live authorization.
 
 const (
@@ -29,6 +29,7 @@ const (
 	infraUserPath    = "/carlos-managed-fleet/"
 	infraBoundaryARN = "arn:aws:iam::123456789012:policy/carlos-test-host-managed-fleet-boundary"
 	infraFleetBucket = "arn:aws:s3:::carlos-fleet-*"
+	infraUserBucket  = "arn:aws:s3:::carlos-fleet-${aws:username}"
 	infraFleetUsers  = "arn:aws:iam::123456789012:user/carlos-managed-fleet/*"
 )
 
@@ -54,8 +55,9 @@ var infraRegionHostTags = map[string]string{"carlos:deployment": infraDeployment
 
 var infraIdentityTags = []string{tagDeployment, tagFleet, tagLabel, tagOperation}
 
-// IAM actions the console grant must never hold (Fable F11).
-var infraForbiddenIAM = regexp.MustCompile(`^iam:(CreatePolicyVersion|SetDefaultPolicyVersion|Attach.*|Put.*PermissionsBoundary|PutRolePolicy|PassRole)$`)
+// IAM actions the console grant must never hold (Fable F11). UpdateUser
+// renames a user, and a user's name is what its boundary opens.
+var infraForbiddenIAM = regexp.MustCompile(`^iam:(CreatePolicyVersion|SetDefaultPolicyVersion|Attach.*|Put.*PermissionsBoundary|PutRolePolicy|PassRole|TagUser|UpdateUser)$`)
 
 type infraValues []string
 
@@ -372,8 +374,8 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Every Allow of the fleet user's inline policy, with its bucket
-		// replaced by the prefix pattern, is a boundary statement, and the
-		// boundary has nothing else.
+		// replaced by the prefix and ${aws:username}, is a boundary statement,
+		// and the boundary has nothing else.
 		bucket := "arn:aws:s3:::" + bucketA
 		var want []infraStatement
 		for _, st := range inline.Statement {
@@ -385,7 +387,7 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 				sub.Sid = "FleetBucket"
 			}
 			for _, r := range st.Resource {
-				sub.Resource = append(sub.Resource, strings.Replace(r, bucket, infraFleetBucket, 1))
+				sub.Resource = append(sub.Resource, strings.Replace(r, bucket, infraUserBucket, 1))
 			}
 			sub.Resource = infraValues(sortedCopy(sub.Resource))
 			if st.Condition != nil {
@@ -414,7 +416,7 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 		wb, _ := json.Marshal(want)
 		hb, _ := json.Marshal(have)
 		if !bytes.Equal(wb, hb) {
-			t.Errorf("boundary fleet statements are not the inline policy over the prefix\n got %s\nwant %s", hb, wb)
+			t.Errorf("boundary fleet statements are not the inline policy over the user's own bucket\n got %s\nwant %s", hb, wb)
 		}
 		for _, st := range boundary.Statement {
 			if st.Effect != "Allow" {
@@ -426,8 +428,8 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 				}
 			}
 			for _, r := range st.Resource {
-				if !strings.HasPrefix(r, infraFleetBucket) || r == "arn:aws:s3:::*" || r == "arn:aws:s3:::*/*" {
-					t.Errorf("%s: boundary resource %s is not under the fleet prefix", st.Sid, r)
+				if rest, ok := strings.CutPrefix(r, infraUserBucket); !ok || rest != "" && rest[0] != '/' {
+					t.Errorf("%s: boundary resource %s is not in the user's own bucket", st.Sid, r)
 				}
 			}
 		}
@@ -540,6 +542,80 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestManagedFleetBoundaryOneBucket: whatever a fleet user's own policy
+// allows, its boundary holds it to its own bucket. The identity policy here
+// is the worst mistake to make, every S3 action on every fleet bucket and no
+// Deny. The legacy boundary, whose users' names give no bucket, lets the same
+// policy into a second fleet's bucket, so the check can fail. Structural,
+// like grants: not an IAM verdict.
+func TestManagedFleetBoundaryOneBucket(t *testing.T) {
+	scfg := StorageConfig{Deployment: infraDeployment, AccountID: infraAccount, IAMRegion: "us-east-1",
+		BucketPrefix: infraPrefix, UserPath: infraUserPath, BoundaryARN: infraBoundaryARN, Regions: infraRegionNames()}
+	bucketA, userA, err := fleetResourceNames(scfg, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucketB, _, err := fleetResourceNames(scfg, "shop-two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(name string) policyDoc {
+		raw, err := os.ReadFile(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc, err := canonicalPolicy(strings.ReplaceAll(string(raw), "${aws:username}", userA))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return doc
+	}
+	boundary, legacy := load("managed-boundary-policy.json"), load("managed-legacy-boundary-policy.json")
+	identity := policyDoc{Version: "2012-10-17", Statement: []policyStatement{
+		{Sid: "Wide", Effect: "Allow", Action: stringSet{"s3:*"}, Resource: stringSet{infraFleetBucket}}}}
+	reach := func(ceiling policyDoc, action, arn string, ctx map[string]string) bool {
+		return grants(identity, action, arn, ctx) && grants(ceiling, action, arn, ctx)
+	}
+
+	// One case per action and resource of the legacy boundary. The two
+	// boundaries hold the same actions (boundary_names_one_bucket in the
+	// module's tests).
+	cases := 0
+	for _, st := range legacy.Statement {
+		ctx := map[string]string{}
+		for _, keys := range st.Condition {
+			for k, vals := range keys {
+				ctx[k] = vals[0]
+			}
+		}
+		for _, action := range st.Action {
+			for _, r := range st.Resource {
+				rest, ok := strings.CutPrefix(r, infraFleetBucket)
+				if !ok {
+					t.Fatalf("%s: legacy resource %s is not under the fleet prefix", st.Sid, r)
+				}
+				cases++
+				object := strings.ReplaceAll(rest, "*", "h1/x")
+				own, other := "arn:aws:s3:::"+bucketA+object, "arn:aws:s3:::"+bucketB+object
+				if !reach(boundary, action, own, ctx) {
+					t.Errorf("%s: %s is refused on the user's own %s", st.Sid, action, own)
+				}
+				if reach(boundary, action, other, ctx) {
+					t.Errorf("%s: %s reaches another fleet's %s", st.Sid, action, other)
+				}
+				if !reach(legacy, action, other, ctx) {
+					t.Errorf("%s: %s is refused on %s under the legacy boundary, so this case proves nothing", st.Sid, action, other)
+				}
+			}
+		}
+	}
+	// Bucket 2, Versions 1, Data 6 actions on 3 prefixes, Probes 3, KeyRead 1,
+	// KeyCreate 1.
+	if cases != 26 {
+		t.Errorf("%d cases, want 26", cases)
+	}
 }
 
 // checkEC2Statement pins one EC2 Allow: every resource is configured, every

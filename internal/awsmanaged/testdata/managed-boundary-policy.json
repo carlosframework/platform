@@ -5,13 +5,13 @@
       "Sid": "FleetBucket",
       "Effect": "Allow",
       "Action": ["s3:GetBucketLocation", "s3:ListBucket"],
-      "Resource": ["arn:aws:s3:::carlos-fleet-*"]
+      "Resource": ["arn:aws:s3:::carlos-fleet-${aws:username}"]
     },
     {
       "Sid": "FleetVersions",
       "Effect": "Allow",
       "Action": ["s3:ListBucketVersions"],
-      "Resource": ["arn:aws:s3:::carlos-fleet-*"],
+      "Resource": ["arn:aws:s3:::carlos-fleet-${aws:username}"],
       "Condition": {
         "StringLike": {
           "s3:prefix": ["instances/*", "moves/*", "move-snapshots/*", "_carlos/probes/*", "system/fleet-secrets-key.json"]
@@ -30,28 +30,28 @@
         "s3:ListMultipartUploadParts"
       ],
       "Resource": [
-        "arn:aws:s3:::carlos-fleet-*/instances/*",
-        "arn:aws:s3:::carlos-fleet-*/moves/*",
-        "arn:aws:s3:::carlos-fleet-*/move-snapshots/*"
+        "arn:aws:s3:::carlos-fleet-${aws:username}/instances/*",
+        "arn:aws:s3:::carlos-fleet-${aws:username}/moves/*",
+        "arn:aws:s3:::carlos-fleet-${aws:username}/move-snapshots/*"
       ]
     },
     {
       "Sid": "FleetProbes",
       "Effect": "Allow",
       "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-      "Resource": ["arn:aws:s3:::carlos-fleet-*/_carlos/probes/*"]
+      "Resource": ["arn:aws:s3:::carlos-fleet-${aws:username}/_carlos/probes/*"]
     },
     {
       "Sid": "FleetKeyRead",
       "Effect": "Allow",
       "Action": ["s3:GetObject"],
-      "Resource": ["arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json"]
+      "Resource": ["arn:aws:s3:::carlos-fleet-${aws:username}/system/fleet-secrets-key.json"]
     },
     {
       "Sid": "FleetKeyCreate",
       "Effect": "Allow",
       "Action": ["s3:PutObject"],
-      "Resource": ["arn:aws:s3:::carlos-fleet-*/system/fleet-secrets-key.json"],
+      "Resource": ["arn:aws:s3:::carlos-fleet-${aws:username}/system/fleet-secrets-key.json"],
       "Condition": {
         "StringEquals": {
           "s3:if-none-match": ["*"]

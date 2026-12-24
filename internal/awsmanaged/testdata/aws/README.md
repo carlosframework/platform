@@ -22,7 +22,10 @@ the repository.
 
 The resources read were the managed-fleet drill's own: fleet `drill-2b` in
 deployment `dev`. Its bucket and IAM user are named from
-SHA-256("dev/drill-2b"), so the adapter derives the same names AWS returned.
+SHA-256("dev/drill-2b"), so the adapter derives the same bucket name AWS
+returned. The user is recorded as `managed-fleet-` and the hash; the adapter
+names it by the hash alone, and `contract_test.go` rewrites that one name as
+it replays.
 
 ## What was changed before committing
 

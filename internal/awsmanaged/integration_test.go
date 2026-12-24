@@ -719,7 +719,7 @@ func TestAWSManagedAdapterRecovery(t *testing.T) {
 			t.Fatalf("users: %d", len(w.users))
 		}
 		for name, u := range w.users {
-			if u.path != itUserPath || u.boundary != itBoundary || len(u.inline) != 1 || len(u.keys) != 0 || !strings.HasPrefix(name, "managed-fleet-") {
+			if u.path != itUserPath || u.boundary != itBoundary || len(u.inline) != 1 || len(u.keys) != 0 || itPrefix+name != got.Bucket {
 				t.Fatalf("fleet user %s: %+v", name, u)
 			}
 		}

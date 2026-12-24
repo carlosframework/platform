@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -395,6 +396,42 @@ func wantPrepared(t *testing.T, b *fakeBucket, region string) {
 	}
 }
 
+// TestFleetUserNamesItsBucket: a fleet's bucket is exactly the prefix and its
+// user's name, so a policy can name it through ${aws:username}.
+func TestFleetUserNamesItsBucket(t *testing.T) {
+	userRE := regexp.MustCompile(`^[0-9a-f]{24}$`)
+	buckets, users := map[string]bool{}, map[string]bool{}
+	for _, deployment := range []string{"production", "staging"} {
+		for _, fleet := range []string{"shop", "shop-2", "blog"} {
+			var first string
+			for _, prefix := range []string{"carlos-fleet-", "carlos-mf-"} {
+				cfg := testStorageConfig()
+				cfg.Deployment, cfg.BucketPrefix = deployment, prefix
+				bucket, user, err := fleetResourceNames(cfg, fleet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bucket != prefix+user {
+					t.Errorf("%s/%s: bucket %s is not prefix %s and user %s", deployment, fleet, bucket, prefix, user)
+				}
+				if !userRE.MatchString(user) {
+					t.Errorf("%s/%s: user %s is not 24 hex characters", deployment, fleet, user)
+				}
+				if first == "" {
+					first = user
+				}
+				if user != first {
+					t.Errorf("%s/%s: user %s under one prefix, %s under another", deployment, fleet, first, user)
+				}
+				buckets[bucket], users[user] = true, true
+			}
+		}
+	}
+	if len(buckets) != 12 || len(users) != 6 {
+		t.Errorf("%d distinct buckets and %d distinct users, want 12 and 6", len(buckets), len(users))
+	}
+}
+
 func TestAWSFleetBucketContract(t *testing.T) {
 	ctx := context.Background()
 	t.Run("names", func(t *testing.T) {
@@ -403,7 +440,7 @@ func TestAWSFleetBucketContract(t *testing.T) {
 		b, u := testNames(t, testFleet)
 		// The literal pins the hash rule itself: SHA-256 of "production/shop",
 		// first 24 hex characters.
-		if b != testPrefix+suffix || u != "managed-fleet-"+suffix || b != "carlos-fleet-393916115501bd63d8e58b67" {
+		if b != testPrefix+suffix || u != "393916115501bd63d8e58b67" || b != "carlos-fleet-393916115501bd63d8e58b67" {
 			t.Fatalf("%s %s", b, u)
 		}
 		other := testStorageConfig()

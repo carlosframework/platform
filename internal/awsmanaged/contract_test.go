@@ -41,18 +41,22 @@ import (
 
 // The dev account's names as captured (account ID scrubbed). The fleet's
 // bucket and user are named from SHA-256("dev/drill-2b"), so the adapter
-// derives exactly the names AWS answered with.
+// derives exactly the bucket name AWS answered with. The user was captured
+// under ctCapturedUser; the replay answers with ctUser, the name the adapter
+// derives.
 const (
 	ctRegion   = "eu-west-1"
 	ctAccount  = "123456789012"
 	ctFleet    = "drill-2b"
 	ctBucket   = "carlos-mf-6bd5cf2f48494217622b7154"
-	ctUser     = "managed-fleet-6bd5cf2f48494217622b7154"
+	ctUser     = "6bd5cf2f48494217622b7154"
 	ctBoundary = "arn:aws:iam::" + ctAccount + ":policy/carlos-dev-host-store-boundary"
 	ctImage    = "ami-020434b3e0470d552"
 	ctInstance = "i-0a1b2c3d4e5f60718"
 	ctSubnet   = "subnet-0a1b2c3d4e5f6071b"
 	ctGroup    = "sg-0a1b2c3d4e5f6071c"
+
+	ctCapturedUser = "managed-fleet-" + ctUser
 )
 
 func ctStorageConfig() awsmanaged.StorageConfig {
@@ -153,9 +157,11 @@ func (r *replayAWS) Do(req *http.Request) (*http.Response, error) {
 		r.t.Error(err)
 		return nil, err
 	}
-	text := string(raw)
+	// The one place the captured user name, and so its ARN, is rewritten.
+	recorded := strings.ReplaceAll(string(raw), ctCapturedUser, ctUser)
+	text := recorded
 	if f.edit != nil {
-		if text = f.edit(text); text == string(raw) {
+		if text = f.edit(text); text == recorded {
 			r.t.Errorf("edit of %s changed nothing", f.file)
 		}
 	}

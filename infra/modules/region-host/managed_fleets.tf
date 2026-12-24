@@ -15,17 +15,21 @@
 #
 # A fleet user is made under its own boundary (aws_iam_policy.
 # managed_fleet_user_boundary, below), whose statements are its fleet-data
-# policy (internal/awsmanaged/policy.go) over the bucket prefix. The user's
-# own inline policy narrows that to one bucket and denies the rest. The
-# boundary has its own name, <iam_name>-managed-fleet-boundary, so it cannot
-# collide with a <iam_name>-store-boundary a root made outside this module.
+# policy (internal/awsmanaged/policy.go) on the one bucket named by the prefix
+# and the user's own name (${aws:username}). So the boundary itself holds each
+# user to its own bucket, whatever the user's inline policy says. It relies on
+# fleetResourceNames (internal/awsmanaged/storage.go) naming the bucket that
+# way. The boundary has its own name, <iam_name>-managed-fleet-boundary, so it
+# cannot collide with a <iam_name>-store-boundary a root made outside this
+# module.
 #
 # The rendered documents are pinned in internal/awsmanaged/testdata
-# (managed-console-policy.json, managed-boundary-policy.json) by
+# (managed-console-policy.json, managed-boundary-policy.json,
+# managed-legacy-boundary-policy.json) by
 # tests/managed_fleets/managed_fleets.tftest.hcl (run it with
 # -test-directory=tests/managed_fleets; see group_refusal.tftest.hcl there),
-# and their shape by
-# TestManagedFleetRenderedPolicyIsolation. Neither is a live IAM verdict.
+# and their shape by TestManagedFleetRenderedPolicyIsolation and
+# TestManagedFleetBoundaryOneBucket. None is a live IAM verdict.
 #
 # Read scope, stated plainly: host_buckets already allows ec2:DescribeInstances
 # on "*" in every region for the infrastructure inventory. The region-bound
@@ -249,9 +253,11 @@ locals {
     ],
   )
 
-  # The fleet user boundary's statements: internal/awsmanaged's fleet-data
-  # policy with its one bucket widened to the prefix. Nothing more, so no
-  # fleet user can exceed what that policy would give it.
+  # The fleet statements: internal/awsmanaged's fleet-data policy with its one
+  # bucket widened to the prefix, and nothing more. Only the legacy store
+  # boundary (main.tf) carries them as they are: the names of fleet users made
+  # under it do not give their buckets. The fleet user boundary carries
+  # managed_user_boundary_statements, below.
   managed_data_prefixes  = ["instances/*", "moves/*", "move-snapshots/*"]
   managed_probe_prefix   = "_carlos/probes/*"
   managed_secrets_object = "system/fleet-secrets-key.json"
@@ -302,20 +308,37 @@ locals {
       Condition = { StringEquals = { "s3:if-none-match" = ["*"] } }
     },
   ]
+
+  # A fleet user's own bucket. IAM fills in ${aws:username} on each request
+  # with the name of the user that signed it.
+  managed_user_bucket_arn = "arn:aws:s3:::${var.managed_fleet_bucket_prefix}$${aws:username}"
+
+  # The fleet statements on that one bucket, made from the list above so there
+  # is one list to maintain.
+  managed_user_boundary_statements = jsondecode(replace(jsonencode(local.managed_boundary_statements), local.managed_bucket_arn, local.managed_user_bucket_arn))
 }
 
 # The ceiling every fleet user is made under (the console's
-# CARLOS_MANAGED_FLEET_BOUNDARY, output managed_fleet_user_boundary_arn).
+# CARLOS_MANAGED_FLEET_BOUNDARY, output managed_fleet_user_boundary_arn). It
+# opens only the bucket named by the prefix and the user's name, so no inline
+# policy, however wide, reaches another fleet's bucket.
+#
+# The description still says the inline policy does the narrowing. It stays
+# because IAM cannot change a description in place: a new one would replace
+# the policy every fleet user is bound to.
+#
 # A deployment whose fleet users were made under <iam_name>-store-boundary
 # keeps that policy's fleet statements while managed_fleets_legacy_boundary
-# is true (main.tf), until each user has moved here.
+# is true (main.tf). Those users are named managed-fleet-<24 hex>, which does
+# not name their bucket, so changing their boundary to this one cuts them off.
+# They are removed, not moved (variables.tf, managed_fleets_legacy_boundary).
 resource "aws_iam_policy" "managed_fleet_user_boundary" {
   count       = var.managed_fleets_enabled ? 1 : 0
   name        = "${var.iam_name}-managed-fleet-boundary"
   description = "Permissions ceiling for CARLOS managed fleet users. Intersected with each user's inline policy, which narrows it to that user's one fleet bucket."
   policy = jsonencode({
     Version   = "2012-10-17"
-    Statement = local.managed_boundary_statements
+    Statement = local.managed_user_boundary_statements
   })
 }
 
