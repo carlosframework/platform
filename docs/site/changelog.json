@@ -3,6 +3,289 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.70.0",
+      "date": "2026-12-24",
+      "sha": "07bfaa408c6952d12d90137edc90a253893096ac",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.70.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **A rare gap in app backups is closed.** A change saved at just the wrong moment could be left out of an app's backup until that part of the database changed again, the app restarted or the daily snapshot ran. The app itself still had the change, but restoring from the backup in that time would have lost it.\n- **A calmer apps list in the console.** Each app's web address is now a quiet link with its own icon, instead of an underlined one in the middle of the row. On a phone, it sits along the foot of the app's card.\n- **An email when your limits go up.** When the platform's operators raise a limit on your account, the account's owners get an email with the old and new figures.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **See who uses your platform from the terminal.** `carlos operator people`, `person`, `account` and `activity` show who has signed up, what they own and what they've done. They only read. To let an agent run them, create a credential with the `moderator` role, which can read these pages and nothing else.\n- **Choose who can open an account.** Set `CONSOLE_SIGNUPS=closed` and only operators can open one. Everyone else can still sign in, and joins an account by invitation. If you don't set it, anyone who signs in gets an account, as before.\n- **Back up the console's own database.** Set `CONSOLE_DB_BACKUP=on` and the console copies its database to your deployment bucket as it changes, and keeps 7 days of history. `console restore` puts a copy back. The copies hold accounts and sign-in keys, so limit who can read `control/console-db/`. If you don't set it, nothing is copied.\n- **Set one app's daily email limit.** `carlos email cap --app <app> --to <number>` sets how many emails an app can send in a day. `carlos accounts find <address>` shows someone's accounts and apps from the address they sign in with. The owners are emailed when a limit goes up. Add `--no-notify` to skip that.\n- **An app stays resumed after you resume its email.** Bounces and complaints from before you resumed it no longer count, so they can't pause it again. New ones still can.\n- **Set how fast a box makes resized images.** `CARLOS_IMAGE_RATE_UNSIGNED` and `CARLOS_IMAGE_RATE_SIGNED` in `host.env` each take a rate and a burst, such as `10/50`. If you don't set them, the limits stay at `2/10` and `5/20` for each app."
+      },
+      "changes": [
+        {
+          "sha": "07bfaa408c6952d12d90137edc90a253893096ac",
+          "date": "2026-12-24",
+          "subject": "console: a quieter address on the Apps list",
+          "branch": "apps-list-quiet-address",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/apps-list-quiet-address",
+          "commits": 2,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "8d6e6648029d416b84d028cde393a91db0080a15",
+          "date": "2026-12-24",
+          "subject": "Console: back up its own database, and restore it (#2130)",
+          "branch": "console-db-backup",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/console-db-backup",
+          "commits": 14,
+          "discussions": [
+            {
+              "id": 2130,
+              "title": "Back up the console's own database",
+              "state": "closed"
+            },
+            {
+              "id": 2150,
+              "title": "Console backup: follow-ups from the last review",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0afd976887e23aae871c2d419e7fd2f98e63c537",
+          "date": "2026-12-24",
+          "subject": "Media: say how far a running video conversion has got",
+          "branch": "media-conversion-progress",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/media-conversion-progress",
+          "commits": 3,
+          "docs": [
+            "/docs/media-conversion#job-states-and-errors"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "ad97443f0c691ab6b2a839e9cadf74d96f68237c",
+          "date": "2026-12-24",
+          "subject": "Replicator: keep commits that land just before a checkpoint (#2140)",
+          "branch": "litestream-checkpoint-gap",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/litestream-checkpoint-gap",
+          "commits": 7,
+          "discussions": [
+            {
+              "id": 2140,
+              "title": "Replicator: a commit just before a checkpoint can be missing from the copy",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "8ae9946eb6f3e797ef72952f1783a45fc03186bf",
+          "date": "2026-12-24",
+          "subject": "Email: an operator's resume holds, and pauses act on current facts",
+          "branch": "mail-resume-holds",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/mail-resume-holds",
+          "commits": 4,
+          "discussions": [
+            {
+              "id": 2143,
+              "title": "mail-resume-holds: stopped after two rounds in the same fault families",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "16df3ab1cd1b536d1442c8e8d302d9fad5d085b0",
+          "date": "2026-12-24",
+          "subject": "console: carlos operator reads people, accounts and activity (#2120)",
+          "branch": "operator-abuse-review-cli-2120-2121",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/operator-abuse-review-cli-2120-2121",
+          "commits": 19,
+          "discussions": [
+            {
+              "id": 2120,
+              "title": "Operators can suspend an account or person, and take down an app",
+              "state": "open"
+            },
+            {
+              "id": 2121,
+              "title": "A review list and daily email for new accounts worth checking",
+              "state": "open"
+            },
+            {
+              "id": 2123,
+              "title": "Design approved by Paul",
+              "state": "closed"
+            },
+            {
+              "id": 2124,
+              "title": "Slice 1: read-only operator commands",
+              "state": "closed"
+            },
+            {
+              "id": 2125,
+              "title": "First triage on the flagship, after release approval",
+              "state": "open"
+            },
+            {
+              "id": 2126,
+              "title": "Slice 2: suspend, take down, restore",
+              "state": "open"
+            },
+            {
+              "id": 2127,
+              "title": "Slice 3: review list and verdicts",
+              "state": "open"
+            },
+            {
+              "id": 2128,
+              "title": "Propose the scheduled agent run",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-operator"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "6aa5db460b13b202ac107aed3dbf46ad010df14d",
+          "date": "2026-12-24",
+          "subject": "edge: let a box set how fast an app's images are made (#2139)",
+          "branch": "image-rate-setting",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/image-rate-setting",
+          "commits": 8,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2139,
+              "title": "Set how many new image copies an app may make a second, per box",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/images#limits"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "650c050f9f62db87a4b7aad6dfe1e0702d4fbd69",
+          "date": "2026-12-24",
+          "subject": "console: let a deployment choose who can open an account (#2111)",
+          "branch": "signup-policy",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/signup-policy",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 2111,
+              "title": "Let a deployment choose who can open an account",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "b03b8fd1b07cf6040b018dc6617831d96231f3ea",
+          "date": "2026-12-24",
+          "subject": "docs: add v0.68.1 and v0.69.0 to the platform changelog",
+          "branch": "changelog-v0.69.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.69.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "cfffef1d15c7cf74b6db5ad2a8346dd84e933bce",
+          "date": "2026-12-23",
+          "subject": "console: operator email caps, limit emails, lookup by address",
+          "branch": "operator-quota-tools",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/operator-quota-tools",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 2136,
+              "title": "operator-quota-tools: when a raised cap sends an email",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-email-cap",
+            "/docs/cli#carlos-accounts-plan",
+            "/docs/cli#carlos-accounts-find",
+            "/docs/plans#assigning-a-plan",
+            "/docs/plans#warnings-and-grace"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.69.0",
       "date": "2026-12-23",
       "sha": "70022bf0a56b94ed832ffd17e66767d25a331653",
