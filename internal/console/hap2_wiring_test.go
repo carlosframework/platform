@@ -200,7 +200,7 @@ func importBeginRail(t *testing.T, tr *hap2Transport) {
 			want = append(want, fmt.Sprintf("%s%s/%04x/", prefix, importHost, level))
 		}
 	}
-	want = append(want, "instances/"+importHost+"/g-")
+	want = append(want, "instances/"+importHost+"/g-", "moves/@offline/"+importHost+"/")
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("import begin retained rail = %v, want %v", got, want)
 	}
@@ -379,7 +379,7 @@ func TestHAP2ProductionDoors(t *testing.T) {
 		}
 	}
 
-	for _, door := range []string{"offline start", "offline stage", "legacy", "phase 1", "staged start"} {
+	for _, door := range []string{"offline start", "offline stage", "phase 1", "staged start"} {
 		for _, active := range []string{"ie", "uk", "immutable"} {
 			t.Run("move/"+door+"/"+active, func(t *testing.T) {
 				w := newOfflineWorld(t, oneEach...)
@@ -667,6 +667,10 @@ func TestHAP2RequestBudget(t *testing.T) {
 			if mode == "legacy" {
 				// One bounded listing for an abandoned generation.
 				want = append(want, "instances/"+host+"/g-")
+			}
+			if wantStatus == 201 {
+				// Then one listing of what offline moves left.
+				want = append(want, "moves/@offline/"+host+"/")
 			}
 			if !reflect.DeepEqual(got, want) || dataGets != 0 {
 				t.Errorf("data HTTP attempts=%v + %d non-LIST; want %v", got, dataGets, want)

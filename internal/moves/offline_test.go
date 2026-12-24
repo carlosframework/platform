@@ -338,6 +338,12 @@ func TestOfflineKeyHelpers(t *testing.T) {
 	if got := OfflineArchivePrefix(offTestHost, offTestOp); got != "moves/@offline/"+offTestHost+"/"+offTestOp+"/" {
 		t.Fatalf("archive prefix %q", got)
 	}
+	if got := OfflineReplicaPrefix(offTestHost, offTestOp); got != "moves/@offline/"+offTestHost+"/"+offTestOp+"/replica/" {
+		t.Fatalf("replica prefix %q", got)
+	}
+	if got := OfflinePromotedKey(offTestHost, offTestOp); got != "control/offline-moves/"+offTestHost+"/"+offTestOp+"/promoted.json" {
+		t.Fatalf("promoted key %q", got)
+	}
 	if got := TombstoneOwner(offTestOp); got != "moved:"+offTestOp {
 		t.Fatalf("tombstone owner %q", got)
 	}
@@ -381,6 +387,12 @@ func TestOfflineKeyHelpers(t *testing.T) {
 		if k := OfflineArchivePrefix(host, offTestOp); k != "" {
 			t.Errorf("archive prefix for %q: %q", host, k)
 		}
+		if k := OfflineReplicaPrefix(host, offTestOp); k != "" {
+			t.Errorf("replica prefix for %q: %q", host, k)
+		}
+		if k := OfflinePromotedKey(host, offTestOp); k != "" {
+			t.Errorf("promoted key for %q: %q", host, k)
+		}
 		if k := OfflineParkDir("/data", host, offTestOp, OfflineRoleSource); k != "" {
 			t.Errorf("park dir for %q: %q", host, k)
 		}
@@ -391,6 +403,7 @@ func TestOfflineKeyHelpers(t *testing.T) {
 	// And the other parts cannot climb out of the prefix they are joined to.
 	for _, op := range []string{"", ".", "..", "a/b", "../mv_x", "mv x"} {
 		if OfflineReportKey(offTestHost, op, OfflineRoleSealer, "box-a") != "" || OfflineArchivePrefix(offTestHost, op) != "" ||
+			OfflineReplicaPrefix(offTestHost, op) != "" || OfflinePromotedKey(offTestHost, op) != "" ||
 			OfflineParkDir("/data", offTestHost, op, OfflineRoleSource) != "" || OfflineReportPrefix(offTestHost, op) != "" {
 			t.Errorf("op %q accepted", op)
 		}

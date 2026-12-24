@@ -3,7 +3,9 @@ package console
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -61,8 +63,8 @@ func TestOfflineStageThenStartThenSeal(t *testing.T) {
 	if rec.Region != "ie" || rec.Move.State != provision.OfflineStaging || rec.Move.To != "uk" || rec.Move.StagedAt == nil || rec.Move.Stager != "ie-box" {
 		t.Fatalf("staged record: %q %+v", rec.Region, rec.Move)
 	}
-	if !v.CanAbort || v.Next != offlineVerbStart || v.Stage != nil {
-		t.Fatalf("staged view: next %q, can abort %v, stage %+v", v.Next, v.CanAbort, v.Stage)
+	if !v.CanAbort || v.Next != "" || v.Waiting != msgO25(provision.OfflineStaging) || v.Stage != nil {
+		t.Fatalf("staged view: next %q, waiting %q, can abort %v, stage %+v", v.Next, v.Waiting, v.CanAbort, v.Stage)
 	}
 	if l, ok := w.lock(); !ok || l.Host != offlineHost || l.Op != w.id {
 		t.Fatalf("lock %+v %v, want this move's", l, ok)
@@ -127,10 +129,143 @@ func TestOfflineStageThenStartThenSeal(t *testing.T) {
 	w.ok("/seal", "", provision.OfflineSealing)
 }
 
+// A start stops the app, and everything that would refuse the move is asked
+// in a stage round, so it goes on only from a good round that answers the
+// record's latest stage request. Status offers start on the same terms.
+func TestOfflineStartNeedsAGoodStage(t *testing.T) {
+	const region = `{"region":"uk"}`
+	w := newOfflineWorld(t, ieOff("ie-box"), ukOff("uk-box"))
+	waits := func(when string) {
+		t.Helper()
+		if st := w.status(); st.Next != "" || st.Waiting != msgO25(provision.OfflineStaging) {
+			t.Fatalf("%s: next %q, waiting %q", when, st.Next, st.Waiting)
+		}
+		w.refused(http.MethodPost, "", region, http.StatusConflict, msgO25(provision.OfflineStaging))
+	}
+	w.stage()
+	waits("no round has answered")
+	mv := w.record().Move
+	w.staged("ie-box", func(r *moves.OfflineReport) {
+		r.Phase, r.StageError, r.StageRequest = moves.OfflinePhaseFailed, "boom", *mv.StagedAt
+	})
+	waits("the round failed")
+	w.staged("ie-other", func(r *moves.OfflineReport) { r.StageRequest = *mv.StagedAt })
+	waits("another box's round")
+	w.stageAnswered()
+	if st := w.status(); st.Next != offlineVerbStart || st.Waiting != "" {
+		t.Fatalf("a good round: next %q, waiting %q", st.Next, st.Waiting)
+	}
+	w.ok("/stage", region, provision.OfflineStaging)
+	waits("a newer request")
+	w.stageAnswered()
+
+	// Someone stages again between the door's reads and its write.
+	inner := w.fx.srv.cfg.Releases
+	race := &reportRaceStore{Store: inner, key: moves.OfflineReportKey(offlineHost, w.id, moves.OfflineRoleStager, "ie-box"), race: func() {
+		w.edit(provision.OfflineRestage(w.id, time.Now()))
+	}}
+	w.fx.srv.cfg.Releases = race
+	if code, out := w.req(http.MethodPost, "", region); code != http.StatusConflict || errorText(out) != msgO25(provision.OfflineStaging) {
+		t.Fatalf("start over a newer stage request = %d %s", code, out)
+	}
+	w.fx.srv.cfg.Releases = inner
+	if race.race != nil || w.record().Move.State != provision.OfflineStaging {
+		t.Fatalf("raced %v, state %s", race.race == nil, w.record().Move.State)
+	}
+	w.stageAnswered()
+	w.ok("", region, provision.OfflineStopping)
+
+	// Reports that cannot be read start nothing.
+	b := newOfflineWorld(t, ieOff("ie-box"), ukOff("uk-box"))
+	b.stage()
+	b.stageAnswered()
+	b.fx.srv.cfg.Releases = &reportRaceStore{Store: b.fx.srv.cfg.Releases, key: moves.OfflineReportKey(offlineHost, b.id, moves.OfflineRoleStager, "ie-box"), fail: true}
+	b.refused(http.MethodPost, "", region, http.StatusBadGateway, "could not read the move's reports. try again")
+}
+
+// A start with nothing staged is refused before anything stops: no round has
+// asked what would send the instance back. What start refused before is still
+// said first.
+func TestOfflineStartAtRestIsRefused(t *testing.T) {
+	want := "stage " + offlineHost + " first, with carlos move offline stage --host " + offlineHost + " --to uk. nothing went offline"
+	w := newOfflineWorld(t, oneEach...)
+	before := bucketState(t, w.fx.rel)
+	w.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, want)
+	w.refused(http.MethodPost, "", `{"region":"uk","new":true}`, http.StatusConflict, want)
+	w.refused(http.MethodPost, "", `{"region":"ie"}`, http.StatusConflict, "the instance is already in ie")
+	if !reflect.DeepEqual(bucketState(t, w.fx.rel), before) {
+		t.Fatal("a refused start wrote")
+	}
+	if _, ok := w.lock(); ok {
+		t.Fatal("a refused start took the lock")
+	}
+	w.start()
+	w.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, "a move to uk is already offline-stopping")
+
+	// The home region goes by the name the command takes.
+	h := newOfflineWorldIn(t, "ie", "uk", offlineBox{Box: "home-box", Bucket: "data-ie"}, ukOff("uk-box"))
+	h.refused(http.MethodPost, "", `{"region":"ie"}`, http.StatusConflict, strings.Replace(want, "--to uk", "--to ie", 1))
+}
+
+// reportRaceStore runs race, once, after the read of key, or fails that read.
+type reportRaceStore struct {
+	release.Store
+	key  string
+	race func()
+	fail bool
+}
+
+func (s *reportRaceStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key && s.fail {
+		return nil, "", errors.New("the store failed")
+	}
+	body, etag, err := s.Store.Get(ctx, key)
+	if key == s.key && s.race != nil {
+		race := s.race
+		s.race = nil
+		race()
+	}
+	return body, etag, err
+}
+
+// A box that publishes only the capabilities of the release before, at either
+// end, is refused before anything is written: its release stages and lands
+// another way.
+func TestOldAndNewBoxesDoNotMoveTogether(t *testing.T) {
+	old := func(b offlineBox) offlineBox { b.OldRelease = true; return b }
+	for _, c := range []struct {
+		name string
+		at   []offlineBox
+		box  string
+	}{
+		{"source", []offlineBox{old(ieOff("ie-box")), ukOff("uk-box")}, "ie-box"},
+		{"target", []offlineBox{ieOff("ie-box"), old(ukOff("uk-box"))}, "uk-box"},
+		{"both", []offlineBox{old(ieOff("ie-box")), old(ukOff("uk-box"))}, "ie-box"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newOfflineWorld(t, c.at...)
+			for _, path := range []string{"", "/stage"} {
+				w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusConflict, msgO21(c.box))
+			}
+			if rec := w.record(); rec.Move != nil {
+				t.Fatalf("a refused move wrote %+v", rec.Move)
+			}
+			if _, ok := w.lock(); ok {
+				t.Fatal("a refused move took the lock")
+			}
+		})
+	}
+	// A box rolled back to it after the stage: the start refuses.
+	w := newOfflineWorld(t, oneEach...)
+	w.stage()
+	w.stageAnswered()
+	w.fleet(old(ukOff("uk-box")))
+	w.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, msgO21("uk-box"))
+}
+
 // The stage door's own rule: every box in both regions can stage. A box
-// that does not publish offline-stage-1 would leave a staging record to
-// nobody, so the door refuses before anything is written. The start door
-// does not ask it.
+// that does not publish offline-stage-2 would leave a staging record to
+// nobody, so the door refuses before anything is written.
 func TestOfflineStageRefusesABoxThatCannotStage(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -149,7 +284,6 @@ func TestOfflineStageRefusesABoxThatCannotStage(t *testing.T) {
 			if _, ok := w.lock(); ok {
 				t.Fatal("a refused stage took the lock")
 			}
-			w.start()
 		})
 	}
 	// The start door's refusals hold for stage too (one of them here).
@@ -178,6 +312,7 @@ func TestOfflineStageCountsOnlyBoxesThatCanHoldTheRow(t *testing.T) {
 	if rec := w.record(); rec.Move.StageBucket != "data-uk" {
 		t.Fatalf("staged to %q", rec.Move.StageBucket)
 	}
+	w.stageAnswered()
 	w.ok("", `{"region":"uk"}`, provision.OfflineStopping)
 }
 
@@ -277,9 +412,8 @@ func (w *offlineWorld) stagerStopped(box string, at time.Time) {
 // names the stager among the boxes it captures.
 func TestOfflineSealWaitsForThePinnedStager(t *testing.T) {
 	w := newOfflineWorld(t, ieOff("ie-a"), ieOff("ie-b"), ukOff("uk-box"))
-	w.stage()
-	w.ok("", `{"region":"uk"}`, provision.OfflineStopping)
-	w.stopped(nil, "ie-a", "ie-b")
+	w.start()
+	w.sourcesStopped(nil, "ie-a", "ie-b")
 	w.refused(http.MethodPost, "/seal", "", http.StatusConflict, "Waiting for ie-a in ie to confirm it has stopped "+offlineHost+". "+offlineHost+" is offline.")
 	w.stagerStopped("ie-a", time.Now().Add(-10*time.Minute))
 	w.refused(http.MethodPost, "/seal", "", http.StatusConflict, msgO178("ie-a"))
@@ -302,10 +436,8 @@ func TestOfflineStagedMoveRefusesAMissingStager(t *testing.T) {
 	}
 
 	w2 := newOfflineWorld(t, ieOff("ie-a"), ieOff("ie-b"), ukOff("uk-box"))
-	w2.stage()
-	w2.ok("", `{"region":"uk"}`, provision.OfflineStopping)
+	w2.start()
 	w2.stopped(nil, "ie-a", "ie-b")
-	w2.stagerStopped("ie-a", time.Now())
 	w2.unpublish("ie-a")
 	w2.refused(http.MethodPost, "/seal", "", http.StatusConflict, msgO190("ie-a"))
 }
@@ -343,10 +475,8 @@ func TestOfflineStagedMoveRefusesChangedCoordinates(t *testing.T) {
 			w.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, msgO192)
 
 			w2 := newOfflineWorld(t, oneEach...)
-			w2.stage()
-			w2.ok("", `{"region":"uk"}`, provision.OfflineStopping)
+			w2.start()
 			w2.stopped(nil, "ie-box")
-			w2.stagerStopped("ie-box", time.Now())
 			if c.target.Box != "uk-box" {
 				w2.unpublish("uk-box")
 			}
@@ -405,6 +535,7 @@ func TestOfflineStageAndStartRefuseAStaleLiveLinkOnTheTarget(t *testing.T) {
 	}{{stale, msgO200("uk-box")}, {full, msgO204("uk-box")}} {
 		w3 := newOfflineWorld(t, oneEach...)
 		w3.stage()
+		w3.stageAnswered()
 		if st := w3.status(); st.Next != offlineVerbStart {
 			t.Fatalf("a clean staged move: next %q, waiting %q", st.Next, st.Waiting)
 		}

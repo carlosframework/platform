@@ -86,6 +86,47 @@ func TestTimersDueOrderingAndFireNow(t *testing.T) {
 	}
 }
 
+// alive is a list the caller made earlier: the runner's daily prune and the
+// converger both list the routes first. A host with a route now is no orphan,
+// whatever the list says, an empty one included. A finished once-timer goes
+// after its retention all the same.
+func TestPruneTimersKeepsAHostWithARouteNow(t *testing.T) {
+	for name, alive := range map[string]map[string]bool{"an older list": {"listed": true}, "an empty list": {}, "no list": nil} {
+		t.Run(name, func(t *testing.T) {
+			r := openTimersReg(t)
+			for _, host := range []string{"listed", "arrived"} {
+				if err := r.Upsert(Route{Host: host, Kind: "instance", Account: "a", App: "app", Status: "ready"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pending := Timer{Host: "arrived", Name: "pending", Kind: "once", Spec: "at 900", Path: "/p", NextAt: 900, DueAt: 900, Registration: "sealed"}
+			declared := Timer{Host: "arrived", Name: "s", Kind: "schedule", Spec: "every 1h0m0s", Path: "/p", NextAt: 1, Registration: "sealed-too"}
+			finished := Timer{Host: "arrived", Name: "finished", Kind: "once", Spec: "at 1", Path: "/p", LastAt: 10, LastStatus: "204"}
+			recent := Timer{Host: "arrived", Name: "recent", Kind: "once", Spec: "at 1", Path: "/p", LastAt: 500, LastStatus: "204"}
+			if err := r.ReplaceTimers("arrived", []Timer{pending, declared, finished, recent}); err != nil {
+				t.Fatal(err)
+			}
+			for _, host := range []string{"listed", "gone"} {
+				if err := r.UpsertTimer(Timer{Host: host, Name: "pending", Kind: "once", Spec: "at 900", Path: "/p", NextAt: 900}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n, err := r.PruneTimers(alive, 100); err != nil || n != 2 { // gone/pending and arrived/finished
+				t.Fatalf("prune = %d %v", n, err)
+			}
+			if rows, err := r.TimersFor("arrived"); err != nil || !reflect.DeepEqual(rows, []Timer{pending, recent, declared}) {
+				t.Fatalf("the arrived host has %+v (%v)", rows, err)
+			}
+			if rows, err := r.TimersFor("listed"); err != nil || len(rows) != 1 {
+				t.Fatalf("the listed host has %+v (%v)", rows, err)
+			}
+			if rows, err := r.TimersFor("gone"); err != nil || len(rows) != 0 {
+				t.Fatalf("a host with no route kept %+v (%v)", rows, err)
+			}
+		})
+	}
+}
+
 func TestTimersPruneAndExcept(t *testing.T) {
 	r := openTimersReg(t)
 	for _, tm := range []Timer{

@@ -900,7 +900,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 				wireSeedPlacement(eb, claims.Writes.Enabled, seedDataOpener(cfg.Bucket, cfg.Region),
 					func() (release.Store, error) { return openDeployStore(context.Background()) },
 					seedBox{Fence: svc, Prefix: cfg.Prefix, Swept: seedSweptAtStart.Load, NextFenceGen: fenceGenerations(reg), Judge: boxJudge})
-				armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr), boxJudge)
+				armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr), moveRefresh(bs, bsErr), boxJudge)
 				// carlos run's worker, armed with the moves pass as it was
 				// before the startup moved to the background (#281). Its
 				// passes ride the converge and instances loops, which the

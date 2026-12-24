@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -33,10 +34,12 @@ import (
 // over one DirStore, real registries and real activator services (the
 // package's fake wake backend, which only the fence needs).
 
+// offHost is a variable for the one test that moves a longer hostname.
+var offHost = "shop.example.com"
+
 const (
-	offHost = "shop.example.com"
-	offID   = "mv_zyxwvutsrqponmlkjihgfedcba"
-	offID2  = "mv_abcdefghijklmnopqrstuvwxy2"
+	offID  = "mv_zyxwvutsrqponmlkjihgfedcba"
+	offID2 = "mv_abcdefghijklmnopqrstuvwxy2"
 )
 
 type offWorld struct {
@@ -128,7 +131,7 @@ func (wd *offWorld) flip()   { wd.move(provision.OfflineFlip(offID)) }
 func (wd *offWorld) landed() { wd.move(provision.OfflineLandedBy(offID, "uk")) }
 func (wd *offWorld) open()   { wd.move(provision.OfflineOpenTransition(offID, wd.clock())) }
 func (wd *offWorld) finishing() {
-	wd.move(provision.OfflineFinishingTransition(offID))
+	wd.move(provision.OfflineFinishingTransition(offID, nil))
 }
 func (wd *offWorld) abort() { wd.move(provision.OfflineAbort(offID)) }
 
@@ -368,6 +371,143 @@ func TestOfflineHoldIsAFunctionOfTheRecord(t *testing.T) {
 	}
 }
 
+// offlineHoldUnfilled asks the bucket about the target's box at offline-open
+// and nowhere else. Reconcile asks it on every pass, about a row the box has as
+// well as one it does not, and an ordinary pass must not pay a request for it.
+func TestOfflineHoldUnfilledIsTheTargetsAtOpen(t *testing.T) {
+	ctx := context.Background()
+	key := moves.OfflinePromotedKey(offHost, offID)
+	s := &countingGets{Store: release.NewDirStore(t.TempDir())}
+	box := func(region string) moveCfg {
+		return moveCfg{Region: region, Box: "uk-box", OwnBucket: "data-uk", OwnPrefix: "p"}
+	}
+	rec := func(region, state string) provision.Record {
+		return provision.Record{Host: offHost, Region: region, Move: &provision.MoveState{Kind: provision.MoveKindOffline, ID: offID, From: "", To: "uk", State: state}}
+	}
+	quiet := func(what string, b moveCfg, r provision.Record) {
+		t.Helper()
+		s.gets = nil
+		if _, _, ok, err := offlineHoldUnfilled(b, s)(ctx, r, nil); ok || err != nil || len(s.gets) != 0 {
+			t.Errorf("%s: held %v, %v, after reading %v", what, ok, err, s.gets)
+		}
+	}
+	for _, state := range []string{provision.OfflineStaging, provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding,
+		provision.OfflineLanded, provision.OfflineOpen, provision.OfflineFinishing, provision.OfflineReverting} {
+		if state != provision.OfflineOpen {
+			quiet("the target at "+state, box("uk"), rec("uk", state))
+		}
+		quiet("the home's box at "+state, box(""), rec("uk", state))
+		quiet("another region's box at "+state, box("fr"), rec("uk", state))
+	}
+	quiet("a record that does not name the target", box("uk"), rec("", provision.OfflineOpen))
+	for _, m := range []*provision.MoveState{nil, {To: "uk", State: provision.OfflineOpen, ID: offID}, {Kind: provision.MoveKindOffline, To: "uk", State: provision.OfflineOpen}} {
+		quiet(fmt.Sprintf("%+v", m), box("uk"), provision.Record{Host: offHost, Region: "uk", Move: m})
+	}
+
+	ask := func() (string, string, bool, error) {
+		return offlineHoldUnfilled(box("uk"), s)(ctx, rec("uk", provision.OfflineOpen), nil)
+	}
+	if status, op, ok, err := ask(); status != "landing" || op != offID || !ok || err != nil {
+		t.Errorf("no promoted record: (%q, %q, %v, %v)", status, op, ok, err)
+	}
+	want := moves.OfflinePromoted{V: moves.OfflinePromotedVersion, Op: offID, Host: offHost, Box: "another-label", Bucket: "data-uk", Location: activator.HibernatePrefix("p", offHost), FinalTXID: 7}
+	put := func(raw []byte) {
+		t.Helper()
+		if err := moves.PutReplace(ctx, s.Store, key, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(mustJSON(t, want))
+	if _, _, ok, err := ask(); ok || err != nil {
+		t.Errorf("this location's record: held %v, %v", ok, err)
+	}
+	for name, change := range map[string]func(p *moves.OfflinePromoted){
+		"version":  func(p *moves.OfflinePromoted) { p.V++ },
+		"op":       func(p *moves.OfflinePromoted) { p.Op = offID2 },
+		"host":     func(p *moves.OfflinePromoted) { p.Host = "other.example.com" },
+		"bucket":   func(p *moves.OfflinePromoted) { p.Bucket = "data-ie" },
+		"location": func(p *moves.OfflinePromoted) { p.Location = "elsewhere" },
+	} {
+		p := want
+		change(&p)
+		put(mustJSON(t, p))
+		if _, _, ok, err := ask(); ok || err == nil {
+			t.Errorf("another %s: held %v, %v", name, ok, err)
+		}
+	}
+	put([]byte("{"))
+	if _, _, ok, err := ask(); ok || err == nil {
+		t.Errorf("a record that does not decode: held %v, %v", ok, err)
+	}
+
+	// A row the box has. A held one, and one this disk is marked for, cost no
+	// request. Otherwise only a record of this location keeps it ready.
+	marked, bare := box("uk"), box("uk")
+	marked.DataDir, bare.DataDir = t.TempDir(), t.TempDir()
+	at, ready := rec("uk", provision.OfflineOpen), &registry.Route{Host: offHost, Status: "ready"}
+	askRow := func(b moveCfg, st release.Store, row *registry.Route) (string, string, bool, error) {
+		s.gets = nil
+		return offlineHoldUnfilled(b, st)(ctx, at, row)
+	}
+	if err := s.Store.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	for _, mark := range []string{markPlaced, markOpened} {
+		if err := writePlacedMarker(marked.DataDir, offHost, offID, mark); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok, err := askRow(marked, s, ready); ok || err != nil || len(s.gets) != 0 {
+			t.Errorf("marked %s: held %v, %v, after reading %v", mark, ok, err, s.gets)
+		}
+	}
+	for _, op := range []string{offID, "demo-claim/x"} {
+		if _, _, ok, err := askRow(bare, s, &registry.Route{Host: offHost, Status: "landing", HoldOp: op}); ok || err != nil || len(s.gets) != 0 {
+			t.Errorf("held by %s: held %v, %v, after reading %v", op, ok, err, s.gets)
+		}
+	}
+	held := func(what string, b moveCfg) {
+		t.Helper()
+		if status, op, ok, err := askRow(b, s, ready); status != "landing" || op != offID || !ok || err != nil {
+			t.Errorf("%s: (%q, %q, %v, %v)", what, status, op, ok, err)
+		}
+	}
+	held("a ready row and no promoted record", bare)
+	writeFile(t, placedMarker(marked.DataDir, offHost, offID), "neither\n")
+	held("a ready row, a marker that says neither word and no promoted record", marked)
+	elsewhere := want
+	elsewhere.Location = "elsewhere"
+	put(mustJSON(t, elsewhere))
+	held("a ready row and another location's record", bare)
+	put([]byte("{"))
+	if _, _, ok, err := askRow(bare, s, ready); ok || err == nil {
+		t.Errorf("a ready row and a record that does not decode: held %v, %v", ok, err)
+	}
+	put(mustJSON(t, want))
+	if _, _, ok, err := askRow(bare, &blindStore{Store: s.Store, key: key}, ready); ok || err == nil {
+		t.Errorf("a ready row and a record that cannot be read: held %v, %v", ok, err)
+	}
+	for _, b := range []moveCfg{bare, marked} {
+		if _, _, ok, err := askRow(b, s, ready); ok || err != nil {
+			t.Errorf("a ready row and this location's record: held %v, %v", ok, err)
+		}
+	}
+
+	if _, _, ok, err := offlineHoldUnfilled(box("uk"), &blindStore{Store: s.Store, key: key})(ctx, rec("uk", provision.OfflineOpen), nil); ok || err == nil {
+		t.Errorf("a record that cannot be read: held %v, %v", ok, err)
+	}
+}
+
+// countingGets keeps the keys read through it.
+type countingGets struct {
+	release.Store
+	gets []string
+}
+
+func (s *countingGets) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.gets = append(s.gets, key)
+	return s.Store.Get(ctx, key)
+}
+
 // B1, the pinning test: a fresh target worker whose keep view has never
 // seen the move (built from a list with no offline record in it, as a
 // box's view is before the flip) mints the row held "landing" on its first
@@ -398,7 +538,7 @@ func TestOfflineFreshTargetMintsTheLandingRowHeld(t *testing.T) {
 	if fresh.w.cfg.Offline.built() {
 		t.Fatal("fixture: the view is built")
 	}
-	cfg := withOfflineHolds(provision.ReconcileConfig{Region: "uk", DataDir: fresh.dd}, offlineHold(fresh.w.cfg), fresh.w.cfg.Offline)
+	cfg := withOfflineHolds(provision.ReconcileConfig{Region: "uk", DataDir: fresh.dd}, offlineHold(fresh.w.cfg), offlineHoldUnfilled(fresh.w.cfg, wd.s), fresh.w.cfg.Offline)
 	if err := provision.Reconcile(context.Background(), wd.s, fresh.reg, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -974,11 +1114,11 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 	if !armedOfflineCapable() {
 		t.Fatal("a capable armed worker does not publish")
 	}
-	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, "refuses-generations-lock-1", "names-2", capOfflineMove1, capOfflineStage1}) {
+	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, "refuses-generations-lock-1", "names-2", "offline-move-2", "offline-stage-2"}) {
 		t.Fatalf("capable box: %v", got)
 	}
 	base := edgesFileCapabilities(env("CARLOS_REGION_HA", "1"))
-	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2", capOfflineMove1, capOfflineStage1}) || !slices.Equal(base, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2"}) {
+	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2", capOfflineMove2, capOfflineStage2}) || !slices.Equal(base, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2"}) {
 		t.Fatalf("region HA too: %v (base %v)", got, base)
 	}
 	for _, kv := range [][]string{
@@ -993,7 +1133,7 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 		}
 		incapable := wdCap.box("incapable", "", map[string]string{kv[0]: kv[1]})
 		armedMovesWorker.Store(incapable.w)
-		if got := withOfflineCapability(edgesFileCapabilities(env(kv...)), armedOfflineCapable()); slices.Contains(got, capOfflineMove1) || slices.Contains(got, capOfflineStage1) {
+		if got := withOfflineCapability(edgesFileCapabilities(env(kv...)), armedOfflineCapable()); slices.Contains(got, capOfflineMove2) || slices.Contains(got, capOfflineStage2) {
 			t.Fatalf("%s=%q publishes: %v", kv[0], kv[1], got)
 		}
 	}
@@ -1154,7 +1294,7 @@ func TestOfflineDormantIsMain(t *testing.T) {
 	plainFile := edgesFile{Box: "plain", Placement: "", Capabilities: withOfflineCapability(edgesFileCapabilities(none), false)}
 	capable := edgesFile{Box: "plain", Placement: "", Capabilities: withOfflineCapability(edgesFileCapabilities(none), true)}
 	if headroomCapabilities(capable.Capabilities) != nil {
-		t.Fatal("offline-move-1 asks for headroom")
+		t.Fatal("offline-move-2 asks for headroom")
 	}
 	s1, s2 := release.NewDirStore(t.TempDir()), release.NewDirStore(t.TempDir())
 	if err := edgesFileWrite(ctx, s1, plain.reg, plainFile, "1.2.3.4", &last1, false); err != nil {
@@ -1169,7 +1309,7 @@ func TestOfflineDormantIsMain(t *testing.T) {
 	if json.Unmarshal(b1, &m1) != nil || json.Unmarshal(b2, &m2) != nil {
 		t.Fatal("edges files do not parse")
 	}
-	if caps, _ := m2["capabilities"].([]any); len(caps) != 6 || caps[0] != capLifetimes1 || caps[1] != capReplicaGenerations1 || caps[2] != "refuses-generations-lock-1" || caps[3] != "names-2" || caps[4] != capOfflineMove1 || caps[5] != capOfflineStage1 {
+	if caps, _ := m2["capabilities"].([]any); len(caps) != 6 || caps[0] != capLifetimes1 || caps[1] != capReplicaGenerations1 || caps[2] != "refuses-generations-lock-1" || caps[3] != "names-2" || caps[4] != capOfflineMove2 || caps[5] != capOfflineStage2 {
 		t.Fatalf("capabilities: %v", m2["capabilities"])
 	}
 	// The plain file carries the lifetimes and generations floors and the

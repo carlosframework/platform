@@ -275,6 +275,8 @@ func (s *offlineSim) post(tail string, createOnly bool) (int, any, bool) {
 // runSeams is what a run test controls: the probe's answers and Ctrl-C.
 type runSeams struct {
 	probe func() int
+	// notApp: the probe's answers are not the moved app's.
+	notApp bool
 	// ctrlC, when set, says at which polls (1-based) a Ctrl-C arrives.
 	ctrlC func(poll int) bool
 	// press, when set, is filled with the Ctrl-C itself, for a test's
@@ -284,6 +286,8 @@ type runSeams struct {
 	// whose bytes the run's output is); stderr is the run's standard error.
 	term   io.Writer
 	stderr io.Writer
+	// acctFlag names the account: --account when empty, or --account-id.
+	acctFlag string
 }
 
 // runOfflineRun runs `carlos move offline run` against c on a fake clock
@@ -302,6 +306,9 @@ func runOfflineRun(t *testing.T, c *fakeOfflineConsole, seams runSeams, args ...
 	polls := 0
 	if seams.probe == nil {
 		seams.probe = func() int { return 200 }
+	}
+	if seams.acctFlag == "" {
+		seams.acctFlag = "--account"
 	}
 	deps := moveDeps{
 		session: func(string) (*apiSession, error) {
@@ -328,11 +335,11 @@ func runOfflineRun(t *testing.T, c *fakeOfflineConsole, seams runSeams, args ...
 			fired <- clock
 			return fired
 		},
-		probe: func(_ context.Context, url string) int {
+		probe: func(_ context.Context, url string) (int, bool) {
 			if url != "https://"+oHost+"/" && !strings.HasPrefix(url, "https://"+oHost+"/") {
 				t.Errorf("probed %q", url)
 			}
-			return seams.probe()
+			return seams.probe(), !seams.notApp
 		},
 		interrupts: func(a func()) func() {
 			add = a
@@ -344,7 +351,7 @@ func runOfflineRun(t *testing.T, c *fakeOfflineConsole, seams runSeams, args ...
 		stderr: seams.stderr,
 	}
 	args = append([]string{"offline", "run"}, args...)
-	args = append(args, "--host", oHost, "--account", "bab", "--app", "shop")
+	args = append(args, "--host", oHost, seams.acctFlag, "bab", "--app", "shop")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	code := moveMain(ctx, args, term, deps)
@@ -381,6 +388,73 @@ const (
 	orBack   = "acme.shop.example.com is back in ie and serving. Nothing was lost."
 )
 
+// A probe answered for the app, by another host or an edge's store, still
+// lets the run finish. It says nothing about when the app answered.
+func TestMoveOfflineRunTimesOnlyTheAppsAnswer(t *testing.T) {
+	c := &fakeOfflineConsole{sim: &offlineSim{}}
+	code, out := runOfflineRun(t, c, runSeams{notApp: true}, "--to", "uk")
+	if code != 0 || !strings.Contains(out, "answered 200") || !strings.Contains(out, orMoved) {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	for _, p := range c.postsSent() {
+		if strings.Contains(p, "served_ago_ms") {
+			t.Errorf("POST %q times an answer that was not the app's", p)
+		}
+	}
+}
+
+func TestProbeKnowsTheAppsOwnAnswer(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") }))
+	defer other.Close()
+	elsewhere := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/away":
+			http.Redirect(w, r, elsewhere, http.StatusFound)
+		case "/login":
+			http.Redirect(w, r, "/in", http.StatusFound)
+		case "/hit", "/miss", "/bypass":
+			w.Header().Set("Carlos-Cache", r.URL.Path[1:])
+		case "/forwarded-hit":
+			// Another edge's stored page or asset: the edge that forwards it
+			// takes Carlos-Cache off (scrubBackhaulResponse) and leaves Age.
+			w.Header().Set("Age", "0")
+		case "/down":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer app.Close()
+	for path, want := range map[string]struct {
+		status  int
+		fromApp bool
+	}{
+		"/": {200, true}, "/login": {200, true}, "/miss": {200, true}, "/bypass": {200, true}, "/down": {503, true},
+		"/away": {200, false}, "/hit": {200, false}, "/forwarded-hit": {200, false},
+	} {
+		if status, fromApp := probeOnce(context.Background(), app.URL+path); status != want.status || fromApp != want.fromApp {
+			t.Errorf("%s: %d, from the app %v; want %d, %v", path, status, fromApp, want.status, want.fromApp)
+		}
+	}
+	if status, fromApp := probeOnce(context.Background(), "http://127.0.0.1:1/"); status != 0 || fromApp {
+		t.Errorf("nothing there: %d, %v", status, fromApp)
+	}
+}
+
+// The pause a move ends with is never printed shorter than it was.
+func TestMoveOfflineEndsRoundThePauseUp(t *testing.T) {
+	for _, c := range []struct {
+		seconds float64
+		want    string
+	}{{147, "147"}, {147.0004, "148"}, {147.4, "148"}, {147.6, "148"}} {
+		var out bytes.Buffer
+		w := &offlineRun{m: &mover{out: &out, host: oHost}, id: tMoveID, to: "uk"}
+		w.ended(offlineView{Last: &moveOutcome{ID: tMoveID, Outcome: "done", OfflineS: c.seconds}})
+		if want := "It was offline for " + c.want + " seconds."; !strings.Contains(out.String(), want) {
+			t.Errorf("%v s offline: %q, want %q", c.seconds, out.String(), want)
+		}
+	}
+}
+
 func TestMoveOfflineRunHappyPath(t *testing.T) {
 	c := &fakeOfflineConsole{sim: &offlineSim{}}
 	code, out := runOfflineRun(t, c, runSeams{}, "--to", "uk")
@@ -399,9 +473,15 @@ func TestMoveOfflineRunHappyPath(t *testing.T) {
 	if posts[1] != ` {"id":"`+tMoveID+`","region":"uk"}` {
 		t.Errorf("start POST %q", posts[1])
 	}
-	for _, p := range posts[2:] {
+	for _, p := range posts[2:5] {
 		if !strings.HasSuffix(p, ` {"id":"`+tMoveID+`"}`) {
 			t.Errorf("POST %q does not name the move", p)
+		}
+	}
+	// Each finish also says how long before it the check first answered.
+	for i, ago := range []string{"2000", "6000"} {
+		if want := `/finish {"id":"` + tMoveID + `","served_ago_ms":` + ago + `}`; posts[5+i] != want {
+			t.Errorf("finish POST %q, want %q", posts[5+i], want)
 		}
 	}
 	wantLines(t, out,
@@ -772,6 +852,16 @@ func TestMoveOfflineStatusLeadsWithTheState(t *testing.T) {
 		"  forward     carlos move offline finish --host acme.shop.example.com\n"
 	if out != want {
 		t.Fatalf("open:\n%s\nwant:\n%s", out, want)
+	}
+
+	// Finishing, offline is the time until the app first answered, once the
+	// console knows it, rounded up as the move's last line rounds it.
+	c = &fakeOfflineConsole{gets: []frame{offView("offline-finishing", frame{
+		"requested_at": now.Add(-10 * time.Minute).Unix(), "opened_at": now.Add(-10*time.Minute + 78*time.Second).Unix(), "offline_s": 147.4,
+		"updated_at": now.Add(-5 * time.Second).Unix(), "next": "finish"})}}
+	_, out = runOfflineStatusAt(t, c, now)
+	if !strings.Contains(out, "\n  offline     2 min 28 s, since 06:05:56Z\n") {
+		t.Fatalf("finishing:\n%s", out)
 	}
 
 	// Each state's first line (OR30 to OR38).

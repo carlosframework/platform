@@ -211,7 +211,7 @@ func TestGenerationsMoveLegacyAbortStillCompletes(t *testing.T) {
 func TestGenerationsMoveArmWiresHasHead(t *testing.T) {
 	prev := armedMovesWorker.Load()
 	t.Cleanup(func() { armedMovesWorker.Store(prev) })
-	armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil)
+	armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil, nil)
 	if armedMovesWorker.Load().cfg.HasHead == nil {
 		t.Fatal("armMovesPass left HasHead nil: the generations refusal is off")
 	}
@@ -227,7 +227,7 @@ type genS3 struct {
 
 func (sw *sealWorld) recordHostS3() *genS3 {
 	r := &genS3{}
-	src, dst := sealPrefix+"/"+offHost+"/", activator.MovesPrefix(offHost)
+	src, dst := sealPrefix+"/"+offHost+"/", moves.OfflineReplicaPrefix(offHost, offID)
 	sw.fake.FailOn = func(op, key string) error {
 		if strings.HasPrefix(key, src) || strings.HasPrefix(key, dst) {
 			r.mu.Lock()

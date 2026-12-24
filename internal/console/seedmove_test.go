@@ -16,9 +16,8 @@ import (
 const seedMoveHost = "canary.example.com"
 
 // seedMoveFixture is a console whose ops account runs the shop app with
-// instances on, and a member's CLI token (an operator's when phase1, with
-// the Phase 1 switch on).
-func seedMoveFixture(t *testing.T, code string, phase1 bool) (*consoleFixture, string) {
+// instances on and the Phase 1 switch on, and an operator's CLI token.
+func seedMoveFixture(t *testing.T, code string) (*consoleFixture, string) {
 	t.Helper()
 	fx := newConsoleFixture(t)
 	now := time.Now()
@@ -29,12 +28,10 @@ func seedMoveFixture(t *testing.T, code string, phase1 bool) (*consoleFixture, s
 		t.Fatal(err)
 	}
 	token := cliToken(t, fx, "alice@keymail.dev", code)
-	if phase1 {
-		if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
-			t.Fatal(err)
-		}
-		enableMovesPhase1(fx)
+	if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
+		t.Fatal(err)
 	}
+	enableMovesPhase1(fx)
 	enableInstances(t, fx, "shop", provision.Manifest{Schema: 1, App: "shop", Domain: "example.com",
 		Channel: "stable", Regions: []string{"ie"}})
 	return fx, token
@@ -56,42 +53,37 @@ func putSeededRecord(t *testing.T, st release.Store, host, region, kind, state s
 	}
 }
 
-// Both move doors answer a move of an unplaced --from seed or an
-// uncommitted import with the deck's sentence (spec §5.8), before any
-// write: no journal, and on the Phase 1 door no claim.
-func TestMoveDoorsRefuseAnUnplacedSeed(t *testing.T) {
-	for _, door := range []struct {
-		name   string
-		phase1 bool
-	}{{"legacy", false}, {"phase 1", true}} {
-		for _, c := range []struct{ kind, state, want string }{
-			{seeds.KindReplica, seeds.StateReady, "wake the instance once before moving it"},
-			{seeds.KindImport, seeds.StateSwapped, "commit or abort the import first"},
-		} {
-			fx, token := seedMoveFixture(t, "code-seed-move", door.phase1)
-			putSeededRecord(t, fx.rel, seedMoveHost, "ie", c.kind, c.state)
-			code, _, raw := rawReq(t, http.MethodPost, instancesURL(fx, release.OpsAccount, "shop")+"/"+seedMoveHost+"/move", token, `{"region":"uk"}`)
-			if code != http.StatusConflict || errorText(raw) != c.want {
-				t.Fatalf("%s door, %s %s = %d %s", door.name, c.kind, c.state, code, raw)
-			}
-			got, err := provision.GetRecord(context.Background(), fx.rel, release.OpsAccount, "shop", seedMoveHost)
-			if err != nil || got.Move != nil {
-				t.Fatalf("%s door: a refused move left a journal: %+v, %v", door.name, got, err)
-			}
-			if claim := claimBytes(t, fx, seedMoveHost); claim != "" {
-				t.Fatalf("%s door: a refused move wrote a claim: %s", door.name, claim)
-			}
+// The move door answers a move of an unplaced --from seed or an uncommitted
+// import with the deck's sentence (spec §5.8), before any write: no journal
+// and no claim.
+func TestMoveDoorRefusesAnUnplacedSeed(t *testing.T) {
+	for _, c := range []struct{ kind, state, want string }{
+		{seeds.KindReplica, seeds.StateReady, "wake the instance once before moving it"},
+		{seeds.KindImport, seeds.StateSwapped, "commit or abort the import first"},
+	} {
+		fx, token := seedMoveFixture(t, "code-seed-move")
+		putSeededRecord(t, fx.rel, seedMoveHost, "ie", c.kind, c.state)
+		code, _, raw := rawReq(t, http.MethodPost, instancesURL(fx, release.OpsAccount, "shop")+"/"+seedMoveHost+"/move", token, `{"region":"uk"}`)
+		if code != http.StatusConflict || errorText(raw) != c.want {
+			t.Fatalf("%s %s = %d %s", c.kind, c.state, code, raw)
+		}
+		got, err := provision.GetRecord(context.Background(), fx.rel, release.OpsAccount, "shop", seedMoveHost)
+		if err != nil || got.Move != nil {
+			t.Fatalf("a refused move left a journal: %+v, %v", got, err)
+		}
+		if claim := claimBytes(t, fx, seedMoveHost); claim != "" {
+			t.Fatalf("a refused move wrote a claim: %s", claim)
 		}
 	}
 }
 
-// A placed seed is not the helper's to refuse: the legacy door goes on to
-// its own checks (here, no armed regions).
+// A placed seed is not the helper's to refuse: the door goes on to its own
+// checks (here, the app's regions).
 func TestMoveDoorLetsAPlacedSeedThrough(t *testing.T) {
-	fx, token := seedMoveFixture(t, "code-seed-move-placed", false)
+	fx, token := seedMoveFixture(t, "code-seed-move-placed")
 	putSeededRecord(t, fx.rel, seedMoveHost, "ie", seeds.KindReplica, seeds.StatePlaced)
 	code, _, raw := rawReq(t, http.MethodPost, instancesURL(fx, release.OpsAccount, "shop")+"/"+seedMoveHost+"/move", token, `{"region":"uk"}`)
-	if code != http.StatusBadRequest || errorText(raw) != "this deployment publishes no armed regions — nothing to move to" {
+	if code != http.StatusBadRequest || errorText(raw) != "region uk is not one of this app's regions: ie" {
 		t.Fatalf("placed seed = %d %s", code, raw)
 	}
 }

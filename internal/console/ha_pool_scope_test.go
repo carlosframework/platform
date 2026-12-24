@@ -267,7 +267,7 @@ func TestHAPoolScopedBirth(t *testing.T) {
 				}
 			}
 			_, pages := w.data.counts()
-			want := []string{"custom/" + host + "/||1", "moves/" + host + "/||1"}
+			want := []string{"custom/" + host + "/||1", "moves/" + host + "/||1", fmt.Sprintf("moves/@offline/%s/||%d", host, offlineStagingPage)}
 			if !reflect.DeepEqual(pages, want) {
 				t.Fatalf("LISTs=%v want=%v", pages, want)
 			}
@@ -280,7 +280,7 @@ func TestHAPoolScopedBirth(t *testing.T) {
 
 func TestHAPoolProofRefusals(t *testing.T) {
 	for _, sidecar := range []bool{false, true} {
-		for _, mode := range []string{"instance-leftover", "moves-leftover", "missing-activator", "missing-store", "unbounded-store", "list-error", "home-bucket-b"} {
+		for _, mode := range []string{"instance-leftover", "moves-leftover", "offline-leftover", "missing-activator", "missing-store", "unbounded-store", "list-error", "home-bucket-b"} {
 			t.Run(fmt.Sprintf("%t/%s", sidecar, mode), func(t *testing.T) {
 				region := "us"
 				if mode == "home-bucket-b" {
@@ -308,6 +308,10 @@ func TestHAPoolProofRefusals(t *testing.T) {
 					status = 409
 				case "moves-leftover":
 					haPut(t, w.data.Store, "moves/"+host+"/anything", []byte("old"))
+					status = 409
+					class = "replica"
+				case "offline-leftover":
+					haPut(t, w.data.Store, "moves/@offline/"+host+"/mv_x/replica/0000/x.ltx", []byte("old"))
 					status = 409
 					class = "replica"
 				case "list-error":
@@ -396,7 +400,7 @@ func TestHAPoolDuplicateBeforeInvalidConfig(t *testing.T) {
 				if !reflect.DeepEqual(before, bucketState(t, w.evidence)) {
 					t.Fatal("duplicate changed control")
 				}
-				if _, pages := w.data.counts(); len(pages) != 2 {
+				if _, pages := w.data.counts(); len(pages) != 3 {
 					t.Fatalf("duplicate listed: %v", pages)
 				}
 			})

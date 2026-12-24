@@ -99,6 +99,17 @@ const offlineSealFresh = 2 * time.Minute
 // offlinePageLostStop is the page rule of a lost stop: one page per move.
 const offlinePageLostStop = "offline-lost-stop"
 
+// offlinePageFilesKept is the page rule of an abort that found the sealed
+// files gone: one page per move.
+const offlinePageFilesKept = "offline-files-kept"
+
+// offlinePageRule reports whether rule is an offline move's page. Every such
+// rule starts with "offline-", and no Phase 1 rule does.
+func offlinePageRule(rule string) bool { return strings.HasPrefix(rule, "offline-") }
+
+// anyPageRule is every page rule.
+func anyPageRule(string) bool { return true }
+
 // offlineSealFaults is the sealer's test seam: a worker's entry is called
 // after each step with the step's name, and an error returned is a crash
 // there. Keyed by the worker, so tests that run side by side never share
@@ -371,8 +382,20 @@ func (w *movesWorker) offlineTakeSeal(ctx context.Context, s release.Store, rec 
 	if err := cfg.refuseGenerationsMove(ctx, bucket, loc, region); err != nil {
 		return seal, err
 	}
+	// Asked again, since a copy may have been left after the last stage
+	// round: from the tombstone on, the instance can only go on or back.
+	if held, err := holdsStagedCopy(ctx, mirror, tgt.DataBucket, host); err != nil {
+		return seal, err
+	} else if held {
+		return seal, &sealRefusal{item: "db", Reason: targetHoldsCopy(host)}
+	}
+	if held, err := holdsStagedCopy(ctx, mirror, bucket, host); err != nil {
+		return seal, err
+	} else if held {
+		return seal, &sealRefusal{item: "db", Reason: sourceHoldsCopy(host)}
+	}
 	srcPrefix := loc + "/"
-	dstPrefix := activator.MovesPrefix(host)
+	dstPrefix := moves.OfflineReplicaPrefix(host, m.ID)
 	dbPath := rt.DBPath
 	if dbPath == "" {
 		dbPath = cfg.flatDBPath(host, rt)
@@ -396,6 +419,12 @@ func (w *movesWorker) offlineTakeSeal(ctx context.Context, s release.Store, rec 
 	objs, err := mirror.List(ctx, bucket, srcPrefix)
 	if err != nil {
 		return seal, fmt.Errorf("list the replica: %w", err)
+	}
+	switch err := w.offlineRestorable(ctx, rec, bucket, srcPrefix, objs); {
+	case errors.Is(err, lease.ErrNoRestorableBackup):
+		return seal, &sealRefusal{item: "db", Reason: backupDoesNotRestore(host)}
+	case err != nil:
+		return seal, err
 	}
 	before, err := w.offlineLock(ctx, host)
 	if err != nil {
@@ -608,7 +637,7 @@ func (w *movesWorker) offlineTakeSeal(ctx context.Context, s release.Store, rec 
 	seal = moves.OfflineReport{
 		V: moves.OfflineReportVersion, Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleSealer, Phase: moves.OfflinePhaseSealed,
 		At: now, Items: items, TombstoneOwner: owner,
-		FinalTXID: final, Staged: staged,
+		FinalTXID: final, Staged: staged, TargetBucket: tgt.DataBucket, TargetRegion: tgt.DataBucketRegion,
 		FilesPlain: a.plain, FilesSealed: a.sealed, FilesBytes: a.bytes, FilesEntries: a.entries,
 		EnvSHA256: envSHA, KeySHA256: keySHA, EnvDigest: envReport.Digest,
 		Release: version, TimersDigest: timersDigest, Replication: rt.Replication, NextDue: rt.NextDue,
@@ -738,6 +767,8 @@ func (w *movesWorker) offlineArchive(ctx context.Context, rec provision.Record, 
 	if dir == "" {
 		return out, fmt.Errorf("no scratch directory for %s under %q", rec.Host, cfg.DataDir)
 	}
+	// It stays when the archive is done: an abort knows by it that this is
+	// still the disk the files were sealed from (pageFilesGone).
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return out, err
 	}
@@ -1158,10 +1189,13 @@ func offlineLostStopPage(host, id, state, cause string) (subject, body string) {
 // offlineFinishLift is the sealer's step in offline-finishing. Until every
 // box the seal named reports gone (it parked at open and reconcile has
 // removed its row since), the stop is kept as before. Then the tombstone
-// is lifted (only this move's, with the ETag read), the copy receipts are
-// cleared and the report says lifted. A lease that is already free (lifted
-// by an earlier pass) is left as it is; one someone else holds live is a
-// lost stop.
+// is lifted (only this move's, with the ETag read), everything the move put
+// in the target's bucket is deleted (the staged replica and the archive), the
+// copy receipts are cleared and the report says lifted. The deletes wait
+// until here because a target box rebuilt before finish lands from those
+// objects again. One that fails leaves the report unwritten, and the next
+// pass tries again. A lease that is already free (lifted by an earlier pass)
+// is left as it is; one someone else holds live is a lost stop.
 func (w *movesWorker) offlineFinishLift(ctx context.Context, s release.Store, rec provision.Record) error {
 	cfg := w.cfg
 	m, host := rec.Move, rec.Host
@@ -1204,6 +1238,9 @@ func (w *movesWorker) offlineFinishLift(ctx context.Context, s release.Store, re
 	if err := w.sealFault("lift"); err != nil {
 		return err
 	}
+	if err := w.deleteOfflineObjects(ctx, s, rec); err != nil {
+		return err
+	}
 	own, err := w.offlineMirror(ctx, cfg.OwnBucketRegion)
 	if err != nil {
 		return err
@@ -1211,6 +1248,60 @@ func (w *movesWorker) offlineFinishLift(ctx context.Context, s release.Store, re
 	clearOfflineReceipts(ctx, own, cfg.OwnBucket, host)
 	r := moves.OfflineReport{Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleSealer, Phase: moves.OfflinePhaseLifted, At: cfg.now().UTC()}
 	return writeOfflineReport(ctx, s, r)
+}
+
+// offlineObjectsAt is the bucket and region the move's objects are in, for a
+// delete. A staged move's are where its stage put them: the seal is only ever
+// taken into the same bucket (offlineTakeSeal). Otherwise the seal says where
+// it put them, and a move with no seal that says so (one aborted before it, or
+// sealed by an older release) has them where the target publishes its data
+// now. A target may publish another bucket at any time, so its answer comes
+// last.
+//
+// A staged move never put anything in this box's own bucket (the stage
+// refuses that), so its answer is never that bucket: nothing is deleted, as
+// for the stager (offlineUnstage).
+func (w *movesWorker) offlineObjectsAt(ctx context.Context, s release.Store, rec provision.Record) (bucket, region string, err error) {
+	m := rec.Move
+	if m.StageBucket != "" {
+		if m.StageBucket == w.cfg.OwnBucket {
+			return "", "", fmt.Errorf("offline move %s: the move's objects are recorded in %s, this box's own bucket; nothing is deleted", m.ID, m.StageBucket)
+		}
+		return m.StageBucket, m.StageRegion, nil
+	}
+	raw, err := w.offlineSealRecord(ctx, s, rec)
+	if err != nil {
+		return "", "", err
+	}
+	// A seal that does not decode names no bucket: an abort must still go on.
+	if seal, _ := decodeSeal(raw, rec.Host, m.ID); seal != nil && seal.TargetBucket != "" {
+		return seal.TargetBucket, seal.TargetRegion, nil
+	}
+	tgt, err := w.offlineTarget(ctx, s, m)
+	return tgt.DataBucket, tgt.DataBucketRegion, err
+}
+
+// deleteOfflineObjects deletes everything the move put under its own prefix
+// in the target's bucket (offlineObjectsAt). With nothing left it costs one
+// listing.
+func (w *movesWorker) deleteOfflineObjects(ctx context.Context, s release.Store, rec provision.Record) error {
+	m, host := rec.Move, rec.Host
+	prefix := moves.OfflineArchivePrefix(host, m.ID)
+	if prefix == "" {
+		return fmt.Errorf("offline move %s: no archive prefix for %s", m.ID, host)
+	}
+	bucket, region, err := w.offlineObjectsAt(ctx, s, rec)
+	if err != nil {
+		return err
+	}
+	mirror, err := w.offlineMirror(ctx, region)
+	if err != nil {
+		return err
+	}
+	if err := lease.DeletePrefix(ctx, mirror, bucket, prefix); err != nil {
+		return fmt.Errorf("offline move %s: delete %s/%s: %w", m.ID, bucket, prefix, err)
+	}
+	return nil
 }
 
 // clearOfflineReceipts is clearMoveReceipts as an ensure: receipts that are
@@ -1225,12 +1316,74 @@ func clearOfflineReceipts(ctx context.Context, m lease.MirrorStore, bucket, host
 	clearMoveReceipts(ctx, m, rc, host)
 }
 
+// offlineAskWait bounds pageFilesGone's question. A variable so a test need not
+// wait for it.
+var offlineAskWait = 10 * time.Second
+
+// pageFilesGone pages an operator, once, when this box, the sealer, took an
+// aborted move's instance back on another disk than the one its files were
+// sealed from. Nothing puts them back by itself. The sealed disk has the
+// directory the seal was made in (offlineArchive), and only its absence counts.
+// What else is on a disk says nothing: the app may be running again.
+//
+// It runs once the instance can be woken, so that nothing it waits for keeps
+// the instance down, and it changes nothing: an abort that cannot ask is
+// logged and goes on unpaged.
+//
+// The page's outbox entry is all that remembers it, so a box built again after
+// it paged pages once more, and a page not yet delivered when its disk is lost
+// is lost with it.
+func (w *movesWorker) pageFilesGone(ctx context.Context, s release.Store, rec provision.Record) {
+	m, host := rec.Move, rec.Host
+	gone, err := w.sealedFilesGone(ctx, s, rec)
+	if err != nil {
+		w.notice(host+"#offline-files-gone", "moves: %s: offline move %s: does this box still have the files the move sealed: %v; the abort goes on", host, m.ID, err)
+	}
+	if !gone {
+		return
+	}
+	subject, body := offlineFilesKeptPage(host, m.ID, w.cfg.Box, moves.OfflineArchivePrefix(host, m.ID))
+	w.firePage(ctx, host, m.ID, offlinePageFilesKept, alerting.LevelIncident, subject, body)
+}
+
+// sealedFilesGone is pageFilesGone's question. With no valid seal nothing was
+// sealed, or nobody can say what, so nothing is gone.
+func (w *movesWorker) sealedFilesGone(ctx context.Context, s release.Store, rec provision.Record) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, offlineAskWait)
+	defer cancel()
+	raw, err := w.offlineSealRecord(ctx, s, rec)
+	if err != nil {
+		return false, err
+	}
+	if seal, err := decodeSeal(raw, rec.Host, rec.Move.ID); err != nil || seal == nil {
+		return false, err
+	}
+	_, err = os.Lstat(moves.OfflineParkDir(w.cfg.DataDir, rec.Host, rec.Move.ID, moves.OfflineRoleSealer))
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, err
+}
+
+// offlineFilesKeptPage is the page of an abort that found the sealed files
+// gone.
+func offlineFilesKeptPage(host, id, box, prefix string) (subject, body string) {
+	subject = fmt.Sprintf("%s went back without its files", host)
+	body = fmt.Sprintf("The offline move %s of %s was aborted, and %s does not have the files the move sealed. They are kept in the target region's bucket at %s. Put them back before the app is used.", id, host, box, prefix)
+	return subject, body
+}
+
 // offlineSealRevert is the sealer's step in offline-reverting: lift the
 // tombstone if it is this move's (a lease anyone else holds, or none, is
-// left alone), delete the two prefixes this move wrote in the target's
-// bucket (the staged replica and the archive), clear the copy receipts,
-// lift this move's fence (the source step lifts it too) and report
-// reverted. Every part is an ensure.
+// left alone), delete the staged replica in the target's bucket (never
+// moves/<host>/, which is another move's), clear the copy receipts, lift this
+// move's fence (the source step lifts it too), page if the sealed files are
+// gone from this box (pageFilesGone) and report reverted. Every part is an
+// ensure.
+//
+// The sealed archive, and what lies beside it, stays: it may be the only copy
+// of the instance's files, and no answer about this box is worth deleting it
+// on.
 func (w *movesWorker) offlineSealRevert(ctx context.Context, s release.Store, rec provision.Record) error {
 	cfg := w.cfg
 	m, host := rec.Move, rec.Host
@@ -1253,24 +1406,24 @@ func (w *movesWorker) offlineSealRevert(ctx context.Context, s release.Store, re
 	if err := w.sealFault("revert-lift"); err != nil {
 		return err
 	}
-	tgt, err := w.offlineTarget(ctx, s, m)
+	target, targetRegion, err := w.offlineObjectsAt(ctx, s, rec)
 	if err != nil {
 		return err
 	}
-	mirror, err := w.offlineMirror(ctx, tgt.DataBucketRegion)
+	mirror, err := w.offlineMirror(ctx, targetRegion)
 	if err != nil {
 		return err
 	}
-	for _, prefix := range []string{activator.MovesPrefix(host), moves.OfflineArchivePrefix(host, m.ID)} {
-		if prefix == "" || prefix == "moves/" {
-			return fmt.Errorf("offline move %s: no staging prefix for %s", m.ID, host)
-		}
-		if err := lease.DeletePrefix(ctx, mirror, tgt.DataBucket, prefix); err != nil {
-			return fmt.Errorf("offline move %s: delete %s/%s: %w", m.ID, tgt.DataBucket, prefix, err)
-		}
+	prefix := moves.OfflineReplicaPrefix(host, m.ID)
+	if prefix == "" {
+		return fmt.Errorf("offline move %s: no staging prefix for %s", m.ID, host)
+	}
+	if err := lease.DeletePrefix(ctx, mirror, target, prefix); err != nil {
+		return fmt.Errorf("offline move %s: delete %s/%s: %w", m.ID, target, prefix, err)
 	}
 	clearOfflineReceipts(ctx, mirror, bucket, host)
 	w.offlineLiftFence(host, m)
+	w.pageFilesGone(ctx, s, rec)
 	r := moves.OfflineReport{Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleSealer, Phase: moves.OfflinePhaseReverted, At: cfg.now().UTC()}
 	return writeOfflineReport(ctx, s, r)
 }

@@ -178,9 +178,14 @@ func (m *mover) offlineRun(ctx context.Context, a moveArgs, d moveDeps) int {
 		Also:   func() any { return &offlineView{} },
 		Viewed: func(_ offlinerun.View, also any) { watch.read(*also.(*offlineView)) },
 	}
+	fromApp := false
 	r := &offlinerun.Runner{
-		Doors:      doors,
-		Probe:      func(ctx context.Context) int { return probe(ctx, watch.url) },
+		Doors: doors,
+		Probe: func(ctx context.Context) (status int) {
+			status, fromApp = probe(ctx, watch.url)
+			return status
+		},
+		FromApp:    func() bool { return fromApp },
 		Policy:     policy,
 		Clock:      watch.clock,
 		After:      after,
@@ -190,6 +195,7 @@ func (m *mover) offlineRun(ctx context.Context, a moveArgs, d moveDeps) int {
 		Watch:      watch,
 		Interrupts: ints,
 	}
+	doors.ServedAgo = r.ServedAgo
 	stop := interrupts(ints.Add)
 	defer stop()
 	done, _, err := r.Run(ctx, offlinerun.NewMemory(a.resume))
@@ -224,20 +230,31 @@ func ctrlC(add func()) func() {
 }
 
 // probeOnce GETs url once and answers its status, 0 when nothing answered.
-func probeOnce(ctx context.Context, url string) int {
+// fromApp is false for an answer the moved app did not give: one a redirect
+// fetched from another host, or one an edge had stored. An edge marks a page
+// or an asset from its store with Carlos-Cache: hit and with Age. An edge that
+// forwards that answer takes Carlos-Cache off (scrubBackhaulResponse), so Age
+// alone counts too. An app that sends its own Age is not told apart from that.
+// An edge's shared response cache marks nothing, so its hits still pass as the
+// app's.
+func probeOnce(ctx context.Context, url string) (status int, fromApp bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer res.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
-	return res.StatusCode
+	// res.Request is the request that got this answer, the last of any
+	// redirects.
+	sameHost := strings.EqualFold(res.Request.URL.Hostname(), req.URL.Hostname())
+	stored := res.Header.Get("Carlos-Cache") == "hit" || len(res.Header.Values("Age")) > 0
+	return res.StatusCode, sameHost && !stored
 }
 
 // runWire is the run's offlinerun.Transport: the mover's door, one
@@ -253,7 +270,7 @@ type runWire struct {
 }
 
 func (w *runWire) Do(ctx context.Context, method, tail string, body any) offlinerun.Exchange {
-	r := w.m.roundTrip(ctx, method, w.m.path+tail, body)
+	r := w.m.roundTrip(ctx, method, w.m.door(tail), body)
 	if method == http.MethodGet {
 		w.get = r
 	} else {

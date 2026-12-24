@@ -25,14 +25,14 @@ import (
 //
 // A stage round is the seal's round with nothing else: the same source
 // (instances/<host>/ in this box's bucket), the same destination
-// (moves/<host>/ in the target's data bucket), the same receipts
+// (moves.OfflineReplicaPrefix in the target's data bucket), the same receipts
 // (move-receipts/<host>.json in this box's bucket) and the same mirror pair.
-// The staging prefix and the receipts are keyed by host, not by move, so
-// the seal finds what the stage copied with no hand-over: lease.MirrorPrefix
-// skips an object only when its ETag equals the source's or a receipt for
-// this exact pair still matches both sides, deletes every staged key the
-// source no longer has (litestream's retention between stage and seal),
-// and copies everything else. Nothing a stage round left behind is trusted
+// The staging prefix follows from the move's id and the receipts are keyed by
+// host, so the seal finds what the stage copied with no hand-over:
+// lease.MirrorPrefix skips an object only when its ETag equals the source's
+// or a receipt for this exact pair still matches both sides, deletes every
+// staged key the source no longer has (litestream's retention between stage
+// and seal), and copies everything else. Nothing a stage round left behind is trusted
 // beyond that, so a stale prefix is corrected, never sealed as it is.
 //
 // The round holds nothing, fences nothing and takes no lease: it reads the
@@ -50,11 +50,11 @@ import (
 // worker's pass lock, so this box's stopped report, which the seal door
 // waits for, is written only after the last round it ran has ended.
 
-// capOfflineStage1 is the edges-file capability a box publishes beside
-// offline-move-1 when it can stage: run the pre-copy as the stager, and
+// capOfflineStage2 is the edges-file capability a box publishes beside
+// offline-move-2 when it can stage: run the pre-copy as the stager, and
 // clean it up on abort. The console's stage door refuses a region holding a
-// box that does not publish it.
-const capOfflineStage1 = "offline-stage-1"
+// box that does not publish it. Its number goes up with capOfflineMove2's.
+const capOfflineStage2 = "offline-stage-2"
 
 // offlineStageStep is the stager's step in offline-staging: one round, then
 // the stager report. The stager is the box the stage door pinned on the
@@ -93,6 +93,10 @@ func (w *movesWorker) offlineStageStep(ctx context.Context, s release.Store, rec
 	}
 	r := moves.OfflineReport{Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleStager, Phase: moves.OfflinePhaseStaged, StageRequest: request}
 	p, err := w.offlineStageRound(ctx, s, rec)
+	var wait *stageWait
+	if errors.As(err, &wait) {
+		return fmt.Errorf("offline move %s: staging %s: %w", m.ID, host, err)
+	}
 	r.At = cfg.now().UTC()
 	if err != nil {
 		// The progress stays what the last good round found; the error is a
@@ -146,11 +150,10 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 	if err != nil {
 		return stageProgress{}, err
 	}
-	// The activator promotes a host's moves/<host>/ in its OWN bucket over
-	// its replica on every restore (promoteStagedReplica: staging wins). A
-	// staging bucket that is this box's own would have the serving
-	// instance restore from a copy behind its replica, so the round refuses
-	// (the stage door refuses it first).
+	// A staging bucket that is this box's own means the target shares it, and
+	// open would then copy the staged replica over the very location the
+	// source serves from. So the round refuses (the stage door refuses it
+	// first).
 	if m.StageBucket == bucket {
 		return stageProgress{}, fmt.Errorf("the staging bucket is this box's own bucket %s; a staged copy there would replace the serving replica on its next wake", bucket)
 	}
@@ -163,7 +166,27 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 	if err != nil {
 		return stageProgress{}, err
 	}
-	gated := &stageDeleteGate{MirrorStore: mirror, check: func(ctx context.Context) error {
+	if held, err := holdsStagedCopy(ctx, mirror, m.StageBucket, host); err != nil {
+		return stageProgress{}, err
+	} else if held {
+		return stageProgress{}, stageRefusal(targetHoldsCopy(host))
+	}
+	if held, err := holdsStagedCopy(ctx, mirror, bucket, host); err != nil {
+		return stageProgress{}, err
+	} else if held {
+		return stageProgress{}, stageRefusal(sourceHoldsCopy(host))
+	}
+	srcPrefix := loc + "/"
+	judge := func(ctx context.Context, objs map[string]lease.MirrorObject) error {
+		switch err := w.offlineRestorable(ctx, rec, bucket, srcPrefix, objs); {
+		case errors.Is(err, lease.ErrNoRestorableBackup):
+			return stageRefusal(backupDoesNotRestore(host))
+		case err != nil:
+			return &stageWait{err}
+		}
+		return nil
+	}
+	gated := &stageGate{MirrorStore: mirror, srcBucket: bucket, srcPrefix: srcPrefix, judge: judge, check: func(ctx context.Context) error {
 		cur, err := judgedRecord(ctx, s, w.cfg.Judge, rec.Account, rec.App, rec.Host)
 		if err != nil {
 			return fmt.Errorf("read the record before the delete phase: %w", err)
@@ -173,16 +196,24 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 		}
 		return nil
 	}}
-	srcPrefix := loc + "/"
-	dstPrefix := activator.MovesPrefix(host)
+	dstPrefix := moves.OfflineReplicaPrefix(host, m.ID)
 	receipts := lease.Receipts{Bucket: bucket, Key: activator.MoveReceiptsKey(host)}
 	round, err := lease.MirrorPrefix(ctx, gated, bucket, srcPrefix, m.StageBucket, dstPrefix, receipts)
+	var refused stageRefusal
+	if errors.As(err, &refused) {
+		return stageProgress{}, refused // without the round's own words around it
+	}
 	if err != nil {
 		return stageProgress{}, err
 	}
 	source, err := mirror.List(ctx, bucket, srcPrefix)
 	if err != nil {
 		return stageProgress{}, fmt.Errorf("list the replica: %w", err)
+	}
+	// Judged again: the instance served on while the round copied, and a
+	// start goes by this round's report.
+	if err := judge(ctx, source); err != nil {
+		return stageProgress{}, err
 	}
 	staged, err := mirror.List(ctx, m.StageBucket, dstPrefix)
 	if err != nil {
@@ -204,19 +235,102 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 	return p, nil
 }
 
-// stageDeleteGate is a stage round's mirror with one check before the
-// delete phase: lease.MirrorPrefix deletes only after every copy has
-// landed, so the first Delete is that phase's start, and check runs there
-// once for all of the round's deletes. Its error fails every delete, so
-// the round deletes nothing.
-type stageDeleteGate struct {
+// stageRefusal is a stage round refused for a reason the seal would meet
+// too, with the instance offline by then: the whole sentence, which the
+// stager's report carries as it is.
+type stageRefusal string
+
+func (r stageRefusal) Error() string { return string(r) }
+
+// stageWait is a stage round that could not be judged this pass. Nothing is
+// reported, so the request is still unanswered and the next pass runs it.
+type stageWait struct{ error }
+
+func (e *stageWait) Unwrap() error { return e.error }
+
+// holdsStagedCopy reports whether bucket holds a copy another move left at
+// moves/<host>/. A wake that finds no local database reads that prefix and
+// puts what it holds over the instance's own replica, so a move must not send
+// an instance to a bucket that has one. No offline move writes there and no
+// box clears it: an operator has to look.
+func holdsStagedCopy(ctx context.Context, mirror lease.MirrorStore, bucket, host string) (bool, error) {
+	prefix := activator.MovesPrefix(host)
+	objs, err := mirror.List(ctx, bucket, prefix)
+	if err != nil {
+		return false, fmt.Errorf("list %s/%s: %w", bucket, prefix, err)
+	}
+	return len(objs) > 0, nil
+}
+
+// targetHoldsCopy refuses a move for a copy in the target's bucket.
+func targetHoldsCopy(host string) string {
+	return fmt.Sprintf("the region it moves to already holds a staged copy of %s from another move. an operator has to look at it first", host)
+}
+
+// sourceHoldsCopy refuses a move for a copy in this box's own bucket.
+func sourceHoldsCopy(host string) string {
+	return fmt.Sprintf("%s has a staged copy in its own region from an earlier move. an operator has to look at it first", host)
+}
+
+// backupDoesNotRestore refuses a move whose own replica no restore can use.
+func backupDoesNotRestore(host string) string {
+	return fmt.Sprintf("the backup of %s cannot be restored as it is, so it cannot be moved. see the offline move runbook", host)
+}
+
+// offlineRestorable judges objs, a listing of the instance's own replica that
+// the caller is about to move, as the landing judges the staged one
+// (lease.ListedCopy.Restorable). lease.ErrNoRestorableBackup is a refusal, its
+// cause logged here: found at the landing it would send back an instance that
+// is already offline. Any other error is no answer.
+func (w *movesWorker) offlineRestorable(ctx context.Context, rec provision.Record, bucket, prefix string, objs map[string]lease.MirrorObject) error {
+	if err := w.sealFault("restorable"); err != nil {
+		return err
+	}
+	err := lease.ClassifyListing(prefix, objs).Restorable(ctx)
+	if errors.Is(err, lease.ErrNoRestorableBackup) {
+		w.notice(rec.Host+"#offline-unrestorable-"+backupCause(err), "moves: %s: offline move %s: the replica at %s/%s does not restore: %v", rec.Host, rec.Move.ID, bucket, prefix, err)
+	}
+	return err
+}
+
+// backupCause is which of lease's refusals of a backup err is, or "" for one
+// it has no name for. It keys a notice, so that one cause does not silence
+// another: fixed text, where err's own names files and positions.
+func backupCause(err error) string {
+	for _, c := range []error{lease.ErrNoChainStart, lease.ErrShortBackupFile, lease.ErrMixedBackupFormats, lease.ErrChainGap, lease.ErrTrialRestoreFailed, lease.ErrRestoredCopyDamaged} {
+		if errors.Is(err, c) {
+			return c.Error()
+		}
+	}
+	return ""
+}
+
+// stageGate is a stage round's mirror with two checks, neither of which
+// makes a request of its own. judge is asked about the source's listing,
+// which lease.MirrorPrefix makes before it copies anything: its error ends
+// the round there. check is asked before the delete phase: MirrorPrefix
+// deletes only after every copy has landed, so the first Delete is that
+// phase's start, and check runs there once for all of the round's deletes.
+// Its error fails every delete, so the round deletes nothing.
+type stageGate struct {
 	lease.MirrorStore
+	srcBucket, srcPrefix string
+	judge                func(ctx context.Context, objs map[string]lease.MirrorObject) error
+
 	check func(ctx context.Context) error
 	once  sync.Once
 	err   error
 }
 
-func (g *stageDeleteGate) Delete(ctx context.Context, bucket, key string) error {
+func (g *stageGate) List(ctx context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
+	objs, err := g.MirrorStore.List(ctx, bucket, prefix)
+	if err != nil || bucket != g.srcBucket || prefix != g.srcPrefix {
+		return objs, err
+	}
+	return objs, g.judge(ctx, objs)
+}
+
+func (g *stageGate) Delete(ctx context.Context, bucket, key string) error {
 	g.once.Do(func() { g.err = g.check(ctx) })
 	if g.err != nil {
 		return g.err
@@ -274,15 +388,18 @@ func (w *movesWorker) ownStagerReport(ctx context.Context, s release.Store, rec 
 // offlineUnstage is the stager's part of an abort of a staged move. A move
 // that carries staged_at may have staged copies whatever its reports say: a
 // round can land copies and die before its report (Astra round 1, finding
-// 1). So the pinned stager, and only it, deletes the target's staging
-// prefix and the copy receipts and says so in its stager report (phase
-// reverted), once, before its source step reports reverted. Its own last
+// 1). So the pinned stager deletes the move's staged replica in the target's
+// bucket and the copy receipts, and says so in its stager report (phase
+// reverted), once, before its source step reports reverted. The sealer deletes
+// the same replica in its own step (offlineSealRevert), and neither deletes
+// anything else of the move's: the sealed archive outlives an abort. Nor does
+// either delete moves/<host>/: no offline move writes there, so what is there
+// is another move's, and an operator has to look at it. The stager's last
 // round has ended by then: rounds run only in staging, and both run under
 // this box's pass lock. The console's finish of a staged move waits for
 // that report (finding 2). A move that was never staged does nothing here,
-// so an abort from stopping is what it was. The prefix deleted is this
-// host's in the target's bucket, never this box's own bucket, where a
-// moves/<host>/ prefix is not this move's (the stage round refuses to write
+// so an abort from stopping is what it was. The prefix deleted is in the
+// target's bucket, never this box's own (the stage round refuses to write
 // there for the same reason).
 func (w *movesWorker) offlineUnstage(ctx context.Context, s release.Store, rec provision.Record) error {
 	cfg := w.cfg
@@ -312,14 +429,14 @@ func (w *movesWorker) offlineUnstage(ctx context.Context, s release.Store, rec p
 	if err != nil {
 		return err
 	}
-	prefix := activator.MovesPrefix(host)
-	if prefix == "moves/" || !strings.HasPrefix(prefix, "moves/") {
+	prefix := moves.OfflineReplicaPrefix(host, m.ID)
+	if prefix == "" {
 		return fmt.Errorf("offline move %s: no staging prefix for %s", m.ID, host)
 	}
 	if err := lease.DeletePrefix(ctx, mirror, m.StageBucket, prefix); err != nil {
 		return fmt.Errorf("offline move %s: delete %s/%s: %w", m.ID, m.StageBucket, prefix, err)
 	}
-	log.Printf("moves: %s: offline move %s: the staged copy in %s/%s is deleted", host, m.ID, m.StageBucket, prefix)
+	log.Printf("moves: %s: offline move %s: the staged copy in %s is deleted", host, m.ID, m.StageBucket)
 	clearOfflineReceipts(ctx, mirror, cfg.OwnBucket, host)
 	r := moves.OfflineReport{Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleStager, Phase: moves.OfflinePhaseReverted, At: cfg.now().UTC()}
 	return writeOfflineReport(ctx, s, r)

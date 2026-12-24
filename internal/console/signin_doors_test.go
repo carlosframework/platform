@@ -18,19 +18,18 @@ import (
 // door.protected and nothing is written; with the gate off and finished,
 // the refusal is gone. Task 9 fix round 1.
 
-// TestSigninMoveDoorsRefuseWhileProtected: the move request (the legacy
-// door, and the moves-phase-1 door) and the offline stage and start, on an
+// TestSigninMoveDoorsRefuseWhileProtected: the move request (with moves
+// Phase 1 on) and the offline stage and start (with it off), on an
 // exec-backed instance an operator may move.
 func TestSigninMoveDoorsRefuseWhileProtected(t *testing.T) {
 	for _, phase1 := range []bool{false, true} {
-		t.Run(map[bool]string{false: "legacy", true: "phase1"}[phase1], func(t *testing.T) {
+		t.Run(map[bool]string{false: "offline", true: "phase1"}[phase1], func(t *testing.T) {
 			fx, app, host, token := signinMoverFx(t, phase1)
 			ctx := context.Background()
 			base := fx.ts.URL + "/api/cli/apps/" + fx.acct + "/" + app + "/instances/" + host
-			doors := map[string]string{"move request": "/move"}
-			if !phase1 {
-				doors["offline start"] = "/move/offline"
-				doors["offline stage"] = "/move/offline/stage"
+			doors := map[string]string{"offline start": "/move/offline", "offline stage": "/move/offline/stage"}
+			if phase1 {
+				doors = map[string]string{"move request": "/move"}
 			}
 			for _, gate := range []string{"on", "off"} {
 				done := 1
@@ -97,6 +96,8 @@ func TestSigninMoveBodyHoldsNothing(t *testing.T) {
 	signinBodyReadHook = func() { reading <- struct{}{} }
 	t.Cleanup(func() { signinBodyReadHook = nil })
 	for _, path := range []string{"/move", "/move/offline", "/move/offline/stage"} {
+		// Each door starts moves on one side of the Phase 1 switch only.
+		fx.srv.cfg.MovesEnabled = path == "/move"
 		pr, pw := io.Pipe()
 		req, err := http.NewRequest(http.MethodPost, base+path, pr)
 		if err != nil {

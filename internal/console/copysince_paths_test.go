@@ -536,6 +536,7 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/console.Server).handleAPIInstanceUpdate":        1,
 		"(*internal/console.Server).migratePreLifetimeRecords":      2,
 		"(*internal/console.Server).offlineBegin":                   1,
+		"(*internal/console.Server).offlineStartAtRest":             1, // none: runs the start on a copy for its refusal; never written
 		"(*internal/console.Server).placementsBindings":             3,
 		"(*internal/console.Server).reconcileReplicaApp":            2,
 		"(*internal/console.Server).maintenanceBackPlan":            2, // none: maintenance (#1900) looks its moves up by key (byKey); never written

@@ -2336,14 +2336,14 @@ var claimFixtures = map[string]claimFixture{
 		msg:    claimRunUnsupportedMsg,
 	}},
 	// Instance moves are intentionally unsupported (claimUnsupported): the
-	// request is valid (a staging region exists), the cut follows a
-	// promote-ready move.
+	// request door starts nothing with Phase 1 off, claims or not (#1094),
+	// and the cut follows a promote-ready move.
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo"),
 		setup:  func(t *testing.T, cx *claimCase) { cx.movableInstance(t) },
 		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move", `{"region":"uk"}`),
 		status: http.StatusConflict,
-		msg:    claimMoveUnsupportedMsg,
+		msg:    movesNotEnabled,
 	}},
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo"),

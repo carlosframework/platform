@@ -53,7 +53,7 @@ const (
 // row has no owner. A Disposition begins with its kind (carried, rebuilt,
 // refused, parked, not carried) and a reason after the first colon.
 var OfflineManifest = []OfflineItem{
-	{"db", "SQLite DB at its final position", "carried: instances/<host>/ is mirrored to the target's moves/<host>/ and promoted by the target's first wake after open", OfflineOwnerLanding, OfflineSourceSeal},
+	{"db", "SQLite DB at its final position", "carried: instances/<host>/ is mirrored to moves/@offline/<host>/<id>/replica/ in the target bucket, restored and checked at landing, and copied to the target's instances/<host>/ at open", OfflineOwnerLanding, OfflineSourceSeal},
 	{"db-tail", "writes the source's stop failed to checkpoint", "carried: the sealer checkpoints first when a source report is ahead of the replica", OfflineOwnerSeal, OfflineSourceSeal},
 	{"build-state", "instances/<host>/build-state.json", "carried: inside the replica prefix, after CarryRequest", OfflineOwnerSeal, OfflineSourceSeal},
 	{"lease", "instances/<host>/lock.json", "not carried: the source's lock becomes the tombstone until finish; a stale tombstone of another move in the target bucket is lifted at landing", OfflineOwnerLanding, OfflineSourceSeal},
@@ -204,6 +204,11 @@ type OfflineReport struct {
 	FilesSealed  string                  `json:"files_sealed,omitempty"`
 	FilesBytes   int64                   `json:"files_bytes,omitempty"`
 	FilesEntries int                     `json:"files_entries,omitempty"`
+	// TargetBucket and TargetRegion are where the seal put Staged and the
+	// archive. Finish deletes them there, and an abort only Staged, whatever
+	// the target publishes by then.
+	TargetBucket string `json:"target_bucket,omitempty"`
+	TargetRegion string `json:"target_region,omitempty"`
 
 	EnvSHA256    string `json:"env_sha256,omitempty"`
 	KeySHA256    string `json:"key_sha256,omitempty"`
@@ -486,15 +491,85 @@ type OfflineActive struct {
 	At      time.Time `json:"at"`
 }
 
-// OfflineArchivePrefix is where the move's sealed files archive and its
-// timers snapshot live in the target bucket: moves/@offline/<host>/<op>/. The
-// "@" cannot start a host, so it never collides with a host's own staging
-// prefix. "" for a host that fails provision.ValidHostShape or an unusable op.
+// OfflineArchivePrefix is where everything the move puts in the target
+// bucket lives: moves/@offline/<host>/<op>/, with the sealed files archive and
+// the timers snapshot directly under it and the staged replica under replica/
+// (OfflineReplicaPrefix). The "@" cannot start a host, so it never collides
+// with a host's own staging prefix. "" for a host that fails
+// provision.ValidHostShape or an unusable op.
 func OfflineArchivePrefix(host, op string) string {
-	if !provision.ValidHostShape(host) || !offlineSegment(op) {
+	prefix := OfflineHostPrefix(host)
+	if prefix == "" || !offlineSegment(op) {
 		return ""
 	}
-	return "moves/@offline/" + host + "/" + op + "/"
+	return prefix + op + "/"
+}
+
+// OfflineHostPrefix is what every offline move of host keeps its objects
+// under, whatever the move's id: for a caller that has no move and asks what
+// is left of any. "" for a host that fails provision.ValidHostShape.
+func OfflineHostPrefix(host string) string {
+	if !provision.ValidHostShape(host) {
+		return ""
+	}
+	return "moves/@offline/" + host + "/"
+}
+
+// OfflineReplicaPrefix is where the move stages the replica in the target
+// bucket: replica/ under OfflineArchivePrefix, so it belongs to one move. An
+// abort deletes this and nothing else of the move's. The finish of an opened
+// move deletes the whole OfflineArchivePrefix. It is never moves/<host>/: a
+// wake that finds no local database copies whatever is there over the host's
+// own location, newer data included. "" when OfflineArchivePrefix is.
+func OfflineReplicaPrefix(host, op string) string {
+	prefix := OfflineArchivePrefix(host, op)
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "replica/"
+}
+
+// OfflinePromoted is the record, at OfflinePromotedKey, that the target has
+// copied the staged replica to the host's own location. It decides which
+// copy of the database the move may use. Before it exists nothing has served
+// from that location, and the staged copy is the instance. Once it exists the
+// location is, and the app may have written to it since, so the staged copy
+// is never copied over it again.
+//
+// It names the place that was filled, Location in Bucket. It says nothing
+// about any other place, such as the one a box built again with another
+// hibernate prefix would look in (Fills).
+type OfflinePromoted struct {
+	V         int       `json:"v"`
+	Op        string    `json:"op"`
+	Host      string    `json:"host"`
+	Box       string    `json:"box"`
+	Bucket    string    `json:"bucket"`
+	Location  string    `json:"location"`
+	FinalTXID uint64    `json:"final_txid"`
+	At        time.Time `json:"at"`
+}
+
+// Fills reports whether p records the promotion want describes: every field
+// but who made it and when.
+func (p OfflinePromoted) Fills(want OfflinePromoted) bool {
+	p.Box, p.At = want.Box, want.At
+	return p == want
+}
+
+// OfflinePromotedVersion is the version an OfflinePromoted carries.
+const OfflinePromotedVersion = 1
+
+// OfflinePromotedKey is where the target writes OfflinePromoted, once and
+// create-only: control/offline-moves/<host>/<op>/promoted.json. It is not a
+// report, and a reader of the move's reports skips it. "" for a host that
+// fails provision.ValidHostShape or an unusable op.
+func OfflinePromotedKey(host, op string) string {
+	prefix := OfflineReportPrefix(host, op)
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "promoted.json"
 }
 
 // TombstoneOwner is the owner string of the source lease's tombstone for a

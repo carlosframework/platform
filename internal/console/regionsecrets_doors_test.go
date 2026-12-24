@@ -556,38 +556,15 @@ func TestFurtherEnvelopeLabelsAreNotProofOfRecipient(t *testing.T) {
 	}
 }
 
-func TestRegionKeyLegacyMoveRefusal(t *testing.T) {
+// The offline doors refuse a move into or out of a region with a secrets
+// key of its own, and write nothing.
+func TestRegionKeyOfflineMoveRefusal(t *testing.T) {
 	for _, tc := range []struct{ from, to string }{{"ie", "uk"}, {"uk", "ie"}} {
 		t.Run(tc.from+"-"+tc.to, func(t *testing.T) {
-			fx, token, _, _ := rskFixture(t, "code-rsk-move")
-			fx.srv.cfg.MovesEnabled = false
-			enableInstances(t, fx, "shop", provision.Manifest{Schema: 1, App: "shop", Domain: "shop.example.com",
-				Channel: "stable", Regions: []string{"ie", "uk"}})
-			const host = "acme.shop.example.com"
-			if status, out := rskCreate(t, fx, token, `{"host":"`+host+`","region":"`+tc.from+`"}`); status != http.StatusCreated {
-				t.Fatalf("create = %d %s", status, out)
-			}
-			ctx := context.Background()
-			edge := `{"v":1,"box":"target","eip":"192.0.2.1","placement":"` + tc.to + `","data_bucket":"data-target","data_bucket_region":"eu-west-2","hosts":{}}`
-			if _, err := fx.rel.Put(ctx, "control/edges/target.json", []byte(edge), ""); err != nil {
-				t.Fatal(err)
-			}
-			record := func() string {
-				t.Helper()
-				body, _, err := fx.rel.Get(ctx, provision.RecordKey(fx.sqid, "shop", host))
-				if err != nil {
-					t.Fatal(err)
-				}
-				return string(body)
-			}
-			before := record()
-			url := instancesURL(fx, fx.sqid, "shop") + "/" + host + "/move"
-			status, _, out := rawReq(t, http.MethodPost, url, token, `{"region":"`+tc.to+`"}`)
-			if status != http.StatusConflict || !strings.Contains(out, msgRegionKeyMove("uk")) {
-				t.Errorf("move = %d %s, want regional key conflict", status, out)
-			}
-			if record() != before {
-				t.Error("move changed the instance record")
+			w := newOfflineWorldIn(t, "", tc.from, oneEach...)
+			w.fx.srv.regionKeys = map[string]regionSecretsKey{"uk": {}}
+			for _, path := range []string{"", "/stage"} {
+				w.refused(http.MethodPost, path, `{"region":"`+tc.to+`"}`, http.StatusConflict, msgRegionKeyMove("uk"))
 			}
 		})
 	}

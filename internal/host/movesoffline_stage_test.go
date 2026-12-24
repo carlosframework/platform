@@ -23,7 +23,7 @@ import (
 
 // stagerEdges publishes b's edges file as an agent with an armed, capable
 // moves worker does: the hibernate coordinates and the offline capabilities
-// (offline-move-1, offline-stage-1). The stager is chosen from these.
+// (offline-move-2, offline-stage-2). The stager is chosen from these.
 func (sw *sealWorld) stagerEdges(b *offBox) {
 	sw.t.Helper()
 	ident := edgesFile{Box: b.name, Placement: b.region, DataBucket: sealIE, DataBucketRegion: sealIERegion,
@@ -107,8 +107,9 @@ func (sw *sealWorld) replicaRel() map[string]lease.MirrorObject {
 
 func (sw *sealWorld) stagedRel() map[string]lease.MirrorObject {
 	out := map[string]lease.MirrorObject{}
-	for k, o := range sw.list(sealUK, activator.MovesPrefix(offHost)) {
-		out[strings.TrimPrefix(k, activator.MovesPrefix(offHost))] = o
+	prefix := moves.OfflineReplicaPrefix(offHost, offID)
+	for k, o := range sw.list(sealUK, prefix) {
+		out[strings.TrimPrefix(k, prefix)] = o
 	}
 	return out
 }
@@ -131,14 +132,14 @@ func TestOfflineStageThenStartThenSealSkipsThePreCopy(t *testing.T) {
 	ieB := sw.sourceBox("ie-b")
 	sw.instance(ie)
 	ctx := context.Background()
-	// A stale staged prefix an earlier aborted move left behind: a file
-	// under a replica key with other bytes, and one the replica never had.
+	// Stale objects in the staging prefix: a file under a replica key with
+	// other bytes, and one the replica never had.
 	// Neither may survive into the seal.
 	for rel := range sw.replicaRel() {
-		sw.fake.Put(sealUK, activator.MovesPrefix(offHost)+rel, []byte("stale bytes of an earlier move"))
+		sw.fake.Put(sealUK, moves.OfflineReplicaPrefix(offHost, offID)+rel, []byte("stale bytes"))
 		break
 	}
-	sw.fake.Put(sealUK, activator.MovesPrefix(offHost)+"0000/stale-extra.ltx", []byte("stale"))
+	sw.fake.Put(sealUK, moves.OfflineReplicaPrefix(offHost, offID)+"0000/stale-extra.ltx", []byte("stale"))
 	owner0, expires0, gen0 := sw.lock()
 
 	sw.stage()
@@ -275,7 +276,7 @@ func TestOfflineStageThenStartThenSealSkipsThePreCopy(t *testing.T) {
 	sameSizes(t, sw.stagedRel(), sw.replicaRel())
 	// The staged copy restores to every row written while staging.
 	restored := t.TempDir() + "/restored.db"
-	if ok, err := lease.Restore(ctx, restored, sealUK, strings.TrimSuffix(activator.MovesPrefix(offHost), "/"), sealUKRegion); err != nil || !ok {
+	if ok, err := lease.Restore(ctx, restored, sealUK, strings.TrimSuffix(moves.OfflineReplicaPrefix(offHost, offID), "/"), sealUKRegion); err != nil || !ok {
 		t.Fatalf("restore the staged copy: %v %v", ok, err)
 	}
 	if n := countRows(t, restored); n != 40 {
@@ -300,12 +301,18 @@ func TestOfflineAbortFromStagingRemovesTheStagedCopy(t *testing.T) {
 	// neighbours the abort must not touch.
 	sw.fake.Put(sealIE, activator.MoveReceiptsKey(offHost), []byte(`{"v":1}`))
 	sw.fake.Put(sealUK, "moves/other.example.com/0000/x.ltx", []byte("x"))
+	// Another move's leftover, where no offline move of ours writes.
+	leftover := activator.MovesPrefix(offHost) + "0000/x.ltx"
+	sw.fake.Put(sealUK, leftover, []byte("x"))
 	replica := sw.replicaRel()
 
 	sw.abort()
 	sw.mustStagePass(ie)
 	if n := len(sw.stagedRel()); n != 0 {
 		t.Fatalf("%d staged objects left after the abort", n)
+	}
+	if _, ok := sw.fake.Current(sealUK, leftover); !ok {
+		t.Fatal("the abort deleted another move's leftover")
 	}
 	if _, ok := sw.fake.Current(sealIE, activator.MoveReceiptsKey(offHost)); ok {
 		t.Fatal("the receipts are still there")
@@ -489,7 +496,7 @@ func TestOfflineStageRoundDeletesNothingOnceTheMoveLeftStaging(t *testing.T) {
 	// An object only the staging prefix has (the round would delete it),
 	// and a new replica object (the round copies it, and the start lands
 	// during that copy).
-	extra := activator.MovesPrefix(offHost) + "0000/added-by-the-seal.ltx"
+	extra := moves.OfflineReplicaPrefix(offHost, offID) + "0000/added-by-the-seal.ltx"
 	sw.fake.Put(sealUK, extra, []byte("the seal's"))
 	sw.fake.Put(sealIE, sealPrefix+"/"+offHost+"/scratch/new.bin", []byte("new"))
 	sw.restage()

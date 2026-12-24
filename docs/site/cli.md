@@ -5055,7 +5055,9 @@ Ready to open
 
 While the console waits on a box, a `waiting` row says what for, and the forward command ends with “when ready”. Under the block, `status` lists each item the move checks and each box’s report.
 
-`stage` is optional and comes before `start`. It copies the instance's data to the region it moves to while the instance keeps serving, and each time it runs it copies only what is new. The more it has copied, the less is left to copy while the instance is offline. Until `start`, `abort` removes the staged copy and the instance is never offline.
+`stage` comes before `start`. It copies the instance's data to the region it moves to while the instance keeps serving, and each time it runs it copies only what is new. The more it has copied, the less is left to copy while the instance is offline. `start` is refused until the latest `stage` has finished. Until `start`, `abort` removes the staged copy and the instance is never offline.
+
+`stage` fails if the instance's backup cannot be restored, or if either region still holds a copy from another move. The instance keeps serving, and `status` says what was found.
 
 `stage` and `start` refuse an offline move when a box in the target region still holds a live link for the instance from an earlier time it ran there, or has more live links than its report can carry. The refusal names the box and says what it found.
 

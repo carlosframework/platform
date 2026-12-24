@@ -31,7 +31,7 @@ var transferSinks = map[string]bool{
 // transferDoors must reach the rule whatever they call.
 var transferDoors = []string{
 	"handleAPIInstanceCreate", "handleAPISidecarCreate",
-	"legacyHandleAPIInstanceMoveRequest", "handleAPIInstanceMoveRequest",
+	"handleAPIInstanceMoveRequest",
 	"handleAPIInstanceOfflineStart", "handleAPIInstanceOfflineStage",
 	"placeAppTarget",
 }

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -173,7 +174,7 @@ func TestHACreatePrefixObjects(t *testing.T) {
 				t.Fatalf("empty create = %d %s", code, out)
 			}
 			_, pages := data.counts()
-			if len(pages) != 1 || fx.opens.Load() != 1 {
+			if len(pages) != 2 || fx.opens.Load() != 1 {
 				t.Fatalf("pages=%v LTX opens=%d", pages, fx.opens.Load())
 			}
 		})
@@ -458,11 +459,26 @@ func TestHACreateMoveStagingBudget(t *testing.T) {
 				t.Fatalf("LTX LISTs=%v want %v", got, want)
 			}
 			_, pages := data.counts()
-			if !reflect.DeepEqual(pages, []string{"instances/acme.go.tito.io/||1"}) {
-				t.Fatalf("prefix proof=%v", pages)
+			wantPages := []string{"instances/acme.go.tito.io/||1"}
+			if level < 0 {
+				wantPages = append(wantPages, fmt.Sprintf("moves/@offline/acme.go.tito.io/||%d", offlineStagingPage))
+			}
+			if !reflect.DeepEqual(pages, wantPages) {
+				t.Fatalf("prefix proof=%v want %v", pages, wantPages)
 			}
 		})
 	}
+	t.Run("an offline move's staged replica", func(t *testing.T) {
+		fx := haCreateHome(t)
+		useFakeDataBucket(t, fx.srv)
+		haPut(t, fx.srv.cfg.SeedData, moves.OfflineReplicaPrefix("acme.go.tito.io", "mv_x")+"0000/x.ltx", []byte("x"))
+		control, data := haCreateTrack(fx)
+		code, _, out := haCreatePost(t, fx, leftoverDoors[0].body)
+		if code != 409 || errorText(out) != "acme.go.tito.io still holds replica from a deleted instance. choose another address, or ask an operator to purge it." {
+			t.Fatalf("create = %d %s", code, out)
+		}
+		haCreateNoWrites(t, control, data)
+	})
 	for _, seam := range []string{"client", "list", "iterator"} {
 		t.Run(seam, func(t *testing.T) {
 			fx := haCreateHome(t)

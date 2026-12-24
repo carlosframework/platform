@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,8 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -68,8 +71,9 @@ func offlineClaimFor(t *testing.T, fx *consoleFixture, host, box, region string)
 // snapshot.
 type offlineBox struct {
 	Box, Placement, Bucket string
-	NoCap                  bool     // no offline-move-1 (nor offline-stage-1)
-	NoStageCap             bool     // no offline-stage-1
+	NoCap                  bool     // no offline-move-2 (nor offline-stage-2)
+	NoStageCap             bool     // no offline-stage-2
+	OldRelease             bool     // offline-move-1 and offline-stage-1 only
 	ClaimsOn               bool     // its status report says claims are on
 	NoMetrics              bool     // its status report carries no metrics
 	NotSharedPool          bool     // serves_shared_pool false
@@ -148,7 +152,9 @@ func (w *offlineWorld) fleet(boxes ...offlineBox) {
 			aws = "eu-west-2"
 		}
 		caps := []string{"region-ha-1"}
-		if !b.NoCap {
+		if b.OldRelease {
+			caps = append(caps, "offline-move-1", "offline-stage-1")
+		} else if !b.NoCap {
 			caps = append(caps, offlineMoveCapability)
 			if !b.NoStageCap {
 				caps = append(caps, offlineStageCapability)
@@ -287,9 +293,12 @@ func serialBytes(t *testing.T, rel release.Store) string {
 	return string(b)
 }
 
-// start runs the start door and keeps the id.
+// start stages the instance, has the stager answer with a good round, runs
+// the start door and keeps the id.
 func (w *offlineWorld) start() offlineView {
 	w.t.Helper()
+	w.stage()
+	w.stageAnswered()
 	before := serialBytes(w.t, w.fx.rel)
 	v := w.ok("", `{"region":"uk"}`, provision.OfflineStopping)
 	if v.ID == "" {
@@ -330,8 +339,24 @@ func (w *offlineWorld) report(role, box, phase string, edit func(*moves.OfflineR
 	return body
 }
 
-// stopped writes every source box's report as a stopped box writes it.
+// stageAnswered writes the pinned stager's report of a good round for the
+// stage request the record carries now.
+func (w *offlineWorld) stageAnswered() {
+	w.t.Helper()
+	mv := w.record().Move
+	w.staged(mv.Stager, func(r *moves.OfflineReport) { r.StageRequest = *mv.StagedAt })
+}
+
+// stopped writes every source box's report as a stopped box writes it, and
+// the stager's word that no round is in flight.
 func (w *offlineWorld) stopped(edit func(box string, r *moves.OfflineReport), boxes ...string) {
+	w.t.Helper()
+	w.sourcesStopped(edit, boxes...)
+	w.stagerStopped(w.record().Move.Stager, time.Now())
+}
+
+// sourcesStopped is stopped without the stager's word.
+func (w *offlineWorld) sourcesStopped(edit func(box string, r *moves.OfflineReport), boxes ...string) {
 	w.t.Helper()
 	for _, b := range boxes {
 		w.report(moves.OfflineRoleSource, b, moves.OfflinePhaseStopped, func(r *moves.OfflineReport) {
@@ -340,6 +365,14 @@ func (w *offlineWorld) stopped(edit func(box string, r *moves.OfflineReport), bo
 			}
 		})
 	}
+}
+
+// reverted writes the source box's and the pinned stager's word that an
+// aborted move is undone there.
+func (w *offlineWorld) reverted(box string) {
+	w.t.Helper()
+	w.report(moves.OfflineRoleSource, box, moves.OfflinePhaseReverted, nil)
+	w.report(moves.OfflineRoleStager, w.record().Move.Stager, moves.OfflinePhaseReverted, nil)
 }
 
 func okChecks(owner string) map[string]moves.Check {
@@ -572,8 +605,8 @@ func TestOfflineStartRefusals(t *testing.T) {
 	}
 	const body = `{"region":"uk"}`
 	other := func(w *offlineWorld) {
-		// A second instance, moving offline: started through its own door, so
-		// it holds the lock.
+		// A second instance, moving offline: staged through its own door, so it
+		// holds the lock.
 		v, code, out := w.startOther("beta.shop.example.com")
 		if code != http.StatusAccepted {
 			t.Fatalf("beta start = %d %s (%+v)", code, out, v)
@@ -834,6 +867,32 @@ func TestOfflineSealWithNoDataTakesTheFirstBox(t *testing.T) {
 	}
 }
 
+// The promoted record sits among the move's reports and is not one: no door
+// takes it for a report, or logs it as a broken one on every read.
+func TestOfflineDoorsSkipThePromotedRecord(t *testing.T) {
+	w := newOfflineWorld(t, oneEach...)
+	w.toLanded()
+	before := w.status()
+	body, err := json.Marshal(moves.OfflinePromoted{V: moves.OfflinePromotedVersion, Op: w.id, Host: offlineHost, Box: "uk-box", FinalTXID: 7, At: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := moves.OfflinePromotedKey(offlineHost, w.id)
+	offlinePut(t, w.fx.rel, key, body)
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	after := w.status()
+	log.SetOutput(prev)
+	if strings.Contains(logs.String(), key) {
+		t.Errorf("the promoted record was read as a report: %s", logs.String())
+	}
+	if after.State != before.State || after.Next != before.Next || after.Waiting != before.Waiting || after.Failed != before.Failed {
+		t.Errorf("status with the record %+v, without %+v", after, before)
+	}
+}
+
 func TestOfflineFlipDoor(t *testing.T) {
 	w := newOfflineWorld(t, oneEach...)
 	w.start()
@@ -1060,6 +1119,88 @@ func TestOfflineFinishDoor(t *testing.T) {
 	}
 }
 
+// The finish that leaves open may say how long ago the run first saw the app
+// answer (served_ago_ms). The console keeps it as a time on its own clock,
+// never before the open and never after now; anything it cannot read as such
+// a duration records nothing and refuses nothing.
+func TestFinishDoorHoldsServedAtInRange(t *testing.T) {
+	w := newOfflineWorld(t, oneEach...)
+	w.toLanded()
+	w.ok("/open", "", provision.OfflineOpen)
+	w.report(moves.OfflineRoleTarget, "uk-box", moves.OfflinePhaseOpened, func(r *moves.OfflineReport) { r.Items = okChecks(moves.OfflineOwnerLanding) })
+	w.report(moves.OfflineRoleSource, "ie-box", moves.OfflinePhaseParked, nil)
+	now := time.Now().UTC()
+	w.fx.srv.UseOfflineClockForTest(func() time.Time { return now })
+	opened := now.Add(-47 * time.Second)
+	at := func(d time.Duration) *time.Time { v := now.Add(-d); return &v }
+	for _, c := range []struct {
+		name, body string
+		want       *time.Time
+	}{
+		{"in range", `{"served_ago_ms":5000}`, at(5 * time.Second)},
+		{"just now", `{"served_ago_ms":0}`, at(0)},
+		{"before the open", `{"served_ago_ms":900000}`, &opened},
+		{"past any duration", `{"served_ago_ms":9223372036854775807}`, &opened},
+		{"negative", `{"served_ago_ms":-1}`, nil},
+		{"absent", `{"id":"` + w.id + `"}`, nil},
+		{"no body", "", nil},
+		{"null", `{"served_ago_ms":null}`, nil},
+		{"not a number", `{"served_ago_ms":"5000"}`, nil},
+		{"past an integer", `{"served_ago_ms":1e30}`, nil},
+	} {
+		w.edit(func(rec *provision.Record) error {
+			rec.Move.State, rec.Move.OpenedAt, rec.Move.ServedAt = provision.OfflineOpen, &opened, nil
+			return nil
+		})
+		w.ok("/finish", c.body, provision.OfflineFinishing)
+		if got := w.record().Move.ServedAt; !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: served_at %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// While finishing, the status view carries the offline time the move will end
+// with, to the app's first answer, once the record has that.
+func TestStatusCarriesTheOfflineTimeToTheFirstAnswer(t *testing.T) {
+	w := newOfflineWorld(t, oneEach...)
+	w.toLanded()
+	w.ok("/open", "", provision.OfflineOpen)
+	asked := time.Now().UTC().Add(-10 * time.Minute)
+	staged, opened, served := asked.Add(-time.Minute), asked.Add(78*time.Second), asked.Add(147*time.Second+400*time.Millisecond)
+	set := func(served *time.Time) {
+		w.edit(func(rec *provision.Record) error {
+			m := rec.Move
+			m.State, m.StagedAt, m.RequestedAt, m.OpenedAt, m.ServedAt = provision.OfflineFinishing, &staged, asked, &opened, served
+			return nil
+		})
+	}
+	set(nil)
+	if v := w.status(); v.OfflineS != 0 || v.OpenedAt != opened.Unix() {
+		t.Fatalf("no first answer: offline_s %v, opened_at %d", v.OfflineS, v.OpenedAt)
+	}
+	set(&served)
+	if v := w.status(); v.OfflineS != 147.4 {
+		t.Fatalf("offline_s %v, want 147.4", v.OfflineS)
+	}
+}
+
+// An answer a fraction of a millisecond after the open is after the open:
+// the age is compared with the time since, not with it cut to milliseconds.
+func TestServedAtKeepsAFractionOfAMillisecond(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct{ since, want time.Duration }{
+		{5000*time.Millisecond + 800*time.Microsecond, 5 * time.Second},
+		{5 * time.Second, 5 * time.Second},
+		{5*time.Second - time.Microsecond, 5*time.Second - time.Microsecond}, // the open
+	} {
+		opened := now.Add(-c.since)
+		got := offlineServedAt(&provision.MoveState{OpenedAt: &opened}, json.RawMessage("5000"), now)
+		if got == nil || now.Sub(*got) != c.want {
+			t.Errorf("open %s ago, answered 5000 ms ago: served_at %v, want %s ago", c.since, got, c.want)
+		}
+	}
+}
+
 // amadan #413, seen on dev 2026-10-26: the region a move goes to holds the
 // box that can take the row and, beside it, a box that serves only a named
 // pool (CARLOS_POOLS=cohort1). Reconcile never gives that box the row, so its
@@ -1178,10 +1319,10 @@ func TestOfflineAbortDoor(t *testing.T) {
 			t.Fatalf("a second abort changed %s", k)
 		}
 	}
-	// reverting to cleared: every source box's reverted. Aborted before the
-	// seal there is no sealer to ask, and no target either.
+	// reverting to cleared: every source box's reverted and the stager's.
+	// Aborted before the seal there is no sealer to ask, and no target.
 	w.refused(http.MethodPost, "/finish", "", http.StatusConflict, msgO25(provision.OfflineReverting))
-	w.report(moves.OfflineRoleSource, "ie-box", moves.OfflinePhaseReverted, nil)
+	w.reverted("ie-box")
 	if v := w.ok("/finish", "", "none"); v.Last == nil || v.Last.Outcome != provision.OfflineOutcomeAborted {
 		t.Fatalf("last = %+v", v.Last)
 	}
@@ -1203,7 +1344,7 @@ func TestOfflineAbortDoor(t *testing.T) {
 	}
 	// Sealed and then aborted: the sealer's reverted is asked for too, and
 	// the target's, which may be a box that died, is not.
-	w2.report(moves.OfflineRoleSource, "ie-box", moves.OfflinePhaseReverted, nil)
+	w2.reverted("ie-box")
 	w2.refused(http.MethodPost, "/finish", "", http.StatusConflict, msgO25(provision.OfflineReverting))
 	w2.report(moves.OfflineRoleSealer, "ie-box", moves.OfflinePhaseReverted, nil)
 	if v := w2.ok("/finish", "", "none"); v.Last == nil || v.Last.Outcome != provision.OfflineOutcomeAborted {
@@ -1218,7 +1359,7 @@ func TestOfflineAbortDoor(t *testing.T) {
 	w3.toLanded()
 	w3.ok("/open", "", provision.OfflineOpen)
 	w3.refused(http.MethodPost, "/abort", "", http.StatusConflict, offlineHost+" is already served from uk. move it back with a new move")
-	w3.edit(provision.OfflineFinishingTransition(w3.id))
+	w3.edit(provision.OfflineFinishingTransition(w3.id, nil))
 	w3.refused(http.MethodPost, "/abort", "", http.StatusConflict, offlineHost+" is already served from uk. move it back with a new move")
 }
 
@@ -1383,13 +1524,15 @@ func TestOfflineMovesOutOfAndIntoHome(t *testing.T) {
 	if rec := w.record(); rec.Move.From != "" || rec.Move.To != "uk" || rec.Region != "" {
 		t.Fatalf("record = %+v region %q", rec.Move, rec.Region)
 	}
-	w.report(moves.OfflineRoleSource, "home-box", moves.OfflinePhaseStopped, nil)
+	w.stopped(nil, "home-box")
 	if v := w.ok("/seal", "", provision.OfflineSealing); v.Sealer != "home-box" {
 		t.Fatalf("sealer = %q", v.Sealer)
 	}
 
 	// Back the other way: from uk into home.
 	b := newOfflineWorldIn(t, "ie", "uk", homeBox, ukOff("uk-box"))
+	b.id = b.ok("/stage", `{"region":"ie"}`, provision.OfflineStaging).ID
+	b.stageAnswered()
 	bv := b.ok("", `{"region":"ie"}`, provision.OfflineStopping)
 	if bv.From != "uk" || bv.To != "ie" {
 		t.Fatalf("view = %+v", bv)
@@ -1409,14 +1552,15 @@ func TestOfflineMovesOutOfAndIntoHome(t *testing.T) {
 	d.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, "ie-named sets CARLOS_REGION, so it cannot take a move into the home region")
 }
 
-// startOther creates a second instance and starts it through its own door.
+// startOther creates a second instance and begins its move through its own
+// stage door.
 func (w *offlineWorld) startOther(host string) (offlineView, int, string) {
 	w.t.Helper()
 	u := instancesURL(w.fx, "bab", "shop")
 	if c, _, out := rawReq(w.t, http.MethodPost, u, w.token, `{"host":"`+host+`","region":"ie"}`); c != http.StatusCreated && c != http.StatusConflict {
 		w.t.Fatalf("create %s = %d %s", host, c, out)
 	}
-	code, _, out := rawReq(w.t, http.MethodPost, u+"/"+host+"/move/offline", w.token, `{"region":"uk"}`)
+	code, _, out := rawReq(w.t, http.MethodPost, u+"/"+host+"/move/offline/stage", w.token, `{"region":"uk"}`)
 	var v offlineView
 	_ = json.Unmarshal([]byte(out), &v)
 	return v, code, out
@@ -1435,7 +1579,7 @@ func (w *offlineWorld) lock() (moves.OfflineActive, bool) {
 	return a, true
 }
 
-// Two starts at once for different hosts: exactly one wins the lock.
+// Two stages at once for different hosts: exactly one wins the lock.
 func TestOfflineConcurrentStartsOneWins(t *testing.T) {
 	w := newOfflineWorld(t, oneEach...)
 	u := instancesURL(w.fx, "bab", "shop")
@@ -1455,7 +1599,7 @@ func TestOfflineConcurrentStartsOneWins(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-gate
-			c, _, out := rawReq(t, http.MethodPost, u+"/"+h+"/move/offline", w.token, `{"region":"uk"}`)
+			c, _, out := rawReq(t, http.MethodPost, u+"/"+h+"/move/offline/stage", w.token, `{"region":"uk"}`)
 			got[i] = answer{c, out}
 		}()
 	}
@@ -1516,7 +1660,7 @@ func TestOfflineLockLifecycle(t *testing.T) {
 	if _, ok := b.lock(); !ok {
 		t.Fatal("abort released the lock before the finish")
 	}
-	b.report(moves.OfflineRoleSource, "ie-box", moves.OfflinePhaseReverted, nil)
+	b.reverted("ie-box")
 	b.ok("/finish", "", "none")
 	if _, ok := b.lock(); ok {
 		t.Fatal("the finish after an abort left the lock")
@@ -1582,9 +1726,9 @@ func TestOfflineStartIgnoresOtherRecords(t *testing.T) {
 	w.start()
 }
 
-// A failed record write does not prove nothing was written, so start never
+// A failed record write does not prove nothing was written, so stage never
 // releases its lock on one. A write that lands and then reports an error is a
-// start that succeeded; a write that does not land leaves the lock, which
+// stage that succeeded; a write that does not land leaves the lock, which
 // goes stale by itself. Either way no other host starts meanwhile.
 func TestOfflineStartKeepsTheLockWhenTheRecordWriteFails(t *testing.T) {
 	for _, landed := range []bool{true, false} {
@@ -1594,13 +1738,13 @@ func TestOfflineStartKeepsTheLockWhenTheRecordWriteFails(t *testing.T) {
 				t.Fatalf("create = %d %s", c, out)
 			}
 			w.fx.srv.cfg.Releases = &recordWriteFault{Store: w.fx.rel, key: provision.RecordKey("bab", "shop", offlineHost), land: landed}
-			code, out := w.req(http.MethodPost, "", `{"region":"uk"}`)
+			code, out := w.req(http.MethodPost, "/stage", `{"region":"uk"}`)
 			if landed {
-				// The record carries the move: the start succeeded.
+				// The record carries the move: the stage succeeded.
 				if code != http.StatusAccepted {
 					t.Fatalf("start = %d %s", code, out)
 				}
-				if v := w.view(code, out); v.State != provision.OfflineStopping || v.ID == "" {
+				if v := w.view(code, out); v.State != provision.OfflineStaging || v.ID == "" {
 					t.Fatalf("view = %+v", v)
 				}
 			} else if code != http.StatusBadGateway || errorText(out) != "could not write the move. try again" {
@@ -1654,7 +1798,7 @@ func TestOfflineDoorsRefuseAnotherMovesID(t *testing.T) {
 		want                string // the state the move's own id leaves
 	}{
 		{"stage again", "/stage", `"region":"uk"`, func(w *offlineWorld) { w.stage() }, provision.OfflineStaging},
-		{"start a staged move", "", `"region":"uk"`, func(w *offlineWorld) { w.stage() }, provision.OfflineStopping},
+		{"start a staged move", "", `"region":"uk"`, func(w *offlineWorld) { w.stage(); w.stageAnswered() }, provision.OfflineStopping},
 		{"seal", "/seal", "", func(w *offlineWorld) {
 			w.start()
 			w.stopped(nil, "ie-box")
@@ -1671,7 +1815,7 @@ func TestOfflineDoorsRefuseAnotherMovesID(t *testing.T) {
 		{"finish", "/finish", "", func(w *offlineWorld) {
 			w.start()
 			w.ok("/abort", "", provision.OfflineReverting)
-			w.report(moves.OfflineRoleSource, "ie-box", moves.OfflinePhaseReverted, nil)
+			w.reverted("ie-box")
 		}, "none"},
 		{"abort", "/abort", "", func(w *offlineWorld) { w.start() }, provision.OfflineReverting},
 	} {

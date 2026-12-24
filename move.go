@@ -165,7 +165,7 @@ type moveDeps struct {
 	// timer (time.After), the probe (an HTTPS GET) and the Ctrl-C source.
 	now   func() time.Time
 	after func(time.Duration) <-chan time.Time
-	probe func(ctx context.Context, url string) int
+	probe func(ctx context.Context, url string) (status int, fromApp bool)
 	// stderr is offline run's standard error (os.Stderr when nil): where
 	// it says, once, that its --log stopped taking writes.
 	stderr io.Writer
@@ -328,7 +328,7 @@ func moveMain(ctx context.Context, args []string, out io.Writer, d moveDeps) int
 	// The offline move is the operator's tool for a console with Phase 1 off.
 	// It has no Phase 1 marker to check: its doors refuse for themselves.
 	if a.verb == "offline" {
-		m.path += "/offline"
+		m.path = offlineMovePath(acct, app, a.host)
 		if a.offline == "run" {
 			return m.offlineRun(ctx, a, d)
 		}
@@ -452,11 +452,19 @@ type moveReport struct {
 	} `json:"checks"`
 }
 
+// offlineMovePath is the offline door of an instance. "/offline" goes in
+// before apiPath adds the account's query (#1093).
+func offlineMovePath(acct apiAcct, app, host string) string {
+	return apiPath(acct, app, "/instances/"+url.PathEscape(host)+"/move/offline")
+}
+
 // mover is one invocation's conversation with the move door.
 type mover struct {
 	sess *apiSession
 	out  io.Writer
 	host string
+	// path is the move door's, with apiPath's query when there is one: a
+	// door under it is door(tail), never path+tail.
 	path string
 	poll time.Duration
 	// now is the wall clock (moveDeps.now, else time.Now): status's times.
@@ -469,6 +477,16 @@ type mover struct {
 	// its own (an HTTP/2 REFUSED_STREAM retry, a 307/308): every POST run
 	// makes passes offlinerun's dispatch gate (branch review round 4).
 	sendOnce bool
+}
+
+// door is the path of the door at tail ("/cut", "/seal", or "" for the move
+// door itself): the tail goes before the path's query.
+func (m *mover) door(tail string) string {
+	path, query, found := strings.Cut(m.path, "?")
+	if !found {
+		return path + tail
+	}
+	return path + tail + "?" + query
 }
 
 func (m *mover) withDetail() string {
@@ -669,7 +687,7 @@ func (m *mover) readDetail(ctx context.Context) (moveAnswer, int) {
 // answers before any handler, so nothing was done).
 func (m *mover) send(ctx context.Context, method, tail string, body any) moveReply {
 	for {
-		r := m.roundTrip(ctx, method, m.path+tail, body)
+		r := m.roundTrip(ctx, method, m.door(tail), body)
 		if r.failed || r.moved != "" || r.status != http.StatusTooManyRequests {
 			return r
 		}
@@ -1137,6 +1155,9 @@ type offlineView struct {
 	RequestedAt int64 `json:"requested_at"`
 	UpdatedAt   int64 `json:"updated_at"`
 	OpenedAt    int64 `json:"opened_at"`
+	// OfflineS is how long the instance was offline, once the record says
+	// when the app first answered: the figure the move ends with. 0 before.
+	OfflineS float64 `json:"offline_s"`
 	// New: the reply to a create-only stage says this request created the
 	// move (offline run's first stage).
 	New bool `json:"new"`
@@ -1397,10 +1418,11 @@ func (w *offlineRun) once(key string) bool {
 	return true
 }
 
-// read decodes a 2xx reply from an offline door.
+// read decodes a 2xx reply from an offline door. Every offline view names a
+// state ("none" included), so a body that names none is not one (#1095).
 func (w *offlineRun) read(r moveReply) (offlineReply, int) {
 	var v offlineView
-	if json.Unmarshal(r.body, &v) != nil {
+	if json.Unmarshal(r.body, &v) != nil || v.State == "" {
 		moveSay(w.m.out, moveUnreadable)
 		return offlineReply{}, moveExitError
 	}
@@ -1499,7 +1521,7 @@ func (w *offlineRun) ended(v offlineView) int {
 			offlineOutcomeLine(w.m, l)
 			return moveExitDone
 		}
-		moveSay(w.m.out, moves.MovedLine(host, w.to, int(math.Round(l.OfflineS))))
+		moveSay(w.m.out, moves.MovedLine(host, w.to, offlineSeconds(l.OfflineS)))
 		return moveExitDone
 	case "aborted":
 		if w.from == "" {
@@ -1512,6 +1534,10 @@ func (w *offlineRun) ended(v offlineView) int {
 	moveSay(w.m.out, moveNotRecorded)
 	return moveExitWaiting
 }
+
+// offlineSeconds is an offline time in whole seconds, rounded up: a pause is
+// never said to be shorter than it was.
+func offlineSeconds(s float64) int { return int(math.Ceil(s)) }
 
 // offlineOutcomeLine says an outcome without the regions: the move, the host
 // and how it ended.
@@ -1787,11 +1813,14 @@ func (w *offlineRun) statusBlock(r offlineReply) {
 	offlineStatusRow(out, label[0], fmt.Sprintf("%s, %s to %s", v.ID, v.fromPlace(), v.toPlace()))
 	if v.State != provision.OfflineStaging && !v.NeverOffline && v.RequestedAt != 0 {
 		since := time.Unix(v.RequestedAt, 0)
-		until := now
-		if v.OpenedAt != 0 {
-			until = time.Unix(v.OpenedAt, 0)
+		offline := now.Sub(since)
+		switch {
+		case v.OfflineS > 0:
+			offline = time.Duration(offlineSeconds(v.OfflineS)) * time.Second
+		case v.OpenedAt != 0:
+			offline = time.Unix(v.OpenedAt, 0).Sub(since)
 		}
-		offlineStatusRow(out, label[1], fmt.Sprintf("%s, since %s", runDuration(until.Sub(since)), runClock(since)))
+		offlineStatusRow(out, label[1], fmt.Sprintf("%s, since %s", runDuration(offline), runClock(since)))
 	}
 	if v.UpdatedAt != 0 {
 		offlineStatusRow(out, label[2], runDuration(now.Sub(time.Unix(v.UpdatedAt, 0))))
@@ -1801,6 +1830,11 @@ func (w *offlineRun) statusBlock(r offlineReply) {
 		saySpoken(out, r.waiting)
 	}
 	_, _, failed := v.failure()
+	// The latest stage request's round failed: the way on is another stage,
+	// which the line under the block names.
+	if c := v.Copying; v.State == provision.OfflineStaging && c != nil && c.Answered == v.StagedAt && c.Phase == moves.OfflinePhaseFailed {
+		failed = true
+	}
 	if verb := offlineForward(v.State); verb != "" && !(failed && v.CanAbort) {
 		cmd := "carlos move offline " + verb + " --host " + host
 		if verb == "start" {

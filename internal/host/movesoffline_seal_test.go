@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -435,12 +436,12 @@ func TestOfflineSealHappyPath(t *testing.T) {
 	// The staged copy is the replica, object for object, and its listing is
 	// the seal's.
 	srcObjs := sw.list(sealIE, sealPrefix+"/"+offHost+"/")
-	staged := sw.list(sealUK, activator.MovesPrefix(offHost))
+	staged := sw.list(sealUK, moves.OfflineReplicaPrefix(offHost, offID))
 	if len(staged) != len(seal.Staged) || len(staged) != len(srcObjs)-1 {
 		t.Fatalf("staged %d objects, seal %d, source %d (lock.json included)", len(staged), len(seal.Staged), len(srcObjs))
 	}
 	for k, o := range staged {
-		rel := strings.TrimPrefix(k, activator.MovesPrefix(offHost))
+		rel := strings.TrimPrefix(k, moves.OfflineReplicaPrefix(offHost, offID))
 		if s := seal.Staged[rel]; s.Size != o.Size || s.ETag != o.ETag {
 			t.Fatalf("%s staged %+v, sealed %+v", rel, o, s)
 		}
@@ -451,13 +452,13 @@ func TestOfflineSealHappyPath(t *testing.T) {
 	if _, ok := seal.Staged["build-state.json"]; !ok {
 		t.Fatal("the carried build state is not staged")
 	}
-	if replicaPosition(staged, activator.MovesPrefix(offHost)) != seal.FinalTXID {
+	if replicaPosition(staged, moves.OfflineReplicaPrefix(offHost, offID)) != seal.FinalTXID {
 		t.Fatal("the staged newest TXID is not the seal's")
 	}
 	// The staged replica restores to every row, the tail included: the
 	// checkpoint ran before the tombstone.
 	restored := filepath.Join(t.TempDir(), "restored.db")
-	if ok, err := lease.Restore(ctx, restored, sealUK, strings.TrimSuffix(activator.MovesPrefix(offHost), "/"), sealUKRegion); err != nil || !ok {
+	if ok, err := lease.Restore(ctx, restored, sealUK, strings.TrimSuffix(moves.OfflineReplicaPrefix(offHost, offID), "/"), sealUKRegion); err != nil || !ok {
 		t.Fatalf("restore the staged copy: %v %v", ok, err)
 	}
 	if n := countRows(t, restored); n != 25 {
@@ -749,7 +750,7 @@ func TestOfflineSealReplaysAfterACrashAtEachStep(t *testing.T) {
 			gen = g
 		}
 		if crash == "mirror" {
-			stagedAfter = sw.list(sealUK, activator.MovesPrefix(offHost))
+			stagedAfter = sw.list(sealUK, moves.OfflineReplicaPrefix(offHost, offID))
 		}
 		wantState := provision.OfflineSealing
 		if crash == "cas" {
@@ -801,7 +802,7 @@ func TestOfflineSealReplaysAfterACrashAtEachStep(t *testing.T) {
 	}
 	// The staged objects: identical to those after the first mirror round,
 	// and each copied once.
-	final := sw.list(sealUK, activator.MovesPrefix(offHost))
+	final := sw.list(sealUK, moves.OfflineReplicaPrefix(offHost, offID))
 	if len(final) != len(stagedAfter) {
 		t.Fatalf("staged %d objects, %d after the first round", len(final), len(stagedAfter))
 	}
@@ -825,7 +826,7 @@ func TestOfflineSealReplaysAfterACrashAtEachStep(t *testing.T) {
 }
 
 // (f) The revert: the sealer lifts this move's tombstone, deletes exactly
-// the staging lane and the archive prefix in the target's bucket, clears
+// the staged replica in the target's bucket and never the archive, clears
 // the receipts and lifts the fence; a wake can take the lease again. A
 // lease that is not this move's is left alone. Every part is an ensure.
 func TestOfflineSealRevertLiftsAndUnfences(t *testing.T) {
@@ -839,6 +840,8 @@ func TestOfflineSealRevertLiftsAndUnfences(t *testing.T) {
 	sw.fake.Put(sealUK, "moves/other.example.com/0000/x.ltx", []byte("x"))
 	sw.fake.Put(sealUK, "moves/@offline/other.example.com/"+offID2+"/files.sealed", []byte("x"))
 	sw.fake.Put(sealUK, sealPrefix+"/"+offHost+"/0000/y.ltx", []byte("y"))
+	// Another move's leftover, which an operator has to look at.
+	sw.fake.Put(sealUK, activator.MovesPrefix(offHost)+"0000/x.ltx", []byte("x"))
 	// Copy receipts, as a round over a multipart source leaves them.
 	sw.fake.Put(sealIE, activator.MoveReceiptsKey(offHost), []byte(`{"v":1}`))
 	sw.flip()
@@ -861,12 +864,10 @@ func TestOfflineSealRevertLiftsAndUnfences(t *testing.T) {
 	if !lease.IsLiftedTombstone(owner, expires) || owner != moves.TombstoneOwner(offID) {
 		t.Fatalf("lock %s %s, want this move's lifted tombstone", owner, expires)
 	}
-	for _, prefix := range []string{activator.MovesPrefix(offHost), moves.OfflineArchivePrefix(offHost, offID)} {
-		if n := len(sw.list(sealUK, prefix)); n != 0 {
-			t.Fatalf("%s holds %d objects", prefix, n)
-		}
+	if all := sw.list(sealUK, moves.OfflineArchivePrefix(offHost, offID)); len(all) != 4 || len(archiveKeys(all)) != 4 {
+		t.Fatalf("the move's own objects left: %v, want the archive's four", keysOf(all))
 	}
-	for _, k := range []string{"moves/other.example.com/0000/x.ltx", "moves/@offline/other.example.com/" + offID2 + "/files.sealed", sealPrefix + "/" + offHost + "/0000/y.ltx"} {
+	for _, k := range []string{activator.MovesPrefix(offHost) + "0000/x.ltx", "moves/other.example.com/0000/x.ltx", "moves/@offline/other.example.com/" + offID2 + "/files.sealed", sealPrefix + "/" + offHost + "/0000/y.ltx"} {
 		if _, ok := sw.fake.Current(sealUK, k); !ok {
 			t.Fatalf("the revert deleted %s", k)
 		}
@@ -992,7 +993,7 @@ func TestOfflineSealFailsAFileOverTheCapAndAFIFO(t *testing.T) {
 		if _, _, ok := sw.sealRecord(); ok || sw.record().Move.State != provision.OfflineSealing {
 			t.Fatalf("%s: sealed", c.name)
 		}
-		if n := len(sw.list(sealUK, moves.OfflineArchivePrefix(offHost, offID))); n != 0 {
+		if n := len(archiveKeys(sw.list(sealUK, moves.OfflineArchivePrefix(offHost, offID)))); n != 0 {
 			t.Fatalf("%s: %d archive objects written", c.name, n)
 		}
 	}
@@ -1051,7 +1052,7 @@ func TestOfflineSealRefusesAnEntryItsOwnerCouldNotReadOnTheTarget(t *testing.T) 
 		if _, _, ok := sw.sealRecord(); ok || sw.record().Move.State != provision.OfflineSealing {
 			t.Fatal("sealed")
 		}
-		if n := len(sw.list(sealUK, moves.OfflineArchivePrefix(offHost, offID))); n != 0 {
+		if n := len(archiveKeys(sw.list(sealUK, moves.OfflineArchivePrefix(offHost, offID)))); n != 0 {
 			t.Fatalf("%d archive objects written", n)
 		}
 	}
@@ -1147,38 +1148,7 @@ func TestOfflineSealArchivesANestedInstanceFlat(t *testing.T) {
 func (sw *sealWorld) nest(ie *offBox) string {
 	t := sw.t
 	t.Helper()
-	ctx := context.Background()
-	// The bind mount at <dd>/instances, as a link in the fixture.
-	if err := os.MkdirAll(filepath.Join(ie.dd, ".instances"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(".instances", filepath.Join(ie.dd, "instances")); err != nil {
-		t.Fatal(err)
-	}
-	// The layout pass works on the row's own paths; the sockets live in a
-	// short directory of the test's, as the pass's tests keep them.
-	sd, err := os.MkdirTemp("", "ly")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(sd) })
-	rt := ie.row(offHost)
-	if err := ie.reg.SetInstancePaths(offHost, rt.DBPath, rt.Socket, rt.DBPath, filepath.Join(sd, offHost+".sock")); err != nil {
-		t.Fatal(err)
-	}
-	pass := &layout.Pass{Registry: ie.reg, DataDir: ie.dd, SocketDir: sd, SocketsGID: -1, Now: time.Now, SweptAtStart: true, Logf: t.Logf}
-	res := pass.Converge(ctx, layout.ModeNested)
-	migrated := false
-	for _, r := range res {
-		if r.Host == offHost && r.Outcome == "migrated" {
-			migrated = true
-		}
-	}
-	if !migrated {
-		t.Fatalf("the layout pass: %+v", res)
-	}
-	ie.nested = true
-	raw := layout.RawInstanceDir(ie.dd, offHost)
+	raw := sw.migrate(ie)
 	if rt := ie.row(offHost); !provision.NestedPaths(ie.dd, *rt) {
 		t.Fatalf("fixture: row %+v is not nested", rt)
 	}
@@ -1191,6 +1161,45 @@ func (sw *sealWorld) nest(ie *offBox) string {
 		}
 	}
 	return raw
+}
+
+// mountInstances stands in for the bind mount at <dd>/instances with a link.
+func (b *offBox) mountInstances() {
+	t := b.wd.t
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(b.dd, ".instances"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".instances", filepath.Join(b.dd, "instances")); err != nil && !errors.Is(err, os.ErrExist) {
+		t.Fatal(err)
+	}
+}
+
+// migrate runs the box's real layout pass over the host's flat row, and
+// returns the instance directory the files are in then.
+func (sw *sealWorld) migrate(b *offBox) string {
+	t := sw.t
+	t.Helper()
+	ctx := context.Background()
+	b.mountInstances()
+	// The layout pass works on the row's own paths; the sockets live in a
+	// short directory of the test's, as the pass's tests keep them.
+	sd, err := os.MkdirTemp("", "ly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sd) })
+	rt := b.row(offHost)
+	if err := b.reg.SetInstancePaths(offHost, rt.DBPath, rt.Socket, rt.DBPath, filepath.Join(sd, offHost+".sock")); err != nil {
+		t.Fatal(err)
+	}
+	pass := &layout.Pass{Registry: b.reg, DataDir: b.dd, SocketDir: sd, SocketsGID: -1, Now: time.Now, SweptAtStart: true, Logf: t.Logf}
+	res := pass.Converge(ctx, layout.ModeNested)
+	if !slices.ContainsFunc(res, func(r layout.Result) bool { return r.Host == offHost && r.Outcome == "migrated" }) {
+		t.Fatalf("the layout pass: %+v", res)
+	}
+	b.nested = true
+	return layout.RawInstanceDir(b.dd, offHost)
 }
 
 // Finishing lifts the tombstone only once every box the seal named reports

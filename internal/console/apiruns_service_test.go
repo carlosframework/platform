@@ -6,6 +6,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -722,18 +723,14 @@ func (fx *runFx) noRunObjectsBut(t *testing.T, what string) {
 }
 
 // A service's open run holds the instance against a move, as a person's does.
-func TestMoveDoorRefusesWhileAServicesRunIsOpen(t *testing.T) {
+func TestMoveIsRefusedWhileAServicesRunIsOpen(t *testing.T) {
 	fx := runFixture(t)
 	runner := runServiceToken(t, fx.st, "ci", "shop", importClassic)
 	id := fx.startAs(t, runner, serviceMeta())
-	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json",
-		[]byte(`{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","data_bucket_region":"eu-west-2","hosts":{}}`), ""); err != nil {
-		t.Fatal(err)
-	}
-	u := fx.ts.URL + "/api/cli/apps/bab/shop/instances/" + runTestHost + "/move"
-	status, _, body := rawReq(t, http.MethodPost, u, fx.member, `{"region":"uk"}`)
-	if status != http.StatusConflict || !strings.Contains(body, "a run is open on this instance: "+id) {
-		t.Fatalf("move over a service's run: %d %s", status, body)
+	_, err := provision.SetRecordMove(context.Background(), fx.rel, release.OpsAccount, "shop", runTestHost, provision.MoveRequest("uk", time.Now()))
+	var open *provision.MoveRunOpenError
+	if !errors.As(err, &open) || open.Run.ID != id {
+		t.Fatalf("move over a service's run: %v, want it refused for run %s", err, id)
 	}
 }
 

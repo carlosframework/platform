@@ -50,7 +50,7 @@ func ok(body string) Exchange { return Exchange{Status: 200, Body: []byte(body)}
 func wireRun(w Transport) (*Runner, *nopWatch, *[]time.Duration) {
 	r, watch := testRunner(nil, func() int { return 200 })
 	r.Interrupts = NewInterrupts()
-	r.Doors = &HTTPDoors{Wire: w, Region: "uk", Interrupts: r.Interrupts}
+	r.Doors = &HTTPDoors{Wire: w, Region: "uk", Interrupts: r.Interrupts, ServedAgo: r.ServedAgo}
 	waits := &[]time.Duration{}
 	after := r.After
 	r.After = func(d time.Duration) <-chan time.Time {

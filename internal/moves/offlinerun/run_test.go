@@ -465,3 +465,83 @@ func (r *refusingDoors) Status(ctx context.Context) (View, error) {
 	}
 	return v, err
 }
+
+// TestRunSendsWhenTheAppFirstAnswered: every finish after the probe's first
+// 2xx says how long ago that was, worked out as the finish is sent: one sent
+// again after a lost answer says the longer time. A run that never probed
+// (resumed at finishing) says nothing.
+func TestRunSendsWhenTheAppFirstAnswered(t *testing.T) {
+	state, reads, lost := StateOpen, 0, false
+	w := &fakeWire{}
+	w.answer = func(method, tail string, _ any) Exchange {
+		switch {
+		case method == "GET" && state == StateNone:
+			return ok(`{"state":"none","last":{"id":"` + tID + `","outcome":"done"}}`)
+		case method == "GET" && state == StateOpen:
+			// Reads 1 to 3 are the probes'; the source has parked by the 6th.
+			if reads++; reads < 6 {
+				return ok(viewJSON(state, ""))
+			}
+			return ok(viewJSON(state, VerbFinish))
+		case method == "GET":
+			return ok(viewJSON(state, VerbFinish))
+		case tail == "/finish" && !lost:
+			lost = true
+			return Exchange{}
+		case tail == "/finish" && state == StateOpen:
+			state = StateFinishing
+		case tail == "/finish":
+			state = StateNone
+		}
+		return Exchange{Status: 202, Body: []byte(viewJSON(state, ""))}
+	}
+	finishes := func() []any {
+		var sent []any
+		for i, l := range w.log {
+			if l == "POST /finish" {
+				sent = append(sent, w.bodies[i])
+			}
+		}
+		return sent
+	}
+	r, _, _ := wireRun(w)
+	answers := []int{503, 503, 200}
+	r.Probe = func(context.Context) int {
+		code := answers[0]
+		answers = answers[1:]
+		return code
+	}
+	done, _, err := r.Run(context.Background(), NewMemory(tID))
+	if err != nil || done.Exit != ExitDone {
+		t.Fatalf("done %#v, err %v", done, err)
+	}
+	want := []any{
+		map[string]any{"id": tID, "served_ago_ms": int64(6000)}, // its answer was lost
+		map[string]any{"id": tID, "served_ago_ms": int64(8000)},
+		map[string]any{"id": tID, "served_ago_ms": int64(10000)},
+	}
+	if got := finishes(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("finish bodies %v, want %v", got, want)
+	}
+
+	// The first answer was not the app's: the run goes on to finish on it, as
+	// before, and says nothing about when the app answered.
+	state, reads, lost, w.log, w.bodies = StateOpen, 0, true, nil, nil
+	r, _, _ = wireRun(w)
+	r.FromApp = func() bool { return false }
+	if done, _, err := r.Run(context.Background(), NewMemory(tID)); err != nil || done.Exit != ExitDone {
+		t.Fatalf("not the app's: done %#v, err %v", done, err)
+	}
+	if got := finishes(); !reflect.DeepEqual(got, []any{map[string]any{"id": tID}, map[string]any{"id": tID}}) {
+		t.Fatalf("not the app's: finish bodies %v", got)
+	}
+
+	state, w.log, w.bodies = StateFinishing, nil, nil
+	r, _, _ = wireRun(w)
+	if done, _, err := r.Run(context.Background(), NewMemory(tID)); err != nil || done.Exit != ExitDone {
+		t.Fatalf("resumed: done %#v, err %v", done, err)
+	}
+	if got := finishes(); !reflect.DeepEqual(got, []any{map[string]any{"id": tID}}) {
+		t.Fatalf("resumed at finishing: finish bodies %v", got)
+	}
+}

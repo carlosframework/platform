@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -355,6 +356,52 @@ func TestConvergePassHoldsTheLockForTheWholePass(t *testing.T) {
 	}
 	if len(gate.entered) == 0 {
 		t.Fatal("the gate store was never consulted — this test pinned nothing")
+	}
+}
+
+// A pass lists its routes and only prunes after its storage reads. A host that
+// arrives in between, with its timers, is not in that list and is no orphan:
+// its pending once-timer has no other copy here.
+func TestConvergeKeepsTheTimersOfAHostThatArrivedDuringThePass(t *testing.T) {
+	reg, st := convergeFixture(t)
+	const arrived, gone = "arrived.bab.oncarlos.com", "gone.bab.oncarlos.com"
+	if err := reg.UpsertTimer(registry.Timer{Host: gone, Name: "remind", Kind: KindOnce, Spec: "at 2000000000", Path: "/r", NextAt: 2000000000, DueAt: 2000000000}); err != nil {
+		t.Fatal(err)
+	}
+	gate := &gateStore{Store: st, entered: make(chan string, 64), open: make(chan struct{})}
+	pass := make(chan error, 1)
+	openGate := sync.OnceFunc(func() { close(gate.open) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pass <- NewConverger(reg, gate, "box1", nil).Pass(context.Background())
+	}()
+	t.Cleanup(func() { openGate(); <-done })
+	select {
+	case <-gate.entered: // the routes are listed, and the pass is at its first read
+	case err := <-pass:
+		t.Fatalf("the pass ended before it read storage: %v", err)
+	}
+
+	if err := reg.Upsert(registry.Route{Host: arrived, Kind: "instance", Account: "bab", App: "app", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetHold(arrived, "landing", "op"); err != nil {
+		t.Fatal(err)
+	}
+	want := registry.Timer{Host: arrived, Name: "remind", Kind: KindOnce, Spec: "at 2000000000", Path: "/r", NextAt: 2000000000, DueAt: 2000000000, CreatedAt: 7, Registration: "sealed"}
+	if err := reg.ReplaceTimers(arrived, []registry.Timer{want}); err != nil {
+		t.Fatal(err)
+	}
+	openGate()
+	if err := <-pass; err != nil {
+		t.Fatal(err)
+	}
+	if rows := timersOf(t, reg, arrived); !reflect.DeepEqual(rows, []registry.Timer{want}) {
+		t.Fatalf("the arrived host's timers are %+v, want %+v", rows, want)
+	}
+	if rows := timersOf(t, reg, gone); len(rows) != 0 {
+		t.Fatalf("a host with no route kept %+v", rows)
 	}
 }
 

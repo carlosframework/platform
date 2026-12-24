@@ -35,7 +35,7 @@ import (
 // writes REQUESTS onto the record and bumps the serial; everything that
 // touches data happens on the source box's move worker. Three verbs:
 //
-//	POST   .../instances/{host}/move      {"region":"uk"}  → preparing
+//	POST   .../instances/{host}/move      {"region":"uk"}  → preparing (Phase 1 only)
 //	POST   .../instances/{host}/move/cut                   → cutting
 //	DELETE .../instances/{host}/move                       → aborted
 //
@@ -244,30 +244,12 @@ func armedCodes(set map[string]bool) string {
 	return strings.Join(codes, ", ")
 }
 
-// stagingCodes is armedCodes for the move door's stricter bar: the regions
-// that publish a staging bucket, which is the set a move can actually name.
-// A separate renderer rather than a flag on armedCodes, because a refusal
-// that listed "armed" regions a move still could not use would send the
-// caller round the same loop again.
-func stagingCodes(caps map[string]placementCapability) string {
-	codes := make([]string, 0, len(caps))
-	for c, cap := range caps {
-		if cap.Reachable && cap.Staging {
-			codes = append(codes, c)
-		}
-	}
-	slices.Sort(codes)
-	if len(codes) == 0 {
-		return "(none)"
-	}
-	return strings.Join(codes, ", ")
-}
-
-// stagingNames is stagingCodes as the Phase 1 door says it (MV-N20): each
-// code under the name a caller passes (homeRegionOut), so movePlacements'
-// folded home is listed by its name. An unnamed home has no name a caller
-// could pass and is left out, and a home that is both folded and published
-// under its name is listed once.
+// stagingNames is armedCodes for the move door's stricter bar (MV-N20): the
+// regions that publish a staging bucket, which is the set a move can
+// actually name, each under the name a caller passes (homeRegionOut), so
+// movePlacements' folded home is listed by its name. An unnamed home has no
+// name a caller could pass and is left out, and a home that is both folded
+// and published under its name is listed once.
 func (s *Server) stagingNames(caps map[string]placementCapability) string {
 	names := make([]string, 0, len(caps))
 	for c, cap := range caps {
@@ -434,94 +416,6 @@ func (s *Server) handleAPIInstanceMoveStatus(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, view)
 }
 
-func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Request) {
-	acct, app, host, rec, ok := s.moveGate(w, r)
-	if !ok {
-		return
-	}
-	// The body first, holding nothing (decoded from the buffered copy
-	// below); then the sign-in shape lock, shared, before any other lock
-	// and held through the move's start: a protected app does not move
-	// (spec §4, §4.3).
-	if !bufferBodyBeforeSignin(w, r, 8<<10) {
-		return
-	}
-	_, unhold, ok := s.signinDoorJSON(w, r, acct, app)
-	if !ok {
-		return
-	}
-	defer unhold()
-	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) {
-		return
-	}
-	// A replica is refused at the request only (G14): moveGate also fronts
-	// the status and abort doors, and a replica that got a move before this
-	// rail existed must still be able to read and abort it.
-	if rec.Role != "" {
-		jsonError(w, http.StatusBadRequest, "a replica does not move. delete it and create one in the new region")
-		return
-	}
-	var req struct {
-		Region string `json:"region"`
-	}
-	if !readJSON(w, r, &req) {
-		return
-	}
-	region := strings.TrimSpace(req.Region)
-	to := s.homeRegionIn(region)
-	if region == "" || !provision.ValidRegion(to) {
-		jsonError(w, http.StatusBadRequest, "invalid region")
-		return
-	}
-	if block := s.haTransferRegion(rec, to); block != "" {
-		jsonError(w, http.StatusConflict, haMoveSentence(block))
-		return
-	}
-	// A move to the HOME region ("" after normalization) has no armed-edges
-	// row to validate against and no staging lane wired for the home's
-	// bucket yet — refused plainly rather than wedging in preparing.
-	if to == "" {
-		jsonError(w, http.StatusBadRequest, "moves to the home region are not supported yet — the home publishes no staging lane")
-		return
-	}
-	// The shared data-transfer rule (H3-M6, datatransfer.go).
-	if ref := s.moveTransferRefusal(r.Context(), "api instance move "+acct.Sqid+"/"+app, rec, to); ref != nil {
-		writeRefusal(w, ref)
-		return
-	}
-	if msg := s.regionKeyMoveRefusal(rec.Region, to); msg != "" {
-		jsonError(w, http.StatusConflict, msg)
-		return
-	}
-	// The armed gate is MANDATORY for moves — unlike create there is no
-	// dormant path, because a move needs a live target box to restore on;
-	// a deployment with no armed placements cannot be a move target at all.
-	//
-	// And the bar here is STAGING, not merely hosting: the requirement is
-	// unconditional and is the target's published data-bucket coordinates,
-	// because that is precisely what the worker on the other side demands.
-	// internal/host's moveTargets skips any target whose edges file carries
-	// no data_bucket, and runMoveRound then answers "target region %s
-	// publishes no data bucket yet — waiting" on every pass, forever. Before
-	// this the door accepted such a target on reachability alone and the
-	// move wedged in preparing with no way out but a manual cancel — the
-	// door and the worker disagreeing about the same fact, which is the
-	// failure this whole family of gates exists to prevent. Unknown is not
-	// an acceptable answer for a move the way it is for a create: a create
-	// into an unconfigured box strands one instance, while a move stakes a
-	// LIVE instance's residence on a lane that does not exist.
-	caps, published := placements(r.Context(), s.cfg.Releases)
-	if !published {
-		jsonError(w, http.StatusBadRequest, "this deployment publishes no armed regions — nothing to move to")
-		return
-	}
-	if !caps[to].Reachable || !caps[to].Staging {
-		jsonError(w, http.StatusBadRequest, "region "+to+" cannot take a move in this deployment — it publishes no staging bucket. Regions that can: "+stagingCodes(caps))
-		return
-	}
-	s.moveTransition(w, r, acct, app, host, provision.MoveRequest(to, time.Now()), http.StatusAccepted)
-}
-
 func (s *Server) legacyHandleAPIInstanceMoveCut(w http.ResponseWriter, r *http.Request) {
 	acct, app, host, _, ok := s.moveGate(w, r)
 	if !ok {
@@ -545,12 +439,13 @@ func (s *Server) legacyHandleAPIInstanceMoveAbort(w http.ResponseWriter, r *http
 
 // ---- Phase 1 (CARLOS_MOVES_PHASE1, index D13) ----
 //
-// With the switch off each handler below hands the request to its legacy
-// twin above, unchanged, and the resolve door answers the family's 404:
-// the console behaves exactly as before Phase 1. With it on, every
-// mutation is operator-only, the request door CASes the host claim from
-// serving to moving before it journals the move (§7.1, K2), and cut and
-// abort carry the journal's id and incarnation (MoveGuard).
+// With the switch off the request door starts nothing (#1094), cut and
+// abort hand the request to their legacy twins above, which still end a
+// legacy move already on a record, and the resolve door answers the
+// family's 404. With it on, every mutation is operator-only, the request
+// door CASes the host claim from serving to moving before it journals the
+// move (§7.1, K2), and cut and abort carry the journal's id and incarnation
+// (MoveGuard).
 
 // moveOperatorGate is moveGate for the mutations (§12): the caller must be
 // an operator presenting their own CLI token, else the family's
@@ -600,7 +495,13 @@ func moveGuardOf(rec *provision.Record) provision.MoveGuard {
 	return provision.MoveGuard{ID: rec.Move.ID, Incarnation: rec.Move.Incarnation}
 }
 
-// handleAPIInstanceMoveRequest is the request door (§7.1). Its order: the
+// movesNotEnabled is the request door's answer with Phase 1 off: `carlos
+// move`'s own sentence for such a console (move.go, MV-N350).
+const movesNotEnabled = "Moves are not enabled on this console."
+
+// handleAPIInstanceMoveRequest is the request door (§7.1). With Phase 1 off
+// it starts nothing: past moveGate, every caller is told moves are not
+// enabled (#1094). With it on, its order: the
 // class rails and the operator (moveOperatorGate), the record's own rails,
 // the body, the region, the app's regions, the instance's storage binding,
 // the armed placements, the fleet (selectMoveBoxes: one eligible box on
@@ -613,7 +514,9 @@ func moveGuardOf(rec *provision.Record) provision.MoveGuard {
 // pass of Plan 5 Task 7 releases it.
 func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.MovesEnabled {
-		s.legacyHandleAPIInstanceMoveRequest(w, r)
+		if _, _, _, _, ok := s.moveGate(w, r); ok {
+			jsonError(w, http.StatusConflict, movesNotEnabled)
+		}
 		return
 	}
 	acct, app, host, rec, addr, ok := s.moveOperatorGate(w, r)

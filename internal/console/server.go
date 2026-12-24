@@ -756,9 +756,9 @@ type Config struct {
 	// ("", "0" or "1", no trimming) and stops at boot on anything else.
 	DeploymentSingleTenant bool
 	// MovesEnabled is the Phase 1 moves switch (moves.Enabled, from
-	// CARLOS_MOVES_PHASE1). Off, the console behaves exactly as it did
-	// before Phase 1: the legacy move door answers and nothing new is
-	// reachable.
+	// CARLOS_MOVES_PHASE1). Off, the move door starts nothing: it reads,
+	// cuts and aborts a legacy move already on a record, and nothing of
+	// Phase 1 is reachable.
 	MovesEnabled bool
 	// InstanceUsage is the instance usage switch (CONSOLE_INSTANCE_USAGE ==
 	// "true"; instance usage design §12). Off, the usage route is not

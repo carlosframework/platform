@@ -103,6 +103,8 @@ type landOpts struct {
 	// only the named pool cohort1 (CARLOS_POOLS=cohort1), as leo did on dev
 	// (amadan #413). Only the end-to-end world reads it.
 	poolBox bool
+	// staged pre-copies the replica (offline-staging) before the stop.
+	staged bool
 }
 
 // landWorld is offHost at home (ie-a, data-ie) moving to uk (uk-box,
@@ -126,6 +128,9 @@ type landWorld struct {
 	src     provision.MoveSource
 
 	opts landOpts
+	// stay is what an earlier residence left at the host's own location in
+	// data-uk (olderStay); nil when it was never there.
+	stay map[string][]byte
 	// The source's files directory, env file and config file.
 	srcFiles, srcEnv, srcConfig string
 }
@@ -191,7 +196,15 @@ func newLandWorldWith(t *testing.T, opts landOpts) *landWorld {
 
 	// start and the source's hold; its config rendered held from the bundle
 	// (as SyncExec renders it at rest); seal; the sealer's pass.
-	sw.startAndSeal("ie-a", ie)
+	if opts.staged {
+		sw.stage()
+		sw.mustStagePass(ie)
+		sw.move(provision.OfflineStartStaged(offID, "op@example.com", sw.clock()))
+		ie.tick()
+		sw.move(provision.OfflineSeal(offID, "ie-a", []string{"ie-a"}))
+	} else {
+		sw.startAndSeal("ie-a", ie)
+	}
 	hr, err := ie.w.cfg.RenderHeld(ctx, sw.s, *ie.row(offHost), offID, nil, func(string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -323,16 +336,16 @@ func (lw *landWorld) requireLanded() {
 	lw.requireNoTargetLease()
 }
 
-// requireNoTargetLease: nothing has written under data-uk instances/ but,
-// at most, a lifted tombstone (a stale one the landing lifted), and the
-// host's lock is free.
+// requireNoTargetLease: before open, nothing has written under data-uk
+// instances/ but, at most, a lifted tombstone (a stale one the landing
+// lifted), an older stay is untouched, and the host's lock is free.
 func (lw *landWorld) requireNoTargetLease() {
 	lw.t.Helper()
 	loc := activator.HibernatePrefix(sealPrefix, offHost)
-	for k := range lw.s3.current(lw.t, sealUK, "instances/") {
-		if k != loc+"/lock.json" {
-			lw.t.Fatalf("data-uk holds %s before the first wake", k)
-		}
+	own := lw.s3.current(lw.t, sealUK, "instances/")
+	delete(own, loc+"/lock.json")
+	if len(own) != len(lw.stay) || len(own) > 0 && !reflect.DeepEqual(own, lw.stay) {
+		lw.t.Fatalf("data-uk holds %v before open, want %v", keysOf(own), keysOf(lw.stay))
 	}
 	_, owner, expires, err := lease.LockState(context.Background(), sealUK, loc, sealUKRegion)
 	if err != nil || !(owner == "" || lease.IsLiftedTombstone(owner, expires)) {
@@ -494,7 +507,7 @@ func TestOfflineLandHappyPath(t *testing.T) {
 	if err != nil || json.Unmarshal(body, &ack) != nil || ack.MoveOp != offID {
 		t.Fatalf("config ack %+v %v", ack, err)
 	}
-	staged := lw.s3.current(t, "data-uk", activator.MovesPrefix(offHost))
+	staged := lw.s3.current(t, "data-uk", moves.OfflineReplicaPrefix(offHost, offID))
 	if len(staged) != len(lw.seal.Staged) {
 		t.Fatalf("staged %v, sealed %v", keysOf(staged), keysOf(lw.seal.Staged))
 	}
@@ -506,8 +519,8 @@ func TestOfflineLandHappyPath(t *testing.T) {
 	if rt := lw.uk.row(offHost); rt.NextDue != 1_800_000_000 || rt.Replication != registry.ReplicationBatched {
 		t.Fatalf("row columns %+v", rt)
 	}
-	if lw.parked(moves.OfflineParkTargetBefore) != nil || lw.parked(moves.OfflineParkVerify) != nil {
-		t.Fatal("a clean landing parked something or left its verify scratch")
+	if lw.parked(moves.OfflineParkTargetBefore) != nil {
+		t.Fatal("a clean landing parked something")
 	}
 }
 
@@ -713,14 +726,14 @@ func TestOfflineLandFailsEachMismatch(t *testing.T) {
 		damage func(lw *landWorld)
 	}{
 		{"an extra staged object", "db", true, func(lw *landWorld) {
-			lw.s3.f.Put("data-uk", activator.MovesPrefix(offHost)+"0000/0000000000000009-0000000000000009.ltx", []byte("x"))
+			lw.s3.f.Put("data-uk", moves.OfflineReplicaPrefix(offHost, offID)+"0000/0000000000000009-0000000000000009.ltx", []byte("x"))
 		}},
 		{"a changed staged object", "db", true, func(lw *landWorld) {
 			k := keysOf(lw.seal.Staged)[0]
-			lw.s3.f.Put("data-uk", activator.MovesPrefix(offHost)+k, []byte("not the sealed bytes"))
+			lw.s3.f.Put("data-uk", moves.OfflineReplicaPrefix(offHost, offID)+k, []byte("not the sealed bytes"))
 		}},
 		{"a staged object gone", "db", true, func(lw *landWorld) {
-			lw.s3.f.BareDelete("data-uk", activator.MovesPrefix(offHost)+keysOf(lw.seal.Staged)[0])
+			lw.s3.f.BareDelete("data-uk", moves.OfflineReplicaPrefix(offHost, offID)+keysOf(lw.seal.Staged)[0])
 		}},
 		{"a changed archive", "files", true, func(lw *landWorld) {
 			b, _ := lw.s3.f.Current("data-uk", prefix+"files.sealed")
@@ -813,11 +826,10 @@ func TestOfflineLandFailsEachMismatch(t *testing.T) {
 
 // open releases the hold only once every landing item verifies again
 // against the seal: a promote after the landing keeps the row held; once
-// it is undone the hold is released, the row is ready and listed, the
-// archive is deleted from the target's bucket, and the report says opened.
-// A following ExecBackend.Restore promotes the staged replica and its
-// database passes CheckDB with every row; until that first wake nothing has
-// taken the target's lease.
+// it is undone the database is put in place, the hold is released, the row is
+// ready and listed, and the report says opened. The move's objects stay in
+// the target's bucket until finish. A following ExecBackend.Restore finds the
+// database, which passes CheckDB with every row.
 func TestOfflineLandOpenReleasesOnlyWhenEveryItemVerifies(t *testing.T) {
 	lw := newLandWorld(t)
 	ctx := context.Background()
@@ -865,14 +877,15 @@ func TestOfflineLandOpenReleasesOnlyWhenEveryItemVerifies(t *testing.T) {
 	if !lw.uk.lists(offHost) {
 		t.Fatal("the edges file does not list the opened host")
 	}
-	if got := lw.s3.current(t, "data-uk", moves.OfflineArchivePrefix(offHost, offID)); len(got) != 0 {
-		t.Fatalf("the archive is still there: %v", keysOf(got))
+	// The move's objects stay for a box rebuilt before finish, and the
+	// instance's own location is what the seal staged, its lease free.
+	if got := archiveKeys(lw.s3.current(t, "data-uk", moves.OfflineArchivePrefix(offHost, offID))); len(got) == 0 {
+		t.Fatal("open deleted the archive")
 	}
-	lw.requireNoTargetLease()
+	lw.requirePromoted()
 	lw.requireSourceBytes()
 
-	// The first wake's restore: staging promoted into data-uk's own prefix,
-	// the database restored and checked.
+	// The first wake finds the database in place.
 	m, err := lease.NewS3Mirror(ctx, "eu-west-2", "eu-west-2")
 	if err != nil {
 		t.Fatal(err)
@@ -888,12 +901,8 @@ func TestOfflineLandOpenReleasesOnlyWhenEveryItemVerifies(t *testing.T) {
 	if n := countRows(t, rt.DBPath); n != 20 {
 		t.Fatalf("restored %d rows, want 20", n)
 	}
-	if got := lw.s3.current(t, "data-uk", activator.MovesPrefix(offHost)); len(got) != 0 {
-		t.Fatalf("staging left after the promotion: %v", keysOf(got))
-	}
 
-	// Later passes at open keep the report and do not re-verify the
-	// staging the wake consumed.
+	// Later passes at open keep the report and do not verify again.
 	lw.uk.tick()
 	lw.restart()
 	lw.uk.tick()
@@ -1202,9 +1211,7 @@ func TestOfflineLandOpenAfterACrashPastTheRelease(t *testing.T) {
 	if ok, bad := r.ItemsOK(moves.OfflineOwnerLanding); r.Phase != moves.OfflinePhaseOpened || !ok {
 		t.Fatalf("phase %s, not OK %v", r.Phase, bad)
 	}
-	if got := lw.s3.current(t, sealUK, moves.OfflineArchivePrefix(offHost, offID)); len(got) != 0 {
-		t.Fatalf("the archive is still there: %v", keysOf(got))
-	}
+	lw.requirePromoted()
 }
 
 // T4's contract for a host with no files directory: the archive carries no

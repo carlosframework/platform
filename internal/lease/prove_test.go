@@ -175,3 +175,35 @@ func TestProveRestoreOnAFullDiskIsNotAVerdict(t *testing.T) {
 		t.Fatalf("a full disk = %v, want an ordinary error", got)
 	}
 }
+
+// A pinned trial restore keeps what it proved, at the transaction it was
+// asked for and no later.
+func TestProveRestoreAtKeepsTheTransactionItWasAskedFor(t *testing.T) {
+	replica, txids := replicatedBatches(t)
+	prev := proveReplicaClient
+	t.Cleanup(func() { proveReplicaClient = prev })
+	proveReplicaClient = func(context.Context, string, string, string) (litestream.ReplicaClient, error) {
+		return lsfile.NewReplicaClient(replica), nil
+	}
+	ctx, dir := context.Background(), t.TempDir()
+	out := filepath.Join(dir, "kept.db")
+	for range 2 { // the second finds the first's file
+		if err := ProveRestoreAt(ctx, "b", "loc", "r", out, uint64(txids[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, _ := restoredHeader(t, replica, txids[1])
+	if got, err := ChangeCounter(out); err != nil || got != want {
+		t.Fatalf("the kept copy is at change %d (%v), want %d", got, err, want)
+	}
+	if err := os.Remove(out); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProveRestoreAt(ctx, "b", "loc", "r", out, uint64(txids[2])+1); !errors.Is(err, ErrNoRestorableBackup) {
+		t.Fatalf("a transaction the copy does not reach = %v", err)
+	}
+	if err := ProveRestoreAt(ctx, "b", "loc", "r", out, 0); err == nil || errors.Is(err, ErrNoRestorableBackup) {
+		t.Fatalf("no transaction = %v", err)
+	}
+	assertEmptyDir(t, dir)
+}

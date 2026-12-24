@@ -28,6 +28,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/leasetest"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicagen"
 )
 
@@ -57,6 +58,13 @@ func rootReplica(open func(context.Context, string) (replicaReader, error)) func
 // its directory.
 type fileProbe struct{ *lsfile.ReplicaClient }
 
+// holdsOfflineReplica lists the directory that stands for the bucket, which
+// is two above the replica's own (instances/<host>), as the production probe
+// lists the bucket.
+func (p fileProbe) holdsOfflineReplica(ctx context.Context, host, own string) (bool, error) {
+	return holdsOfflineReplica(ctx, release.NewDirStore(filepath.Dir(filepath.Dir(p.Path()))), host, own)
+}
+
 func (p fileProbe) holdsGenerations(context.Context) (bool, error) {
 	entries, err := os.ReadDir(p.Path())
 	if errors.Is(err, os.ErrNotExist) {
@@ -71,6 +79,10 @@ func (p fileProbe) holdsGenerations(context.Context) (bool, error) {
 }
 
 func (readerClient) holdsGenerations(context.Context) (bool, error) { return false, nil }
+
+func (readerClient) holdsOfflineReplica(context.Context, string, string) (bool, error) {
+	return false, nil
+}
 
 // readerClient is a test's two-method replica as the litestream client a
 // resolution carries. The door only reads.

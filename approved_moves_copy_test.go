@@ -118,6 +118,12 @@ var movesCopyIDs = []string{
 	"MV-O200", "MV-O202", "MV-O203", "MV-O204",
 	"MV-O205", "MV-O206", "MV-O207", "MV-O208", "MV-O209", "MV-O210", "MV-O211", "MV-O212",
 	"MV-O213", // K6: the sealer's owner-unreadable refusal (pending).
+	// Refused before the stop, a rebuilt target at open, and the landing's
+	// region HA refusal (plans/2026-12-22-quick-moves-1-safe-copies.md: QM-2,
+	// QM-6, QM-3, QM-9, QM-10 and QM-11).
+	"MV-O214", "MV-O215", "MV-O216", "MV-O217", "MV-O218", "MV-O219",
+	// The page of an abort that kept the archive (the same plan: QM-4, QM-5).
+	"MV-O220", "MV-O221", "MV-O222",
 	// carlos move offline run (plans/2026-11-15-offline-move-run.md, Task 5;
 	// deck docs/drafts/offline-move-run/copy-review/strings.json).
 	"OR01", "OR02", "OR03", "OR04", "OR05", "OR06", "OR07",
@@ -1314,6 +1320,8 @@ var movesScanFiles = []string{
 	"internal/host/movesoffline.go",
 	"internal/host/movesoffline_seal.go",
 	"internal/host/movesoffline_land.go",
+	"internal/host/movesoffline_place.go",
+	"internal/console/createleftovers.go",
 	"internal/host/movesoffline_stage.go",
 	"internal/host/movesphase1.go",
 	"internal/host/movespolicy.go",
@@ -1553,9 +1561,8 @@ var movesLegacyFiles = map[string]string{
 // into. Their sentences are main's own.
 var movesLegacyFuncs = map[string]map[string]string{
 	"internal/console/apiinstancemove.go": {
-		"legacyHandleAPIInstanceMoveRequest": "main's move door, kept for the switch off",
-		"moveTransition":                     "main's transition wrapper, which passes main's bytes to the shared body",
-		"moveGate":                           "main's shared gate; its own sentence is main's, and the class rails come from the copy table",
+		"moveTransition": "main's transition wrapper, which passes main's bytes to the shared body",
+		"moveGate":       "main's shared gate; its own sentence is main's, and the class rails come from the copy table",
 	},
 }
 

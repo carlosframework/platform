@@ -150,6 +150,14 @@ type ReconcileConfig struct {
 	// already held, by this op or another, is left as it is. Nil: no move
 	// holds anything, main's pass exactly.
 	Hold func(rec Record) (status, op string, ok bool)
+	// HoldByRow is Hold for an answer that needs the row this box has for the
+	// record, nil when it has none, or a read of the store. It is asked after
+	// Hold, when Hold asks for nothing, and holdExisting asks it again before
+	// it holds a row. A hold is written exactly as Hold's is: a missing row is
+	// minted held, an unheld one held in place. An error changes nothing for
+	// the record this pass, neither mints nor holds, and is logged. Nil: Hold
+	// alone decides.
+	HoldByRow func(ctx context.Context, rec Record, row *registry.Route) (status, op string, ok bool, err error)
 	// KeepParticipant answers whether a host's claim names this box as a
 	// participant of a running operation (claim spec §8, moves §9.6): the
 	// removal phase never removes such a row, whatever the record's region
@@ -2152,16 +2160,19 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// held: a running move owns this row this pass, so the record is not
 		// counted as applied even when every write below lands.
 		held := false
-		if cfg.Hold != nil {
-			if status, op, h := cfg.Hold(rec); h {
-				held = true
-				if !ok {
-					p, known := policyFor(rec.Account, rec.App)
-					mintHeld(ctx, reg, cfg, rec, seed, status, op, p, known, policies.cols(rec))
-					continue
-				}
-				holdExisting(ctx, s, reg, cfg, rec, existing, status, op)
+		status, op, h, herr := cfg.heldFor(ctx, rec, existing, ok)
+		if herr != nil {
+			log.Printf("provision: %s: neither minted nor changed this pass: whether a move holds it could not be decided: %v", rec.Host, herr)
+			continue
+		}
+		if h {
+			held = true
+			if !ok {
+				p, known := policyFor(rec.Account, rec.App)
+				mintHeld(ctx, reg, cfg, rec, seed, status, op, p, known, policies.cols(rec))
+				continue
 			}
+			holdExisting(ctx, s, reg, cfg, rec, existing, status, op)
 		}
 		// Rules (ii) and (iii): an unheld row of an older lifetime that no
 		// hold is asked of takes this record's lifetime.
@@ -2923,6 +2934,23 @@ func (p *passReport) fill(rep *ReconcileReport, recs map[string]Record) error {
 	return nil
 }
 
+// heldFor is the hold a running move asks of rec's row: Hold's, or else
+// HoldByRow's. existing is this box's row for it, when there is one.
+func (cfg ReconcileConfig) heldFor(ctx context.Context, rec Record, existing registry.Route, there bool) (status, op string, held bool, err error) {
+	if cfg.Hold != nil {
+		if status, op, held = cfg.Hold(rec); held {
+			return status, op, true, nil
+		}
+	}
+	if cfg.HoldByRow == nil {
+		return "", "", false, nil
+	}
+	if !there {
+		return cfg.HoldByRow(ctx, rec, nil)
+	}
+	return cfg.HoldByRow(ctx, rec, &existing)
+}
+
 // mintHeld mints a move participant's row held (moves spec §9.6 "mint"): the
 // record's own route at flat paths whatever the box's layout intent (Phase 1
 // lands flat, G11), with status and hold_op set by the INSERT, so it is never
@@ -3011,8 +3039,8 @@ var hostHoldLocks struct {
 // in the window is re-held on the next line. Writers in other processes
 // (root) are met by SetHoldIf's own condition, not by this lock.
 //
-// A leaf: its holder reads one record, writes one row and takes no other
-// lock. Nothing takes it while holding the held-stage lock (G30), and
+// A leaf: its holder reads one record and what the hold asks of the store
+// (HoldByRow), writes one row and takes no other lock. Nothing takes it while holding the held-stage lock (G30), and
 // nothing holds it across a wait on another host.
 func WithHostHoldLock(host string, fn func()) {
 	hostHoldLocks.mu.Lock()
@@ -3100,7 +3128,12 @@ func holdExisting(ctx context.Context, s release.Store, reg *registry.Registry, 
 			log.Printf("provision: %s: not holding this pass: re-read the record: %v", rec.Host, err)
 			return
 		}
-		if st, o, ok := cfg.Hold(*fresh); !ok || st != status || o != op {
+		st, o, ok, err := cfg.heldFor(ctx, *fresh, existing, true)
+		if err != nil {
+			log.Printf("provision: %s: not holding this pass: whether a move holds it could not be decided: %v", rec.Host, err)
+			return
+		}
+		if !ok || st != status || o != op {
 			return // the move moved on since the listing; the next pass judges it afresh
 		}
 		if cfg.beforeHoldWrite != nil {

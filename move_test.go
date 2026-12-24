@@ -19,8 +19,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -147,6 +149,13 @@ func runMoveAgainst(t *testing.T, c *fakeMoveConsole, args ...string) (int, stri
 // reader).
 func runMoveWith(t *testing.T, c *fakeMoveConsole, adjust func(*moveDeps), args ...string) (int, string) {
 	t.Helper()
+	return runMoveNaming(t, c, "--account", adjust, args...)
+}
+
+// runMoveNaming is runMoveWith with the account named by acctFlag,
+// --account or --account-id.
+func runMoveNaming(t *testing.T, c *fakeMoveConsole, acctFlag string, adjust func(*moveDeps), args ...string) (int, string) {
+	t.Helper()
 	ts := httptest.NewServer(c)
 	t.Cleanup(ts.Close)
 	var out bytes.Buffer
@@ -165,7 +174,7 @@ func runMoveWith(t *testing.T, c *fakeMoveConsole, adjust func(*moveDeps), args 
 	if adjust != nil {
 		adjust(&deps)
 	}
-	args = append(args, "--account", "bab", "--app", "titogo")
+	args = append(args, acctFlag, "bab", "--app", "titogo")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	code := moveMain(ctx, args, &out, deps)
@@ -438,6 +447,20 @@ func TestMoveRefusesAConsoleWithoutPhase1(t *testing.T) {
 		wantLines(t, out, "Moves are not enabled on this console.")
 		if m := c.mutations(); len(m) != 0 {
 			t.Fatalf("%v: mutations %q, want none", args, m)
+		}
+	}
+}
+
+// The Phase 1 verbs with a door of their own reach it by account id too.
+func TestMoveVerbsReachTheirDoorByAccountID(t *testing.T) {
+	for tail, args := range map[string][]string{
+		"/cut":     {"cut", "--host", tHost, "--no-wait"},
+		"/resolve": {"resolve", "--host", tHost, "--retry", "--no-wait"},
+	} {
+		c := &fakeMoveConsole{frames: []frame{none(nil)}}
+		code, out := runMoveNaming(t, c, "--account-id", nil, args...)
+		if m := c.mutations(); code != 0 || len(m) != 1 || !strings.HasPrefix(m[0], "POST "+tMovePth+tail+" ") {
+			t.Errorf("%v: exit %d, mutations %q\n%s", args, code, m, out)
 		}
 	}
 }
@@ -1127,6 +1150,7 @@ type fakeOfflineConsole struct {
 	posts  map[string][]offPost // keyed by the door's tail: "", "/seal", ...
 	n      map[string]int
 	log    []string // method path body
+	urls   []*url.URL
 	moveID string
 	sim    *offlineSim
 }
@@ -1141,6 +1165,7 @@ func (c *fakeOfflineConsole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := io.ReadAll(r.Body)
 	c.log = append(c.log, r.Method+" "+strings.TrimPrefix(r.URL.Path, tOffMovePth)+" "+strings.TrimSpace(string(body)))
+	c.urls = append(c.urls, r.URL)
 	if !strings.HasPrefix(r.URL.Path, tOfflinePth) {
 		http.NotFound(w, r)
 		return
@@ -1265,6 +1290,13 @@ func (c *fakeOfflineConsole) posted(tail string) int {
 
 func runOfflineAgainst(t *testing.T, c *fakeOfflineConsole, args ...string) (int, string) {
 	t.Helper()
+	return runOfflineNaming(t, c, "--account", args...)
+}
+
+// runOfflineNaming is runOfflineAgainst with the account named by acctFlag,
+// --account or --account-id.
+func runOfflineNaming(t *testing.T, c *fakeOfflineConsole, acctFlag string, args ...string) (int, string) {
+	t.Helper()
 	ts := httptest.NewServer(c)
 	t.Cleanup(ts.Close)
 	var out bytes.Buffer
@@ -1277,7 +1309,7 @@ func runOfflineAgainst(t *testing.T, c *fakeOfflineConsole, args ...string) (int
 		stdin: strings.NewReader(""),
 	}
 	args = append([]string{"offline"}, args...)
-	args = append(args, "--host", oHost, "--account", "bab", "--app", "shop")
+	args = append(args, "--host", oHost, acctFlag, "bab", "--app", "shop")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	code := moveMain(ctx, args, &out, deps)
@@ -1390,6 +1422,108 @@ func TestMoveOfflineStart(t *testing.T) {
 		if !strings.Contains(r, "/offline") {
 			t.Errorf("a request left the offline doors: %q", r)
 		}
+	}
+}
+
+// Every offline verb reaches its own door however the account is named:
+// --account-id adds a query to the path, and a door's tail belongs before
+// it. The run's nudge has no verb of its own, so a stalled run sends it.
+func TestOfflineVerbsReachTheOfflineDoorByAccountID(t *testing.T) {
+	last := frame{"id": tMoveID, "outcome": "done", "offline_s": 12.0}
+	refused := []offPost{{409, frame{"error": "refused by the test"}}}
+	for _, acct := range []struct{ flag, exact string }{{"--account", ""}, {"--account-id", "sqid"}} {
+		for _, v := range []struct {
+			args []string
+			tail string
+			get  frame // the status the verb reads first, if it reads one
+		}{
+			{[]string{"status"}, "", frame{"host": oHost, "state": "none", "last": last}},
+			{[]string{"stage", "--to", "uk"}, "/stage", nil},
+			{[]string{"start", "--to", "uk"}, "", nil},
+			{[]string{"seal"}, "/seal", nil},
+			{[]string{"flip"}, "/flip", nil},
+			{[]string{"open"}, "/open", nil},
+			{[]string{"finish"}, "/finish", offView("offline-open", frame{"next": "finish"})},
+			{[]string{"abort"}, "/abort", nil},
+		} {
+			t.Run(v.args[0]+" "+acct.flag, func(t *testing.T) {
+				c := &fakeOfflineConsole{posts: map[string][]offPost{v.tail: refused}, gets: []frame{v.get}}
+				_, out := runOfflineNaming(t, c, acct.flag, v.args...)
+				wantDoor(t, c, v.tail, acct.exact, out)
+			})
+		}
+		t.Run("nudge "+acct.flag, func(t *testing.T) {
+			c := &fakeOfflineConsole{sim: &offlineSim{stallIn: "offline-stopping"}}
+			_, out := runOfflineRun(t, c, runSeams{acctFlag: acct.flag}, "--to", "uk")
+			wantDoor(t, c, "/nudge", acct.exact, out)
+		})
+	}
+}
+
+// wantDoor checks that the command's requests went to the offline door or
+// one under it, that one of them reached the door at tail, and that each
+// carried exact in its query ("" is none).
+func wantDoor(t *testing.T, c *fakeOfflineConsole, tail, exact, out string) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	reached := false
+	for _, u := range c.urls {
+		if u.Path != tOfflinePth && !strings.HasPrefix(u.Path, tOfflinePth+"/") {
+			t.Errorf("a request left the offline doors: %s", u)
+		}
+		if got := u.Query().Get("exact"); got != exact {
+			t.Errorf("%s: exact = %q, want %q", u, got, exact)
+		}
+		reached = reached || u.Path == tOfflinePth+tail
+	}
+	if !reached {
+		t.Errorf("no request reached %s; got %v\n%s", tOfflinePth+tail, c.urls, out)
+	}
+}
+
+// A 2xx that names no state is no offline view, whichever verb reads it: the
+// verb says so and stops there (#1095).
+func TestMoveOfflineAnswerWithNoStateIsUnreadable(t *testing.T) {
+	const unreadable = "The console's answer could not be read.\n"
+	stateless := []offPost{{202, frame{}}}
+	for _, c := range []struct {
+		name  string
+		args  []string
+		posts map[string][]offPost
+		gets  []frame
+		want  []string // the requests, method and door
+		said  string   // before the unreadable answer
+	}{
+		{"stage's POST", []string{"stage", "--to", "uk"}, map[string][]offPost{"/stage": stateless}, nil, []string{"POST /offline/stage"}, ""},
+		{"start's POST", []string{"start", "--to", "uk"}, map[string][]offPost{"": stateless}, nil, []string{"POST /offline"}, ""},
+		{"seal's POST", []string{"seal"}, map[string][]offPost{"/seal": stateless}, nil, []string{"POST /offline/seal"}, ""},
+		{"flip's POST", []string{"flip"}, map[string][]offPost{"/flip": stateless}, nil, []string{"POST /offline/flip"}, ""},
+		{"open's POST", []string{"open"}, map[string][]offPost{"/open": stateless}, nil, []string{"POST /offline/open"}, ""},
+		{"abort's POST", []string{"abort"}, map[string][]offPost{"/abort": stateless}, nil, []string{"POST /offline/abort"}, ""},
+		{"finish's POST", []string{"finish"}, map[string][]offPost{"/finish": stateless},
+			[]frame{offView("offline-reverting", frame{"next": "finish"})}, []string{"GET /offline", "POST /offline/finish"}, ""},
+		{"status's read", []string{"status"}, nil, []frame{{}}, []string{"GET /offline"}, ""},
+		{"finish's first read", []string{"finish"}, nil, []frame{{}}, []string{"GET /offline"}, ""},
+		{"a poll after the POST", []string{"seal"}, map[string][]offPost{"/seal": {{202, offView("offline-sealing", nil)}}},
+			[]frame{{}}, []string{"POST /offline/seal", "GET /offline"}, oCopying + "\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeOfflineConsole{posts: c.posts, gets: c.gets}
+			code, out := runOfflineAgainst(t, f, c.args...)
+			if code != moveExitError || out != c.said+unreadable {
+				t.Errorf("exit %d, output %q; want %d, %q", code, out, moveExitError, c.said+unreadable)
+			}
+			var got []string
+			for _, r := range f.requests() {
+				method, rest, _ := strings.Cut(r, " ")
+				door, _, _ := strings.Cut(rest, " ")
+				got = append(got, method+" "+door)
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("requests %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 
@@ -1990,9 +2124,17 @@ func TestMoveOfflineStatusWhileStaging(t *testing.T) {
 		t.Fatalf("exit %d, output:\n%s\nwant 0:\n%s", code, out, want)
 	}
 	c = &fakeOfflineConsole{gets: []frame{stageView(200, 200, "failed", nil)}}
-	if code, _ := runOfflineAgainst(t, c, "status"); code != 4 {
-		t.Fatalf("status of a failed round exit %d, want 4", code)
+	code, out = runOfflineAgainst(t, c, "status")
+	want = "Staging\n" + oMoveRow + "\n" + oBackRow +
+		"\nThe last staging round failed: mirror: copy instances/x: boom. Run carlos move offline stage --host acme.shop.example.com --to uk to try again.\n"
+	if code != 4 || out != want {
+		t.Fatalf("a failed round: exit %d, output:\n%s\nwant 4:\n%s", code, out, want)
 	}
+	// Staged again since: the failure answers the older request, and the new
+	// round has yet to say.
+	c = &fakeOfflineConsole{gets: []frame{stageView(300, 200, "failed", nil)}}
+	_, out = runOfflineAgainst(t, c, "status")
+	wantLines(t, out, "Staging", "  forward     carlos move offline start --host acme.shop.example.com --to uk, when ready")
 }
 
 // abort of a move still staging: nothing to move back, only the staged copy.

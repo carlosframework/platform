@@ -1394,6 +1394,13 @@ type MoveState struct {
 	// row's serving_seq. Additive and omitempty; 0 on a move whose
 	// transitions so far change nobody's serving (a staged move).
 	Seq uint64 `json:"seq,omitempty"`
+	// ServedAt is when the app first gave a good answer after an offline
+	// move opened, as the command that finished it saw (`carlos move
+	// offline run`'s own check), on the console's clock and never before
+	// OpenedAt. The finished move's offline time runs to it. Nil when the
+	// finish said nothing: one by hand, or an older CLI's. Additive and
+	// omitempty: an older writer drops it, and the time runs to OpenedAt.
+	ServedAt *time.Time `json:"served_at,omitempty"`
 }
 
 // MoveInputs (what the target was checked against, §7.3 T3) is NOT

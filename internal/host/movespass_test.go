@@ -963,7 +963,7 @@ func TestArmMovesPassReadsTheReadyDelta(t *testing.T) {
 		{"lots", defaultMoveReadyDelta},
 	} {
 		t.Setenv("CARLOS_MOVE_READY_DELTA_BYTES", tc.raw)
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil, nil)
 		if got := armedMovesWorker.Load().cfg.ReadyDelta; got != tc.want {
 			t.Errorf("CARLOS_MOVE_READY_DELTA_BYTES=%q armed a bar of %d, want %d", tc.raw, got, tc.want)
 		}
@@ -982,7 +982,7 @@ func TestArmMovesPassReadsTheSwitch(t *testing.T) {
 		{"", false}, {"on", true}, {"1", true}, {"true", true}, {"off", false}, {"yes", false},
 	} {
 		t.Setenv(moves.SwitchEnv, tc.raw)
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil, nil)
 		if got := armedMovesWorker.Load().cfg.Enabled; got != tc.want {
 			t.Errorf("%s=%q armed Enabled=%v, want %v", moves.SwitchEnv, tc.raw, got, tc.want)
 		}
@@ -1273,7 +1273,7 @@ func TestArmMovesPassSweepsLeftoverTrialRestores(t *testing.T) {
 	if err := writeFileForTest(left, "tenant data"); err != nil {
 		t.Fatal(err)
 	}
-	armMovesPass(activator.Config{}, dd, nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil)
+	armMovesPass(activator.Config{}, dd, nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil, nil)
 	if fileExistsForTest(left) {
 		t.Fatalf("%s outlived the agent's start", left)
 	}

@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -154,6 +156,151 @@ func TestCreateRefusesLeftoverMoveStaging(t *testing.T) {
 				t.Fatal("a refused create wrote a record anyway")
 			}
 		})
+	}
+}
+
+// leaveOffline writes a replica where an offline move that never finished
+// staged it.
+func (fx *leftoverFx) leaveOffline(t *testing.T, host string) {
+	t.Helper()
+	dbdoortest.Replicate(t, filepath.Join(fx.root, moves.OfflineReplicaPrefix(host, "mv_x")), 1)
+}
+
+// An offline move stages under its own id, where the levels under
+// moves/<host>/ never look. Its replica refuses a create of that name; the
+// archive an abort may keep beside it, and another host's replica, do not.
+func TestACreateRefusesAnOfflineMovesLeftovers(t *testing.T) {
+	for _, d := range leftoverDoors {
+		for _, c := range []struct {
+			name  string
+			leave func(t *testing.T, fx *leftoverFx)
+			want  int
+		}{
+			{"a staged replica", func(t *testing.T, fx *leftoverFx) { fx.leaveOffline(t, d.host) }, http.StatusConflict},
+			{"a kept archive", func(t *testing.T, fx *leftoverFx) {
+				writeTestFile(t, filepath.Join(fx.root, moves.OfflineArchivePrefix(d.host, "mv_x"), "files.sealed"))
+			}, http.StatusCreated},
+			{"another host's staged replica", func(t *testing.T, fx *leftoverFx) { fx.leaveOffline(t, "other.go.tito.io") }, http.StatusCreated},
+		} {
+			t.Run(d.name+"/"+c.name, func(t *testing.T) {
+				fx := leftoverFixture(t, "code-left-offline-"+d.name)
+				c.leave(t, fx)
+				status, _, out := rawReq(t, http.MethodPost, d.url(fx.consoleFixture), fx.token, d.body)
+				if status != c.want || (c.want == http.StatusConflict && !strings.Contains(out, "still holds data from a deleted")) {
+					t.Fatalf("create = %d %s, want %d", status, out, c.want)
+				}
+				if d.exists(t, fx.consoleFixture) != (c.want == http.StatusCreated) {
+					t.Fatal("the record does not match the answer")
+				}
+			})
+		}
+	}
+}
+
+// The listing is paged and bounded, stops at the first replica key, and never
+// reads an error or a key outside the prefix as "nothing there".
+func TestHoldsOfflineReplicaPages(t *testing.T) {
+	const host = "app.example.com"
+	prefix := moves.OfflineHostPrefix(host)
+	fill := func(n int) []string {
+		var keys []string
+		for i := range n {
+			keys = append(keys, fmt.Sprintf("%smv_a/files-%04d", prefix, i))
+		}
+		return keys
+	}
+	replica := prefix + "mv_b/replica/0000/x.ltx"
+	// More of the move's own replica than a page holds, and one after it.
+	var own []string
+	for i := range 3 * offlineStagingPage {
+		own = append(own, fmt.Sprintf("%smv_b/replica/0000/%04d.ltx", prefix, i))
+	}
+	other := prefix + "mv_c/replica/0000/x.ltx"
+	broken := func(n int) func(string, []string) ([]string, error) {
+		return func(after string, page []string) ([]string, error) {
+			if after == fill(n)[n-1] {
+				return nil, errors.New("no")
+			}
+			return page, nil
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		keys  []string
+		short int    // the most keys the first page holds
+		own   string // the staged move whose replica does not count
+		page  func(after string, page []string) ([]string, error)
+		want  bool
+		pages int
+		fails bool
+	}{
+		{name: "nothing", pages: 1},
+		{name: "an archive only", keys: fill(4), pages: 2},
+		{name: "the replica on the second page", keys: append(fill(offlineStagingPage), replica), want: true, pages: 2},
+		{name: "a full page and no more", keys: fill(offlineStagingPage), pages: 2},
+		{name: "a short page and then the replica", keys: append(fill(9), replica), short: 3, want: true, pages: 2},
+		{name: "a short page and then an error", keys: append(fill(9), replica), short: 3, page: broken(3), pages: 2, fails: true},
+		{name: "a page that starts over", keys: fill(4), page: func(string, []string) ([]string, error) { return fill(4), nil }, pages: 2, fails: true},
+		{name: "a listing that fails", page: func(string, []string) ([]string, error) { return nil, errors.New("no") }, pages: 1, fails: true},
+		{name: "a key outside the prefix", keys: []string{"moves/@offline/app.example.co/mv_b/replica/x"}, pages: 1, fails: true},
+		{name: "the move's own replica", keys: append(fill(4), replica), own: "mv_b", pages: 2},
+		{name: "another move's on a later page", keys: append(append(fill(4), own...), other), own: "mv_b", want: true, pages: 2},
+		{name: "another move's before its own", keys: append([]string{prefix + "mv_a/replica/0000/x.ltx"}, own...), own: "mv_b", want: true, pages: 1},
+		{name: "an id its own is the start of", keys: append(own, prefix+"mv_bb/replica/0000/x.ltx"), own: "mv_b", want: true, pages: 2},
+		{name: "another move's, and then an error", keys: append(own, other), own: "mv_b", page: func(after string, page []string) ([]string, error) {
+			if after != "" {
+				return nil, errors.New("no")
+			}
+			return page, nil
+		}, pages: 2, fails: true},
+		{name: "an id that is not one", own: "../x", fails: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &pageFake{keys: c.keys, short: c.short, page: c.page}
+			held, err := holdsOfflineReplica(context.Background(), f, host, c.own)
+			if held != c.want || (err != nil) != c.fails || f.calls != c.pages {
+				t.Fatalf("held %v, %v after %d pages; want %v, fails %v, %d pages", held, err, f.calls, c.want, c.fails, c.pages)
+			}
+		})
+	}
+	if _, err := holdsOfflineReplica(context.Background(), &pageFake{}, "not a host", ""); err == nil {
+		t.Fatal("a name with no prefix was answered")
+	}
+}
+
+type pageFake struct {
+	keys  []string
+	short int
+	page  func(after string, page []string) ([]string, error)
+	calls int
+}
+
+func (f *pageFake) ListPage(_ context.Context, _, after string, limit int) ([]string, error) {
+	if f.calls++; f.calls > 5 {
+		return nil, errors.New("asked without end")
+	}
+	if after == "" && f.short > 0 {
+		limit = f.short
+	}
+	var out []string
+	for _, k := range f.keys {
+		if k > after && len(out) < limit {
+			out = append(out, k)
+		}
+	}
+	if f.page != nil {
+		return f.page(after, out)
+	}
+	return out, nil
+}
+
+func writeTestFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -382,6 +529,7 @@ type fakeDataBucket struct {
 	mu       sync.Mutex
 	keys     []string
 	prefixes []string
+	short    int // the most keys a bounded listing answers with; 0 is what it asks for
 }
 
 func (b *fakeDataBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -402,9 +550,14 @@ func (b *fakeDataBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.prefixes = append(b.prefixes, prefix)
 	var keys []string
 	for _, k := range b.keys {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(k, prefix) && k > q.Get("start-after") {
 			keys = append(keys, k)
 		}
+	}
+	slices.Sort(keys)
+	truncated := false
+	if q.Get("max-keys") != "" && b.short > 0 && len(keys) > b.short {
+		keys, truncated = keys[:b.short], true
 	}
 	b.mu.Unlock()
 	type obj struct {
@@ -420,7 +573,7 @@ func (b *fakeDataBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		IsTruncated bool
 		Contents    []obj
 	}
-	res := result{Name: "data-test", Prefix: prefix, KeyCount: len(keys)}
+	res := result{Name: "data-test", Prefix: prefix, KeyCount: len(keys), IsTruncated: truncated}
 	for _, k := range keys {
 		res.Contents = append(res.Contents, obj{Key: k, Size: 100, LastModified: "2026-10-01T00:00:00Z"})
 	}
@@ -478,6 +631,8 @@ func TestLeftoverCheckListsTheExactS3Prefixes(t *testing.T) {
 	// Then the one bounded probe for an abandoned generation, on the
 	// replica's own bucket.
 	want = append(want, "instances/app.example.com/g-")
+	// Then what offline moves left, whatever their id.
+	want = append(want, "moves/@offline/app.example.com/")
 	if got := b.listed(); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("listed prefixes:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
@@ -497,9 +652,11 @@ func TestLeftoverCheckThroughTheS3Client(t *testing.T) {
 		{"snapshot only (L9)", []string{ltxKey("instances/"+host, 9)}, true},
 		{"move staging at L0", []string{ltxKey(activator.MovesPrefix(host), 0)}, true},
 		{"move staging snapshot only (L9)", []string{ltxKey(activator.MovesPrefix(host), 9)}, true},
+		{"an offline move's staged replica", []string{ltxKey(moves.OfflineReplicaPrefix(host, "mv_x"), 0)}, true},
+		{"an offline move's archive", []string{moves.OfflineArchivePrefix(host, "mv_x") + "files.sealed"}, false},
 		{"only a longer host's data", []string{
 			ltxKey("instances/app.example.com", 0), ltxKey("instances/app.example.com", 9),
-			ltxKey(activator.MovesPrefix("app.example.com"), 0),
+			ltxKey(activator.MovesPrefix("app.example.com"), 0), ltxKey(moves.OfflineReplicaPrefix("app.example.com", "mv_x"), 0),
 		}, false},
 		{"a lock file and nothing else", []string{"instances/" + host + "/lock.json"}, false},
 	} {
@@ -511,6 +668,20 @@ func TestLeftoverCheckThroughTheS3Client(t *testing.T) {
 				t.Fatalf("hostHoldsReplicaData = %v, %v; want %v, nil", held, err, c.want)
 			}
 		})
+	}
+}
+
+// S3 may answer a bounded listing with fewer keys than it asked for and more
+// to come. The replica behind such a page is still found.
+func TestAShortPageDoesNotHideAStagedReplica(t *testing.T) {
+	const host = "app.example.com"
+	s := &Server{}
+	b := useFakeDataBucket(t, s,
+		moves.OfflineArchivePrefix(host, "mv_a")+"env.sealed", moves.OfflineArchivePrefix(host, "mv_a")+"files.sealed",
+		ltxKey(moves.OfflineReplicaPrefix(host, "mv_b"), 0))
+	b.short = 1
+	if held, err := s.hostHoldsReplicaData(context.Background(), host); err != nil || !held {
+		t.Fatalf("hostHoldsReplicaData = %v, %v; want true, nil", held, err)
 	}
 }
 

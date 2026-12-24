@@ -717,7 +717,11 @@ var groupNameProducerInventory = map[string]string{
 	// #1985 routes new, held and sidecar inserts through mintRoute.
 	// It preserves the exact or synthetic name supplied by each caller.
 	"../provision/claimassembly.go:ReconcileConfig.mintRoute": "988cb2e0ef180022aaf857017f010976ea16be9132174f1a933f7b795d2b571f",
-	"../provision/reconcile.go:Reconcile":                     "9c4fbd9ac2487459558684585826a875d214873436ae718cdf13ce2609747c58",
+	// Quick moves slice 1: a row this box has lost during a move may be minted
+	// held instead of ready, and one it has may be held in place. The held mint
+	// takes the record's own host, as it did, and a hold names nothing new, so
+	// no name class changes.
+	"../provision/reconcile.go:Reconcile": "b5430dc20e2b70a648f7e4245ecded76d7cc1bd45068a37527fdd8cdf7b8ef17",
 	// Resident replicas use nested local paths; exact-route names and owners do not change.
 	"../provision/reconcile.go:RouteFor": "2db9736e95d73fc16b71ca2fe9c987cde987df5b3dca5b24878f90f3996c5b56",
 	// Process sizes (#1743, Task 7): a held mint also carries the app

@@ -49,11 +49,14 @@ import (
 // at any point, after any item, after the CAS or after an agent restart, and
 // it neither parks a correct item nor fails on its own earlier extraction.
 //
-// Nothing here starts the instance or takes its lease. The row stays held
-// "landing" until open; open re-verifies every item against the seal and only
-// then releases the hold, and the build arrives the way every new instance's
-// does, through ordinary adoption and root's existing stage pass. The first
-// request promotes the staged replica (ExecBackend.restorePlain).
+// Nothing here starts the instance. The row stays held "landing" until open;
+// open re-verifies every item against the seal and only then releases the
+// hold, and the build arrives the way every new instance's does, through
+// ordinary adoption and root's existing stage pass. The database is restored
+// and checked at the landing and put in place at open
+// (movesoffline_place.go), so the first request finds it there. Only open
+// takes the instance's lease, while it fills the instance's own location
+// (promote).
 //
 // An item's reason is what `carlos move offline status` shows beside it, so
 // each is a recorded sentence (copy rows MV-O110 on). An error behind a reason
@@ -85,7 +88,7 @@ func (w *movesWorker) offlineLand(ctx context.Context, s release.Store, rec prov
 	if rec.Region != m.To {
 		return nil // the flip has not reached this record yet
 	}
-	r, ok, err := w.landReport(ctx, s, rec)
+	_, r, ok, err := w.landReport(ctx, s, rec)
 	if err != nil {
 		return err
 	}
@@ -116,8 +119,10 @@ func (w *movesWorker) offlineLand(ctx context.Context, s release.Store, rec prov
 
 // landCrash is the landing's test seam (moveCfg.landFault, the landing's
 // crash points): an error stands for a crash at point, after the item of
-// that name was ensured ("report" after the report is written, "landed"
-// after the CAS, "released" after open's release). Nil in production.
+// that name was ensured ("restored" inside db, once the checked file is
+// kept; "report" after the report is written; "landed" after the CAS; at open
+// "promoting" before the promoted record, "promoted" after it, then "placed",
+// "marked" and "released"). Nil in production.
 func (w *movesWorker) landCrash(point string) error {
 	if w.cfg.landFault == nil {
 		return nil
@@ -127,16 +132,25 @@ func (w *movesWorker) landCrash(point string) error {
 
 // offlineTargetOpen is the target step at offline-open. While the row is
 // still held by the move, every landing item is ensured and verified against
-// the seal once more, and the verified report is written; only when every
-// item is OK is the hold released (under reconcileMu and the host's hold
-// lock, as the source's revert releases its own): under a judge with open's
-// lifetime pair from the record observed there, claims on through today's
-// ReleaseHold (offlineRelease). The row then reads ready:
-// ordinary adoption stages the channel's build, and the first request
-// promotes moves/<host>/. Then the move's archive prefix is deleted from this
-// box's bucket and the box reports opened. A pass after the release finds the
-// row ready and does not verify again (the staging may already be promoted
-// and gone); it goes on only from this box's own report with every item OK.
+// the seal once more, and the verified report is written. Only when every
+// item is OK is the replica copied to the host's own location and the
+// restored database put in place (placeAtOpen), and only then is the hold
+// released (under reconcileMu and the host's hold lock, as the source's
+// revert releases its own): under a judge with open's lifetime pair from the
+// record observed there, claims on through today's ReleaseHold
+// (offlineRelease). The row then reads ready, ordinary adoption stages the
+// channel's build, and the box marks itself opened and reports it. A pass
+// after the release finds the row ready and does not verify again
+// (offlineReadyRow).
+//
+// A disk marked placed is never landed on again: its row was about to be
+// released, or has been and came back from before that, and the app may have
+// written there since. What is left of open is done (openPlaced). A row that
+// is held again on a box marked opened is left for a person, and so is one
+// whose database is at another path than the row's (offlineHeldAgain).
+//
+// Nothing in the bucket is deleted here. The sealer deletes the move's
+// objects at finish.
 func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, rec provision.Record) error {
 	cfg := w.cfg
 	m, host := rec.Move, rec.Host
@@ -144,29 +158,23 @@ func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, re
 	if err != nil {
 		return err
 	}
-	prev, err := w.prevTargetReport(ctx, s, host, m.ID)
-	if err != nil {
-		return err
-	}
-	var items map[string]moves.Check
 	switch {
 	case rt == nil:
-		return fmt.Errorf("offline move %s: %s: no row on the target at open", m.ID, host)
+		w.notice(host+"#offline-land", "moves: %s: offline move %s: open waits for reconcile to mint the row", host, m.ID)
+		return nil
 	case rt.HoldOp == m.ID && registry.IsHold(rt.Status):
-		r, ok, err := w.landReport(ctx, s, rec)
+		mark, err := readPlacedMarker(cfg.DataDir, host, m.ID)
+		if err != nil || mark == markOpened || (mark == markPlaced && cfg.databaseElsewhere(host, rt)) {
+			return w.offlineHeldAgain(ctx, s, rec, err)
+		}
+		if mark == markPlaced {
+			err = w.openPlaced(ctx, s, rec)
+		} else {
+			err = w.openLanded(ctx, s, rec)
+		}
 		if err != nil {
 			return err
 		}
-		// The verified report goes first, so a crash after the release
-		// leaves the items this pass verified, not an older pass's.
-		if err := writeOfflineReport(ctx, s, r); err != nil {
-			return err
-		}
-		if !ok {
-			_, bad := r.ItemsOK(moves.OfflineOwnerLanding)
-			return fmt.Errorf("offline move %s: %s: not opening: %s not OK on this box", m.ID, host, strings.Join(bad, ", "))
-		}
-		items = r.Items
 		// Under a judge the release names open's pair, from the record
 		// observed under the locks: a record no longer open for this move
 		// releases nothing this pass. Claims on, today's release
@@ -194,34 +202,40 @@ func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, re
 		if err := w.landCrash("released"); err != nil {
 			return err
 		}
+		if err := markOpenedHere(cfg.DataDir, host, m.ID); err != nil {
+			return err
+		}
 	case rt.HoldOp != "" || registry.IsHold(rt.Status):
 		return fmt.Errorf("offline move %s: %s is held %s by %q, not by this move", m.ID, host, rt.Status, rt.HoldOp)
 	default:
-		// The row is ready: this box released it on an earlier pass, which
-		// wrote the verified report first. A ready row this box never
-		// verified (reconcile mints a missing row ready once the record is
-		// open) is not vouched for.
-		if prev == nil {
-			return fmt.Errorf("offline move %s: %s is ready on this box, which has no landing report for the move", m.ID, host)
-		}
-		if ok, bad := prev.ItemsOK(moves.OfflineOwnerLanding); !ok {
-			return fmt.Errorf("offline move %s: %s is ready on this box, but its last report has %s not OK", m.ID, host, strings.Join(bad, ", "))
-		}
-		items = prev.Items
-	}
-	if prev == nil || prev.Phase != moves.OfflinePhaseOpened {
-		st, err := w.landStore(ctx)
-		if err != nil {
+		if err := w.offlineReadyRow(ctx, s, rec); err != nil {
 			return err
-		}
-		if err := lease.DeletePrefix(ctx, st, cfg.OwnBucket, moves.OfflineArchivePrefix(host, m.ID)); err != nil {
-			return fmt.Errorf("offline move %s: delete the archive: %w", m.ID, err)
 		}
 	}
 	return writeOfflineReport(ctx, s, moves.OfflineReport{
 		Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleTarget, Phase: moves.OfflinePhaseOpened, At: cfg.now().UTC(),
-		Items: landingItemsOnly(items), RowPresent: rt != nil, Files: isDir(filepath.Join(cfg.DataDir, host)), Env: lexists(filepath.Join(cfg.DataDir, host+".env")),
+		Items: landedItems(), RowPresent: true, Files: isDir(filepath.Join(cfg.DataDir, host)), Env: lexists(filepath.Join(cfg.DataDir, host+".env")),
 	})
+}
+
+// openLanded is open up to the release on a disk with no marker: nothing here
+// says that the move was put in place on this disk. That is not proof that
+// nothing has served from it.
+func (w *movesWorker) openLanded(ctx context.Context, s release.Store, rec provision.Record) error {
+	run, r, ok, err := w.landReport(ctx, s, rec)
+	if err != nil {
+		return err
+	}
+	// The verified report goes first, so a crash after the release leaves
+	// the items this pass verified, not an older pass's.
+	if err := writeOfflineReport(ctx, s, r); err != nil {
+		return err
+	}
+	if !ok {
+		_, bad := r.ItemsOK(moves.OfflineOwnerLanding)
+		return fmt.Errorf("offline move %s: %s: not opening: %s not OK on this box", rec.Move.ID, rec.Host, strings.Join(bad, ", "))
+	}
+	return run.placeAtOpen(ctx)
 }
 
 // offlineTargetRevert is the target step at offline-reverting. When this box
@@ -235,9 +249,10 @@ func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, re
 // the delete. Parking first means a crash anywhere leaves nothing of the
 // move's in the data directory without a row to say why; a first pass that
 // extracted and crashed before it could report is parked all the same,
-// since its row is still held. Then it reports reverted. The source is
-// untouched, so the revert loses nothing. A box that never had the row held
-// for the move and never reported does nothing.
+// since its row is still held. The restored database in the verify directory
+// is deleted: the source still has everything in it. Then it reports
+// reverted. The source is untouched, so the revert loses nothing. A box that
+// never had the row held for the move and never reported does nothing.
 func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, rec provision.Record) error {
 	cfg := w.cfg
 	m, host := rec.Move, rec.Host
@@ -268,6 +283,9 @@ func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, 
 		}
 	}
 	parkStagingLeftovers(w.notice, cfg.DataDir, host, parkDir)
+	if err := os.RemoveAll(moves.OfflineParkDir(cfg.DataDir, host, m.ID, moves.OfflineParkVerify)); err != nil {
+		return fmt.Errorf("offline move %s: delete the restored database: %w", m.ID, err)
+	}
 	if held {
 		if cfg.DeleteIfHold == nil {
 			return errors.New("offline move: no registry to delete the held row through")
@@ -717,6 +735,8 @@ type landRun struct {
 	// staged is the staged replica's listing as verified this pass (the
 	// report's Staged): the db item restores once per listing.
 	staged map[string]moves.StagedObject
+	// crashed is the test seam's crash inside an item (landCrash).
+	crashed error
 
 	st       lease.MirrorStore
 	arch     *offlineArchive
@@ -754,9 +774,20 @@ func (r *landRun) landFail(id, reason string) {
 	r.hard = true
 }
 
+// generationsAtTarget is the db item's reason when the target keeps the
+// instance's own location in the storage-generations layout.
+const generationsAtTarget = "the target region already has region HA data for this instance. moves do not support that yet"
+
+// failKey is the notice key of a refusal of item id. It is never a wait's,
+// which would hide the refusal for a minute. cause tells the item's refusals
+// apart, and is fixed text so the keys stay few.
+func (r *landRun) failKey(id, cause string) string {
+	return r.host + "#offline-land-failed-" + id + "-" + cause
+}
+
 // landFailErr is landFail with the error behind it logged on the box.
 func (r *landRun) landFailErr(id, reason string, err error) {
-	r.w.notice(r.host+"#offline-land-"+id, "moves: %s: offline move %s: %s: %s: %v", r.host, r.m.ID, id, reason, err)
+	r.w.notice(r.failKey(id, reason+backupCause(err)), "moves: %s: offline move %s: %s: %s: %v", r.host, r.m.ID, id, reason, err)
 	r.landFail(id, reason)
 }
 
@@ -769,25 +800,26 @@ func (r *landRun) beforeDir() string {
 	return moves.OfflineParkDir(r.cfg().DataDir, r.host, r.m.ID, moves.OfflineParkTargetBefore)
 }
 
-// landReport ensures every landing item and returns the target report with
-// its phase (landed, or failed on a mismatch), and whether every item is OK.
+// landReport ensures every landing item and returns the pass (what open goes
+// on from), the target report with its phase (landed, or failed on a
+// mismatch), and whether every item is OK.
 // Items wait, never fail, for what a later pass can mend (an S3 error, a row
 // not minted yet, a render that could not run); they fail on a mismatch with
 // the seal.
-func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provision.Record) (moves.OfflineReport, bool, error) {
+func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provision.Record) (*landRun, moves.OfflineReport, bool, error) {
 	cfg := w.cfg
 	r := &landRun{w: w, s: s, rec: rec, m: rec.Move, host: rec.Host, items: map[string]moves.Check{}}
 	prev, err := w.prevTargetReport(ctx, s, r.host, r.m.ID)
 	if err != nil {
-		return moves.OfflineReport{}, false, err
+		return nil, moves.OfflineReport{}, false, err
 	}
 	r.prev = prev
 	if err := r.admitLegacy(ctx); err != nil {
-		return moves.OfflineReport{}, false, err
+		return nil, moves.OfflineReport{}, false, err
 	}
 	rt, err := w.offlineRow(r.host)
 	if err != nil {
-		return moves.OfflineReport{}, false, err
+		return nil, moves.OfflineReport{}, false, err
 	}
 	r.rt = rt
 	r.row()
@@ -817,8 +849,8 @@ func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provi
 			{"release", func() { r.release(ctx) }},
 		} {
 			step.run()
-			if err := w.landCrash(step.id); err != nil {
-				return moves.OfflineReport{}, false, err
+			if err := errors.Join(r.crashed, w.landCrash(step.id)); err != nil {
+				return nil, moves.OfflineReport{}, false, err
 			}
 		}
 	}
@@ -848,7 +880,7 @@ func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provi
 		out.Admission = r.admission().Seal
 	}
 	ok, _ := out.ItemsOK(moves.OfflineOwnerLanding)
-	return out, ok, nil
+	return r, out, ok, nil
 }
 
 // row: the reconciled row exists, held "landing" by this move, at flat paths.
@@ -897,7 +929,7 @@ func (r *landRun) readSeal(ctx context.Context) bool {
 		return false
 	}
 	if err := moves.ValidateOfflineSeal(seal, r.host, r.m.ID); err != nil {
-		r.w.notice(r.host+"#offline-land-seal", "moves: %s: offline move %s: the seal: %v", r.host, r.m.ID, err)
+		r.w.notice(r.failKey("seal", "invalid"), "moves: %s: offline move %s: the seal: %v", r.host, r.m.ID, err)
 		r.landFailAll("the seal is not a valid seal of this move")
 		return false
 	}
@@ -923,8 +955,8 @@ func (r *landRun) landWaitAll(reason string) {
 }
 
 // warmPaths are the local database artifacts a box could trust as a warm
-// cache for the host: the row's database and the default flat one, each
-// with its WAL, SHM, both litestream meta directories and its seed marker.
+// cache for the host: dbArtifacts of the default flat database and of the
+// row's.
 func (r *landRun) warmPaths() []string {
 	dbs := []string{provision.DefaultDBPath(r.cfg().DataDir, r.host)}
 	if r.rt != nil && r.rt.DBPath != "" && r.rt.DBPath != dbs[0] {
@@ -932,7 +964,7 @@ func (r *landRun) warmPaths() []string {
 	}
 	var out []string
 	for _, db := range dbs {
-		out = append(out, db, db+"-wal", db+"-shm", db+"-litestream", activatorMetaDir(db), db+activator.SeedMarkerSuffix)
+		out = append(out, dbArtifacts(db)...)
 	}
 	return out
 }
@@ -945,6 +977,10 @@ func (r *landRun) anyWarm() bool {
 	}
 	return false
 }
+
+// pathStillThere is an item's reason when the box still holds something of the
+// host's that the landing does not move out of the way.
+const pathStillThere = "a path the target held for the host is still there"
 
 // ensureAbsent renames every present path into target-before and reports
 // the item from what is left.
@@ -961,16 +997,17 @@ func (r *landRun) ensureAbsent(id string, paths []string) {
 	}
 	for _, p := range paths {
 		if lexists(p) {
-			r.landWait(id, "a path the target held for the host is still there")
+			r.landWait(id, pathStillThere)
 			return
 		}
 	}
 	r.ok(id)
 }
 
-// warmCache: no local database or meta directory for the host. The target
-// never woke it, so anything here predates the move and would win over the
-// staged replica on the first wake.
+// warmCache: no local database or meta directory for the host. The row is
+// held, so what is here either predates the move, and would win over the
+// moved copy on the first wake, or was put here by an open that stopped
+// before its marker, and the wake restores from the location instead.
 func (r *landRun) warmCache() { r.ensureAbsent("warm-cache", r.warmPaths()) }
 
 // keyAdoption: no instance-key adoption record (written only for claim
@@ -1040,6 +1077,15 @@ func (r *landRun) store(ctx context.Context) (lease.MirrorStore, error) {
 	return st, nil
 }
 
+// stagedObjects is a listing of prefix in the form the seal records.
+func stagedObjects(objs map[string]lease.MirrorObject, prefix string) map[string]moves.StagedObject {
+	out := make(map[string]moves.StagedObject, len(objs))
+	for k, o := range objs {
+		out[strings.TrimPrefix(k, prefix)] = moves.StagedObject{Size: o.Size, ETag: o.ETag}
+	}
+	return out
+}
+
 // stagedDiff describes how got differs from want, "" when equal: a log line.
 func stagedDiff(want, got map[string]moves.StagedObject) string {
 	var missing, extra, changed []string
@@ -1066,65 +1112,91 @@ func stagedDiff(want, got map[string]moves.StagedObject) string {
 	return fmt.Sprintf("missing %v, extra %v, changed %v", missing, extra, changed)
 }
 
-// db: the staged replica under moves/<host>/ is exactly what the seal
-// staged (nothing consumes it before open), its newest TXID
-// (replicaPosition, the sealer's own rule) is the seal's FinalTXID, and it
-// restores clean (lease.VerifyReplica into a scratch directory under the
-// move's verify park directory, removed after). The restore runs once per
-// listing: the verified listing is the report's Staged, and a pass whose
-// listing equals the last report's, with db OK there, does not restore
-// again. The report is this move's, so the seal it was verified against is
-// the same immutable one.
+// db: the staged replica (moves.OfflineReplicaPrefix) is exactly what the
+// seal staged, its newest TXID (replicaPosition, the sealer's own rule) is
+// the seal's FinalTXID, its listing is one a restore can start from and
+// finish (lease.ListedCopy.Restorable), this box may fill the host's own
+// location, and the replica restores clean (restoreOnce, which keeps the
+// checked file for open). The restore runs once per listing: the verified
+// listing is the report's Staged, and a pass whose listing equals the last
+// report's, with db OK there and the file still here, does not restore again.
+// The report is this move's, so the seal it was verified against is the same
+// immutable one.
+//
+// Once the location is promoted it is the instance's, and the staged copy is
+// neither checked nor restored.
 func (r *landRun) db(ctx context.Context) {
 	cfg := r.cfg()
+	promoted, err := offlinePromoted(ctx, r.s, r.promotedRecord())
+	if err != nil {
+		r.landWaitErr("db", "the staged replica could not be verified this pass", err)
+		return
+	}
+	if promoted {
+		r.ok("db")
+		return
+	}
 	st, err := r.store(ctx)
 	if err != nil {
 		r.landWaitErr("db", "the staged replica could not be listed", err)
 		return
 	}
-	prefix := activator.MovesPrefix(r.host)
+	prefix := moves.OfflineReplicaPrefix(r.host, r.m.ID)
 	objs, err := st.List(ctx, cfg.OwnBucket, prefix)
 	if err != nil {
 		r.landWaitErr("db", "the staged replica could not be listed", err)
 		return
 	}
-	got := make(map[string]moves.StagedObject, len(objs))
-	for k, o := range objs {
-		got[strings.TrimPrefix(k, prefix)] = moves.StagedObject{Size: o.Size, ETag: o.ETag}
-	}
+	got := stagedObjects(objs, prefix)
 	if len(r.seal.Staged) == 0 {
 		r.landFail("db", "the seal staged nothing")
 		return
 	}
 	if diff := stagedDiff(r.seal.Staged, got); diff != "" {
-		r.w.notice(r.host+"#offline-land-db", "moves: %s: offline move %s: the staged replica differs from the seal's: %s", r.host, r.m.ID, diff)
+		r.w.notice(r.failKey("db", "differs"), "moves: %s: offline move %s: the staged replica differs from the seal's: %s", r.host, r.m.ID, diff)
 		r.landFail("db", "the staged replica is not the one the seal staged")
 		return
 	}
 	if final := replicaPosition(objs, prefix); final != r.seal.FinalTXID {
-		r.w.notice(r.host+"#offline-land-db", "moves: %s: offline move %s: the staged replica ends at TXID %d, the seal at %d", r.host, r.m.ID, final, r.seal.FinalTXID)
+		r.w.notice(r.failKey("db", "position"), "moves: %s: offline move %s: the staged replica ends at TXID %d, the seal at %d", r.host, r.m.ID, final, r.seal.FinalTXID)
 		r.landFail("db", "the staged replica does not end at the sealed position")
 		return
 	}
-	if p := r.prev; p != nil && p.Items["db"].OK && reflect.DeepEqual(p.Staged, got) {
+	// What the first wake would refuse, asked while the move can still go
+	// back: a chain no restore can start from or finish, a file too short to
+	// be one, or two formats side by side, where the one a cold wake takes
+	// depends on their times.
+	switch err := lease.ClassifyListing(prefix, objs).Restorable(ctx); {
+	case errors.Is(err, lease.ErrNoRestorableBackup):
+		r.landFailErr("db", "the staged replica does not restore clean", err)
+		return
+	case err != nil:
+		r.landWaitErr("db", "the staged replica could not be verified this pass", err)
+		return
+	}
+	// Asked here, while the move can still go back: open fills the location.
+	switch err := cfg.refuseGenerationsMove(ctx, cfg.OwnBucket, r.ownLocation(), cfg.OwnBucketRegion); {
+	case errors.Is(err, lease.ErrGenerationsMove):
+		r.landFailErr("db", generationsAtTarget, err)
+		return
+	case err != nil:
+		r.landWaitErr("db", "the staged replica could not be verified this pass", err)
+		return
+	}
+	if p := r.prev; p != nil && p.Items["db"].OK && reflect.DeepEqual(p.Staged, got) && lexists(r.warmFile()) {
 		r.staged = got
 		r.ok("db")
 		return
 	}
-	dir := moves.OfflineParkDir(cfg.DataDir, r.host, r.m.ID, moves.OfflineParkVerify)
-	if dir == "" {
-		r.landFail("db", "the staged replica does not restore clean")
+	switch err := r.restoreOnce(ctx, prefix); {
+	case errors.Is(err, lease.ErrNoRestorableBackup):
+		r.landFailErr("db", "the staged replica does not restore clean", err)
 		return
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	case err != nil:
 		r.landWaitErr("db", "the staged replica could not be verified this pass", err)
 		return
 	}
-	defer os.RemoveAll(dir)
-	if _, err := lease.VerifyReplica(ctx, cfg.OwnBucket, strings.TrimSuffix(prefix, "/"), cfg.OwnBucketRegion, dir); err != nil {
-		r.landFailErr("db", "the staged replica does not restore clean", err)
-		return
-	}
+	r.crashed = r.w.landCrash("restored")
 	r.staged = got
 	r.ok("db")
 }
@@ -1882,7 +1954,7 @@ func (r *landRun) release(ctx context.Context) {
 		return
 	}
 	if v != r.seal.Release {
-		r.w.notice(r.host+"#offline-land-release", "moves: %s: offline move %s: the channel points at %q, the seal recorded %q", r.host, r.m.ID, v, r.seal.Release)
+		r.w.notice(r.failKey("release", "channel"), "moves: %s: offline move %s: the channel points at %q, the seal recorded %q", r.host, r.m.ID, v, r.seal.Release)
 		r.landFail("release", "the channel points at another build than the sealed one")
 		return
 	}

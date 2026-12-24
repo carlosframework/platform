@@ -595,3 +595,34 @@ func TestHandHold(t *testing.T) {
 		t.Fatalf("row changed by a malformed hand-over: %+v", rt)
 	}
 }
+
+// A release is on disk when it returns, though the registry's other writes are
+// not: a box that opens a move writes its own marker next, and must not find
+// the row held again after a power cut.
+func TestAReleaseIsSynced(t *testing.T) {
+	for name, release := range map[string]func(r *Registry) (bool, error){
+		"ReleaseHold":    func(r *Registry) (bool, error) { return r.ReleaseHold("h", holdOpA) },
+		"ReleaseHoldSeq": func(r *Registry) (bool, error) { return r.ReleaseHoldSeq("h", holdOpA, Pair{1, 1}) },
+	} {
+		r, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if err := r.Upsert(Route{Host: "h", Kind: "instance", Status: "landing", HoldOp: holdOpA}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.sql.Exec(`CREATE TRIGGER synced BEFORE UPDATE ON routes BEGIN SELECT CASE WHEN (SELECT synchronous FROM pragma_synchronous) != 2 THEN RAISE(ABORT, 'not synced') END; END`); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.SetStatus("h", "ready"); err == nil {
+			t.Fatal("fixture: an ordinary write is synced, so the trigger proves nothing")
+		}
+		if ok, err := release(r); !ok || err != nil {
+			t.Errorf("%s: %v %v", name, ok, err)
+		}
+		if ok, err := release(r); ok || err != nil {
+			t.Errorf("%s again: %v %v", name, ok, err)
+		}
+	}
+}

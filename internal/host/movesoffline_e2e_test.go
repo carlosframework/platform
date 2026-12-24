@@ -223,6 +223,14 @@ type e2eWorld struct {
 	// pool is uk-pool when the world has one (landOpts.poolBox): a box in
 	// uk that serves only cohort1, ticked beside the others.
 	pool *offBox
+	// deaths are the agents armed to stop at a crash point (dieWhen), and
+	// stops the points agents stopped at.
+	deaths map[*offBox]*e2eDeath
+	stops  []string
+	// recordByHand: the scene writes the record without running every box, so
+	// a box's row may be older than the record, and tickAt does not check for
+	// one writer.
+	recordByHand bool
 }
 
 // boxes are the world's boxes in the order they tick.
@@ -534,13 +542,22 @@ func (w *e2eWorld) tick(b *offBox) {
 	w.tickAt(b, time.Now())
 }
 
-// tickAt is tick with the boxes' clock reading at.
+// tickAt is tick with the boxes' clock reading at. An agent that stopped in it
+// (dieWhen) is started again. Whatever happened, the instance has one writer
+// at most (not checked in a recordByHand scene).
 func (w *e2eWorld) tickAt(b *offBox, at time.Time) {
 	w.t.Helper()
 	w.setBoxClock(at)
 	b.reconcile()
 	w.publish(b)
 	b.pass()
+	if d := w.deaths[b]; d != nil && d.at != "" {
+		w.stops = append(w.stops, d.at)
+		w.startAgent(b)
+	}
+	if !w.recordByHand {
+		w.requireOneWriter()
+	}
 }
 
 func (w *e2eWorld) setBoxClock(at time.Time) {
@@ -769,15 +786,22 @@ func (w *e2eWorld) requireClosedWriteSet(when string) {
 			t.Errorf("%s: data-ie written outside the move's keys: %s", when, k)
 		}
 	}
+	// The instance's own location is written from open on, and never by a
+	// move that went back.
+	_, _, err = w.wd.s.Get(context.Background(), moves.OfflinePromotedKey(offHost, w.id))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	promoted := err == nil
 	for _, k := range w.newBucketKeys(sealUK, w.bucketsAt[sealUK]) {
-		if !strings.HasPrefix(k, activator.MovesPrefix(offHost)) && !strings.HasPrefix(k, moves.OfflineArchivePrefix(offHost, w.id)) {
+		if !strings.HasPrefix(k, moves.OfflineArchivePrefix(offHost, w.id)) && !(promoted && strings.HasPrefix(k, loc)) {
 			t.Errorf("%s: data-uk written outside the move's keys: %s", when, k)
 		}
 	}
 }
 
-// begin captures the state the move is judged against, then starts it
-// through the door and ticks until the seal door would accept.
+// begin captures the state the move is judged against, then stages and
+// starts it through the doors and ticks until the seal door would accept.
 func (w *e2eWorld) begin() {
 	t := w.t
 	t.Helper()
@@ -793,11 +817,12 @@ func (w *e2eWorld) begin() {
 	w.storeMark = w.rs.mark()
 	w.snapBuckets()
 
-	v := w.accept("", `{"region":"uk"}`, provision.OfflineStopping)
-	w.id = v.ID
+	w.id = w.accept("stage", `{"region":"uk"}`, provision.OfflineStaging).ID
 	if !strings.HasPrefix(w.id, "mv_") {
 		t.Fatalf("move id %q", w.id)
 	}
+	w.until("a good stage", nextIs("start"))
+	w.accept("", `{"region":"uk"}`, provision.OfflineStopping)
 	w.until("the source's stop", nextIs("seal"))
 	w.requireRecordDiff("after start")
 	if w.ie.lists(offHost) {
@@ -1027,9 +1052,9 @@ func (w *e2eWorld) sealDigest() string {
 	return r.TimersDigest
 }
 
-// firstWake is the target's first wake: the real exec backend's restore
-// promotes moves/<host>/ into data-uk's own prefix, and the database passes
-// the integrity check holding every row written before the stop.
+// firstWake is the target's first wake: the real exec backend finds the
+// database open put in place, and it passes the integrity check holding
+// every row written before the stop.
 func (w *e2eWorld) firstWake() {
 	t := w.t
 	t.Helper()
@@ -1054,9 +1079,6 @@ func (w *e2eWorld) firstWake() {
 	}
 	if n := countRows(t, rt.DBPath); n != w.rows {
 		t.Fatalf("the target restored %d rows, want %d", n, w.rows)
-	}
-	if got := w.s3.current(t, sealUK, activator.MovesPrefix(offHost)); len(got) != 0 {
-		t.Fatalf("staging left after the promotion: %v", keysOf(got))
 	}
 }
 
@@ -1252,7 +1274,7 @@ func offlineOpenWaitsForTheAdmissionRecord(t *testing.T) {
 	if err := w.rs.Delete(ctx, admitted); err != nil {
 		t.Fatal(err)
 	}
-	for key := range w.s3.current(t, sealUK, moves.OfflineArchivePrefix(offHost, w.id)) {
+	for _, key := range archiveKeys(w.s3.current(t, sealUK, moves.OfflineArchivePrefix(offHost, w.id))) {
 		w.s3.f.BareDelete(sealUK, key)
 	}
 	w.uk.w.landAdmitted.Delete(offHost)
@@ -1408,8 +1430,9 @@ func (l *e2eLoops) after(gap time.Duration) {
 	if gap > 0 {
 		// Without the re-assert, a door would read the reports as the bump's
 		// passes left them: older than it believes. The status view says
-		// so, and never as a process (MV-O31).
-		if v := l.w.status(); v.Next != "" || !strings.Contains(v.Waiting, "is not current") {
+		// so, and never as a process (MV-O31). A stage round's report has no
+		// age: it answers the request the record still carries.
+		if v := l.w.status(); v.State != provision.OfflineStaging && (v.Next != "" || !strings.Contains(v.Waiting, "is not current")) {
 			t.Fatalf("%s behind the bump, the view read %+v; want a report that is not current", gap, v)
 		}
 	}
@@ -1466,7 +1489,6 @@ func offlineMoveDoorsApart(t *testing.T, gap time.Duration) {
 	for _, tm := range timers {
 		w.srcTimers[tm.Name] = tm
 	}
-	began := time.Now()
 	var took []string
 	timed := func(name string, f func()) {
 		at := time.Now()
@@ -1474,8 +1496,14 @@ func offlineMoveDoorsApart(t *testing.T, gap time.Duration) {
 		took = append(took, fmt.Sprintf("%s %s", name, time.Since(at).Round(time.Millisecond)))
 	}
 
+	timed("stage", func() {
+		w.id = door("stage", `{"region":"uk"}`, provision.OfflineStaging).ID
+		l.after(gap)
+	})
+	next("stage", "start")
+	began := time.Now()
 	timed("start", func() {
-		w.id = door("", `{"region":"uk"}`, provision.OfflineStopping).ID
+		door("", `{"region":"uk"}`, provision.OfflineStopping)
 		l.after(gap)
 	})
 	next("start", "seal")
@@ -1612,6 +1640,7 @@ func offlineMoveDone(t *testing.T, opts landOpts) {
 		t.Fatalf("data-ie after finish: %v", err)
 	}
 	held.Release(ctx)
+	w.requireServes(w.uk)
 }
 
 // requireSourceSchedulerQuiet is harness Run 9's defect 8. After open the
@@ -1776,12 +1805,18 @@ func offlineMoveRollback(t *testing.T) {
 	if w.uk.lists(offHost) {
 		t.Fatal("uk-box lists the host after the abort")
 	}
-	// Both staging prefixes are empty, and data-uk's own prefix untouched.
-	for _, p := range []string{activator.MovesPrefix(offHost), moves.OfflineArchivePrefix(offHost, w.id), activator.HibernatePrefix(sealPrefix, offHost) + "/"} {
+	// The staged replica is gone and the archive kept, and data-uk's own
+	// prefix untouched.
+	if got := archiveKeys(w.s3.current(t, sealUK, moves.OfflineArchivePrefix(offHost, w.id))); len(got) != 4 {
+		t.Fatalf("the abort left %v of the archive, want its four objects", got)
+	}
+	for _, p := range []string{activator.MovesPrefix(offHost), moves.OfflineReplicaPrefix(offHost, w.id), activator.HibernatePrefix(sealPrefix, offHost) + "/"} {
 		if got := w.s3.current(t, sealUK, p); len(got) != 0 {
 			t.Fatalf("data-uk %s holds %v after the abort", p, keysOf(got))
 		}
 	}
+
+	w.requireServes(w.ie, keptArchive(w.id)...)
 
 	// The source serves again with no write lost: the wake takes the
 	// lease, the warm cache is the database, and it holds every row; so
@@ -1906,6 +1941,7 @@ func offlineMoveAbortedFromLanded(t *testing.T) {
 	if rec := w.wd.record(); rec.MoveSeq != 3 || rec.Move != nil {
 		t.Fatalf("after finish the record is at move_seq %d, move %+v", rec.MoveSeq, rec.Move)
 	}
+	w.requireServes(w.ie, keptArchive(w.id)...)
 }
 
 // The target's open releases from the record it observes under the locks,
@@ -1928,7 +1964,7 @@ func offlineReleaseSkipsAMovedRecord(t *testing.T) {
 			return
 		}
 		moved++
-		w.wd.move(provision.OfflineFinishingTransition(w.id))
+		w.wd.move(provision.OfflineFinishingTransition(w.id, nil))
 	}
 	w.tick(w.uk)
 	if moved != 1 {
@@ -2289,11 +2325,14 @@ func (e2eQuiet) Unread(bool, time.Duration)                                    {
 // wake (fastTick has taken the serial; the pass does not run), as a box
 // whose read of the bump was lost.
 type e2eSerialOnly struct {
-	w        *e2eWorld
-	fast     map[*offBox]*fastDeps
-	clock    func() time.Time // the boxes' clock, which their reports are written by
-	tickAt   time.Time
-	deaf     func(b *offBox) bool
+	w      *e2eWorld
+	fast   map[*offBox]*fastDeps
+	clock  func() time.Time // the boxes' clock, which their reports are written by
+	tickAt time.Time
+	deaf   func(b *offBox) bool
+	// stop, when set, may arm the agent to stop part way through the pass it
+	// is about to run (simStops). An agent that starts again runs its passes.
+	stop     func(b *offBox)
 	passes   int
 	missed   int
 	rendered string // the move whose source config was rendered
@@ -2308,7 +2347,14 @@ func (w *e2eWorld) serialOnly(deaf func(b *offBox) bool, clock func() time.Time)
 				return
 			}
 			s.passes++
+			if s.stop != nil {
+				s.stop(b)
+			}
+			before := len(w.stops)
 			w.tickAt(b, s.clock())
+			if len(w.stops) > before {
+				w.tickAt(b, s.clock())
+			}
 		}}
 	}
 	s.round() // the boot read seeds each box's serial
@@ -2475,6 +2521,7 @@ func TestOfflineMoveRunE2E(t *testing.T) {
 		if rt := w.ie.row(offHost); rt != nil {
 			t.Fatalf("ie-box still has a row after finish: %+v", rt)
 		}
+		w.requireServes(w.uk)
 		t.Logf("%d ticks, %d serial passes", r.ticks, r.boxes.passes)
 	})
 	// The box that acts on each accepted door's bump, made to miss it.
@@ -2673,7 +2720,8 @@ func TestOfflineMoveRunE2E(t *testing.T) {
 // limit answers, status reads that fail in ways that pass (no answer, a
 // 5xx, a body cut short) and, on some seeds, one that will not (a revoked
 // token, a redirect to a login page, a 200 that is not a status view),
-// Ctrl-Cs wherever one can land, serial wakes a box misses, and a second operator
+// Ctrl-Cs wherever one can land, serial wakes a box misses, agents that stop at
+// a crash point and start again (simStops), and a second operator
 // posting any door by hand between ticks (no id, as the hand verbs send) or
 // taking the host over (abort, finish, a stage of their own). Half the seeds
 // run on short budgets, so the run's own aborts land at random points too.
@@ -2692,7 +2740,10 @@ func TestOfflineMoveRunE2E(t *testing.T) {
 //   - invariant B: a status read that won't pass ends the run at that
 //     read, with nothing sent after it; one that may pass never does;
 //   - invariant C: the run promises an abort only with its own move's
-//     view in hand, in a state abort applies to.
+//     view in hand, in a state abort applies to;
+//   - one writer after every pass, and once a move is done or aborted, every
+//     row acknowledged before the stop and nothing left under moves/ but an
+//     aborted move's archive (movesoffline_e2e_safety_test.go).
 //
 // CI runs offlineRunSimSeeds seeds; OFFLINE_RUN_SIM_SEEDS=<n> runs n.
 func TestOfflineMoveRunSimulation(t *testing.T) {
@@ -2715,7 +2766,8 @@ func TestOfflineMoveRunSimulation(t *testing.T) {
 	if !t.Failed() && seeds >= offlineRunSimSeeds &&
 		(all.done == 0 || all.aborted == 0 || all.stopped == 0 || all.refused == 0 || all.runAborts == 0 || all.lost == 0 || all.missed == 0 || all.handWrites == 0 ||
 			all.pressAbort == 0 || all.pressOpen == 0 || all.pressStop == 0 ||
-			all.limited == 0 || all.unread == 0 || all.gone == 0 || all.goneFirst == 0) {
+			all.limited == 0 || all.unread == 0 || all.gone == 0 || all.goneFirst == 0 ||
+			all.stops == 0 || all.stopsOnce == 0) {
 		t.Fatalf("the seeds did not exercise every fault and ending: %+v", all)
 	}
 }
@@ -2761,6 +2813,9 @@ type offlineRunSimTally struct {
 	// got no view. gone: runs a status read that won't pass ended, and
 	// goneFirst those it ended before any view.
 	limited, unread, gone, goneFirst int
+	// stops: agents that stopped at a crash point, and stopsOnce those at a
+	// point around the promotion, the release, the finish or the revert.
+	stops, stopsOnce int
 }
 
 func (a *offlineRunSimTally) add(b offlineRunSimTally) {
@@ -2784,6 +2839,19 @@ func (a *offlineRunSimTally) add(b offlineRunSimTally) {
 	a.unread += b.unread
 	a.gone += b.gone
 	a.goneFirst += b.goneFirst
+	a.stops += b.stops
+	a.stopsOnce += b.stopsOnce
+}
+
+// stopsTally counts the points the agents of one run stopped at.
+func stopsTally(stops []string) offlineRunSimTally {
+	tally := offlineRunSimTally{stops: len(stops)}
+	for _, p := range stops {
+		if slices.Contains(simStopsOnce, p) {
+			tally.stopsOnce++
+		}
+	}
+	return tally
 }
 
 func offlineRunSim(t *testing.T, seed uint64) offlineRunSimTally {
@@ -2900,9 +2968,11 @@ func offlineRunSim(t *testing.T, seed uint64) offlineRunSimTally {
 		}
 		return offlinerun.Exchange{}, false
 	}
+	r.boxes.stop = w.simStops(seed)
 	done := r.run(3000)
 
-	var tally offlineRunSimTally
+	r.boxes.stop = nil // the agents still up stay up
+	tally := stopsTally(w.stops)
 	tally.missed, tally.ticks = r.boxes.missed, r.ticks
 	tally.pressed = pressed
 	for _, k := range watch.kinds {
@@ -3095,6 +3165,7 @@ func offlineRunSim(t *testing.T, seed uint64) offlineRunSimTally {
 		if rt := w.uk.row(offHost); rt == nil || rt.Status != "ready" || rt.HoldOp != "" {
 			fail("done, but uk-box's row is %+v", rt)
 		}
+		w.requireEnded(mine, true)
 	case offlinerun.ExitAborted:
 		tally.aborted++
 		if done.Reason != offlinerun.ReasonAborted || end.state != "none" || end.last == nil || end.last.ID != mine || end.last.Outcome != "aborted" {
@@ -3109,6 +3180,7 @@ func offlineRunSim(t *testing.T, seed uint64) offlineRunSimTally {
 		if rt := w.ie.row(offHost); rt == nil || rt.HoldOp != "" || !w.ie.lists(offHost) {
 			fail("aborted, but ie-box's row is %+v (listed %v)", rt, w.ie.lists(offHost))
 		}
+		w.requireEnded(mine, false)
 	case offlinerun.ExitRefused:
 		tally.refused++
 		if runs := r.doors.runVerbs(); len(runs) != 1 || mine != "" {

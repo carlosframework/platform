@@ -706,7 +706,7 @@ MV-O181 is the usage line with `stage` added. It replaces MV-O56, whose withdraw
 | MV-O186 | move.go | Waiting for the first staging round of <host>. | approved |
 | MV-O187 | move.go | Removing the staged copy of <host> from <to>. | approved |
 | MV-O188 | move.go | The staged copy of <host> is removed. Run carlos move offline finish --host <host> to end the move. | approved |
-| MV-O189 | docs/site/cli.md | `stage` is optional and comes before `start`. It copies the instance's data to the region it moves to while the instance keeps serving, and each time it runs it copies only what is new. The more it has copied, the less is left to copy while the instance is offline. Until `start`, `abort` removes the staged copy and the instance is never offline. | approved |
+| MV-O189 | docs/site/cli.md | `stage` comes before `start`. It copies the instance's data to the region it moves to while the instance keeps serving, and each time it runs it copies only what is new. The more it has copied, the less is left to copy while the instance is offline. `start` is refused until the latest `stage` has finished. Until `start`, `abort` removes the staged copy and the instance is never offline. | approved |
 
 Three more console door refusals for a staged move (`internal/console/apiinstancemove_offline.go`, Astra round 2), approved by Luna 2026-10-21 (MV-O192 as Luna rewrote it). MV-O190 is what `start` and `seal` answer when the box that staged the instance (the stager, pinned on the record at the stage) no longer publishes an edges file in the source region: its absence is not proof that it stopped copying, so the step waits for it or the operator aborts. `<box>` is the stager, `<from>` the source region's name. MV-O191 is the stage door's refusal of a target whose data bucket is a source box's own, where a staged copy would replace the serving replica. MV-O192 is what `stage`, `start` and `seal` answer once the target publishes another data bucket or region than the one the stage fixed on the record: the staged copy is in the stored bucket and is never followed elsewhere.
 
@@ -868,3 +868,43 @@ with the approved MV-O117. Paul approved MV-O213 and MV-N531 as written (copy re
 |---|---|---|---|
 | MV-O213 | internal/host/movesoffline_seal.go | <host> keeps a file or folder its owner could not read after the move: <path>. Give its owner read access (and search access, for a folder) and seal again, or abort the move. | approved |
 | MV-N531 | internal/moves/archive/inspect.go | archive: an entry its owner cannot read does not move: <path> has mode <mode> | approved |
+
+## Offline move: refused before the instance goes offline
+
+Sentences of `docs/superpowers/plans/2026-12-22-quick-moves-1-safe-copies.md`,
+in the order QM-2, QM-6, QM-3, QM-9, QM-10, QM-11. A stage round's error and
+the seal's `db` reason: MV-O214 when the target's bucket holds a copy at
+`moves/<host>/`, which no offline move writes; MV-O216 when the source's own
+bucket does; MV-O218 when the instance's own backup can't be restored, whose
+cause is in the box's log. MV-O215 is the `row` item's reason when the row is
+open on a box that has no record of opening the move. MV-O217 is the landing's
+`db` reason; the error behind it is in the box's log. MV-O219 is the start
+door's 409 when nothing is staged. Paul approved MV-O214 and MV-O215 as written
+on 2026-12-22, and the rest on 2026-12-23.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O214 | internal/host/movesoffline_stage.go | the region it moves to already holds a staged copy of <host> from another move. an operator has to look at it first | approved |
+| MV-O215 | internal/host/movesoffline_place.go | this box did not open the move. it may have been rebuilt since the landing | approved |
+| MV-O216 | internal/host/movesoffline_stage.go | <host> has a staged copy in its own region from an earlier move. an operator has to look at it first | approved |
+| MV-O217 | internal/host/movesoffline_land.go | the target region already has region HA data for this instance. moves do not support that yet | approved |
+| MV-O218 | internal/host/movesoffline_stage.go | the backup of <host> cannot be restored as it is, so it cannot be moved. see the offline move runbook | approved |
+| MV-O219 | internal/console/apiinstancemove_offline.go | stage <host> first, with carlos move offline stage --host <host> --to <region>. nothing went offline | approved |
+
+The page of an abort that kept the sealed archive, QM-4 and QM-5 of the same
+plan: MV-O220 is its subject and MV-O221 its body. `<box>` is the sealer's box,
+which no longer has the files, and `<prefix>` is `moves/@offline/<host>/<id>/`.
+Paul approved both as written on 2026-12-22.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O220 | internal/host/movesoffline_seal.go | <host> went back without its files | approved |
+| MV-O221 | internal/host/movesoffline_seal.go | The offline move <id> of <host> was aborted, and <box> does not have the files the move sealed. They are kept in the target region's bucket at <prefix>. Put them back before the app is used. | approved |
+
+A start needs a finished stage, and a stage can fail on what it finds (quick moves,
+slice 1). MV-O189 above is reworded for the first, and MV-O222 is new for the
+second. Paul approved both as written on 2026-12-23.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O222 | docs/site/cli.md | `stage` fails if the instance's backup cannot be restored, or if either region still holds a copy from another move. The instance keeps serving, and `status` says what was found. | approved |

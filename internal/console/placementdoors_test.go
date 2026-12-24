@@ -93,46 +93,22 @@ func TestCreateDoorRefusesEveryKindIntoAnUnreachableRegion(t *testing.T) {
 	}
 }
 
-// The move door's bar is the target's published STAGING bucket, and it is
-// unconditional. internal/host's moveTargets drops any target whose edges
-// file carries no data_bucket, and runMoveRound then answers "publishes no
-// data bucket yet — waiting" forever, so a door that admitted the move would
-// wedge a LIVE instance's residence on a lane that does not exist.
-func TestMoveDoorRequiresAStagingBucket(t *testing.T) {
-	fx, token := instanceFixture(t, "code-inst-movestaging")
+// An old writer's edges file says nothing about hosting. Unknown is not no:
+// the region is reachable, so it still takes a create.
+func TestCreateIntoARegionOfUnknownHosting(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-unknownhosting")
 	m := titoManifest()
 	m.Regions = nil
 	m.Pool = ""
 	enableInstances(t, fx, "titogo", m)
-	// uk is an old writer: reachable, eligible to HOST (unknown is not no),
-	// but it publishes no bucket coordinates, so it can take no move.
 	putEdges(t, fx, map[string]string{
 		"uk-box": `{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","hosts":{}}`,
 		"ie-box": `{"v":1,"box":"ie-box","eip":"5.6.7.8","placement":"ie","data_bucket":"carlos-ie","hibernation_configured":true,"hosts":{}}`,
 	})
 	u := instancesURL(fx, "bab", "titogo")
 
-	// uk IS a legal create target — unknown hosting stays eligible. This
-	// instance is created in ie, though, so the move below is a genuine
-	// cross-region request and cannot be refused by the same-region conflict
-	// instead of by the bar under test.
-	if code, _, out := rawReq(t, http.MethodPost, u, token,
-		`{"host":"mover.go.tito.io","region":"ie"}`); code != http.StatusCreated {
-		t.Fatalf("create into ie = %d %s, want 201", code, out)
-	}
 	if code, _, out := rawReq(t, http.MethodPost, u, token,
 		`{"host":"stayer.go.tito.io","region":"uk"}`); code != http.StatusCreated {
 		t.Fatalf("create into an unknown-hosting region = %d %s, want 201 — unknown is not no", code, out)
-	}
-	// uk is NOT a legal move target: it publishes no staging bucket.
-	code, _, out := rawReq(t, http.MethodPost, u+"/mover.go.tito.io/move", token, `{"region":"uk"}`)
-	if code != http.StatusBadRequest {
-		t.Fatalf("move to a region with no staging bucket = %d %s, want 400", code, out)
-	}
-	if !strings.Contains(out, "staging bucket") {
-		t.Errorf("refusal %q should name the missing staging bucket — the worker's own reason", out)
-	}
-	if !strings.Contains(out, "ie") {
-		t.Errorf("refusal %q should list the regions that can take a move", out)
 	}
 }

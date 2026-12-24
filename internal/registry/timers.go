@@ -360,14 +360,19 @@ func (r *Registry) CountTimers(host, kind string) (int, error) {
 // PruneTimers: rows for hosts no longer routed here, and finished once-rows
 // older than doneBefore.
 //
-// An empty alive set deletes EVERY row. That is the right answer for a
-// genuinely empty registry — routes and timers live in the same file, so
-// every row really is orphaned — but it is a wipe, and there are two callers
-// now: schedule.Converger.Pass (every pass, on a box with a deploy store) and
+// A row is an orphan only when its host is not in alive and has no route at
+// the moment of the delete. alive is a list the caller made earlier: the
+// converger reads storage in between, and a host that arrived meanwhile, a
+// moved instance held for its landing say, has timers with no other copy
+// here. So the routes are read in the same statement, and alive can only keep
+// more rows, never fewer.
+//
+// An empty alive set therefore deletes the rows of every host with no route,
+// which is every row of a registry with no routes. The two callers are
+// schedule.Converger.Pass (every pass, on a box with a deploy store) and
 // schedule.Runner.prune (daily, on every box). Both build alive from the
-// registry's own route list; the runner declines the sweep outright when that
-// list is empty rather than hand the wipe over. A third caller should do the
-// same, or say in its own comment why the wipe is what it wants.
+// registry's own route list, and the runner declines the sweep outright when
+// that list is empty.
 func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, error) {
 	if r.remote != nil {
 		out, err := r.remote.call(context.Background(), remoteRequest{Method: "PruneTimers", Alive: alive, DoneBefore: doneBefore}, nil)
@@ -378,14 +383,14 @@ func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, er
 	for h := range alive {
 		hosts = append(hosts, h)
 	}
-	q := `DELETE FROM timers WHERE (kind='once' AND next_at=0 AND last_at < ?)`
+	q := `DELETE FROM timers WHERE (kind='once' AND next_at=0 AND last_at < ?)` +
+		` OR (NOT EXISTS (SELECT 1 FROM routes WHERE routes.host = timers.host)`
 	args := []any{doneBefore}
-	if len(hosts) == 0 {
-		q += ` OR 1=1`
-	} else {
-		q += ` OR host NOT IN (?` + strings.Repeat(",?", len(hosts)-1) + `)`
+	if len(hosts) > 0 {
+		q += ` AND host NOT IN (?` + strings.Repeat(",?", len(hosts)-1) + `)`
 		args = append(args, hosts...)
 	}
+	q += `)`
 	res, err := r.sql.Exec(q, args...)
 	if err != nil {
 		return 0, err

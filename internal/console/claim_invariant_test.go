@@ -123,8 +123,10 @@ var claimUnsupported = map[string]string{
 	claimInteractiveUnsupportedMsg: "a session launches a tty unit the claim's isolated root protocol has no reservation for (#250); " +
 		"every session route refuses before it reads anything",
 	claimHostResolveUnsupportedMsg: "host-loss declaration/readmission changes claim roots; the existing service has no scoped lifecycle grant in this slice",
-	claimMoveUnsupportedMsg: "instance move request, cut and abort rewrite the record's move journal, " +
+	claimMoveUnsupportedMsg: "instance move cut and abort (and the request, with Phase 1 on) rewrite the record's move journal, " +
 		"which only the unbuilt host-claim Moves protocol may do under its own operation",
+	movesNotEnabled: "with Phase 1 off the instance move request door starts nothing, on this console or any other (#1094); " +
+		"it refuses after its gate and before it reads the body or writes anything",
 	claimSigninUnsupportedMsg: "a sign-in gate needs the lifetimes record mode (sign-in gate spec §22 item 5, R14); " +
 		"every sign-in door refuses before any app read and the sign-in workers return at once",
 	claimOfflineMoveUnsupportedMsg: "the offline operator move (MV-O20) is only for consoles with host claims and Phase 1 moves off; " +

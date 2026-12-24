@@ -236,8 +236,12 @@ type Watcher interface {
 // wait or send again (doors.go). So nothing is sent that was not decided
 // from the latest view and passed the gate.
 type Runner struct {
-	Doors      Doors
-	Probe      func(ctx context.Context) int
+	Doors Doors
+	Probe func(ctx context.Context) int
+	// FromApp says whether the latest probe's answer came from the moved
+	// app. Only such an answer ends the pause the run reports (ServedAgo);
+	// what counts as answering is Probe's status alone. Nil: every one does.
+	FromApp    func() bool
 	Policy     Policy
 	Clock      func() time.Duration
 	After      func(d time.Duration) <-chan time.Time
@@ -258,6 +262,10 @@ type Runner struct {
 	// limited: the rate limit answered the POST just dispatched; the next
 	// wait is the back-off.
 	limited bool
+	// answered: the app answered 2xx after the run saw the move open;
+	// answeredAt is when it first had, by Clock.
+	answered   bool
+	answeredAt time.Duration
 }
 
 // Step reads status once, decides, and performs at most one action through
@@ -355,7 +363,12 @@ func (r *Runner) dispatch(ctx context.Context, v View, m Memory) (Memory, *Done)
 		case Probe:
 			m = next
 			code := r.Probe(ctx)
-			m = m.Probed(code >= 200 && code <= 299)
+			ok := code >= 200 && code <= 299
+			// Decide probes only from a view that shows the move open.
+			if ok && !r.answered && (r.FromApp == nil || r.FromApp()) {
+				r.answered, r.answeredAt = true, r.Clock()
+			}
+			m = m.Probed(ok)
 			r.Watch.Acted(a, Result{Status: code}, m)
 		}
 		return m, nil
@@ -528,6 +541,21 @@ func (r *Runner) judge(m Memory, v View) (Memory, *Done) {
 		r.Watch.Interrupted(InterruptAbort, m)
 	}
 	return m, nil
+}
+
+// servedAgo is HTTPDoors.ServedAgo's type, named here because doors.go may
+// not import time (TestDoorsAreSingleShot: the doors never wait).
+type servedAgo = func() (time.Duration, bool)
+
+// ServedAgo is how long ago the app first answered the probe 2xx after the
+// run saw the move open, on the run's own clock; false when it has not, or
+// when the answers were not the app's (FromApp). The time is
+// taken once the answer is in, so it is never longer than the truth.
+func (r *Runner) ServedAgo() (time.Duration, bool) {
+	if !r.answered {
+		return 0, false
+	}
+	return r.Clock() - r.answeredAt, true
 }
 
 // Opened says the run read the move open (or finishing): nothing aborts it.

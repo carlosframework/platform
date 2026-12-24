@@ -1944,7 +1944,9 @@ func (r *Registry) HandHold(host, status, toOp, fromOp string) (bool, error) {
 
 // ReleaseHold is §5.2's one conditional statement: a row leaves a hold only
 // under the op that holds it. false means nothing matched (a late write from a
-// finished operation, an unheld row, or an empty op).
+// finished operation, an unheld row, or an empty op). The release is on disk
+// when it returns, so a caller that then records it elsewhere is never ahead
+// of a registry that lost it to a power cut.
 func (r *Registry) ReleaseHold(host, op string) (bool, error) {
 	if r.remote != nil {
 		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ReleaseHold", Host: host, Op: op}, nil)
@@ -1954,12 +1956,29 @@ func (r *Registry) ReleaseHold(host, op string) (bool, error) {
 	if op == "" {
 		return false, nil
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '' WHERE host = ? AND kind <> 'forward' AND hold_op = ?`, host, op)
+	return r.changedDurably(context.Background(), `UPDATE routes SET status = 'ready', hold_op = '' WHERE host = ? AND kind <> 'forward' AND hold_op = ?`, host, op)
+}
+
+// changedDurably runs one statement in its own synced transaction, as inTx
+// does, and says whether it changed a row.
+func (r *Registry) changedDurably(ctx context.Context, stmt string, args ...any) (bool, error) {
+	tx, err := r.beginClaimTransaction(ctx, true)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, stmt, args...)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // DeleteIfHold deletes host's row only while op holds it: the source's row
@@ -2063,7 +2082,7 @@ func (r *Registry) SetHoldIfSeq(host, status, op, expectOp string, pair Pair) (b
 // holds it and only while its incarnation is pair's or 0 (a legacy row held
 // before its record took a lifetime). A release names its lifetime, so a
 // stale release of a predecessor never moves a successor's row. false means
-// nothing matched.
+// nothing matched. It is as durable as ReleaseHold.
 func (r *Registry) ReleaseHoldSeq(host, op string, pair Pair) (bool, error) {
 	if r.remote != nil {
 		out, err := r.remote.call(context.Background(), remoteRequest{Method: "ReleaseHoldSeq", Host: host, Op: op, Pair: pair}, nil)
@@ -2073,13 +2092,8 @@ func (r *Registry) ReleaseHoldSeq(host, op string, pair Pair) (bool, error) {
 	if op == "" {
 		return false, nil
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '', incarnation = ?, serving_seq = ? WHERE host = ? AND kind <> 'forward' AND hold_op = ? AND (incarnation = ? OR incarnation = 0)`,
+	return r.changedDurably(context.Background(), `UPDATE routes SET status = 'ready', hold_op = '', incarnation = ?, serving_seq = ? WHERE host = ? AND kind <> 'forward' AND hold_op = ? AND (incarnation = ? OR incarnation = 0)`,
 		pair.Incarnation, pair.ServingSeq, host, op, pair.Incarnation)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
 }
 
 // InstallLifetimeIf moves an unheld row from the pair expect to next in one

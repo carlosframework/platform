@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -902,7 +903,7 @@ func TestReconcileInstallsTheRecordsPairOnAMintedRow(t *testing.T) {
 		muts         []func(*Record) error
 	}{
 		{"after finish", "uk", append(append([]func(*Record) error{startAs(pairMove)}, throughLanded(pairMove)...),
-			OfflineOpenTransition(pairMove, pairNow.Add(time.Hour)), OfflineFinishingTransition(pairMove), OfflineFinish(pairMove, pairNow.Add(2*time.Hour)))},
+			OfflineOpenTransition(pairMove, pairNow.Add(time.Hour)), OfflineFinishingTransition(pairMove, nil), OfflineFinish(pairMove, pairNow.Add(2*time.Hour)))},
 		{"after abort then finish", "ie", []func(*Record) error{startAs(pairMove), OfflineAbort(pairMove), OfflineFinish(pairMove, pairNow.Add(time.Hour))}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -938,7 +939,7 @@ func TestAnExistingRowKeepsOpenSequenceThroughFinish(t *testing.T) {
 		t.Fatalf("open's release: %v %v", ok, err)
 	}
 	x.pairIs(t, registry.Pair{Incarnation: 1, ServingSeq: 2}, "ready", "")
-	for _, mut := range []func(*Record) error{OfflineFinishingTransition(pairMove), OfflineFinish(pairMove, pairNow.Add(2*time.Hour))} {
+	for _, mut := range []func(*Record) error{OfflineFinishingTransition(pairMove, nil), OfflineFinish(pairMove, pairNow.Add(2*time.Hour))} {
 		x.pass(t)
 		x.move(t, mut)
 		x.pass(t)
@@ -946,6 +947,140 @@ func TestAnExistingRowKeepsOpenSequenceThroughFinish(t *testing.T) {
 	}
 	if rec := x.current(t); rec.MoveSeq != 3 {
 		t.Fatalf("fixture: move_seq %d after finish", rec.MoveSeq)
+	}
+}
+
+// A row missing at open is minted held at open's pair, in the insert itself:
+// it is never ready, not even between two statements. A missing row HoldByRow
+// does not answer for is minted ready.
+func TestReconcileHoldByRowHoldsOnlyAMint(t *testing.T) {
+	x := newLifeScene(t)
+	x.cfg.Region = "uk"
+	x.offline()
+	x.cfg.HoldByRow = func(_ context.Context, r Record, row *registry.Route) (string, string, bool, error) {
+		if row == nil && r.Move != nil && r.Move.State == OfflineOpen {
+			return "landing", r.Move.ID, true, nil
+		}
+		return "", "", false, nil
+	}
+	x.lifetime(t, 1, 0)
+	x.move(t, startAs(pairMove))
+	x.move(t, throughLanded(pairMove)...)
+	rec := x.move(t, OfflineOpenTransition(pairMove, pairNow.Add(time.Hour)))
+	written := x.writes(t)
+	for range 2 {
+		x.pass(t)
+		x.pairIs(t, registry.Pair{Incarnation: 1, ServingSeq: 2}, "landing", pairMove)
+	}
+	for i, w := range written() {
+		if w.Status != "landing" || w.Op != pairMove || w.Pair != movePair(rec) {
+			t.Fatalf("write %d of the row: %+v", i, w)
+		}
+	}
+	if ok, err := x.reg.ReleaseHoldSeq(lifeHost, pairMove, movePair(rec)); err != nil || !ok {
+		t.Fatalf("open's release: %v %v", ok, err)
+	}
+	x.pass(t)
+	x.pairIs(t, registry.Pair{Incarnation: 1, ServingSeq: 2}, "ready", "")
+	x.move(t, OfflineFinishingTransition(pairMove, nil))
+	if err := x.reg.Delete(lifeHost); err != nil {
+		t.Fatal(err)
+	}
+	x.pass(t)
+	if rt := x.row(t); rt == nil || rt.Status != "ready" || rt.HoldOp != "" {
+		t.Fatalf("a missing row HoldByRow does not answer for: %+v", rt)
+	}
+}
+
+// A question HoldByRow cannot answer mints nothing, held or ready, and the
+// app is not reported as applied. The next pass asks again.
+func TestReconcileMintsNothingWhenHoldByRowCannotAnswer(t *testing.T) {
+	x := newLifeScene(t)
+	x.cfg.Region = "uk"
+	x.offline()
+	x.lifetime(t, 1, 0)
+	x.move(t, startAs(pairMove))
+	x.move(t, throughLanded(pairMove)...)
+	x.move(t, OfflineOpenTransition(pairMove, pairNow.Add(time.Hour)))
+	var unread error = errors.New("injected")
+	x.cfg.HoldByRow = func(context.Context, Record, *registry.Route) (string, string, bool, error) {
+		return "landing", pairMove, unread == nil, unread
+	}
+	var rep ReconcileReport
+	x.cfg.Report = &rep
+	x.pass(t)
+	if rt := x.row(t); rt != nil {
+		t.Fatalf("minted %+v", rt)
+	}
+	for app, done := range rep.Complete {
+		if done {
+			t.Errorf("%v is reported as applied", app)
+		}
+	}
+	unread = nil
+	x.pass(t)
+	if rt := x.row(t); rt == nil || rt.Status != "landing" || rt.HoldOp != pairMove {
+		t.Fatalf("the next pass minted %+v", rt)
+	}
+}
+
+// HoldByRow is asked about a row that is there too, with that row, and again
+// of the record read just before the write. Its hold lands on the row in
+// place with the hold's pair, and an answer it cannot give changes nothing.
+func TestReconcileHoldByRowHoldsARowThatIsThere(t *testing.T) {
+	x := newLifeScene(t)
+	x.cfg.Region = "uk"
+	x.offline()
+	x.lifetime(t, 1, 0)
+	x.move(t, startAs(pairMove))
+	x.move(t, throughLanded(pairMove)...)
+	rec := x.move(t, OfflineOpenTransition(pairMove, pairNow.Add(time.Hour)))
+	x.pass(t)
+	before := x.row(t)
+	if before == nil || before.Status != "ready" {
+		t.Fatalf("fixture: %+v", before)
+	}
+
+	var rows []registry.Route
+	answer := func(int) (string, string, bool, error) { return "", "", false, errors.New("injected") }
+	x.cfg.HoldByRow = func(_ context.Context, _ Record, row *registry.Route) (string, string, bool, error) {
+		if row == nil {
+			t.Fatal("asked about a missing row")
+		}
+		rows = append(rows, *row)
+		return answer(len(rows))
+	}
+	var rep ReconcileReport
+	x.cfg.Report = &rep
+	same := func(when string, asked int) {
+		t.Helper()
+		rows = nil
+		x.pass(t)
+		if got := x.row(t); got == nil || !reflect.DeepEqual(*got, *before) || len(rows) != asked {
+			t.Fatalf("%s: %+v, was %+v, asked %d times", when, got, before, len(rows))
+		}
+	}
+	same("no answer", 1)
+	for app, done := range rep.Complete {
+		if done {
+			t.Errorf("%v is reported as applied", app)
+		}
+	}
+	answer = func(n int) (string, string, bool, error) { return "landing", pairMove, n == 1, nil }
+	same("no longer asked for by the time of the write", 2)
+	answer = func(n int) (string, string, bool, error) {
+		if n == 1 {
+			return "landing", pairMove, true, nil
+		}
+		return "", "", false, errors.New("injected")
+	}
+	same("no answer by the time of the write", 2)
+
+	answer = func(int) (string, string, bool, error) { return "landing", pairMove, true, nil }
+	x.pass(t)
+	x.pairIs(t, movePair(rec), "landing", pairMove)
+	if got := x.row(t); got.DBPath != before.DBPath || got.Host != before.Host {
+		t.Fatalf("held as %+v, was %+v", got, before)
 	}
 }
 

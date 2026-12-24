@@ -2,8 +2,9 @@
 // (discussion #199). This is a stopgap, not the fix.
 //
 // A hibernating record's replica lives at instances/<host> and a residence
-// move stages one at moves/<host>/. Both are keyed by HOST alone, and
-// deleting the record leaves both behind (deliberately: retiring a record is
+// move stages one at moves/<host>/, or for an offline move at
+// moves/@offline/<host>/<move>/replica/. All are keyed by HOST, and
+// deleting the record leaves them behind (deliberately: retiring a record is
 // not destroying its data). So whoever next creates a record on the same host
 // inherits the old database, on its first wake or through `carlos db pull`.
 // The full fix is being designed separately. Until it lands, the create
@@ -45,6 +46,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -88,7 +90,8 @@ func (s *Server) leftoverOutOfSight(region, pool string) bool {
 
 // hostHoldsReplicaData reports whether host's replica prefix or its move
 // staging prefix holds any LTX file, at any level from 0 to the snapshot
-// level. It stops at the first file. Every error is returned, never treated
+// level, or an offline move left a staged replica (holdsOfflineReplica). It
+// stops at the first file. Every error is returned, never treated
 // as "empty": the caller refuses on uncertainty.
 //
 // The listing goes through s.dbReplica, the db door's cached
@@ -103,30 +106,108 @@ func (s *Server) leftoverOutOfSight(region, pool string) bool {
 // S3 client.) The slash litestream adds is also what keeps app.example.co
 // from seeing app.example.com's files.
 func (s *Server) hostHoldsReplicaData(ctx context.Context, host string) (bool, error) {
-	loc := activator.HibernatePrefix(s.cfg.HibernatePrefix, host)
-	held, res, err := s.prefixHoldsData(ctx, loc)
+	return s.hostHoldsReplicaDataBeside(ctx, host, "")
+}
+
+// hostHoldsReplicaDataBeside is hostHoldsReplicaData for a host whose own
+// offline move, own, is staged here (dataTransfer.ownStaging): that move's
+// replica does not count. Everything else does, another move's replica and
+// moves/<host>/ included. own "" exempts nothing.
+func (s *Server) hostHoldsReplicaDataBeside(ctx context.Context, host, own string) (bool, error) {
+	held, rd, err := s.replicaDataBesideOffline(ctx, host)
 	if held || err != nil {
 		return held, err
 	}
+	if p, ok := rd.(bucketProber); ok {
+		return p.holdsOfflineReplica(ctx, host, own)
+	}
+	pages, err := s.dataBucketPages(ctx)
+	if err != nil {
+		return false, err
+	}
+	return holdsOfflineReplica(ctx, pages, host, own)
+}
+
+// replicaDataBesideOffline is the checks both share, and the reader of the
+// replica prefix, which a test's file replica answers further probes from.
+func (s *Server) replicaDataBesideOffline(ctx context.Context, host string) (bool, replicaReader, error) {
+	loc := activator.HibernatePrefix(s.cfg.HibernatePrefix, host)
+	held, res, err := s.prefixHoldsData(ctx, loc)
+	if held || err != nil {
+		return held, res.Client, err
+	}
 	if held, err := s.replicaPrefixesHoldData(ctx, strings.TrimSuffix(activator.MovesPrefix(host), "/")); held || err != nil {
-		return held, err
+		return held, res.Client, err
 	}
 	// Only the instance prefix can hold generations: a move of a
 	// generations host is refused (spec §6.3), so its staging has none.
-	return s.prefixHoldsGenerations(ctx, loc, res.Client)
+	held, err = s.prefixHoldsGenerations(ctx, loc, res.Client)
+	return held, res.Client, err
 }
 
-// hostHoldsReplicaDataBesideStaging is hostHoldsReplicaData without the
-// move staging prefix: for a move whose own staged pre-copy is there
-// (dataTransfer.ownStaging). The replica prefix and its generations are
-// checked exactly as hostHoldsReplicaData checks them.
-func (s *Server) hostHoldsReplicaDataBesideStaging(ctx context.Context, host string) (bool, error) {
-	loc := activator.HibernatePrefix(s.cfg.HibernatePrefix, host)
-	held, res, err := s.prefixHoldsData(ctx, loc)
-	if held || err != nil {
-		return held, err
+// offlineReplicaMark is in the key of every object of a staged replica
+// (moves.OfflineReplicaPrefix), and of nothing else a move keeps there: an
+// abort may keep the archive of an instance's files, which no wake reads.
+const offlineReplicaMark = "/replica/"
+
+// offlineStagingPage is how many keys one listing of an offline move's
+// objects asks for. A move keeps a handful beside its replica, so one page
+// nearly always answers.
+const offlineStagingPage = 100
+
+// storeHoldsOfflineReplica is holdsOfflineReplica over a store, which must
+// have a bounded listing.
+func storeHoldsOfflineReplica(ctx context.Context, st release.Store, host string) (bool, error) {
+	pages, ok := st.(release.PageLister)
+	if !ok {
+		return false, errors.New("the data bucket has no bounded listing")
 	}
-	return s.prefixHoldsGenerations(ctx, loc, res.Client)
+	return holdsOfflineReplica(ctx, pages, host, "")
+}
+
+// holdsOfflineReplica reports whether any offline move of host but own ("" for
+// no exception) left a staged replica in the bucket pages lists. It stops at
+// the first key of one, and steps over own's replica whole, however many
+// pages it would fill. A short page is not the end (release.ListEvidence says
+// why): only a page with no keys is.
+func holdsOfflineReplica(ctx context.Context, pages release.PageLister, host, own string) (bool, error) {
+	prefix, after := moves.OfflineHostPrefix(host), ""
+	if prefix == "" {
+		return false, fmt.Errorf("%q is not a hostname", host)
+	}
+	exempt := ""
+	if own != "" {
+		if exempt = moves.OfflineReplicaPrefix(host, own); exempt == "" {
+			return false, fmt.Errorf("%q is not a move's id", own)
+		}
+	}
+	for {
+		keys, err := pages.ListPage(ctx, prefix, after, offlineStagingPage)
+		if err != nil {
+			return false, fmt.Errorf("list %s: %w", prefix, err)
+		}
+		if len(keys) == 0 {
+			return false, nil
+		}
+		for _, k := range keys {
+			if !strings.HasPrefix(k, prefix) {
+				return false, fmt.Errorf("list %s: a key outside the prefix", prefix)
+			}
+			if k <= after {
+				return false, fmt.Errorf("list %s: a page that does not move past %s", prefix, after)
+			}
+			after = k
+			if exempt != "" && strings.HasPrefix(k, exempt) {
+				// "0" is the byte after "/": every key of the replica sorts
+				// before this, and every later key after it.
+				after = strings.TrimSuffix(exempt, "/") + "0"
+				break
+			}
+			if strings.Contains(k[len(prefix):], offlineReplicaMark) {
+				return true, nil
+			}
+		}
+	}
 }
 
 // replicaPrefixesHoldData keeps one level walker for HA and legacy callers.
@@ -163,34 +244,44 @@ func (s *Server) prefixHoldsData(ctx context.Context, prefix string) (bool, leas
 	return false, res, nil
 }
 
-// generationsProber is a replica reader that answers the generations
-// probe itself: a test's file replica. The resolver's S3 clients do not,
-// and are probed through their bucket.
-type generationsProber interface {
+// bucketProber is a replica reader that answers the bucket probes itself: a
+// test's file replica. The resolver's S3 clients do not, and are probed
+// through their bucket (dataBucketPages).
+type bucketProber interface {
 	holdsGenerations(ctx context.Context) (bool, error)
+	holdsOfflineReplica(ctx context.Context, host, own string) (bool, error)
+}
+
+// dataBucketPages is the bounded listing of this console's data bucket,
+// through the store the resolver reads head.json with (lease.NewFilesStore).
+func (s *Server) dataBucketPages(ctx context.Context) (release.PageLister, error) {
+	if s.cfg.HibernateBucket == "" {
+		return nil, errors.New("no data bucket to list")
+	}
+	st, err := lease.NewFilesStore(ctx, s.cfg.HibernateBucket, s.cfg.HibernateRegion)
+	if err != nil {
+		return nil, fmt.Errorf("data bucket store: %w", err)
+	}
+	pages, ok := st.(release.PageLister)
+	if !ok {
+		return nil, errors.New("the data bucket has no bounded listing")
+	}
+	return pages, nil
 }
 
 // prefixHoldsGenerations reports whether prefix holds any object under a
 // g-* name: a generation no head.json names (a take whose head write
 // lost, or a whole-prefix delete that stopped part way) is still a
 // deleted instance's database. One bounded LIST (max-keys 1) of
-// <prefix>/g- on the replica's own bucket, through the store the resolver
-// reads head.json with (lease.NewFilesStore). It fails closed: a probe
-// that cannot run is an error, and the rail refuses.
+// <prefix>/g- on the replica's own bucket (dataBucketPages). It fails
+// closed: a probe that cannot run is an error, and the rail refuses.
 func (s *Server) prefixHoldsGenerations(ctx context.Context, prefix string, rd replicaReader) (bool, error) {
-	if p, ok := rd.(generationsProber); ok {
+	if p, ok := rd.(bucketProber); ok {
 		return p.holdsGenerations(ctx)
 	}
-	if s.cfg.HibernateBucket == "" {
-		return false, errors.New("no data bucket to list generations in")
-	}
-	st, err := lease.NewFilesStore(ctx, s.cfg.HibernateBucket, s.cfg.HibernateRegion)
+	pages, err := s.dataBucketPages(ctx)
 	if err != nil {
-		return false, fmt.Errorf("generations store for %s: %w", prefix, err)
-	}
-	pages, ok := st.(release.PageLister)
-	if !ok {
-		return false, errors.New("the generations store has no bounded listing")
+		return false, fmt.Errorf("%s generations: %w", prefix, err)
 	}
 	keys, err := pages.ListPage(ctx, prefix+"/g-", "", 1)
 	if err != nil {
@@ -324,8 +415,12 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted %s. choose another address, or ask an operator to purge it.", c.host, class, kind)}
 	}
 	// The whole-prefix proof covered every instance level. Move staging
-	// remains a separate prefix and must still be checked at all levels.
+	// remains a separate prefix and must still be checked at all levels, and
+	// so must what offline moves staged under their own ids.
 	held, err := s.replicaPrefixesHoldData(ctx, strings.TrimSuffix(activator.MovesPrefix(c.host), "/"))
+	if err == nil && !held {
+		held, err = storeHoldsOfflineReplica(ctx, s.cfg.SeedData, c.host)
+	}
 	taken := fmt.Sprintf("%s still holds replica from a deleted %s. choose another address, or ask an operator to purge it.", c.host, kind)
 	if err != nil {
 		log.Printf("console: %s: leftover replica check for %s: %v", c.logTag, c.host, err)
@@ -345,6 +440,9 @@ func (s *Server) scopedHALeftoverRefusal(ctx context.Context, c leftoverCreate, 
 	if s.cfg.HibernateBucket == "" || store == nil {
 		return unsure
 	}
+	taken := func(class string) *doorRefusal {
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted %s. choose another address, or ask an operator to purge it.", c.host, class, kind)}
+	}
 	for i, prefix := range []string{activator.HibernatePrefix(s.cfg.HibernatePrefix, c.host) + "/", activator.MovesPrefix(c.host)} {
 		class, err := firstHALeftover(ctx, store, prefix)
 		if err != nil {
@@ -355,8 +453,16 @@ func (s *Server) scopedHALeftoverRefusal(ctx context.Context, c leftoverCreate, 
 			if i == 1 {
 				class = "replica"
 			}
-			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted %s. choose another address, or ask an operator to purge it.", c.host, class, kind)}
+			return taken(class)
 		}
+	}
+	held, err := storeHoldsOfflineReplica(ctx, store, c.host)
+	if err != nil {
+		log.Printf("console: %s: HA prefix check for %s: %v", c.logTag, c.host, err)
+		return unsure
+	}
+	if held {
+		return taken("replica")
 	}
 	return nil
 }

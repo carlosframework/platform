@@ -352,16 +352,17 @@ func markPageDelivered(dataDir string, e pageEntry, now time.Time) error {
 // counted and the next put off before the send, so two senders in one
 // window send it once. A deadline the disk cannot record is kept in the
 // index (fix round 3, ruling 2), with its attempt count, until a write of
-// the entry lands (re-review 3). Unwired, the disk's pages wait.
-func (w *movesWorker) flushPageOutbox(ctx context.Context) {
+// the entry lands (re-review 3). Unwired, the disk's pages wait. Only the
+// rules mine takes are touched, in the index and on disk.
+func (w *movesWorker) flushPageOutbox(ctx context.Context, mine func(rule string) bool) {
 	page, dd := w.cfg.Page, w.cfg.DataDir
 	now := w.now()
-	flushPageIndex(ctx, now)
+	flushPageIndex(ctx, now, mine)
 	if page == nil || dd == "" {
 		return
 	}
 	root := pageOutboxDir(dd)
-	err := walkPageOutbox(root, func(p string) error {
+	err := walkPageOutbox(root, mine, func(p string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -373,8 +374,9 @@ func (w *movesWorker) flushPageOutbox(ctx context.Context) {
 	}
 }
 
-// walkPageOutbox calls fn with each entry file under root.
-func walkPageOutbox(root string, fn func(p string) error) error {
+// walkPageOutbox calls fn with each entry file under root whose rule, by its
+// name, mine takes.
+func walkPageOutbox(root string, mine func(rule string) bool, fn func(p string) error) error {
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) && p == root {
 			return fs.SkipAll
@@ -382,7 +384,7 @@ func walkPageOutbox(root string, fn func(p string) error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".json") || strings.HasPrefix(d.Name(), ".") {
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".json") || strings.HasPrefix(d.Name(), ".") || !mine(strings.TrimSuffix(d.Name(), ".json")) {
 			return nil
 		}
 		return fn(p)
@@ -435,12 +437,14 @@ func (w *movesWorker) flushPageEntry(ctx context.Context, page pageFunc, dd, p s
 // flushPageIndex sends each memory page whose backoff is over (a delivered
 // one is marked delivered, a refused one waits for its next attempt), and
 // writes each delivered page's tombstone, dropping it from the index once
-// it lands (fix round 3, ruling 3).
-func flushPageIndex(ctx context.Context, now time.Time) {
+// it lands (fix round 3, ruling 3). A page of a rule mine does not take stays
+// as it is.
+func flushPageIndex(ctx context.Context, now time.Time, mine func(rule string) bool) {
 	pageOutboxMu.Lock()
 	var due []*pageIndexItem
 	for key, item := range pageIndex {
 		switch {
+		case !mine(key.rule):
 		case item.delivered:
 			if err := markPageDelivered(key.dataDir, item.e, now); err == nil {
 				delete(pageIndex, key)
@@ -467,8 +471,10 @@ func flushPageIndex(ctx context.Context, now time.Time) {
 
 // retirePageTombstones removes each delivered disk entry whose move is
 // retired on this box: no record in recs carries it and its journal is gone.
-// Only a pass that listed every record calls it.
-func (w *movesWorker) retirePageTombstones(recs []provision.Record) {
+// Only a pass that listed every record calls it. unreadable are the hosts whose
+// record that listing could not read: one may still carry its move, so its
+// entries stay. So does an entry whose rule mine does not take.
+func (w *movesWorker) retirePageTombstones(recs []provision.Record, unreadable map[string]bool, mine func(rule string) bool) {
 	dd := w.cfg.DataDir
 	if dd == "" {
 		return
@@ -480,11 +486,11 @@ func (w *movesWorker) retirePageTombstones(recs []provision.Record) {
 		}
 	}
 	root := pageOutboxDir(dd)
-	err := walkPageOutbox(root, func(p string) error {
+	err := walkPageOutbox(root, mine, func(p string) error {
 		pageOutboxMu.Lock()
 		defer pageOutboxMu.Unlock()
 		e, err := readPageEntry(p)
-		if err != nil || e.Delivered == nil || live[e.Host+"/"+e.Op] || moveJournalPresent(dd, e.Host, e.Op) {
+		if err != nil || e.Delivered == nil || unreadable[e.Host] || live[e.Host+"/"+e.Op] || moveJournalPresent(dd, e.Host, e.Op) {
 			return nil
 		}
 		if _, held := pageIndex[pageKeyOf(dd, e)]; held {

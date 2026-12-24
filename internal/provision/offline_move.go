@@ -376,8 +376,8 @@ func OfflineLandedBy(id, to string) func(*Record) error {
 
 // OfflineOpenTransition is landed to open: the operator opens the target. The
 // region must be the target's. It stamps opened_at from now, which is when the
-// instance came back and so what the finished move's offline time is counted
-// to.
+// target may serve, and what the finished move's offline time is counted to
+// when nothing said when the app first answered (OfflineFinish).
 //
 // The brief named this OfflineOpen, which is also the name of the state
 // constant; Go has one namespace, so the two transitions that clash with a
@@ -401,13 +401,15 @@ func OfflineOpenTransition(id string, now time.Time) func(*Record) error {
 }
 
 // OfflineFinishingTransition is open to finishing: the operator asked the
-// source to clean up. After open the move only goes forward.
-func OfflineFinishingTransition(id string) func(*Record) error {
+// source to clean up. After open the move only goes forward. served is when
+// the app first answered (MoveState.ServedAt), nil when the finish did not
+// say.
+func OfflineFinishingTransition(id string, served *time.Time) func(*Record) error {
 	return func(rec *Record) error {
 		if err := offlineAt(rec, id, OfflineOpen); err != nil {
 			return err
 		}
-		rec.Move.State = OfflineFinishing
+		rec.Move.State, rec.Move.ServedAt = OfflineFinishing, served
 		return nil
 	}
 }
@@ -449,9 +451,10 @@ func OfflineAbort(id string) func(*Record) error {
 // OfflineFinish clears the move and leaves its outcome in last_move. It is
 // legal from finishing (outcome done, region must be the target's) and from
 // reverting (outcome aborted, region must be the source's); anything else is
-// refused. The outcome's offline time runs from the request to the open for a
-// done move and to now for an aborted one; a move aborted while it was still
-// staging was never offline, and records none.
+// refused. The outcome's offline time runs from the request to the app's first
+// good answer for a done move (to the open when served_at is not set) and to
+// now for an aborted one; a move aborted while it was still staging was never
+// offline, and records none.
 func OfflineFinish(id string, now time.Time) func(*Record) error {
 	return func(rec *Record) error {
 		if err := offlineIs(rec, id); err != nil {
@@ -466,7 +469,9 @@ func OfflineFinish(id string, now time.Time) func(*Record) error {
 				return fmt.Errorf("%w: %s", ErrMoveConflict, offlineRegionMoved(rec.Region))
 			}
 			out.Outcome = OfflineOutcomeDone
-			if m.OpenedAt != nil {
+			if m.ServedAt != nil {
+				end = *m.ServedAt
+			} else if m.OpenedAt != nil {
 				end = *m.OpenedAt
 			}
 		case OfflineReverting:

@@ -58,13 +58,13 @@ import (
 // offlineMoveCapability is the edges-file capability a box publishes only
 // when hibernation is configured and host claims, Phase 1 and an armed or
 // enforced guard are all off (internal/host, Task 3).
-const offlineMoveCapability = "offline-move-1"
+const offlineMoveCapability = "offline-move-2"
 
 // offlineStageCapability is the one a box publishes beside it when it can
 // stage (internal/host movesoffline_stage.go): run the pre-copy as the
 // stager and remove it on abort. A box without it treats a staging record
 // as nothing to do, so the stage door refuses a region holding one.
-const offlineStageCapability = "offline-stage-1"
+const offlineStageCapability = "offline-stage-2"
 
 // offlineReportFresh is how recently a box's report must be written for a
 // door to believe it. Boxes rewrite their reports on every moves pass, and a
@@ -145,29 +145,60 @@ func (s *Server) offlineMoveIs(w http.ResponseWriter, d offlineDoor, id string) 
 	return true
 }
 
+// offlineVerbBody is what a verb's caller may send: the id of the move it
+// expects and, with finish, how long ago it first saw the app answer after
+// the open (offlineServedAt). ServedAgoMS stays raw, so a value that does not
+// read never refuses the finish.
+type offlineVerbBody struct {
+	ID          string          `json:"id"`
+	ServedAgoMS json.RawMessage `json:"served_ago_ms"`
+}
+
 // offlineExpects reads the id of the move a verb's caller expects, when it
 // sends one, and refuses it as offlineMoveIs does. A request with no body,
 // or none with an id in it, is answered as before.
 func (s *Server) offlineExpects(w http.ResponseWriter, r *http.Request, d offlineDoor) bool {
-	var req struct {
-		ID string `json:"id"`
-	}
+	req, ok := readOfflineVerbBody(w, r)
+	return ok && s.offlineMoveIs(w, d, req.ID)
+}
+
+// readOfflineVerbBody reads a verb's body, or answers the refusal itself.
+// No body is an empty one.
+func readOfflineVerbBody(w http.ResponseWriter, r *http.Request) (offlineVerbBody, bool) {
+	var req offlineVerbBody
 	if r.ContentLength < 0 && r.Body != nil {
 		// A body of unknown length (chunked) that turns out empty is no
 		// body, as it always was for these doors.
 		br := bufio.NewReader(r.Body)
 		if _, err := br.Peek(1); errors.Is(err, io.EOF) {
-			return s.offlineMoveIs(w, d, "")
+			return req, true
 		}
 		r.Body = struct {
 			io.Reader
 			io.Closer
 		}{br, r.Body}
 	}
-	if !readJSONAllowEmpty(w, r, &req) {
-		return false
+	ok := readJSONAllowEmpty(w, r, &req)
+	return req, ok
+}
+
+// offlineServedAt is when the app first answered after the move opened: agoMS
+// (a finish's served_ago_ms) before now, held between the open and now. The
+// caller sends a duration and never a time, so its clock is never compared
+// with this one. Nil when the finish carried none, or one that is negative or
+// is not a whole number of milliseconds.
+func offlineServedAt(mv *provision.MoveState, agoMS json.RawMessage, now time.Time) *time.Time {
+	var ago *int64
+	if json.Unmarshal(agoMS, &ago) != nil || ago == nil || *ago < 0 || mv.OpenedAt == nil {
+		return nil
 	}
-	return s.offlineMoveIs(w, d, req.ID)
+	at := *mv.OpenedAt
+	// In milliseconds first, because a huge value would overflow a Duration,
+	// then exactly: a fraction of one after the open is after the open.
+	if since := now.Sub(at); *ago <= since.Milliseconds() && time.Duration(*ago)*time.Millisecond < since {
+		at = now.Add(-time.Duration(*ago) * time.Millisecond).UTC()
+	}
+	return &at
 }
 
 // offlineStateRefusal is MV-O25.
@@ -314,6 +345,9 @@ func (s *Server) readOfflineEvidence(ctx context.Context, host, id string) (offl
 	for _, key := range keys {
 		if key == sealKey {
 			continue // read below, as the seal and not as a report
+		}
+		if key == moves.OfflinePromotedKey(host, id) {
+			continue // the target box's own record: no door reads it
 		}
 		if moves.IsOfflineAdmissionKey(host, id, key) {
 			// A target's own admission record, not a report: kept for the
@@ -814,6 +848,38 @@ func (s *Server) offlineStagerPresent(f offlineFleet, mv *provision.MoveState, h
 	return s.offlineStagerGone(mv.Stager, host, s.offlinePlace(mv.From))
 }
 
+// offlineStageAnswered refuses a start (MV-O25) until the pinned stager's
+// report says its last round staged, for the stage request the record
+// carries now. A round asks everything that would refuse the move while the
+// instance still serves (internal/host offlineStageRound), so a start on a
+// failed round, an older one or none would take the instance offline to hear
+// it from the seal.
+func offlineStageAnswered(ev offlineEvidence, mv *provision.MoveState, host string) *offlineRefusal {
+	rep, ok := ev.get(moves.OfflineRoleStager, mv.Stager)
+	if !ok || rep.Phase != moves.OfflinePhaseStaged || mv.StagedAt == nil || !rep.StageRequest.Equal(*mv.StagedAt) {
+		return offlineStateRefusal(mv.State, host)
+	}
+	return nil
+}
+
+// errStagedAgain is a start that lost to a restage. The door answers it as it
+// would have had it read the newer request (offlineStageAnswered's MV-O25).
+var errStagedAgain = fmt.Errorf("%w: staged again since the start was checked", provision.ErrMoveConflict)
+
+// offlineStartMut is the staged start, on the stage request it was checked
+// against and no newer one: a restage between the door's read and its write
+// is a round nobody has answered (errStagedAgain).
+func offlineStartMut(mv *provision.MoveState, by string, now time.Time) func(*provision.Record) error {
+	start, checked := provision.OfflineStartStaged(mv.ID, by, now), mv.StagedAt
+	return func(rec *provision.Record) error {
+		m := rec.Move
+		if m != nil && m.ID == mv.ID && m.State == provision.OfflineStaging && m.StagedAt != nil && checked != nil && !m.StagedAt.Equal(*checked) {
+			return errStagedAgain
+		}
+		return start(rec)
+	}
+}
+
 func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Request) {
 	d, ok := s.offlineGate(w, r)
 	if !ok {
@@ -849,12 +915,49 @@ func (s *Server) handleAPIInstanceOfflineStart(w http.ResponseWriter, r *http.Re
 			writeRefusal(w, ref)
 			return
 		}
-		s.offlineAdvance(w, r, d, provision.OfflineStartStaged(mv.ID, d.addr, time.Now()))
+		ev, err := s.offlineMoveEvidence(r.Context(), d.host, mv)
+		if err != nil {
+			log.Printf("console: offline move %s: reports: %v", d.host, err)
+			jsonError(w, http.StatusBadGateway, "could not read the move's reports. try again")
+			return
+		}
+		if ref := offlineStageAnswered(ev, mv, d.host); ref != nil {
+			writeRefusal(w, ref)
+			return
+		}
+		s.offlineAdvance(w, r, d, offlineStartMut(mv, d.addr, time.Now()))
 		return
 	}
-	s.offlineBegin(w, r, d, createOnly, func(id string) func(*provision.Record) error {
+	// Nothing is staged, so no round has asked what would send the instance
+	// back once it is offline.
+	writeRefusal(w, s.offlineStartAtRest(r.Context(), d, to, func(id string) func(*provision.Record) error {
 		return provision.OfflineStart(id, d.rec.Region, to, d.addr, time.Now())
-	})
+	}))
+}
+
+// offlineStartAtRest is the refusal of a start on a record with nothing
+// staged. What refuses any new move is said first: the record's own reasons,
+// asked of a copy through start, then another host's move. Nothing is written
+// and no lock is taken.
+func (s *Server) offlineStartAtRest(ctx context.Context, d offlineDoor, to string, start func(id string) func(*provision.Record) error) *offlineRefusal {
+	id, err := moves.NewMoveID(rand.Reader)
+	if err != nil {
+		log.Printf("console: offline move %s: move id: %v", d.host, err)
+		return &offlineRefusal{status: http.StatusBadGateway, msg: "could not mint a move id"}
+	}
+	probe := *d.rec
+	if err := start(id)(&probe); err != nil {
+		return &offlineRefusal{status: http.StatusConflict, msg: offlineConflict(err)}
+	}
+	if _, _, ref := s.offlineLockHeld(ctx, d); ref != nil {
+		return ref
+	}
+	return &offlineRefusal{status: http.StatusConflict, msg: offlineNotStaged(d.host, s.offlineName(to))}
+}
+
+// offlineNotStaged refuses a start on a record at rest.
+func offlineNotStaged(host, to string) string {
+	return fmt.Sprintf("stage %s first, with carlos move offline stage --host %s --to %s. nothing went offline", host, host, to)
 }
 
 // handleAPIInstanceOfflineStage is the pre-copy door. On a record at rest it
@@ -933,7 +1036,7 @@ func (s *Server) handleAPIInstanceOfflineStage(w http.ResponseWriter, r *http.Re
 }
 
 // offlineBegin mints the move's id and writes the transition begin makes
-// with it (OfflineStart or OfflineStage) under the one-move lock, then
+// with it (OfflineStage) under the one-move lock, then
 // bumps the serial and answers 202 with the status view. A create-only
 // request (offlineBeginChecks) gets "new": true in that view: the move it
 // names is the one this request created.
@@ -966,7 +1069,7 @@ func (s *Server) offlineBegin(w http.ResponseWriter, r *http.Request, d offlineD
 	if err != nil {
 		// A failed write does not prove nothing was written (a commit whose
 		// reply was lost). The lock is never released here: if the record
-		// carries this move the start succeeded, and if it does not the
+		// carries this move the stage succeeded, and if it does not the
 		// lock goes stale and frees itself.
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer rcancel()
@@ -984,7 +1087,7 @@ func (s *Server) offlineBegin(w http.ResponseWriter, r *http.Request, d offlineD
 	writeJSON(w, http.StatusAccepted, v)
 }
 
-// offlineStartWrite bounds the start door's record write.
+// offlineStartWrite bounds the stage door's record write.
 const offlineStartWrite = 30 * time.Second
 
 // offlineApply is one transition through the record writer.
@@ -995,6 +1098,10 @@ func (s *Server) offlineApply(ctx context.Context, d offlineDoor, mut func(*prov
 // offlineWriteFailed answers a transition's failure: a refusal with its
 // recorded sentence, anything else as unwritten.
 func (s *Server) offlineWriteFailed(w http.ResponseWriter, d offlineDoor, err error) {
+	if errors.Is(err, errStagedAgain) {
+		writeRefusal(w, offlineStateRefusal(provision.OfflineStaging, d.host))
+		return
+	}
 	if errors.Is(err, provision.ErrMoveConflict) {
 		jsonError(w, http.StatusConflict, offlineConflict(err))
 		return
@@ -1029,15 +1136,12 @@ func (s *Server) offlineAdvance(w http.ResponseWriter, r *http.Request, d offlin
 }
 
 // offlineLockGrace is how long a lock is believed whatever its record says:
-// the start door takes the lock, then writes the record.
+// the stage door takes the lock, then writes the record.
 const offlineLockGrace = 2 * time.Minute
 
 // offlineTakeLock takes control/offline-moves/active.json for this host and
-// move, create-only. A lock already there is live while the record it names
-// still carries that move, or is younger than offlineLockGrace (MV-O30 naming
-// its host); otherwise it is stale (a crashed start, a failed release) and is
-// replaced under its etag. A
-// lock that cannot be read is not guessed at.
+// move, create-only, or in place of a stale one (offlineLockHeld) under its
+// etag.
 func (s *Server) offlineTakeLock(ctx context.Context, d offlineDoor, id string) *offlineRefusal {
 	unreadable := &offlineRefusal{status: http.StatusBadGateway, msg: "could not read the instance"}
 	body, err := json.Marshal(moves.OfflineActive{Host: d.host, Op: id, Account: d.acct.Sqid, App: d.app, At: time.Now().UTC()})
@@ -1052,35 +1156,55 @@ func (s *Server) offlineTakeLock(ctx context.Context, d offlineDoor, id string) 
 		log.Printf("console: offline move %s: taking the lock: %v", d.host, err)
 		return unreadable
 	}
-	raw, etag, err := s.cfg.Releases.Get(ctx, moves.OfflineActiveKey)
-	var held moves.OfflineActive
-	if err != nil || json.Unmarshal(raw, &held) != nil || held.Host == "" {
-		log.Printf("console: offline move %s: reading the lock: %v", d.host, err)
+	held, etag, ref := s.offlineLockHeld(ctx, d)
+	if ref != nil {
+		return ref
+	}
+	if _, err := s.cfg.Releases.Put(ctx, moves.OfflineActiveKey, body, etag); err != nil {
+		if errors.Is(err, release.ErrCASConflict) && held.Host != "" {
+			return offlineBusy(held)
+		}
+		log.Printf("console: offline move %s: replacing a stale lock: %v", d.host, err)
 		return unreadable
 	}
-	busy := &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s is moving offline. move one instance at a time", held.Host)}
+	return nil
+}
+
+// offlineLockHeld reads the one-move lock and refuses while it is live: the
+// record it names still carries that move, or it is younger than
+// offlineLockGrace (MV-O30 naming its host). A stale one (a crashed stage, a
+// failed release) comes back with its etag and no refusal, and an absent one
+// with neither. One that cannot be read is not guessed at.
+func (s *Server) offlineLockHeld(ctx context.Context, d offlineDoor) (held moves.OfflineActive, etag string, ref *offlineRefusal) {
+	unreadable := &offlineRefusal{status: http.StatusBadGateway, msg: "could not read the instance"}
+	raw, etag, err := s.cfg.Releases.Get(ctx, moves.OfflineActiveKey)
+	if errors.Is(err, os.ErrNotExist) {
+		return held, "", nil
+	}
+	if err != nil || json.Unmarshal(raw, &held) != nil || held.Host == "" {
+		log.Printf("console: offline move %s: reading the lock: %v", d.host, err)
+		return held, "", unreadable
+	}
 	// A lock is taken before its record is written, so a record without the
 	// move is only a stale lock once the holder has had time to write it.
 	if time.Since(held.At) < offlineLockGrace {
-		return busy
+		return held, "", offlineBusy(held)
 	}
 	other, _, err := s.readRecord(ctx, held.Account, held.App, held.Host)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
 		log.Printf("console: offline move %s: reading the lock holder %s: %v", d.host, held.Host, err)
-		return unreadable
+		return held, "", unreadable
 	case other.Move.Offline() && other.Move.ID == held.Op:
-		return busy
+		return held, "", offlineBusy(held)
 	}
-	if _, err := s.cfg.Releases.Put(ctx, moves.OfflineActiveKey, body, etag); err != nil {
-		if errors.Is(err, release.ErrCASConflict) {
-			return busy
-		}
-		log.Printf("console: offline move %s: replacing a stale lock: %v", d.host, err)
-		return unreadable
-	}
-	return nil
+	return held, etag, nil
+}
+
+// offlineBusy refuses a second move while held's runs (MV-O30).
+func offlineBusy(held moves.OfflineActive) *offlineRefusal {
+	return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s is moving offline. move one instance at a time", held.Host)}
 }
 
 // offlineReleaseLock deletes the lock under the etag it read, when it is
@@ -1146,8 +1270,9 @@ func offlineOpenMut(id string, now time.Time) func(*provision.Record) error {
 
 // offlineStepFor runs the checks of the verb the move's state waits for,
 // from the evidence. A refusal is the sentence the door answers and the
-// status view shows as what the move waits for.
-func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provision.MoveState, ev offlineEvidence, now time.Time) (offlineStep, *offlineRefusal) {
+// status view shows as what the move waits for. served is when a finish's
+// caller first saw the app answer, nil when nothing said.
+func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provision.MoveState, ev offlineEvidence, served *time.Time, now time.Time) (offlineStep, *offlineRefusal) {
 	host, from := d.host, s.offlinePlace(mv.From)
 	switch mv.State {
 	case provision.OfflineStaging:
@@ -1169,7 +1294,10 @@ func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provisio
 		if ref := s.offlineStageCoords(fleet, mv, host); ref != nil {
 			return offlineStep{}, ref
 		}
-		return offlineStep{mut: provision.OfflineStartStaged(mv.ID, d.addr, now)}, nil
+		if ref := offlineStageAnswered(ev, mv, host); ref != nil {
+			return offlineStep{}, ref
+		}
+		return offlineStep{mut: offlineStartMut(mv, d.addr, now)}, nil
 	case provision.OfflineStopping:
 		fleet, ok := s.readOfflineFleet(ctx)
 		if !ok {
@@ -1194,7 +1322,7 @@ func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provisio
 		if ref := offlineFinishCheck(ev, mv, host, moves.OfflinePhaseOpened, "", moves.OfflinePhaseParked, mv.Boxes); ref != nil {
 			return offlineStep{}, ref
 		}
-		return offlineStep{mut: provision.OfflineFinishingTransition(mv.ID)}, nil
+		return offlineStep{mut: provision.OfflineFinishingTransition(mv.ID, served)}, nil
 	case provision.OfflineFinishing:
 		if ref := offlineFinishCheck(ev, mv, host, "", moves.OfflinePhaseLifted, moves.OfflinePhaseGone, mv.Boxes); ref != nil {
 			return offlineStep{}, ref
@@ -1447,9 +1575,16 @@ func (s *Server) offlineVerbDoor(verb string) http.HandlerFunc {
 			return
 		}
 		mv, ok := s.offlineInFlight(w, d)
-		if !ok || !s.offlineExpects(w, r, d) {
+		if !ok {
 			return
 		}
+		req, ok := readOfflineVerbBody(w, r)
+		if !ok || !s.offlineMoveIs(w, d, req.ID) {
+			return
+		}
+		// Taken as the request is read: the evidence reads below take time
+		// that served_ago_ms does not count.
+		served := offlineServedAt(mv, req.ServedAgoMS, s.offlineNow())
 		if offlineVerbOf(mv.State) != verb {
 			writeRefusal(w, offlineStateRefusal(mv.State, d.host))
 			return
@@ -1461,7 +1596,7 @@ func (s *Server) offlineVerbDoor(verb string) http.HandlerFunc {
 			jsonError(w, http.StatusBadGateway, "could not read the move's reports. try again")
 			return
 		}
-		step, ref := s.offlineStepFor(ctx, d, mv, ev, s.offlineNow())
+		step, ref := s.offlineStepFor(ctx, d, mv, ev, served, s.offlineNow())
 		if ref != nil {
 			writeRefusal(w, ref)
 			return
@@ -1558,9 +1693,13 @@ type offlineView struct {
 	RequestedAt int64    `json:"requested_at,omitempty"`
 	UpdatedAt   int64    `json:"updated_at,omitempty"`
 	OpenedAt    int64    `json:"opened_at,omitempty"`
-	Next        string   `json:"next,omitempty"`
-	Waiting     string   `json:"waiting,omitempty"`
-	CanAbort    bool     `json:"can_abort,omitempty"`
+	// OfflineS is how long the instance was offline, set once the record
+	// says when the app first answered (served_at): the figure the move's
+	// outcome will carry.
+	OfflineS float64 `json:"offline_s,omitempty"`
+	Next     string  `json:"next,omitempty"`
+	Waiting  string  `json:"waiting,omitempty"`
+	CanAbort bool    `json:"can_abort,omitempty"`
 	// NeverOffline: the move was staged and never started, so its
 	// instance has kept serving throughout (an abort from staging).
 	NeverOffline bool `json:"never_offline,omitempty"`
@@ -1643,6 +1782,9 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 	if mv.OpenedAt != nil {
 		v.OpenedAt = mv.OpenedAt.Unix()
 	}
+	if mv.ServedAt != nil && mv.StartedOffline() {
+		v.OfflineS = mv.ServedAt.Sub(mv.RequestedAt).Seconds()
+	}
 	switch mv.State {
 	case provision.OfflineStaging, provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding, provision.OfflineLanded:
 		v.CanAbort = true
@@ -1671,7 +1813,7 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 	}
 	if verb := offlineVerbOf(mv.State); verb != "" {
 		d := offlineDoor{host: rec.Host}
-		if _, ref := s.offlineStepFor(ctx, d, mv, ev, now); ref != nil {
+		if _, ref := s.offlineStepFor(ctx, d, mv, ev, nil, now); ref != nil {
 			v.Waiting = ref.msg
 		} else {
 			v.Next = verb

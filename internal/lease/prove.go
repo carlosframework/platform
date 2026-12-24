@@ -71,16 +71,41 @@ func ProveRestore(ctx context.Context, bucket, loc, region, dir, name string) er
 	return proveFrom(ctx, client, filepath.Join(dir, name+".db"))
 }
 
-func proveFrom(ctx context.Context, client litestream.ReplicaClient, out string) error {
-	sweep := func() {
-		for _, p := range []string{out, out + ".tmp", out + ".tmp-wal", out + ".tmp-shm", out + "-wal", out + "-shm"} {
-			_ = os.Remove(p)
-		}
+// ProveRestoreAt is ProveRestore for a caller that keeps the database: it
+// restores exactly transaction txid, never the newest copy, into out, and
+// leaves the checked file there. After an error, what is left at and beside
+// out is the caller's to remove. It takes no lease, so out must not be a path
+// an instance runs from: that is Restore's work.
+func ProveRestoreAt(ctx context.Context, bucket, loc, region, out string, txid uint64) error {
+	if txid == 0 {
+		return errors.New("lease: a pinned restore needs a transaction")
 	}
-	sweep() // a crashed attempt's file: litestream refuses an existing output
-	defer sweep()
+	client, err := proveReplicaClient(ctx, bucket, loc, region)
+	if err != nil {
+		return fmt.Errorf("lease: open %s for a pinned restore: %w", loc, err)
+	}
+	return proveInto(ctx, client, out, ltx.TXID(txid))
+}
+
+func proveFrom(ctx context.Context, client litestream.ReplicaClient, out string) error {
+	defer sweepProof(out)
+	return proveInto(ctx, client, out, 0)
+}
+
+// sweepProof removes a trial restore's database, with litestream's temporary
+// and sidecar files.
+func sweepProof(out string) {
+	for _, p := range []string{out, out + ".tmp", out + ".tmp-wal", out + ".tmp-shm", out + "-wal", out + "-shm"} {
+		_ = os.Remove(p)
+	}
+}
+
+// proveInto restores client's copy through txid (0: the newest) into out and
+// checks it. The caller sweeps out.
+func proveInto(ctx context.Context, client litestream.ReplicaClient, out string, txid ltx.TXID) error {
+	sweepProof(out) // a crashed attempt's file: litestream refuses an existing output
 	rec := recordStorage(client)
-	restored, err := restoreFrom(ctx, rec.client(), out, 0)
+	restored, err := restoreFrom(ctx, rec.client(), out, txid)
 	if err != nil {
 		return classifyTrialRestore(ctx, err, rec.last())
 	}

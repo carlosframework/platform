@@ -453,22 +453,3 @@ func TestMoveHomeNameRuleAgrees(t *testing.T) {
 		})
 	}
 }
-
-// The legacy door (switch off) is not touched: its home refusal keeps
-// main's sentence, byte for byte.
-func TestLegacyMoveDoorStillRefusesHome(t *testing.T) {
-	fx, token := instanceFixture(t, "code-home-legacy")
-	fx.srv.cfg.HomeRegion = "ie"
-	m := titoManifest()
-	m.Regions = nil
-	m.Pool = ""
-	enableInstances(t, fx, "titogo", m)
-	u := instancesURL(fx, "bab", "titogo")
-	if c, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"`+homeMoveHost+`","region":"uk"}`); c != http.StatusCreated {
-		t.Fatalf("create = %d %s", c, out)
-	}
-	code, _, out := rawReq(t, http.MethodPost, u+"/"+homeMoveHost+"/move", token, `{"region":"ie"}`)
-	if code != http.StatusBadRequest || errorText(out) != "moves to the home region are not supported yet — the home publishes no staging lane" {
-		t.Fatalf("legacy home target = %d %s, want main's sentence", code, out)
-	}
-}

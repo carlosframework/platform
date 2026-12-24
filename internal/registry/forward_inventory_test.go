@@ -104,6 +104,7 @@ var unresolvedRouteSQL = map[string]unresolvedSQL{
 	"claimtransaction.go:QueryRow":           {false, "claimTransaction's pass-through (queryer); the SQL is its caller's, inventoried at the caller"},
 	"claimrows.go:migrateClaimOwnership":     {false, "ALTER TABLE routes|timers ADD COLUMN: a schema migration, writes no row"},
 	"fleets.go:migrateFleets":                {false, "ALTER TABLE fleets ADD COLUMN: a schema migration of the fleets table"},
+	"registry.go:changedDurably":             {false, "runs its caller's one statement in a synced transaction; the SQL is inventoried at the caller (sqlMethods)"},
 	"registry.go:Get":                        {false, "SELECT <readCols> FROM routes WHERE host = ?: a read"},
 	"registry.go:List":                       {false, "SELECT <readCols> FROM routes ORDER BY host: a read"},
 	"registry.go:Fingerprint":                {false, "SELECT ... <fingerprintForwardInert> FROM routes ORDER BY rowid: the edge's change poll, a read"},
@@ -114,7 +115,7 @@ var unresolvedRouteSQL = map[string]unresolvedSQL{
 	"registry.go:SetEnvironments":            {true, "stmt.Exec(env, host): the prepared UPDATE above it in SetEnvironments, which is inventoried"},
 	"registry.go:SetChannelsAndEnvironments": {true, "stmt.Exec(channel, env, host): the prepared UPDATE above it, which is inventoried"},
 	"timers.go:queryTimers":                  {false, "a SELECT over timers, built by its callers"},
-	"timers.go:PruneTimers":                  {false, "DELETE FROM timers built at run time; timers only"},
+	"timers.go:PruneTimers":                  {false, "DELETE FROM timers built at run time, with a read of routes; deletes timers only"},
 	"timers.go:DeleteTimersExcept":           {false, "DELETE FROM timers built at run time; timers only"},
 	"forward.go:PutForward":                  {true, "putForwardSQL, the forward row's own writer (an exception), built once from ForwardForbidden"},
 	"homelink.go:migrateHomeLink":            {false, "ALTER TABLE home_link ADD COLUMN unlink_pending|rotate_pending: a schema migration of the home_link table, writes no row"},
@@ -122,10 +123,12 @@ var unresolvedRouteSQL = map[string]unresolvedSQL{
 	"pathsgen.go:ApplyPaths":                 {false, "INSERT INTO route_paths ... ON CONFLICT(host, prefix) DO UPDATE and DELETE FROM route_paths WHERE (host, prefix) IN (VALUES ...), each with groupPlaceholders rows per chunk in one transaction: writes route_paths only, never routes"},
 }
 
-// sqlMethods are the database calls whose argument at the index is SQL.
+// sqlMethods are the database calls whose argument at the index is SQL, and
+// changedDurably, which runs its caller's statement.
 var sqlMethods = map[string]int{
 	"Exec": 0, "Query": 0, "QueryRow": 0, "Prepare": 0,
 	"ExecContext": 1, "QueryContext": 1, "QueryRowContext": 1, "PrepareContext": 1,
+	"changedDurably": 1,
 }
 
 type routeSQLSite struct {

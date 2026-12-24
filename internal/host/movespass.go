@@ -281,7 +281,7 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // this runs, in the same agent start. events is the agent's
 // rollout sink, which the move log tells the app's members through (Plan 6
 // Task 3).
-func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink, carry func(ctx context.Context, host, bucket, prefix string) error, judge *provision.LifetimeJudge) {
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink, carry func(ctx context.Context, host, bucket, prefix string) error, refresh func(ctx context.Context, host string) error, judge *provision.LifetimeJudge) {
 	// A move landing's trial restore that an earlier agent left mid-proof
 	// (#2053, round 6): swept here, in the activator's Configure, before
 	// the startup latch lets any wake through. dataDir is still the exec
@@ -320,6 +320,8 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		HasHead:      lease.HasHead,
 		SetStatus:    reg.SetStatus,
 		CarryRequest: carry,
+
+		RefreshBuildState: refresh,
 		OwnsRoute: func(host string) bool {
 			rt, err := reg.Get(host)
 			return err == nil && rt != nil && rt.Provisioned
@@ -796,6 +798,11 @@ type moveCfg struct {
 	// closed on the destination. Nil carries nothing (a box with no
 	// build-state store, tests).
 	CarryRequest func(ctx context.Context, host, bucket, prefix string) error
+	// RefreshBuildState reads host's build state into the registry copy root
+	// picks a ready row's build from (buildStates.refresh). The offline open
+	// calls it once the location is filled and before it releases the row. Nil
+	// refreshes nothing (a box with no build-state store, tests).
+	RefreshBuildState func(ctx context.Context, host string) error
 
 	// Phase 1 (moves design §7.3), wired by armMovesPass only with the
 	// switch on. A nil hook refuses its step, never falls back.
@@ -1137,14 +1144,23 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	// Claims off, the pass reads and updates records under the box's
 	// judge, sequenced (nil on a claims-on box: unchanged).
 	ctx = provision.WithLifetimes(ctx, cfg.Judge)
-	if cfg.Enabled {
+	// With the switch off, an offline-capable box still pages for its offline
+	// moves, and only for them. What the outbox keeps of any other page waits
+	// on disk until the switch is on again (final review I1).
+	pageRules := anyPageRule
+	if !cfg.Enabled {
+		pageRules = offlinePageRule
+	}
+	if cfg.Enabled || cfg.OfflineCapable {
 		// The pages the outbox and the index keep undelivered are sent again
 		// first, before any record or fleet read (movespaging.go, fix round
-		// 3). The move log's kept entries are retried next, whatever their
-		// moves now are (moveslogoutbox.go). With the switch off neither
-		// outbox is touched: what they keep waits on disk until it is on
-		// again (final review I1).
-		w.flushPageOutbox(ctx)
+		// 3).
+		w.flushPageOutbox(ctx, pageRules)
+	}
+	if cfg.Enabled {
+		// The move log's kept entries are retried next, whatever their
+		// moves now are (moveslogoutbox.go). With the switch off they wait
+		// on disk until it is on again (final review I1).
 		w.flushLogOutbox(ctx, s)
 	}
 	if idle {
@@ -1345,11 +1361,12 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		// no longer routes here (movesfinal.go, fix round 1).
 		w.sweepFinalJournals(ctx, s, recs)
 	}
-	if cfg.Enabled {
+	if cfg.Enabled || cfg.OfflineCapable {
 		// Delivered pages of moves retired on this box are removed, now that
-		// every record is listed (movespaging.go). With the switch off the
-		// outbox is left as it is (final review I1).
-		w.retirePageTombstones(recs)
+		// every record is listed (movespaging.go), so that they no longer
+		// keep the box from idling (movesDirHolds). A box that does not
+		// flush the outbox leaves it as it is (final review I1).
+		w.retirePageTombstones(recs, unreadable, pageRules)
 	}
 	w.liftFences(recs)
 	w.walkedIdle = len(unreadable) == 0 && !slices.ContainsFunc(recs, func(r provision.Record) bool { return r.Move != nil }) &&

@@ -58,7 +58,7 @@ func offlineSteps(now time.Time) []offlineStep {
 		{"flip", func() func(*Record) error { return OfflineFlip(offID) }, OfflineSealed},
 		{"landed", func() func(*Record) error { return OfflineLandedBy(offID, "uk") }, OfflineLanding},
 		{"open", func() func(*Record) error { return OfflineOpenTransition(offID, now.Add(30*time.Minute)) }, OfflineLanded},
-		{"finishing", func() func(*Record) error { return OfflineFinishingTransition(offID) }, OfflineOpen},
+		{"finishing", func() func(*Record) error { return OfflineFinishingTransition(offID, nil) }, OfflineOpen},
 		{"finish", func() func(*Record) error { return OfflineFinish(offID, now.Add(time.Hour)) }, OfflineFinishing},
 	}
 }
@@ -309,7 +309,7 @@ func TestOfflineWrongIDIsRefusedEverywhere(t *testing.T) {
 		"flip":      func() func(*Record) error { return OfflineFlip(otherOff) },
 		"landed":    func() func(*Record) error { return OfflineLandedBy(otherOff, "uk") },
 		"open":      func() func(*Record) error { return OfflineOpenTransition(otherOff, now) },
-		"finishing": func() func(*Record) error { return OfflineFinishingTransition(otherOff) },
+		"finishing": func() func(*Record) error { return OfflineFinishingTransition(otherOff, nil) },
 		"finish":    func() func(*Record) error { return OfflineFinish(otherOff, now) },
 		"abort":     func() func(*Record) error { return OfflineAbort(otherOff) },
 	}
@@ -639,6 +639,38 @@ func TestOfflineFinishFromBothAndTheRegionGuard(t *testing.T) {
 	}
 }
 
+// A finished move's offline time runs to the app's first good answer when the
+// finish brought one, and to the open when it did not (a finish by hand, or a
+// CLI from before served_ago_ms).
+func TestOfflineFinishCountsToTheFirstAnswer(t *testing.T) {
+	requested := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	opened := requested.Add(100 * time.Second)
+	served := requested.Add(147 * time.Second)
+	for _, c := range []struct {
+		name   string
+		served *time.Time
+		want   float64
+	}{
+		{"served", &served, 147},
+		{"no answer sent", nil, 100},
+	} {
+		s := release.NewDirStore(t.TempDir())
+		rec := offlineRecord(t, s)
+		steps := offlineSteps(requested)
+		finishing := offlineWalk(t, s, rec, append(steps[:5:5],
+			offlineStep{"open", func() func(*Record) error { return OfflineOpenTransition(offID, opened) }, OfflineLanded},
+			offlineStep{"finishing", func() func(*Record) error { return OfflineFinishingTransition(offID, c.served) }, OfflineOpen}))
+		if got := finishing.Move.ServedAt; !reflect.DeepEqual(got, c.served) {
+			t.Errorf("%s: served_at %v, want %v", c.name, got, c.served)
+		}
+		got := offlineWalk(t, s, rec, []offlineStep{
+			{"finish", func() func(*Record) error { return OfflineFinish(offID, requested.Add(5*time.Minute)) }, OfflineFinishing}})
+		if got.LastMove == nil || got.LastMove.OfflineS != c.want {
+			t.Errorf("%s: last move %+v, want offline_s %v", c.name, got.LastMove, c.want)
+		}
+	}
+}
+
 // A record written before this change must parse and re-encode byte for byte.
 // The bytes are written out by hand, in the order the struct has always
 // encoded them: a record at rest, one with a legacy journal, and one with a
@@ -655,7 +687,7 @@ func TestOfflineFieldsAreAdditiveOnTheWire(t *testing.T) {
 		if rec.Move.Offline() {
 			t.Fatalf("%s: a move written before offline moves reads as offline", name)
 		}
-		if rec.Move != nil && (rec.Move.Kind != "" || rec.Move.Sealer != "" || rec.Move.Boxes != nil) {
+		if rec.Move != nil && (rec.Move.Kind != "" || rec.Move.Sealer != "" || rec.Move.Boxes != nil || rec.Move.ServedAt != nil) {
 			t.Fatalf("%s: the new fields are not empty: %+v", name, rec.Move)
 		}
 		if rec.Move != nil && rec.Move.Source != nil && (rec.Move.Source.Release != "" || rec.Move.Source.EnvDigest != "") {

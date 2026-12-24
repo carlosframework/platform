@@ -345,21 +345,16 @@ func TestMoveOutOfSightWaitsForTheCheck(t *testing.T) {
 			pend(w.fx.srv, false)
 			w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusServiceUnavailable, msgTransferUnreadable(moveWhat(offlineHost, "uk"), "uk"))
 			pend(w.fx.srv, true)
+			if path == "" {
+				// Nothing is staged, so the start is refused for that alone.
+				w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusConflict, offlineNotStaged(offlineHost, "uk"))
+				return
+			}
 			if code, out := w.req(http.MethodPost, path, `{"region":"uk"}`); code != http.StatusAccepted {
 				t.Fatalf("POST %s once the check passed = %d %s, want 202", path, code, out)
 			}
 		})
 	}
-	t.Run("legacy door", func(t *testing.T) {
-		fx, moveURL := legacyMoveFixture(t, "code-move-while-pending")
-		activeHistory(t, fx)
-		pend(fx.srv, false)
-		code, _, out := rawReq(t, http.MethodPost, moveURL, fx.token, `{"region":"uk"}`)
-		if want := msgTransferUnreadable(moveWhat("acme.go.tito.io", "uk"), "uk"); code != http.StatusServiceUnavailable || errorText(out) != want {
-			t.Fatalf("move = %d %s, want 503 %q", code, out, want)
-		}
-		noMoveOnRecord(t, fx)
-	})
 }
 
 func holdMode(op, key string) bool { return op == "get" && key == provision.HostsModeKey }

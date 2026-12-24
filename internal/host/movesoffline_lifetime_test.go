@@ -273,7 +273,7 @@ func (wd *offWorld) moveOnTheRecord(id, from, to string) {
 	wd.move(provision.OfflineFlip(id))
 	wd.move(provision.OfflineLandedBy(id, to))
 	wd.move(provision.OfflineOpenTransition(id, wd.clock()))
-	wd.move(provision.OfflineFinishingTransition(id))
+	wd.move(provision.OfflineFinishingTransition(id, nil))
 	wd.move(provision.OfflineFinish(id, wd.clock()))
 }
 
@@ -345,6 +345,8 @@ func (wd *offWorld) recreateLifetime(host string, inc uint64, region string) {
 func lateBoxesAtNine(t *testing.T) (w *e2eWorld, a, b *offBox) {
 	t.Helper()
 	w = newE2EWorld(t, landOpts{lifetime: true})
+	// ie-box is not run here, so it keeps the row it had before the moves.
+	w.recordByHand = true
 	a, b = w.wd.box("uk-a", "uk", nil), w.wd.box("uk-b", "uk", nil)
 	w.wd.moveOnTheRecord(moveID("b"), "", "uk")
 	w.wd.moveOnTheRecord(moveID("c"), "uk", "")

@@ -15,9 +15,8 @@ import (
 // the target's own prefix, which may hold a deleted record's replica,
 // whoever's it was (activator
 // TestH3M6MoveOfANeverWokenHostLandsOnTheTargetsLeftover). Every door that
-// starts a move asks the rule before its first write: the legacy request,
-// the Phase 1 request, and the offline start and stage
-// (offlineBeginChecks).
+// starts a move asks the rule before its first write: the Phase 1 request,
+// and the offline start and stage (offlineBeginChecks).
 //
 // A destination in sight gets the bucket check, as a create does: an
 // instance created out of sight before the rule existed was never checked
@@ -31,8 +30,8 @@ import (
 // copy record (approved_moves_copy_test.go reads these sentences).
 //
 // An offline move already staged to this destination (start, restage)
-// finds its own pre-copy at moves/<host>/ in the target bucket
-// (internal/host movesoffline_stage.go). That one prefix is exempt only
+// finds its own pre-copy under its own id in the target bucket
+// (internal/host movesoffline_stage.go). That one prefix is exempt, and only
 // for a move the stage door stamped after the rule passed with it empty
 // (MoveState.StageChecked). An unstamped staged move into this console's
 // sight was staged by an older console, maybe over a deleted record's
@@ -49,12 +48,11 @@ func (s *Server) moveTransferRefusal(ctx context.Context, logTag string, rec *pr
 		place := s.offlinePlace(to)
 		return &offlineRefusal{status: http.StatusConflict, msg: fmt.Sprintf("%s was staged for %s before this console checked %s for data left under it. Abort the move and stage it again.", host, place, place)}
 	}
-	o := s.dataTransferVerdict(ctx, dataTransfer{
-		logTag:     logTag,
-		recs:       []transferRec{{host, rec.Pool}},
-		to:         to,
-		ownStaging: stamped,
-	})
+	t := dataTransfer{logTag: logTag, recs: []transferRec{{host, rec.Pool}}, to: to}
+	if stamped {
+		t.ownStaging = mv.ID
+	}
+	o := s.dataTransferVerdict(ctx, t)
 	p := o.place
 	switch o.verdict {
 	case transferAdmitted:

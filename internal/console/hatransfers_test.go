@@ -178,7 +178,7 @@ func TestHATransferStaticExemption(t *testing.T) {
 			})
 		}
 	})
-	for _, door := range []string{"offline start", "offline stage", "legacy", "phase 1"} {
+	for _, door := range []string{"offline start", "offline stage", "phase 1"} {
 		for _, c := range []struct {
 			name, from, to string
 			ha             bool
@@ -234,7 +234,7 @@ func TestHATransferCleanupStillWorks(t *testing.T) {
 		markHA(t, w.fx.rel, "bab", "shop", offlineHost)
 		w.fx.srv.cfg.HARegions = []string{"ie", "uk"}
 		w.ok("/abort", "", provision.OfflineReverting)
-		w.report(moves.OfflineRoleSource, "ie-box", moves.OfflinePhaseReverted, nil)
+		w.reverted("ie-box")
 		w.ok("/finish", "", "none")
 	})
 	t.Run("offline seal flip open finish", func(t *testing.T) {
@@ -275,7 +275,9 @@ func TestHATransferCleanupStillWorks(t *testing.T) {
 				offlineClaimFor(t, w.fx, offlineHost, "ie-box", "ie")
 			}
 			u := haTransferDoor(w, door)
-			if code, _, out := rawReq(t, http.MethodPost, u, w.token, `{"region":"uk"}`); code != http.StatusAccepted {
+			if !phase1 {
+				startLegacyMove(t, w.fx.rel, "bab", "shop", offlineHost, "uk")
+			} else if code, _, out := rawReq(t, http.MethodPost, u, w.token, `{"region":"uk"}`); code != http.StatusAccepted {
 				t.Fatalf("start = %d %s", code, out)
 			}
 			markHA(t, w.fx.rel, "bab", "shop", offlineHost)
@@ -374,7 +376,7 @@ func TestHAMixedMoveRegionsBeforeWrites(t *testing.T) {
 			})
 		}
 	})
-	for _, door := range []string{"offline start", "offline stage", "legacy", "phase 1"} {
+	for _, door := range []string{"offline start", "offline stage", "phase 1"} {
 		for _, c := range []struct {
 			name, home, from, to, block string
 			active                      []string

@@ -124,7 +124,7 @@ func TestSeedsRemainLegacyAndSidecarsBornHA(t *testing.T) {
 }
 
 func TestMoveDoorsRefuseHAHostBeforeAnyWrite(t *testing.T) {
-	for _, door := range []string{"offline start", "offline stage", "legacy move", "phase 1 move"} {
+	for _, door := range []string{"offline start", "offline stage", "phase 1 move"} {
 		t.Run(door, func(t *testing.T) {
 			w := newOfflineWorld(t, oneEach...)
 			if door == "phase 1 move" {
@@ -135,7 +135,7 @@ func TestMoveDoorsRefuseHAHostBeforeAnyWrite(t *testing.T) {
 			switch door {
 			case "offline stage":
 				path = "/stage"
-			case "legacy move", "phase 1 move":
+			case "phase 1 move":
 				w.base = strings.TrimSuffix(w.base, "/offline")
 			}
 			w.refused(http.MethodPost, path, body, http.StatusConflict, haMoveC1)

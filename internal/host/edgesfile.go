@@ -291,7 +291,7 @@ func withDemoMovedCapability(caps []string, getenv func(string) string) []string
 	return caps
 }
 
-// withOfflineCapability is caps with offline-move-1 and offline-stage-1 when
+// withOfflineCapability is caps with offline-move-2 and offline-stage-2 when
 // capable (a box that can take part in an offline move can stage one). The loop
 // passes armedOfflineCapable(): the armed moves worker's own answer, the one
 // the reconcile hooks act on, so a box never publishes the capability
@@ -301,11 +301,11 @@ func withOfflineCapability(caps []string, capable bool) []string {
 	if !capable {
 		return caps
 	}
-	return append(slices.Clone(caps), capOfflineMove1, capOfflineStage1)
+	return append(slices.Clone(caps), capOfflineMove2, capOfflineStage2)
 }
 
 // headroomCapabilities is what headroomFor is asked about: region HA's
-// capability alone. offline-move-1 publishes no headroom, so a box that
+// capability alone. offline-move-2 publishes no headroom, so a box that
 // gains only it publishes the file it always has, plus the one string.
 func headroomCapabilities(caps []string) []string {
 	if slices.Contains(caps, capRegionHA1) {
@@ -1477,7 +1477,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy, 
 	// The total is read once at arm; the disk half is not needed.
 	ident.BoxMemTotalMiB, _ = capacityMiB(readMemBytes, func() (uint64, uint64, error) { return 0, 0, errors.ErrUnsupported })
 	// The flag-derived capabilities; demo-moved-v1 joins them after its
-	// watch and reader arm. offline-move-1 joins them on each pass
+	// watch and reader arm. offline-move-2 joins them on each pass
 	// once the moves worker is armed and capable, and db-read-1 joins them
 	// on each pass while the armed db-reads loop's last readiness probe
 	// passed (db region forward spec §7.1). The db-reads agent's draining

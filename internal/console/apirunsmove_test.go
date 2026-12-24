@@ -3,7 +3,6 @@ package console
 import (
 	"context"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -11,30 +10,6 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
-
-// A move request is refused while a run is open (run spec §5.1, codex 1).
-// The legacy door, live while CARLOS_MOVES_PHASE1 is off, says RUN-C43.
-// The target is armed with a staging bucket the way TestAPIInstanceMoveVerbs
-// (apiinstancemove_test.go:27) arms it, so the only refusal left is the run.
-func TestMoveDoorRefusesWhileARunIsOpen(t *testing.T) {
-	fx := runFixture(t)
-	id := fx.startRun(t)
-	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json",
-		[]byte(`{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","data_bucket_region":"eu-west-2","hosts":{}}`), ""); err != nil {
-		t.Fatal(err)
-	}
-	u := fx.ts.URL + "/api/cli/apps/bab/shop/instances/" + runTestHost + "/move"
-	status, _, body := rawReq(t, http.MethodPost, u, fx.member, `{"region":"uk"}`)
-	if status != http.StatusConflict || !strings.Contains(body, "a run is open on this instance: "+id+". wait for it to finish or cancel it, then move the instance") {
-		t.Fatalf("legacy move: %d %s", status, body)
-	}
-	if _, err := provision.SetRecordRun(context.Background(), fx.rel, release.OpsAccount, "shop", runTestHost, provision.RunExpire(id)); err != nil {
-		t.Fatal(err)
-	}
-	if status, _, body := rawReq(t, http.MethodPost, u, fx.member, `{"region":"uk"}`); status != http.StatusAccepted {
-		t.Fatalf("a move after the run ended: %d %s", status, body)
-	}
-}
 
 // movePhase1RunFixture is an operator fixture with acme created in ie, both
 // boxes armed, acme's serving claim written and the Phase 1 switch on.

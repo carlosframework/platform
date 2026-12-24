@@ -389,14 +389,11 @@ func (r *Runner) prune(ctx context.Context, now time.Time) {
 		sr.RetainSockets(sockets)
 	}
 	if len(routes) == 0 {
-		// PruneTimers reads an empty alive set as "every host is gone" and
-		// deletes the whole table — correct for a genuinely empty registry
-		// (routes and timers live in the same file, so every row really is
-		// orphaned), but it is a wipe reachable from two callers now, and a
-		// caller that ever passed an empty set by mistake would take the
-		// table with it. This leg declines it explicitly: rows on a box with
-		// no routes are inert, and the next sweep after a route appears is
-		// the one that can tell orphans from arrivals.
+		// With an empty alive set PruneTimers deletes the rows of every host
+		// that has no route at that moment, which on a registry with no
+		// routes is the whole table. This leg declines it explicitly: rows on
+		// a box with no routes are inert, and a sweep after a route appears
+		// drops the ones that are still orphans.
 		log.Printf("schedule: runner prune: the registry has no routes — declining to sweep (that would delete every timer row)")
 		return
 	}

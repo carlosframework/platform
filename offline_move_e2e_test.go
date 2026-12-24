@@ -28,6 +28,7 @@ import (
 // published with caps. run is moveMain for `carlos move offline <args>`
 // against it; put writes a box's report where the real box writes it.
 type offlineE2E struct {
+	t    *testing.T
 	host string
 	rel  release.Store
 	run  func(c context.Context, args ...string) (int, string)
@@ -211,8 +212,63 @@ func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
 		}
 	}
 
-	e = &offlineE2E{host: host, rel: rel, run: run, put: put, srv: srv, publish: publish, token: token, url: ts.URL}
+	e = &offlineE2E{t: t, host: host, rel: rel, run: run, put: put, srv: srv, publish: publish, token: token, url: ts.URL}
 	return e
+}
+
+// offlineResult is one `carlos move offline` run: its exit code and output.
+type offlineResult struct {
+	code int
+	out  string
+}
+
+// record is the instance's record, as the store holds it now.
+func (e *offlineE2E) record() *provision.Record {
+	e.t.Helper()
+	rec, err := provision.GetRecord(context.Background(), e.rel, release.OpsAccount, "shop", e.host)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return rec
+}
+
+// stage runs `stage`, which waits for its round, and plays the stager once
+// the record carries a request later than after: one good round, answering
+// that request.
+func (e *offlineE2E) stage(after time.Time) (string, offlineResult) {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan offlineResult, 1)
+	go func() {
+		code, out := e.run(ctx, "stage", "--to", "uk")
+		done <- offlineResult{code, out}
+	}()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	var id string
+	for id == "" {
+		select {
+		case <-poll.C:
+			if m := e.record().Move; m != nil && m.StagedAt != nil && m.StagedAt.After(after) {
+				id = m.ID
+			}
+		case r := <-done:
+			e.t.Fatalf("stage ended before its request, exit %d:\n%s", r.code, r.out)
+		}
+	}
+	e.put(id, "ie-box", moves.OfflineRoleStager, moves.OfflinePhaseStaged, func(r *moves.OfflineReport) {
+		r.Held, r.Fenced, r.Quiesced = false, false, false
+		r.StageRequest = *e.record().Move.StagedAt
+		r.ReplicaObjects, r.ReplicaBytes, r.StagedObjects, r.StagedBytes = 288, 72_000_000, 288, 72_000_000
+	})
+	select {
+	case r := <-done:
+		return id, r
+	case <-time.After(20 * time.Second):
+		e.t.Fatal("stage never finished")
+	}
+	return "", offlineResult{}
 }
 
 // TestMoveOfflineAgainstTheRealDoors drives `carlos move offline start` and
@@ -221,29 +277,29 @@ func newOfflineE2E(t *testing.T, caps []string) *offlineE2E {
 // the JSON the console writes (next, waiting, failed, items, reports, left).
 // The boxes are played by reports written where the real boxes write them.
 func TestMoveOfflineAgainstTheRealDoors(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1"})
-	host, rel, run, put := e.host, e.rel, e.run, e.put
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
+	host, run, put := e.host, e.run, e.put
 	ctx := context.Background()
+
+	// The start needs a good stage.
+	id, st := e.stage(time.Time{})
+	if st.code != 0 {
+		t.Fatalf("stage exit %d:\n%s", st.code, st.out)
+	}
 
 	// start waits for the source box; it runs on while the test plays it.
 	ctxStart, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	type result struct {
-		code int
-		out  string
-	}
-	started := make(chan result, 1)
+	started := make(chan offlineResult, 1)
 	go func() {
 		code, out := run(ctxStart, "start", "--to", "uk")
-		started <- result{code, out}
+		started <- offlineResult{code, out}
 	}()
-	var id string
-	for deadline := time.Now().Add(20 * time.Second); id == "" && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if rec, err := provision.GetRecord(ctx, rel, release.OpsAccount, "shop", host); err == nil && rec.Move != nil {
-			id = rec.Move.ID
-		}
+	stopping := false
+	for deadline := time.Now().Add(20 * time.Second); !stopping && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		stopping = e.record().Move.State == provision.OfflineStopping
 	}
-	if id == "" {
+	if !stopping {
 		t.Fatal("start never moved the record")
 	}
 
@@ -260,8 +316,10 @@ func TestMoveOfflineAgainstTheRealDoors(t *testing.T) {
 		t.Fatalf("status exit %d:\n%s", code, out)
 	}
 
-	// The box reports; start's next poll sees next == seal.
+	// The box reports, as the source and as the stager; start's next poll
+	// sees next == seal.
 	put(id, "ie-box", moves.OfflineRoleSource, moves.OfflinePhaseStopped, nil)
+	put(id, "ie-box", moves.OfflineRoleStager, moves.OfflinePhaseStopped, nil)
 	select {
 	case r := <-started:
 		if r.code != 0 {
@@ -301,59 +359,10 @@ func TestMoveOfflineAgainstTheRealDoors(t *testing.T) {
 // tying the CLI's stage view to the JSON the console writes. The stager is
 // played by its report, written for the stage request the record carries.
 func TestMoveOfflineStageAgainstTheRealDoors(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1", "offline-stage-1"})
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
 	host, ctx := e.host, context.Background()
-	record := func() *provision.Record {
-		t.Helper()
-		rec, err := provision.GetRecord(ctx, e.rel, release.OpsAccount, "shop", host)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return rec
-	}
-	// round plays the stager: one round for the record's current request.
-	round := func(id string) {
-		t.Helper()
-		e.put(id, "ie-box", moves.OfflineRoleStager, moves.OfflinePhaseStaged, func(r *moves.OfflineReport) {
-			r.Held, r.Fenced, r.Quiesced = false, false, false
-			r.StageRequest = *record().Move.StagedAt
-			r.ReplicaObjects, r.ReplicaBytes, r.StagedObjects, r.StagedBytes = 288, 72_000_000, 288, 72_000_000
-		})
-	}
-	type result struct {
-		code int
-		out  string
-	}
-	// stage waits for its round; the test plays the stager once the record
-	// carries the request.
-	stage := func(wantRequestAfter time.Time) (string, result) {
-		t.Helper()
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		done := make(chan result, 1)
-		go func() {
-			code, out := e.run(sctx, "stage", "--to", "uk")
-			done <- result{code, out}
-		}()
-		var id string
-		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-			if rec, err := provision.GetRecord(ctx, e.rel, release.OpsAccount, "shop", host); err == nil && rec.Move != nil && rec.Move.StagedAt != nil && rec.Move.StagedAt.After(wantRequestAfter) {
-				id = rec.Move.ID
-				break
-			}
-		}
-		if id == "" {
-			t.Fatal("stage never wrote its request")
-		}
-		round(id)
-		select {
-		case r := <-done:
-			return id, r
-		case <-time.After(20 * time.Second):
-			t.Fatal("stage never finished")
-		}
-		return "", result{}
-	}
+	record := e.record
+	stage := e.stage
 	staging := "Staging " + host + " in uk. " + host + " keeps serving while the data is copied."
 	ready := host + " keeps serving. Run carlos move offline start --host " + host + " --to uk when you are ready to take it offline."
 	id, r := stage(time.Time{})
@@ -379,10 +388,10 @@ func TestMoveOfflineStageAgainstTheRealDoors(t *testing.T) {
 	// abort from staging: the staged copy goes, then finish.
 	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	aborted := make(chan result, 1)
+	aborted := make(chan offlineResult, 1)
 	go func() {
 		code, out := e.run(actx, "abort")
-		aborted <- result{code, out}
+		aborted <- offlineResult{code, out}
 	}()
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline) && record().Move.State != provision.OfflineReverting; time.Sleep(10 * time.Millisecond) {
 	}
@@ -412,10 +421,13 @@ func TestMoveOfflineStageAgainstTheRealDoors(t *testing.T) {
 // own sentence and the console's waiting sentence, which the CLI prints as
 // the console wrote it, both name the regions by label.
 func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1"})
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
 	ctx := context.Background()
 	if !e.srv.LoadRegionNames(ctx) {
 		t.Fatal("the console did not read its region names")
+	}
+	if _, r := e.stage(time.Time{}); r.code != 0 {
+		t.Fatalf("stage exit %d:\n%s", r.code, r.out)
 	}
 	ctxStart, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -426,8 +438,7 @@ func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
 	}()
 	moved := false
 	for deadline := time.Now().Add(20 * time.Second); !moved && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		rec, err := provision.GetRecord(ctx, e.rel, release.OpsAccount, "shop", e.host)
-		moved = err == nil && rec.Move != nil
+		moved = e.record().Move.State == provision.OfflineStopping
 	}
 	if !moved {
 		t.Fatal("start never moved the record")
@@ -456,7 +467,7 @@ func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
 // the target are played by their reports, and the target's landed
 // transition is written while flip polls.
 func TestMoveOfflineFlipStepsOverAPoolBox(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1"})
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
 	e.publish("uk-a-pool", "uk", "eu-west-2", "data-uk", false)
 	host, rel, ctx := e.host, e.rel, context.Background()
 	const id = "mv_abcdefghijklmnopqrstuvwxyz"
@@ -690,11 +701,11 @@ func (e *offlineE2E) runOffline(t *testing.T, boxes *offlineBoxScript, args ...s
 			fired <- clock
 			return fired
 		},
-		probe: func(_ context.Context, url string) int {
+		probe: func(_ context.Context, url string) (int, bool) {
 			if url != "https://"+e.host+"/" {
 				t.Errorf("probed %q", url)
 			}
-			return 200
+			return 200, true
 		},
 		interrupts: func(func()) func() { return func() {} },
 	}
@@ -736,7 +747,7 @@ func offlineRunPosts(e *offlineE2E) *[]string {
 func TestMoveOfflineRunAgainstTheRealDoors(t *testing.T) {
 	ctx := context.Background()
 	t.Run("done", func(t *testing.T) {
-		e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1", "offline-stage-1"})
+		e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
 		posts := offlineRunPosts(e)
 		boxes := &offlineBoxScript{t: t, e: e}
 		code, out := e.runOffline(t, boxes)
@@ -779,7 +790,7 @@ func TestMoveOfflineRunAgainstTheRealDoors(t *testing.T) {
 		{provision.OfflineLanding, "  abort    uk could not start " + "acme.shop.example.com" + ": the app settings differ. Moving it back to ie.", []string{"stage", "start", "seal", "flip", "abort", "finish"}},
 	} {
 		t.Run("a box fails in "+c.state, func(t *testing.T) {
-			e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-1", "offline-stage-1"})
+			e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
 			posts := offlineRunPosts(e)
 			boxes := &offlineBoxScript{t: t, e: e, failIn: c.state}
 			code, out := e.runOffline(t, boxes)

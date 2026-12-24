@@ -791,6 +791,21 @@ func moveCarry(bs *buildStates, initErr error) func(ctx context.Context, host, b
 	return bs.carryRequest
 }
 
+// moveRefresh is moveCfg.RefreshBuildState for this box: the build-state
+// store's refresh, an error on a box whose store failed to start (nothing it
+// opens could run there until it does), nil on a box that keeps no build state.
+func moveRefresh(bs *buildStates, initErr error) func(ctx context.Context, host string) error {
+	if initErr != nil {
+		return func(context.Context, string) error {
+			return fmt.Errorf("the build state store did not start on this box (%v)", initErr)
+		}
+	}
+	if bs == nil {
+		return nil
+	}
+	return bs.refresh
+}
+
 // buildStateHook is Service.BeforeExec for this box (settings spec §4.2,
 // Astra I3 #1). Only a box with no replica bucket configured (bs nil, no
 // error) keeps the nil hook: it runs no hibernating instance, so it has no

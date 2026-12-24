@@ -216,11 +216,11 @@ func (lw *landWorld) landedBeforeRecords() {
 		t.Fatal(err)
 	}
 	prefix := moves.OfflineArchivePrefix(offHost, offID)
-	for key := range lw.s3.current(t, sealUK, prefix) {
+	for _, key := range archiveKeys(lw.s3.current(t, sealUK, prefix)) {
 		lw.s3.f.BareDelete(sealUK, key)
 	}
-	if got := lw.s3.current(t, sealUK, prefix); len(got) != 0 {
-		t.Fatalf("fixture: the archive is still there: %v", keysOf(got))
+	if got := archiveKeys(lw.s3.current(t, sealUK, prefix)); len(got) != 0 {
+		t.Fatalf("fixture: the archive is still there: %v", got)
 	}
 	if lw.admissionRecorded() || !lw.report().Items["files"].OK {
 		t.Fatalf("fixture: not a landing before records: files %+v", lw.report().Items["files"])
@@ -375,7 +375,7 @@ func TestOfflineLandAdmissionOutlivesAFailedReport(t *testing.T) {
 	lw.flipAndLand(1)
 	lw.requireLanded()
 	prefix := moves.OfflineArchivePrefix(offHost, offID)
-	for key := range lw.s3.current(t, sealUK, prefix) {
+	for _, key := range archiveKeys(lw.s3.current(t, sealUK, prefix)) {
 		lw.s3.f.BareDelete(sealUK, key)
 	}
 	lw.restart()
@@ -545,9 +545,9 @@ func TestOfflineLandStopsWhenItsLastReportCannotBeRead(t *testing.T) {
 	}
 }
 
-// The same at open: open's own read of the report succeeds and the landing
-// pass's read inside it fails. The pass stops, the row stays held and the
-// report is not replaced; the next pass records the admission and opens.
+// The same at open, whose landing makes the pass's first read of the
+// report. The pass stops, the row stays held and the report is not
+// replaced; the next pass records the admission and opens.
 func TestOfflineLandOpenStopsWhenItsLastReportCannotBeRead(t *testing.T) {
 	lw := newLandWorld(t)
 	lw.flipAndLand(1)
@@ -555,10 +555,10 @@ func TestOfflineLandOpenStopsWhenItsLastReportCannotBeRead(t *testing.T) {
 	lw.landedBeforeRecords()
 	lw.wd.open()
 	fs := lw.faultStore()
-	reads := lw.reportGetFails(fs, 2)
+	reads := lw.reportGetFails(fs, 1)
 	lw.uk.tick()
-	if *reads < 2 {
-		t.Fatalf("fixture: %d reads of the last report, want open's and the landing's", *reads)
+	if *reads == 0 {
+		t.Fatal("fixture: open never read its last report")
 	}
 	if rt := lw.uk.row(offHost); rt == nil || rt.HoldOp != offID || rt.Status != "landing" {
 		t.Fatalf("released with the last report unread: %+v", rt)

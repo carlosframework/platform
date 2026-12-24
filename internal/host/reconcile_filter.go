@@ -124,18 +124,19 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	// Move holds (moves spec §9.6): participant rows minted held and kept.
 	// Unchanged with the Phase 1 switch off.
 	cfg = withMovesHolds(cfg)
-	// Offline move holds: the hold from the record alone, the keep from the
-	// view, which is read here first if no listing has been read yet or the
-	// last one failed, so keep never fails closed on a box whose listing
-	// reads. That listing reads the bucket, never the record view: what a
-	// move keeps is decided on live data (S3 change-index final review R1,
-	// finding 1). Nothing on a box that cannot take part, and nothing where
-	// Phase 1's hooks are set.
+	// Offline move holds. The hold comes from the record, and at offline-open
+	// also from this box's row and marker and the move's promoted record
+	// (offlineHoldUnfilled). The keep comes from the view, which is read here
+	// first if no listing has been read yet or the last one failed, so keep
+	// never fails closed on a box whose listing reads. That listing reads the
+	// bucket, never the record view: what a move keeps is decided on live
+	// data (S3 change-index final review R1, finding 1). Nothing on a box
+	// that cannot take part, and nothing where Phase 1's hooks are set.
 	if w != nil && w.cfg.OfflineCapable && w.cfg.Offline != nil {
 		if !w.cfg.Offline.built() || w.cfg.Offline.failed() {
 			refreshOfflineView(ctx, s, w.cfg.Offline, cfg.Walk)
 		}
-		cfg = withOfflineHolds(cfg, offlineHold(w.cfg), w.cfg.Offline)
+		cfg = withOfflineHolds(cfg, offlineHold(w.cfg), offlineHoldUnfilled(w.cfg, s), w.cfg.Offline)
 	}
 	// Runs ride this pass's record reads (run spec §5.2): the worker notes
 	// every in-scope record with a run, and acts after the pass.

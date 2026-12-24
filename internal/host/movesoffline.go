@@ -45,10 +45,13 @@ import (
 // listing is read, the dispatch matches no record, and the edges file
 // carries one more capability string.
 
-// capOfflineMove1 is the edges-file capability a box publishes when it can
+// capOfflineMove2 is the edges-file capability a box publishes when it can
 // take part in an offline move (offlineCapable). The console's start door
-// refuses a region holding a box that does not publish it.
-const capOfflineMove1 = "offline-move-1"
+// refuses a region holding a box that does not publish it. Its number goes up
+// when a box of the release before could not finish a move with this one: 1
+// staged at moves/<host>/ and filled the target's location at the first wake,
+// 2 stages under the move's own prefix and fills it at open.
+const capOfflineMove2 = "offline-move-2"
 
 // offlineCapable is the box's own witness that it can take part in an
 // offline move: hibernation is configured and neither CARLOS_HOST_CLAIM nor
@@ -85,7 +88,8 @@ func offlineFenceOwner(id string) string { return "offline:" + id }
 //     is, until offline-finishing.
 //   - A target-region box (placement equals move.to) holds it "landing"
 //     while the record names the target and the move is offline-landing or
-//     offline-landed. offline-open is the target's to release (Task 5).
+//     offline-landed. offline-open is the target's to release (Task 5): what
+//     holds a row there is offlineHoldUnfilled.
 //
 // Placements are compared as movesNamesBox compares them, by
 // regionname.PlacementMatches under the verified home binding, so the home's ""
@@ -108,6 +112,83 @@ func offlineHold(box moveCfg) func(rec provision.Record) (status, op string, ok 
 			}
 		}
 		return "", "", false
+	}
+}
+
+// errFilledElsewhere is a promoted record that names another place than this
+// box's own location for the host.
+var errFilledElsewhere = errors.New("the move filled another location than this box's")
+
+// offlineFilled reports whether move op has recorded that this box's own
+// location for host is filled: the promoted record (movesoffline_place.go),
+// read from s, the bucket itself. From offline-open on, the target's row may
+// be ready only once it has. A record of another place is errFilledElsewhere.
+// Any other error is a record that cannot be read, which says nothing.
+//
+// The record's TXID is not compared. The target wrote it from this move's one
+// seal and nothing rewrites it, so for the same move and place it can only be
+// that seal's, and the seal need not be read.
+func offlineFilled(ctx context.Context, s release.Store, box moveCfg, host, op string) (bool, error) {
+	p, err := readPromoted(ctx, s, host, op)
+	if err != nil || p == nil {
+		return false, err
+	}
+	want := box.promotion(host, op)
+	want.FinalTXID = p.FinalTXID
+	if err := samePromotion(*p, want); err != nil {
+		return false, fmt.Errorf("%w: %w", errFilledElsewhere, err)
+	}
+	return true, nil
+}
+
+// offlineHoldUnfilled is reconcile's HoldByRow for offline moves: at
+// offline-open the target's row is held "landing" under the move id until
+// this box's location is filled (offlineFilled), and the target step then
+// lands the move and opens it.
+//
+//   - A row that is held, by this move or anything else, is left as it is.
+//   - So is a ready row on a disk that carries the move's marker: the box
+//     writes it only after the record. Neither costs a request, so an
+//     ordinary pass over an open move makes none.
+//   - The location is filled: the instance may have served, and a box that
+//     lost its row or its disk is like any other that did. The row stays, or
+//     is minted, ready, and the database comes from that location.
+//   - There is no record: nothing of the move's has served here, so the row
+//     is held. What an earlier row's wake left on the disk is parked by the
+//     landing.
+//   - The record names another place: a ready row is held, and the landing
+//     waits (db). A missing one is not minted.
+//   - The record cannot be read: nothing is changed this pass. A row that
+//     serves is not taken down for a store that does not answer.
+//
+// The box writes the record before it releases the row, and reconcile reads
+// the row before this reads the record, so a row this box has released always
+// finds it.
+func offlineHoldUnfilled(box moveCfg, s release.Store) func(ctx context.Context, rec provision.Record, row *registry.Route) (status, op string, ok bool, err error) {
+	home, here := box.ParkHomeRegion, box.parkRegion()
+	return func(ctx context.Context, rec provision.Record, row *registry.Route) (string, string, bool, error) {
+		m := rec.Move
+		if !m.Offline() || m.ID == "" || here == "" || m.State != provision.OfflineOpen ||
+			rec.Region != m.To || !regionname.PlacementMatches(home, m.To, here) {
+			return "", "", false, nil
+		}
+		if row != nil {
+			if row.HoldOp != "" || registry.IsHold(row.Status) {
+				return "", "", false, nil
+			}
+			// A marker that cannot be read is no marker: the record decides.
+			if mark, err := readPlacedMarker(box.DataDir, rec.Host, m.ID); err == nil && mark != "" {
+				return "", "", false, nil
+			}
+		}
+		filled, err := offlineFilled(ctx, s, box, rec.Host, m.ID)
+		switch {
+		case filled:
+			return "", "", false, nil
+		case err == nil, row != nil && errors.Is(err, errFilledElsewhere):
+			return "landing", m.ID, true, nil
+		}
+		return "", "", false, fmt.Errorf("offline move %s: %w", m.ID, err)
 	}
 }
 
@@ -288,7 +369,7 @@ func armedOfflineView() *offlineView {
 	return w.cfg.Offline
 }
 
-// armedOfflineCapable is whether this box publishes offline-move-1: the
+// armedOfflineCapable is whether this box publishes offline-move-2: the
 // armed worker is capable and has its keep view, exactly the condition
 // under which reconcileSerializedWith installs the offline hooks.
 func armedOfflineCapable() bool { return armedOfflineView() != nil }
@@ -300,11 +381,11 @@ func armedOfflineCapable() bool { return armedOfflineView() != nil }
 // (self-serve moves plan 1 Task 7): the record's incarnation and the move's
 // seq, the move_seq of the transition that asked for the hold. Claims on
 // (no judge), PairOf stays nil and the hold is SetHoldIf, the pair untouched.
-func withOfflineHolds(cfg provision.ReconcileConfig, hold func(provision.Record) (string, string, bool), v *offlineView) provision.ReconcileConfig {
+func withOfflineHolds(cfg provision.ReconcileConfig, hold func(provision.Record) (string, string, bool), byRow func(context.Context, provision.Record, *registry.Route) (string, string, bool, error), v *offlineView) provision.ReconcileConfig {
 	if hold == nil || v == nil || cfg.Hold != nil || cfg.KeepParticipant != nil {
 		return cfg
 	}
-	cfg.Hold, cfg.KeepParticipant = hold, v.keep
+	cfg.Hold, cfg.HoldByRow, cfg.KeepParticipant = hold, byRow, v.keep
 	if cfg.HoldWritten == nil && v.written != nil {
 		cfg.HoldWritten = v.written
 	}

@@ -48,28 +48,23 @@ func wantRootfsMoveWords(host string) string {
 	return fmt.Sprintf("%s is a rootfs instance, and a rootfs instance does not move. create a new instance where you want it", host)
 }
 
-// POST .../move (the legacy door and the Phase 1 door) and the offline
+// POST .../move (with Phase 1 on) and the offline
 // door (start and stage) answer 409 with C23 for a rootfs instance,
 // hibernating or always awake, in a region or placed on a fleet, and write
 // nothing.
 func TestMoveDoorsRefuseRootfs(t *testing.T) {
 	type door struct {
-		name      string
-		phase1    bool
 		hibernate bool
 		region    string
 	}
 	var doors []door
-	for _, d := range []door{{name: "legacy"}, {name: "phase 1", phase1: true}} {
-		for _, h := range []bool{false, true} {
-			for _, region := range []string{"ie", "fleet/pi"} {
-				d.hibernate, d.region = h, region
-				doors = append(doors, d)
-			}
+	for _, h := range []bool{false, true} {
+		for _, region := range []string{"ie", "fleet/pi"} {
+			doors = append(doors, door{hibernate: h, region: region})
 		}
 	}
 	for _, door := range doors {
-		fx, token := seedMoveFixture(t, "code-rootfs-move", door.phase1)
+		fx, token := seedMoveFixture(t, "code-rootfs-move")
 		putRuntimeRecordHibernating(t, fx.rel, release.OpsAccount, rootfsMoveHost, door.region, provision.RuntimeRootfsV1, door.hibernate)
 		key := provision.RecordKey(release.OpsAccount, "shop", rootfsMoveHost)
 		stored, _, err := fx.rel.Get(context.Background(), key)
@@ -78,13 +73,13 @@ func TestMoveDoorsRefuseRootfs(t *testing.T) {
 		}
 		code, _, raw := rawReq(t, http.MethodPost, instancesURL(fx, release.OpsAccount, "shop")+"/"+rootfsMoveHost+"/move", token, `{"region":"uk"}`)
 		if code != http.StatusConflict || errorText(raw) != wantRootfsMoveWords(rootfsMoveHost) {
-			t.Fatalf("%s door (hibernate %v, %s) = %d %s", door.name, door.hibernate, door.region, code, raw)
+			t.Fatalf("move door (hibernate %v, %s) = %d %s", door.hibernate, door.region, code, raw)
 		}
 		if got, _, err := fx.rel.Get(context.Background(), key); err != nil || string(got) != string(stored) {
-			t.Fatalf("%s door: a refused move wrote the record: %s, %v", door.name, got, err)
+			t.Fatalf("a refused move wrote the record: %s, %v", got, err)
 		}
 		if claim := claimBytes(t, fx, rootfsMoveHost); claim != "" {
-			t.Fatalf("%s door: a refused move wrote a claim: %s", door.name, claim)
+			t.Fatalf("a refused move wrote a claim: %s", claim)
 		}
 	}
 
@@ -363,7 +358,7 @@ func (l *listHookStore) List(ctx context.Context, prefix string) ([]string, erro
 // rootfsMoveDoors is every function of the package that answers a move
 // with refuseSeedMove: each answers refuseRootfsMove as well, so a door
 // added later gives the words too. (The transitions refuse regardless.)
-var rootfsMoveDoors = []string{"handleAPIInstanceMoveRequest", "legacyHandleAPIInstanceMoveRequest", "offlineBeginChecks"}
+var rootfsMoveDoors = []string{"handleAPIInstanceMoveRequest", "offlineBeginChecks"}
 
 func TestEverySeedMoveDoorRefusesRootfs(t *testing.T) {
 	files, err := filepath.Glob("*.go")

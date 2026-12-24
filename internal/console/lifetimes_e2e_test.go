@@ -47,7 +47,7 @@ func (l ltOn) moveThrough(t *testing.T, srv *Server, host, id, to string) provis
 		provision.OfflineFlip(id),
 		provision.OfflineLandedBy(id, to),
 		provision.OfflineOpenTransition(id, now),
-		provision.OfflineFinishingTransition(id),
+		provision.OfflineFinishingTransition(id, nil),
 		provision.OfflineFinish(id, now),
 	} {
 		var err error

@@ -331,10 +331,9 @@ func TestImportHistoryMoveAfterRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		released bool
-		want     int
 	}{
-		{"operator release", true, http.StatusConflict},
-		{"fresh name", false, http.StatusAccepted},
+		{"operator release", true},
+		{"fresh name", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := activeImport(t)
@@ -371,16 +370,18 @@ func TestImportHistoryMoveAfterRetry(t *testing.T) {
 			if got := importMark(t, f).Import.Evidence != ""; got != tc.released {
 				t.Fatalf("release evidence after retry = %t", got)
 			}
-			code, _, reply := rawReq(t, http.MethodPost, f.url+"/"+importHost+"/move", f.token, `{"region":"uk"}`)
-			if code != tc.want {
-				t.Fatalf("move to uk: %d %s, want %d", code, reply, tc.want)
-			}
 			rec, err := f.record(t, importHost)
-			if err != nil || (rec.Move == nil) != tc.released {
-				t.Fatalf("unexpected move record: %+v %v", rec, err)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if tc.released && !strings.Contains(errorText(reply), "home region only") {
-				t.Fatal(reply)
+			// The rule every door that starts a move asks first.
+			ref := f.fx.srv.moveTransferRefusal(context.Background(), "test", rec, "uk")
+			if tc.released {
+				if ref == nil || ref.status != http.StatusConflict || !strings.Contains(ref.msg, "home region only") {
+					t.Fatalf("move to uk of a released name: %+v, want the 409 naming the home region", ref)
+				}
+			} else if ref != nil {
+				t.Fatalf("move to uk of a fresh name was refused: %+v", ref)
 			}
 		})
 	}

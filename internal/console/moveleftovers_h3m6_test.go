@@ -11,6 +11,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -66,30 +68,6 @@ func activeHistory(t *testing.T, fx *leftoverFx) {
 
 const ukEdges = `{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","data_bucket_region":"eu-west-2","hosts":{}}`
 
-func legacyMoveFixture(t *testing.T, code string) (*leftoverFx, string) {
-	t.Helper()
-	fx, moveURL := moveFixture(t, code)
-	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json", []byte(ukEdges), ""); err != nil {
-		t.Fatal(err)
-	}
-	return fx, moveURL
-}
-
-func TestH3M6LegacyMoveOutOfSightIsRefused(t *testing.T) {
-	fx, moveURL := legacyMoveFixture(t, "code-h3m6-move-legacy")
-	want := msgTransferUnchecked(moveWhat("acme.go.tito.io", "uk"), "uk", "acme.go.tito.io")
-	code, _, out := rawReq(t, http.MethodPost, moveURL, fx.token, `{"region":"uk"}`)
-	if code != http.StatusConflict || errorText(out) != want {
-		t.Fatalf("move to uk = %d %s, want 409 %q", code, out, want)
-	}
-	noMoveOnRecord(t, fx)
-	// Active, with uk examined and covered as it is now: admitted.
-	activeHistory(t, fx)
-	if code, _, out := rawReq(t, http.MethodPost, moveURL, fx.token, `{"region":"uk"}`); code != http.StatusAccepted {
-		t.Fatalf("move with the history active = %d %s, want 202", code, out)
-	}
-}
-
 // Active history is not enough by itself (round 2, Astra P1-2): a region
 // added after activation was never examined, and a region whose data
 // bucket changed since is not covered as recorded. Both are refused, with
@@ -105,14 +83,10 @@ func TestH3M6ActiveHistoryMoveNeedsTheDestinationCovered(t *testing.T) {
 			RegionTargets: []string{"box:uk-box", "bucket:data-uk-old"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			fx, moveURL := legacyMoveFixture(t, "code-h3m6-move-cov-"+strings.ReplaceAll(c.name, " ", "-"))
-			forceHostsState(t, fx.srv, c.st)
-			want := msgTransferUncovered(moveWhat("acme.go.tito.io", "uk"), "uk")
-			code, _, out := rawReq(t, http.MethodPost, moveURL, fx.token, `{"region":"uk"}`)
-			if code != http.StatusConflict || errorText(out) != want {
-				t.Fatalf("move = %d %s, want 409 %q", code, out, want)
-			}
-			noMoveOnRecord(t, fx)
+			w := newOfflineWorld(t, oneEach...)
+			w.fx.srv.cfg.HibernateBucket, w.fx.srv.cfg.Region = "data-ie", "ie"
+			forceHostsState(t, w.fx.srv, c.st)
+			w.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict, msgTransferUncovered(moveWhat(offlineHost, "uk"), "uk"))
 		})
 	}
 }
@@ -148,8 +122,10 @@ func TestH3M6OfflineMoveOutOfSightIsRefused(t *testing.T) {
 			w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusConflict,
 				msgTransferUnchecked(moveWhat(offlineHost, "uk"), "uk", offlineHost))
 			forceHostsState(t, w.fx.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"region:ie", "region:uk"}})
-			if code, out := w.req(http.MethodPost, path, `{"region":"uk"}`); code != http.StatusAccepted {
-				t.Fatalf("POST %s with the history active = %d %s, want 202", path, code, out)
+			w.stage()
+			if path == "" {
+				w.stageAnswered()
+				w.ok("", `{"region":"uk"}`, provision.OfflineStopping)
 			}
 		})
 	}
@@ -204,26 +180,32 @@ func TestMoveOutOfSight(t *testing.T) {
 	}
 }
 
-// leaveStaged writes LTX files where an offline stager pre-copies the
-// host's replica: moves/<host>/ in the target's (here, this console's)
-// bucket.
-func leaveStaged(t *testing.T, root, host string) {
+// leaveStaged writes LTX files where the offline stager of move id
+// pre-copies the host's replica in the target's (here, this console's)
+// bucket. leaveMoves writes them at moves/<host>/, where no offline move does.
+func leaveStaged(t *testing.T, root, host, id string) {
 	t.Helper()
-	dbdoortest.Replicate(t, filepath.Join(root, strings.TrimSuffix(activator.MovesPrefix(host), "/")), 1)
+	dbdoortest.Replicate(t, filepath.Join(root, moves.OfflineReplicaPrefix(host, id)), 1)
+}
+
+func leaveMoves(t *testing.T, root, host string) {
+	t.Helper()
+	dbdoortest.Replicate(t, filepath.Join(root, activator.MovesPrefix(host)), 1)
 }
 
 // Round 3 (Astra P1-1, Fable P1): an offline move staged into this
-// console's region finds its own pre-copy at moves/<host>/. Restage and
-// start for that same staged move are admitted: only that move's own
-// staging prefix is exempt, and a deleted record's replica at
-// instances/<host> still refuses.
+// console's region finds its own pre-copy under moves/@offline/<host>/.
+// Restage and start for that same staged move are admitted: only the offline
+// staging is exempt. A deleted record's replica at instances/<host>, and a
+// copy at moves/<host>/, which no offline move writes, still refuse.
 func TestH3M6StagedMoveIntoTheConsolesRegionIsNotItsOwnLeftover(t *testing.T) {
 	w := newOfflineWorld(t, oneEach...)
 	w.fx.srv.cfg.HibernateBucket, w.fx.srv.cfg.Region = "data-uk", "uk"
 	root := fileReplicas(t, w.fx.srv)
+	w.stage()
+	leaveStaged(t, root, offlineHost, w.id) // the stager's first round
 	w.ok("/stage", `{"region":"uk"}`, provision.OfflineStaging)
-	leaveStaged(t, root, offlineHost) // the stager's first round
-	w.ok("/stage", `{"region":"uk"}`, provision.OfflineStaging)
+	w.stageAnswered()
 	w.ok("", `{"region":"uk"}`, provision.OfflineStopping)
 }
 
@@ -231,11 +213,61 @@ func TestH3M6StagedMoveStillRefusesAReplicaLeftover(t *testing.T) {
 	w := newOfflineWorld(t, oneEach...)
 	w.fx.srv.cfg.HibernateBucket, w.fx.srv.cfg.Region = "data-uk", "uk"
 	root := fileReplicas(t, w.fx.srv)
-	w.ok("/stage", `{"region":"uk"}`, provision.OfflineStaging)
-	leaveStaged(t, root, offlineHost)
+	w.stage()
+	leaveStaged(t, root, offlineHost, w.id)
 	dbdoortest.Replicate(t, filepath.Join(root, activator.HibernatePrefix("instances", offlineHost)), 1)
 	w.refused(http.MethodPost, "", `{"region":"uk"}`, http.StatusConflict,
 		msgTransferHeld(moveWhat(offlineHost, "uk"), offlineHost, "uk"))
+}
+
+// The exemption is the staged move's own replica and no other: one another
+// move of the same host left refuses its start and its restage.
+func TestStagedMoveRefusesAnotherMovesReplica(t *testing.T) {
+	w := newOfflineWorld(t, oneEach...)
+	w.fx.srv.cfg.HibernateBucket, w.fx.srv.cfg.Region = "data-uk", "uk"
+	root := fileReplicas(t, w.fx.srv)
+	w.stage()
+	leaveStaged(t, root, offlineHost, w.id)
+	leaveStaged(t, root, offlineHost, "mv_zz")
+	for _, path := range []string{"", "/stage"} {
+		w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusConflict,
+			msgTransferHeld(moveWhat(offlineHost, "uk"), offlineHost, "uk"))
+	}
+}
+
+// brokenProbe is a file replica whose bucket cannot be listed for offline
+// moves' replicas.
+type brokenProbe struct{ fileProbe }
+
+func (brokenProbe) holdsOfflineReplica(context.Context, string, string) (bool, error) {
+	return false, errors.New("listing refused")
+}
+
+// A staged move whose bucket could not be listed is not admitted on what the
+// rest of the check found.
+func TestStagedMoveRefusesWhenItsBucketCannotBeListed(t *testing.T) {
+	w := newOfflineWorld(t, oneEach...)
+	w.fx.srv.cfg.HibernateBucket, w.fx.srv.cfg.Region = "data-uk", "uk"
+	root := fileReplicas(t, w.fx.srv)
+	w.stage()
+	w.fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
+		return brokenProbe{fileProbe{lsfile.NewReplicaClient(filepath.Join(root, prefix))}}, nil
+	})
+	for _, path := range []string{"", "/stage"} {
+		w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusServiceUnavailable, moveWhat(offlineHost, "uk")+": the data in uk could not be checked. Try again.")
+	}
+}
+
+func TestStagedMoveStillRefusesACopyAtMovesHost(t *testing.T) {
+	w := newOfflineWorld(t, oneEach...)
+	w.fx.srv.cfg.HibernateBucket, w.fx.srv.cfg.Region = "data-uk", "uk"
+	root := fileReplicas(t, w.fx.srv)
+	w.stage()
+	leaveMoves(t, root, offlineHost)
+	for _, path := range []string{"", "/stage"} {
+		w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusConflict,
+			msgTransferHeld(moveWhat(offlineHost, "uk"), offlineHost, "uk"))
+	}
 }
 
 // Staging with no matching staged move on the record (an abandoned move's
@@ -244,7 +276,7 @@ func TestH3M6StagingWithoutAStagedMoveRefuses(t *testing.T) {
 	w := newOfflineWorld(t, oneEach...)
 	w.fx.srv.cfg.HibernateBucket, w.fx.srv.cfg.Region = "data-uk", "uk"
 	root := fileReplicas(t, w.fx.srv)
-	leaveStaged(t, root, offlineHost)
+	leaveStaged(t, root, offlineHost, "mv_x")
 	for _, path := range []string{"", "/stage"} {
 		w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusConflict,
 			msgTransferHeld(moveWhat(offlineHost, "uk"), offlineHost, "uk"))
@@ -264,7 +296,7 @@ func TestH3M6UnstampedStagedMoveIsRefused(t *testing.T) {
 		t.Fatalf("a fresh stage stamped %q, want %q", got, provision.StageCheckedFor("uk"))
 	}
 	w.edit(func(rec *provision.Record) error { rec.Move.StageChecked = ""; return nil })
-	leaveStaged(t, root, offlineHost) // the older stage's copy, or a deleted record's
+	leaveMoves(t, root, offlineHost) // the older stage's copy, or a deleted record's
 	for _, path := range []string{"", "/stage"} {
 		w.refused(http.MethodPost, path, `{"region":"uk"}`, http.StatusConflict, msgStagedUnchecked(offlineHost, "uk"))
 	}
@@ -309,7 +341,7 @@ func TestH3M6UnstampedStagedMoveIntoHomeIsRefused(t *testing.T) {
 		t.Fatalf("a fresh home stage stamped %q, want %q", got, provision.StageCheckedFor(""))
 	}
 	w.edit(func(rec *provision.Record) error { rec.Move.StageChecked = ""; return nil })
-	leaveStaged(t, root, offlineHost)
+	leaveMoves(t, root, offlineHost)
 	before := treeState(t, root)
 	for _, path := range []string{"", "/stage"} {
 		w.refused(http.MethodPost, path, `{"region":"ie"}`, http.StatusConflict, msgStagedUnchecked(offlineHost, w.fx.srv.offlinePlace("")))
@@ -322,7 +354,8 @@ func TestH3M6UnstampedStagedMoveIntoHomeIsRefused(t *testing.T) {
 func TestH3M6FreshHomeStageStagesRestagesAndStarts(t *testing.T) {
 	w, root := homeStageWorld(t)
 	w.ok("/stage", `{"region":"ie"}`, provision.OfflineStaging)
-	leaveStaged(t, root, offlineHost)
-	w.ok("/stage", `{"region":"ie"}`, provision.OfflineStaging)
+	leaveStaged(t, root, offlineHost, w.record().Move.ID)
+	w.id = w.ok("/stage", `{"region":"ie"}`, provision.OfflineStaging).ID
+	w.stageAnswered()
 	w.ok("", `{"region":"ie"}`, provision.OfflineStopping)
 }

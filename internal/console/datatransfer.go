@@ -62,12 +62,13 @@ type dataTransfer struct {
 	// to is the destination in the record's Region form ("" home,
 	// "fleet/<name>").
 	to string
-	// ownStaging is a move whose record carries an offline move staged to
+	// ownStaging is the id of the offline move the record carries, staged to
 	// this destination by a stage door that passed this rule
-	// (MoveState.StageChecked): its own pre-copy at moves/<host>/ is not a
-	// leftover, so that one prefix is not counted. The replica prefix and
-	// its generations still are.
-	ownStaging bool
+	// (MoveState.StageChecked): its own pre-copy (moves.OfflineReplicaPrefix)
+	// is not a leftover, so that one prefix is not counted. Another move's
+	// is, and so are the replica prefix, its generations and moves/<host>/.
+	// "" for none.
+	ownStaging string
 	// what opens every refusal dataTransferRefusal words: "acme can't be
 	// created in ie", given the destination's label. The move doors word
 	// their own (moveTransferRefusal).
@@ -114,10 +115,7 @@ func (s *Server) dataTransferVerdict(ctx context.Context, t dataTransfer) transf
 	for _, rec := range t.recs {
 		switch {
 		case s.leftoverCheckApplies(t.to, rec.pool):
-			held, err := s.hostHoldsReplicaData(ctx, rec.host)
-			if t.ownStaging {
-				held, err = s.hostHoldsReplicaDataBesideStaging(ctx, rec.host)
-			}
+			held, err := s.hostHoldsReplicaDataBeside(ctx, rec.host, t.ownStaging)
 			if err != nil {
 				log.Printf("console: %s: leftover replica check for %s: %v", t.logTag, rec.host, err)
 				return transferOutcome{transferUnsure, rec.host, place}

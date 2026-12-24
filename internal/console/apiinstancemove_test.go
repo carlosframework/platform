@@ -21,6 +21,97 @@ import (
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
+// startLegacyMove puts a legacy move of an instance on its record, as the
+// old move door did before it was closed to new moves.
+func startLegacyMove(t *testing.T, rel release.Store, acct, app, host, region string) {
+	t.Helper()
+	if _, err := provision.SetRecordMove(context.Background(), rel, acct, app, host, provision.MoveRequest(region, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With Phase 1 off the old move door starts nothing, whoever asks and
+// whatever they send, and says so only past its gate. A legacy move already
+// on a record still has its status, its cut and its abort.
+func TestTheOldMoveDoorStartsNothingWithPhase1Off(t *testing.T) {
+	const notEnabled = "Moves are not enabled on this console."
+	fx, member := instanceFixture(t, "code-inst-move-closed")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if code, _, out := rawReq(t, http.MethodPost, u, member, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	// uk could take the move: nothing but the closed door refuses it.
+	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json",
+		[]byte(`{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","data_bucket_region":"eu-west-2","hosts":{}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	moveURL := u + "/acme.go.tito.io/move"
+	noMove := func(who string) {
+		t.Helper()
+		rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+		if err != nil || rec.Move != nil {
+			t.Fatalf("%s: the record after a refused move = %+v, %v; want no move", who, rec, err)
+		}
+		if claim := claimBytes(t, fx, "acme.go.tito.io"); claim != "" {
+			t.Fatalf("%s: a refused move wrote a claim: %s", who, claim)
+		}
+	}
+	closed := func(who, token string) {
+		t.Helper()
+		for _, body := range []string{`{"region":"uk"}`, `{"region":""}`, `not json`} {
+			if code, _, out := rawReq(t, http.MethodPost, moveURL, token, body); code != http.StatusConflict || errorText(out) != notEnabled {
+				t.Errorf("%s: move with body %s = %d %s, want 409 %q", who, body, code, out, notEnabled)
+			}
+		}
+	}
+	closed("a member", member)
+	closed("a service token", serviceToken(t, fx.st, OpsAccountID, "mover", "titogo", svcrole.Instance))
+	if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	closed("an operator", member)
+	noMove("every role")
+
+	// The gate answers first: a host with no record is the family's 404, and
+	// a caller with no token learns what any other move door would tell them.
+	if code, _, out := rawReq(t, http.MethodPost, u+"/ghost.go.tito.io/move", member, `{"region":"uk"}`); code != http.StatusNotFound {
+		t.Errorf("move of an unknown host = %d %s, want 404", code, out)
+	}
+	wc, _, wb := rawReq(t, http.MethodGet, moveURL, "", "")
+	if gc, _, gb := rawReq(t, http.MethodPost, moveURL, "", `{"region":"uk"}`); gc != wc || gb != wb || strings.Contains(gb, notEnabled) {
+		t.Errorf("move with no token = %d %q, want the status door's %d %q", gc, gb, wc, wb)
+	}
+
+	// A legacy move already on the record: its own doors answer as before.
+	view := func(what, method, url string, wantCode int, state string) {
+		t.Helper()
+		code, _, out := rawReq(t, method, url, member, "")
+		var v moveView
+		if err := json.Unmarshal([]byte(out), &v); err != nil {
+			t.Fatalf("%s = %d %s: %v", what, code, out, err)
+		}
+		if code != wantCode || v.State != state || v.Target != "uk" {
+			t.Fatalf("%s = %d %s, want %d in state %s to uk", what, code, out, wantCode, state)
+		}
+	}
+	startLegacyMove(t, fx.rel, "bab", "titogo", "acme.go.tito.io", "uk")
+	closed("over a legacy move", member)
+	view("status", http.MethodGet, moveURL, http.StatusOK, provision.MovePreparing)
+	view("abort", http.MethodDelete, moveURL, http.StatusAccepted, provision.MoveAborting)
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
+		t.Fatal(err)
+	}
+	startLegacyMove(t, fx.rel, "bab", "titogo", "acme.go.tito.io", "uk")
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MovePromoteReady(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	view("cut", http.MethodPost, moveURL+"/cut", http.StatusAccepted, provision.MoveCutting)
+}
+
 // The residence-move doors (issue #331): the console writes guarded
 // transitions and serial bumps; the state machine's 400/409 matrix is the
 // tenant's whole interface, so every cell is pinned.
@@ -31,35 +122,11 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	m.Pool = "" // pooled records are refused at the move door — separate rail, pinned below
 	enableInstances(t, fx, "titogo", m)
 	u := instancesURL(fx, "bab", "titogo")
-	put := func(key, body string) {
-		t.Helper()
-		if _, err := fx.rel.Put(context.Background(), key, []byte(body), ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Create BEFORE arming: once uk-box publishes a placement, the #329
-	// gate would refuse region ie (not armed) — the record predates arming,
-	// exactly like every real record on a fleet that grows regions later.
 	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
 		t.Fatalf("create = %d %s", code, out)
 	}
-	put("control/edges/uk-box.json", `{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","data_bucket_region":"eu-west-2","hosts":{}}`)
 	moveURL := u + "/acme.go.tito.io/move"
 
-	// A target with no staging bucket → 400 naming the set that can take one.
-	// The move door's bar is the target's published data_bucket, because
-	// that is exactly what internal/host's moveTargets demands before a move
-	// can even be prepared.
-	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"se"}`); code != http.StatusBadRequest || !strings.Contains(out, "Regions that can: uk") {
-		t.Fatalf("move to a region with no staging bucket = %d %s, want 400 naming the set", code, out)
-	}
-	// Same region → 409 (the transition's own conflict).
-	if code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"ie"}`); code != http.StatusBadRequest && code != http.StatusConflict {
-		t.Fatalf("move to current region = %d %s, want a refusal", code, out)
-	} else if code == http.StatusBadRequest && !strings.Contains(out, "armed") {
-		// "ie" is not armed either — refused at the armed gate, also fine.
-		_ = out
-	}
 	// Cut before any move → 409.
 	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict {
 		t.Fatalf("cut with no move = %d %s, want 409", code, out)
@@ -69,11 +136,12 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(out, `"state":"none"`) {
 		t.Fatalf("move status with no move = %d %s, want 200 none", code, out)
 	}
-	// Happy path: request → the FLAT view (titogo's consumer contract):
-	// state, target, updated_at — never the record.
-	code, _, out = rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`)
-	if code != http.StatusAccepted {
-		t.Fatalf("move request = %d %s, want 202", code, out)
+	// A legacy move on the record reads as the FLAT view (titogo's consumer
+	// contract): state, target, updated_at, never the record.
+	startLegacyMove(t, fx.rel, "bab", "titogo", "acme.go.tito.io", "uk")
+	code, _, out = rawReq(t, http.MethodGet, moveURL, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("move status = %d %s, want 200", code, out)
 	}
 	var mv struct {
 		State     string `json:"state"`
@@ -84,19 +152,11 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if mv.State != provision.MovePreparing || mv.Target != "uk" || mv.UpdatedAt == 0 {
-		t.Fatalf("after request: %+v", mv)
+		t.Fatalf("with a move on the record: %+v", mv)
 	}
 	// The record itself still carries the nested truth (and region ie).
 	if code, _, out := rawReq(t, http.MethodGet, u+"/acme.go.tito.io", token, ""); code != http.StatusOK || !strings.Contains(out, `"region":"ie"`) || !strings.Contains(out, provision.MovePreparing) {
 		t.Fatalf("record after request: %d %s", code, out)
-	}
-	// The poll door mirrors it.
-	if code, _, out := rawReq(t, http.MethodGet, moveURL, token, ""); code != http.StatusOK || !strings.Contains(out, `"target":"uk"`) {
-		t.Fatalf("move status mid-move = %d %s", code, out)
-	}
-	// Second request while in flight → 409.
-	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict {
-		t.Fatalf("second move = %d %s, want 409", code, out)
 	}
 	// Cut from preparing → 409 (only ready cuts).
 	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict {
@@ -107,15 +167,11 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusAccepted || !strings.Contains(out, provision.MoveAborting) {
 		t.Fatalf("abort = %d %s, want 202 aborting", code, out)
 	}
-	// A second abort while aborting → 409; a new request while aborting →
-	// 409 (still in flight).
+	// A second abort while aborting → 409.
 	if code, _, _ := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict {
 		t.Fatalf("double abort = %d, want 409", code)
 	}
-	if code, _, _ := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict {
-		t.Fatalf("request while aborting = %d, want 409", code)
-	}
-	// The box's half clears it; then a fresh request proceeds.
+	// The box's half clears it; then a move may be cut once it is ready.
 	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
 		t.Fatal(err)
 	}
@@ -123,9 +179,7 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	if code != http.StatusOK || strings.Contains(out, `"move"`) {
 		t.Fatalf("after abort-complete: %d %s, want no move key", code, out)
 	}
-	if code, _, _ := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
-		t.Fatal("re-request")
-	}
+	startLegacyMove(t, fx.rel, "bab", "titogo", "acme.go.tito.io", "uk")
 	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MovePromoteReady(time.Now())); err != nil {
 		t.Fatal(err)
 	}
@@ -196,16 +250,12 @@ func TestAPIInstanceMoveClassRails(t *testing.T) {
 	_ = fmt.Sprint()
 	_ = provisionPooledMoveRefusal(t, fx, token, u)
 
-	// A replica (G14): refused at the request, while the status door still
-	// answers, since the gate it shares must not strand a replica's move.
+	// A replica (G14) passes the gate, so its status door still answers: the
+	// rails must not strand a replica's move.
 	rep := provision.Record{Schema: 1, Host: "rep.go.tito.io", Slug: "rep", App: "titogo",
 		Account: "bab", Region: "ie", Role: "replica", Channel: "stable", CreatedAt: time.Now().UTC()}
 	if err := provision.CreateRecord(context.Background(), fx.rel, rep); err != nil {
 		t.Fatal(err)
-	}
-	code, _, out = rawReq(t, http.MethodPost, u+"/rep.go.tito.io/move", token, `{"region":"uk"}`)
-	if code != http.StatusBadRequest || !strings.Contains(out, "replica") {
-		t.Fatalf("move replica = %d %s, want 400 mentioning the replica rail", code, out)
 	}
 	if code, _, out = rawReq(t, http.MethodGet, u+"/rep.go.tito.io/move", token, ""); code != http.StatusOK {
 		t.Fatalf("move status of a replica = %d %s, want 200", code, out)
@@ -322,10 +372,6 @@ func TestAPIInstanceCreateNormalizesHomeRegion(t *testing.T) {
 	if rec.Region != "" {
 		t.Fatalf("record region = %q, want the normalized unconstrained value", rec.Region)
 	}
-	// A move targeting the home name is refused plainly (no staging lane).
-	if code, _, out := rawReq(t, http.MethodPost, u+"/home.go.tito.io/move", token, `{"region":"ie"}`); code != http.StatusBadRequest || !strings.Contains(out, "home region") {
-		t.Fatalf("move to home = %d %s, want the plain refusal", code, out)
-	}
 }
 
 // ---- Phase 1 (CARLOS_MOVES_PHASE1): the operator door and the claim CAS ----
@@ -402,10 +448,8 @@ func claimBytes(t *testing.T, fx *consoleFixture, host string) string {
 	return string(b)
 }
 
-// The switch-off contract (index D13): with CARLOS_MOVES_PHASE1 off the
-// door is main's, byte for byte. A member's token still moves, the legacy
-// sentences keep their wording, no claim is written, and the resolve route
-// answers the family's 404.
+// With CARLOS_MOVES_PHASE1 off a legacy move's own refusals keep main's
+// bytes, and the resolve route answers the family's 404.
 func TestMoveDoorSwitchOffIsLegacy(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-move-off")
 	m := titoManifest()
@@ -416,29 +460,8 @@ func TestMoveDoorSwitchOffIsLegacy(t *testing.T) {
 	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
 		t.Fatalf("create = %d %s", code, out)
 	}
-	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json",
-		[]byte(`{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","hosts":{}}`), ""); err != nil {
-		t.Fatal(err)
-	}
 	moveURL := u + "/acme.go.tito.io/move"
-	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"se"}`); code != http.StatusBadRequest ||
-		!strings.Contains(out, "cannot take a move in this deployment \u2014 it publishes no staging bucket") {
-		t.Fatalf("legacy refusal = %d %s, want main's sentence", code, out)
-	}
-	code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`)
-	if code != http.StatusAccepted || !strings.Contains(out, provision.MovePreparing) {
-		t.Fatalf("member request with the switch off = %d %s, want 202", code, out)
-	}
-	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !rec.Move.Legacy() || rec.Move.Cut != "" {
-		t.Fatalf("switch-off move = %+v, want main's id-less journal", rec.Move)
-	}
-	if claimBytes(t, fx, "acme.go.tito.io") != "" {
-		t.Fatal("the legacy door wrote a host claim")
-	}
+	startLegacyMove(t, fx.rel, "bab", "titogo", "acme.go.tito.io", "uk")
 	// The transition refusals keep main's bytes, prefix and all.
 	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict || errorText(out) != "provision: move state conflict: cut is only legal from ready" {
 		t.Fatalf("legacy cut from preparing = %d %s, want main's sentence", code, out)

@@ -176,7 +176,7 @@ func TestHostConsumersIgnoreAFieldlessRecordBesideASlot(t *testing.T) {
 			sw.instance(ie)
 			sw.stage()
 			sw.mustStagePass(ie)
-			extra := activator.MovesPrefix(offHost) + "0000/only-in-staging.ltx"
+			extra := moves.OfflineReplicaPrefix(offHost, offID) + "0000/only-in-staging.ltx"
 			sw.fake.Put(sealUK, extra, []byte("staged"))
 			sw.fake.Put(sealIE, sealPrefix+"/"+offHost+"/scratch/new.bin", []byte("new"))
 			sw.restage()
@@ -504,7 +504,7 @@ func TestBoxJudgeIsSharedAndGated(t *testing.T) {
 	// The moves worker and its offline view, as armMovesPass arms them.
 	prev := armedMovesWorker.Load()
 	t.Cleanup(func() { armedMovesWorker.Store(prev) })
-	armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, j)
+	armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil, j)
 	w := armedMovesWorker.Load()
 	if w.cfg.Judge != j || w.cfg.Offline == nil || w.cfg.Offline.judge != j {
 		t.Fatalf("the moves worker's judge %p, its view's %p, want %p", w.cfg.Judge, w.cfg.Offline.judge, j)

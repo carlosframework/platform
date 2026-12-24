@@ -68,7 +68,7 @@ func memoryPending(dataDir string) int {
 }
 
 // tFlush is one pass's page flush, with no record listing.
-func tFlush(ctx context.Context, w *movesWorker) { w.flushPageOutbox(ctx) }
+func tFlush(ctx context.Context, w *movesWorker) { w.flushPageOutbox(ctx, anyPageRule) }
 
 // readOnlyDir makes dir and everything under it unwritable until the test
 // ends (or restore is called).
@@ -471,13 +471,13 @@ func TestPagingIsRateLimited(t *testing.T) {
 		}
 		now = now.Add(2 * time.Minute)
 		tFlush(ctx, w)
-		w.retirePageTombstones(nil)
+		w.retirePageTombstones(nil, nil, anyPageRule)
 		if n, _ := pagesWith(pages, "carlos move stuck: "); n != 1 || memoryPending(dd) != 0 {
 			t.Fatalf("the memory's page: %d delivered, %d kept; want 1 and 0", n, memoryPending(dd))
 		}
 		now = now.Add(time.Hour)
 		tFlush(ctx, w)
-		w.retirePageTombstones(nil)
+		w.retirePageTombstones(nil, nil, anyPageRule)
 		if len(pages) != 1 {
 			t.Fatalf("a delivered memory page was sent again: %+v", pages)
 		}
@@ -504,7 +504,7 @@ func TestPagingIsRateLimited(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			now = now.Add(time.Hour)
 			tFlush(ctx, w)
-			w.retirePageTombstones(live)
+			w.retirePageTombstones(live, nil, anyPageRule)
 			w.pageRolledBack(ctx, rec)
 			worker().pageRolledBack(ctx, rec)
 		}
@@ -521,7 +521,7 @@ func TestPagingIsRateLimited(t *testing.T) {
 			t.Fatal(err)
 		}
 		tFlush(ctx, w)
-		w.retirePageTombstones(nil)
+		w.retirePageTombstones(nil, nil, anyPageRule)
 		if !pageDelivered(t, dd, p1Host, p1ID, pageRuleRolledBack) {
 			t.Fatal("the tombstone went while the move's journal is on the box")
 		}
@@ -784,6 +784,122 @@ func TestSwitchOffPassLeavesTheOutboxes(t *testing.T) {
 	}
 	if n, _ := pagesWith(pages, "carlos move stuck: "); n != 1 || len(logged) != 1 || logged[0].Identity != "requested" {
 		t.Fatalf("with the switch on again: pages %+v, log entries %+v", pages, logged)
+	}
+}
+
+// An offline-capable box with the switch off sends and retires the offline
+// moves' pages only. What Phase 1 left there, on disk or in memory, stays as
+// it is until the switch is on again.
+func TestSwitchOffPassSendsOnlyTheOfflinePages(t *testing.T) {
+	ctx := context.Background()
+	for _, inMemory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in memory %v", inMemory), func(t *testing.T) {
+			dd := t.TempDir()
+			now := time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)
+			var pages pagesSeen
+			refuse := false
+			w := &movesWorker{cfg: moveCfg{DataDir: dd, Box: "ie-box", OfflineCapable: true, Now: func() time.Time { return now }, Page: refusingPager(&pages, &refuse)},
+				mirrors: map[string]lease.MirrorStore{}}
+			block := func() {
+				if inMemory {
+					writeFile(t, pageOutboxDir(dd), "in the way")
+				}
+			}
+			unblock := func() {
+				if inMemory {
+					if err := os.Remove(pageOutboxDir(dd)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			fire := func(op, rule string) {
+				w.firePage(ctx, p1Host, op, rule, "incident", rule, "b")
+			}
+			// Each kind of move has a page that went out and one that did not.
+			const gone = "mv_zyxwvutsrqponmlkjihgfedcba"
+			block()
+			fire(gone, pageRuleRolledBack)
+			fire(gone, offlinePageLostStop)
+			refuse = true
+			fire(p1ID, "stuck-0")
+			fire(p1ID, offlinePageFilesKept)
+			unblock()
+			refuse, pages = false, nil
+			phase1 := map[string]string{}
+			for rel, body := range outboxTree(t, dd) {
+				if !strings.Contains(rel, "/offline-") {
+					phase1[rel] = body
+				}
+			}
+			if want := map[bool]int{false: 2, true: 0}[inMemory]; len(phase1) != want {
+				t.Fatalf("fixture: Phase 1 pages on disk %v, want %d", phase1, want)
+			}
+
+			s := release.NewDirStore(t.TempDir())
+			for range 3 {
+				now = now.Add(time.Hour)
+				if err := movesPass(ctx, s, w); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(pages) != 1 || pages[0].subject != offlinePageFilesKept {
+				t.Fatalf("with the switch off, sent %+v, want the offline page once", pages)
+			}
+			if after := outboxTree(t, dd); fmt.Sprint(after) != fmt.Sprint(phase1) {
+				t.Fatalf("with the switch off, the outbox went from %v to %v", phase1, after)
+			}
+
+			w.cfg.Enabled = true
+			for range 3 {
+				now = now.Add(time.Hour)
+				if err := movesPass(ctx, s, w); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(pages) != 2 || pages[1].subject != "stuck-0" {
+				t.Fatalf("with the switch on again, sent %+v", pages)
+			}
+			if left := outboxTree(t, dd); len(left) != 0 {
+				t.Fatalf("the outbox still holds %v", left)
+			}
+		})
+	}
+}
+
+// A record that could not be read may still carry its move, so the receipt of
+// that move's page stays, and the page is not sent again.
+func TestAPageReceiptOutlivesAnUnreadableRecord(t *testing.T) {
+	ctx := context.Background()
+	dd := t.TempDir()
+	var pages pagesSeen
+	w := &movesWorker{cfg: moveCfg{DataDir: dd, Box: "ie-box", OfflineCapable: true, Now: time.Now, Page: pages.hook()}, mirrors: map[string]lease.MirrorStore{}}
+	const other = "other.example.com"
+	for _, host := range []string{p1Host, other} {
+		w.firePage(ctx, host, p1ID, offlinePageFilesKept, "incident", host, "b")
+	}
+	s := release.NewDirStore(t.TempDir())
+	key := provision.RecordKey("bab", "shop", p1Host)
+	if err := moves.PutReplace(ctx, s, key, []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	if err := movesPass(ctx, s, w); err != nil {
+		t.Fatal(err)
+	}
+	if !pageDelivered(t, dd, p1Host, p1ID, offlinePageFilesKept) || pageDelivered(t, dd, other, p1ID, offlinePageFilesKept) {
+		t.Fatalf("the outbox after the pass: %v", outboxTree(t, dd))
+	}
+	w.firePage(ctx, p1Host, p1ID, offlinePageFilesKept, "incident", p1Host, "b")
+	if len(pages) != 2 {
+		t.Fatalf("paged again: %+v", pages)
+	}
+	if err := s.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := movesPass(ctx, s, w); err != nil {
+		t.Fatal(err)
+	}
+	if left := outboxTree(t, dd); len(left) != 0 {
+		t.Fatalf("the record is gone, and the outbox holds %v", left)
 	}
 }
 

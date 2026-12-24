@@ -68,8 +68,8 @@ func (e *RunOpenError) Error() string        { return ErrRunOpen.Error() + ": " 
 func (e *RunOpenError) Is(target error) bool { return target == ErrRunOpen }
 
 // MoveRunOpenError is a move transition's refusal while a run is open: a
-// move conflict, so both move doors answer 409. The legacy door answers
-// Error(), which carries Sentence (RUN-C43).
+// move conflict, so every door that starts a move answers 409, with
+// Sentence (RUN-C43).
 type MoveRunOpenError struct{ Run RunState }
 
 func (e *MoveRunOpenError) Error() string { return ErrMoveConflict.Error() + ": " + e.Sentence() }
