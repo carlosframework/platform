@@ -90,9 +90,7 @@ func (r *WALReader) Offset() int64 {
 func (r *WALReader) readHeader() error {
 	// If we have a partial WAL, then mark WAL as done.
 	hdr := make([]byte, WALHeaderSize)
-	if n, err := r.r.ReadAt(hdr, 0); n < len(hdr) {
-		return io.EOF
-	} else if err != nil {
+	if err := r.readAt(hdr, 0); err != nil {
 		return err
 	}
 
@@ -134,7 +132,25 @@ func (r *WALReader) ReadFrame(ctx context.Context, data []byte) (pgno, commit ui
 	return r.readFrame(ctx, data, true)
 }
 
-func (r *WALReader) readFrame(_ context.Context, data []byte, verifyChecksum bool) (pgno, commit uint32, err error) {
+// readAt fills b from offset, or returns io.EOF where the file ends first.
+//
+// CARLOS patch (#2140): upstream takes every short read for the end of the
+// file. A read that failed then reads as a WAL with nothing more in it, and a
+// checkpoint overwrites the frames that were never copied.
+func (r *WALReader) readAt(b []byte, offset int64) error {
+	n, err := r.r.ReadAt(b, offset)
+	if n == len(b) {
+		return nil
+	} else if err == nil {
+		return io.ErrUnexpectedEOF // against io.ReaderAt's contract
+	}
+	return err
+}
+
+func (r *WALReader) readFrame(ctx context.Context, data []byte, verifyChecksum bool) (pgno, commit uint32, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	if len(data) != int(r.pageSize) {
 		return 0, 0, fmt.Errorf("WALReader.ReadFrame(): buffer size (%d) must match page size (%d)", len(data), r.pageSize)
 	}
@@ -144,16 +160,12 @@ func (r *WALReader) readFrame(_ context.Context, data []byte, verifyChecksum boo
 
 	// Read WAL frame header.
 	hdr := make([]byte, WALFrameHeaderSize)
-	if n, err := r.r.ReadAt(hdr, offset); n != len(hdr) {
-		return 0, 0, io.EOF
-	} else if err != nil {
+	if err := r.readAt(hdr, offset); err != nil {
 		return 0, 0, err
 	}
 
 	// Read WAL page data.
-	if n, err := r.r.ReadAt(data, offset+WALFrameHeaderSize); n != len(data) {
-		return 0, 0, io.EOF
-	} else if err != nil {
+	if err := r.readAt(data, offset+WALFrameHeaderSize); err != nil {
 		return 0, 0, err
 	}
 

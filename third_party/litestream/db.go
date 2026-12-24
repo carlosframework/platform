@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -69,6 +70,7 @@ type DB struct {
 	metaPath  string        // Path to the database metadata.
 	db        *sql.DB       // target database
 	f         *os.File      // long-running db file descriptor
+	walKeeper *sql.Conn     // see setPersistWAL
 	rtx       *sql.Tx       // long running read transaction
 	pageSize  int           // page size, in bytes
 	notify    chan struct{} // closes on WAL change
@@ -186,6 +188,19 @@ type DB struct {
 	// replicated, and an incremental L0 would be a partial delta that a
 	// later compaction merges with older L0 files.
 	fullNextSync atomic.Bool
+
+	// allCopied (carlos #2140) says that a WAL restart loses nothing: every
+	// frame that rtx lets a restart overwrite is in an LTX file.
+	//
+	// rtx is what makes that knowable. A restart needs every frame of the
+	// WAL backfilled and no reader inside it. While rtx is held, frames
+	// written after it began cannot be backfilled, so the WAL restarts at
+	// most once, and only over frames that were there when rtx began. A
+	// sync that starts after rtx and reads to the end has copied those. So
+	// allCopied is set by such a sync, and is false again once rtx is let
+	// go. verify needs nothing else, and looks for no traces in the WAL: a
+	// second restart or a size limit removes them. Guarded by execMu.
+	allCopied bool
 }
 
 // syncState holds mutable sync-tracking fields extracted from DB.
@@ -196,14 +211,6 @@ type syncState struct {
 	// triggering when there are no actual database changes, which would
 	// otherwise create unnecessary LTX files. See issue #896.
 	syncedSinceCheckpoint bool
-
-	// syncedToWALEnd tracks whether the last successful sync reached the
-	// exact end of the WAL file. When true, a subsequent WAL truncation
-	// (from checkpoint) is expected and should NOT trigger a full snapshot.
-	// This prevents issue #927 where every checkpoint triggers unnecessary
-	// full snapshots because verify() sees the old LTX position exceeds
-	// the new (truncated) WAL size.
-	syncedToWALEnd bool
 
 	// lastSyncedWALOffset tracks the logical end of the WAL content after
 	// the last successful sync. This is the WALOffset + WALSize from the
@@ -220,6 +227,7 @@ type syncExecutor struct {
 	posChanged bool
 	l0FileInfo *ltx.FileInfo
 	synced     bool
+	verified   bool // carlos #2140: see verifyWithExecutor
 }
 
 type diagOp string
@@ -806,16 +814,16 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	}
 
 	db.mu.Lock()
-	sqlDB := db.db
+	sqlDB, keeper := db.db, db.walKeeper
 	f := db.f
-	db.db = nil
+	db.db, db.walKeeper = nil, nil
 	db.f = nil
 	db.opened = false
 	db.rtx = nil
 	db.mu.Unlock()
 
 	if sqlDB != nil {
-		if e := sqlDB.Close(); e != nil && err == nil {
+		if e := closeSQL(sqlDB, keeper); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -948,16 +956,18 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 	}
 }
 
-// setPersistWAL sets the PERSIST_WAL file control on the database connection.
-// This prevents SQLite from removing the WAL file when connections close.
+// setPersistWAL sets the PERSIST_WAL file control, which keeps SQLite from
+// removing the WAL file when the last connection closes. It holds for one
+// connection alone, so that one is kept out of the pool, and closeSQL closes
+// it last (carlos #2140): without a WAL to pin, the next start takes a full
+// image.
 func (db *DB) setPersistWAL(ctx context.Context) error {
 	conn, err := db.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("get connection: %w", err)
 	}
-	defer conn.Close()
 
-	return conn.Raw(func(driverConn interface{}) error {
+	if err := conn.Raw(func(driverConn interface{}) error {
 		fc, ok := driverConn.(sqlite.FileControl)
 		if !ok {
 			return fmt.Errorf("driver does not implement FileControl")
@@ -969,7 +979,23 @@ func (db *DB) setPersistWAL(ctx context.Context) error {
 		}
 
 		return nil
-	})
+	}); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	db.walKeeper = conn
+	return nil
+}
+
+// closeSQL closes the pool and then the connection that keeps the WAL.
+func closeSQL(pool *sql.DB, keeper *sql.Conn) error {
+	err := pool.Close()
+	if keeper != nil {
+		if e := keeper.Close(); e != nil && err == nil {
+			err = e
+		}
+	}
+	return err
 }
 
 // init initializes the connection to the database.
@@ -1002,6 +1028,20 @@ func (db *DB) init(ctx context.Context) (err error) {
 		return err
 	}
 
+	// Ensure database is closed if init fails.
+	// Initialization can retry on next sync.
+	// carlos #2140: from here on, not only once the file below is open.
+	defer func() {
+		if err != nil {
+			_ = db.releaseReadLock()
+			_ = closeSQL(db.db, db.walKeeper)
+			if db.f != nil {
+				_ = db.f.Close()
+			}
+			db.db, db.f, db.walKeeper = nil, nil, nil
+		}
+	}()
+
 	// Set PERSIST_WAL to prevent WAL file removal when database connections close.
 	if err := db.setPersistWAL(ctx); err != nil {
 		return fmt.Errorf("set PERSIST_WAL: %w", err)
@@ -1011,17 +1051,6 @@ func (db *DB) init(ctx context.Context) (err error) {
 	if db.f, err = os.Open(db.path); err != nil {
 		return fmt.Errorf("open db file descriptor: %w", err)
 	}
-
-	// Ensure database is closed if init fails.
-	// Initialization can retry on next sync.
-	defer func() {
-		if err != nil {
-			_ = db.releaseReadLock()
-			db.db.Close()
-			db.f.Close()
-			db.db, db.f = nil, nil
-		}
-	}()
 
 	// Enable WAL and ensure it is set. New mode should be returned on success:
 	// https://www.sqlite.org/pragma.html#pragma_journal_mode
@@ -1042,6 +1071,13 @@ func (db *DB) init(ctx context.Context) (err error) {
 	// The sync write transaction always rolls back so no data should be in this table.
 	if _, err := db.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS _litestream_lock (id INTEGER);`); err != nil {
 		return fmt.Errorf("create _litestream_lock table: %w", err)
+	}
+
+	// carlos #2140: a connection takes part in closing the WAL only once it
+	// has read the database.
+	var n int
+	if err := db.walKeeper.QueryRowContext(ctx, `SELECT COUNT(1) FROM _litestream_seq;`).Scan(&n); err != nil {
+		return fmt.Errorf("open the wal: %w", err)
 	}
 
 	// Start a long-running read transaction to prevent other transactions
@@ -1137,22 +1173,8 @@ func (db *DB) acquireReadLock(ctx context.Context) error {
 	if db.rtx != nil {
 		return nil
 	}
-
-	// Start long running read-transaction to prevent checkpoints.
-	//
-	// CARLOS patch (#1443), upstream's fix from litestream 0.5.18: the
-	// transaction outlives this call, and database/sql rolls it back when
-	// its BeginTx context is cancelled, so detach it from the caller's
-	// context. Under a caller's short context (a Sync or SyncAndWait whose
-	// checkpoint re-takes this lock) the WAL was left unpinned.
-	tx, err := db.db.BeginTx(context.WithoutCancel(ctx), nil)
+	tx, err := db.beginRead(ctx)
 	if err != nil {
-		return err
-	}
-
-	// Execute read query to obtain read lock.
-	if _, err := tx.ExecContext(ctx, `SELECT COUNT(1) FROM _litestream_seq;`); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 
@@ -1161,8 +1183,64 @@ func (db *DB) acquireReadLock(ctx context.Context) error {
 	return nil
 }
 
+// beginRead starts a long-running read transaction, the kind rtx is.
+//
+// CARLOS patch (#1443), upstream's fix from litestream 0.5.18: the
+// transaction outlives this call, and database/sql rolls it back when
+// its BeginTx context is cancelled, so detach it from the caller's
+// context. Under a caller's short context (a Sync or SyncAndWait whose
+// checkpoint re-takes this lock) the WAL was left unpinned.
+func (db *DB) beginRead(ctx context.Context) (*sql.Tx, error) {
+	tx, err := db.db.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	// Execute read query to obtain read lock.
+	if _, err := tx.ExecContext(ctx, `SELECT COUNT(1) FROM _litestream_seq;`); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
+// renewReadLock moves the read lock to the WAL's current end, so that a
+// checkpoint can backfill up to there. The new one begins before the old one
+// ends, so the WAL is pinned throughout (carlos #2140).
+func (db *DB) renewReadLock(ctx context.Context) error {
+	tx, err := db.beginRead(ctx)
+	if err != nil {
+		return err
+	}
+	old := db.rtx
+	db.rtx = tx
+	return rollback(old)
+}
+
+// lockWrites starts a transaction that holds SQLite's write lock, so that
+// nothing can commit until it is rolled back. It writes nothing. It must not
+// end with ctx: what runs under it relies on it to the end (carlos #2140).
+func (db *DB) lockWrites(ctx context.Context) (*sql.Tx, error) {
+	tx, err := db.db.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin: %w", err)
+	}
+
+	// Insert into the lock table to promote to a write tx. The lock table
+	// insert will never actually occur because our tx will be rolled back,
+	// however, it will ensure our tx grabs the write lock. Unfortunately,
+	// we can't call "BEGIN IMMEDIATE" as we are already in a transaction.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO _litestream_lock (id) VALUES (1);`); err != nil {
+		_ = rollback(tx)
+		return nil, fmt.Errorf("_litestream_lock: %w", err)
+	}
+	return tx, nil
+}
+
 // releaseReadLock rolls back the long-running read transaction.
 func (db *DB) releaseReadLock() error {
+	db.allCopied = false
+
 	// Ignore if we do not have a read lock.
 	if db.rtx == nil {
 		return nil
@@ -1283,6 +1361,9 @@ func (db *DB) verifyAndSyncWithExecutor(ctx context.Context, checkpointing bool,
 	info, err := db.verifyWithExecutor(ctx, exec)
 	if err != nil {
 		return syncResult{}, fmt.Errorf("cannot verify wal state: %w", err)
+	}
+	if err := db.step("verified"); err != nil {
+		return syncResult{}, err
 	}
 
 	result, err := db.sync(ctx, checkpointing, exec, info)
@@ -1443,6 +1524,9 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		"db_txid", dbPos.TXID,
 		"replica_txid", replicaInfo.MaxTXID)
 
+	// carlos #2140: the replica's file is not this WAL's.
+	db.allCopied = false
+
 	// Clear local L0 files
 	l0Dir := db.LTXLevelDir(0)
 	if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
@@ -1516,23 +1600,22 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	frameSize := int64(db.pageSize + WALFrameHeaderSize)
 	info.snapshotting = true
 
-	if exec.pos.TXID == 0 {
-		info.offset = WALHeaderSize
-		return info, nil // first sync
+	hdr, err := readWALHeader(db.WALPath())
+	if err != nil {
+		return info, fmt.Errorf("cannot read wal header: %w", err)
 	}
+	salt1 := binary.BigEndian.Uint32(hdr[16:])
+	salt2 := binary.BigEndian.Uint32(hdr[20:])
 
-	// carlos #1786: a forced full image reads the database file and the
-	// whole current WAL, from its header, under the WAL's current salts.
-	if db.fullNextSync.Load() {
-		hdr, err := readWALHeader(db.WALPath())
-		if err != nil {
-			return info, fmt.Errorf("read wal header for a full image: %w", err)
-		}
-		info.offset = WALHeaderSize
-		info.salt1 = binary.BigEndian.Uint32(hdr[16:])
-		info.salt2 = binary.BigEndian.Uint32(hdr[20:])
-		info.reason = "continuity not proven, full image"
-		return info, nil
+	// carlos #1786: a full image reads the database file and the whole
+	// current WAL, from its header, under the WAL's current salts.
+	full := func(reason string) (syncInfo, error) {
+		return syncInfo{offset: WALHeaderSize, salt1: salt1, salt2: salt2, snapshotting: true, reason: reason}, nil
+	}
+	if exec.pos.TXID == 0 {
+		return full("") // first sync
+	} else if db.fullNextSync.Load() {
+		return full("continuity not proven, full image")
 	}
 
 	// Determine last WAL offset we save from.
@@ -1553,46 +1636,26 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	info.salt1 = dec.Header().WALSalt1
 	info.salt2 = dec.Header().WALSalt2
 
+	// carlos #2140: another WAL than the last LTX file's. Whether anything
+	// was lost with that one is not to be seen in this one; only allCopied
+	// can say. Its new size says nothing either: a checkpoint, or a
+	// journal_size_limit, may have cut it.
+	if salt1 != info.salt1 || salt2 != info.salt2 {
+		if !db.allCopied {
+			return full("wal restarted, and frames may have been lost with it")
+		}
+		db.Logger.Log(ctx, internal.LevelTrace, "wal restarted",
+			"salt1", salt1,
+			"salt2", salt2)
+		return syncInfo{offset: WALHeaderSize, salt1: salt1, salt2: salt2, restarted: true}, nil
+	}
+
 	// If LTX WAL offset is larger than real WAL then the WAL has been truncated.
 	if fi, err := os.Stat(db.WALPath()); err != nil {
 		return info, fmt.Errorf("open wal file: %w", err)
 	} else if info.offset > fi.Size() {
-		// If we previously synced to the exact end of the WAL, this truncation
-		// is expected (normal checkpoint behavior). Reset position and continue
-		// incrementally rather than triggering a full snapshot. See issue #927.
-		if exec.state.syncedToWALEnd {
-			// Read new WAL header to get current salt values
-			hdr, err := readWALHeader(db.WALPath())
-			if err != nil {
-				return info, fmt.Errorf("read wal header after expected truncation: %w", err)
-			}
-
-			info.offset = WALHeaderSize
-			info.salt1 = binary.BigEndian.Uint32(hdr[16:])
-			info.salt2 = binary.BigEndian.Uint32(hdr[20:])
-			info.snapshotting = false
-			info.reason = ""
-			info.clearSyncedToWALEnd = true
-
-			db.Logger.Log(ctx, internal.LevelTrace, "wal truncated after sync to end (expected checkpoint)",
-				"new_salt1", info.salt1,
-				"new_salt2", info.salt2)
-
-			return info, nil
-		}
-
-		info.reason = "wal truncated by another process"
-		return info, nil
+		return full("wal truncated by another process")
 	}
-
-	// Compare WAL headers. Restart from beginning of WAL if different.
-	hdr0, err := readWALHeader(db.WALPath())
-	if err != nil {
-		return info, fmt.Errorf("cannot read wal header: %w", err)
-	}
-	salt1 := binary.BigEndian.Uint32(hdr0[16:])
-	salt2 := binary.BigEndian.Uint32(hdr0[20:])
-	saltMatch := salt1 == dec.Header().WALSalt1 && salt2 == dec.Header().WALSalt2
 
 	// Handle edge case where we're at WAL header (WALOffset=32, WALSize=0).
 	// This can happen when an LTX file represents a state at the beginning of the WAL
@@ -1600,29 +1663,27 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	// to avoid underflow (32 - 4120 = -4088).
 	// See: https://github.com/benbjohnson/litestream/issues/900
 	if info.offset == WALHeaderSize {
-		db.Logger.Debug("verify", "saltMatch", saltMatch, "atWALHeader", true)
-		if saltMatch {
-			info.snapshotting = false
-			return info, nil
-		}
-		info.reason = "wal header salt reset, snapshotting"
+		info.snapshotting = false
 		return info, nil
 	}
 
 	// If offset is at the beginning of the first page, we can't check for previous page.
 	prevWALOffset := info.offset - frameSize
-	db.Logger.Debug("verify", "saltMatch", saltMatch, "prevWALOffset", prevWALOffset)
+	db.Logger.Debug("verify", "prevWALOffset", prevWALOffset)
 
 	if prevWALOffset == WALHeaderSize {
-		if saltMatch { // No writes occurred since last sync, salt still matches
-			info.snapshotting = false
-			return info, nil
-		}
-		// Salt has changed but we don't know if writes occurred since last sync
-		info.reason = "wal header salt reset, snapshotting"
+		info.snapshotting = false
 		return info, nil
 	} else if prevWALOffset < WALHeaderSize {
 		return info, fmt.Errorf("prev WAL offset is less than the header size: %d", prevWALOffset)
+	}
+
+	// carlos #2140: the copy just before this one did what follows, under the
+	// same rtx, and this one holds the write lock: the last LTX file can be
+	// large, and nothing can commit while it is decoded.
+	if exec.verified && db.allCopied {
+		info.snapshotting = false
+		return info, nil
 	}
 
 	// If we can't verify the last page is in the last LTX file, then we need to snapshot.
@@ -1630,32 +1691,10 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	if err != nil {
 		return info, fmt.Errorf("last page match: %w", err)
 	} else if !lastPageMatch {
-		info.reason = "last page does not exist in last ltx file, wal overwritten by another process"
-		return info, nil
+		return full("last page does not exist in last ltx file, wal overwritten by another process")
 	}
 
 	db.Logger.Debug("verify.2", "lastPageMatch", lastPageMatch)
-
-	// Salt has changed which could indicate a FULL checkpoint.
-	// If we have a last page match, then we can assume that the WAL has not been overwritten.
-	if !saltMatch {
-		db.Logger.Log(ctx, internal.LevelTrace, "wal restarted",
-			"salt1", salt1,
-			"salt2", salt2)
-
-		info.offset = WALHeaderSize
-		info.salt1, info.salt2 = salt1, salt2
-
-		if detected, err := db.detectFullCheckpoint(ctx, [][2]uint32{{salt1, salt2}, {dec.Header().WALSalt1, dec.Header().WALSalt2}}); err != nil {
-			return info, fmt.Errorf("detect full checkpoint: %w", err)
-		} else if detected {
-			info.reason = "full or restart checkpoint detected, snapshotting"
-		} else {
-			info.snapshotting = false
-		}
-
-		return info, nil
-	}
 
 	info.snapshotting = false
 
@@ -1701,59 +1740,25 @@ func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset
 	}
 }
 
-// detectFullCheckpoint attempts to detect checks if a FULL or RESTART checkpoint
-// has occurred and we may have missed some frames.
-func (db *DB) detectFullCheckpoint(ctx context.Context, knownSalts [][2]uint32) (bool, error) {
-	walFile, err := os.Open(db.WALPath())
-	if err != nil {
-		return false, fmt.Errorf("open wal file: %w", err)
-	}
-	defer walFile.Close()
-
-	var lastKnownSalt [2]uint32
-	if len(knownSalts) > 0 {
-		lastKnownSalt = knownSalts[len(knownSalts)-1]
-	}
-
-	rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
-	if err != nil {
-		return false, fmt.Errorf("new wal reader: %w", err)
-	}
-	m, err := rd.FrameSaltsUntil(ctx, lastKnownSalt)
-	if err != nil {
-		return false, fmt.Errorf("frame salts until: %w", err)
-	}
-
-	// Remove known salts from the map.
-	for _, salt := range knownSalts {
-		delete(m, salt)
-	}
-
-	// If we have more than one unknown salt, then we have a FULL or RESTART checkpoint.
-	return len(m) >= 1, nil
-}
-
 type syncInfo struct {
-	offset              int64 // end of the previous LTX read
-	salt1               uint32
-	salt2               uint32
-	snapshotting        bool   // if true, a full snapshot is required
-	reason              string // reason for snapshot
-	clearSyncedToWALEnd bool
+	offset       int64 // end of the previous LTX read
+	salt1        uint32
+	salt2        uint32
+	snapshotting bool   // if true, a full snapshot is required
+	reason       string // reason for snapshot
+	restarted    bool   // carlos #2140: the WAL is a later one than the last LTX file's
 }
 
 type syncResult struct {
-	origWALSize    int64
-	newWALSize     int64
-	synced         bool
-	syncedToWALEnd bool
-	pos            *ltx.Pos
-	l0FileInfo     *ltx.FileInfo
+	origWALSize int64
+	newWALSize  int64
+	synced      bool
+	pos         *ltx.Pos
+	l0FileInfo  *ltx.FileInfo
 }
 
 func (db *DB) applySyncResult(state *syncState, result syncResult) {
 	state.lastSyncedWALOffset = result.newWALSize
-	state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
 		db.pos.Lock()
 		db.pos.value = result.pos
@@ -1774,6 +1779,12 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 		return nil, err
 	} else if db.db == nil {
 		return nil, nil
+	}
+
+	// carlos #2140: a checkpoint that could not take the read lock again
+	// left none, and nothing below is safe without it.
+	if err := db.acquireReadLock(ctx); err != nil {
+		return nil, fmt.Errorf("acquire read lock: %w", err)
 	}
 
 	pos, err := db.Pos()
@@ -1820,7 +1831,6 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 
 func (exec *syncExecutor) applySyncResult(result syncResult) {
 	exec.state.lastSyncedWALOffset = result.newWALSize
-	exec.state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
 		exec.pos = *result.pos
 		exec.posChanged = true
@@ -1836,10 +1846,6 @@ func (exec *syncExecutor) applySyncResult(result syncResult) {
 // Returns synced=true if an LTX file was created (i.e., there were new pages to sync).
 func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, info syncInfo) (result syncResult, err error) {
 	result.newWALSize = exec.state.lastSyncedWALOffset
-	result.syncedToWALEnd = exec.state.syncedToWALEnd
-	if info.clearSyncedToWALEnd {
-		result.syncedToWALEnd = false
-	}
 
 	// Determine the next sequential transaction ID.
 	txID := exec.pos.TXID + 1
@@ -1893,17 +1899,19 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 			return result, fmt.Errorf("new wal reader: %w", err)
 		}
 	} else {
-		// If we cannot verify the previous frame
+		// carlos #2140: upstream reads the new WAL from its header when the
+		// last copied frame is gone, as if verify had said so. Whether that
+		// loses anything is verify's to say, and it saw another WAL.
 		var pfmError *PrevFrameMismatchError
-		if rd, err = NewWALReaderWithOffset(ctx, walFile, info.offset, info.salt1, info.salt2, walReaderLogger); errors.As(err, &pfmError) {
-			db.Logger.Log(ctx, internal.LevelTrace, "prev frame mismatch, snapshotting", "err", pfmError.Err)
-			info.offset = WALHeaderSize
-			if rd, err = NewWALReader(walFile, walReaderLogger); err != nil {
-				return result, fmt.Errorf("new wal reader, after reset")
-			}
+		if rd, err = NewWALReaderWithOffset(ctx, walFile, info.offset, info.salt1, info.salt2, walReaderLogger); errors.As(err, &pfmError) && errors.Is(err, io.EOF) {
+			db.fullNextSync.Store(true)
+			return result, fmt.Errorf("%w: %w", errWALChanged, err)
 		} else if err != nil {
 			return result, fmt.Errorf("new wal reader with offset: %w", err)
 		}
+	}
+	if err := db.step("opened"); err != nil {
+		return result, err
 	}
 
 	// Build a mapping of changed page numbers and their latest content.
@@ -1919,6 +1927,17 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 	if walCommit > 0 {
 		commit = walCommit
+	}
+	// carlos #2140: whatever that found, nothing new included, is about the
+	// WAL verify saw only if this is still that one. Its salts change before
+	// anything else in it does, and never change back.
+	if same, err := db.walHasSalts(info.salt1, info.salt2); err != nil {
+		return result, fmt.Errorf("re-read wal header: %w", err)
+	} else if !same {
+		return result, errWALChanged
+	}
+	if err := db.step("mapped"); err != nil {
+		return result, err
 	}
 	if info.snapshotting && FullImageReadHook != nil {
 		FullImageReadHook(db.WALPath())
@@ -1944,6 +1963,11 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 
 	// Exit if we have no new WAL pages and we aren't snapshotting.
 	if !info.snapshotting && sz == 0 {
+		// carlos #2140: at the end of the last LTX file's own WAL. A restarted
+		// WAL with nothing in it changes nothing.
+		if !info.restarted {
+			db.allCopied = true
+		}
 		db.Logger.Log(ctx, internal.LevelTrace, "sync: skip", "reason", "no new wal pages")
 		return result, nil
 	}
@@ -2027,20 +2051,16 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		return result, fmt.Errorf("close ltx encoder: %w", err)
 	}
 
-	// carlos #1786: a full image reads WAL frames at the offsets PageMap
-	// recorded, a second time. A WAL restart between the two reads would
-	// put other pages at those offsets, under the same page numbers. A
-	// restart always changes the WAL header's salts, so the image stands
-	// only if they are still the ones PageMap read under; otherwise this
-	// sync fails before the rename and the next one reads again.
-	if info.snapshotting && len(pageMap) > 0 {
-		hdr, err := readWALHeader(db.WALPath())
-		if err != nil {
-			return result, fmt.Errorf("re-read wal header after a full image: %w", err)
-		}
-		if binary.BigEndian.Uint32(hdr[16:]) != rd.salt1 || binary.BigEndian.Uint32(hdr[20:]) != rd.salt2 {
-			return result, errors.New("the wal restarted while its full image was read; not kept")
-		}
+	// carlos #1786, #2140: this read WAL frames at the offsets PageMap
+	// recorded, a second time. A WAL restart between the two reads would put
+	// other pages at those offsets, under the same page numbers. A restart
+	// always changes the WAL header's salts, so a file stands only if they
+	// are still the ones verify saw. Otherwise nothing is kept, and the next
+	// sync asks verify again.
+	if same, err := db.walHasSalts(info.salt1, info.salt2); err != nil {
+		return result, fmt.Errorf("re-read wal header: %w", err)
+	} else if !same {
+		return result, errWALChanged
 	}
 
 	// Sync & close LTX file.
@@ -2072,6 +2092,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		// carlos #1786: the full image a forced sync asked for is written.
 		db.fullNextSync.Store(false)
 	}
+	db.allCopied = true
 
 	result.synced = true
 	result.l0FileInfo = &ltx.FileInfo{
@@ -2092,14 +2113,6 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	finalOffset := info.offset + sz
 	result.newWALSize = finalOffset
 
-	// Track if we synced to the exact end of the WAL file.
-	// This is used by verify() to distinguish expected checkpoint truncation
-	// from unexpected external WAL modifications. See issue #927.
-	if walSize, err := db.walFileSize(); err == nil {
-		result.syncedToWALEnd = finalOffset == walSize
-	} else {
-		result.syncedToWALEnd = false
-	}
 	db.setSyncDiagPhase(diagPhaseSyncComplete,
 		func(s *diagState) {
 			s.txID = txID
@@ -2112,6 +2125,19 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	db.Logger.Debug("db sync", "status", "ok")
 
 	return result, nil
+}
+
+// errWALChanged is a sync that published nothing, because the WAL is not the
+// one that verify decided about.
+var errWALChanged = errors.New("the wal restarted while it was read; not kept")
+
+// walHasSalts reports whether the WAL still has these salts.
+func (db *DB) walHasSalts(salt1, salt2 uint32) (bool, error) {
+	hdr, err := readWALHeader(db.WALPath())
+	if err != nil {
+		return false, err
+	}
+	return binary.BigEndian.Uint32(hdr[16:]) == salt1 && binary.BigEndian.Uint32(hdr[20:]) == salt2, nil
 }
 
 func (db *DB) writeLTXFromDB(ctx context.Context, enc *ltx.Encoder, walFile *os.File, commit uint32, pageMap map[uint32]int64) error {
@@ -2273,16 +2299,54 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 	}
 	exec.applySyncResult(result)
 
-	// Execute checkpoint and immediately issue a write to the WAL to ensure
-	// a new page is written.
+	// carlos #2140: a checkpoint needs the read lock let go, and a commit
+	// that lands before it is taken again can be backfilled and overwritten
+	// uncopied. So nothing may commit then: the last copy, the checkpoint
+	// and the new read lock run under the write lock. To hold that for a few
+	// frames only, most of the WAL is backfilled first, under a read lock
+	// renewed at its current end, which lets nothing restart.
+	if err := db.step("copied"); err != nil {
+		return err
+	}
 	db.setSyncDiagPhase(diagPhaseCheckpointExec,
 		func(s *diagState) {
 			s.checkpointMode = mode
 			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
 		})
-	if err := db.execCheckpoint(ctx, mode); err != nil {
+	if err := db.renewReadLock(ctx); err != nil {
+		return fmt.Errorf("renew read lock: %w", err)
+	}
+	if err := db.step("renewed"); err != nil {
 		return err
-	} else if _, err = db.db.ExecContext(ctx, `INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1`); err != nil {
+	}
+	if _, _, err := db.execCheckpoint(ctx, db.db, CheckpointModePassive); err != nil {
+		return err
+	}
+	if err := db.step("backfilled"); err != nil {
+		return err
+	}
+
+	db.setSyncDiagPhase(diagPhaseCheckpointSnapshotBoundaryLock,
+		func(s *diagState) {
+			s.checkpointMode = mode
+			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
+		})
+	complete, err := db.checkpointLocked(ctx, mode, exec)
+	if err != nil {
+		return err
+	}
+	if err := db.step("unlocked"); err != nil {
+		return err
+	}
+
+	if complete && mode != CheckpointModePassive {
+		if err := db.resetWAL(ctx, mode); err != nil {
+			return err
+		}
+	}
+
+	// Issue a write to the WAL to ensure a new page is written.
+	if _, err = db.db.ExecContext(ctx, `INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1`); err != nil {
 		return err
 	}
 
@@ -2299,26 +2363,6 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		return nil
 	}
 
-	// Start a transaction. This will be promoted immediately after.
-	db.setSyncDiagPhase(diagPhaseCheckpointSnapshotBoundaryLock,
-		func(s *diagState) {
-			s.checkpointMode = mode
-			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
-		})
-	tx, err := db.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin: %w", err)
-	}
-	defer func() { _ = rollback(tx) }()
-
-	// Insert into the lock table to promote to a write tx. The lock table
-	// insert will never actually occur because our tx will be rolled back,
-	// however, it will ensure our tx grabs the write lock. Unfortunately,
-	// we can't call "BEGIN IMMEDIATE" as we are already in a transaction.
-	if _, err := tx.ExecContext(ctx, `INSERT INTO _litestream_lock (id) VALUES (1);`); err != nil {
-		return fmt.Errorf("_litestream_lock: %w", err)
-	}
-
 	// Copy anything that may have occurred after the checkpoint.
 	db.setSyncDiagPhase(diagPhaseCheckpointSnapshotBoundary,
 		func(s *diagState) {
@@ -2331,23 +2375,112 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 	}
 	exec.applySyncResult(result)
 
-	// Release write lock before exiting.
-	// Use rollback() helper for consistency with releaseReadLock() and the
-	// defer above. See issue #934.
-	if err := rollback(tx); err != nil {
-		return fmt.Errorf("rollback post-checkpoint tx: %w", err)
-	}
-
 	exec.state.syncedSinceCheckpoint = false
 	return nil
 }
 
-func (db *DB) execCheckpoint(ctx context.Context, mode string) (err error) {
-	// Ignore if there is no underlying database.
-	if db.db == nil {
-		return nil
+// checkpointLocked copies what is left of the WAL, backfills it and moves the
+// read lock past it, with nothing able to commit meanwhile (carlos #2140). It
+// reports whether the whole WAL was backfilled, which other readers can
+// prevent. The modes other than PASSIVE wait for them, up to BusyTimeout.
+func (db *DB) checkpointLocked(ctx context.Context, mode string, exec *syncExecutor) (complete bool, err error) {
+	tx, err := db.lockWrites(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if rerr := rollback(tx); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("release write lock: %w", rerr))
+		}
+	}()
+
+	exec.verified = true
+	result, err := db.verifyAndSyncWithExecutor(ctx, true, exec)
+	exec.verified = false
+	if err != nil {
+		return false, fmt.Errorf("cannot copy wal for checkpoint: %w", err)
+	}
+	exec.applySyncResult(result)
+
+	copied := db.allCopied
+	if err := db.releaseReadLock(); err != nil {
+		return false, fmt.Errorf("release read lock: %w", err)
+	}
+	if err := db.step("released"); err != nil {
+		return false, err
+	}
+	for deadline := time.Now().Add(db.BusyTimeout); ; {
+		complete, _, err = db.execCheckpoint(ctx, db.db, CheckpointModePassive)
+		if err != nil || complete || mode == CheckpointModePassive || time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 
+	// Taken again whatever happened above, and even if ctx has ended.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readLockTimeout)
+	defer cancel()
+	rtx, rerr := db.beginRead(rctx)
+	if rerr == nil {
+		if rerr = db.step("pinned"); rerr != nil {
+			_ = rollback(rtx)
+		}
+	}
+	if rerr != nil {
+		return false, errors.Join(err, fmt.Errorf("reacquire read lock: %w", rerr))
+	}
+	db.rtx, db.allCopied = rtx, copied
+	return complete, err
+}
+
+// readLockTimeout bounds taking the read lock again after a checkpoint.
+const readLockTimeout = 5 * time.Second
+
+// resetWAL runs a RESTART or TRUNCATE checkpoint of a WAL that is all
+// backfilled, with rtx on the database file alone. All it waits for is other
+// readers, up to BusyTimeout, and it waits here: SQLite would wait with the
+// write lock held, and for rtx too when a commit has landed since. After such
+// a commit there is nothing to reset, and it gives up (carlos #2140).
+func (db *DB) resetWAL(ctx context.Context, mode string) error {
+	conn, err := db.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	// The timeout is put back even when setting it failed, which can be after
+	// it took effect. A connection left without one is not used again.
+	defer func() {
+		if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf(`PRAGMA busy_timeout = %d`, db.BusyTimeout.Milliseconds())); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		_ = conn.Close()
+	}()
+	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout = 0`); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(db.BusyTimeout); ; {
+		complete, left, err := db.execCheckpoint(ctx, conn, mode)
+		if err != nil && !isSQLiteBusyError(err) {
+			return err
+		}
+		if complete || left || time.Now().After(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// execCheckpoint runs one SQLite checkpoint. It reports whether that did all
+// of what mode asks, and, if not, whether frames are left to backfill.
+func (db *DB) execCheckpoint(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, mode string) (complete, left bool, err error) {
 	// Track checkpoint metrics.
 	t := time.Now()
 	defer func() {
@@ -2359,33 +2492,15 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (err error) {
 		db.checkpointSecondsCounterVec.With(labels).Add(float64(time.Since(t).Seconds()))
 	}()
 
-	// Ensure the read lock has been removed before issuing a checkpoint.
-	// We defer the re-acquire to ensure it occurs even on an early return.
-	if err := db.releaseReadLock(); err != nil {
-		return fmt.Errorf("release read lock: %w", err)
-	}
-	defer func() { _ = db.acquireReadLock(ctx) }()
-
-	// A non-forced checkpoint is issued as "PASSIVE". This will only checkpoint
-	// if there are not pending transactions. A forced checkpoint ("RESTART")
-	// will wait for pending transactions to end & block new transactions before
-	// forcing the checkpoint and restarting the WAL.
-	//
 	// See: https://www.sqlite.org/pragma.html#pragma_wal_checkpoint
 	rawsql := `PRAGMA wal_checkpoint(` + mode + `);`
 
 	var row [3]int
-	if err := db.db.QueryRowContext(ctx, rawsql).Scan(&row[0], &row[1], &row[2]); err != nil {
-		return err
+	if err := q.QueryRowContext(ctx, rawsql).Scan(&row[0], &row[1], &row[2]); err != nil {
+		return false, false, err
 	}
 	db.Logger.Debug("checkpoint", "mode", mode, "result", fmt.Sprintf("%d,%d,%d", row[0], row[1], row[2]))
-
-	// Reacquire the read lock immediately after the checkpoint.
-	if err := db.acquireReadLock(ctx); err != nil {
-		return fmt.Errorf("reacquire read lock: %w", err)
-	}
-
-	return nil
+	return row[0] == 0 && row[1] == row[2], row[1] != row[2], nil
 }
 
 // SnapshotReader returns the current position of the database & a reader that contains a full database snapshot.
@@ -2536,6 +2651,18 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 // FullImageReadHook, when set, runs in a snapshotting sync between its
 // two reads of the WAL (carlos #1786): tests only.
 var FullImageReadHook func(walPath string)
+
+// StepHook, when set, runs between the steps of a sync and of a checkpoint,
+// with the name of the step just done. An error it returns is that step's:
+// tests only.
+var StepHook func(dbPath, step string) error
+
+func (db *DB) step(name string) error {
+	if h := StepHook; h != nil {
+		return h(db.path, name)
+	}
+	return nil
+}
 
 // ForceFullSync makes the next sync a full image (carlos #1786; see
 // fullNextSync). Set it before the first sync.
