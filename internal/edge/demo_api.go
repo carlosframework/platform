@@ -91,6 +91,10 @@ func newDemoAPIProxy(p *httputil.ReverseProxy, version string) http.Handler {
 	cp := *p
 	cp.ModifyResponse = func(resp *http.Response) error {
 		demoAPIScrubResponse(resp)
+		// That filter keeps the answer and box tag, because a home box's own
+		// refusal passes through it on its way back (serveDemoAPIAlias).
+		// Here the response is the app's, so neither is the platform's.
+		stripPlatformAnswers(resp)
 		if version != "" {
 			resp.Header.Set("X-Carlos-Version", version)
 		}
@@ -102,7 +106,8 @@ func newDemoAPIProxy(p *httputil.ReverseProxy, version string) http.Handler {
 		}
 		demoAPIProxyError(w, r, err)
 	}
-	return &cp
+	// An app's 1xx passes ModifyResponse by.
+	return assetScrubbedProxy{&cp}
 }
 
 func (e *Edge) serveDemoAPIAlias(w http.ResponseWriter, r *http.Request, host string, hopped, hopPresent bool) bool {

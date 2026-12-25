@@ -25,14 +25,23 @@ import (
 //     about them. Absent when the edge was given no label.
 //
 // A status copied from an upstream response (the app's, or a peer edge's
-// answer passed back through a forward) is not ours and is left alone.
+// answer passed back through a forward) is not ours and is left alone. An
+// app's own copy of these two headers never reaches a client
+// (stripPlatformAnswers), and a customer's box can't send turnedOffAnswer
+// (boxRefusal).
 
 const (
 	answerHeader = "X-Carlos-Answer"
 	boxTagHeader = "X-Carlos-Box"
+	// turnedOffAnswer is the turned-off page's name (plandisabled.go). The
+	// console reads it to confirm that an app is off.
+	turnedOffAnswer = "plan-disabled"
 )
 
-var answerSite = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+var (
+	answerSite = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	answerTag  = regexp.MustCompile(`^[0-9a-f]{12}$`)
+)
 
 // answerBoxTag is this process's box tag, set by WithBoxLabel.
 var answerBoxTag atomic.Pointer[string]

@@ -131,26 +131,33 @@ type ForwardResult struct {
 // it; an app's is removed at the tenant response boundary (responseModifier).
 const holderHeader = "X-Carlos-Holder"
 
-// stripAppHolder removes an app's X-Carlos-Holder from resp at the tenant
-// response boundary (responseModifier): the header, the announced trailer
-// name now, and the trailer value, announced or not, when the body closes,
-// which is when httputil.ReverseProxy has filled resp.Trailer and before it
-// copies it out (stripAssetTrailers' arrangement). A 101 keeps its body: it
-// is the raw connection, and carries no trailers.
-//
-// X-Carlos-Handover (HandoverHeader) is the platform's too, and is removed
-// beside it in the same places.
-func stripAppHolder(resp *http.Response) {
-	resp.Header.Del(holderHeader)
-	resp.Header.Del(HandoverHeader)
-	resp.Trailer.Del(holderHeader)
-	resp.Trailer.Del(HandoverHeader)
+// platformAnswerHeaders are the response headers only the platform may send:
+// which box holds a lease (holderHeader, HandoverHeader), and which of the
+// platform's own answers this is and from which box (unavailable.go). The
+// console reads X-Carlos-Answer to confirm that a stopped app is off, so an
+// app that could send it could pass for one that is.
+var platformAnswerHeaders = []string{holderHeader, HandoverHeader, answerHeader, boxTagHeader}
+
+func dropPlatformAnswerHeaders(h http.Header) {
+	for _, name := range platformAnswerHeaders {
+		h.Del(name)
+	}
+}
+
+// stripPlatformAnswers removes an app's platformAnswerHeaders from resp at
+// the tenant response boundary (responseModifier): the headers, the announced
+// trailer names now, and the trailer values, announced or not, when the body
+// closes, which is when httputil.ReverseProxy has filled resp.Trailer and
+// before it copies it out (stripAssetTrailers' arrangement). A 101 keeps its
+// body: it is the raw connection, and carries no trailers.
+func stripPlatformAnswers(resp *http.Response) {
+	dropPlatformAnswerHeaders(resp.Header)
+	dropPlatformAnswerHeaders(resp.Trailer)
 	if resp.StatusCode == http.StatusSwitchingProtocols || resp.Body == nil {
 		return
 	}
 	resp.Body = &trailerCookieBody{ReadCloser: resp.Body, close: func() {
-		resp.Trailer.Del(holderHeader)
-		resp.Trailer.Del(HandoverHeader)
+		dropPlatformAnswerHeaders(resp.Trailer)
 	}}
 }
 

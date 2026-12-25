@@ -39,7 +39,7 @@ import (
 // HandoverHeader is A's answer to a replayable first-attempt hop for a host
 // it has moved: "not delivered, send it there". Value: FormatHandover. Only
 // the platform sets it, only on an answer to a verified hop; an app's is
-// removed at the tenant response boundary (stripAppHolder). Task 3's first
+// removed at the tenant response boundary (stripPlatformAnswers). Task 3's first
 // box honours it only on its first attempt (H3).
 const HandoverHeader = "X-Carlos-Handover"
 

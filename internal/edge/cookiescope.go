@@ -77,14 +77,16 @@ func appsDomainFromEnv() string {
 // app scrub vocabulary header or trailer the app set
 // (stripAssetResponseHeaders, stripAssetTrailers: the edge's own are set
 // after this, never inherited from the app), the removal of any
-// X-Carlos-Holder the app set, as a header or a trailer (stripAppHolder),
-// and the cookie scoping above, in that order. Only the marker depends on
-// order: it is read before the scrub deletes it.
+// platformAnswerHeaders the app set, as headers or trailers
+// (stripPlatformAnswers), and the cookie scoping above, in that order. Only
+// the marker depends on order: it is read before the scrub deletes it.
 //
 // X-Carlos-Holder names the box holding an HA host's lease (forwardha.go),
 // and a forwarding box's holder cache follows it, so only the platform may
 // say it: the activator's and the edge's own refusals, which are written to
-// the client directly and never pass through this hook.
+// the client directly and never pass through this hook. The same goes for
+// X-Carlos-Answer and X-Carlos-Box, but a fleet's or a link's box's own
+// refusals do pass through this hook (boxResponseModifier).
 func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 	purge := e.purgeModifier(rt)
 	return func(resp *http.Response) error {
@@ -97,7 +99,7 @@ func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 		}
 		stripAssetResponseHeaders(resp.Header)
 		stripAssetTrailers(resp)
-		stripAppHolder(resp)
+		stripPlatformAnswers(resp)
 		e.scopeCookies(rt, resp)
 		return nil
 	}
@@ -112,6 +114,8 @@ func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 // A box on a release from before the header passes its app's own value, as
 // such a home does (scrubBackhaulResponse). A linked home does not resize yet
 // (its requests are pinned to the app), so a link's response has none.
+//
+// The name and box tag that box gives its own 503 stay too (boxRefusal).
 func (e *Edge) boxResponseModifier(rt registry.Route) func(*http.Response) error {
 	modify := e.responseModifier(rt)
 	return func(resp *http.Response) error {
@@ -119,14 +123,39 @@ func (e *Edge) boxResponseModifier(rt registry.Route) func(*http.Response) error
 		if resp.Request != nil && strings.HasPrefix(resp.Request.URL.Path, imageurl.Prefix) {
 			said = resp.Header.Values(imageHeader)
 		}
+		answer, tag, named := boxRefusal(resp)
 		if err := modify(resp); err != nil {
 			return err
 		}
 		for _, v := range said {
 			resp.Header.Add(imageHeader, v)
 		}
+		if named {
+			resp.Header.Set(answerHeader, answer)
+			if tag != "" {
+				resp.Header.Set(boxTagHeader, tag)
+			}
+		}
 		return nil
 	}
+}
+
+// boxRefusal is the name and tag a fleet's or a link's box gave its own 503,
+// so that whoever runs it can still tell which box refused and why. Only one
+// name, in the shape Unavailable writes, and never the turned-off page's: the
+// machine is the customer's, and the console believes that name.
+func boxRefusal(resp *http.Response) (answer, tag string, ok bool) {
+	names, tags := resp.Header.Values(answerHeader), resp.Header.Values(boxTagHeader)
+	if resp.StatusCode != http.StatusServiceUnavailable || len(names) != 1 || len(tags) > 1 ||
+		!answerSite.MatchString(names[0]) || names[0] == turnedOffAnswer {
+		return "", "", false
+	}
+	if len(tags) == 1 {
+		if tag = tags[0]; !answerTag.MatchString(tag) {
+			return "", "", false
+		}
+	}
+	return names[0], tag, true
 }
 
 // scopeCookies applies the cookie rule to resp's headers, and arranges for

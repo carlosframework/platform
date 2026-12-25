@@ -111,11 +111,12 @@ func TestDemoAPIAliasClientIPRefusals(t *testing.T) {
 			r, _ := http.NewRequest("GET", origin+"/api/demo/jobs/"+strings.Repeat("C", 42)+"A", nil)
 			return r
 		}
-		refuse := func(r *http.Request) {
+		refuse := func(r *http.Request) http.Header {
 			b, h := demoAliasRead(t, c, r, 503)
 			if len(b) != 0 || h.Get("Retry-After") != "2" {
 				t.Fatal("refusal changed")
 			}
+			return h
 		}
 		scene.SetKey(ingress, nil)
 		refuse(request())
@@ -143,7 +144,11 @@ func TestDemoAPIAliasClientIPRefusals(t *testing.T) {
 			}
 			scene.ConsoleRoute(2, false)
 			before = scene.HomeCalls()
-			refuse(request())
+			// The home box wrote this refusal, not the app behind it, so its
+			// name reaches the client.
+			if h := refuse(request()); h.Get("X-Carlos-Answer") != "demo-api-unavailable" {
+				t.Fatalf("the home's refusal lost its name: %v", h)
+			}
 			if scene.HomeCalls() != before+1 {
 				t.Fatal("stale home retried a hop")
 			}

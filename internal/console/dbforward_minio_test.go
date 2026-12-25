@@ -64,13 +64,13 @@ type dbfGateStore struct {
 	open    chan struct{}
 	reached chan struct{}
 	once    *sync.Once
-	landed  []time.Time
+	landed  *[]time.Time // one list per arm, so a write counts in its own case
 }
 
 func (g *dbfGateStore) arm() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.open, g.reached, g.once, g.landed = make(chan struct{}), make(chan struct{}), &sync.Once{}, nil
+	g.open, g.reached, g.once, g.landed = make(chan struct{}), make(chan struct{}), &sync.Once{}, new([]time.Time)
 }
 
 func (g *dbfGateStore) release() {
@@ -81,7 +81,7 @@ func (g *dbfGateStore) release() {
 
 func (g *dbfGateStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	g.mu.Lock()
-	open, reached, once := g.open, g.reached, g.once
+	open, reached, once, landed := g.open, g.reached, g.once, g.landed
 	g.mu.Unlock()
 	if open == nil || !(strings.Contains(key, "/out/") || strings.HasSuffix(key, "/result.json")) {
 		return g.Store.Put(ctx, key, body, ifMatch)
@@ -91,7 +91,7 @@ func (g *dbfGateStore) Put(ctx context.Context, key string, body []byte, ifMatch
 	etag, err := g.Store.Put(ctx, key, body, ifMatch)
 	if err == nil {
 		g.mu.Lock()
-		g.landed = append(g.landed, time.Now())
+		*landed = append(*landed, time.Now())
 		g.mu.Unlock()
 	}
 	return etag, err
@@ -100,12 +100,50 @@ func (g *dbfGateStore) Put(ctx context.Context, key string, body []byte, ifMatch
 func (g *dbfGateStore) landedAfter(t time.Time) (n int, early bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, at := range g.landed {
+	for _, at := range *g.landed {
 		if !at.After(t) {
 			early = true
 		}
 	}
-	return len(g.landed), early
+	return len(*g.landed), early
+}
+
+// slowReturnStore reports each create to stored once it is in the store, and
+// only returns from Put when back is closed.
+type slowReturnStore struct {
+	release.Store
+	stored, back chan struct{}
+}
+
+func (s *slowReturnStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	etag, err := s.Store.Put(ctx, key, body, ifMatch)
+	s.stored <- struct{}{}
+	<-s.back
+	return etag, err
+}
+
+// A reader can see a result before the box's Put of it returns. When the
+// next case arms the gate in between, that write still belongs to the case
+// it was made in.
+func TestDBFGateStoreKeepsAWriteInItsOwnCase(t *testing.T) {
+	slow := &slowReturnStore{Store: release.NewDirStore(t.TempDir()), stored: make(chan struct{}), back: make(chan struct{})}
+	g := &dbfGateStore{Store: slow}
+	g.arm()
+	g.release()
+	done := make(chan error)
+	go func() {
+		_, err := g.Put(context.Background(), "db-reads/a/result.json", []byte("x"), "")
+		done <- err
+	}()
+	<-slow.stored
+	g.arm()
+	close(slow.back)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := g.landedAfter(time.Now()); n != 0 {
+		t.Fatalf("the next case counts %d writes from the one before it", n)
+	}
 }
 
 // TestDBForwardMinio is T1 and T16 against a real S3 server: a console in ie
