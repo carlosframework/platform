@@ -3,6 +3,63 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.71.1",
+      "date": "2026-12-25",
+      "sha": "77a3e7d69b88352bcb211f866ac4994cb42ddd45",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.71.1",
+      "notes": {
+        "form": "markdown",
+        "md": "#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **An app can no longer pretend to be offline.** `carlos operator` checks that a suspended app is offline by reading a header that only the platform should send. An app could send that header too, and look offline while it was still running. Your boxes now remove it from everything an app sends. Until they're all on this release, open the app's address yourself after you suspend it or take it down."
+      },
+      "changes": [
+        {
+          "sha": "77a3e7d69b88352bcb211f866ac4994cb42ddd45",
+          "date": "2026-12-25",
+          "subject": "edge: only the platform can send X-Carlos-Answer (#2120)",
+          "branch": "edge-answer-header",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/edge-answer-header",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 1926,
+              "title": "Flaky: TestDBForwardMinio/by_timeout ends no-result after 19 s",
+              "state": "closed"
+            },
+            {
+              "id": 2120,
+              "title": "Operators can suspend an account or person, and take down an app",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2580f8a0475afc9305d98f88ef0b668b8f676471",
+          "date": "2026-12-25",
+          "subject": "changelog: v0.71.0",
+          "branch": "changelog-v0.71.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.71.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.71.0",
       "date": "2026-12-25",
       "sha": "282e862ddd1492d1e24e5aba021c99da9b91f69a",
