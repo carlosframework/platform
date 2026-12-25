@@ -3,6 +3,204 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.71.0",
+      "date": "2026-12-25",
+      "sha": "282e862ddd1492d1e24e5aba021c99da9b91f69a",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.71.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Video and audio conversions finish about 25 seconds sooner.** A job is now `done` as soon as its files are ready. Before, it also waited for the machine that made them to shut down.\n- **`carlos --help` lists the services your app can use.** PDFs, media conversion and virus scanning are there with a link to the docs, so you or your agent can find them before adding a library.\n- **One-off scheduled jobs no longer go missing when an app arrives on a server.** If an app was created or moved at the moment the server tidied its list of jobs, a job set to run once could be deleted.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **Finish or abort any offline move before you upgrade.** That includes its last step, `finish`. An instance whose move is half done could go offline and stay offline.\n- **Stop abuse from the terminal.** `carlos operator suspend account` takes an account's apps offline, `suspend person` stops someone signing in, and `takedown` takes one app offline. Nothing is deleted, and `carlos operator restore` puts it back. Account owners are emailed that it happened, but not why. Add `--hold-notice` to wait before sending that email.\n- **Let an agent suspend accounts, within limits you set.** `CONSOLE_MODERATOR_POLICY` sets how many times a day an agent with a `moderator` credential can act, and which accounts it can never touch. The ops account's owners are emailed each time it acts. If you don't set it, an agent can look but can't suspend anything.\n- **Offline moves between regions check more before the app stops.** A move is refused if the app's backup can't be restored, if a copy from another move is in the way, or if the two regions run different releases. `start` now needs a finished `stage`.\n- **Each managed fleet can only reach its own storage.** If you use managed fleets, turn them off and remove any fleet an older console made. Then upgrade the console, and apply the `region-host` module last. An older fleet loses its storage access when you apply it.\n- **Before you go back to an older console, let conversions finish.** Wait until `carlos system media status` shows nothing queued or running."
+      },
+      "changes": [
+        {
+          "sha": "282e862ddd1492d1e24e5aba021c99da9b91f69a",
+          "date": "2026-12-25",
+          "subject": "carlos operator: suspend, take down and restore (#2120)",
+          "branch": "operator-respond",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/operator-respond",
+          "commits": 15,
+          "discussions": [
+            {
+              "id": 2120,
+              "title": "Operators can suspend an account or person, and take down an app",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-operator",
+            "/docs/cli#stop-abuse"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "f3c2592a370821081f676219249c699a1717f7a1",
+          "date": "2026-12-25",
+          "subject": "docs: how to delete a removed fleet's storage",
+          "branch": "managed-fleet-storage-runbook",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-fleet-storage-runbook",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2075,
+              "title": "Removing a managed fleet leaves its bucket and a live credential",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "c8f3785c910659773fadd342aeac6361729ecaf4",
+          "date": "2026-12-25",
+          "subject": "carlos help: name the services an app can use",
+          "branch": "help-services",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/help-services",
+          "commits": 3,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "56bfe63021109193250f263b7f87ceda12264acd",
+          "date": "2026-12-25",
+          "subject": "media: answer done when the files are ready, not the machine",
+          "branch": "media-done-early",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/media-done-early",
+          "commits": 3,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "1d46fddb6e6ad6127334dfb09739161a64e52ade",
+          "date": "2026-12-25",
+          "subject": "go: patch and minor module upgrades (upkeep 2026-12-25)",
+          "branch": "deps/upkeep-20261225",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/deps%2Fupkeep-20261225",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "777a4a319b82989a4c549b51379c0d792de1d65f",
+          "date": "2026-12-24",
+          "subject": "managed fleets: one bucket per fleet user in the boundary",
+          "branch": "managed-fleet-boundary",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-fleet-boundary",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2039,
+              "title": "Managed fleets: pilot findings (trash pin, fleets show blocks, settings door, docs)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "47ee249ea4a4e076909393abee0b0ec27e3f5d99",
+          "date": "2026-12-24",
+          "subject": "changelog: v0.70.0",
+          "branch": "changelog-v0.70.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.70.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e226f1e4fd87a15de4785062928c24dab1ff1612",
+          "date": "2026-12-24",
+          "subject": "Offline moves: safe copies, and no old copy can win (quick moves 1)",
+          "branch": "region-move-simplify-ha",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/region-move-simplify-ha",
+          "commits": 62,
+          "discussions": [
+            {
+              "id": 1093,
+              "title": "move: --account-id sends every move offline verb to the legacy move door",
+              "state": "open"
+            },
+            {
+              "id": 1094,
+              "title": "console: legacy POST .../move door accepts a move on a console with Phase 1 off",
+              "state": "open"
+            },
+            {
+              "id": 1095,
+              "title": "move offline run: a 202 that is not an offline view is reported as accepted",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-move"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.70.0",
       "date": "2026-12-24",
       "sha": "07bfaa408c6952d12d90137edc90a253893096ac",
