@@ -29,7 +29,7 @@ func writeDenyOf(t *testing.T, doc string) *policyStatement {
 }
 
 func TestStorePolicyDeniesWritesOnly(t *testing.T) {
-	doc := storePolicyJSON("arn:aws:s3:::b", &DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, true)
+	doc := storePolicyJSON("arn:aws:s3:::b", &DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, DenyWrites)
 	if d := writeDenyOf(t, doc); d == nil || d.Resource != "arn:aws:s3:::b/*" {
 		t.Fatalf("no unconditional PutObject deny on the bucket's objects:\n%s", doc)
 	}
@@ -48,7 +48,7 @@ func TestStorePolicyDeniesWritesOnly(t *testing.T) {
 
 func TestStorePolicyUnchangedWithoutDeny(t *testing.T) {
 	for _, deny := range []*DenyTag{nil, {Key: TagVerdict, Value: string(VerdictInfected)}} {
-		doc := storePolicyJSON("arn:aws:s3:::b", deny, false)
+		doc := storePolicyJSON("arn:aws:s3:::b", deny, DenyNone)
 		if writeDenyOf(t, doc) != nil {
 			t.Fatalf("write deny without being asked:\n%s", doc)
 		}

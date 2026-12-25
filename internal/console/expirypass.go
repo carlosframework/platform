@@ -284,6 +284,9 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 	if life == nil || life.DemoID != "" || life.LinkID != "" || !life.Trashed() || life.PurgeAfter <= 0 || life.PurgeAfter > now.Unix() || life.PurgeFor <= 0 {
 		return // restored, purged, or never due: settling answered it
 	}
+	if s.keepsStoppedApp(ctx, r.AccountID, r.Sqid, r.App, "expiry pass") {
+		return
+	}
 	acct := &Account{ID: r.AccountID, Sqid: r.Sqid}
 	// The backstops (spec §5). §4 makes both unreachable; if either is ever
 	// reached, the app waits for a person at the console's purge door.

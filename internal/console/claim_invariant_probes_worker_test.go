@@ -333,6 +333,22 @@ var claimWorkerProbes = map[string]claimProbe{
 			return claimBillingPlanIs(t, cx, "personal")
 		},
 	},
+	"worker StartOperatorEmails": {
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.srv.consoleMail, cx.srv.sendFederated = &fakeConsoleMail{ready: true}, nil
+			if _, err := cx.st.OpenAction(context.Background(), OperatorAction{Kind: actionPerson, Address: "a@example.com", Reason: "r", By: modOwner},
+				[]operatorMailRow{{Kind: opMailOwner, To: "a@example.com", State: opMailQueued}}, 0, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do: claimWorkerReply("StartOperatorEmails"),
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if n := countWhere(t, cx.st, "operator_mail", "state = 'sent'"); n != 1 {
+				return "the owner's email was not sent"
+			}
+			return ""
+		},
+	},
 	"worker StartPlanLimitsPass": {
 		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		do:    claimWorkerReply("StartPlanLimitsPass"),

@@ -227,6 +227,9 @@ func (s *Server) handleLinkPublish(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, copyLinkPublishInvalidName)
 		return
 	}
+	if s.refuseSuspended(w, r, acct, name) {
+		return
+	}
 	// The sign-in shape lock, shared, before the account lock: a linked
 	// publication never lands on a protected app's name (spec §4).
 	_, unhold, ok := s.signinDoorJSON(w, r, acct, name)
@@ -474,8 +477,8 @@ const linkSyncTimeout = 10 * time.Second
 // link door syncs before it answers (linkRoute), so the home learns the
 // rotation has applied from its next successful call.
 func (s *Server) handleLinkRotate(w http.ResponseWriter, r *http.Request) {
-	_, l, _, ok := s.linkCaller(w, r)
-	if !ok {
+	_, l, acct, ok := s.linkCaller(w, r)
+	if !ok || s.refuseSuspended(w, r, acct, "") {
 		return
 	}
 	// A share's credential is never replaced: the replacement would carry

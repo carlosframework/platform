@@ -17,6 +17,13 @@ const (
 	auditInviteAccepted = "invite-accepted"
 	auditAccountCreated = "account-created"
 	auditAccountDeleted = "account-deleted"
+	// An operator action (apioperatoract.go): in the ops account's history
+	// with its reason and evidence, and in the stopped account's with
+	// neither.
+	auditOperatorStopped  = "operator-suspended"
+	auditOperatorRestored = "operator-restored"
+	auditPlatformStopped  = "platform-suspended"
+	auditPlatformRestored = "platform-restored"
 )
 
 // accountAuditActions is the six actions above.

@@ -723,11 +723,11 @@ func TestManaged2B1Disabled(t *testing.T) {
 	t.Run("app store policy unchanged", func(t *testing.T) {
 		p := objstore.NewMemProvisioner("eu-west-1")
 		for i, v := range []struct {
-			deny       *objstore.DenyTag
-			denyWrites bool
-		}{{nil, false}, {&objstore.DenyTag{Key: objstore.TagVerdict, Value: "infected"}, false}, {nil, true}} {
+			deny *objstore.DenyTag
+			mode objstore.DenyMode
+		}{{nil, objstore.DenyNone}, {&objstore.DenyTag{Key: objstore.TagVerdict, Value: "infected"}, objstore.DenyNone}, {nil, objstore.DenyWrites}} {
 			user := fmt.Sprintf("store-user-%d", i)
-			if _, err := p.EnsureUser(context.Background(), user, "/carlos-store/", "arn:aws:s3:::carlos-store-shop-0123", v.deny, v.denyWrites); err != nil {
+			if _, err := p.EnsureUser(context.Background(), user, "/carlos-store/", "arn:aws:s3:::carlos-store-shop-0123", v.deny, v.mode); err != nil {
 				t.Fatal(err)
 			}
 			if got := p.PolicyFor(user); got != managedAppStorePolicies[i] {

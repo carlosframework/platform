@@ -527,6 +527,7 @@ worker StartLifetimeRecoveryPass
 worker StartLifetimesCutoverWatch
 worker StartMailEventPush
 worker StartMediaPass
+worker StartOperatorEmails
 worker StartPlanGracePass
 worker StartPlanLimitsPass
 worker StartRelay

@@ -380,7 +380,7 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 		deny = rec.Scanning.Enforce
 	}
 	end = trace.Step("user")
-	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.WritesDenied != nil)
+	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.DenyMode())
 	end()
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
@@ -548,7 +548,7 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 // walk never provisioned): step 2 of the grant walk alone. It
 // runs EnsureUser exactly as the walk does (the user, if somehow absent, is
 // created again under the boundary; the policy is recomputed from the
-// record's Scanning.Enforce and WritesDenied and written wholesale), with
+// record's Scanning.Enforce and DenyMode and written wholesale), with
 // the bucket the grant chose. It never reaps or mints a key, never touches
 // delivered config, never writes the record (so no seed mark moves), and
 // never creates a bucket. That makes it the convergence for a door that
@@ -581,7 +581,7 @@ func claimRawConvergePolicyIn(ctx context.Context, s release.Store, p Provisione
 	if rec.Scanning != nil {
 		deny = rec.Scanning.Enforce
 	}
-	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.WritesDenied != nil); err != nil {
+	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny, rec.DenyMode()); err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
 	return rec, nil

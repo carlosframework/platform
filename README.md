@@ -958,6 +958,7 @@ publish an inflated instance count.
   **Unset = false**: attach is first-writer-wins, as before. A value that is
   not a boolean stops the console at boot.
 - `CONSOLE_SIGNUPS`: who can open an account. `open`, the default, gives every person who signs in an account of their own. `closed` lets only an operator open one: an address on `CARLOS_SYSTEM_OPERATORS`, an owner of the ops account, or somebody given `console grant --operator`. Everybody else can still sign in, and joins an account by invitation. Accounts that already exist are not affected. Any other value stops the console at boot.
+- `CONSOLE_MODERATOR_POLICY`: what an agent with a `moderator` credential can suspend. It’s JSON, such as `{"daily_limit": 3, "protected": ["bcd", "ann@example.com"]}`. `daily_limit` counts accounts, people and apps together, over 24 hours. `protected` lists account ids and addresses it can never act on. If you don’t set it, or it can’t be read, agents can look but not suspend. Keep the value private.
 - `CONSOLE_DB_BACKUP`: set to `on` to copy the console's own database to the
   deployment bucket as it changes. It holds the accounts, members, app
   records and sign-in keys, and so do its copies, so limit who can read

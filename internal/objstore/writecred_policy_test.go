@@ -197,14 +197,14 @@ var evalScope = WriteScope{Bucket: evalBucket, Prefix: evalPrefix}
 
 // sessionLayers is what a write credential's request is judged against on
 // AWS: the boundary, the writer's policy, AWS's rendering of the scope.
-func sessionLayers(t *testing.T, denyWrites bool, wc *WriteCredentials) []iamDoc {
-	return layersWith(t, denyWrites, wc, awsWriteSessionPolicy(evalScope))
+func sessionLayers(t *testing.T, mode DenyMode, wc *WriteCredentials) []iamDoc {
+	return layersWith(t, mode, wc, awsWriteSessionPolicy(evalScope))
 }
 
-func layersWith(t *testing.T, denyWrites bool, wc *WriteCredentials, session string) []iamDoc {
+func layersWith(t *testing.T, mode DenyMode, wc *WriteCredentials, session string) []iamDoc {
 	return []iamDoc{
 		parseIAM(t, testStoreBoundary()),
-		parseIAM(t, writerPolicyJSON("arn:aws:s3:::"+evalBucket, denyWrites, wc)),
+		parseIAM(t, writerPolicyJSON("arn:aws:s3:::"+evalBucket, mode, wc)),
 		parseIAM(t, session),
 	}
 }
@@ -262,7 +262,7 @@ func TestWriteCredentialScopeEvaluation(t *testing.T) {
 		{"sts:GetFederationToken", "arn:aws:sts::123456789012:federated-user/carlos-write-x", issued},
 		{"iam:CreateAccessKey", "arn:aws:iam::123456789012:user/carlos-store/carlos-w-bab-titogo", issued},
 	}
-	layers := sessionLayers(t, false, &WriteCredentials{})
+	layers := sessionLayers(t, DenyNone, &WriteCredentials{})
 	for _, r := range allowed {
 		if !evalIAM(t, r, layers, nil) {
 			t.Errorf("write credential refused %s on %s", r.action, r.resource)
@@ -299,7 +299,7 @@ func TestWriteCredentialScopeEvaluation(t *testing.T) {
 
 	// Past the storage grace, the writer refuses uploads too.
 	for _, r := range allowed {
-		if r.action == "s3:PutObject" && evalIAM(t, r, sessionLayers(t, true, &WriteCredentials{}), nil) {
+		if r.action == "s3:PutObject" && evalIAM(t, r, sessionLayers(t, DenyWrites, &WriteCredentials{}), nil) {
 			t.Errorf("write credential uploaded %s past the storage grace", r.resource)
 		}
 	}
@@ -307,7 +307,7 @@ func TestWriteCredentialScopeEvaluation(t *testing.T) {
 	// Revoked: a session issued before the instant is refused everything,
 	// one issued after it keeps its scope.
 	rb := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
-	revoked := sessionLayers(t, false, &WriteCredentials{RevokedBefore: &rb})
+	revoked := sessionLayers(t, DenyNone, &WriteCredentials{RevokedBefore: &rb})
 	put := iamRequest{"s3:PutObject", obj(evalBucket, "recordings/a.mp4"), issued}
 	if evalIAM(t, put, revoked, nil) {
 		t.Error("a session issued before the revocation still uploads")
@@ -323,8 +323,8 @@ func TestWriteCredentialScopeEvaluation(t *testing.T) {
 // user), which is what keeps every session in the console's hands.
 func TestOnlyTheWriterMintsSessions(t *testing.T) {
 	boundary := parseIAM(t, testStoreBoundary())
-	writer := parseIAM(t, writerPolicyJSON("arn:aws:s3:::"+evalBucket, false, &WriteCredentials{}))
-	store := parseIAM(t, storePolicyJSON("arn:aws:s3:::"+evalBucket, &DenyTag{Key: TagVerdict, Value: "infected"}, true))
+	writer := parseIAM(t, writerPolicyJSON("arn:aws:s3:::"+evalBucket, DenyNone, &WriteCredentials{}))
+	store := parseIAM(t, storePolicyJSON("arn:aws:s3:::"+evalBucket, &DenyTag{Key: TagVerdict, Value: "infected"}, DenyWrites))
 	ours := iamRequest{action: "sts:GetFederationToken", resource: "arn:aws:sts::123456789012:federated-user/carlos-write-0123456789abcdef"}
 	other := iamRequest{action: "sts:GetFederationToken", resource: "arn:aws:sts::123456789012:federated-user/someone"}
 	if !evalIAM(t, ours, []iamDoc{boundary, writer}, nil) {

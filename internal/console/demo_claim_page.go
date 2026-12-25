@@ -733,6 +733,10 @@ func (s *Server) demoClaimBrowserProofError(w http.ResponseWriter, err error) {
 		s.demoClaimBrowserError(w, 429, demoClaimSignupBusy)
 		return
 	}
+	if errors.Is(err, errPersonSuspended) {
+		s.demoClaimBrowserError(w, http.StatusForbidden, operatorCopy["signin.off"])
+		return
+	}
 	s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 }
 
@@ -742,6 +746,10 @@ func (s *Server) demoClaimBrowserAccountError(w http.ResponseWriter, r *http.Req
 		s.demoClaimBrowserError(w, 401, demoClaimIntentExpired)
 	case errors.Is(err, errDemoClaimAccount):
 		http.NotFound(w, r)
+	case errors.Is(err, errPersonSuspended):
+		s.demoClaimBrowserError(w, http.StatusForbidden, operatorCopy["signin.off"])
+	case errors.Is(err, errSuspended):
+		s.demoClaimBrowserError(w, http.StatusForbidden, operatorCopy["off.account"])
 	case isPlanCap(err):
 		s.demoClaimBrowserError(w, 409, demoClaimAccountCap)
 	case errors.Is(err, errSignupsClosed):

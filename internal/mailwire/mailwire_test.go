@@ -13,6 +13,8 @@ func TestLiftsAtDayRoll(t *testing.T) {
 		PauseKindCap:         true,
 		PauseKindPlan:        true,
 		PauseKindRate:        false,
+		PauseKindSuspended:   false,
+		"a-later-kind":       false,
 		PauseKindPerInstance: false,
 		"":                   false,
 		"something-new":      false,

@@ -609,6 +609,11 @@ func TestUsageDoorIsTheOnlyUsageDoor(t *testing.T) {
 	}
 }
 
+// Emailing the owner of what was suspended is a person's decision. Like
+// every operator door it answers a credential with a bare 404, not the
+// closed door's 403 (TestOperatorActionEmails).
+var operatorNoticeDoors = []string{"POST /api/cli/operator/actions/{id}/notice"}
+
 // Demo operators are recorded even without demo configuration. Host-claim
 // consoles cannot run demos and must not register these doors.
 var demoOperatorDoors = []string{
@@ -738,6 +743,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 		{movesDoors, "gateMoves"},
 		{usageDoors, "gateInstanceUsage"},
 		{demoOperatorDoors, "gateNoHostClaim"},
+		{operatorNoticeDoors, "gateNoHostClaim"},
 		{domainBuyDoors, "gateNoHostClaim"},
 		{domainCertDoors, "gateNoHostClaim"},
 		{inferenceClosedDoors, "gateNoHostClaim"},
@@ -789,7 +795,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 			}
 			wantClosed := append([]string(nil), closedDoors...)
 			if !tc.hostClaim {
-				wantClosed = append(wantClosed, demoOperatorDoors...)
+				wantClosed = append(append(wantClosed, demoOperatorDoors...), operatorNoticeDoors...)
 			}
 			roles := tc.hostClaim && tc.regionHA
 			if tc.hostClaim {

@@ -256,6 +256,9 @@ var claimWriterReasons = map[string]string{
 		"claimSigninUnsupportedMsg before any app read and the sign-in workers return at once, so nothing there creates a row; " +
 		"the app purge, the account reap and the start-up key-loss reset only delete or move rows a lifetimes console made",
 
+	"sql/operator_holds": "stopping an account or app is off on a host-claim console: its doors carry gateNoHostClaim, so none is registered " +
+		"and no action is ever open for the pass to hold anything for; TestOperatorActDoorsAbsentOnHostClaim proves the doors are absent",
+
 	"sql/session_approvals": "interactive sessions refuse claims mode: the session door answers 409 (claimInteractiveUnsupportedMsg) before any row, " +
 		"the approvals sweep and console-start cancel return at once on a gated store, the app-lifecycle cancels match no rows there, " +
 		"and the claim gate refuses every session_approvals write (Refuse); TestSessionApprovalsClaimSQLRefused proves writes are denied even with an app permit",

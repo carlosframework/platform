@@ -255,6 +255,9 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 		if life != nil && (life.DemoID != "" || life.LinkID != "") {
 			return // a linked app leaves only by unpublish or unlink
 		}
+		if s.keepsStoppedApp(ctx, acct.ID, a.Account, a.App, "trash sweep") {
+			return
+		}
 		if life != nil && life.ControlPlane {
 			s.lifetimeLogHourly("trash-sweep "+a.Account+"/"+a.App, "console: trash sweep: %s/%s is marked as the control plane; not purging it", a.Account, a.App)
 			return

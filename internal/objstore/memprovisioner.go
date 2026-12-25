@@ -234,13 +234,13 @@ func (p *MemProvisioner) EnsureBucket(ctx context.Context, name string) (string,
 	return p.region, nil
 }
 
-func (p *MemProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag, denyWrites bool) (string, error) {
+func (p *MemProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag, mode DenyMode) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("EnsureUser"); err != nil {
 		return "", err
 	}
-	policy := storePolicyJSON(bucketARN, deny, denyWrites)
+	policy := storePolicyJSON(bucketARN, deny, mode)
 	if u, ok := p.Users[name]; ok {
 		// The policy is rewritten for an existing principal too, mirroring
 		// PutUserPolicy running unconditionally on both of awsProvisioner's

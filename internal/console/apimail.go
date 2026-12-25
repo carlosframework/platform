@@ -1748,6 +1748,9 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 			"send paused (true/false) or a daily_cap to raise — this request would change nothing")
 		return
 	}
+	if req.Paused != nil && !*req.Paused && s.refuseHeldResume(w, r, acct, app) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), mailPauseTimeout)
 	defer cancel()
 	// One instance's sender only (instance senders §5): its pause and its

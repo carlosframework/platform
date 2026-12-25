@@ -861,7 +861,7 @@ func (s *Store) CLITokenAddressContext(ctx context.Context, rawToken string, now
 	hash := hashToken(rawToken)
 	var storedHash, addr, kind string
 	var expires, revoked int64
-	err := s.db.QueryRowContext(ctx, `SELECT token_hash, address, kind, expires_at, revoked_at FROM cli_tokens WHERE token_hash = ?`,
+	err := s.db.QueryRowContext(ctx, `SELECT token_hash, address, kind, expires_at, revoked_at FROM cli_tokens WHERE token_hash = ? AND `+personOpenSQL,
 		hash).Scan(&storedHash, &addr, &kind, &expires, &revoked)
 	if err != nil {
 		return "", false

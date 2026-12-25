@@ -184,3 +184,27 @@ func TestAssetBlocksWithheldWhileThrottledOrLapsed(t *testing.T) {
 		})
 	}
 }
+
+// TestPlanDisabledAccountWildcard: a suspended account's wildcard turns off
+// an app created after it, for requests and for wakes, and no other
+// account's.
+func TestPlanDisabledAccountWildcard(t *testing.T) {
+	t.Cleanup(func() { planLimits.Store(nil) })
+	planLimits.Store(&planLimitsSnapshot{
+		byAccount: map[string]plans.Limits{"bah": {}, "bdk": {}},
+		throttle:  map[string]plans.Throttle{},
+		disabled:  map[string]map[string]bool{"bah": {"*.bah.apps.example.test": true}},
+	})
+	late := registry.Route{Host: "late.bah.apps.example.test", Kind: "instance", Account: "bah", App: "late"}
+	static := registry.Route{Host: "site.bah.apps.example.test", Kind: "static", Account: "bah", App: "site"}
+	fwd := registry.Route{Host: "far.bah.apps.example.test", Kind: registry.KindForward, Account: "bah", App: "far"}
+	for _, rt := range []registry.Route{late, static, fwd} {
+		if !planDisabledFor(rt, rt.Host) || !planDisabledRoute(rt) {
+			t.Errorf("%s (%s) is still on", rt.Host, rt.Kind)
+		}
+	}
+	other := registry.Route{Host: "shop.bdk.apps.example.test", Kind: "instance", Account: "bdk", App: "shop"}
+	if planDisabledFor(other, other.Host) || planDisabledRoute(other) {
+		t.Error("another account's app is off")
+	}
+}

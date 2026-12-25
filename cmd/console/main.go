@@ -482,6 +482,18 @@ func startStoreObjectPasses(startClaimWorker func(name string)) {
 	startClaimWorker("StartMediaPass")
 }
 
+// startAccountPasses starts, the same way, the passes over what an account
+// may do.
+func startAccountPasses(startClaimWorker func(name string)) {
+	// The plan limits pass (internal/console/planlimits.go): publishes each
+	// account's limits record. A no-op with CARLOS_PLAN_CATALOG unset.
+	startClaimWorker("StartPlanLimitsPass")
+	startClaimWorker("StartPlanGracePass")
+	// The emails an operator's suspension owes
+	// (internal/console/opactions_mail.go).
+	startClaimWorker("StartOperatorEmails")
+}
+
 // notePriceBook records the price book this console starts with; with billing
 // off there is none. A book edited under a version the console has started
 // with refuses to start: approval is a new version (spec §3).
@@ -750,6 +762,7 @@ func serve() {
 		ReservePlatformDomains:    reservePlatformDomains(),
 		DomainProof:               domainProof(),
 		SignupsClosed:             signupsClosed(),
+		ModeratorPolicy:           moderatorPolicy(),
 		Registrar:                 domainRegistrar,
 		ZoneHost:                  domainZones,
 		DomainApex:                domainApex,
@@ -1021,10 +1034,7 @@ func serve() {
 	// The temporary-app expiry pass (internal/console/expirypass.go). Same
 	// placement rule as every pass above: started here, never in NewServer.
 	startClaimWorker("StartExpiryPass")
-	// The plan limits pass (internal/console/planlimits.go): publishes each
-	// account's limits record. A no-op with CARLOS_PLAN_CATALOG unset.
-	startClaimWorker("StartPlanLimitsPass")
-	startClaimWorker("StartPlanGracePass")
+	startAccountPasses(startClaimWorker)
 	// Looks for apps' icons on their own sites as pages report them awake
 	// (internal/console/appicon_find.go). Off on a host-claim console.
 	startClaimWorker("IconFinder")
@@ -2000,6 +2010,17 @@ func parseSignups(v string) (closed bool, err error) {
 		return true, nil
 	}
 	return false, fmt.Errorf("CONSOLE_SIGNUPS is %q (use open or closed)", v)
+}
+
+// moderatorPolicy reads CONSOLE_MODERATOR_POLICY. A setting that can't be
+// read stops moderator credentials from acting, never the console, and the
+// log line does not repeat it: it is private.
+func moderatorPolicy() *console.ModeratorPolicy {
+	p, err := console.ParseModeratorPolicy(os.Getenv("CONSOLE_MODERATOR_POLICY"))
+	if err != nil {
+		log.Printf("console: CONSOLE_MODERATOR_POLICY: %v; moderator credentials can't act until it is fixed", err)
+	}
+	return p
 }
 
 // denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and

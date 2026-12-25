@@ -179,6 +179,13 @@ type Record struct {
 	// lets a regrant that failed after the record changed be retried
 	// (Astra plans-4b finding 1).
 	WritesDenyApplied *bool `json:"writes_deny_applied,omitempty"`
+	// Suspended, when set, makes the store's policy refuse everything: an
+	// operator suspended the account or took the app down. The grant walk
+	// reads it on every run, so no other walk can loosen it.
+	Suspended *Suspended `json:"suspended,omitempty"`
+	// SuspendPending is set with every change of Suspended and cleared once
+	// the policies say the same, so a write that failed is done again.
+	SuspendPending bool `json:"suspend_pending,omitempty"`
 	// Conversion records that the store's bucket passed the media
 	// conversion check (spec §5.2, amendment A3) and which incarnation of
 	// the store that made it. Absent until the console first verifies the

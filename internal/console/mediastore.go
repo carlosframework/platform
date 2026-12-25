@@ -165,7 +165,7 @@ func (s *Server) mediaStoreFacts(ctx context.Context, sqid, app string) (mediajo
 		Exists:       true,
 		Bucket:       rec.Provisioned.Bucket,
 		Region:       rec.Provisioned.Region,
-		WritesDenied: rec.WritesDenied != nil,
+		WritesDenied: rec.DenyMode() != objstore.DenyNone,
 	}
 	if code == "" {
 		f.Incarnation = rec.Conversion.Incarnation

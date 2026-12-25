@@ -3011,6 +3011,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartInfraPass":                claimNonApp("the deployment's infrastructure inventory snapshot"),
 	"worker StartPlanGracePass":            claimNonApp("an account's plan cap warnings and grace clocks in plan_cap_state, keyed by account; names no app"),
 	"worker StartBillingSyncPass":          claimNonApp("checks the billing provider, then re-reads live subscriptions and writes account plan rows and billing state; names no app"),
+	"worker StartOperatorEmails":           claimNonApp("the emails an operator action owes, in operator_mail; names no app"),
 	"worker StartPlanLimitsPass":           claimNonApp("account plan rows and their limits records under accounts/<sqid>/limits.json; names no app"),
 	"worker PublishPlansMarker":            claimNonApp("the plans deployment marker (control/plans.json): whether boxes read limits; names no app"),
 	"worker StartEgressReport":             claimNonApp("operator alert mail; writes no store object"),

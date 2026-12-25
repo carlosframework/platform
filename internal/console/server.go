@@ -1007,6 +1007,10 @@ type Config struct {
 	// account; everybody else needs an invitation (signups.go). False, the
 	// default, gives any person who signs in an account of their own.
 	SignupsClosed bool
+	// ModeratorPolicy (CONSOLE_MODERATOR_POLICY) is how many actions
+	// moderator credentials may take in a day and what they may never act
+	// on (opactions_policy.go). Nil, the default, and they can't act.
+	ModeratorPolicy *ModeratorPolicy
 	// SystemOperators are the addresses allowed to roll the platform's own
 	// binary (CARLOS_SYSTEM_OPERATORS, discussion #176): `carlos system
 	// status`, `update` from the signed release feed, its job, and
@@ -1566,6 +1570,12 @@ type Server struct {
 	// linkFirstSyncs counts the poll's background first syncs
 	// (firstLinkSync), so a test can wait for them.
 	linkFirstSyncs sync.WaitGroup
+	// actionRuns counts the operator actions being put in force after
+	// their door answered (runOperatorAction), so a test can wait for
+	// them. confirmTransport, when non-nil, carries confirmHosts' requests.
+	// Tests only.
+	actionRuns       sync.WaitGroup
+	confirmTransport http.RoundTripper
 	// replicaKicks counts the copies door's background placement kick
 	// runs (kickReplicaPlacement), so a test can wait for them.
 	// replicaKickFleets, under replicaKickMu, is each fleet's run in
@@ -3660,6 +3670,15 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	a, err := s.store.AccountByID(inv.AccountID)
 	if err != nil || a == nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the invitation. Try again.")
+		return
+	}
+	// Whoever holds the invitation is no member yet, so a suspended
+	// account's reads as gone.
+	if kind, err := s.suspension(r.Context(), a.ID, ""); err != nil {
+		s.suspensionUnread(w, r, err)
+		return
+	} else if kind != "" {
+		s.invitationGone(w, r)
 		return
 	}
 	if !s.acceptInviteLocked(w, r, a, token, addr, now) {

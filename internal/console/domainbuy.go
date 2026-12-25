@@ -734,6 +734,10 @@ func (s *Server) capturedPurchase(ctx context.Context, acct *Account, p *DomainP
 			return nil
 		}
 	}
+	// Paid for before the account or the app was stopped, perhaps.
+	if err := s.store.recheckActions(ctx, acct.ID); err != nil {
+		return err
+	}
 	return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.Reason = ""; p.Attempts++ })
 }
 

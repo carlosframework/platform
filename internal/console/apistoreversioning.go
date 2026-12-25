@@ -535,7 +535,7 @@ func (s *Server) handleAPIStoreRestore(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if rec.WritesDenied != nil {
+	if rec.DenyMode() != objstore.DenyNone {
 		jsonErrorCode(w, http.StatusConflict, restoreCodeWritesDenied, versioningText("restore.writes_denied"))
 		return
 	}

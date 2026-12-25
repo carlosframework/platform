@@ -479,7 +479,7 @@ func TestEnsureUserAlreadyExists(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil, false)
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil, DenyNone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +512,7 @@ func TestEnsureUserFresh(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil, false)
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil, DenyNone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +613,7 @@ func TestEnsureUserStampsThePermissionsBoundary(t *testing.T) {
 		},
 	}
 	p := &awsProvisioner{iam: iamStub, region: "eu-west-1", boundary: boundary}
-	if _, err := p.EnsureUser(context.Background(), "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-bab-titogo", nil, false); err != nil {
+	if _, err := p.EnsureUser(context.Background(), "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-bab-titogo", nil, DenyNone); err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
 	if seen == nil {
@@ -640,7 +640,7 @@ func TestEnsureUserOmitsAnEmptyBoundary(t *testing.T) {
 		},
 	}
 	p := &awsProvisioner{iam: iamStub, region: "eu-west-1"}
-	if _, err := p.EnsureUser(context.Background(), "u", UserPath, "arn:aws:s3:::b", nil, false); err != nil {
+	if _, err := p.EnsureUser(context.Background(), "u", UserPath, "arn:aws:s3:::b", nil, DenyNone); err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
 	if sent {
@@ -657,11 +657,11 @@ func TestEnsureUserOmitsAnEmptyBoundary(t *testing.T) {
 func TestStorePolicyGrantsMultipartCleanup(t *testing.T) {
 	const arn = "arn:aws:s3:::b"
 	for _, tc := range []struct {
-		deny       *DenyTag
-		denyWrites bool
-	}{{nil, false}, {&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, false}, {nil, true},
-		{&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, true}} {
-		doc := storePolicyJSON(arn, tc.deny, tc.denyWrites)
+		deny *DenyTag
+		mode DenyMode
+	}{{nil, DenyNone}, {&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, DenyNone}, {nil, DenyWrites},
+		{&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, DenyWrites}} {
+		doc := storePolicyJSON(arn, tc.deny, tc.mode)
 		var parsed policyDocument
 		if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
 			t.Fatalf("not valid JSON: %v\n%s", err, doc)
@@ -705,7 +705,7 @@ func TestStorePolicyGrantsMultipartCleanup(t *testing.T) {
 		if tc.deny != nil {
 			wantDenys++
 		}
-		if tc.denyWrites {
+		if tc.mode == DenyWrites {
 			wantDenys++
 		}
 		if len(denys) != wantDenys || len(parsed.Statement) != 2+wantDenys {
@@ -717,7 +717,7 @@ func TestStorePolicyGrantsMultipartCleanup(t *testing.T) {
 			t.Fatalf("anti-forgery Denys changed:\n%s", got)
 		}
 		assertNoPutObjectTagging(t, doc)
-		if tc.denyWrites && writeDenyOf(t, doc) == nil {
+		if tc.mode == DenyWrites && writeDenyOf(t, doc) == nil {
 			t.Fatalf("write deny lost:\n%s", doc)
 		}
 	}

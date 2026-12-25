@@ -218,6 +218,8 @@ func TestDoorRefusalOrder(t *testing.T) {
 				}
 			},
 			status: 402, code: "store_writes_denied", msg: func(*mediaDoorFixture) string { return mediaText("media.store_writes_denied") }},
+		{name: "store suspended", setup: suspendMediaStore,
+			status: 402, code: "store_writes_denied", msg: func(*mediaDoorFixture) string { return mediaText("media.store_writes_denied") }},
 		{name: "source_not_found", body: `{"key":"uploads/missing.mov"}`,
 			status: 404, code: "source_not_found", msg: func(*mediaDoorFixture) string { return mediaText("media.source_not_found") }},
 		{name: "source_unreadable",
@@ -1133,6 +1135,8 @@ func TestRepeatOfAJobThatFailedEarlierAnswersTheJob(t *testing.T) {
 				f.t.Fatal(err)
 			}
 		}, "store_writes_denied", mediaText("media.store_writes_denied")},
+		{"store suspended", suspendMediaStore, func(f *mediaDoorFixture) { setMediaStoreSuspended(f, nil) },
+			"store_writes_denied", mediaText("media.store_writes_denied")},
 		// The tag is gone and the bucket no longer verifies: dispatch fails
 		// the row store_changed and the record keeps its incarnation. The
 		// bucket is then put right and tagged as it was.
@@ -1234,5 +1238,23 @@ func TestDoorRefusesAtTwiceTheLimit(t *testing.T) {
 				t.Fatalf("media_jobs went from %d to %d rows", before, n)
 			}
 		})
+	}
+}
+
+// suspendMediaStore marks the store as an operator's suspension does.
+func suspendMediaStore(f *mediaDoorFixture) {
+	setMediaStoreSuspended(f, &objstore.Suspended{At: f.clock})
+}
+
+func setMediaStoreSuspended(f *mediaDoorFixture, sus *objstore.Suspended) {
+	f.t.Helper()
+	ctx := context.Background()
+	rec, etag, err := objstore.GetIn(ctx, f.rel, f.sqid, "titogo", "")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	rec.Suspended = sus
+	if _, err := objstore.PutIn(ctx, f.rel, f.sqid, "titogo", "", rec, etag); err != nil {
+		f.t.Fatal(err)
 	}
 }

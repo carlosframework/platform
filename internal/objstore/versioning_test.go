@@ -80,7 +80,7 @@ func TestStorePolicyDeniesHistoryEveryShape(t *testing.T) {
 	const arn = "arn:aws:s3:::b"
 	for _, deny := range []*DenyTag{nil, {Key: TagVerdict, Value: string(VerdictInfected)}} {
 		for _, writes := range []bool{false, true} {
-			assertHistoryDenied(t, storePolicyJSON(arn, deny, writes), arn)
+			assertHistoryDenied(t, storePolicyJSON(arn, deny, map[bool]DenyMode{true: DenyWrites}[writes]), arn)
 		}
 	}
 }
@@ -90,7 +90,7 @@ func TestStorePolicyDeniesHistoryEveryShape(t *testing.T) {
 // bucket name S3 allows — must fit.
 func TestStorePolicyFitsInlineLimit(t *testing.T) {
 	arn := "arn:aws:s3:::" + strings.Repeat("b", 63)
-	doc := storePolicyJSON(arn, &DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, true)
+	doc := storePolicyJSON(arn, &DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, DenyWrites)
 	if n := len(doc); n > 2048 {
 		t.Fatalf("the store policy is %d characters, over IAM's 2,048:\n%s", n, doc)
 	}

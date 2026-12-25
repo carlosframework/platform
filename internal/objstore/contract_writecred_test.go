@@ -212,7 +212,7 @@ func TestMinioFixtureTracksWriterPolicy(t *testing.T) {
 		}
 		return out
 	}
-	want, _ := json.Marshal(norm([]byte(writerPolicyJSON("arn:aws:s3:::wc-bucket", false, &WriteCredentials{}))))
+	want, _ := json.Marshal(norm([]byte(writerPolicyJSON("arn:aws:s3:::wc-bucket", DenyNone, &WriteCredentials{}))))
 	got, _ := json.Marshal(norm(m[1]))
 	if !bytes.Equal(got, want) {
 		t.Fatalf("the fixture's writer policy drifted from writerPolicyJSON:\n got %s\nwant %s", got, want)

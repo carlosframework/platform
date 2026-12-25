@@ -361,6 +361,7 @@ var jobLabels = map[string]string{
 	"StartExpiryPass":               "Temporary app expiry",
 	"StartPlanLimitsPass":           "Plan limits",
 	"StartPlanGracePass":            "Plan grace",
+	"StartOperatorEmails":           operatorCopy["job.emails"],
 	"PublishPlansMarker":            "Plan switch for boxes",
 	"StartRunSweep":                 "Run cleanup",
 	"StartSeedsPass":                "Seed cleanup",

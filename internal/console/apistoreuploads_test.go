@@ -595,11 +595,11 @@ type uploadsHookProvisioner struct {
 	beforeFirstEnsureUser func()
 }
 
-func (p *uploadsHookProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *objstore.DenyTag, denyWrites bool) (string, error) {
+func (p *uploadsHookProvisioner) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *objstore.DenyTag, mode objstore.DenyMode) (string, error) {
 	if p.beforeFirstEnsureUser != nil && p.fired.CompareAndSwap(false, true) {
 		p.beforeFirstEnsureUser()
 	}
-	return p.Provisioner.EnsureUser(ctx, name, path, bucketARN, deny, denyWrites)
+	return p.Provisioner.EnsureUser(ctx, name, path, bucketARN, deny, mode)
 }
 
 // interleave runs other in the window between the uploads convergence's

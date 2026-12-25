@@ -155,11 +155,11 @@ type failingStore struct {
 	fail bool
 }
 
-func (f *failingStore) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *objstore.DenyTag, denyWrites bool) (string, error) {
+func (f *failingStore) EnsureUser(ctx context.Context, name, path, bucketARN string, deny *objstore.DenyTag, mode objstore.DenyMode) (string, error) {
 	if f.fail {
 		return "", errors.New("iam down")
 	}
-	return f.MemProvisioner.EnsureUser(ctx, name, path, bucketARN, deny, denyWrites)
+	return f.MemProvisioner.EnsureUser(ctx, name, path, bucketARN, deny, mode)
 }
 
 // Finding 1: a regrant that failed is retried on the next pass.

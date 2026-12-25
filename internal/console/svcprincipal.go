@@ -126,7 +126,7 @@ func (s *Store) CLIPrincipalContext(ctx context.Context, rawToken string, now ti
 	var accountID, expires, revoked, platformAccountID, platformGeneration int64
 	err := s.db.QueryRowContext(ctx, `SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs,
 credential_id, commands, scope, platform_account_id, platform_generation
-FROM cli_tokens WHERE token_hash = ?`, hash).
+FROM cli_tokens WHERE token_hash = ? AND (kind != '' OR `+personOpenSQL+`)`, hash).
 		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs, &credID, &commands, &teamScope,
 			&platformAccountID, &platformGeneration)
 	if err != nil {

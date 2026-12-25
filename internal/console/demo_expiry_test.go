@@ -331,6 +331,44 @@ func TestDemoPurgeRecoveryNoEvidence(t *testing.T) {
 	}
 }
 
+// TestDemoPurgeWaitsForARestore: a demo app that an operator took down is
+// not purged when its lifetime ends, and is once it is restored.
+func TestDemoPurgeWaitsForARestore(t *testing.T) {
+	s, d, _, _ := demoPublishFixture(t)
+	life, err := s.store.AppLife(d.AccountID, d.App)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(life.ExpiresAt, 0)
+	id := openAct(t, s.store, OperatorAction{Kind: actionApp, AccountID: d.AccountID, Account: d.AccountSqid, App: d.App, Reason: "r", By: modOwner}, now)
+	s.expiryPass(t.Context(), now)
+	r, err := s.demoRetirement(t.Context(), d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.completeDemoRetirement(t.Context(), d.Fleet+"/"+d.AssignedBox, r.Wire); err != nil {
+		t.Fatal(err)
+	}
+	purged := func(at time.Time) bool {
+		t.Helper()
+		s.expiryPass(t.Context(), at)
+		got, err := s.store.demoByID(t.Context(), d.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.PurgedAt != 0
+	}
+	if purged(now.Add(time.Hour)) {
+		t.Fatal("purged while taken down")
+	}
+	if err := s.store.UndoAction(t.Context(), id, modOwner, "r", now); err != nil {
+		t.Fatal(err)
+	}
+	if !purged(now.Add(2 * time.Hour)) {
+		t.Error("not purged after the restore")
+	}
+}
+
 func TestDemoExpiryTrashRowHasNoGrace(t *testing.T) {
 	st, _ := demoTestStore(t)
 	in := demoTestAdmission(t, demoTestConfig(t))

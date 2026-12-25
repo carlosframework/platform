@@ -65,9 +65,13 @@ func (p claimEffectProvisioner) mutation(ctx context.Context, resource, action s
 func (p claimEffectProvisioner) EnsureBucket(ctx context.Context, name string) (string, error) {
 	return p.effects.run(ctx, "bucket:"+name, "ensure-bucket", name, func(ctx context.Context) (string, error) { return p.base.EnsureBucket(ctx, name) })
 }
-func (p claimEffectProvisioner) EnsureUser(ctx context.Context, name, path, arn string, deny *objstore.DenyTag, denyWrites bool) (string, error) {
-	return p.effects.run(ctx, "iam-user:"+name, "ensure-user", []any{name, path, arn, deny}, func(ctx context.Context) (string, error) {
-		return p.base.EnsureUser(ctx, name, path, arn, deny, denyWrites)
+func (p claimEffectProvisioner) EnsureUser(ctx context.Context, name, path, arn string, deny *objstore.DenyTag, mode objstore.DenyMode) (string, error) {
+	in := []any{name, path, arn, deny}
+	if mode == objstore.DenyAll {
+		in = append(in, "suspended")
+	}
+	return p.effects.run(ctx, "iam-user:"+name, "ensure-user", in, func(ctx context.Context) (string, error) {
+		return p.base.EnsureUser(ctx, name, path, arn, deny, mode)
 	})
 }
 func (p claimEffectProvisioner) MintKey(ctx context.Context, user string) (string, string, error) {

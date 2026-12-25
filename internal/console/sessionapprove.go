@@ -445,6 +445,9 @@ func (s *Server) handleSessionApprove(w http.ResponseWriter, r *http.Request) {
 			s.renderDescribed(w, r, addr, raw, a, stage, deny, now)
 			return
 		}
+		if s.refuseSuspended(w, r, &Account{ID: a.AccountID}, a.App) {
+			return
+		}
 		b := stepUpBinding{ApprovalHash: a.IDHash, Stage: stage}
 		if !s.requireBoundGesture(w, r, addr, raw, b) {
 			return

@@ -249,7 +249,7 @@ func (s *Server) handleAPIMediaSubmit(w http.ResponseWriter, r *http.Request) {
 		mediaRefuse(w, http.StatusConflict, "no_engine_in_region", mediaText("media.no_engine_in_region", s.mediaCfg().MediaRegion, rec.Provisioned.Region))
 		return
 	}
-	if rec.WritesDenied != nil {
+	if rec.DenyMode() != objstore.DenyNone {
 		mediaRefuse(w, http.StatusPaymentRequired, media.CodeStoreWritesDenied, mediaText("media.store_writes_denied"))
 		return
 	}
@@ -373,7 +373,7 @@ func (s *Server) mediaRepeat(ctx context.Context, sqid, app, key, preset, class 
 		return mediajobs.Job{}, false, nil, err
 	}
 	inc := recordIncarnation(rec)
-	if inc == "" || rec.Provisioned.Region != s.mediaCfg().MediaRegion || rec.WritesDenied != nil {
+	if inc == "" || rec.Provisioned.Region != s.mediaCfg().MediaRegion || rec.DenyMode() != objstore.DenyNone {
 		return mediajobs.Job{}, false, nil, nil
 	}
 	if ok, err := s.mediaJobs().Submitted(ctx, sqid, app, inc, key, preset, class); err != nil || !ok {

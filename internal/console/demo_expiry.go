@@ -349,6 +349,9 @@ func (s *Server) retireDemoLocked(ctx context.Context, h signinHold, d DemoRow, 
 	} else if msg != "" {
 		return errors.New(msg)
 	}
+	if !r.Purging && s.keepsStoppedApp(ctx, d.AccountID, d.AccountSqid, d.App, "demo expiry") {
+		return nil
+	}
 	if err = release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, d.AccountSqid, d.App, at, now); err != nil {
 		return err
 	}

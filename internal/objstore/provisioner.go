@@ -21,9 +21,9 @@ type Provisioner interface {
 	// It is threaded from the RECORD rather than asked of a Scanner, so a
 	// repair walk on a deployment with no engine built can still write the
 	// policy the record asks for instead of silently dropping enforcement.
-	// denyWrites adds an unconditional Deny on s3:PutObject (plans 4b: a
-	// store past its plan's storage grace), threaded from the record.
-	EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag, denyWrites bool) (arn string, err error)
+	// mode adds what the store refuses besides (Record.DenyMode), threaded
+	// from the record too.
+	EnsureUser(ctx context.Context, name, path, bucketARN string, deny *DenyTag, mode DenyMode) (arn string, err error)
 	MintKey(ctx context.Context, user string) (id, secret string, err error)
 	DeleteKey(ctx context.Context, user, id string) error
 	// ReapKeys deletes every access key of user NOT named in keep. The grant

@@ -1,0 +1,29 @@
+{{define "font"}}font-family:system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;{{end -}}
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Heading}}</title></head>
+<body style="margin:0;background:#f4f4f6;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f6;"><tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #e4e4e8;border-radius:6px;">
+<tr><td style="padding:32px 32px 0;">
+<h1 style="{{template "font"}}margin:0;font-size:24px;line-height:31px;font-weight:600;color:#18181b;overflow-wrap:anywhere;">{{.Heading}}</h1>
+{{- range .Paras}}
+<p style="{{template "font"}}margin:12px 0 0;font-size:16px;line-height:24px;color:#52525c;">{{.}}</p>
+{{- end}}
+</td></tr>
+{{- if .Facts}}
+<tr><td style="padding:20px 32px 0;">
+{{- range .Facts}}
+<p style="{{template "font"}}margin:12px 0 0;font-size:13px;line-height:20px;color:#52525c;">{{.Label}}</p>
+<p style="{{template "font"}}margin:2px 0 0;font-size:16px;line-height:24px;color:#18181b;white-space:pre-wrap;overflow-wrap:anywhere;">{{.Text}}</p>
+{{- end}}
+</td></tr>
+{{- end}}
+{{- range .Commands}}
+<tr><td style="padding:20px 32px 0;">
+<p style="{{template "font"}}margin:0;font-size:16px;line-height:24px;color:#52525c;">{{.Label}}</p>
+<pre style="margin:8px 0 0;padding:12px;background:#f4f4f6;border-radius:6px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;line-height:21px;color:#18181b;white-space:pre-wrap;overflow-wrap:anywhere;">{{.Text}}</pre>
+</td></tr>
+{{- end}}
+<tr><td style="padding:28px 32px 32px;"><p style="{{template "font"}}margin:0;font-size:13px;line-height:20px;color:#6b6b75;">{{.Host}}</p></td></tr>
+</table></td></tr></table>
+</body></html>

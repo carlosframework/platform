@@ -22,10 +22,10 @@ func TestTerminationProofCredentials(t *testing.T) {
 		var p policyDocument
 		// The store user's policy, and the writer's (writecred.go), which
 		// must not reach the proof either.
-		doc := storePolicyJSON("arn:aws:s3:::tenant-store", nil, deny)
+		doc := storePolicyJSON("arn:aws:s3:::tenant-store", nil, map[bool]DenyMode{true: DenyWrites}[deny])
 		if deny {
 			rb := time.Now()
-			doc = writerPolicyJSON("arn:aws:s3:::tenant-store", true, &WriteCredentials{RevokedBefore: &rb})
+			doc = writerPolicyJSON("arn:aws:s3:::tenant-store", DenyWrites, &WriteCredentials{RevokedBefore: &rb})
 		}
 		if err := json.Unmarshal([]byte(doc), &p); err != nil {
 			t.Fatal(err)

@@ -18,7 +18,7 @@ import (
 // object, which changes the bytes by definition. Every store's policy is
 // rewritten once on its next grant re-walk, deliberately.
 func TestStorePolicyJSONShapeWithoutDeny(t *testing.T) {
-	doc := storePolicyJSON("arn:aws:s3:::b", nil, false)
+	doc := storePolicyJSON("arn:aws:s3:::b", nil, DenyNone)
 
 	var parsed policyDocument
 	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
@@ -47,7 +47,7 @@ func TestStorePolicyJSONShapeWithoutDeny(t *testing.T) {
 // tag.
 func TestStorePolicyJSONWithDeny(t *testing.T) {
 	doc := storePolicyJSON("arn:aws:s3:::b",
-		&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, false)
+		&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, DenyNone)
 
 	var parsed policyDocument
 	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
@@ -121,7 +121,7 @@ func TestMemProvisionerRewritesPolicyForExistingUser(t *testing.T) {
 	ctx := context.Background()
 	p := NewMemProvisioner("eu-west-1")
 
-	if _, err := p.EnsureUser(ctx, "u", UserPath, "arn:aws:s3:::b", nil, false); err != nil {
+	if _, err := p.EnsureUser(ctx, "u", UserPath, "arn:aws:s3:::b", nil, DenyNone); err != nil {
 		t.Fatal(err)
 	}
 	// The ENFORCEMENT deny, specifically: the anti-forgery Denys are in every
@@ -130,7 +130,7 @@ func TestMemProvisionerRewritesPolicyForExistingUser(t *testing.T) {
 		t.Fatal("no enforcement deny was asked for")
 	}
 	if _, err := p.EnsureUser(ctx, "u", UserPath, "arn:aws:s3:::b",
-		&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, false); err != nil {
+		&DenyTag{Key: TagVerdict, Value: string(VerdictInfected)}, DenyNone); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(p.PolicyFor("u"), "s3:ExistingObjectTag") {

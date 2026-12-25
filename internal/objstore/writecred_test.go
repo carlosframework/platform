@@ -133,14 +133,14 @@ func TestWriterPolicyShape(t *testing.T) {
 		`{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"` + o + `","Condition":{"ForAnyValue:StringEquals":{"s3:RequestObjectTagKeys":["carlos-scan","carlos-scan-version","carlos-scan-at"]}}},` +
 		`{"Effect":"Deny","Action":["s3:DeleteObjectVersion","s3:PutObjectRetention","s3:PutObjectLegalHold","s3:BypassGovernanceRetention"],"Resource":"` + o + `"}`
 	wc := &WriteCredentials{At: time.Now(), By: "m@example.com"}
-	if got, want := writerPolicyJSON(arn, false, wc), base+`]}`; got != want {
+	if got, want := writerPolicyJSON(arn, DenyNone, wc), base+`]}`; got != want {
 		t.Fatalf("writer policy =\n%s\nwant\n%s", got, want)
 	}
 	rb := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
 	wc.RevokedBefore = &rb
 	want := base + `,{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"` + o + `"}` +
 		`,{"Effect":"Deny","Action":["*"],"Resource":"*","Condition":{"DateLessThan":{"aws:TokenIssueTime":"2026-11-25T11:00:00Z"}}}]}`
-	if got := writerPolicyJSON(arn, true, wc); got != want {
+	if got := writerPolicyJSON(arn, DenyWrites, wc); got != want {
 		t.Fatalf("denied and revoked writer policy =\n%s\nwant\n%s", got, want)
 	}
 	// It names the store's one bucket and nothing else in S3, and grants
@@ -157,7 +157,7 @@ func TestWriterPolicyShape(t *testing.T) {
 // fails exactly when a revocation or the storage-grace Deny matters.
 func TestWriterPolicyFitsIAMLimit(t *testing.T) {
 	rb := time.Now()
-	doc := writerPolicyJSON("arn:aws:s3:::"+strings.Repeat("b", 63), true, &WriteCredentials{RevokedBefore: &rb})
+	doc := writerPolicyJSON("arn:aws:s3:::"+strings.Repeat("b", 63), DenyWrites, &WriteCredentials{RevokedBefore: &rb})
 	if len(doc) > 2048 {
 		t.Fatalf("largest writer policy is %d characters, over IAM's 2,048", len(doc))
 	}
@@ -205,7 +205,7 @@ func TestMintWriteCredential(t *testing.T) {
 	// The writer exists with its policy and no key; the app's own user and
 	// policy are untouched, and the app's user still cannot call STS.
 	w, ok := p.Users[WriterName(storeUser)]
-	if !ok || w.Policy != writerPolicyJSON("arn:aws:s3:::"+rec.Provisioned.Bucket, false, mustState(t, s)) || len(w.Keys) != 0 {
+	if !ok || w.Policy != writerPolicyJSON("arn:aws:s3:::"+rec.Provisioned.Bucket, DenyNone, mustState(t, s)) || len(w.Keys) != 0 {
 		t.Fatalf("writer = %+v", w)
 	}
 	if got := p.PolicyFor(storeUser); got != storePolicy || strings.Contains(got, "sts:") {
@@ -346,7 +346,7 @@ func TestRevokeWriteCredentials(t *testing.T) {
 	}
 	rec, _, _ := GetIn(ctx, s, "bab", "titogo", "")
 	writer := WriterName(UserNameIn("bab", "titogo", ""))
-	if got, want := p.Users[writer].Policy, writerPolicyJSON("arn:aws:s3:::"+rec.Provisioned.Bucket, false, mustState(t, s)); got != want ||
+	if got, want := p.Users[writer].Policy, writerPolicyJSON("arn:aws:s3:::"+rec.Provisioned.Bucket, DenyNone, mustState(t, s)); got != want ||
 		!strings.Contains(got, `"aws:TokenIssueTime":"`+rb.Format(time.RFC3339)+`"`) {
 		t.Fatalf("writer policy after revoke:\n%s", got)
 	}
@@ -420,7 +420,7 @@ func TestGrantConvergesWriterPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer := WriterName(UserNameIn("bab", "titogo", ""))
-	if got, want := p.Users[writer].Policy, writerPolicyJSON("arn:aws:s3:::"+rec.Provisioned.Bucket, true, mustState(t, s)); got != want {
+	if got, want := p.Users[writer].Policy, writerPolicyJSON("arn:aws:s3:::"+rec.Provisioned.Bucket, DenyWrites, mustState(t, s)); got != want {
 		t.Fatalf("writer policy after a grant with writes denied:\n%s\nwant\n%s", got, want)
 	}
 	// A store with no writer gets none from a grant.

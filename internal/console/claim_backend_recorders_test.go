@@ -36,7 +36,7 @@ func (w *StoreProvisionerBoundary) EnsureBucket(ctx context.Context, name string
 	}
 	return w.raw.EnsureBucket(ctx, name)
 }
-func (w *StoreProvisionerBoundary) EnsureUser(ctx context.Context, name string, path string, bucketARN string, deny *objstore.DenyTag, denyWrites bool) (string, error) {
+func (w *StoreProvisionerBoundary) EnsureUser(ctx context.Context, name string, path string, bucketARN string, deny *objstore.DenyTag, mode objstore.DenyMode) (string, error) {
 	body, err := json.Marshal(map[string]any{"name": name, "path": path, "bucketARN": bucketARN, "deny": deny})
 	if err != nil {
 		return "", err
@@ -45,7 +45,7 @@ func (w *StoreProvisionerBoundary) EnsureUser(ctx context.Context, name string, 
 	if err != nil {
 		return "", err
 	}
-	return w.raw.EnsureUser(ctx, name, path, bucketARN, deny, denyWrites)
+	return w.raw.EnsureUser(ctx, name, path, bucketARN, deny, mode)
 }
 func (w *StoreProvisionerBoundary) MintKey(ctx context.Context, user string) (string, string, error) {
 	body, err := json.Marshal(map[string]any{"user": user})

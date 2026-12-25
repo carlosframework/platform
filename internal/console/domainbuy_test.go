@@ -145,6 +145,46 @@ func TestPurchaseHappyPathAttachesApexAndWWW(t *testing.T) {
 		t.Fatalf("registration: %v %v", renew, err)
 	}
 }
+
+// TestPurchaseWhileSuspended: a purchase paid for before the suspension
+// still attaches, and its new names are covered by the next pass, not in
+// ten minutes. A new one for a taken-down app is refused.
+func TestPurchaseWhileSuspended(t *testing.T) {
+	f := newPurchaseFixture(t)
+	ctx := context.Background()
+	p := f.start(t)
+	f.authorise(t, p)
+	id := holdAccount(t, f.consoleFixture, f.acct)
+	now := time.Now()
+	a, err := f.st.OperatorActionByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.SetActionParts(ctx, *a, map[string]string{}, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := f.st.ActionAccounts(ctx, now); len(ids) != 0 {
+		t.Fatalf("due before the purchase: %v", ids)
+	}
+	f.until(t, p.ID, PurchaseDone)
+	if ids, err := f.st.ActionAccounts(ctx, now); err != nil || len(ids) != 1 {
+		t.Errorf("due after the purchase = %v, %v; want the account", ids, err)
+	}
+	undo(t, f.consoleFixture, id)
+	holdApp(t, f.consoleFixture, f.acct, "kass")
+	f.reg.Available["other.com"] = f.reg.Available["shop.com"]
+	body := strings.ReplaceAll(buyBody(), "shop.com", "other.com")
+	if st, out := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", buyToken(t, f), body); !isSuspendedAnswer("/api/", st, out) {
+		t.Errorf("the API = %d %s, want the suspended refusal", st, out)
+	}
+	c := newBrowser(t)
+	f.setUser("owner" + f.acct.Sqid + "@example.com")
+	signUp(t, f.consoleFixture, c, "buy-suspended")
+	form := withValues(contactForm(purchaseContact()), "csrf", sessionToken(t, f.consoleFixture, c), "name", "other.com", "app", "kass", "contact", "new", "currency", "usd", "price", "1500")
+	if st, _, out := f.browserBuyDoor(t, c, "buy", form); !isSuspendedAnswer("/a/", st, out) {
+		t.Errorf("the form = %d %.300s, want the suspended refusal", st, out)
+	}
+}
 func TestPurchaseCheckoutExpiredLeavesNothing(t *testing.T) {
 	f := newPurchaseFixture(t)
 	p := f.start(t)

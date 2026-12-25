@@ -55,6 +55,9 @@ func (s *Server) chooseDemoClaimAccountForBrowser(ctx context.Context, f claimFl
 	if err != nil || fresh.Person == "" || fresh.Person != f.Person {
 		return nil, nil, ErrDemoToken
 	}
+	if err := s.personOff(ctx, fresh.Person); err != nil {
+		return nil, nil, err
+	}
 	accounts, err := s.store.AccountsFor(fresh.Person)
 	if err != nil {
 		return nil, nil, err
@@ -101,6 +104,9 @@ func (s *Server) reserveDemoClaimWithKept(ctx context.Context, f claimFlow, acct
 		return claimOp{}, errDemoClaimAccount
 	}
 	defer s.lockAccount(acct.Sqid)()
+	if err := s.personOff(ctx, f.Person); err != nil {
+		return claimOp{}, err
+	}
 	// Selection is not authority: resolve membership again after taking the lock.
 	accounts, err := s.store.AccountsFor(f.Person)
 	if err != nil {
@@ -117,6 +123,11 @@ func (s *Server) reserveDemoClaimWithKept(ctx context.Context, f claimFlow, acct
 		return claimOp{}, errDemoClaimAccount
 	}
 	acct = current
+	if kind, err := s.suspension(ctx, acct.ID, ""); err != nil {
+		return claimOp{}, err
+	} else if kind != "" {
+		return claimOp{}, errSuspended
+	}
 	if op, err := s.store.demoClaimOpForFlow(ctx, f.Hash); err == nil {
 		if op.Person != f.Person || op.Target.AccountID != acct.ID || op.DemoID != f.DemoID {
 			return claimOp{}, errDemoClaimAccount
@@ -305,6 +316,10 @@ func (s *Server) demoClaimAccountError(w http.ResponseWriter, r *http.Request, e
 		demoError(w, ErrDemoToken)
 	case errors.Is(err, errDemoClaimAccount):
 		http.NotFound(w, r)
+	case errors.Is(err, errPersonSuspended):
+		jsonErrorCode(w, http.StatusForbidden, "suspended", operatorCopy["signin.off"])
+	case errors.Is(err, errSuspended):
+		jsonErrorCode(w, http.StatusForbidden, "suspended", operatorCopy["off.account"])
 	case isPlanCap(err):
 		demoClaimReply(w, 409, map[string]string{"error": err.Error(), "code": "cap"})
 	case errors.Is(err, errSignupsClosed):

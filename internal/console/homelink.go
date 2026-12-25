@@ -570,6 +570,9 @@ func (s *Server) handleAPIHomeLinkPublish(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	if s.refuseSuspended(w, r, acct, app) {
+		return
+	}
 	if ref := s.refuseIfSigninProtected(r.Context(), sh, acct, app); ref != nil {
 		writeDoorRefusalJSON(w, r, ref)
 		return

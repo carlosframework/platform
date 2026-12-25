@@ -459,6 +459,9 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 	}
 	fail := s.trashFailure(w, r, acct)
 	app := strings.TrimSpace(r.FormValue("app"))
+	if s.refuseSuspended(w, r, acct, app) {
+		return
+	}
 	has, err := s.store.HasTrashedAppIn(acct.ID, app)
 	if err != nil {
 		log.Printf("console: restore %s/%s: %v", acct.Sqid, app, err)
@@ -569,6 +572,9 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	}
 	fail := s.trashFailure(w, r, acct)
 	app := strings.TrimSpace(r.FormValue("app"))
+	if s.refuseSuspended(w, r, acct, app) {
+		return
+	}
 	// An empty app name would make the confirmation below compare "" against
 	// "" and pass — a ceremony that confirms nothing. Refused here rather than
 	// left to PurgeApp, which would only fail later and after a passkey.

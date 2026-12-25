@@ -769,6 +769,8 @@ func (s *Store) migrateFeatures() error {
 		s.migrateInference,
 		// The operator pages' column and indexes (opstore.go), for the same reason.
 		s.migrateOperatorPages,
+		// Suspensions and takedowns (opactions_store.go), for the same reason.
+		s.migrateOperatorActions,
 		// Managed fleet reservations are separate from app and billing state.
 		s.migrateManaged,
 		// Fleet box maintenance (fleetmaintenance.go, #1900).
@@ -3369,7 +3371,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 func (s *Store) SessionAddress(ctx context.Context, rawToken string, now time.Time) (string, bool) {
 	var addr string
 	var exp int64
-	err := s.db.QueryRowContext(ctx, `SELECT address, expires_at FROM sessions WHERE token_hash = ?`,
+	err := s.db.QueryRowContext(ctx, `SELECT address, expires_at FROM sessions WHERE token_hash = ? AND `+personOpenSQL,
 		hashToken(rawToken)).Scan(&addr, &exp)
 	if err != nil || now.Unix() > exp {
 		return "", false
@@ -3381,7 +3383,7 @@ func (s *Store) SessionAddress(ctx context.Context, rawToken string, now time.Ti
 // proved it; ok is false for unknown or expired tokens.
 func (s *Store) SessionInfo(rawToken string, now time.Time) (address, method string, ok bool) {
 	var exp int64
-	err := s.db.QueryRow(`SELECT address, method, expires_at FROM sessions WHERE token_hash = ?`,
+	err := s.db.QueryRow(`SELECT address, method, expires_at FROM sessions WHERE token_hash = ? AND `+personOpenSQL,
 		hashToken(rawToken)).Scan(&address, &method, &exp)
 	if err != nil || now.Unix() > exp {
 		return "", "", false
@@ -3393,7 +3395,7 @@ func (s *Store) SessionInfo(rawToken string, now time.Time) (address, method str
 // Sessions predating method tracking return zero with ok true.
 func (s *Store) SessionMethodID(rawToken string, now time.Time) (int64, bool) {
 	var id, exp int64
-	err := s.db.QueryRow(`SELECT method_id, expires_at FROM sessions WHERE token_hash = ?`,
+	err := s.db.QueryRow(`SELECT method_id, expires_at FROM sessions WHERE token_hash = ? AND `+personOpenSQL,
 		hashToken(rawToken)).Scan(&id, &exp)
 	if err != nil || now.Unix() > exp {
 		return 0, false

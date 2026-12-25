@@ -262,6 +262,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"media_jobs":            {Sqid: "account", App: "app", Refuse: "media conversion requires claims mode off"}, // internal/mediajobs; the door refuses first (spec §11 A1)
 	"mail_event_hooks":      {Sqid: "account", App: "app"},
 	"mail_event_deliveries": {Sqid: "account", App: "app"},
+	"operator_holds":        {Sqid: "account", App: "app"}, // how a pause was before an operator's hold (opactions_store.go)
 	// Pending lifetimes (lifetimes_store.go): intents on a claims-off host's
 	// incarnation slot, keyed by the account sqid and app name.
 	// app_lifetime is the apps row's lifetime id at allocation time: a label
@@ -297,6 +298,8 @@ var claimSQLTables = map[string]claimSQLTable{
 	"plan_cap_state":      {NonApp: "an account's plan cap warnings and grace clocks, keyed by account; names no app"},
 	"billing_price_books": {NonApp: "price book versions and digests the console has started with; names no app"},
 	"billing_accounts":    {NonApp: "an account's billing customer, subscription state and paid pack quantities; names no app"},
+	"operator_actions":    {NonApp: "what an operator stopped, one row per action; its target may name an app but grants no authority over one"},
+	"operator_mail":       {NonApp: "the emails an operator action owes, keyed by action; names no app"},
 	"billing_problems":    {NonApp: "billing problems for an operator, keyed by account and subscription; names no app"},
 	"alert_seen":          {NonApp: "operator alert memory, keyed by box, rule and address"},
 	"claim_loss_pages":    {NonApp: "claim recovery page attempts per loss record and condition, and scan progress; no app state or lifecycle authority"},

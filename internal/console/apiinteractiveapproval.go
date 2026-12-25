@@ -668,7 +668,7 @@ func personCredentialLiveQ(ctx context.Context, q rowQuerier, rawToken, address 
 	hash := hashToken(rawToken)
 	var stored, addr, kind string
 	var expires, revoked int64
-	err := q.QueryRowContext(ctx, `SELECT token_hash, address, kind, expires_at, revoked_at FROM cli_tokens WHERE token_hash = ?`,
+	err := q.QueryRowContext(ctx, `SELECT token_hash, address, kind, expires_at, revoked_at FROM cli_tokens WHERE token_hash = ? AND `+personOpenSQL,
 		hash).Scan(&stored, &addr, &kind, &expires, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

@@ -20,10 +20,20 @@ const opDoor = "/api/cli/operator/"
 // operatorDoors is every operator door.
 var operatorDoors = []string{
 	"GET /api/cli/operator/accounts/{account}",
+	"GET /api/cli/operator/actions",
+	"GET /api/cli/operator/actions/{id}",
 	"GET /api/cli/operator/activity",
 	"GET /api/cli/operator/people",
 	"GET /api/cli/operator/people/{address}",
+	"POST /api/cli/operator/accounts/{account}/apps/{app}/takedown",
+	"POST /api/cli/operator/accounts/{account}/suspend",
+	"POST /api/cli/operator/actions/{id}/restore",
+	"POST /api/cli/operator/people/{address}/suspend",
 }
+
+// personDoor is the operator door no credential reaches: telling an owner
+// is a person's decision.
+const personDoor = "POST /api/cli/operator/actions/{id}/notice"
 
 // TestModeratorDoors: the operator doors admit the moderator role and no
 // other, Admin included, and moderator reaches no other door.
@@ -31,6 +41,12 @@ func TestModeratorDoors(t *testing.T) {
 	s := usageFixture(t, true).srv
 	var under, reach []string
 	for pattern, set := range s.cliRoles {
+		if pattern == personDoor {
+			if got := set.Roles(); len(got) != 0 {
+				t.Errorf("%s takes %v, want no role", pattern, got)
+			}
+			continue
+		}
 		if strings.Contains(pattern, operatorDoorPrefix) {
 			under = append(under, pattern)
 			if got := set.Roles(); !slices.Equal(got, []svcrole.Role{svcrole.Moderator}) {

@@ -89,7 +89,7 @@ func sdkS3Actions(t *testing.T) []string {
 // credential can do are the three writes on objects under its prefix,
 // with no tags. NotAction is what makes the future names fail closed.
 func TestAWSWriteScopeAgainstEverySDKAction(t *testing.T) {
-	layers := sessionLayers(t, false, &WriteCredentials{})
+	layers := sessionLayers(t, DenyNone, &WriteCredentials{})
 	direct := parseIAM(t, `{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}`)
 	issued := map[string][]string{"aws:TokenIssueTime": {"2026-11-25T10:00:00Z"}}
 	tagged := map[string][]string{"aws:TokenIssueTime": {"2026-11-25T10:00:00Z"}, "s3:RequestObjectTagKeys": {"colour"}}
@@ -181,7 +181,7 @@ func TestEvaluatorNotActionSemantics(t *testing.T) {
 // why AWS never gets it (minioObjectDenies); the MinIO contract runs it on
 // a real MinIO, which has no such actions.
 func TestMinioWriteScopeEvaluation(t *testing.T) {
-	layers := layersWith(t, false, &WriteCredentials{}, minioWriteSessionPolicy(evalScope))
+	layers := layersWith(t, DenyNone, &WriteCredentials{}, minioWriteSessionPolicy(evalScope))
 	issued := map[string][]string{"aws:TokenIssueTime": {"2026-11-25T10:00:00Z"}}
 	for _, a := range writeActions {
 		if !evalIAM(t, iamRequest{a, obj(evalBucket, "recordings/a.mp4"), issued}, layers, nil) {

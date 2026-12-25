@@ -72,6 +72,10 @@ type routeDecl struct {
 	// "/fleet/architecture").
 	Pattern string
 	Kind    routeKind
+	// Off is what the door does for an account an operator suspended
+	// (suspendgate.go). Left unset, a read stays open and a change that
+	// names an account in its path is refused.
+	Off offClass
 	// Gate is nil for a route every console registers.
 	Gate *routeGate
 	// Allow is the role set of a cli kind. The zero Set admits no
@@ -99,11 +103,11 @@ var routeDecls = []routeDecl{
 	// (server.go): pages, forms, webhooks and the box doors.
 	{Pattern: "GET /{$}", Handler: (*Server).handleHome},
 	{Pattern: "GET /static/{hash}/{file...}", Handler: (*Server).handleStatic},
-	{Pattern: "POST /auth/continue", Handler: (*Server).handleContinue},
+	{Pattern: "POST /auth/continue", Off: offAllow, Handler: (*Server).handleContinue},
 	{Pattern: "GET /auth/email/link", Handler: (*Server).handleEmailLinkPage},
-	{Pattern: "POST /auth/email/link", Handler: (*Server).handleEmailLink},
-	{Pattern: "POST /auth/email/code", Handler: (*Server).handleEmailCode},
-	{Pattern: "POST /auth/email/stepup/code", Handler: (*Server).handleStepUpEmailCode},
+	{Pattern: "POST /auth/email/link", Off: offAllow, Handler: (*Server).handleEmailLink},
+	{Pattern: "POST /auth/email/code", Off: offAllow, Handler: (*Server).handleEmailCode},
+	{Pattern: "POST /auth/email/stepup/code", Off: offAllow, Handler: (*Server).handleStepUpEmailCode},
 	{Pattern: "GET /auth/signin", Handler: (*Server).handleSignin},
 	{Pattern: "GET /auth/callback", Handler: (*Server).handleCallback},
 	// Passkey step-up (stepup.go): where a re-authentication lands, on its own
@@ -115,7 +119,7 @@ var routeDecls = []routeDecl{
 	// /a/{sqid}/..., and neither names an app in its path.
 	{Pattern: "GET /signin/begin", Handler: (*Server).handleSigninBegin},
 	{Pattern: "GET /signin/authorize", Handler: (*Server).handleSigninAuthorize},
-	{Pattern: "POST /auth/signout", Handler: (*Server).handleSignout},
+	{Pattern: "POST /auth/signout", Off: offAllow, Handler: (*Server).handleSignout},
 	{Pattern: "GET /fleet", Handler: (*Server).handleDashboard},
 	{Pattern: "GET /fleet/accounts", Handler: (*Server).handleOpAccounts},
 	{Pattern: "GET /fleet/activity", Handler: (*Server).handleActivity},
@@ -125,7 +129,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /fleet/people", Handler: (*Server).handlePeople},
 	{Pattern: "GET /fleet/people/{address}", Handler: (*Server).handlePerson},
 	{Pattern: "GET /fleet/store", Handler: (*Server).handleStoreApprovalsPage},
-	{Pattern: "POST /fleet/store/{account}/{decision}", Handler: (*Server).handleStoreDecisionPage},
+	{Pattern: "POST /fleet/store/{account}/{decision}", Off: offAllow, Handler: (*Server).handleStoreDecisionPage},
 	{Pattern: "POST /a/{sqid}/store/apply", Handler: (*Server).handleStoreApplyPage},
 	{Pattern: "POST /a/{sqid}/dpa/accept", Handler: (*Server).handleDPAAccept},
 	{Pattern: "GET /a/{sqid}/settings/dpa", Handler: (*Server).handleDPARecord},
@@ -137,24 +141,24 @@ var routeDecls = []routeDecl{
 	// route's 404, never a 405 that says the door is there.
 	{Pattern: "GET /fleet/alerts", Handler: (*Server).handleFleetAlerts},
 	{Pattern: "GET /fleet/alerts/history", Handler: (*Server).handleFleetAlertHistory},
-	{Pattern: "/fleet/alerts/connectors", Handler: (*Server).handleAlertConnectorAdd},
-	{Pattern: "/fleet/alerts/connectors/{id}/test", Handler: (*Server).handleAlertConnectorTest},
-	{Pattern: "/fleet/alerts/connectors/{id}/confirm-link", Handler: (*Server).handleAlertConnectorConfirmLink},
-	{Pattern: "/fleet/alerts/connectors/{id}/delete", Handler: (*Server).handleAlertConnectorDelete},
-	{Pattern: "/fleet/alerts/rules/{rule}", Handler: (*Server).handleAlertRuleSave},
+	{Pattern: "/fleet/alerts/connectors", Off: offAllow, Handler: (*Server).handleAlertConnectorAdd},
+	{Pattern: "/fleet/alerts/connectors/{id}/test", Off: offAllow, Handler: (*Server).handleAlertConnectorTest},
+	{Pattern: "/fleet/alerts/connectors/{id}/confirm-link", Off: offAllow, Handler: (*Server).handleAlertConnectorConfirmLink},
+	{Pattern: "/fleet/alerts/connectors/{id}/delete", Off: offAllow, Handler: (*Server).handleAlertConnectorDelete},
+	{Pattern: "/fleet/alerts/rules/{rule}", Off: offAllow, Handler: (*Server).handleAlertRuleSave},
 	// The copy rule's per-app settings (app alerts addendum §5), off on a
 	// host-claim console, where the claim gate refuses their writes.
-	{Pattern: "/fleet/alerts/rules/copy_unhealthy/apps", Gate: gateNoHostClaim, Handler: (*Server).handleAlertCopyAppSave},
-	{Pattern: "/fleet/alerts/rules/copy_unhealthy/apps/delete", Gate: gateNoHostClaim, Handler: (*Server).handleAlertCopyAppDelete},
+	{Pattern: "/fleet/alerts/rules/copy_unhealthy/apps", Off: offAllow, Gate: gateNoHostClaim, Handler: (*Server).handleAlertCopyAppSave},
+	{Pattern: "/fleet/alerts/rules/copy_unhealthy/apps/delete", Off: offAllow, Gate: gateNoHostClaim, Handler: (*Server).handleAlertCopyAppDelete},
 	// The links alert messages carry, public: the token is the credential.
 	// Each GET shows a page and acts on nothing; only the POST acts, so a
 	// scanner that opens every link in a mail changes nothing.
 	{Pattern: "GET /alerts/confirm/{token}", Handler: (*Server).handleAlertConfirmPage},
-	{Pattern: "POST /alerts/confirm/{token}", Handler: (*Server).handleAlertConfirm},
+	{Pattern: "POST /alerts/confirm/{token}", Off: offAllow, Handler: (*Server).handleAlertConfirm},
 	{Pattern: "GET /alerts/unsubscribe/{token}", Handler: (*Server).handleAlertUnsubscribePage},
-	{Pattern: "POST /alerts/unsubscribe/{token}", Handler: (*Server).handleAlertUnsubscribe},
+	{Pattern: "POST /alerts/unsubscribe/{token}", Off: offAllow, Handler: (*Server).handleAlertUnsubscribe},
 	{Pattern: "GET /alerts/snooze/{token}", Handler: (*Server).handleAlertSnoozePage},
-	{Pattern: "POST /alerts/snooze/{token}", Handler: (*Server).handleAlertSnooze},
+	{Pattern: "POST /alerts/snooze/{token}", Off: offAllow, Handler: (*Server).handleAlertSnooze},
 	{Pattern: "GET /alerts/signing-key", Handler: (*Server).handleAlertSigningKey},
 	{Pattern: "GET /fleet/economics", Handler: (*Server).handleEconomics},
 	// The operator's Protection page (protectionview.go) and its JSON door:
@@ -167,16 +171,16 @@ var routeDecls = []routeDecl{
 	// operatorOnly. The two writes are registered without a method, as the
 	// alert doors above are: a wrong method answers the unknown route's 404.
 	{Pattern: "GET /fleet/legal", Handler: (*Server).handleOpLegal},
-	{Pattern: "/fleet/legal/publish", Handler: (*Server).handleOpLegalPublish},
-	{Pattern: "/fleet/legal/letterhead", Handler: (*Server).handleOpLegalLetterhead},
+	{Pattern: "/fleet/legal/publish", Off: offAllow, Handler: (*Server).handleOpLegalPublish},
+	{Pattern: "/fleet/legal/letterhead", Off: offAllow, Handler: (*Server).handleOpLegalLetterhead},
 	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
 	// registered WITHOUT a method prefix, for the reason spelled out below
 	// the economics doors: a "GET /path" pattern answers a POST with 405 +
 	// Allow, which distinguishes this route from an unrouted one to anyone
 	// who merely guessed the URL — the exact probe the gate exists to
 	// prevent. Each handler checks r.Method itself, first thing.
-	{Pattern: "/fleet/architecture", Handler: (*Server).handleArchitecture},
-	{Pattern: "/fleet/architecture/refresh", Handler: (*Server).handleArchitectureRefresh},
+	{Pattern: "/fleet/architecture", Off: offAllow, Handler: (*Server).handleArchitecture},
+	{Pattern: "/fleet/architecture/refresh", Off: offAllow, Handler: (*Server).handleArchitectureRefresh},
 	// Per-account table (Task 14): same gate, its own search/filter/cursor
 	// controls (econlistquery.go) over the same LoadEconomics rows.
 	{Pattern: "GET /fleet/economics/accounts", Handler: (*Server).handleEconomicsAccounts},
@@ -189,25 +193,25 @@ var routeDecls = []routeDecl{
 	// probe operatorOnly's 404-to-everyone gate exists to prevent. Each
 	// handler below checks r.Method itself, before anything else, so a
 	// wrong-method request is byte-identical to an unknown route.
-	{Pattern: "/fleet/economics/scenarios", Handler: (*Server).handleEconomicsScenarioSave},
-	{Pattern: "/fleet/economics/bill", Handler: (*Server).handleEconomicsBillSave},
-	{Pattern: "/api/economics/bill", Handler: (*Server).handleAPIEconomicsBill},
-	{Pattern: "/api/economics/backhaul", Handler: (*Server).handleAPIEconomicsBackhaul},
+	{Pattern: "/fleet/economics/scenarios", Off: offAllow, Handler: (*Server).handleEconomicsScenarioSave},
+	{Pattern: "/fleet/economics/bill", Off: offAllow, Handler: (*Server).handleEconomicsBillSave},
+	{Pattern: "/api/economics/bill", Off: offAllow, Handler: (*Server).handleAPIEconomicsBill},
+	{Pattern: "/api/economics/backhaul", Off: offAllow, Handler: (*Server).handleAPIEconomicsBackhaul},
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
-	{Pattern: "/fleet/economics/tier", Handler: (*Server).handleEconomicsTierSave},
+	{Pattern: "/fleet/economics/tier", Off: offAllow, Handler: (*Server).handleEconomicsTierSave},
 	// The operator Billing pages (opbilling.go). Registered on every console
 	// and WITHOUT a method prefix, for the reason above: with billing off, a
 	// wrong method, or anyone but an operator, billingPageGate answers the
 	// missing-route 404 itself.
-	{Pattern: "/fleet/billing", Handler: (*Server).handleOpBilling},
-	{Pattern: "/fleet/billing/accounts", Handler: (*Server).handleOpBillingAccounts},
-	{Pattern: "/fleet/billing/payments", Handler: (*Server).handleOpBillingPayments},
+	{Pattern: "/fleet/billing", Off: offAllow, Handler: (*Server).handleOpBilling},
+	{Pattern: "/fleet/billing/accounts", Off: offAllow, Handler: (*Server).handleOpBillingAccounts},
+	{Pattern: "/fleet/billing/payments", Off: offAllow, Handler: (*Server).handleOpBillingPayments},
 	// The billing sync (opbilling_sync.go): the pages' script and Sync now
 	// POST the start (CSRF); the script polls the status. Same bare
 	// registration: billingSyncGate answers the missing-route 404.
-	{Pattern: "/fleet/billing/sync", Handler: (*Server).handleOpBillingSync},
-	{Pattern: "/fleet/billing/sync/status", Handler: (*Server).handleOpBillingSyncStatus},
+	{Pattern: "/fleet/billing/sync", Off: offAllow, Handler: (*Server).handleOpBillingSync},
+	{Pattern: "/fleet/billing/sync/status", Off: offAllow, Handler: (*Server).handleOpBillingSyncStatus},
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	{Pattern: "GET /a/{sqid}/{$}", Handler: (*Server).handleAccountHome},
@@ -222,7 +226,7 @@ var routeDecls = []routeDecl{
 	// /domains/{domain}/check, which the mux refuses beside
 	// /domains/contacts/{id}. Not registered on a host-claim console, as the
 	// buy doors beside it are not (domainCheckFor offers no button there).
-	{Pattern: "POST /a/{sqid}/domains/check/{domain}", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainCheck},
+	{Pattern: "POST /a/{sqid}/domains/check/{domain}", Off: offAllow, Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainCheck},
 	// Buying at the account (accountdomainbuy.go, Plan 2a Task 9): the
 	// three-step page, its search and its purchase, the purchase card
 	// Checkout returns to and its poll, and the saved contacts' forms.
@@ -231,7 +235,7 @@ var routeDecls = []routeDecl{
 	// these literals over {domain} above. Not registered on a host-claim
 	// console, where buying is off.
 	{Pattern: "GET /a/{sqid}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainBuy},
-	{Pattern: "POST /a/{sqid}/domains/buy/check", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainBuyCheck},
+	{Pattern: "POST /a/{sqid}/domains/buy/check", Off: offAllow, Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainBuyCheck},
 	{Pattern: "POST /a/{sqid}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainBuyPay},
 	{Pattern: "GET /a/{sqid}/domains/purchases/{id}", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainPurchase},
 	{Pattern: "GET /a/{sqid}/domains/purchases/{id}/status", Gate: gateNoHostClaim, Handler: (*Server).handleAccountDomainPurchaseStatus},
@@ -266,10 +270,10 @@ var routeDecls = []routeDecl{
 	// Plans 6b: an owner's pack change or plan upgrade, and stopping or
 	// resuming renewal (billingchange.go). 404 with billing off.
 	{Pattern: "POST /a/{sqid}/billing/change", Handler: (*Server).handleBillingChange},
-	{Pattern: "POST /a/{sqid}/billing/renewal", Handler: (*Server).handleBillingRenewal},
+	{Pattern: "POST /a/{sqid}/billing/renewal", Off: offAllow, Handler: (*Server).handleBillingRenewal},
 	// Plans 6b: an owner's way to the provider's locked portal for cards
 	// and invoices (billingportal.go). 404 with billing off.
-	{Pattern: "POST /a/{sqid}/billing/portal", Handler: (*Server).handleBillingPortal},
+	{Pattern: "POST /a/{sqid}/billing/portal", Off: offAllow, Handler: (*Server).handleBillingPortal},
 	// The card setup is for buying domains, so it goes where buying goes.
 	{Pattern: "POST /a/{sqid}/billing/card", Gate: gateNoHostClaim, Handler: (*Server).handleBillingCard},
 	// The billing page (billingpage.go): member-readable, its forms the
@@ -369,14 +373,14 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /a/{sqid}/apps/{app}/keep", Handler: (*Server).handleAppKeep},
 	// The app list's star (any member, the viewer's own) and Extend form
 	// (owners) (applist.go).
-	{Pattern: "POST /a/{sqid}/apps/{app}/star", Handler: (*Server).handleAppStar},
+	{Pattern: "POST /a/{sqid}/apps/{app}/star", Off: offAllow, Handler: (*Server).handleAppStar},
 	{Pattern: "POST /a/{sqid}/apps/{app}/extend", Handler: (*Server).handleAppExtend},
 	// The Getting started card's preferences (any member, the viewer's own)
 	// (gettingstarted_handlers.go).
-	{Pattern: "POST /a/{sqid}/getting-started/hide", Handler: (*Server).handleGettingStartedHide},
-	{Pattern: "POST /a/{sqid}/getting-started/show", Handler: (*Server).handleGettingStartedShow},
-	{Pattern: "POST /a/{sqid}/getting-started/skip", Handler: (*Server).handleGettingStartedSkip},
-	{Pattern: "POST /a/{sqid}/getting-started/done", Handler: (*Server).handleGettingStartedDone},
+	{Pattern: "POST /a/{sqid}/getting-started/hide", Off: offAllow, Handler: (*Server).handleGettingStartedHide},
+	{Pattern: "POST /a/{sqid}/getting-started/show", Off: offAllow, Handler: (*Server).handleGettingStartedShow},
+	{Pattern: "POST /a/{sqid}/getting-started/skip", Off: offAllow, Handler: (*Server).handleGettingStartedSkip},
+	{Pattern: "POST /a/{sqid}/getting-started/done", Off: offAllow, Handler: (*Server).handleGettingStartedDone},
 	{Pattern: "POST /a/{sqid}/apps/{app}/delete", Handler: (*Server).handleAppDelete},
 	{Pattern: "POST /a/{sqid}/apps/{app}/move", Handler: (*Server).handleAppMoveAccount},
 	// The control-plane flag's two directions, both browser-only and both
@@ -392,8 +396,8 @@ var routeDecls = []routeDecl{
 	// (CSRF checked) start nothing. Not registered on a host-claim console,
 	// where buying is off.
 	{Pattern: "GET /a/{sqid}/apps/{app}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
-	{Pattern: "POST /a/{sqid}/apps/{app}/domains/check", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
-	{Pattern: "POST /a/{sqid}/apps/{app}/domains/buy", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
+	{Pattern: "POST /a/{sqid}/apps/{app}/domains/check", Off: offAllow, Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
+	{Pattern: "POST /a/{sqid}/apps/{app}/domains/buy", Off: offAllow, Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainBuyRedirect},
 	{Pattern: "GET /a/{sqid}/apps/{app}/domains/purchases/{id}", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainPurchaseRedirect},
 	{Pattern: "GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status", Gate: gateNoHostClaim, Handler: (*Server).handleAppDomainPurchaseRedirect},
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
@@ -414,14 +418,14 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /a/{sqid}/fleets/{fleet}/place", Handler: (*Server).handleFleetPlacePage},
 	// Linked deployments (accountlinks.go): the Fleet tab card's Unlink,
 	// owner-gated with CSRF like a fleet box's detach.
-	{Pattern: "POST /a/{sqid}/links/{id}/unlink", Handler: (*Server).handleLinkUnlinkPage},
+	{Pattern: "POST /a/{sqid}/links/{id}/unlink", Off: offAllow, Handler: (*Server).handleLinkUnlinkPage},
 	// The object store's destroy door (appsettings.go, issue #55): the account
 	// owner, the bucket name typed out, and a passkey. It is the only console
 	// route that destroys a customer's objects outside the app trash, and
 	// unlike the trash there is no cooloff behind it.
 	{Pattern: "POST /a/{sqid}/apps/{app}/store/destroy", Handler: (*Server).handleStoreDestroy},
 	{Pattern: "POST /a/{sqid}/invite", Handler: (*Server).handleInvite},
-	{Pattern: "POST /a/{sqid}/invite/revoke", Handler: (*Server).handleRevokeInvite},
+	{Pattern: "POST /a/{sqid}/invite/revoke", Off: offAllow, Handler: (*Server).handleRevokeInvite},
 	// Owner-only account administration, every one of them behind passkey
 	// step-up as well as ownership and CSRF (ownership.go, spec §7a).
 	{Pattern: "POST /a/{sqid}/members/remove", Handler: (*Server).handleRemoveMember},
@@ -434,21 +438,21 @@ var routeDecls = []routeDecl{
 	// behind a round trip that fails closed. See svcpage.go's doc comment.
 	{Pattern: "POST /a/{sqid}/services/new", Handler: (*Server).handleServiceCreatePage},
 	{Pattern: "POST /a/{sqid}/services/rotate", Handler: (*Server).handleServiceRotatePage},
-	{Pattern: "POST /a/{sqid}/services/revoke", Handler: (*Server).handleServiceRevokePage},
+	{Pattern: "POST /a/{sqid}/services/revoke", Off: offAllow, Handler: (*Server).handleServiceRevokePage},
 	{Pattern: "GET /a/{sqid}/trash", Handler: (*Server).handleTrash},
 	{Pattern: "POST /a/{sqid}/trash/restore", Handler: (*Server).handleRestoreApp},
 	{Pattern: "POST /a/{sqid}/trash/delete", Handler: (*Server).handlePurgeApp},
 	// GET only shows the invitation; joining is the POST its button sends
 	// (discussion #219, item 4).
 	{Pattern: "GET /invite/{token}", Handler: (*Server).handleInvitePage},
-	{Pattern: "POST /invite/{token}", Handler: (*Server).handleAcceptInvite},
+	{Pattern: "POST /invite/{token}", Off: offOwn, Handler: (*Server).handleAcceptInvite},
 	{Pattern: "GET /accounts", Handler: (*Server).handleAccountsIndex},
 	{Pattern: "GET /accounts/new", Handler: (*Server).handleNewAccountForm},
 	// The upgrade entry the public pricing page links to (billingpage.go,
 	// plans 6b Call 1): signed out, the front door with next; signed in,
 	// the billing page of the account the viewer owns. 404 with billing off.
 	{Pattern: "GET /upgrade", Handler: (*Server).handleUpgrade},
-	{Pattern: "POST /accounts/new", Handler: (*Server).handleNewAccount},
+	{Pattern: "POST /accounts/new", Off: offAllow, Handler: (*Server).handleNewAccount},
 	// The pre-accounts URLs, kept as redirects so old links and bookmarks
 	// still land somewhere sensible rather than 404ing.
 	{Pattern: "GET /apps", Handler: (*Server).handleLegacyApps},
@@ -473,17 +477,17 @@ var routeDecls = []routeDecl{
 	// model lives inside handleSESEvents: a TopicArn allowlist, a
 	// label-aware SigningCertURL host check, and a verified signature,
 	// all run before any field of the message is trusted.
-	{Pattern: "POST /api/ses/events", Handler: (*Server).handleSESEvents},
+	{Pattern: "POST /api/ses/events", Off: offAllow, Handler: (*Server).handleSESEvents},
 	// The same ingest behind a secret path (Config.SESEventsToken): when
 	// one is set, it is the only door that reads anything.
-	{Pattern: "POST /api/ses/events/{token}", Handler: (*Server).handleSESEventsWithToken},
-	{Pattern: "POST /api/fleet/enrol", Handler: (*Server).handleManagedEnrol},
+	{Pattern: "POST /api/ses/events/{token}", Off: offAllow, Handler: (*Server).handleSESEventsWithToken},
+	{Pattern: "POST /api/fleet/enrol", Off: offAllow, Handler: (*Server).handleManagedEnrol},
 	// The seed door (managedseed.go): the same public, token-bound shape as
 	// enrolment, read-only, and it never consumes the token.
-	{Pattern: "POST /api/fleet/enrol/seed", Handler: (*Server).handleManagedSeed},
+	{Pattern: "POST /api/fleet/enrol/seed", Off: offAllow, Handler: (*Server).handleManagedSeed},
 	// The managed key door (managedfleetkey.go): a managed box's tunnel
 	// token registers its fleet's first secrets key, and nothing more.
-	{Pattern: "POST /api/fleet/managed/secrets-key", Handler: (*Server).handleManagedFleetKey},
+	{Pattern: "POST /api/fleet/managed/secrets-key", Off: offAllow, Handler: (*Server).handleManagedFleetKey},
 	// The box door of interactive sessions (apiinteractivebox.go, rootfs
 	// apps spec §5.10): no console principal either. The box that owns a
 	// session's instance proves itself with the session's own token from
@@ -503,7 +507,7 @@ var routeDecls = []routeDecl{
 	// the same reason; the provider's signature is checked before anything
 	// in the body is used, and the body only names what to re-read. Always
 	// registered: with billing off it answers 404.
-	{Pattern: "POST /billing/webhook", Handler: (*Server).handleBillingWebhook},
+	{Pattern: "POST /billing/webhook", Off: offAllow, Handler: (*Server).handleBillingWebhook},
 
 	// The CLI-identity surface and the CLI API (authcli.go).
 	//
@@ -515,20 +519,20 @@ var routeDecls = []routeDecl{
 	//
 	// Every /api/cli/ door is a cli kind and names its roles. Pinned by
 	// TestEveryCLIDoorNamesItsRoles.
-	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/coordinator", Handler: (*Server).handleReplicaCoordinator},
-	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/release", Handler: (*Server).handleReplicaRelease},
-	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/deploy", Handler: (*Server).handleReplicaDeploy},
+	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/coordinator", Off: offAllow, Handler: (*Server).handleReplicaCoordinator},
+	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/release", Off: offAllow, Handler: (*Server).handleReplicaRelease},
+	{Pattern: "POST /api/fleet/replicas/{account}/{app}/{host}/deploy", Off: offAllow, Handler: (*Server).handleReplicaDeploy},
 	// The fleet seeds door (apifleetseeds.go, fleet seeded create design
 	// §3.5): a customer-fleet box reports its file seed's placement,
 	// failure and rollback, authenticated as the replica doors are. Every
 	// refusal of the caller is the same 404.
-	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/placed", Handler: (*Server).handleFleetSeedPlaced},
-	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/failed", Handler: (*Server).handleFleetSeedFailed},
-	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/rolledback", Handler: (*Server).handleFleetSeedRolledBack},
-	{Pattern: "POST /auth/cli/start", Handler: (*Server).handleCLIStart},
-	{Pattern: "POST /auth/cli/poll", Handler: (*Server).handleCLIPoll},
+	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/placed", Off: offAllow, Handler: (*Server).handleFleetSeedPlaced},
+	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/failed", Off: offAllow, Handler: (*Server).handleFleetSeedFailed},
+	{Pattern: "POST /api/fleet/seeds/{account}/{app}/{host}/rolledback", Off: offAllow, Handler: (*Server).handleFleetSeedRolledBack},
+	{Pattern: "POST /auth/cli/start", Off: offAllow, Handler: (*Server).handleCLIStart},
+	{Pattern: "POST /auth/cli/poll", Off: offAllow, Handler: (*Server).handleCLIPoll},
 	{Pattern: "GET /auth/cli", Handler: (*Server).handleCLIApprovePage},
-	{Pattern: "POST /auth/cli/approve", Handler: (*Server).handleCLIApprove},
+	{Pattern: "POST /auth/cli/approve", Off: offAllow, Handler: (*Server).handleCLIApprove},
 	// The approve page of the interactive passkey gate (sessionapprove.go,
 	// spec §7.4): the browser half of a session or settings approval the
 	// CLI asks for. Plain doors, like the device page above: a session, CSRF
@@ -536,25 +540,25 @@ var routeDecls = []routeDecl{
 	// Not on a host-claim console, which refuses interactive sessions and
 	// their settings, so holds no approval to decide.
 	{Pattern: "GET /sessions/approve", Gate: gateNoHostClaim, Handler: (*Server).handleSessionApprovePage},
-	{Pattern: "POST /sessions/approve", Gate: gateNoHostClaim, Handler: (*Server).handleSessionApprove},
+	{Pattern: "POST /sessions/approve", Off: offOwn, Gate: gateNoHostClaim, Handler: (*Server).handleSessionApprove},
 	{Pattern: "GET /settings", Handler: (*Server).handleCLITokens},
 	{Pattern: "GET /auth/cli/tokens", Build: func(s *Server) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/settings", http.StatusSeeOther)
 		}
 	}},
-	{Pattern: "POST /auth/cli/tokens/revoke", Handler: (*Server).handleCLITokenRevoke},
+	{Pattern: "POST /auth/cli/tokens/revoke", Off: offAllow, Handler: (*Server).handleCLITokenRevoke},
 	{Pattern: "GET /auth/cli/whoami", Handler: (*Server).handleCLIWhoami},
-	{Pattern: "POST /auth/cli/revoke", Handler: (*Server).handleCLIRevoke},
-	{Pattern: "POST /auth/cli/accounts", Handler: (*Server).handleCLINewAccount},
+	{Pattern: "POST /auth/cli/revoke", Off: offAllow, Handler: (*Server).handleCLIRevoke},
+	{Pattern: "POST /auth/cli/accounts", Off: offAllow, Handler: (*Server).handleCLINewAccount},
 	// A linked deployment's doors (apilinks.go, linked deployments spec
 	// §5.2, §5.3, §6.1): the link credential's whole reach. linkRoute is
 	// their one gate and their one resolver.
 	{Pattern: "GET /api/link", Kind: kindLink, Handler: (*Server).handleLinkGet},
-	{Pattern: "DELETE /api/link", Kind: kindLink, Handler: (*Server).handleLinkUnlink},
-	{Pattern: "POST /api/link/publications", Kind: kindLink, Handler: (*Server).handleLinkPublish},
-	{Pattern: "DELETE /api/link/publications/{app}", Kind: kindLink, Handler: (*Server).handleLinkUnpublish},
-	{Pattern: "POST /api/link/rotate", Kind: kindLink, Handler: (*Server).handleLinkRotate},
+	{Pattern: "DELETE /api/link", Off: offAllow, Kind: kindLink, Handler: (*Server).handleLinkUnlink},
+	{Pattern: "POST /api/link/publications", Off: offOwn, Kind: kindLink, Handler: (*Server).handleLinkPublish},
+	{Pattern: "DELETE /api/link/publications/{app}", Off: offAllow, Kind: kindLink, Handler: (*Server).handleLinkUnpublish},
+	{Pattern: "POST /api/link/rotate", Off: offOwn, Kind: kindLink, Handler: (*Server).handleLinkRotate},
 	// The CLI's read-only API (apicli.go) — deliberately a different prefix
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
@@ -569,13 +573,13 @@ var routeDecls = []routeDecl{
 	// Host loss inspection and submission are person-only and repeat the
 	// fleet-operator check in their handlers. Until the follow-on integration supplies the
 	// ActorDirectory both routes stop at the same inert refusal.
-	{Pattern: "POST /api/cli/ops/hosts/{host}/resolve/inspect", Kind: kindCLI, Gate: gateHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHostResolveInspect},
-	{Pattern: "POST /api/cli/ops/hosts/{host}/resolve", Kind: kindCLI, Gate: gateHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHostResolve},
+	{Pattern: "POST /api/cli/ops/hosts/{host}/resolve/inspect", Off: offAllow, Kind: kindCLI, Gate: gateHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHostResolveInspect},
+	{Pattern: "POST /api/cli/ops/hosts/{host}/resolve", Off: offAllow, Kind: kindCLI, Gate: gateHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHostResolve},
 	// Box and group roles (region HA spec 2 §7, apiboxroles.go):
 	// operator-only, and registered only with CARLOS_REGION_HA on too,
 	// so with it off they answer as any unknown route, as on main.
-	{Pattern: "POST /api/cli/system/boxes/{box}/role", Kind: kindCLI, Gate: gateRegionHA, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemBoxRole},
-	{Pattern: "POST /api/cli/system/groups/{region}/role", Kind: kindCLI, Gate: gateRegionHA, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGroupRole},
+	{Pattern: "POST /api/cli/system/boxes/{box}/role", Off: offAllow, Kind: kindCLI, Gate: gateRegionHA, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemBoxRole},
+	{Pattern: "POST /api/cli/system/groups/{region}/role", Off: offAllow, Kind: kindCLI, Gate: gateRegionHA, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGroupRole},
 	// carlos status --layout (plan 4, task 5): which layout each instance is
 	// on, box by box. Same posture as the door above — an empty role set, the
 	// operator check inside the handler.
@@ -739,7 +743,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/apps/{account}/{app}/regions", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance, svcrole.Deploy), Handler: (*Server).handleAPIRegions},
 	// The per-caller region guess (nearest-region spec §9.4): POST, so the
 	// hints never ride a URL a redirect could echo.
-	{Pattern: "POST /api/cli/apps/{account}/{app}/regions/guess", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance), Handler: (*Server).handleAPIRegionGuess},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/regions/guess", Off: offAllow, Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance), Handler: (*Server).handleAPIRegionGuess},
 	// Moving a route between channels (channelmove.go). The zero Set, for
 	// the manifest door's reason: this decides what a route SERVES, and a
 	// credential the app itself holds must not be able to walk its own route
@@ -891,7 +895,7 @@ var routeDecls = []routeDecl{
 	// with the byte-identical 404.
 	// A service credential the gate refuses gets the door's journal line
 	// (journalUnplaced, once per caller per minute) beside its 403.
-	{Pattern: "GET /api/cli/apps/{account}/{app}/instances/{host}/interactive", Kind: kindCLIJournaled, Allow: svcrole.Set{}, Refused: (*Server).journalUnplaced, Handler: (*Server).handleAPIInteractive},
+	{Pattern: "GET /api/cli/apps/{account}/{app}/instances/{host}/interactive", Off: offRefuse, Kind: kindCLIJournaled, Allow: svcrole.Set{}, Refused: (*Server).journalUnplaced, Handler: (*Server).handleAPIInteractive},
 	// `carlos instances retry <host>` (apiretry.go): the operate family's, as
 	// restart is. The {host} wildcard and the 404 are the instance family's.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/retry", Kind: kindCLIScoped, Allow: svcrole.Allow(svcrole.Operate), Target: scopeHost, Handler: (*Server).handleAPIInstanceRetry},
@@ -909,7 +913,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDBGet},
 	// The forwarded read (db region forward spec §9.1): people only, the db
 	// door's whole gate once, then the read inside the same request.
-	{Pattern: "POST /api/cli/apps/{account}/{app}/db/{host}/reads", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDBRead},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/db/{host}/reads", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDBRead},
 	// The zero Set, deliberately: a credential may never mint a credential,
 	// including itself (the one exception and its limits: AGENTS.md, "Rules
 	// this repo has paid for"). This is the escalation cut (spec §3). It takes no
@@ -923,7 +927,7 @@ var routeDecls = []routeDecl{
 	// reaches every instance of the app through every box's edge-local door.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/door-keys", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDoorKeyList},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/door-keys", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDoorKeyMint},
-	{Pattern: "POST /api/cli/apps/{account}/{app}/door-keys/{id}/revoke", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDoorKeyRevoke},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/door-keys/{id}/revoke", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDoorKeyRevoke},
 	// The sidecar API (apisidecars.go) — the only door onto sidecars/ from
 	// outside a box, sharing the instance family's gate exactly
 	// (instanceGate) and, since the role gate landed, its Allow sets too:
@@ -998,13 +1002,13 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/accounts/{account}/domains/contacts", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainContactAdd},
 	{Pattern: "PUT /api/cli/accounts/{account}/domains/contacts/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainContactEdit},
 	{Pattern: "DELETE /api/cli/accounts/{account}/domains/contacts/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainContactRemove},
-	{Pattern: "POST /api/cli/accounts/{account}/domains/check", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainCheck},
+	{Pattern: "POST /api/cli/accounts/{account}/domains/check", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainCheck},
 	{Pattern: "POST /api/cli/accounts/{account}/domains/purchases", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchase},
 	{Pattern: "GET /api/cli/accounts/{account}/domains/purchases/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainPurchaseStatus},
 	// Transfers in (transfers in, Task 10): the check and the start, by
 	// name, behind the same gate; a transfer's status is the purchase
 	// status door above.
-	{Pattern: "POST /api/cli/accounts/{account}/domains/transfers/check", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainTransferCheck},
+	{Pattern: "POST /api/cli/accounts/{account}/domains/transfers/check", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainTransferCheck},
 	{Pattern: "POST /api/cli/accounts/{account}/domains/transfers", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDomainTransferStart},
 	// The point door's CLI twin (domainpoint.go): a person and the owner
 	// only, unlike the attach API it sits beside, so no service role.
@@ -1090,16 +1094,16 @@ var routeDecls = []routeDecl{
 	// so no role reaches it (closedDoors and mintDoors, svcroutes_test.go).
 	{Pattern: "POST /api/cli/shares/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIShareCreate},
 	{Pattern: "GET /api/cli/links/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinksList},
-	{Pattern: "DELETE /api/cli/links/{account}/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinkUnlinkPerson},
+	{Pattern: "DELETE /api/cli/links/{account}/{id}", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinkUnlinkPerson},
 	// The home side of a link (homelink.go): this deployment's own link to
 	// a serving console, behind apiSystemRoller (the gate carlos system
 	// uses). No account segment: the link speaks for the deployment.
-	{Pattern: "POST /api/cli/link/start", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkStart},
+	{Pattern: "POST /api/cli/link/start", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkStart},
 	{Pattern: "GET /api/cli/link", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkStatus},
-	{Pattern: "POST /api/cli/link/publications", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkPublish},
-	{Pattern: "DELETE /api/cli/link/publications/{name}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkUnpublish},
-	{Pattern: "POST /api/cli/link/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkRotate},
-	{Pattern: "DELETE /api/cli/link", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkRemove},
+	{Pattern: "POST /api/cli/link/publications", Off: offOwn, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkPublish},
+	{Pattern: "DELETE /api/cli/link/publications/{name}", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkUnpublish},
+	{Pattern: "POST /api/cli/link/rotate", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkRotate},
+	{Pattern: "DELETE /api/cli/link", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkRemove},
 	{Pattern: "GET /api/cli/fleets/{account}/{fleet}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetShow},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetAddBox},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetRotateBox},
@@ -1134,7 +1138,7 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/services/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceCreate},
 	{Pattern: "GET /api/cli/services/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceList},
 	{Pattern: "POST /api/cli/services/{account}/{name}/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceRotate},
-	{Pattern: "POST /api/cli/services/{account}/{name}/revoke", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceRevoke},
+	{Pattern: "POST /api/cli/services/{account}/{name}/revoke", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIServiceRevoke},
 	// The platform doors (apiplatformcustomers.go, platform accounts spec
 	// §6.1): a platform account creates, lists, shows and updates its
 	// customer accounts. Exactly(Platform): the platform credential is the only
@@ -1192,7 +1196,7 @@ var routeDecls = []routeDecl{
 	// the row. Not on a host-claim console, which refuses the policy and so
 	// never makes one.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/interactive/approvals/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveApproval},
-	{Pattern: "DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveApproval},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/interactive/approvals/{id}", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInteractiveApproval},
 	// The app policy (instance sizes and egress spec §6, apipolicy.go): the
 	// private addresses an app's instances may reach and the sizes they run
 	// at. The ZERO Set at the mux, so no service credential reaches either
@@ -1231,7 +1235,7 @@ var routeDecls = []routeDecl{
 	// Write credentials (apistorecredentials.go): Service as well, because
 	// an app's backend mints one per recording (Paul, 2026-11-25).
 	{Pattern: "POST /api/cli/apps/{account}/{app}/store/credentials", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIStoreCredentials},
-	{Pattern: "POST /api/cli/apps/{account}/{app}/store/credentials/revoke", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIStoreCredentialsRevoke},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/store/credentials/revoke", Off: offAllow, Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIStoreCredentialsRevoke},
 	// Store versioning (apistoreversioning.go, store versioning spec §10.2).
 	// Turning it on is a person's act: the zero Set, so an app's own Admin
 	// service credential cannot choose its store's history policy. There is
@@ -1245,9 +1249,9 @@ var routeDecls = []routeDecl{
 	// for an account owner; approvals spend deployment money and deliberately
 	// resolve their target without requiring operator membership in it.
 	{Pattern: "POST /api/cli/accounts/{account}/store/apply", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreApply},
-	{Pattern: "POST /api/cli/accounts/{account}/store/approve", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreApprove},
+	{Pattern: "POST /api/cli/accounts/{account}/store/approve", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreApprove},
 	{Pattern: "GET /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanGet},
-	{Pattern: "POST /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanSet},
+	{Pattern: "POST /api/cli/accounts/{account}/plan", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanSet},
 	// An operator finds a person's accounts and apps by their address
 	// (apiperson.go). A person's act: no service credential reaches it.
 	{Pattern: "GET /api/cli/ops/people/{address}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPerson},
@@ -1256,8 +1260,8 @@ var routeDecls = []routeDecl{
 	// platform status. Closed to every service credential, the platform
 	// credential and Admin included; the handler admits operators only.
 	{Pattern: "GET /api/cli/accounts/{account}/platform", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantGet},
-	{Pattern: "PUT /api/cli/accounts/{account}/platform", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantPut},
-	{Pattern: "POST /api/cli/accounts/{account}/platform/revoke", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantRevoke},
+	{Pattern: "PUT /api/cli/accounts/{account}/platform", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantPut},
+	{Pattern: "POST /api/cli/accounts/{account}/platform/revoke", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPlatformGrantRevoke},
 	// Account subdomains (apisubdomain.go, spec §4.3): a platform operator,
 	// as a person, sets, shows and removes an account's subdomain, and
 	// lists the hosts under labels no account holds. Closed to every
@@ -1269,10 +1273,10 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/billing/problems", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingProblems},
 	{Pattern: "GET /api/cli/billing/revenue", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingRevenue},
 	{Pattern: "GET /api/cli/billing/payments", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingPayments},
-	{Pattern: "POST /api/cli/billing/problems/{id}/close", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingProblemClose},
+	{Pattern: "POST /api/cli/billing/problems/{id}/close", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingProblemClose},
 	// Plans 6b (Task 14): an operator marks an account as a house account.
-	{Pattern: "POST /api/cli/billing/house", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingHouse},
-	{Pattern: "POST /api/cli/accounts/{account}/store/decline", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreDecline},
+	{Pattern: "POST /api/cli/billing/house", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingHouse},
+	{Pattern: "POST /api/cli/accounts/{account}/store/decline", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreDecline},
 	{Pattern: "GET /api/cli/store/approvals", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreApprovals},
 	// The scan family (internal/console/apiscan.go). `scan` itself is the
 	// member's request-and-status pair; grant, revoke, sweep and enforce are
@@ -1303,7 +1307,7 @@ var routeDecls = []routeDecl{
 	// pdf_renders row. POST too, because Tito Go's start-up probe POSTs.
 	// More specific than {route...}, so the mux sends .../pdf/health here.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/pdf/health", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIPDFHealth},
-	{Pattern: "POST /api/cli/apps/{account}/{app}/pdf/health", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIPDFHealth},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/pdf/health", Off: offAllow, Kind: kindCLI, Allow: svcrole.Allow(svcrole.Service), Handler: (*Server).handleAPIPDFHealth},
 	// The media conversion door (media conversion spec §5.2): an app asks
 	// for one of its own store's objects to be converted, and reads the job
 	// back. Service, as PDF and scan/object: work inside the app's own
@@ -1326,22 +1330,22 @@ var routeDecls = []routeDecl{
 	// authority over the deployment's key material (RelayOperators, server.go)
 	// rather than over any one tenant's app. apiRelayOperator is its whole
 	// gate.
-	{Pattern: "POST /api/cli/relay/rotate", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIRelayRotate},
+	{Pattern: "POST /api/cli/relay/rotate", Off: offAllow, Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIRelayRotate},
 	// The inference operator doors (apiinference_ops.go, inference plan 4
 	// Task 6): credits, the credit wait, aliases and prices. Deployment-wide
 	// money and model settings, so the zero Set: no credential reaches them,
 	// and apiInferenceOperator admits only a person on
 	// CARLOS_SYSTEM_OPERATORS. Off on a host-claim console (R16): the claim
 	// boundary does not classify the signed authority object they publish.
-	{Pattern: "POST /api/cli/system/inference/credits", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceCredit},
+	{Pattern: "POST /api/cli/system/inference/credits", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceCredit},
 	{Pattern: "GET /api/cli/system/inference/credits/{id}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceCreditGet},
-	{Pattern: "PUT /api/cli/system/inference/aliases/{name}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceAliasSet},
-	{Pattern: "PUT /api/cli/system/inference/prices/{alias}", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferencePriceSet},
+	{Pattern: "PUT /api/cli/system/inference/aliases/{name}", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceAliasSet},
+	{Pattern: "PUT /api/cli/system/inference/prices/{alias}", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferencePriceSet},
 	// carlos inference authority recover (inference plan 4 Task 7, spec
 	// §6.3): retires every app key and re-signs the authority object past
 	// the bucket's revision after a console.db restore or move. The same
 	// operator wall and host-claim gate as the doors above.
-	{Pattern: "POST /api/cli/system/inference/authority/recover", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceRecover},
+	{Pattern: "POST /api/cli/system/inference/authority/recover", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIInferenceRecover},
 	// The inference customer doors (apiinference.go, inference plan 4 Task
 	// 8). enable and disable mint and retire a key that spends the
 	// account's money, so they are person-only (R5), unlike the relay's
@@ -1377,16 +1381,28 @@ var routeDecls = []routeDecl{
 	// CARLOS_STORE_OPERATORS (apiSystemOperator). Managed fleet settings require
 	// a configured system operator, without the ops-owner exception.
 	{Pattern: "GET /api/cli/system/managed-fleets", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedGet},
-	{Pattern: "PUT /api/cli/system/managed-fleets", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedSet},
+	{Pattern: "PUT /api/cli/system/managed-fleets", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedSet},
 	// Confirming a lost managed box's machine is gone (managedlost.go,
 	// Paul's rule 18) releases its quota and detaches it: the same gate.
-	{Pattern: "POST /api/cli/system/managed-fleets/confirm-gone", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedConfirmGone},
+	{Pattern: "POST /api/cli/system/managed-fleets/confirm-gone", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemManagedConfirmGone},
 	// The operator doors (apioperator.go): the operator pages' reads, for a
 	// fleet operator or the moderator credential, which no other role is.
 	{Pattern: "GET /api/cli/operator/people", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorPeople},
 	{Pattern: "GET /api/cli/operator/people/{address}", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorPerson},
 	{Pattern: "GET /api/cli/operator/accounts/{account}", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorAccount},
 	{Pattern: "GET /api/cli/operator/activity", Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorActivity},
+	// The operator doors that act (apioperatoract.go): an ops owner, or a
+	// moderator within CONSOLE_MODERATOR_POLICY. Off on a host-claim
+	// console, whose stores and mail records take writes from one app's own
+	// operation at a time.
+	{Pattern: "POST /api/cli/operator/accounts/{account}/suspend", Off: offAllow, Gate: gateNoHostClaim, Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorSuspendAccount},
+	{Pattern: "POST /api/cli/operator/people/{address}/suspend", Off: offAllow, Gate: gateNoHostClaim, Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorSuspendPerson},
+	{Pattern: "POST /api/cli/operator/accounts/{account}/apps/{app}/takedown", Off: offAllow, Gate: gateNoHostClaim, Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorTakedown},
+	{Pattern: "POST /api/cli/operator/actions/{id}/restore", Off: offAllow, Gate: gateNoHostClaim, Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorRestore},
+	{Pattern: "GET /api/cli/operator/actions", Gate: gateNoHostClaim, Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorActions},
+	{Pattern: "GET /api/cli/operator/actions/{id}", Gate: gateNoHostClaim, Kind: kindCLI, Allow: svcrole.Exactly(svcrole.Moderator), Handler: (*Server).handleAPIOperatorAction},
+	// Telling the owner is a person's decision: no credential.
+	{Pattern: "POST /api/cli/operator/actions/{id}/notice", Off: offAllow, Gate: gateNoHostClaim, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIOperatorNotice},
 	{Pattern: "GET /api/cli/system/status", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemStatus},
 	// /fleet/backups as JSON (fleetbackups_page.go): apiSystemRoller,
 	// the status door's gate (member backups 2b, B-2).
@@ -1394,41 +1410,41 @@ var routeDecls = []routeDecl{
 	// The fleet's alert incidents as JSON (apisystemincidents.go):
 	// apiSystemRoller, the status door's gate.
 	{Pattern: "GET /api/cli/system/incidents", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemIncidents},
-	{Pattern: "POST /api/cli/system/update", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpdate},
+	{Pattern: "POST /api/cli/system/update", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpdate},
 	{Pattern: "GET /api/cli/system/jobs/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemJob},
-	{Pattern: "PUT /api/cli/system/upload", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpload},
-	{Pattern: "POST /api/cli/system/rollback", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemRollback},
+	{Pattern: "PUT /api/cli/system/upload", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpload},
+	{Pattern: "POST /api/cli/system/rollback", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemRollback},
 	// Per-box update holds (#1442): the update doors' gate (apiSystemRoller).
-	{Pattern: "POST /api/cli/system/hold", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemHold},
-	{Pattern: "POST /api/cli/system/hold/release", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemRelease},
+	{Pattern: "POST /api/cli/system/hold", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemHold},
+	{Pattern: "POST /api/cli/system/hold/release", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemRelease},
 	// I-4: releasing an executable activation reservation that was never
 	// published. The same person gate as rollback (apiSystemRoller).
-	{Pattern: "POST /api/cli/system/activation/cancel", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemActivationCancel},
+	{Pattern: "POST /api/cli/system/activation/cancel", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemActivationCancel},
 	{Pattern: "GET /api/cli/system/layout", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemLayoutGet},
-	{Pattern: "POST /api/cli/system/layout", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemLayoutSet},
+	{Pattern: "POST /api/cli/system/layout", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemLayoutSet},
 	{Pattern: "GET /api/cli/system/antivirus", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemAntivirusGet},
 	{Pattern: "GET /api/cli/system/pdf", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemPDFGet},
 	{Pattern: "GET /api/cli/system/media", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemMediaGet},
-	{Pattern: "POST /api/cli/system/antivirus", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemAntivirusSet},
-	{Pattern: "POST /api/cli/system/antivirus/rotate-webhook-key", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemWebhookRotate},
+	{Pattern: "POST /api/cli/system/antivirus", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemAntivirusSet},
+	{Pattern: "POST /api/cli/system/antivirus/rotate-webhook-key", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemWebhookRotate},
 	// Resolving a transfer in whose outcome the registrar never made
 	// definite (domaintransfer_resolve.go): apiSystemOperator, a person on
 	// CARLOS_STORE_OPERATORS only. Transfers ride the buy door's switch, so
 	// it is not registered on a host-claim console.
-	{Pattern: "POST /api/cli/system/domains/purchases/{id}/resolve", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPITransferResolve},
+	{Pattern: "POST /api/cli/system/domains/purchases/{id}/resolve", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPITransferResolve},
 	// Platform GeoIP (geoip spec §4.2): apiSystemRoller, like the update
 	// doors, never CARLOS_STORE_OPERATORS.
-	{Pattern: "PUT /api/cli/system/geoip", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGeoipPut},
+	{Pattern: "PUT /api/cli/system/geoip", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGeoipPut},
 	{Pattern: "GET /api/cli/system/geoip", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGeoipGet},
-	{Pattern: "DELETE /api/cli/system/geoip", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGeoipDelete},
+	{Pattern: "DELETE /api/cli/system/geoip", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemGeoipDelete},
 	// The seeds floor (seeded-instances spec §3.3): apiSystemRoller.
-	{Pattern: "POST /api/cli/system/seeds-floor", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemSeedsFloor},
+	{Pattern: "POST /api/cli/system/seeds-floor", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemSeedsFloor},
 	// Legacy route assignments (seeded-instances spec §6.4): apiSystemRoller.
-	{Pattern: "POST /api/cli/system/legacy-routes", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemLegacyRoutes},
+	{Pattern: "POST /api/cli/system/legacy-routes", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemLegacyRoutes},
 	// The lifetimes cutover (lifetimes_cutover.go): an operator's own CLI
 	// token, else the move family's 404; closed to every service
 	// credential. A host-claim console answers its 409.
-	{Pattern: "POST /api/cli/system/lifetimes/cutover", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILifetimesCutover},
+	{Pattern: "POST /api/cli/system/lifetimes/cutover", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILifetimesCutover},
 	// Pointer digests (#253, spec §4.6): each account's emission marker and
 	// the channels still without digests. apiSystemRoller, like the update
 	// doors.
@@ -1436,49 +1452,49 @@ var routeDecls = []routeDecl{
 	// 4, hostsused.go): apiSystemRoller, read-only.
 	{Pattern: "GET /api/cli/system/hosts-used/status", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHostsUsedStatus},
 	{Pattern: "GET /api/cli/system/pointer-digests", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemPointerDigests},
-	{Pattern: "POST /api/cli/system/pointer-digests", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemPointerDigests},
+	{Pattern: "POST /api/cli/system/pointer-digests", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemPointerDigests},
 
 	// The anonymous demos (apidemo.go): registered on a console with demos
 	// on or one in demo box mode (gateDemo).
 	{Pattern: "GET /demo/report", Gate: gateDemo, Handler: (*Server).handleDemoReport},
-	{Pattern: "POST /demo/report", Gate: gateDemo, Handler: (*Server).handleDemoReport},
-	{Pattern: "POST /api/box/demo-retirements/ack", Gate: gateDemo, Handler: (*Server).handleDemoRetirementAck},
-	{Pattern: "POST /api/demo/apps", Gate: gateDemo, Handler: (*Server).handleDemoPublish},
+	{Pattern: "POST /demo/report", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoReport},
+	{Pattern: "POST /api/box/demo-retirements/ack", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoRetirementAck},
+	{Pattern: "POST /api/demo/apps", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoPublish},
 	{Pattern: "GET /api/box/demo-builds", Gate: gateDemo, Handler: (*Server).handleDemoBuildStream},
-	{Pattern: "POST /api/box/demo-builds/{jobID}/pickup", Gate: gateDemo, Handler: (*Server).handleDemoPickup},
-	{Pattern: "POST /api/box/demo-builds/{jobID}/result", Gate: gateDemo, Handler: (*Server).handleDemoResult},
+	{Pattern: "POST /api/box/demo-builds/{jobID}/pickup", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoPickup},
+	{Pattern: "POST /api/box/demo-builds/{jobID}/result", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoResult},
 	{Pattern: "GET /api/demo/jobs/{jobID}", Gate: gateDemo, Handler: (*Server).handleDemoStatus},
-	{Pattern: "POST /api/demo/claims", Gate: gateDemo, Handler: (*Server).handleDemoClaimStart},
-	{Pattern: "POST /api/demo/claims/verify", Gate: gateDemo, Handler: (*Server).handleDemoClaimVerify},
-	{Pattern: "POST /api/demo/claims/select", Gate: gateDemo, Handler: (*Server).handleDemoClaimSelect},
+	{Pattern: "POST /api/demo/claims", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoClaimStart},
+	{Pattern: "POST /api/demo/claims/verify", Off: offOwn, Gate: gateDemo, Handler: (*Server).handleDemoClaimVerify},
+	{Pattern: "POST /api/demo/claims/select", Off: offOwn, Gate: gateDemo, Handler: (*Server).handleDemoClaimSelect},
 	{Pattern: "GET /api/demo/claims/status", Gate: gateDemo, Handler: (*Server).handleDemoClaimStatus},
-	{Pattern: "POST /api/box/demo-claims/{operationID}/pickup", Gate: gateDemo, Handler: (*Server).handleDemoClaimPickup},
-	{Pattern: "POST /api/box/demo-claims/{operationID}/snapshot", Gate: gateDemo, Handler: (*Server).handleDemoClaimSnapshot},
-	{Pattern: "POST /api/box/demo-claims/{operationID}/ack", Gate: gateDemo, Handler: (*Server).handleDemoClaimAck},
+	{Pattern: "POST /api/box/demo-claims/{operationID}/pickup", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoClaimPickup},
+	{Pattern: "POST /api/box/demo-claims/{operationID}/snapshot", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoClaimSnapshot},
+	{Pattern: "POST /api/box/demo-claims/{operationID}/ack", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoClaimAck},
 	{Pattern: "GET /demo/claim", Gate: gateDemo, Handler: (*Server).handleDemoClaimPage},
 	{Pattern: "GET /demo/claim/kept", Gate: gateDemo, Handler: (*Server).handleDemoClaimKeptPage},
-	{Pattern: "POST /demo/claim/kept", Gate: gateDemo, Handler: (*Server).handleDemoClaimKept},
+	{Pattern: "POST /demo/claim/kept", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoClaimKept},
 	{Pattern: "GET /demo/claim/status", Gate: gateDemo, Handler: (*Server).handleDemoClaimBrowserStatus},
-	{Pattern: "POST /demo/claim/intent", Gate: gateDemo, Handler: (*Server).handleDemoClaimBrowserIntent},
-	{Pattern: "POST /demo/claim/prove", Gate: gateDemo, Handler: (*Server).handleDemoClaimBrowserProof},
-	{Pattern: "POST /demo/claim/select", Gate: gateDemo, Handler: (*Server).handleDemoClaimBrowserSelect},
+	{Pattern: "POST /demo/claim/intent", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoClaimBrowserIntent},
+	{Pattern: "POST /demo/claim/prove", Off: offAllow, Gate: gateDemo, Handler: (*Server).handleDemoClaimBrowserProof},
+	{Pattern: "POST /demo/claim/select", Off: offOwn, Gate: gateDemo, Handler: (*Server).handleDemoClaimBrowserSelect},
 
 	// The demo report queue's operator doors (apidemoreports.go): closed
 	// doors, on a console without host claims (gateNoHostClaim).
 	{Pattern: "GET /api/cli/system/demos/reports", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemoReports},
-	{Pattern: "POST /api/cli/system/demos/reports/{id}/resolve", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemoReportResolve},
+	{Pattern: "POST /api/cli/system/demos/reports/{id}/resolve", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemoReportResolve},
 
 	// The demo operator doors (apidemooperator.go): closed doors, on a
 	// console without host claims (gateNoHostClaim), which cannot run demos.
 	{Pattern: "GET /api/cli/system/demos", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosStatus},
-	{Pattern: "PUT /api/cli/system/demos/serving", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosServing},
+	{Pattern: "PUT /api/cli/system/demos/serving", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosServing},
 	// The demo boxes' sandbox intent (demo_sandbox_intent.go): ops owners
 	// only, from a fresh sign-in.
-	{Pattern: "PUT /api/cli/system/demos/sandbox-intent", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosSandboxIntent},
+	{Pattern: "PUT /api/cli/system/demos/sandbox-intent", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosSandboxIntent},
 	// Public shares (shares.go): an operator ends a share. Ungated: a
 	// host-claim console holds no shares, so it simply finds none.
-	{Pattern: "POST /api/cli/system/shares/stop", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemShareStop},
-	{Pattern: "POST /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedown},
+	{Pattern: "POST /api/cli/system/shares/stop", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemShareStop},
+	{Pattern: "POST /api/cli/system/demos/takedown", Off: offAllow, Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedown},
 	{Pattern: "GET /api/cli/system/demos/takedown", Kind: kindCLI, Gate: gateNoHostClaim, Allow: svcrole.Set{}, Handler: (*Server).handleAPIDemosTakedownStatus},
 
 	// The owner's doors onto owned environments (apienv.go): adopt, release
@@ -1567,15 +1583,15 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/submission", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailSubmission},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/rotate", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIEmailRotate},
 	{Pattern: "POST /api/cli/apps/{account}/{app}/email/credentials", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsCreate},
-	{Pattern: "DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsRevoke},
-	{Pattern: "POST /api/cli/apps/{account}/{app}/email/pause", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailPause},
+	{Pattern: "DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailCredentialsRevoke},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/email/pause", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIEmailPause},
 	// The push doors (apipush.go, platform push submission Task 5). Status
 	// is a member's read, Admin as email's status is. The pause is the
 	// operator's brake on an app's push, and like email's it is closed to
 	// every service role: it checks for a person who is a platform
 	// operator, which no service principal can be.
 	{Pattern: "GET /api/cli/apps/{account}/{app}/push", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Admin), Handler: (*Server).handleAPIPushStatus},
-	{Pattern: "POST /api/cli/apps/{account}/{app}/push/pause", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPushPause},
+	{Pattern: "POST /api/cli/apps/{account}/{app}/push/pause", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIPushPause},
 	// The instance-sender doors (instance senders design §5, decision 12):
 	// the mail role, which an app's backend holds to onboard its
 	// instances' senders and addresses without Admin (which can deploy).
@@ -1609,6 +1625,9 @@ func (s *Server) registerDecls(match func(routeDecl) bool) {
 			h = func(w http.ResponseWriter, r *http.Request) { handler(s, w, r) }
 		} else {
 			h = d.Build(s)
+		}
+		if c, _ := d.offClass(); c == offRefuse {
+			h = s.suspendGate(h)
 		}
 		switch d.Kind {
 		case kindPlain:

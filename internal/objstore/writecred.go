@@ -320,7 +320,7 @@ func WriterName(storeUser string) string {
 // aws:TokenIssueTime is present only for temporary credentials. The STS
 // Resource is "*" here; the boundary pins it to session names under
 // FederatedNamePrefix in this account.
-func writerPolicyJSON(bucketARN string, denyWrites bool, wc *WriteCredentials) string {
+func writerPolicyJSON(bucketARN string, mode DenyMode, wc *WriteCredentials) string {
 	objects := bucketARN + "/*"
 	doc := policyDocument{Version: "2012-10-17", Statement: []policyStatement{
 		{Effect: "Allow", Action: writeActions, Resource: objects},
@@ -334,7 +334,10 @@ func writerPolicyJSON(bucketARN string, denyWrites bool, wc *WriteCredentials) s
 		}},
 		{Effect: "Deny", Action: historyObjectDenies, Resource: objects},
 	}}
-	if denyWrites {
+	if mode == DenyAll {
+		doc.Statement = append(doc.Statement, suspendDenies(bucketARN)...)
+	}
+	if mode == DenyWrites {
 		doc.Statement = append(doc.Statement, policyStatement{Effect: "Deny", Action: []string{"s3:PutObject"}, Resource: objects})
 	}
 	if wc != nil && wc.RevokedBefore != nil {
@@ -365,7 +368,7 @@ func writerPolicyNow(ctx context.Context, s release.Store, acct, app, env, bucke
 		// for this bucket is current any more.
 		return "", ErrNotProvisioned
 	}
-	return writerPolicyJSON("arn:aws:s3:::"+bucket, rec.WritesDenied != nil, wc), nil
+	return writerPolicyJSON("arn:aws:s3:::"+bucket, rec.DenyMode(), wc), nil
 }
 
 // claimRawConvergeWriterIn makes the writer's policy match the store's

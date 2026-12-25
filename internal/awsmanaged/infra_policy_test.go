@@ -498,11 +498,11 @@ func TestManagedFleetRenderedPolicyIsolation(t *testing.T) {
 		const appBucket = "arn:aws:s3:::carlos-store-test-0123"
 		storeMultipart := map[string]bool{"s3:AbortMultipartUpload": true, "s3:ListMultipartUploadParts": true}
 		for i, v := range []struct {
-			deny       *objstore.DenyTag
-			denyWrites bool
-		}{{nil, false}, {&objstore.DenyTag{Key: objstore.TagVerdict, Value: "infected"}, false}, {nil, true}} {
+			deny *objstore.DenyTag
+			mode objstore.DenyMode
+		}{{nil, objstore.DenyNone}, {&objstore.DenyTag{Key: objstore.TagVerdict, Value: "infected"}, objstore.DenyNone}, {nil, objstore.DenyWrites}} {
 			user := "store-user-" + string(rune('a'+i))
-			if _, err := p.EnsureUser(ctx, user, "/carlos-store/", appBucket, v.deny, v.denyWrites); err != nil {
+			if _, err := p.EnsureUser(ctx, user, "/carlos-store/", appBucket, v.deny, v.mode); err != nil {
 				t.Fatal(err)
 			}
 			var doc struct {

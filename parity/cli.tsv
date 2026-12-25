@@ -221,9 +221,15 @@ move offline status	customer	-	-	-	-	-
 move resolve	customer	-	-	-	-	-
 move status	customer	-	-	-	-	-
 operator account	operator	-	-	-	-	-
+operator actions	operator	-	-	-	-	-
 operator activity	operator	-	-	-	-	-
+operator notice	operator	-	-	-	-	-
 operator people	operator	-	-	-	-	-
 operator person	operator	-	-	-	-	-
+operator restore	operator	-	-	-	-	-
+operator suspend account	operator	-	-	-	-	-
+operator suspend person	operator	-	-	-	-	-
+operator takedown	operator	-	-	-	-	-
 ops ha-generations list	box-local	-	-	-	-	-
 ops ha-generations point	box-local	-	-	-	-	-
 ops ha-generations verify	box-local	-	-	-	-	-

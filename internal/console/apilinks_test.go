@@ -688,6 +688,8 @@ var linkedAllowAnswers = map[string]int{
 	"POST /a/{sqid}/apps/{app}/domains/buy":                  http.StatusSeeOther,
 	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}":        http.StatusNotFound,
 	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status": http.StatusNotFound,
+	// The walk gives no reason. TestTakedownReachesALinkedApp holds the takedown.
+	"POST /api/cli/operator/accounts/{account}/apps/{app}/takedown": http.StatusBadRequest,
 }
 
 // linkedAllowForm and linkedAllowQuery are the fields an allowed door needs

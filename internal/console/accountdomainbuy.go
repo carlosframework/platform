@@ -400,6 +400,9 @@ func (s *Server) handleAccountDomainBuyPay(w http.ResponseWriter, r *http.Reques
 		http.Redirect(w, r, buyStepURL(acct, "app", name, app, false, country), http.StatusSeeOther)
 		return
 	}
+	if s.refuseSuspended(w, r, acct, app) {
+		return
+	}
 	if ref := s.customDomainRefusal(acct, name); ref != nil {
 		s.renderDoorRefusal(w, r, ref)
 		return

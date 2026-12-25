@@ -84,6 +84,10 @@ var linkedPolicies = map[string]linkedPolicy{
 	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}":        linkedAllow,
 	"GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status": linkedAllow,
 
+	// An operator's takedown takes the app off this deployment's edge, linked
+	// or not; what runs at home is home's.
+	"POST /api/cli/operator/accounts/{account}/apps/{app}/takedown": linkedAllow,
+
 	// Custom domains, slice 1: refused with their own sentence (LD-C12).
 	"POST /a/{sqid}/apps/{app}/domains/attach":                    linkedRefuseDomains,
 	"POST /a/{sqid}/apps/{app}/domains/detach":                    linkedRefuseDomains,

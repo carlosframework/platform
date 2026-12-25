@@ -1,0 +1,5 @@
+# Census overlay operator-respond, written by census-propose (#369). census-ruling-operator-respond, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-operator-respond.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	5f9cb03a8d4c982c796ced66ee6e5a6caffbd3d10fda0b279d33079c02afb0b7
+@coverage	internal/mailwire	7525baf2ab6957ce28b60fe8238dda6ac811ba6ba2a52420cdb3dc3d94a77ed0
+@coverage	internal/objstore	6deccfc5f103fc6753fd892ef63ba25c1aee90685287c7b0a7997e4e99fd2ed1

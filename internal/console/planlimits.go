@@ -53,6 +53,7 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 	if !s.settleKeptStorage(ctx, now) {
 		return
 	}
+	s.operatorActionsPass(ctx, now)
 	// Page by account id: a row that cannot be published (an orphaned
 	// assignment) stays due, but never holds a later account back.
 	var after int64
@@ -88,7 +89,7 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, now time.Time) error {
 	cat := s.cfg.PlanCatalog
 	if cat == nil {
-		return errors.New("no plan catalog")
+		return errNoPlanCatalog
 	}
 	if s.store.planExempt(row.AccountID) {
 		return nil
@@ -107,7 +108,7 @@ func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, n
 		Limits:    limits,
 		IssuedAt:  now.UTC().Truncate(time.Second),
 		Throttle:  row.Throttle,
-		Disabled:  row.Disabled,
+		Disabled:  mergedDisabled(row),
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		cur, etag, err := plans.GetLimits(ctx, s.cfg.Releases, row.Sqid)

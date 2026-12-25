@@ -668,9 +668,25 @@ unchanged.
   return no IP address, token, setting, log or app data, and put everything a
   customer can choose under a key named `untrusted`
   (`TestOperatorDoorsMarkUntrusted`): a new field a customer can write goes
-  there too. Today it only reads. What it may do later (record verdicts,
-  suspend with evidence up to a private daily limit, never delete, never
-  write to an owner) is in the same section. Widening any of this needs Paul.
+  there too. It may also stop an account, a person or an app, and restore
+  what it stopped itself, within limits the console enforces
+  (`moderatorMayAct` in `internal/console/opactions_policy.go`): only while
+  `CONSOLE_MODERATOR_POLICY` sets a daily limit, over a rolling 24 hours for
+  every moderator credential together; only with evidence; never the ops
+  account, an operator or an account one belongs to, a paying or sponsored
+  account, a platform account or its customers, or anything on the policy's
+  protected list; and only if an ops owner can be emailed about it. The
+  owner's own email is held, and no credential can send it. It never deletes
+  anything. The policy is private: keep real values out of the repo. Widening
+  any of this needs Paul.
+- **A new console door says what it does for a suspended account.** A route
+  that changes something and has no `{account}` or `{sqid}` in its path needs
+  an `Off` class in `internal/console/routedecls.go`: `offRefuse`, `offOwn`
+  when the handler learns the account later and calls `refuseSuspended`, or
+  `offAllow` with a reason. A route that names its account is refused by
+  default, and a GET stays open. A new kind of host, email, push or storage
+  access must be covered by `convergeActions`, or a suspended account keeps
+  it.
 - **A credential never mints a credential, with two exceptions.** The
   services, instance-token, door-key and email-credential doors are closed to
   every role (`closedDoors`, `mintDoors` in

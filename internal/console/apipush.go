@@ -100,6 +100,9 @@ func (s *Server) handleAPIPushPause(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, pushCopy.SayPaused)
 		return
 	}
+	if !*req.Paused && s.refuseHeldResume(w, r, acct, app) {
+		return
+	}
 	if s.cfg.Releases == nil {
 		jsonError(w, http.StatusServiceUnavailable, pushCopy.WriteFailed)
 		return
@@ -110,8 +113,23 @@ func (s *Server) handleAPIPushPause(w http.ResponseWriter, r *http.Request) {
 	// One app mutation (claimAppMutation): on a host-claim console the
 	// bucket boundary admits an app-scoped write only inside one.
 	err := s.claimAppMutation(ctx, acct, app, "push-pause", func(ctx context.Context) error {
-		return s.putPushPause(ctx, acct.Sqid, app, rec)
+		return s.swapPushPause(ctx, acct.Sqid, app, func(raw []byte) (*pushsubmit.Pause, error) {
+			// A record that can't be read is not a hold, and is replaced.
+			if cur, _ := parsePushPause(raw); !rec.Paused && pushHeld(cur) {
+				// An operator's action may have come since it was asked about
+				// above; one being taken back is no reason to refuse.
+				if acts, err := s.store.OpenActionsFor(ctx, acct.ID); err != nil {
+					return nil, err
+				} else if stoppedBy(acts, app) != nil {
+					return nil, errPushHeld
+				}
+			}
+			return &rec, nil
+		})
 	})
+	if errors.Is(err, errPushHeld) && s.refuseHeldResume(w, r, acct, app) {
+		return
+	}
 	if err != nil {
 		log.Printf("console: api push pause %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, pushCopy.WriteFailed)
@@ -132,21 +150,52 @@ func (s *Server) handleAPIPushPause(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ans)
 }
 
-// putPushPause writes the pause record whatever it held: the store's Put
-// is create-only or replace-only, so it reads the current etag and swaps,
-// once more if another write landed between.
-func (s *Server) putPushPause(ctx context.Context, acct, app string, rec pushsubmit.Pause) error {
-	body, err := json.Marshal(rec)
-	if err != nil {
-		return err
+// errPushHeld refuses a resume of push an operator's action holds.
+var errPushHeld = errors.New("an operator action holds it")
+
+// parsePushPause reads a push pause record; none (raw empty) is nil.
+func parsePushPause(raw []byte) (*pushsubmit.Pause, error) {
+	if len(raw) == 0 {
+		return nil, nil
 	}
+	var p pushsubmit.Pause
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (s *Server) pushPause(ctx context.Context, acct, app string) (*pushsubmit.Pause, error) {
+	raw, _, err := s.cfg.Releases.Get(ctx, pushsubmit.PauseKey(acct, app))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parsePushPause(raw)
+}
+
+// swapPushPause replaces an app's push pause record with what next answers
+// for it, nil leaving it alone; raw is nil when there is none. The store's
+// Put is create-only or replace-only, so it swaps the etag it read, and
+// asks next again when another write landed between.
+func (s *Server) swapPushPause(ctx context.Context, acct, app string, next func(raw []byte) (*pushsubmit.Pause, error)) error {
 	key := pushsubmit.PauseKey(acct, app)
 	for attempt := 0; ; attempt++ {
-		_, etag, err := s.cfg.Releases.Get(ctx, key)
+		raw, etag, err := s.cfg.Releases.Get(ctx, key)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if _, err = s.cfg.Releases.Put(ctx, key, body, etag); err == nil || !errors.Is(err, release.ErrCASConflict) || attempt == 1 {
+		rec, err := next(raw)
+		if err != nil || rec == nil {
+			return err
+		}
+		body, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		if _, err = s.cfg.Releases.Put(ctx, key, body, etag); err == nil || !errors.Is(err, release.ErrCASConflict) || attempt == 3 {
 			return err
 		}
 	}

@@ -38,6 +38,10 @@ const (
 	// PauseKindPerInstance is the pause an app sender carries once its app
 	// has moved to per-instance senders. It never lifts on its own.
 	PauseKindPerInstance = "per-instance"
+	// PauseKindSuspended is an operator's hold: the account is suspended or
+	// the app was taken down. Only restoring it lifts the pause. A reader that
+	// predates it holds the sender all the same.
+	PauseKindSuspended = "suspended"
 )
 
 // Pause is a sender's pause, on the sender record itself (decision 8), so it

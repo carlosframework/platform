@@ -320,6 +320,9 @@ func (s *Server) proveDemoClaim(ctx context.Context, flow claimFlow, method, add
 		if created {
 			s.auditSignInRow(resolved.Address, true)
 		}
+		if err := s.personOff(ctx, resolved.Address); err != nil {
+			return err
+		}
 		tx, err := s.store.demoTx(ctx)
 		if err != nil {
 			return err
@@ -357,6 +360,10 @@ func (s *Server) proveDemoClaim(ctx context.Context, flow claimFlow, method, add
 func (s *Server) demoClaimProofError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errDemoClaimSignupBusy) {
 		jsonError(w, 429, demoClaimSignupBusy)
+		return
+	}
+	if errors.Is(err, errPersonSuspended) {
+		jsonErrorCode(w, http.StatusForbidden, "suspended", operatorCopy["signin.off"])
 		return
 	}
 	jsonError(w, 401, demoClaimBadProof)

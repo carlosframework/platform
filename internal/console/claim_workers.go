@@ -17,6 +17,7 @@ func (s *Server) registerClaimWorkers() {
 		"StartExpiryPass":               s.StartExpiryPass,
 		"StartPlanLimitsPass":           s.StartPlanLimitsPass,
 		"StartPlanGracePass":            s.StartPlanGracePass,
+		"StartOperatorEmails":           s.StartOperatorEmails,
 		"StartDomainPurchasePass":       s.StartDomainPurchasePass,
 		"StartBillingSyncPass":          s.StartBillingSyncPass,
 		"PublishPlansMarker":            s.PublishPlansMarker,

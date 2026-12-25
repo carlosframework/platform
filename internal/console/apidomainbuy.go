@@ -130,6 +130,9 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": domainAPICopy.ChooseApp, "code": "app"})
 		return
 	}
+	if s.refuseSuspended(w, r, acct, in.App) {
+		return
+	}
 	if ref := s.customDomainRefusal(acct, in.Name); ref != nil {
 		writeDoorRefusalJSON(w, r, ref)
 		return

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,8 @@ import (
 
 // carlos operator: people, accounts and activity across the platform, from
 // the doors under /api/cli/operator/ (internal/console/apioperator.go). For
-// fleet operators and the moderator credential. These commands only read.
+// fleet operators and the moderator credential. The commands that stop or
+// restore something are in operator_act.go.
 
 const operatorDoor = "/api/cli/operator/"
 
@@ -30,7 +32,7 @@ const operatorDoor = "/api/cli/operator/"
 const operatorAnswerLimit = 16 << 20
 
 var operatorCopy = map[string]string{
-	"usage.desc":          "look up people, accounts and activity across the platform",
+	"usage.desc":          "look up people, accounts and activity, and stop abuse",
 	"cmd.people":          "list people, newest first",
 	"cmd.person":          "one person: their accounts, and the apps in them",
 	"cmd.account":         "one account: its members, plan and apps",
@@ -71,9 +73,88 @@ var operatorCopy = map[string]string{
 	"note.addresses":      "Web addresses are the platform’s own. Custom domains aren’t listed.",
 	"err.refused":         "not found. this needs a platform operator, or a moderator credential, and a console that has these commands",
 	"err.since":           "--since takes a time such as 7d, 24h or 90m",
-	"cred.scope":          "the whole platform, read only",
+	"cred.scope":          "the whole platform: reads, and stops abuse within its limits",
 	"cred.column":         "EXPIRES",
 	"mint.expires":        "Expires on %s. Rotate it before then for another 90 days.",
+
+	"stop.account":        "Suspending account {target}. This is action {id}.",
+	"stop.person":         "Suspending {target}. This is action {id}.",
+	"stop.app":            "Taking {target} offline. This is action {id}.",
+	"stop.undo":           "To restore it: {command}",
+	"wait":                "Checking that it has taken effect. This can take up to 90 seconds.",
+	"done.stop.hosts":     "Done. {hosts} are offline.",
+	"done.stop.host":      "Done. 1 web address is offline.",
+	"done.stop.none":      "Done. There were no web addresses to check.",
+	"done.stop.person":    "Done. They’re signed out everywhere and can’t sign in again.",
+	"late":                "not everything has changed after 90 seconds. the console will keep trying. to check again: carlos operator actions {id}",
+	"interrupted":         "stopped waiting. the console will carry on. to check: carlos operator actions {id}",
+	"restore.start":       "Restoring {target}. This undoes action {id}.",
+	"done.restore.hosts":  "Done. {hosts} are online.",
+	"done.restore.host":   "Done. 1 web address is online.",
+	"done.restore.none":   "Done. There were no web addresses to check.",
+	"done.restore.person": "Done. They can sign in again.",
+	"kept":                "Still offline, because of another suspension or the account’s plan:",
+	"more.hosts":          "Only the first {checked} web addresses were checked. There are {more} more.",
+	"subscription":        "This account has a subscription and is still being charged. Cancel or refund it yourself if you need to.",
+	"elsewhere.linked":    "Part of this runs on {name}, a linked deployment. Its web addresses are offline, but it’s still running there.",
+	"elsewhere.fleet":     "Part of this runs on {name}, the customer’s own fleet. Its web addresses are offline, but it’s still running there.",
+	"only":                "These accounts have no other members, and their apps are still running:",
+	"only.next":           "To suspend one: carlos operator suspend account <id> --reason \"...\"",
+	"creds":               "They created these credentials, which still work:",
+	"notice.held":         "The owner hasn’t been emailed. To email them: {command}",
+	"notice.none":         "There’s no owner to email.",
+	"notice.sent":         "The owner will be emailed now.",
+	"notice.dropped":      "The owner won’t be emailed.",
+	"columns.actions":     "ACTION\tWHEN\tTARGET\tBY\tSTATE\tOWNER EMAIL\tREASON",
+	"columns.pending":     "WHAT\tSTATE\tBOX",
+	"columns.creds":       "ACCOUNT\tCREDENTIAL",
+	"none.actions":        "Nothing has been suspended or taken offline",
+	"none.open":           "Nothing is suspended or taken offline now",
+	"target.account":      "account {account}",
+	"target.person":       "{address}",
+	"target.app":          "app {account}/{app}",
+	"state.stopped":       "active",
+	"state.restored":      "restored {ago}",
+	"by.agent":            "{address} (agent)",
+	"part.apps":           "web addresses",
+	"part.email":          "email",
+	"part.push":           "push notifications",
+	"part.storage":        "file storage",
+	"part.waiting":        "not done yet",
+	"part.failed":         "failed, trying again",
+	"host.answering":      "still online",
+	"host.off":            "still offline",
+	"host.unknown":        "no answer",
+	"mail.held":           "held",
+	"mail.queued":         "sending",
+	"mail.sent":           "sent",
+	"mail.dropped":        "not sent",
+	"mail.failed":         "failed",
+	"mail.none":           "no owner",
+	"label.when":          "When",
+	"label.by":            "By",
+	"label.state":         "State",
+	"label.reason":        "Reason",
+	"label.evidence":      "Evidence",
+	"label.undone_by":     "Restored by",
+	"label.undone_reason": "Why restored",
+	"label.notice":        "Owner email",
+	"label.ops_email":     "Email to operators",
+	"cmd.suspend_account": "take an account offline and stop changes to it. nothing is deleted",
+	"cmd.suspend_person":  "sign a person out and stop them signing in. their accounts keep running",
+	"cmd.takedown":        "take one app offline and stop changes to it. nothing is deleted",
+	"cmd.restore":         "undo a suspension or a takedown, by its action number",
+	"cmd.actions":         "list suspensions and takedowns, newest first, or show one",
+	"cmd.notice":          "send or drop an email to the owner that was held",
+	"flag.reason":         "why. only operators see it",
+	"flag.evidence":       "what you saw, where and when. an agent must give this",
+	"flag.hold":           "don’t email the owner yet",
+	"flag.open":           "only what is still suspended or offline",
+	"err.reason":          "say why with --reason",
+	"err.target":          "name the account and the app, such as bcd/shop",
+	"err.undone":          "that action was already restored",
+	"err.notice_do":       "use send or drop",
+	"err.lost":            "the console didn’t answer, so this may or may not have happened. to check: carlos operator actions",
 }
 
 func operatorCommand() *clireg.Node {
@@ -86,17 +167,27 @@ func operatorCommand() *clireg.Node {
 			rawErr("person", op, runOperatorPerson),
 			rawErr("account", op, runOperatorAccount),
 			rawErr("activity", op, runOperatorActivity),
+			{Name: "suspend", Audience: op, Children: []*clireg.Node{
+				rawErr("account", op, runOperatorSuspendAccount),
+				rawErr("person", op, runOperatorSuspendPerson),
+			}, FallbackErr: operatorFallback},
+			rawErr("takedown", op, runOperatorTakedown),
+			rawErr("restore", op, runOperatorRestore),
+			rawErr("actions", op, runOperatorActions),
+			rawErr("notice", op, runOperatorNotice),
 		},
-		FallbackErr: func(args, consumed []string) error {
-			operatorUsage(os.Stderr)
-			return exitCode(2)
-		},
+		FallbackErr: operatorFallback,
 	})
+}
+
+func operatorFallback(args, consumed []string) error {
+	operatorUsage(os.Stderr)
+	return exitCode(2)
 }
 
 func operatorUsage(w io.Writer) {
 	cp := operatorCopy
-	fmt.Fprintf(w, `usage: carlos operator <people|person|account|activity> [flags]
+	fmt.Fprintf(w, `usage: carlos operator <people|person|account|activity|suspend|takedown|restore|actions|notice> [flags]
 
   people [--search <text>] [--domain <domain>] [--since 7d] [--after <page>] [--json]
             %s
@@ -106,7 +197,21 @@ func operatorUsage(w io.Writer) {
             %s
   activity [--who <address>] [--account <id>] [--kind <kind>] [--since 24h] [--after <page>] [--json]
             %s
-`, cp["cmd.people"], cp["cmd.person"], cp["cmd.account"], cp["cmd.activity"])
+
+  suspend account <id> --reason <text> [--evidence <text>] [--hold-notice] [--json]
+            %s
+  suspend person <address> --reason <text> [--evidence <text>] [--hold-notice] [--json]
+            %s
+  takedown <id>/<app> --reason <text> [--evidence <text>] [--hold-notice] [--json]
+            %s
+  restore <action> --reason <text> [--json]
+            %s
+  actions [<action>] [--open] [--after <page>] [--json]
+            %s
+  notice <action> send|drop [--json]
+            %s
+`, cp["cmd.people"], cp["cmd.person"], cp["cmd.account"], cp["cmd.activity"], cp["cmd.suspend_account"], cp["cmd.suspend_person"],
+		cp["cmd.takedown"], cp["cmd.restore"], cp["cmd.actions"], cp["cmd.notice"])
 }
 
 // The doors' answers, the fields these commands print.
@@ -204,6 +309,11 @@ func newOperatorCall(name, usage string) operatorCall {
 // parse reads args and wants exactly the arguments want counts, none empty.
 // help is true when -h printed the usage.
 func (c operatorCall) parse(args []string, want int) (pos []string, help bool, err error) {
+	return c.parseUpTo(args, want, want)
+}
+
+// parseUpTo is parse for between least and most arguments.
+func (c operatorCall) parseUpTo(args []string, least, most int) (pos []string, help bool, err error) {
 	pos, err = parseInterspersed(c.fs, args)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil, true, nil
@@ -211,22 +321,42 @@ func (c operatorCall) parse(args []string, want int) (pos []string, help bool, e
 	if err != nil {
 		return nil, false, err
 	}
-	if len(pos) != want || (want > 0 && strings.TrimSpace(pos[0]) == "") {
+	if len(pos) < least || len(pos) > most || slices.ContainsFunc(pos, func(p string) bool { return strings.TrimSpace(p) == "" }) {
 		c.fs.Usage()
 		return nil, false, exitCode(2)
 	}
 	return pos, false, nil
 }
 
+// session is the console the command talks to.
+func (c operatorCall) session() (*apiSession, error) {
+	sess, err := resolveMode(*c.console)
+	if err == nil && sess == nil {
+		err = errors.New(fillLinkCopy(copyLinkDirectMode, "verb", "operator "+c.name))
+	}
+	return sess, err
+}
+
+// operatorRefusal is the error for an answer that is not JSON with the
+// status wanted: the gate's bare 404 says what is needed.
+func operatorRefusal(status int, body []byte, want int) error {
+	switch {
+	case status == http.StatusNotFound && !json.Valid(body):
+		return errors.New(operatorCopy["err.refused"])
+	case status != want:
+		return incidentsRefusal(status, body)
+	case !json.Valid(body):
+		return fmt.Errorf("unexpected response (status %d)", status)
+	}
+	return nil
+}
+
 // ask gets the door's answer into v, or prints it whole for --json, when
 // done is true.
 func (c operatorCall) ask(path string, q url.Values, v any) (done bool, err error) {
-	sess, err := resolveMode(*c.console)
+	sess, err := c.session()
 	if err != nil {
 		return false, err
-	}
-	if sess == nil {
-		return false, errors.New(fillLinkCopy(copyLinkDirectMode, "verb", "operator "+c.name))
 	}
 	path = operatorDoor + path
 	if enc := q.Encode(); enc != "" {
@@ -236,14 +366,8 @@ func (c operatorCall) ask(path string, q url.Values, v any) (done bool, err erro
 	if err != nil {
 		return false, err
 	}
-	if status == http.StatusNotFound && !json.Valid(body) {
-		return false, errors.New(operatorCopy["err.refused"])
-	}
-	if status != http.StatusOK {
-		return false, incidentsRefusal(status, body)
-	}
-	if !json.Valid(body) {
-		return false, fmt.Errorf("unexpected response (status %d)", status)
+	if err := operatorRefusal(status, body, http.StatusOK); err != nil {
+		return false, err
 	}
 	if *c.json {
 		stdout.Write(incidentsJSON(body))
@@ -265,8 +389,12 @@ func (c operatorCall) next(after string) {
 	}
 	cmd := "carlos operator " + c.name
 	c.fs.Visit(func(f *flag.Flag) {
-		if f.Name != "after" && f.Name != "json" {
-			cmd += " --" + f.Name + " " + shellQuote(f.Value.String())
+		if f.Name == "after" || f.Name == "json" {
+			return
+		}
+		cmd += " --" + f.Name
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() {
+			cmd += " " + shellQuote(f.Value.String())
 		}
 	})
 	fmt.Fprintf(stdout, "\n"+operatorCopy["next"]+"\n", cmd+" --after "+shellQuote(customerText(after)))

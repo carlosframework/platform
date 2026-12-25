@@ -270,6 +270,10 @@ func (s *Server) platformCustomer(w http.ResponseWriter, r *http.Request, c plat
 		http.NotFound(w, r)
 		return nil, nil, false
 	}
+	// A platform reads a suspended customer and changes nothing of it.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && s.refuseSuspended(w, r, &Account{ID: cust.ID}, "") {
+		return nil, nil, false
+	}
 	return cust, &Account{ID: cust.ID, Sqid: cust.Sqid, Name: cust.Name, CreatedAt: cust.CreatedAt.UTC()}, true
 }
 

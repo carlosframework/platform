@@ -53,6 +53,10 @@ type AccountPlanRow struct {
 	LapseSince time.Time
 	// Disabled lists the hosts a lapse turned off, sorted; nil for none.
 	Disabled []string
+	// OperatorDisabled lists the hosts an operator turned off
+	// (opactions_hosts.go), sorted; nil for none. Kept apart from Disabled
+	// so nothing that ends a lapse can end a suspension; boxes get both.
+	OperatorDisabled []string
 	// Kept is what the account keeps from its plan's earlier offer
 	// (#1076, plankept.go), merged into its limits by Limits.WithKept;
 	// nil for none. Not a sponsorship: it exempts the account from
@@ -62,15 +66,15 @@ type AccountPlanRow struct {
 
 const accountPlanColumns = `p.account_id, a.sqid, p.plan, p.packs, p.source, p.sponsored, p.reason,
  p.revision, p.published_revision, p.published_catalog, p.updated_by, p.updated_at, p.throttle,
- p.lapse_since, p.disabled, p.kept`
+ p.lapse_since, p.disabled, p.kept, p.operator_disabled`
 
 func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error) {
 	var r AccountPlanRow
-	var packs, sponsored, throttle, disabled, kept string
+	var packs, sponsored, throttle, disabled, kept, operatorDisabled string
 	var updated, lapse int64
 	if err := sc.Scan(&r.AccountID, &r.Sqid, &r.Plan, &packs, &r.Source, &sponsored, &r.Reason,
 		&r.Revision, &r.PublishedRevision, &r.PublishedCatalog, &r.UpdatedBy, &updated, &throttle,
-		&lapse, &disabled, &kept); err != nil {
+		&lapse, &disabled, &kept, &operatorDisabled); err != nil {
 		return nil, err
 	}
 	if kept != "" {
@@ -84,6 +88,11 @@ func scanAccountPlan(sc interface{ Scan(...any) error }) (*AccountPlanRow, error
 	}
 	if disabled != "" {
 		if err := json.Unmarshal([]byte(disabled), &r.Disabled); err != nil {
+			return nil, err
+		}
+	}
+	if operatorDisabled != "" {
+		if err := json.Unmarshal([]byte(operatorDisabled), &r.OperatorDisabled); err != nil {
 			return nil, err
 		}
 	}
@@ -469,7 +478,23 @@ func (s *Store) SetAccountDisabled(accountID int64, hosts []string, now time.Tim
 	return n > 0, err
 }
 
-// disabledColumn is hosts as the disabled column stores them.
+// SetOperatorDisabled is SetAccountDisabled for the hosts an operator
+// turned off.
+func (s *Store) SetOperatorDisabled(ctx context.Context, accountID int64, hosts []string, now time.Time) (bool, error) {
+	val, err := disabledColumn(hosts)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE account_plans SET operator_disabled = ?, revision = revision + 1, updated_at = ?
+ WHERE account_id = ? AND operator_disabled <> ?`, val, now.Unix(), accountID, val)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// disabledColumn is hosts as the disabled columns store them.
 func disabledColumn(hosts []string) (string, error) {
 	set := make([]string, 0, len(hosts))
 	for _, h := range hosts {

@@ -4340,7 +4340,7 @@ box's own agent tick.
 
 ### carlos operator
 
-For platform operators. These commands show the people, accounts and activity the console’s operator pages show. They only read.
+For platform operators. Look up people, accounts and activity, suspend an account or a person, or take an app offline when it breaks the rules.
 
 ```sh
 carlos operator people --since 7d
@@ -4356,7 +4356,27 @@ carlos operator activity --kind deploys --since 24h
 
 IP addresses, tokens, settings, logs and app data are never included. Web addresses are the platform’s own, so custom domains aren’t listed. Attaching one shows in the activity list.
 
-To let an agent run these commands, create a `moderator` credential in the ops account. It reads what these commands show and reaches nothing else. It expires after 90 days, and `carlos services rotate` starts another 90.
+#### Stop abuse
+
+```sh
+carlos operator suspend account bcd --reason "phishing page on shop"
+carlos operator suspend person ann@example.com --reason "made the page"
+carlos operator takedown bcd/shop --reason "phishing page"
+carlos operator actions --open
+carlos operator restore 12 --reason "it was a test page"
+```
+
+You need to be an owner of the ops account. Each command prints an action number and the command that undoes it, then waits until the change has taken effect.
+
+`suspend account` takes every app in the account offline, custom domains included. Its email, push notifications and file storage stop, and nothing in it can be changed. The owner can still look at everything and download their data. `takedown` does the same to one app. If a command or shell is open in an app, the app stops when it ends.
+
+`suspend person` signs them out everywhere and stops them signing in. Their accounts keep running, and so do credentials they created. The command lists both, so you can decide what else to stop.
+
+Nothing is deleted, and `restore` puts everything back. Subscriptions carry on, so cancel or refund those yourself. An app on a linked deployment or a customer’s own fleet goes offline, but keeps running there.
+
+The owner is emailed that it happened, but not why. Add `--hold-notice` to wait, then use `carlos operator notice <action> send` or `drop`. Restoring doesn’t send an email.
+
+To let an agent run these commands, create a `moderator` credential in the ops account. It expires after 90 days, and `carlos services rotate` starts another 90. It can always read. It can only suspend if `CONSOLE_MODERATOR_POLICY` sets a daily limit, and it must give evidence. It can’t act on operators, paying accounts, platform accounts or anything on your protected list. Every time it acts, the ops account’s owners are emailed, and only a person can email the customer. It can restore only what it stopped itself.
 
 ```sh
 carlos services create --role moderator --account ops --json watcher

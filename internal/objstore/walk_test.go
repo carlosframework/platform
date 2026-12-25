@@ -1162,7 +1162,7 @@ func TestTeardownConfigObjectAbsent(t *testing.T) {
 	if _, err := p.EnsureBucket(ctx, "carlos-store-tito-bab-titogo"); err != nil {
 		t.Fatal(err)
 	}
-	arn, err := p.EnsureUser(ctx, "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-store-tito-bab-titogo", nil, false)
+	arn, err := p.EnsureUser(ctx, "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-store-tito-bab-titogo", nil, DenyNone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1202,7 +1202,7 @@ func crashedGrant(t *testing.T, s release.Store, p *MemProvisioner) (bucket, use
 	if _, err := p.EnsureBucket(ctx, bucket); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, nil, false); err != nil {
+	if _, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, nil, DenyNone); err != nil {
 		t.Fatal(err)
 	}
 	id, _, err := p.MintKey(ctx, user)

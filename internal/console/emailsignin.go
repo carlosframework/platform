@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"log"
 	"net/http"
 	netmail "net/mail"
@@ -316,6 +317,9 @@ func (s *Server) completeSigninSession(w http.ResponseWriter, r *http.Request, p
 		return "", false
 	}
 	person := m.Address
+	if s.signinRefused(w, r, s.personOff(r.Context(), person)) {
+		return "", false
+	}
 	if keymailToken != "" {
 		if err := s.store.SetGrantToken(proved, keymailToken, now); err != nil {
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not store your sign-in grant. Please try again.")
@@ -345,6 +349,20 @@ func (s *Server) completeSigninSession(w http.ResponseWriter, r *http.Request, p
 		}
 	}
 	return person, true
+}
+
+// signinRefused answers a sign-in personOff gave err for, and reports
+// whether it did.
+func (s *Server) signinRefused(w http.ResponseWriter, r *http.Request, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, errPersonSuspended):
+		s.renderMessage(w, r, http.StatusForbidden, operatorCopy["signin.off_title"], operatorCopy["signin.off"])
+	default:
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your account. Please try again.")
+	}
+	return true
 }
 
 // renderLinkExpired is the answer to an unknown, expired or spent link.
@@ -423,6 +441,20 @@ func (s *Server) handleEmailLink(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 		s.renderLinkExpired(w, r)
+		return
+	}
+	// A suspended person is refused before the link is spent, so it is still
+	// good if they are restored while it lasts. completeSigninSession asks
+	// again, of whoever the sign-in resolves to.
+	person := peek.Address
+	m, found, err := s.store.LookupSignIn(MethodEmail, peek.Address)
+	if found {
+		person = m.Address
+	}
+	if err == nil {
+		err = s.personOff(r.Context(), person)
+	}
+	if s.signinRefused(w, r, err) {
 		return
 	}
 	// Spending it also ends the flow's other sign-in challenges.
