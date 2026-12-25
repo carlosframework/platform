@@ -206,6 +206,213 @@ lines and the console log lines for it. An operator command for both is a planne
 member cannot add boxes to the fleet or place apps on it, and a stopped box's machine keeps running and costing
 money; record that cost with the escalation.
 
+## Delete a removed fleet's storage
+
+`carlos fleets remove <fleet>` terminates a fleet's boxes and keeps its data. The bucket, the fleet's IAM user and
+that user's access keys stay in the cloud account. Only an operator deletes a fleet's storage, by hand. The console
+does not, because a console database restored from a backup cannot show whether the member still wants the data.
+
+Deleting is final. There is no copy to restore from, and the fleet's name must never be used again.
+
+You need AWS access to the account that managed fleets run in, a shell on the console's machine, and Bash with the
+AWS CLI, `jq`, `sqlite3`, `sha256sum` and `cut`. A member of the fleet's account runs `carlos fleets show`, and you
+check the output. A system operator changes the managed fleet settings.
+
+Three rules for the whole procedure:
+
+- **An error means stop.** A command that fails can look like one that found nothing. Run `set -o pipefail` first,
+  and only trust an empty answer from a command that succeeded. The few errors you should expect are named below.
+- **Keep private notes.** Write down the names you checked, the member's answer, and each deletion as you finish it.
+- **Do not restore the console's database or roll the console back** until you have finished.
+
+### 1. Stop changes to the fleet
+
+Write down the console's address, the account's ID and the fleet's name. Two consoles can each have a fleet with the
+same name, so use all three every time.
+
+- Take the account off the allow list (see "Limit managed fleets to selected accounts" above). If there is no list,
+  set `enabled` to `false` in the settings instead. That stops new requests from every account.
+- Ask the member to make sure that nobody creates an app on this fleet or places one there, including scripts and CI.
+  The console does not block this once the fleet is empty. If they cannot promise it, stop.
+
+Keep both in place until the bucket is gone. Then ask the member to run:
+
+```sh
+carlos fleets show --console <console> --account-id <account ID> -- <fleet>
+```
+
+Go on only when no operation is in progress and every box is terminated. Work that was accepted before you started can
+still finish, so wait for it. If the command prints the whole fleet and then says that an operation finished with
+failures, that is an old failure. Check the boxes as usual. Any other error means stop.
+
+Now ask the console's own databases. Run this on the console's machine. If the console service sets `CONSOLE_DB` or
+`CARLOS_REGISTRY`, use those paths instead of these. The commands only read:
+
+```sh
+fleet=<fleet>
+db=/data/console/console.db
+registry=/data/registry.db
+
+# A: who owns the fleet and where its data is
+sqlite3 -readonly "$db" "SELECT account, bucket, region FROM managed_fleet_storage WHERE fleet = '$fleet'"
+sqlite3 -readonly "$registry" "SELECT account, bucket, managed FROM fleets WHERE name = '$fleet'"
+
+# B: anything that still depends on it
+sqlite3 -readonly "$db" "SELECT accounts.sqid, apps.app FROM apps JOIN accounts ON accounts.id = apps.account_id WHERE apps.placement = 'fleet/$fleet'"
+sqlite3 -readonly "$registry" "SELECT host, app FROM routes WHERE region = 'fleet/$fleet' AND kind != 'forward' AND app != ''"
+sqlite3 -readonly "$registry" "SELECT label, status FROM fleet_boxes WHERE fleet = '$fleet' AND status != 'detached'"
+```
+
+- **A** must print one row each. Both must show the account you wrote down and the same bucket, and `managed` must be
+  `1`. Write down the bucket and the region.
+- **B** must print nothing. The first one includes apps in the Trash. If any of them prints a row, something still
+  belongs to the fleet, so stop.
+
+### 2. Check that you have the right storage
+
+Take the values in angle brackets from your notes and from the console's `CARLOS_MANAGED_FLEET_*` settings.
+
+```sh
+set -o pipefail
+fleet=<fleet>
+region=<region from step 1>
+bucket=<bucket from step 1>
+deployment=<CARLOS_MANAGED_FLEET_DEPLOYMENT>
+aws_account=<CARLOS_MANAGED_FLEET_ACCOUNT_ID>
+suffix=$(printf %s "$deployment/$fleet" | sha256sum | cut -c1-24)
+
+echo "<CARLOS_MANAGED_FLEET_BUCKET_PREFIX>$suffix"
+aws sts get-caller-identity --query Account --output text
+aws s3api get-bucket-location --bucket "$bucket" --expected-bucket-owner "$aws_account"
+aws s3api get-bucket-tagging --bucket "$bucket" --expected-bucket-owner "$aws_account"
+aws iam get-user --user-name "$suffix"
+aws iam get-user --user-name "managed-fleet-$suffix"
+```
+
+- The `echo` line must print exactly the bucket from step 1.
+- The next line must print the account ID in `$aws_account`.
+- The location must be the region from step 1. S3 shows `us-east-1` as `null`, and can show `eu-west-1` as `EU`.
+- The bucket must have exactly two tags: `carlos:deployment` with the deployment, and `carlos:fleet` with the fleet.
+- One of the two users must exist, and the other must answer `NoSuchEntity`. Older consoles used the second name. If
+  both exist, or neither does, stop.
+
+Set `user` to the name that exists, then look at what it can do:
+
+```sh
+user=<the name that exists>
+aws iam list-user-policies --user-name "$user"
+aws iam get-user-policy --user-name "$user" --policy-name carlos-fleet-data
+aws iam list-attached-user-policies --user-name "$user"
+aws iam list-groups-for-user --user-name "$user"
+```
+
+The user's path must be `CARLOS_MANAGED_FLEET_USER_PATH`. It must have one inline policy, `carlos-fleet-data`, whose
+`Allow` statements name this bucket and no other. It must have no attached policies and no groups.
+
+If anything differs, stop and find out why. Do not delete it.
+
+### 3. Check that nothing is using it
+
+Run this for every region in `CARLOS_MANAGED_FLEET_REGIONS`, and any other region the fleet has run in:
+
+```sh
+aws ec2 describe-instances --region <region> \
+  --filters "Name=tag:carlos:deployment,Values=$deployment" "Name=tag:carlos:fleet,Values=$fleet" \
+  --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text
+```
+
+If any machine is not `terminated`, stop.
+
+Then find out how much is stored and when it last changed. This can take a while on a large bucket. We call it the
+stock check below:
+
+```sh
+aws s3api list-object-versions --region "$region" --bucket "$bucket" --expected-bucket-owner "$aws_account" --output json |
+  jq '{newest: ([.Versions[]?, .DeleteMarkers[]?] | map(.LastModified) | max), versions: ([.Versions[]?] | length), bytes: ([.Versions[]?.Size] | add // 0)}'
+```
+
+It must print all three figures. Old versions count too, so they can be higher than the member expects.
+
+Uploads that have not finished are not in those figures. This must list none. If it lists any, stop and find out why:
+
+```sh
+aws s3api list-multipart-uploads --region "$region" --bucket "$bucket" --expected-bucket-owner "$aws_account"
+```
+
+### 4. Ask the member
+
+Ask for a new answer in writing, now. The removal itself, or something they said earlier, is not enough. Tell them:
+
+- the console, the account and the fleet
+- how much is stored and when it last changed
+- that all of it will be deleted for good
+- that the fleet's name can never be used again
+
+Go on only with a clear yes for that fleet. Keep their answer.
+
+### 5. Delete it
+
+First repeat every check in steps 1, 2 and 3. Compare the stock check with what you told the member. If `newest` has
+changed, or `versions` or `bytes` has gone up, stop and go back to step 4. Those two can fall by themselves, because
+old versions are deleted after seven days.
+
+**Delete the access keys,** so that the fleet can no longer write to the bucket. Run `delete-access-key` once for each
+key in the list, active or not, then list them again. The list must be empty:
+
+```sh
+aws iam list-access-keys --user-name "$user"
+aws iam delete-access-key --user-name "$user" --access-key-id <key ID>
+```
+
+Wait a few minutes, because IAM takes time to apply this. Then run the stock check and the upload list again. If
+`newest` has changed, `versions` or `bytes` has gone up, or an upload is listed, something was still writing. Stop and
+find out what.
+
+**Delete the user:**
+
+```sh
+aws iam delete-user-policy --user-name "$user" --policy-name carlos-fleet-data
+aws iam delete-user --user-name "$user"
+```
+
+`DeleteConflict` means that something else is attached to the user. Stop and find out what.
+
+**Tell S3 to empty the bucket.** This replaces the console's own lifecycle rule. From here on, the data cannot be
+saved. The second command reads the rule back, and it must show only `delete-fleet`:
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --region "$region" --bucket "$bucket" --expected-bucket-owner "$aws_account" \
+  --lifecycle-configuration '{"Rules":[{"ID":"delete-fleet","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":1},"NoncurrentVersionExpiration":{"NoncurrentDays":1},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}'
+aws s3api get-bucket-lifecycle-configuration --region "$region" --bucket "$bucket" --expected-bucket-owner "$aws_account"
+```
+
+**Delete the bucket.** S3 empties it in its own time, which can take several days. Storage costs can continue while you
+wait. Agree who tries this once a day until it succeeds:
+
+```sh
+aws s3api delete-bucket --region "$region" --bucket "$bucket" --expected-bucket-owner "$aws_account"
+```
+
+`BucketNotEmpty` means that something is still in it. Run the stock check each day too. If `versions` stops falling for
+three days, find out what is holding it.
+
+**If you are interrupted,** keep step 1 in place and repeat the checks that still apply. Then go on from where the
+fleet's storage is now:
+
+| What you find | What to do |
+|---|---|
+| The bucket's only lifecycle rule is `delete-fleet` | S3 is already emptying it. Check that the user is gone, then go on with deleting the bucket. |
+| No such user, and your notes say that you deleted it | Go on with telling S3 to empty the bucket. |
+| The user has no policies and no keys, and your notes say that you deleted them | Go on with `delete-user`. |
+| The user still has its policy | Start again from step 1. |
+| Anything your notes do not explain | Stop and find out why. |
+
+### 6. Afterwards
+
+Write down that the fleet's name is retired. Tell the member never to add boxes to it again, and to create any new
+fleet under another name. The console still lists the old fleet and does not stop anyone from adding a box. That box
+would cost money and would probably never become ready. Then undo step 1.
+
 ## Orphan sweep findings
 
 Once an hour the console lists the deployment's machines in each configured region (and each region where a box
