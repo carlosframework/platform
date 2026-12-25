@@ -452,3 +452,4 @@ plan14-root-reads-litestream-checkpoint-gap.tsv	5da2dfedaa577b013ddc6ef84e97ef8c
 plan14-root-reads-console-db-backup.tsv	5da2dfedaa577b013ddc6ef84e97ef8ca07a4ddfea8fdfc5f489cf63f7a9e8be
 plan14-root-reads-quick-moves-1.tsv	e09fa99ab40436ae604bbedd5b0ac3e7d7ceba4d792729ea8faf148e76d7549b
 plan14-root-reads-managed-fleet-boundary.tsv	1380b2b7bc944eff9d35902ca3fa8e01f135f89014091d6b69da766261af5b40
+plan14-root-reads-upkeep-20261225.tsv	1380b2b7bc944eff9d35902ca3fa8e01f135f89014091d6b69da766261af5b40
