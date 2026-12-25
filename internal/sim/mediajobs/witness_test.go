@@ -1023,6 +1023,15 @@ func TestCheckerCatchesEachInvariant(t *testing.T) {
 		{"I2", "a settled row's stored weight rewritten, its charge the same", func(t *testing.T, f fixture) {
 			f.w.exec(t, `UPDATE media_jobs SET weight_tenths = 10 WHERE job_id = ?`, f.d.JobID)
 		}},
+		{"I1", "a done row, unsettled, that Track no longer reads", func(t *testing.T, f fixture) {
+			x := finishedBeforeStop(t, f)
+			f.w.exec(t, `UPDATE media_jobs SET task_stopped = 1 WHERE job_id = ?`, x.JobID)
+		}},
+		{"I10", "a job answered done that fails once its task stops", func(t *testing.T, f fixture) {
+			x := finishedBeforeStop(t, f)
+			f.w.exec(t, `UPDATE media_jobs SET state = 'failed', error = ?, settled = 1, task_stopped = 1, charged_ms = ?, ended_at = ? WHERE job_id = ?`,
+				media.CodeEngineFailed, f.d.ChargedMS, f.d.EndedAt, x.JobID)
+		}},
 		{"I8", "an execution run on a refused revision", func(t *testing.T, f fixture) {
 			k := media.ClassKey{Preset: audio, Class: media.ClassShort}
 			f.w.engine.Misconfigure(k, "depends_on")
@@ -1046,6 +1055,16 @@ func TestCheckerCatchesEachInvariant(t *testing.T) {
 			}
 		})
 	}
+}
+
+// finishedBeforeStop puts the fixture's done row back to how it was before
+// its task's stop was recorded: done, unsettled, holding its place.
+func finishedBeforeStop(t *testing.T, f fixture) row {
+	t.Helper()
+	f.w.exec(t, `UPDATE media_jobs SET settled = 0, task_stopped = 0, charged_ms = 0, ended_at = 0 WHERE job_id = ?`, f.d.JobID)
+	f.w.prev = map[string]row{} // the fixture is rebuilt here, not changed by the job table
+	f.w.clean(t)
+	return f.d
 }
 
 // payloadFor is a Run payload for row r's execution as the job table

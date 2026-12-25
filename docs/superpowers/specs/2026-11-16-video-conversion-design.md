@@ -261,11 +261,13 @@ bytes, preset, bucket, `state`, `execution_id`, `task_arn`, `dispatched_at`,
 | task recorded | `running` | `task_arn` set |
 | launch rejected (astra R4-4) | `running`, `RunTask` answers with failures, or with a 4xx, and no task was created | `task_stopped`; `start_failures` + 1; then as "never started" |
 | never started | `running`, ECS says stopped with no start time | `task_stopped`; `start_failures` + 1; back to `queued` uncharged if the cause is retryable and this is the first, otherwise `failed` (`engine_unavailable`), settled, uncharged |
+| finished (A11) | `running`, ECS says not yet stopped, result read and reports success, outputs checked, not retired | `done`; still unsettled, `task_stopped` false |
+| done, stopped (A11) | `done` and unsettled, any stop, or ECS shows no such task and its record retention has passed | still `done`; `charged_ms` from ECS, or the full bound; `settled`; `task_stopped`; `cleanup_due` now |
 | stopped, success | `running`, exit 0, result read, outputs checked, not retired | `done`; `charged_ms` from ECS; `settled`; `task_stopped`; `cleanup_due` now |
 | stopped, failure | `running`, any other stop | `failed` with the error from the result object if one exists; otherwise from the exit codes ECS reports (astra R7-2): `codec` exit 75 is `grant_expired`, `deadline` exited first is `deadline_exceeded`, anything else is `engine_failed`; `charged_ms` from ECS; `settled`; `task_stopped`; `cleanup_due` now |
 | unknown | `running`, ECS shows no such task and its record retention has passed | `failed` (`engine_lost`); `charged_ms` the full bound; `settled`; `task_stopped`; `cleanup_due` when the grant expires |
 | cleanup | `cleanup_due` reached | the result object deleted, and the three outputs unless the row is `done`; `cleanup_due` cleared |
-| retire | any row of an app, account or store being removed | `retired_at` set; a `queued` row becomes `failed` uncharged; a `running` row's task is stopped and the row settles by the rows above |
+| retire | any row of an app, account or store being removed | `retired_at` set; a `queued` row becomes `failed` uncharged; the task of a `running` row, or of a `done` one not yet stopped (A11), is stopped and the row settles by the rows above |
 
 - **Dispatch** is a console pass: the oldest `queued` row of the account
   served least recently, within the limits of §7.2. Under the store walk lock
@@ -302,7 +304,8 @@ bytes, preset, bucket, `state`, `execution_id`, `task_arn`, `dispatched_at`,
   in its own transaction. One return to `queued` for a retryable cause adds a
   counter and no obligation **(my call)**. A task that ran and failed is
   never retried.
-- **Commit.** For exit 0 the console reads the result object (§5.4) and HEADs
+- **Commit.** While the task runs (A11), and again for exit 0 if the row is
+  not `done` by then, the console reads the result object (§5.4) and HEADs
   the three outputs against the sizes it reports. A retired row never
   commits `done`.
 - **Cleanup** runs only after the task is confirmed stopped, so nothing is
@@ -321,10 +324,12 @@ bytes, preset, bucket, `state`, `execution_id`, `task_arn`, `dispatched_at`,
 **Invariants.**
 
 - **I1. Discoverable.** Every job that is not terminal and settled is a
-  `queued` or `running` row, and the pass finds work only by querying rows.
+  `queued` or `running` row, or a `done` one whose task has yet to stop (A11),
+  and the pass finds work only by querying rows.
 - **I2. Charged exactly once.** `settled` goes from false to true in the
   transaction that writes `charged_ms` and the terminal state, and nothing
-  writes `charged_ms` afterwards.
+  writes `charged_ms` afterwards. A row that was already `done` (A11) keeps
+  that state in the same transaction.
 - **I3. Never undercharged.** `charged_ms` is at least the time ECS reports
   the task ran, or the row's full bound when ECS cannot say.
 - **I4. Obligations retained.** A row that is unsettled, has `cleanup_due`
@@ -337,6 +342,9 @@ bytes, preset, bucket, `state`, `execution_id`, `task_arn`, `dispatched_at`,
 - **I7. Store lifetime (astra R3-4).** No row is admitted, dispatched or
   committed against a store incarnation other than its own, and a store is
   not destroyed while one of its rows has `task_stopped` false.
+- **I10. Done is an answer (A11).** A row that becomes `done` stays `done`,
+  with the same execution, result and source length, whatever its task does
+  afterwards.
 
 **The simulation.** The plan's first build task is `internal/sim/mediajobs`: a
 randomized interleaving of submit, dispatch, launch rejection, an ambiguous
@@ -377,8 +385,8 @@ R4-4, R6-3)**.
 - **The result object (paul R-F)** carries the probe facts, the output sizes
   and ETags, the ffmpeg version, or a named error. It lives in the deployment
   bucket, where no tenant can write, so an app cannot forge the duration its
-  plan is charged for. The console reads it once with its own role, bounded
-  to 64 KB, and deletes it in cleanup. It is a message, not state: the row is
+  plan is charged for. The console reads it with its own role, on each
+  pass until the row is `done` or settled (A11), bounded to 64 KB, and deletes it in cleanup. It is a message, not state: the row is
   the authority.
 - `writes_denied` is refused at the door and again at dispatch. A store that
   becomes write-denied later lets that one execution finish.
@@ -646,8 +654,8 @@ no route or name resolution beyond the three AWS services, no console, no
 other box, no later execution to wait for, and no more time than the job's
 deadline plus the stop grace, short of escaping its container inside the
 task's microVM **(astra R5-1)**. Its worst outcome is bad output and a false
-result for the one job whose input attacked it; the engine time is still
-charged from ECS.
+result for the one job whose input attacked it, and so a wrong length in the
+charge for that job, which is by its source's length (§7.3, A2, A11).
 
 ## 7. Limits, metering and sizing
 
@@ -1132,7 +1140,8 @@ the outputs. Store destroy gains the refusal of §5.3.
     next midnight UTC and removes objects asynchronously after that, so
     the rules bound nothing to the hour; they make sure a result nothing
     else removes does not stay for good. The console reads a result only
-    while ECS still has the stopped task's record, well under a day.
+    while the task runs (A11) or ECS still has the stopped task's record,
+    well under a day.
   - **What remains.** S3 checks a presigned request's expiry when the
     request begins, so a PUT begun just before the grant bound can
     complete after the cleanup, however long it takes to send. A result
@@ -1247,6 +1256,68 @@ the outputs. Store destroy gains the refusal of §5.3.
     `MaxDeadline` and the grant's expiry) are fixed above and in the
     test, without another round (stopping rule 1). It found the census
     clean and judged the open LiveKit point not blocking.
+
+- **A11. A job is `done` when its files are, not when its machine is**
+  (2026-12-24; Paul's go to build). It changes §5.3's transitions, I1 and I2,
+  and adds I10.
+  - **Why.** Measured on dev with v0.70.0 and a 4-minute 1080p source: the
+    codec ended at 15:05:25.7, ECS showed its containers stopped about 10 s
+    later, and gave the task a stop time only at 15:05:49.5, 24 s after the
+    codec. With the 5-second pass and a 3-second poll the app waited about
+    28 s for files that were already in its store.
+  - **The rule.** The codec writes its result object last, after every output
+    and before it exits. So each pass reads the result of every running,
+    unretired row whose task has started and not stopped. When it parses,
+    reports success and passes the checks a stopped row's result passes (a
+    source no longer than the grant, each output there with the reported size
+    and ETag), the row becomes `done`. Nothing else about it moves: its place,
+    its reservation, its cleanup and any teardown of its store wait for
+    `task_stopped`, as before.
+  - **Settling.** When ECS reports the stop, or its record is past retention,
+    one more transaction writes `charged_ms`, `settled`, `task_stopped`,
+    `ended_at` and `cleanup_due`. A `done` row is charged by its source's
+    length (§7.3), which is known when it finishes, so no charge changes; it
+    lands in the month the task stopped, as before.
+  - **What the task does afterwards does not matter.** A bad exit or the
+    deadline after a checked result leaves the row `done` (I10). Before A11
+    such a row failed, and it still does when no pass saw the result before
+    the stop; widening `done` to those exits is a separate decision.
+  - **Exit 0 no longer backs up a result.** Whoever holds an execution's
+    transfers (a compromised codec, or a principal that may describe its
+    task) could write three outputs and a success result while the encode
+    runs, reporting any length up to the grant, and the row would be `done`
+    and charged by it even if the codec then failed. Before A11 that exit
+    failed the row, charged at its runtime. It is the under-reporting A2
+    accepts, by the same holders, for that one job. The app cannot do it: it
+    has no write to the results bucket.
+  - **Failures still wait for the stop.** Their code can come from the exit
+    codes, which only a stopped task has. No result yet is the ordinary
+    answer while a task runs, and is not logged.
+  - **Teardowns.** Retire's first phase now marks every unsettled row, so a
+    row finished early is retired with the running ones, its task is stopped,
+    and it stays `done`. Without that, a reaped account whose only live row
+    had finished early would hold no retired row, and `retireGone` finds an
+    account only by one. The cost: if a teardown is refused for that row and
+    then given up, the job's GET answers 404 and a repeat POST 409
+    `store_changed`, though its files remain, until the row is pruned 90
+    days later. A running job's row already does the same.
+  - **Counts.** `system media status` counts such a row as running, since it
+    holds a place. The per-account limit on active jobs (§7.2) counts queued
+    and running rows, so it frees a few seconds sooner; the places do not.
+  - **Cost.** One small GET per running job per pass, and three HEADs once.
+    They run after every stopped row has settled, and a results bucket that
+    fails to answer ends them for that pass. A HEAD that times out holds the
+    pass for its 30 s bound for each finished row, as it already did for a
+    stopped one.
+  - **Rolling a console back.** A console from before A11 cannot settle a row
+    that is `done` with its task unconfirmed: the row would hold its place
+    and refuse its store's teardown until a console with A11 runs again. Such
+    a row exists for about 30 s after each conversion. Nothing pauses
+    dispatch, so go back when `system media status` shows nothing queued or
+    running; a row caught by it settles once a console with A11 runs again.
+  - **The simulation** gains a codec that writes its result while its task
+    runs, followed by a clean exit, a bad one, the deadline, a teardown or a
+    record that expires unseen, and checks I10.
 
 ## 12. Decisions for Paul
 

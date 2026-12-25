@@ -22,7 +22,7 @@ var chargeWeightSQL = fmt.Sprintf(`(CASE WHEN weight_tenths > 0 THEN weight_tent
 	media.PresetVideo720p, media.WeightTenths(media.PresetVideo720p, false),
 	media.PresetAudioAAC, media.WeightTenths(media.PresetAudioAAC, false))
 
-// reserveWeightSQL is a running row's weight in tenths, by its class
+// reserveWeightSQL is a dispatched, unsettled row's weight in tenths, by its class
 // (media.ReserveWeightTenths): the long video class at the weight above
 // 1080p, since nothing is known of the picture before the probe.
 var reserveWeightSQL = func() string {
@@ -42,16 +42,16 @@ const stopGraceS = int64(media.StopGrace / time.Second)
 
 // usageSQL is an account's units in the month [?, ?): charged is every
 // settled row that ended in it, a done row by w × source_ms and any other
-// by w × charged_ms, w its charge weight; reserved is every running
+// by w × charged_ms, w its charge weight; reserved is every dispatched
 // unsettled row's w × max(granted_s, deadline_s + stop grace) in
-// milliseconds, w its class's reservation weight, whatever month it was
+// milliseconds, a done row whose task has yet to stop included, w its class's reservation weight, whatever month it was
 // dispatched in. A charge weight is never above its class's reservation
 // weight (media.ChargeWeightTenths), so settling never adds to what a
 // running row held.
 var usageSQL = fmt.Sprintf(`SELECT
 	COALESCE(SUM(CASE WHEN settled = 1 AND ended_at >= ? AND ended_at < ?
 		THEN %[1]s * (CASE WHEN state = 'done' THEN source_ms ELSE charged_ms END) ELSE 0 END), 0),
-	COALESCE(SUM(CASE WHEN settled = 0 AND state = 'running' AND execution_id != ''
+	COALESCE(SUM(CASE WHEN settled = 0 AND state IN ('running', 'done') AND execution_id != ''
 		THEN %[2]s * MAX(granted_s, deadline_s + %[3]d) * 1000 ELSE 0 END), 0)
 	FROM media_jobs WHERE account = ?`, chargeWeightSQL, reserveWeightSQL, stopGraceS)
 

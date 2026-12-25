@@ -1,7 +1,7 @@
 // Package mediajobs is the media conversion job table's simulation (plan 2
 // Task 1, spec §5.3): randomized interleavings of the real transition code
 // in internal/mediajobs against fake engine, grants and stores, checking
-// I1 to I9 after every step.
+// I1 to I10 after every step.
 //
 // MEDIASIM_SEEDS sets the seed count (default 200); MEDIASIM_SEED=n runs
 // one seed and prints its trace.
@@ -53,6 +53,10 @@ var eventFloors = map[string]int{
 	"expired":                     50,
 	"misconfigured":               120,
 	"requeued":                    130,
+	"finished-before-stop":        10,
+	"finished-then-bad-exit":      6,
+	"finished-then-lost":          2,
+	"finished-then-retired":       2,
 	"hidden":                      4,
 	"list-empty-task-hidden":      15,
 	"engine-lost-observed":        4,

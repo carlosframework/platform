@@ -179,6 +179,40 @@ func cleanAtGrantBound(t *testing.T, f *mediaDoorFixture, w *mediaPassWorker, r 
 	w.tick(4, bound.Sub(f.clock))
 }
 
+// TestMediaPassAnswersBeforeTheTaskStops: once the codec has written its
+// result, the next pass answers the job done with its outputs, while ECS
+// still shows the task running (spec §11 A11), and a bad exit seen later
+// does not take the answer back.
+func TestMediaPassAnswersBeforeTheTaskStops(t *testing.T) {
+	f := newMediaDoor(t, "code-media-pass-early")
+	sub := f.submit(mediaTestKey)
+	w := startMediaPass(f)
+	r := f.onlyRow()
+	if err := f.engine.Start(r.arn, f.clock.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	f.codecWrites(r, "")
+	w.tick(2, 5*time.Second)
+	settled := func() (n int) {
+		t.Helper()
+		if err := f.st.db.QueryRow(`SELECT settled + task_stopped FROM media_jobs`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	early := f.get(sub.job.ID)
+	if early.status != http.StatusOK || early.job.State != "done" || len(early.job.Outputs) != 3 || settled() != 0 {
+		t.Fatalf("GET = %d %s, settled + task_stopped %d: want done with three outputs, and unsettled", early.status, early.raw, settled())
+	}
+	if err := f.engine.Finish(r.arn, f.clock.Add(20*time.Second), media.ExitFailed); err != nil {
+		t.Fatal(err)
+	}
+	w.tick(3, 25*time.Second)
+	if got := f.get(sub.job.ID); got.status != http.StatusOK || got.raw != early.raw || settled() != 2 {
+		t.Fatalf("GET = %d %s, settled + task_stopped %d: want the same answer, and settled", got.status, got.raw, settled())
+	}
+}
+
 // TestMediaPassRunsTheLifecycle: the worker takes a job the door admitted
 // from queued to done over three passes, keeps the three outputs, and
 // deletes the result object in the first pass at the grant bound.

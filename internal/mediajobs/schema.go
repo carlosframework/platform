@@ -4,8 +4,9 @@ package mediajobs
 // transactions (spec §5.3). Times are Unix milliseconds; task_stopped
 // starts 1 so a queued row never counts toward capacity. weight_tenths is
 // the weight a settled row was charged at (media.ChargeWeightTenths, spec
-// §11 A7), written in the transaction that settles a charged row; 0 on an
-// unsettled row, on one settled with no charge, and on a row settled
+// §11 A7), written in the transaction that settles a charged row, or that makes it
+// done before its task stopped (spec §11 A11); 0 on any other unsettled
+// row, on one settled with no charge, and on a row settled
 // before the column existed, which is charged at its preset's weight
 // (metering.go). prior_execution and prior_cleanup_due are the cleanup
 // duty of an execution the row gave up when it went back to queued after

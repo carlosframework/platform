@@ -24,7 +24,7 @@ import (
 // in-memory SQLite database, the engine and grants fakes, a fake store
 // guard with a real mutex per app, two accounts of two apps each, and a
 // fake clock. Actions (actions_test.go) drive it; check
-// (invariants_test.go) evaluates I1 to I9 after every step from raw rows
+// (invariants_test.go) evaluates I1 to I10 after every step from raw rows
 // and the fakes' records, never through the job table's own queries.
 
 var (
@@ -296,11 +296,12 @@ type world struct {
 	cleanedOutputs map[string]bool     // "bucket/key" of each output the job table's cleanup deleted
 	recGrants      *recGrants
 	mayExist       map[string]bool // executions with a Run not definitively rejected: a task may exist, or appear later
+	wrote          map[string]bool // executions whose codec wrote its outputs and success result (create-only, so once)
 	observed       map[string]bool // executions whose task the job table was shown: an ARN from Run, or ListByStartedBy found it
 	reported       map[string]bool // executions whose codec wrote a result that parses, with source facts
 	hi             map[string]bool // of those, the ones whose facts are above 1080p (spec §11 A7)
 	readNow        map[string]bool // executions whose result the job table read since the last check
-	readAtEnd      map[string]bool // executions whose row settled in a check step whose reads included its result
+	readAtEnd      map[string]bool // executions whose row settled, or became done before it settled, in a check step whose reads included its result
 
 	retireOnRead string                // recGrants retires this execution's app once its result has been read (a teardown racing the settlement)
 	ecs          map[string]media.Task // the last record ECS showed for each execution, kept after it expires
@@ -330,7 +331,7 @@ func buildWorld(seed int64, rng *rand.Rand, verbose bool, limits media.Limits, a
 		seed: seed, rng: rng, verbose: verbose, now: simStart,
 		limits: limits, allowance: allow,
 		keys: map[appRef][]string{}, purging: map[appRef]bool{},
-		mayExist: map[string]bool{}, observed: map[string]bool{}, reported: map[string]bool{}, hi: map[string]bool{},
+		mayExist: map[string]bool{}, wrote: map[string]bool{}, observed: map[string]bool{}, reported: map[string]bool{}, hi: map[string]bool{},
 		readNow: map[string]bool{}, readAtEnd: map[string]bool{},
 		ecs: map[string]media.Task{}, prev: map[string]row{},
 		transfers: map[string]media.Transfers{}, outputsOf: map[string][]string{}, cleanedResults: map[string]bool{}, cleanedOutputs: map[string]bool{},

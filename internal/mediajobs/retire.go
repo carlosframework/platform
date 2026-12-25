@@ -25,14 +25,17 @@ func (s Scope) args(extra ...any) []any {
 // It runs in two phases, so a teardown refused while tasks stop hides as
 // little as it can (plan 2 Task 7 fix round 1):
 //
-//  1. Every call: in one transaction each non-terminal row of the scope
-//     (queued or running) gets retired_at, and a queued one becomes failed
-//     retired, settled and uncharged. Then, outside it, every retired row
+//  1. Every call: in one transaction each unsettled row of the scope gets
+//     retired_at (queued, running, and done with its task yet to stop), and
+//     a queued one becomes failed retired, settled and uncharged. A done
+//     one stays done. It is retired here, not in phase 2, because its task
+//     holds the teardown up, and because an account that is already gone is
+//     found again only by a row that is retired (retireGone). Then, outside it, every retired row
 //     of the scope with an ARN and a live task is stopped; it settles on a
 //     later Track. With a nil engine nothing is stopped and the count is
 //     still answered.
 //  2. Only when pending is 0, counted in the same transaction that marks
-//     them: the scope's terminal rows (done or failed) get retired_at too,
+//     them: the scope's settled rows (done or failed) get retired_at too,
 //     immediately before the teardown. While pending is above 0 they are
 //     left as they are, so a refused teardown keeps its done jobs visible
 //     and repeatable. A teardown that then fails leaves them retired, the
@@ -49,7 +52,7 @@ func (j *Jobs) Retire(ctx context.Context, s Scope, now time.Time) (pending int,
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE media_jobs SET retired_at = ?
-			WHERE `+scopeWhere+` AND retired_at = 0 AND state = 'running'`, s.args(ms)...)
+			WHERE `+scopeWhere+` AND retired_at = 0 AND settled = 0`, s.args(ms)...)
 		return err
 	})
 	if err != nil {

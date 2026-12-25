@@ -13,16 +13,20 @@ import (
 // The invariants, verbatim from spec §5.3 and plan 2 Task 1:
 //
 //   - I1. Discoverable. Every job that is not terminal and settled is a
-//     queued or running row, and the pass finds work only by querying
-//     rows. Checked: such a row's state is queued or running, and every
+//     queued or running row, or a done one whose task has yet to stop
+//     (A11), and the pass finds work only by querying rows. Checked: such
+//     a row's state is one of those, a done one holding its task's ARN
+//     with task_stopped 0, and every
 //     task ECS shows running belongs to a row with that execution and
 //     task_stopped 0, and no execution is Run more than GrantMintSlack
 //     after its row's dispatch (a stalled launch the row's recovery and
 //     cleanup bounds no longer cover).
 //   - I2. Charged exactly once. settled goes from false to true in the
 //     transaction that writes charged_ms and the terminal state, and
-//     nothing writes charged_ms afterwards. Checked: settled exactly when
-//     terminal; no charge on an unsettled row; a settled row's state,
+//     nothing writes charged_ms afterwards; a row done before its task
+//     stopped settles in the transaction that writes charged_ms (A11).
+//     Checked: a settled row is terminal (I1 holds the converse, bar such
+//     a row); no charge on an unsettled row; a settled row's state,
 //     charged_ms, source_ms, error and weight_tenths never change.
 //   - I3. Never undercharged. charged_ms is at least the time ECS reports
 //     the task ran, or the row's full bound when ECS cannot say. Amended
@@ -84,7 +88,13 @@ import (
 //     ECS's record shows its task stopped, or no Run of its execution
 //     could have made a task (none was made, or it was definitively
 //     rejected), or it settles engine_lost past its bound; it goes back to
-//     queued only on the first two. Each execution is Run at most once.
+//     queued only on the first two. A done row past the same bound is
+//     freed as engine_lost would be, still done (A11). Each execution is
+//     Run at most once.
+//   - I10. Done is an answer (§11 A11). A row that is done before its task
+//     stopped stays done, with the same execution, result, source_ms and
+//     weight, whatever its task does afterwards; once it has settled, I2
+//     holds it.
 //
 //   - R1. Results never outlive their job (spec §5.3, §5.4, §11 A8; drills
 //     F1). A result object or output the job table's cleanup deleted is
@@ -264,7 +274,7 @@ func monthStart(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
 }
 
-// check evaluates I1 to I9 and keeps the snapshot the cross-step checks
+// check evaluates I1 to I10 and keeps the snapshot the cross-step checks
 // (I2, I4, and I7's transitions) compare against.
 func check(w *world) {
 	rows := w.readRows()
@@ -279,14 +289,17 @@ func check(w *world) {
 		}
 	}
 	tasks := w.engine.Tasks()
+	shown := map[string]bool{} // executions ECS still has a record of
 	for _, t := range tasks {
 		w.ecs[t.StartedBy] = t
+		shown[t.StartedBy] = true
 	}
 
 	// I1.
 	for _, r := range rows {
-		if !(r.terminal() && r.Settled) && r.State != "queued" && r.State != "running" {
-			w.fail("I1", "row %s is %q, settled %v: not terminal and settled, yet neither queued nor running", shortID(r.JobID), r.State, r.Settled)
+		finished := r.State == "done" && !r.TaskStopped && r.TaskARN != ""
+		if !(r.terminal() && r.Settled) && r.State != "queued" && r.State != "running" && !finished {
+			w.fail("I1", "row %s is %q, settled %v, task_stopped %v: not terminal and settled, yet no query of the pass finds it", shortID(r.JobID), r.State, r.Settled, r.TaskStopped)
 		}
 	}
 	for _, t := range tasks {
@@ -300,7 +313,7 @@ func check(w *world) {
 
 	// I2.
 	for _, r := range rows {
-		if r.Settled != r.terminal() {
+		if r.Settled && !r.terminal() {
 			w.fail("I2", "row %s is %q with settled %v", shortID(r.JobID), r.State, r.Settled)
 		}
 		if !r.Settled && r.ChargedMS != 0 {
@@ -311,11 +324,13 @@ func check(w *world) {
 		if !p.Settled {
 			continue
 		}
-		if r, ok := cur[id]; ok && (!r.Settled || r.State != p.State || r.ChargedMS != p.ChargedMS || r.SourceMS != p.SourceMS || r.Error != p.Error || r.WeightTenths != p.WeightTenths) {
+		if r, ok := cur[id]; ok && (!r.Settled || r.State != p.State || r.ChargedMS != p.ChargedMS || r.SourceMS != p.SourceMS || r.Error != p.Error || r.WeightTenths != p.WeightTenths || r.Execution != p.Execution || r.Result != p.Result) {
 			w.fail("I2", "settled row %s changed: %s %d ms (source %d, %q, weight %d) became %s %d ms (source %d, %q, weight %d), settled %v",
 				shortID(p.JobID), p.State, p.ChargedMS, p.SourceMS, p.Error, p.WeightTenths, r.State, r.ChargedMS, r.SourceMS, r.Error, r.WeightTenths, r.Settled)
 		}
 	}
+
+	checkAnswers(w, rows, cur, shown)
 
 	// I3.
 	for _, r := range rows {
@@ -348,6 +363,8 @@ func check(w *world) {
 				w.fail("I3", "row %s charged %d ms, ECS reports %d ms", shortID(r.JobID), r.ChargedMS, ran)
 			}
 		case !seen:
+			// A done row whose record expired after the checker saw its stop
+			// is above: its full bound is TestDoneBeforeItsTaskStops's.
 			if r.ChargedMS < bound {
 				w.fail("I3", "row %s charged %d ms, ECS cannot say, full bound %d ms", shortID(r.JobID), r.ChargedMS, bound)
 			}
@@ -377,8 +394,8 @@ func check(w *world) {
 		t, seen := w.ecs[p.Execution]
 		stopped := seen && t.Stopped
 		noTask := !w.mayExist[p.Execution]
-		lost := r.Error == media.CodeEngineLost && w.now.After(lostBound(p))
-		// lost is a failed row, so a row back to queued needs stopped or
+		lost := (r.Error == media.CodeEngineLost || p.State == "done") && w.now.After(lostBound(p))
+		// lost is a failed row, or one done already, so a row back to queued needs stopped or
 		// noTask.
 		if !stopped && !noTask && !lost {
 			w.fail("I9", "row %s freed its place (%s %q) while a task of execution %s might exist, before its bound", shortID(p.JobID), r.State, r.Error, shortID(p.Execution))
@@ -395,13 +412,13 @@ func check(w *world) {
 	}
 
 	// I3 (weight) and I8 (weight): the weight a charged row settles at.
-	// A row first seen settled takes the reads of this step as the ones
-	// its settlement made.
+	// A row first seen settled, or done, takes the reads of this step as
+	// the ones its settlement made.
 	for _, r := range rows {
-		if !r.Settled || r.Execution == "" {
+		if !r.terminal() || r.Execution == "" {
 			continue
 		}
-		if p, had := w.prev[r.id()]; !had || !p.Settled {
+		if p, had := w.prev[r.id()]; !had || !p.terminal() {
 			w.readAtEnd[r.Execution] = w.readNow[r.Execution]
 		}
 		if r.State != "done" && r.ChargedMS == 0 {
@@ -422,7 +439,7 @@ func check(w *world) {
 		case got != want:
 			w.fail("I3", "row %s %s %q is charged at weight %d, want %d from the result its settlement read", shortID(r.JobID), r.State, r.Error, got, want)
 		}
-		if p, had := w.prev[r.id()]; had && !p.Settled {
+		if p, had := w.prev[r.id()]; had && !p.terminal() {
 			switch {
 			case got == simVideoHiWeight:
 				w.events["charged-above-1080p"]++
@@ -543,7 +560,7 @@ func check(w *world) {
 		switch {
 		case r.Settled && r.EndedAt >= month.UnixMilli() && r.EndedAt < next.UnixMilli():
 			used[r.Account] = satAdd(used[r.Account], charge(r))
-		case !r.Settled && r.State == "running":
+		case !r.Settled && (r.State == "running" || r.State == "done"):
 			used[r.Account] = satAdd(used[r.Account], reservation(r))
 		}
 		if r.Settled {
@@ -587,6 +604,40 @@ func check(w *world) {
 
 	w.prev = cur
 	w.readNow = map[string]bool{}
+}
+
+// checkAnswers checks I10 over cur, the rows by id, and counts how jobs
+// done before their task stopped ended. shown is the executions ECS still
+// has a record of.
+func checkAnswers(w *world, rows []row, cur map[string]row, shown map[string]bool) {
+	for id, p := range w.prev {
+		r, ok := cur[id]
+		if !ok || p.State != "done" || p.Settled {
+			continue
+		}
+		if r.State != "done" || r.Error != "" || r.Execution != p.Execution || r.Result != p.Result || r.SourceMS != p.SourceMS || r.WeightTenths != p.WeightTenths {
+			w.fail("I10", "row %s was answered done and became %s %q (source %d ms, weight %d, was %d ms, weight %d)",
+				shortID(p.JobID), r.State, r.Error, r.SourceMS, r.WeightTenths, p.SourceMS, p.WeightTenths)
+		}
+		if !r.Settled {
+			continue
+		}
+		t, seen := w.ecs[r.Execution]
+		switch {
+		case !shown[r.Execution]:
+			w.events["finished-then-lost"]++
+		case seen && !(t.CodecExit != nil && *t.CodecExit == media.ExitDone):
+			w.events["finished-then-bad-exit"]++
+		}
+		if r.RetiredAt > 0 {
+			w.events["finished-then-retired"]++
+		}
+	}
+	for _, r := range rows {
+		if r.State == "done" && !r.Settled && w.prev[r.id()].State != "done" {
+			w.events["finished-before-stop"]++
+		}
+	}
 }
 
 // checkCleanupDuties checks R2 and R1 (spec §11 A8).

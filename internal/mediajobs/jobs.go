@@ -515,7 +515,8 @@ func (j *Jobs) dispatchAll(ctx context.Context, class string, now time.Time) err
 }
 
 // Summary counts the deployment's jobs for system media status: queued
-// and running rows by class, and the rows that ended done or failed in the
+// and running rows by class (a done row counts as running until its task
+// has stopped, as it still holds its place), and the rows that ended done or failed in the
 // last 24 hours, the failures by code.
 func (j *Jobs) Summary(ctx context.Context, now time.Time) (Summary, error) {
 	s := Summary{
@@ -523,7 +524,8 @@ func (j *Jobs) Summary(ctx context.Context, now time.Time) (Summary, error) {
 		Running:      map[string]int{media.ClassShort: 0, media.ClassLong: 0},
 		FailedByCode: map[string]int{},
 	}
-	rs, err := j.db.QueryContext(ctx, `SELECT state, class, COUNT(*) FROM media_jobs WHERE state IN ('queued', 'running') GROUP BY state, class`)
+	rs, err := j.db.QueryContext(ctx, `SELECT state, class, COUNT(*) FROM media_jobs
+		WHERE state IN ('queued', 'running') OR (state = 'done' AND settled = 0) GROUP BY state, class`)
 	if err != nil {
 		return Summary{}, err
 	}

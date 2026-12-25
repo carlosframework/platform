@@ -46,6 +46,7 @@ var actions = []action{
 	{"script-launch", 4, actScript},
 	{"start", 8, actStart},
 	{"fail-start", 2, actFailStart},
+	{"write-result", 8, actWriteResult},
 	{"finish-done", 8, actFinishDone},
 	{"finish-error", 3, actFinishError},
 	{"finish-grant-expired", 2, actFinishGrantExpired},
@@ -326,14 +327,13 @@ func actFailStart(w *world) bool {
 	return true
 }
 
-// actFinishDone: codec exit 0 with outputs and a result. One finish in five
-// is hostile, reporting a duration of -1 ms, 0, the grant plus 1 ms,
-// math.MaxInt64 or 1 ms; one in eight writes a result over 64 KiB.
-func actFinishDone(w *world) bool {
-	_, running, _ := w.tasksBy()
-	t, ok := pickTask(w, running)
-	if !ok {
-		return false
+// codecWrites plays the codec's last act before it exits: the outputs and
+// a success result, once per execution, as its transfers are create-only.
+// One in five is hostile, reporting a duration of -1 ms, 0, the grant plus
+// 1 ms, math.MaxInt64 or 1 ms; one in eight writes a result over 64 KiB.
+func (w *world) codecWrites(t media.Task) bool {
+	if w.wrote[t.StartedBy] {
+		return true
 	}
 	_, p, ok := w.lastRequest(t.StartedBy)
 	if !ok {
@@ -357,14 +357,97 @@ func actFinishDone(w *world) bool {
 	if !w.codecSucceedsAs(t.StartedBy, d, pad, pic) {
 		return false
 	}
+	w.wrote[t.StartedBy] = true
+	w.logf("codec of %s wrote its result, duration %d ms, %dx%d (%s)", t.ARN, d, pic.Width, pic.Height, kind)
+	return true
+}
+
+// actWriteResult: the codec has written its outputs and result and its
+// task still runs, as ECS shows it for some seconds (spec §11 A11). A
+// pending task is started first when none runs. Most times a pass reads
+// the result there and then, and what becomes of the task follows, the
+// rarer ends drawn here because the other actions seldom reach them: a bad
+// exit, a teardown of its app, or a record that expires while the console
+// is down. Else the task is left to any later action.
+func actWriteResult(w *world) bool {
+	pending, running, _ := w.tasksBy()
+	var ts []media.Task
+	for _, t := range running {
+		if !w.wrote[t.StartedBy] {
+			ts = append(ts, t)
+		}
+	}
+	t, ok := pickTask(w, ts)
+	if !ok {
+		if t, ok = pickTask(w, pending); !ok {
+			return false
+		}
+		if err := w.engine.Start(t.ARN, w.now); err != nil {
+			w.fail("MODEL", "start %s: %v", t.ARN, err)
+			return false
+		}
+	}
+	if !w.codecWrites(t) {
+		return false
+	}
+	if w.rng.Intn(4) == 0 {
+		return true
+	}
+	actTrack(w)
+	check(w)
+	switch w.rng.Intn(6) {
+	case 0:
+		w.finishTask(t, media.ExitFailed)
+	case 1:
+		for _, r := range w.readRows() {
+			if r.Execution == t.StartedBy {
+				w.teardown("destroy", r.app())
+			}
+		}
+	case 2:
+		w.finishTask(t, media.ExitDone)
+		check(w) // the checker sees the stop; the console, down, does not
+		for _, r := range w.readRows() {
+			if at := lostBound(r); r.Execution == t.StartedBy && at.After(w.now) {
+				w.now = at.Add(time.Second)
+			}
+		}
+		if err := w.engine.Expire(t.ARN); err != nil {
+			w.fail("MODEL", "expire %s: %v", t.ARN, err)
+		}
+		w.events["expired"]++
+		w.logf("engine record of %s expired unseen", t.ARN)
+	}
+	return true
+}
+
+// finishTask ends a running task's codec with exit.
+func (w *world) finishTask(t media.Task, exit int) {
+	if err := w.engine.Finish(t.ARN, w.now, exit); err != nil {
+		w.fail("MODEL", "finish %s: %v", t.ARN, err)
+		return
+	}
+	w.logf("engine finish %s exit %d after its result", t.ARN, exit)
+}
+
+// actFinishDone: codec exit 0, its outputs and result written now unless
+// they already were.
+func actFinishDone(w *world) bool {
+	_, running, _ := w.tasksBy()
+	t, ok := pickTask(w, running)
+	if !ok || !w.codecWrites(t) {
+		return false
+	}
 	if err := w.engine.Finish(t.ARN, w.now, media.ExitDone); err != nil {
 		w.fail("MODEL", "finish %s: %v", t.ARN, err)
 		return false
 	}
-	w.logf("engine finish %s exit 0, duration %d ms, %dx%d (%s)", t.ARN, d, pic.Width, pic.Height, kind)
+	w.logf("engine finish %s exit 0", t.ARN)
 	return true
 }
 
+// actFinishError: codec exit 1 with a result naming a handler error, or,
+// when it had already written its success, with that result left as it is.
 func actFinishError(w *world) bool {
 	_, running, _ := w.tasksBy()
 	t, ok := pickTask(w, running)
@@ -383,7 +466,11 @@ func actFinishError(w *world) bool {
 	if w.rng.Intn(2) == 0 {
 		pic = &pictures[w.rng.Intn(len(pictures))]
 	}
-	w.codecFails(t.StartedBy, code, pic)
+	if w.wrote[t.StartedBy] {
+		code = "after its result"
+	} else {
+		w.codecFails(t.StartedBy, code, pic)
+	}
 	if err := w.engine.Finish(t.ARN, w.now, media.ExitFailed); err != nil {
 		w.fail("MODEL", "finish %s: %v", t.ARN, err)
 		return false
