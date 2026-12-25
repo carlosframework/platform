@@ -196,6 +196,15 @@ Your apps — ship and run software on a CARLOS deployment
   skills          the platform's published agent skills: list them, or print one —
                    "carlos skills getting-started" pipes the recipe to an agent
 
+Services your app can use — the platform runs these, so look here before adding your own
+  PDFs            turn HTML or Office files into PDFs, or merge PDFs, with an
+                   HTTP request from your app. There is no command for it:
+                   https://carlosframework.com/docs/pdfs
+  media           convert an uploaded video or audio file so it plays in
+                   browsers: convert | status
+  store scan      check the files people upload for viruses: request | status
+  Guides to these and the rest: https://carlosframework.com/docs
+
 Your deployment — stand up and administer boxes, routes and accounts
   bootstrap       prepare a host: units, dirs, user
   accounts        the tenancy primitive: create | list | migrate
