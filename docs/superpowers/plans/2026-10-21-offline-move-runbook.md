@@ -2,7 +2,7 @@
 
 This is the operator runbook for moving one instance from one region to another with planned downtime, using the pre-copy (`stage`) that v0.28.7 added. It was rewritten on 2026-10-21 from what the first real moves taught. Its commands are the ones that worked on dev and on the flagship on 2026-10-20 and 2026-10-21, with the instance names replaced by placeholders.
 
-It was brought up to date on 2026-12-23 for quick moves slice 1, which changes where a move keeps its copies, what an abort leaves behind and what is refused before the instance goes offline. This file calls that release "the release that carries quick moves slice 1", because its number isn't known yet. What it says about slice 1 comes from the code and its tests. No move has been run on a real box with it, so rehearse on dev first (section 13). The timings in this file are all from before it.
+It was brought up to date on 2026-12-23 for quick moves slice 1, which changes where a move keeps its copies, what an abort leaves behind and what is refused before the instance goes offline. v0.71.0 is the first release that carries it; this file still says "the release that carries quick moves slice 1". It was corrected on 2026-12-26 from the first moves on real boxes with it, on the flagship on v0.71.1 (History). Timings dated 2026-10 are from before slice 1.
 
 The file runs nothing and authorizes nothing. Moving a customer's instance needs Paul's go for that instance, and anything that writes to a box as root needs its own approval (AGENTS.md, "Production infrastructure needs scoped approval"). A step that writes says so in a line that starts **Go:**. Everything else is read-only.
 
@@ -38,7 +38,7 @@ Write every step to the log as it runs, and after any restart, read `carlos move
 - 10. Replica cleanup
 - 11. Rollback
 - 12. Known gaps
-- 13. Rehearsing on dev
+- 13. Rehearsing
 - 14. Telling the customer
 - 15. When a move refuses or stops
 - Appendix A. Setup and helper scripts
@@ -228,6 +228,7 @@ tgt "set -- $H; $(cat "$W/target.box.sh")"
 src "readlink /opt/carlos/live/$H"
 curl -sS -m 30 -D - -o /dev/null --resolve "$H:443:$SRC_IP" "https://$H$PROBE_PATH" | grep -i -E '^HTTP|x-carlos-version'
 for p in instances moves; do echo "target $p/$H/ current objects: $(aws --profile "$PROFILE" s3 ls --recursive "s3://$TGTDATA/$p/$H/" | wc -l)"; done
+echo "source moves/$H/ current objects: $(aws --profile "$PROFILE" s3 ls --recursive "s3://$SRCDATA/moves/$H/" | wc -l)"
 echo "target lock: $(aws --profile "$PROFILE" s3 cp --quiet "s3://$TGTDATA/instances/$H/lock.json" - 2>&1 | head -c 200)"
 tgt "df -B1 --output=avail,pcent / | tail -1"
 ```
@@ -239,6 +240,7 @@ Pass, every item:
 - **The route:** `registry routes [] timers 0`.
 - **A parked directory:** `/data/.offline-moves/<host>` absent, or holding only `<move-id>/target/` from an earlier aborted move. That one does not block: the retry on 2026-10-21 passed with it in place. If the instance has lived on this box before, it also holds that move's `<move-id>/source/` and `<move-id>/sealer/`, which don't block either. A `<move-id>/verify/` of a move that has ended is expected too, if this box was down when that move was aborted (section 12). Anything else under it is a STOP.
 - **The UK bucket prefixes:** 0 current objects under `instances/<host>/` and `moves/<host>/` in the target data bucket, and no `lock.json`. Versions and delete markers left by an earlier aborted move are fine, and so are the four files an aborted move keeps under `moves/@offline/<host>/<move-id>/` (15.5). If the instance has lived in this region before, a `lock.json` with a `moved:<move-id>` owner that expired in 1970 is expected too, and any other file at `instances/<host>/` means section 10 was never done. For anything at `moves/<host>/`, see 2.6.
+- **The source bucket:** 0 current objects under `moves/<host>/` in the source data bucket too. If the source box ever has to restore the instance, after an abort and a lost local database for example, it copies whatever is there over the instance's own backup. Anything there is a STOP (2.6).
 - **Region HA data:** no `head.json` under `instances/<host>/` in the target data bucket (15.6).
 - **Disk:** at least twice the replica's total size free on the target. It holds the staged copy and then the live replica.
 - **Capabilities and switches, again for this move:** run 2.2 and 2.3 for the source and the target before each instance, not only once per session. Both boxes list `offline-move-2` and `offline-stage-2`, and neither has a claim or Phase 1 switch (`claim lines: 0`, `phase1 lines: 0`, `edge env claim/phase1 vars: 0`).
@@ -337,7 +339,7 @@ MV run "--resume $ID --no-finish --probe-path $PROBE_PATH --log $LOG"; echo "run
 **What it decides on its own.**
 
 - Before `open`, a failed box, a step over its budget or the first Ctrl-C posts `abort`, follows the move back, posts `finish` and exits 3. Check the source as in section 11.
-- The budgets are drafts until the dev rehearsal sets them: stop 3 min, seal 10 min, landing 5 min, from landed to open 2 min, and 15 min offline in all (`--max-offline`). They run on this process's clock from when it first saw the state, so a resumed `run` starts them again. Read the `offline` row of `status` for the time already spent.
+- The budgets were never close in the rehearsal of 2026-12-26 (stop 39 s, seal 39 s, landing 16 s, open 11 s, 105 s in all), but that instance held only 5 MB. They are: stop 3 min, seal 10 min, landing 5 min, from landed to open 2 min, and 15 min offline in all (`--max-offline`). They run on this process's clock from when it first saw the state, so a resumed `run` starts them again. Read the `offline` row of `status` for the time already spent.
 - A step the console reports ready is posted even when it is over budget, so a slow console never aborts a healthy move.
 - Without `--no-finish`, it posts `finish` by itself after the first 2xx. Nobody compares the timers with the baseline first (section 7), and the `timers` item reads OK even on a box whose registry was put back from before the landing. The rule in section 0 is what makes that acceptable. If you can't be sure nobody broke it, use `--no-finish`.
 - After `open` it never aborts. If no 2xx arrives within 2 minutes, it stops with exit 4 and says to run `finish`. On the releases before slice 1 the first wake took most of a minute at 1.6 to 3.7 GB (end of 5.2), and nobody has timed a large one since, so be ready for this: keep probing through the target as `move.sh` does, then section 7, then `finish`.
@@ -346,7 +348,7 @@ MV run "--resume $ID --no-finish --probe-path $PROBE_PATH --log $LOG"; echo "run
 
 Lines that read like trouble and are not: `no answer, checking where the move stands` (a door's reply was lost; `run` reads `status` and never posts the same door blind), and `no change for 30 s, woke the boxes` (it asked the console to wake the boxes; the `nudge` door bumps the serial and leaves the record alone).
 
-**Exit codes**, as for every `carlos move` verb: `0` open (with `--no-finish`) or finished, `3` moved back, `4` stopped for you to decide, `5` refused before anything was written (by the console at the first status read or the first stage, `--resume` included, or by `carlos` itself: run as root, or with no console), `1` the console could not be reached, refused a status read for good once the move was under way (a revoked token, a host it does not know: read `status`), or the log could not be opened.
+**Exit codes**, as for every `carlos move` verb: `0` open (with `--no-finish`) or finished, `3` moved back, `4` stopped for you to decide, `5` refused before anything was written (by the console at the first status read or the first stage, `--resume` included, or by `carlos` itself: run as root, or with no console). For a refused `--resume` that is only true of this run: the move it was asked to take over can be at any step, offline included, so run `MV status` before anything else, `1` the console could not be reached, refused a status read for good once the move was under way (a revoked token, a host it does not know: read `status`), or the log could not be opened.
 
 **After a dead terminal or a lost session:**
 
@@ -407,7 +409,24 @@ The one wait the script retries is "the report from <box> is not current" (exit 
 | **offline, client-measured** | **147.6** | **190.4** |
 | console's `offline_s` | 99.9 | 117.2 |
 
-So: **about 2.5 to 3 minutes offline at 1.6 to 3.7 GB.** Without `stage` (v0.28.6), the seal of the same 1.6 GB replica took about 6 minutes on its own, and a 27 MB instance with 288 replica objects was offline 164 seconds. On dev, an instance of under a megabyte is offline 30 to 40 seconds.
+**With slice 1**, on the flagship on v0.71.1, 2026-12-26 (seconds, small instances):
+
+| Step | `move.sh`, 45 MB, 18 objects | `run`, 5 MB, 118 objects |
+|---|---|---|
+| final stage | 8.2 | 30 |
+| start | 29.4 | 39 |
+| seal | 41.0 | 39 |
+| flip | 22.6 | 16 |
+| gate | 2.5 | none |
+| open | 13.4 | 11, to the first 2xx |
+| open returned to first 2xx | 3.5 | |
+| **offline, client-measured from `start`** | **114.7** | **105** |
+| no good answer through DNS | 91 | 72 |
+| console's `offline_s` | 97.7 | 104.8 |
+
+The first wake is now quick: 1.3 s, 5 ms of it the restore. `start` and `seal` take 70 to 78 seconds together even for a few MB, and most of that is the source box getting round to the step: it took 22 seconds to hold the row after `start`, and 37 seconds to begin the seal, which then took about 1 second. The instance keeps answering until the box holds it, so visitors see less time offline than the client measures from `start`. No large instance has been moved with slice 1 yet.
+
+Before slice 1: **about 2.5 to 3 minutes offline at 1.6 to 3.7 GB.** Without `stage` (v0.28.6), the seal of the same 1.6 GB replica took about 6 minutes on its own, and a 27 MB instance with 288 replica objects was offline 164 seconds. On dev, an instance of under a megabyte is offline 30 to 40 seconds.
 
 **What the target does, and when.** During `flip` it restores the staged copy once, checks it, and keeps the checked database aside. During `open` it copies the staged replica to the instance's own place, `instances/<host>/` in its bucket, writes down that it did (`control/offline-moves/<host>/<move-id>/promoted.json`), puts the checked database in place and only then lets the instance start. So the first wake finds its database on the disk. Before slice 1, that wake did the copy and the restore itself, 30 to 50 seconds at 1.6 to 3.7 GB after `open` had returned. The work still sits inside the offline window.
 
@@ -419,7 +438,7 @@ So: **about 2.5 to 3 minutes offline at 1.6 to 3.7 GB.** Without `stage` (v0.28.
 
 Report the offline time measured from the client: T0 (logged just before `start`) to the first 2xx through the target. `move.sh` prints it as "FIRST 2xx through the target at <time>: offline <n> s since start".
 
-Do not report the console's figure after a hand-run move. `last_move.offline_s` on the record, and the "It was offline for N seconds" that `finish` prints, end at `open` when you run `finish` by hand or with `move.sh`, so they leave out the first wake. On 2026-10-21, before slice 1, they read 42 to 73 seconds low (99.9 against 147.6, 117.2 against 190.4, 122.5 against 164.1). From slice 1 on, `run` tells the console when its own check first got a 2xx, and both figures run to that. With `run --no-finish` and a separate `finish`, they still end at `open`. Your own measurement stays the one to report until a rehearsal has shown that the two agree.
+Do not report the console's figure after a hand-run move. `last_move.offline_s` on the record, and the "It was offline for N seconds" that `finish` prints, end at `open` when you run `finish` by hand or with `move.sh`, so they leave out the first wake. On 2026-10-21, before slice 1, they read 42 to 73 seconds low (99.9 against 147.6, 117.2 against 190.4, 122.5 against 164.1). From slice 1 on, `run` tells the console when its own check first got a 2xx, and both figures run to that. With `run --no-finish` and a separate `finish`, they still end at `open`. In the rehearsal of 2026-12-26 they agreed for `run` without `--no-finish`: 104.8 against 105 from the log. After `move.sh` the console's figure was still 17 seconds low (97.7 against 114.7), so report your own there.
 
 Two more numbers worth recording for each move:
 
@@ -473,13 +492,18 @@ A failed item after `open` is fixed forward on the target (section 11).
 
 ## 8. finish
 
+**Read `status` first.** `MV status` has to exit 0, name this move's id, say `Open`, show every item `ok` apart from the five below, and list the boxes' reports: sealed as the sealer, parked as the source, stopped as the stager and opened as the target, none failed. No reports at all isn't clean: when the console can't read them, `status` can still exit 0 with the right id. Then don't run `finish`.
+
+Five items always read `unchecked`, because no box reports on them: `store`, `routing`, `source-retire`, `restore-verify` and `receipts`. That is normal.
+
 ```bash
+MV status; echo "status exit $?"
 L "finish" 'echo "ABOUT TO RUN finish $H $(date -u +%FT%T.%3NZ)"; MV finish; echo "finish exit $?"; MV status'
 ```
 
-**What `finish` deletes.** Until `finish`, everything the move put in the target's bucket stays there, so that a target box that breaks before then can be put right. `finish` deletes all of it: the staged replica and the sealed files, everything under `moves/@offline/<host>/<move-id>/`. It does that only after every source box has cleaned up. If a delete fails, `finish` keeps waiting and the source box tries again on its next pass, while the instance serves throughout. Once `finish` is accepted, the only other copies of the app's files are the ones parked on the source box. So don't run it while section 7 has a failed item, or while `status` shows an item that isn't OK.
+**What `finish` deletes.** Until `finish`, everything the move put in the target's bucket stays there, so that a target box that breaks before then can be put right. `finish` deletes all of it: the staged replica and the sealed files, everything under `moves/@offline/<host>/<move-id>/`. It does that only after every source box has cleaned up. If a delete fails, `finish` keeps waiting and the source box tries again on its next pass, while the instance serves throughout. Once `finish` is accepted, the only other copies of the app's files are the ones parked on the source box. So don't run it while section 7 has a failed item, or while `status` shows an item that isn't OK, other than those five.
 
-`finish` waits for the source box to clean up, then prints "Moved. shop.example.com is served from uk. It was offline for N seconds." and exits 0. It took 1.5 to 4 minutes on 2026-10-21; the instance serves throughout. If it answers that a report "is not current", run it again after 15 seconds. `status` then says "Move <id> of shop.example.com is done."
+`finish` waits for the source box to clean up, then prints "Moved. shop.example.com is served from uk. It was offline for N seconds." and exits 0. It took 1.5 to 4 minutes on 2026-10-21 and 1.5 to 3 minutes on 2026-12-26; the instance serves throughout. If it answers that a report "is not current", run it again after 15 seconds. `status` then says "Move <id> of shop.example.com is done."
 
 After `finish`:
 
@@ -498,7 +522,7 @@ tgt "set -- $H; $(cat "$W/check.box.sh")"
 Pass:
 
 - the source's `/data/.instances/<host>/` is empty (no stray env file);
-- the source has no row and no timers for the host, and its journal says "removed retired instance route" and then "tombstone lifted";
+- the source has no row and no timers for the host (the timer and the old layout row can outlast `finish` by a minute or so; look again before you worry), and its journal says "removed retired instance route" and then "tombstone lifted";
 - parked on the source, under `/data/.offline-moves/<host>/<move-id>/`: `sealer/`, `source/instance/` (the old nested directory, database included) and, if there was one, `source/<host>/` (the legacy flat directory). The tool never deletes these. Add them to the record for the claim census;
 - left in place on the source by design: `/data/instances/<host>` and `/data/.instances/<host>` (empty), `/opt/carlos/live/<host>` (root-owned link) and `/data/programs/<host>.json` (root-owned, see section 12). `status` lists each with "left ... in place";
 - the source `lock.json` reads `owner moved:<move-id>` with `expires_at 1970-01-01T00:00:00Z`. That expired object is the normal end state, not an abandoned move. Before `finish` it carries a 7-day expiry, renewed on each moves pass;
@@ -524,7 +548,7 @@ if one_db; then curl -sS -m 30 -o /dev/null -w "target after nesting: %{http_cod
 else echo "STOP: no request was sent. Go to 15.7"; fi
 ```
 
-Pass: the journal's "awake past its 1h0m0s grace -> stopping it for the move" and "migrated"; `status --layout` shows the host `nested` with "migrated at <time>: moved with it"; the digests unchanged; a 2xx. Measured stops: about 2 seconds on dev (the wake took 0.9 s), 24 seconds in the harness. The stop for a large flagship instance was not timed.
+Pass: the journal's "awake past its 1h0m0s grace -> stopping it for the move" and "migrated"; `status --layout` shows the host `nested` with "migrated at <time>: moved with it"; the digests unchanged; a 2xx. Measured stops: about 2 seconds on the flagship on 2026-12-26 for a 45 MB instance (366 of 366 requests answered, the slowest in 1.6 s), about 2 seconds on dev (the wake took 0.9 s), 24 seconds in the harness. The stop for a large flagship instance was not timed.
 
 Then check the instance's custom domains and aliases, if it has any: amadan #338 found an alias row that kept the flat socket after nesting and answered 502.
 
@@ -613,19 +637,22 @@ A retry is a new move, staged from scratch, after section 3 passes again.
 
 ---
 
-## 13. Rehearsing on dev
+## 13. Rehearsing
 
-Rehearse each new release's move path on dev before using it on the flagship. Dev's pair is sophie-knitting (home, `ie`, the console box, guard armed) to dennis-stenciling (`uk`); leo-climbing is a second home-region box and takes part as a source box. The values are in Appendix A.
+Rehearse each new release's move path with a throwaway app before you move a customer's instance with it.
 
-The rehearsals of 2026-10-21 used one app, `moverehearsal` in account `bab`, built from wakecheck's bytes, with four settings including store-shaped ones, one secret and a schedule `every-minute --every 1m --path /tick`. Each scenario uses a fresh instance of that app (`moverehearsal-a.dev.carlosframework.com` and so on), created with `carlos instances create` and woken through DNS so that it lands on sophie, its nested home. The probe path is `/`.
+**Dev can't host it today.** Its console has region HA on for Ireland, the moves refuse a region with HA on, and dev has no second pair of ordinary regions. So the rehearsal runs on the flagship, Ireland to the UK, with a throwaway app in the ops account. It needs Paul's go and the flagship window lock on #421, because it takes the deployment's one offline-move lock. Dev becomes possible again with another ordinary region there, or once moves work with region HA (#2161).
+
+The app needs settings (one with spaces and an equals sign in it, and store-shaped ones), one secret, a schedule `every-minute --every 1m --path /tick`, some files, and at least one instance with tens of MB of data. Each scenario uses a fresh instance, created with `carlos instances create`. Have `/` write a row and answer 2xx, so your probes also count confirmed writes. `carlos env set` refuses a value with quotes in it. Pass `--account <sqid>`.
 
 Scenarios worth running:
 
-1. **A move with stage**: two stage rounds with writes between them, then `move.sh`. Expect about 40 seconds offline.
+1. **A move with stage**: two stage rounds with writes between them, then `move.sh`. Expect about 2 minutes offline on the flagship (5.2).
 2. **Abort from staging**: stage, then `abort` and `finish` (both exit 3); the instance never goes offline and the same process keeps serving.
-3. **Abort after flip**, before open: about 30 seconds offline, nothing lost.
+3. **Abort after flip**, before open: about 85 seconds without an answer on the flagship, nothing lost.
 4. **The nesting stop** an hour after the first move's `open`.
-5. **For the release that carries quick moves slice 1**, look at the buckets as you go: the staged copy under `moves/@offline/<host>/<move-id>/replica/`, nothing there after `finish`, and the four sealed files after scenario 3. Leave those where they are (15.5). Time `flip`, `open` and the first 2xx again, since the numbers in 5.2 are from before it.
+5. **`carlos move offline run`** on the instance of scenario 2, after the first instance's nesting stop. It also shows that a retry after an abort works.
+6. **Look at the buckets as you go**: the staged copy under `moves/@offline/<host>/<move-id>/replica/`, nothing there after `finish`, and the four sealed files after scenario 3. Leave those where they are (15.5).
 
 Afterwards: the replica cleanup of section 10 for the moved ones, then `carlos instances delete` each rehearsal host (the route retires on the next pass; parked data stays). In that order, because the cleanup reads the instance's record. Record what is left on each box and in each bucket.
 
@@ -1517,6 +1544,18 @@ v0.28.7 added `carlos move offline stage` and eight object copies at once. It we
 - **The 1.6 GB instance, retry**: 148 seconds offline (the console said 100).
 - **Cleanup**: the source region's replicas of all three moved instances deleted by exact key with their version ids logged, `lock.json` kept, the parked Litestream directories removed.
 
-### Quick moves slice 1, 2026-12-23 (not rolled yet)
+### Quick moves slice 1, 2026-12-23
 
-Changes the staged copy's place, does the restore and the promotion before the instance is let go, refuses old copies and unusable backups while the instance still serves, and keeps the sealed files after an abort. Sections 2.6 and 15 are new. Nothing here has been run on a real box yet: correct this file from the first rehearsal.
+Changes the staged copy's place, does the restore and the promotion before the instance is let go, refuses old copies and unusable backups while the instance still serves, and keeps the sealed files after an abort. Sections 2.6 and 15 are new.
+
+### v0.71.1 and the rehearsal on the flagship, 2026-12-26
+
+The first moves on real boxes with slice 1, Ireland to the UK, 11:43 to 12:57Z, on a throwaway app in the ops account. Every scenario of section 13 passed:
+
+- **A move with stage**, 45 MB: 114.7 seconds offline from `start`, 91 through DNS. Env, key, config, files, timers and rows the same on the target, and `finish` removed the move's own copies.
+- **An abort from staging**: 60 of 60 requests answered by the same process, and nothing left in the target's bucket.
+- **An abort after flip**: 85 seconds without an answer, then back in Ireland with every row. The four sealed files stay.
+- **The nesting stop** at one hour: no failed request.
+- **`run`**, retrying the instance of the second scenario: 105 seconds offline, 72 through DNS.
+
+Its corrections: section 13 (dev can't host it), the timings in 5.2, the five `unchecked` items and the `status` check in section 8, the source bucket in 3.3, and a refused `--resume` in 5.1 (the last three from #2088). Not covered: an instance over 45 MB, a move back, and section 10's cleanup.
