@@ -3,6 +3,181 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.72.0",
+      "date": "2026-12-26",
+      "sha": "0b22567b2d28758e92139233c4900c6492293ad3",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.72.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Backups carry on properly after a server is lost.** If a server was lost before it had uploaded its latest changes, your app carried on elsewhere, but restoring it later could leave out what it had written since. Its new changes now go where a restore finds them.\n- **A new time limit reaches a sidecar that's already running.** If you changed `--max-run` on a sidecar that's always on, it kept the old limit until something else restarted it. It now follows the new one within moments.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **See which instances could change to high availability.** `carlos system ha-readiness` counts them by region and lists what stops each of the others. It changes nothing, and there's no command to convert an instance yet. A box starts checking about ten minutes after you upgrade it; until then, its instances show as `unknown`.\n- **If you've lost a server recently, wait before you move its instances again.** An older backup fault is put right by an instance's next daily snapshot, which it takes the first time it's awake on a new day (UTC). Until then, a move could bring back old data."
+      },
+      "changes": [
+        {
+          "sha": "0b22567b2d28758e92139233c4900c6492293ad3",
+          "date": "2026-12-26",
+          "subject": "console, host: report which instances could change to HA (#2161)",
+          "branch": "ha-readiness",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-readiness",
+          "commits": 18,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2161,
+              "title": "Design offline moves for region HA, before quick moves slice 2",
+              "state": "open"
+            },
+            {
+              "id": 2165,
+              "title": "Record rules",
+              "state": "closed"
+            },
+            {
+              "id": 2166,
+              "title": "What a restore would lose",
+              "state": "closed"
+            },
+            {
+              "id": 2167,
+              "title": "The box's pass",
+              "state": "closed"
+            },
+            {
+              "id": 2168,
+              "title": "The console's answer",
+              "state": "closed"
+            },
+            {
+              "id": 2169,
+              "title": "The command",
+              "state": "closed"
+            },
+            {
+              "id": 2170,
+              "title": "Review and dev check",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-system-ha-readiness"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e3aaa348b4b973eacb38b3e2ff126fec0b234821",
+          "date": "2026-12-26",
+          "subject": "docs: design HA conversion and moves, and plan slice 1 (#2161)",
+          "branch": "ha-moves-design",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-moves-design",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 2161,
+              "title": "Design offline moves for region HA, before quick moves slice 2",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "6b8256f016cdeebb927877083ef529f3ebe51904",
+          "date": "2026-12-26",
+          "subject": "docs: correct the offline move runbook from the rehearsal",
+          "branch": "offline-move-rehearsal",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/offline-move-rehearsal",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2088,
+              "title": "Offline move runbook: three gaps (source bucket check, status before finish, a refused --resume)",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0acd5f7526170a83585e155e732f808a42cffbd5",
+          "date": "2026-12-26",
+          "subject": "litestream: a start resumes past the newest snapshot (#2137)",
+          "branch": "snapshot-ahead-port-c",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/snapshot-ahead-port-c",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 2137,
+              "title": "Fix backups numbered below the newest snapshot after a box is lost",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "509bc992046c2a2d5d3beb38c5a80d22ae69b42c",
+          "date": "2026-12-26",
+          "subject": "activator: a changed worker limit reaches a running sidecar",
+          "branch": "worker-limits-reach-running",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/worker-limits-reach-running",
+          "commits": 3,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a7661d5d95a1fd7f3937736b879b521eac2a2d99",
+          "date": "2026-12-25",
+          "subject": "changelog: v0.71.1",
+          "branch": "changelog-v0.71.1",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.71.1",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.71.1",
       "date": "2026-12-25",
       "sha": "77a3e7d69b88352bcb211f866ac4994cb42ddd45",
