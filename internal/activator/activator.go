@@ -820,15 +820,16 @@ type actEntry struct {
 	// proc, not a passenger on someone else's: the co-spawn fields above stay
 	// zero for it, and it never becomes a co-spawn parent either.
 	//
-	// worker, workerIdle, workerMaxRun and readyc are set once, at entry
-	// construction, BEFORE the wake goroutine is launched, and never written
-	// again — so wake/doWake read them off-lock safely (the `go` statement is
-	// the happens-before edge). Everything else below is written under a.mu,
+	// worker and readyc are set once, at entry construction, BEFORE the wake
+	// goroutine is launched, and never written again — so wake/doWake read
+	// them off-lock safely (the `go` statement is the happens-before edge).
+	// workerLimits starts the same way, and is then kept in step with the row
+	// under a.mu (followWorkerLimitsLocked), so it is read only under a.mu.
+	// Everything else below is written under a.mu,
 	// like every other post-wake field: workerToken and spawnedAt at the awake
 	// transition and on a supervised restart, the rest by the agent socket.
 	worker       bool          // this entry is a sidecar: no socket, no requests
-	workerIdle   time.Duration // 0 = fall back to cfg.Idle
-	workerMaxRun time.Duration // 0 = no ceiling
+	workerLimits workerLimits  // the row's idle window and run ceiling
 	readyc       chan struct{} // closed when the child reports ready (ends the settle window)
 	readyNoted   bool          // guards readyc's one close
 
@@ -4119,7 +4120,8 @@ func (a *Service) ConvergeAdopted(host, ver string) bool {
 // doWake, under the lease and immediately before the spawn, and published onto
 // the entry there. Every field this does set is written BEFORE the entry is
 // published to a.entries and the wake goroutine starts, so the wake path may
-// read them without a.mu; nothing rewrites them afterwards.
+// read them without a.mu. Only the two ceilings are written again, and the
+// wake path never reads those (followWorkerLimitsLocked).
 func (a *Service) newWorkerEntry(rt registry.Route) *actEntry {
 	return &actEntry{
 		host:         rt.Host,
@@ -4127,8 +4129,7 @@ func (a *Service) newWorkerEntry(rt registry.Route) *actEntry {
 		state:        actWaking,
 		ready:        make(chan struct{}),
 		worker:       true,
-		workerIdle:   time.Duration(rt.IdleSeconds) * time.Second,
-		workerMaxRun: time.Duration(rt.MaxRunSeconds) * time.Second,
+		workerLimits: workerLimitsOf(rt),
 		readyc:       make(chan struct{}),
 	}
 }
@@ -5930,6 +5931,7 @@ func (a *Service) sweepOnce() {
 	// Build-convergence cycles this tick may start (rate-limited), shared
 	// with the recycles below that converge instead (recycleWorkerLocked).
 	a.convergeBudget = maxConvergeCyclesPerSweep
+	a.followWorkerLimitsLocked(alwaysOn)
 	for _, e := range a.entries {
 		// Recovery retains its cut fence. Supervise its process and lease
 		// before the ordinary fenced-host skip; only the claim can open it.
@@ -6059,8 +6061,8 @@ func (a *Service) sweepOnce() {
 			hibernates = false
 		}
 		idleWindow := a.cfg.Idle
-		if e.workerIdle > 0 {
-			idleWindow = e.workerIdle
+		if e.workerLimits.idle > 0 {
+			idleWindow = e.workerLimits.idle
 		}
 		if f := a.idleFor.Load(); f != nil {
 			if d := (*f)(e.route); d > 0 && d < idleWindow {
@@ -6104,13 +6106,13 @@ func (a *Service) sweepOnce() {
 		// an always-on worker leaves nothing to start it again. That is the
 		// same move build convergence makes for one (convergeWorkerLocked),
 		// and for the same reason.
-		if e.worker && e.workerMaxRun > 0 && now.Sub(e.spawnedAt) >= e.workerMaxRun {
+		if e.worker && e.workerLimits.maxRun > 0 && now.Sub(e.spawnedAt) >= e.workerLimits.maxRun {
 			if !e.route.Hibernate {
-				log.Printf("activator: always-on sidecar %s hit its max_run of %s — recycling its child", e.host, e.workerMaxRun)
+				log.Printf("activator: always-on sidecar %s hit its max_run of %s — recycling its child", e.host, e.workerLimits.maxRun)
 				a.recycleWorkerLocked(e, e.proc, "hit its max_run")
 				continue
 			}
-			log.Printf("activator: %s hit its max_run of %s — stopping", e.host, e.workerMaxRun)
+			log.Printf("activator: %s hit its max_run of %s — stopping", e.host, e.workerLimits.maxRun)
 			a.beginStopLocked(e, StopIdle)
 			continue
 		}
