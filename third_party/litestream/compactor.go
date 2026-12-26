@@ -2,6 +2,7 @@ package litestream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -92,11 +93,17 @@ func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo
 		}
 	}
 
+	// CARLOS patch: a listing that failed part way is not how far the level
+	// goes, and must not be remembered as that.
+	if err := errors.Join(itr.Err(), itr.Close()); err != nil {
+		return ltx.FileInfo{}, err
+	}
+
 	if c.CacheSetter != nil && info.MaxTXID > 0 {
 		c.CacheSetter(level, &info)
 	}
 
-	return info, itr.Close()
+	return info, nil
 }
 
 // Compact compacts source level files into the destination level.
@@ -128,6 +135,20 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	var minTXID, maxTXID ltx.TXID
 	for itr.Next() {
 		info := itr.Item()
+
+		// CARLOS patch (after upstream's fix in litestream 0.5.21): a database
+		// resumed from a snapshot ahead of L0 leaves a gap in the numbers that
+		// the snapshot covers, and one file can't span it. What comes before
+		// makes one, and the next run goes on after it.
+		if len(rdrs) > 0 && info.MinTXID > maxTXID+1 {
+			snapshot, err := c.MaxLTXFileInfo(ctx, SnapshotLevel)
+			if err != nil {
+				return nil, fmt.Errorf("snapshot over a gap: %w", err)
+			}
+			if snapshot.MaxTXID >= info.MinTXID-1 {
+				break
+			}
+		}
 
 		if minTXID == 0 || info.MinTXID < minTXID {
 			minTXID = info.MinTXID

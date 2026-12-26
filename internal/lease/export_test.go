@@ -195,3 +195,7 @@ func SetImageBudgetForTest(t interface{ Cleanup(func()) }, d time.Duration) {
 // FullImageForTest is fullImage: whether the LTX file at path holds every
 // page of its database (#1786).
 func FullImageForTest(path string) bool { return fullImage(path) }
+
+// ReheadedImageForTest is reheadedImage: the full image raw as a snapshot
+// of 1 to max.
+var ReheadedImageForTest = reheadedImage

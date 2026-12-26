@@ -172,6 +172,7 @@ func (r *Replica) Sync(ctx context.Context) (err error) {
 		if err := r.uploadLTXFile(ctx, 0, txID, txID); err != nil {
 			return err
 		}
+		r.db.clearResumePoint(txID - 1)
 		r.SetPos(ltx.Pos{TXID: txID})
 	}
 
@@ -212,7 +213,38 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
 	if err != nil {
 		return pos, fmt.Errorf("max ltx file: %w", err)
 	}
+	// CARLOS patch (upstream's fix from litestream 0.5.21): a database resumed
+	// from a snapshot ahead of level 0 has nothing to upload up to it.
+	if r.db != nil {
+		resumed := r.db.resumedFrom()
+		if resumed > info.MaxTXID {
+			return ltx.Pos{TXID: resumed}, nil
+		}
+		if dpos, err := r.db.Pos(); err == nil && resumed > 0 && resumed < min(dpos.TXID, info.MaxTXID) {
+			r.db.clearResumePoint(resumed) // a process killed before it could
+		}
+	}
 	return ltx.Pos{TXID: info.MaxTXID}, nil
+}
+
+// remoteHead returns the highest-TXID LTX file present across remote L0 and
+// SnapshotLevel (L9), or a zero FileInfo when neither level has a file, and
+// the highest snapshot's TXID.
+// CARLOS patch: upstream's, from litestream 0.5.21.
+func (r *Replica) remoteHead(ctx context.Context) (info ltx.FileInfo, level int, snapshot ltx.TXID, err error) {
+	l0, err := r.MaxLTXFileInfo(ctx, 0)
+	if err != nil {
+		return info, 0, 0, fmt.Errorf("max l0 ltx file: %w", err)
+	}
+	snap, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+	if err != nil {
+		return info, 0, 0, fmt.Errorf("max snapshot ltx file: %w", err)
+	}
+	info, level = l0, 0
+	if snap.MaxTXID > info.MaxTXID {
+		info, level = snap, SnapshotLevel
+	}
+	return info, level, snap.MaxTXID, nil
 }
 
 // MaxLTXFileInfo returns metadata about the last LTX file for a given level.
@@ -231,7 +263,9 @@ func (r *Replica) MaxLTXFileInfo(ctx context.Context, level int) (info ltx.FileI
 			info = *item
 		}
 	}
-	return info, itr.Close()
+	// CARLOS patch: a failed page of the listing ends the loop like the last
+	// one, and would read as a lower position.
+	return info, errors.Join(itr.Err(), itr.Close())
 }
 
 // Pos returns the current replicated position.

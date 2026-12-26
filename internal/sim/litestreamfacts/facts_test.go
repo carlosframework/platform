@@ -363,11 +363,12 @@ func wipe(t *testing.T, path, meta string) {
 	}
 }
 
-// TestFact_R5_1_SnapshotOnlyInstallRestartsAtOne: install only the level-9
+// TestFact_R5_1_SnapshotOnlyInstallContinuesFromN: install only the level-9
 // snapshot [1,N], restore it, start replication with fresh metadata and no
-// remote level 0. The next upload carries TXID 1, not N+1, and a cold
-// restore afterwards loses the new writes.
-func TestFact_R5_1_SnapshotOnlyInstallRestartsAtOne(t *testing.T) {
+// remote level 0. The next upload carries TXID N+1, and a cold restore
+// afterwards holds the new writes. This is our patch (#2137): litestream
+// v0.5.14 itself starts at TXID 1, and the restore loses them.
+func TestFact_R5_1_SnapshotOnlyInstallContinuesFromN(t *testing.T) {
 	src, snap := source(t, 5)
 	dir := t.TempDir()
 	gen := lsfile.NewReplicaClient(filepath.Join(dir, "gen"))
@@ -386,19 +387,15 @@ func TestFact_R5_1_SnapshotOnlyInstallRestartsAtOne(t *testing.T) {
 	closeDB(t, db)
 	l0 := files(t, gen, 0)
 	t.Logf("FACT R5-1a: after a snapshot-only install (snapshot [1,%d]) the first upload is level 0 %s", snap.MaxTXID, ranges(l0))
-	if len(l0) == 0 || l0[0].MinTXID != 1 {
-		t.Fatalf("expected replication to restart at TXID 1, got %s", ranges(l0))
-	}
+	next := snap.MaxTXID + 1
+	mustRanges(t, gen, 0, fmt.Sprintf("[%d,%d]", next, next))
 	wipe(t, out, meta)
 	out2 := filepath.Join(dir, "out2.db")
 	if err := restore(t, gen, out2); err != nil {
 		t.Fatal(err)
 	}
-	n := count(t, out2)
-	t.Logf("FACT R5-1b: a cold restore after that holds %d rows of 7: the planner roots at the snapshot and skips level-0 files below its TXID", n)
-	if n != 5 {
-		t.Fatalf("expected the two new rows to be lost (5 rows), got %d", n)
-	}
+	t.Logf("FACT R5-1b: a cold restore after that holds %d rows of 7", count(t, out2))
+	mustCount(t, out2, 7)
 }
 
 // TestFact_R5_1_AnchorL0ContinuesFromN: the remedy. The install also writes
@@ -439,7 +436,8 @@ func TestFact_R5_1_AnchorL0ContinuesFromN(t *testing.T) {
 
 // TestFact_R5_1_TXIDSidecarIsFollowOnly: a -txid sidecar beside the
 // restored database does not set the replication position of an
-// ordinary open.
+// ordinary open. The sidecar names a later TXID than the snapshot here, and
+// the position still comes from the snapshot.
 func TestFact_R5_1_TXIDSidecarIsFollowOnly(t *testing.T) {
 	src, snap := source(t, 5)
 	dir := t.TempDir()
@@ -449,7 +447,8 @@ func TestFact_R5_1_TXIDSidecarIsFollowOnly(t *testing.T) {
 	if err := restore(t, gen, out); err != nil {
 		t.Fatal(err)
 	}
-	if err := litestream.WriteTXIDFile(out, snap.MaxTXID); err != nil {
+	sidecar := snap.MaxTXID + 40
+	if err := litestream.WriteTXIDFile(out, sidecar); err != nil {
 		t.Fatal(err)
 	}
 	db := openDB(t, out, filepath.Join(dir, "meta"), gen)
@@ -457,8 +456,8 @@ func TestFact_R5_1_TXIDSidecarIsFollowOnly(t *testing.T) {
 	sync(t, db)
 	closeDB(t, db)
 	l0 := files(t, gen, 0)
-	t.Logf("FACT R5-1e: with a -txid sidecar of %d, the first upload is level 0 %s", snap.MaxTXID, ranges(l0))
-	if len(l0) == 0 || l0[0].MinTXID != 1 {
+	t.Logf("FACT R5-1e: with a -txid sidecar of %d, the first upload is level 0 %s", sidecar, ranges(l0))
+	if len(l0) == 0 || l0[0].MinTXID != snap.MaxTXID+1 {
 		t.Fatalf("the sidecar unexpectedly set the position: %s", ranges(l0))
 	}
 }

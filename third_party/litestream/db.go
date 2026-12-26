@@ -201,6 +201,10 @@ type DB struct {
 	// go. verify needs nothing else, and looks for no traces in the WAL: a
 	// second restart or a size limit removes them. Guarded by execMu.
 	allCopied bool
+
+	// resumed is the TXID of the snapshot this database resumed from
+	// (checkDatabaseBehindReplica), until something newer is uploaded.
+	resumed atomic.Uint64
 }
 
 // syncState holds mutable sync-tracking fields extracted from DB.
@@ -504,6 +508,7 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
 	db.maxLTXFileInfos.Unlock()
 
+	db.resumed.Store(0) // CARLOS patch: its marker went with the files
 	db.invalidatePosCache()
 
 	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
@@ -585,7 +590,12 @@ func (db *DB) Pos() (ltx.Pos, error) {
 	minTXID, maxTXID, err := db.MaxLTX()
 	if err != nil {
 		return ltx.Pos{}, err
-	} else if minTXID == 0 {
+	}
+	// CARLOS patch: a database resumed from a snapshot goes on from it.
+	if resumed := db.resumedFrom(); resumed > maxTXID {
+		return ltx.Pos{TXID: resumed}, nil
+	}
+	if minTXID == 0 {
 		return ltx.Pos{}, nil // no replication yet
 	}
 
@@ -1501,17 +1511,25 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 // from the replica to establish a baseline. The next DB.sync() will detect
 // the mismatch and trigger a snapshot at the current database state.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
+	// CARLOS patch (upstream's fix from litestream 0.5.21): check both L0 and
+	// L9. A snapshot is written from the local position, so a box lost before
+	// its L0 uploads leaves it ahead of them, and whatever is then numbered on
+	// from L0 is hidden under it.
+	replicaInfo, headLevel, snapshot, err := db.Replica.remoteHead(ctx)
+	if err != nil {
+		return fmt.Errorf("get replica position: %w", err)
+	}
+	if err := db.loadResumePoint(snapshot); err != nil {
+		return fmt.Errorf("resume point: %w", err)
+	}
+
 	// Get database position from local L0 files
 	dbPos, err := db.Pos()
 	if err != nil {
 		return fmt.Errorf("get database position: %w", err)
 	}
 
-	// Get replica position from remote
-	replicaInfo, err := db.Replica.MaxLTXFileInfo(ctx, 0)
-	if err != nil {
-		return fmt.Errorf("get replica position: %w", err)
-	} else if replicaInfo.MaxTXID == 0 {
+	if replicaInfo.MaxTXID == 0 {
 		return nil // No remote replica data yet
 	}
 
@@ -1522,26 +1540,35 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 
 	db.Logger.Info("detected database behind replica",
 		"db_txid", dbPos.TXID,
-		"replica_txid", replicaInfo.MaxTXID)
+		"replica_txid", replicaInfo.MaxTXID,
+		"replica_level", headLevel)
 
 	// carlos #2140: the replica's file is not this WAL's.
 	db.allCopied = false
 
 	// Clear local L0 files
-	l0Dir := db.LTXLevelDir(0)
-	if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove L0 directory: %w", err)
-	}
-	db.invalidatePosCache()
-	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
-		return fmt.Errorf("recreate L0 directory: %w", err)
+	if err := db.emptyL0(); err != nil {
+		return err
 	}
 
-	// Fetch latest L0 LTX file from replica
+	// CARLOS patch: upstream fetches the snapshot here to number on from it.
+	// Only its number is needed, since what follows it is a full image
+	// (verifyWithExecutor), and a second copy of the database on disk could
+	// leave no room for that image.
+	if headLevel == SnapshotLevel {
+		if err := db.SetResumePoint(replicaInfo.MaxTXID); err != nil {
+			return fmt.Errorf("note the snapshot to resume from: %w", err)
+		}
+		db.invalidatePosCache()
+		db.Logger.Info("resuming from the replica's newest snapshot", "max_txid", replicaInfo.MaxTXID)
+		return nil
+	}
+
+	// Fetch the head file from replica
 	minTXID, maxTXID := replicaInfo.MinTXID, replicaInfo.MaxTXID
 	reader, err := db.Replica.Client.OpenLTXFile(ctx, 0, minTXID, maxTXID, 0, 0)
 	if err != nil {
-		return fmt.Errorf("open remote L0 file: %w", err)
+		return fmt.Errorf("open remote head file: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -1575,11 +1602,106 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	}
 	db.invalidatePosCache()
 
-	db.Logger.Info("fetched latest L0 file from replica",
+	db.Logger.Info("fetched replica head file",
 		"min_txid", minTXID,
-		"max_txid", maxTXID)
+		"max_txid", maxTXID,
+		"ltx_level", headLevel)
 
 	return nil
+}
+
+// resumePrefix begins the name of an empty file in the local L0 directory.
+// The rest is the TXID of the snapshot this database resumed from
+// (checkDatabaseBehindReplica). It is there until something newer is
+// uploaded. CARLOS patch.
+const resumePrefix = "resume-"
+
+func (db *DB) resumePath(txid ltx.TXID) string {
+	return filepath.Join(db.LTXLevelDir(0), resumePrefix+txid.String())
+}
+
+// resumedFrom is the TXID of the snapshot this database resumed from, or 0.
+func (db *DB) resumedFrom() ltx.TXID { return ltx.TXID(db.resumed.Load()) }
+
+// loadResumePoint takes up the marker a start before this one left. Its name
+// proves nothing by itself, since the app can write there: it counts only up
+// to snapshot, the newest one the replica holds, which is what covers every
+// transaction up to it. A lower number than the replica's or the local files'
+// never lowers a position (Pos, Replica.calcPos). Past the snapshot, nothing
+// says what the local files follow, so they go, and the start goes on from
+// the replica's head as one with no local files does.
+func (db *DB) loadResumePoint(snapshot ltx.TXID) error {
+	marker, err := db.resumeMarker()
+	if err != nil {
+		return err
+	}
+	if marker > snapshot {
+		db.Logger.Warn("resume marker past the replica's newest snapshot, starting without the local LTX files", "marker", marker, "snapshot", snapshot)
+		db.allCopied = false
+		return db.emptyL0()
+	}
+	db.resumed.Store(uint64(marker))
+	db.invalidatePosCache()
+	return nil
+}
+
+// emptyL0 empties the local L0 directory, a marker included.
+func (db *DB) emptyL0() error {
+	l0Dir := db.LTXLevelDir(0)
+	if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove L0 directory: %w", err)
+	}
+	db.resumed.Store(0)
+	db.invalidatePosCache()
+	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
+		return fmt.Errorf("recreate L0 directory: %w", err)
+	}
+	return nil
+}
+
+// resumeMarker is the highest marker in the local L0 directory, or 0.
+func (db *DB) resumeMarker() (ltx.TXID, error) {
+	ents, err := os.ReadDir(db.LTXLevelDir(0))
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	var resumed ltx.TXID
+	for _, ent := range ents {
+		if name, ok := strings.CutPrefix(ent.Name(), resumePrefix); ok {
+			if txid, err := ltx.ParseTXID(name); err == nil && txid > resumed {
+				resumed = txid
+			}
+		}
+	}
+	return resumed, nil
+}
+
+// SetResumePoint notes the snapshot at txid. Callers empty the directory
+// first, so a name that is taken is not this database's: the create is
+// exclusive, and follows no link.
+func (db *DB) SetResumePoint(txid ltx.TXID) error {
+	f, err := os.OpenFile(db.resumePath(txid), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	db.resumed.Store(uint64(txid))
+	db.invalidatePosCache()
+	return nil
+}
+
+// clearResumePoint forgets the snapshot at txid once the transaction after
+// it is uploaded.
+func (db *DB) clearResumePoint(txid ltx.TXID) {
+	if txid == 0 || !db.resumed.CompareAndSwap(uint64(txid), 0) {
+		return // every other upload
+	}
+	db.invalidatePosCache()
+	if err := os.Remove(db.resumePath(txid)); err != nil && !os.IsNotExist(err) {
+		db.Logger.Warn("resume point not removed", "txid", txid, "error", err)
+	}
 }
 
 // verify ensures the current LTX state matches where it left off from
@@ -1614,7 +1736,10 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	}
 	if exec.pos.TXID == 0 {
 		return full("") // first sync
-	} else if db.fullNextSync.Load() {
+	}
+	// After the snapshot a database resumed from there is no local file to
+	// go on from, so what follows it is a full image too.
+	if db.fullNextSync.Load() || exec.pos.TXID == db.resumedFrom() {
 		return full("continuity not proven, full image")
 	}
 
