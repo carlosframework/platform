@@ -3418,7 +3418,7 @@ func trashGate(ctx context.Context, s release.Store, what string) func(acct, app
 // skipped and logged (Reconcile's `protect` treatment, minus the registry
 // bookkeeping). One malformed record must not blind a caller to every other.
 func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
-	recs, _, _, err := readAllRecords(ctx, s, true, nil)
+	recs, _, _, _, err := readAllRecords(ctx, s, true, nil)
 	return recs, err
 }
 
@@ -3441,7 +3441,7 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 // under an account with no manifest, or whose manifest is soft-deleted, are
 // not in recs and not in unreadable. They are invisible, not unreadable.
 func ListAllRecordsStrict(ctx context.Context, s release.Store) (recs []Record, unreadable map[string]bool, err error) {
-	recs, _, unreadable, err = readAllRecords(ctx, s, true, nil)
+	recs, _, unreadable, _, err = readAllRecords(ctx, s, true, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3457,7 +3457,7 @@ func ListAllRecordsStrict(ctx context.Context, s release.Store) (recs []Record, 
 // when nothing could be read. A caller that also draws conclusions from
 // absence must act on that only when complete is true.
 func ListAllRecordsTolerant(ctx context.Context, s release.Store) (recs []Record, complete bool, err error) {
-	recs, complete, _, err = readAllRecords(ctx, s, false, nil)
+	recs, complete, _, _, err = readAllRecords(ctx, s, false, nil)
 	return recs, complete, err
 }
 
@@ -3468,7 +3468,8 @@ func ListAllRecordsTolerant(ctx context.Context, s release.Store) (recs []Record
 // view) treats a nonempty unreadable as incomplete. unreadable is non-nil
 // whenever err is nil.
 func ListAllRecordsTolerantUnreadable(ctx context.Context, s release.Store) (recs []Record, complete bool, unreadable map[string]bool, err error) {
-	return readAllRecords(ctx, s, false, nil)
+	recs, complete, unreadable, _, err = readAllRecords(ctx, s, false, nil)
+	return recs, complete, unreadable, err
 }
 
 // readAllRecords is both: strict fails on any read failure, as
@@ -3477,16 +3478,16 @@ func ListAllRecordsTolerantUnreadable(ctx context.Context, s release.Store) (rec
 // of every record that read but did not decode or disagreed with its path
 // (skipped, logged); it is non-nil whenever err is nil. It lists through w
 // (WalkShare; nil lists itself).
-func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkShare) (recs []Record, complete bool, unreadable map[string]bool, err error) {
+func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkShare) (recs []Record, complete bool, unreadable map[string]bool, unread int, err error) {
 	complete = true
 	unreadable = map[string]bool{}
 	known, failedAccts, err := w.accounts(ctx, s)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, false, nil, 0, err
 	}
 	if readFailed := len(failedAccts) > 0; readFailed {
 		if strict {
-			return nil, false, nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
+			return nil, false, nil, 0, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
 		}
 		log.Printf("provision: an account manifest could not be read cleanly: that account's records are skipped")
 		complete = false
@@ -3495,11 +3496,11 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkSh
 	// from it — is stable call to call, whatever order the store lists in.
 	keys, partial, err := w.subtree(ctx, s, known, "instances/")
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("provision: list apps: %w", err)
+		return nil, false, nil, 0, fmt.Errorf("provision: list apps: %w", err)
 	}
 	if partial {
 		if strict {
-			return nil, false, nil, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
+			return nil, false, nil, 0, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
 		}
 		log.Printf("provision: an app's records could not be listed: they are skipped")
 		complete = false
@@ -3517,10 +3518,11 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkSh
 			raw, err := bodies[key].body, bodies[key].err
 			if err != nil {
 				if strict {
-					return nil, false, nil, fmt.Errorf("provision: read record %s: %w", key, err)
+					return nil, false, nil, 0, fmt.Errorf("provision: read record %s: %w", key, err)
 				}
 				log.Printf("provision: skipping record %s: unreadable: %v", key, err)
 				complete = false
+				unread++
 				continue
 			}
 			rec, err := DecodeRecord(raw)
@@ -3538,7 +3540,7 @@ func readAllRecords(ctx context.Context, s release.Store, strict bool, w *WalkSh
 			recs = append(recs, rec)
 		}
 	}
-	return recs, complete, unreadable, nil
+	return recs, complete, unreadable, unread, nil
 }
 
 // listAppSubtree returns the keys a record reader needs to see: every key

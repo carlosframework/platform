@@ -213,6 +213,11 @@ type Probes struct {
 	// than guess at a mode. Hostname-keyed, like Aliases and RouteVersions
 	// above, which is why it lands in Box.Metrics and nowhere else.
 	Layout *LayoutReport
+	// HAReadiness is what the box found when it last checked each ordinary
+	// instance's files for a conversion to HA (#2161), keyed by host. It does
+	// not attach the metrics block by itself: a box with instances to check
+	// has a Layout.
+	HAReadiness map[string]HAReadinessRow
 	// ConfigRefusals is the instances this box is CURRENTLY refusing to take
 	// because it cannot provide their config (amadan #213), as the host's
 	// config guard reports them; nil when it refuses nothing. They land in
@@ -988,6 +993,10 @@ type BoxMetrics struct {
 	// never reach the public fleet.json. nil (the field absent) means the
 	// box has no layout pass armed, not "every route reports flat".
 	Layout *LayoutReport `json:"layout,omitempty"`
+	// HAReadiness is Probes.HAReadiness: hosts and file names, private like
+	// the rest of this block, and the first thing a heartbeat too large to
+	// send goes without (heartbeatTiers).
+	HAReadiness map[string]HAReadinessRow `json:"ha_readiness,omitempty"`
 	// RootfsReady and RootfsBlocked are Probes' fields carried straight
 	// through: whether every box-local rule a rootfs row needs holds, and
 	// the check word of the first that does not. Private like Layout; a
@@ -1591,6 +1600,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			sampleOnly:             !legacyKnown,
 			RouteDBBytes:           routeDBBytes,
 			Layout:                 p.Layout,
+			HAReadiness:            p.HAReadiness,
 			// A fresh copy: the guard's own slice is its to mutate.
 			ConfigRefusals:      append([]ConfigRefusal(nil), p.ConfigRefusals...),
 			ConfigRefusalsTotal: p.ConfigRefusalsTotal,
@@ -1628,11 +1638,17 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 const AdditiveHeartbeatLimit = 768 << 10
 
 // heartbeatTiers is what WriteBox tries, in order: the whole box; the box
+// without the file names in its HA readiness rows; without those rows, and
+// so on without them from there; the box
 // without the copy sample but marked as having dropped it; that box without
 // its saved copies, which the console then takes as not known; today's
 // heartbeat, with no saved copy report at all. Slice 1b inserts its tier
 // first.
 func heartbeatTiers(b Box) []Box {
+	if b.Metrics != nil && len(b.Metrics.HAReadiness) > 0 {
+		unnamed := b.withHAReadiness(readinessWithoutNames(b.Metrics.HAReadiness))
+		return append([]Box{b, unnamed}, heartbeatTiers(b.withHAReadiness(nil))...)
+	}
 	marked := stripCopyFields(b)
 	if marked.Metrics != nil {
 		marked.Metrics.CopyFieldsDropped = true

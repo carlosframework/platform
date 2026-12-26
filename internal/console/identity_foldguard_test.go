@@ -359,6 +359,7 @@ const (
 	whySortOrder      = "the display order of a list of the viewer's own accounts; compares nothing and grants nothing"
 	whyOwnerField     = "matches JSON member names as encoding/json does to reject duplicate fleet history fields without comparing identity values"
 	whyProtected      = "the private list of accounts and people a moderator credential may not stop; a fold can only protect more, and grants nothing"
+	whyRegionPick     = "a region's code or display name, picking which rows of an operator-only report to show; names no principal and grants nothing"
 	whyJSONField      = "a JSON field name in an untrusted fleet chunk, matched regardless of case as encoding/json matches it, so the strict reader counts what the decoder will build (#1716); not an identity"
 )
 
@@ -371,6 +372,8 @@ var identityFoldExceptions = map[string]foldException{
 	"internal/console/opactions_hosts.go: (*Server).operatorHosts: strings.ToLower(out[i])":                                                                  {1, whyHost},
 	"internal/console/opactions_hosts.go: (*Server).operatorHosts: strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))":                                     {1, whyHost},
 	"internal/console/opactions_policy.go: (*ModeratorPolicy).protects: strings.EqualFold(strings.TrimSpace(y), x)":                                          {1, whyProtected},
+	"internal/console/apisystemhareadiness.go: (*systemHAReadinessView).keepRegion: strings.EqualFold(g.Region, want)":                                       {1, whyRegionPick},
+	"internal/console/apisystemhareadiness.go: (*systemHAReadinessView).keepRegion: strings.EqualFold(g.Name, want)":                                         {1, whyRegionPick},
 	"internal/console/fleetmetrics.go: fleetChunkTokens: strings.EqualFold(key, \"samples\")":                                                                {1, whyJSONField},
 	"internal/console/fleetmetrics.go: sampleTokens: strings.EqualFold(key, \"at\")":                                                                         {1, whyJSONField},
 	"internal/console/fleetmetrics.go: sampleTokens: strings.EqualFold(key, \"units\")":                                                                      {1, whyJSONField},

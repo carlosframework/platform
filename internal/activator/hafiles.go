@@ -553,6 +553,30 @@ func (f *hostFiles) syncFiles(ctx context.Context) (hostfiles.SyncStats, bool, e
 	return st, true, err
 }
 
+// UnsealableSecrets is which of host's sealed trio a publish could not read,
+// by the open and the limit stageItemsLocked reads with: a link, something
+// that is not a file, one the box can't read, or one too large. An absent
+// one is fine. It opens each and looks at its size, and reads nothing.
+func UnsealableSecrets(dataDir, host string) []string {
+	var out []string
+	for _, r := range pubclass.SealedRels(pubclass.Nested, host) {
+		f, absent, err := instancefs.OpenBeneathOrAbsent(dataDir, filepath.FromSlash(r.Rel()))
+		if absent || errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			out = append(out, r.Rel())
+			continue
+		}
+		info, err := f.Stat()
+		f.Close()
+		if err != nil || info.Size() > haEnvReadLimit {
+			out = append(out, r.Rel())
+		}
+	}
+	return out
+}
+
 // stageItemsLocked shows the detector the manifest the publisher holds
 // (noteHeld), then stages each of the trio sealed (pubclass.SealedRels:
 // <host>.env, <host>/instance.key, <host>/report.token, each read beneath

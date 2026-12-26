@@ -37,6 +37,10 @@ type Coverage struct {
 	Listed, Judged int
 	Skipped        map[string]bool
 	SkippedHosts   map[string]bool
+	// Unread counts the listed records a tolerant walk left out because the
+	// store did not return them; one that came back and did not parse is in
+	// the walk's unreadable instead.
+	Unread int
 
 	forcedFiltered bool // ForceFilteredForTest was on when it was made
 }
@@ -139,16 +143,17 @@ func selectForWalk(listed []ListedRecord, sel Selector, strict bool) (map[string
 // ListAllRecordsStrictJudged and ListAllRecordsTolerantJudged always have,
 // with the same GETs, a strict walk stopping at its first failing chunk
 // (TestListAllRecordsSelectedNilSelectorStopsAtFailingChunk). A nil judge
-// reads no slot and is readAllRecords; its Coverage is empty (nothing
+// reads no slot and is readAllRecords; its Coverage has Unread alone (nothing
 // judged, nothing skipped). w is the WalkShare to list through (nil: list
 // here).
 func ListAllRecordsSelected(ctx context.Context, s release.Store, j *LifetimeJudge, strict bool, w *WalkShare, sel Selector) (recs []Record, complete bool, unreadable map[string]bool, cov Coverage, err error) {
 	if j == nil {
-		recs, complete, unreadable, err = readAllRecords(ctx, s, strict, w)
+		cov = newCoverage(0)
+		recs, complete, unreadable, cov.Unread, err = readAllRecords(ctx, s, strict, w)
 		if err != nil {
 			return nil, false, nil, Coverage{}, err
 		}
-		return recs, complete, unreadable, newCoverage(0), nil
+		return recs, complete, unreadable, cov, nil
 	}
 	return readAllRecordsJudged(ctx, s, j, strict, w, sel)
 }

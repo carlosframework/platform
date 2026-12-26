@@ -1160,7 +1160,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 			stopHousekeeper = startHousekeeper()
 		}
 		go retentionLoop(reg, collectBuildStates, boxJudge)
-		go registrySnapshotLoop(reg)
+		startRegistryReaders(agentCtx, dd, reg)
 		go edgesFileLoop(reg, lifetimes, boxAssets, edgeAcmeDir(os.Getenv, peekAcmeCache(args)))
 		// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
 		// with CARLOS_REGION_HA on. See boxrecord.go.
@@ -4933,6 +4933,7 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// The starts this box refuses for want of a database, and the
 		// instances it has seen a saved copy of (#1969). Private Metrics.
 		savedCopyProbe(&p, svc)
+		p.HAReadiness = armedHAReadiness.report(routes)
 		// Builds the root pass rolled back (D1), as the metrics loop's
 		// refusal watch last read them. Private Metrics only: hosts.
 		p.ReleaseRefusals = releaseRefusalProbe()

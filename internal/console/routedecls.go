@@ -1410,6 +1410,9 @@ var routeDecls = []routeDecl{
 	// The fleet's alert incidents as JSON (apisystemincidents.go):
 	// apiSystemRoller, the status door's gate.
 	{Pattern: "GET /api/cli/system/incidents", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemIncidents},
+	// Which instances could convert to HA, and what stops the rest
+	// (apisystemhareadiness.go): apiSystemRoller. It writes nothing.
+	{Pattern: "GET /api/cli/system/ha-readiness", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemHAReadiness},
 	{Pattern: "POST /api/cli/system/update", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpdate},
 	{Pattern: "GET /api/cli/system/jobs/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemJob},
 	{Pattern: "PUT /api/cli/system/upload", Off: offAllow, Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISystemUpload},

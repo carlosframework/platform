@@ -4712,6 +4712,21 @@ For platform operators. It lists the incidents the dashboard shows: what is wron
 
 In a script, read `checks.state` before you trust an empty list. Any value other than `ok` means the alert checks are failing, late, off or haven't run yet.
 
+#### carlos system ha-readiness
+
+```sh
+carlos system ha-readiness
+carlos system ha-readiness --region uk --all
+```
+
+For platform operators. It shows how many instances in each region could change to HA today, then lists the ones that can't and every reason why. It changes nothing.
+
+`blocked` means HA doesn't support something about the instance yet. `waiting` means the reason is temporary, so ask again later. `unknown` means the instance hasn't been fully checked in the last day.
+
+Boxes check each instance's files every six hours. They look at names, sizes and types, and never read what a file contains.
+
+`--region` shows one region. `--all` lists every instance. `--json` prints the console's answer for a script; read `complete` before you trust its counts.
+
 #### carlos system pdf status
 
 ```sh

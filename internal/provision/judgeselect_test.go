@@ -497,3 +497,45 @@ func TestListAllRecordsSelectedCancelledContextMatchesToday(t *testing.T) {
 		}
 	}
 }
+
+// TestListAllRecordsSelectedCountsFailedReads: a record the store did not
+// return is counted by every tolerant walk: with no judge, judging every
+// record, and judging the selected ones.
+func TestListAllRecordsSelectedCountsFailedReads(t *testing.T) {
+	d, sqid := shopSetup(t)
+	for _, slug := range []string{"good", "lost"} {
+		if err := CreateRecord(ctx, d, strictShopRecord(sqid, slug)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := failingGets{d, RecordKey(sqid, "shop", "lost.shop.example.com")}
+	everyKey := func(listed []ListedRecord) map[string]bool {
+		out := map[string]bool{}
+		for _, lr := range listed {
+			out[lr.Key] = true
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		j   *LifetimeJudge
+		sel Selector
+	}{"no judge": {}, "judge": {j: NewLifetimeJudge()}, "selected": {j: NewLifetimeJudge(), sel: everyKey}} {
+		_, complete, unreadable, cov, err := ListAllRecordsSelected(ctx, s, tc.j, false, nil, tc.sel)
+		if err != nil || complete || len(unreadable) != 0 || cov.Unread != 1 {
+			t.Errorf("%s: complete %v, unreadable %v, unread %d, err %v; want one unread", name, complete, unreadable, cov.Unread, err)
+		}
+	}
+}
+
+// failingGets is a store that never returns key.
+type failingGets struct {
+	release.Store
+	key string
+}
+
+func (s failingGets) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key {
+		return nil, "", errors.New("the store is slow today")
+	}
+	return s.Store.Get(ctx, key)
+}

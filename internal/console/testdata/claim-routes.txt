@@ -177,6 +177,7 @@ route GET /api/cli/system/antivirus
 route GET /api/cli/system/backups
 route GET /api/cli/system/geoip
 route GET /api/cli/system/hosts-used/status
+route GET /api/cli/system/ha-readiness
 route GET /api/cli/system/incidents
 route GET /api/cli/system/jobs/{id}
 route GET /api/cli/system/layout

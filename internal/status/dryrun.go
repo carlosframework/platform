@@ -151,6 +151,16 @@ const (
 
 var dryRunSavedCopyNeedles = []string{dryRunStartRefusalHost, dryRunSavedCopyHost}
 
+// dryRunReadinessHost and dryRunReadinessFile are the HA readiness needles
+// (#2161): Box.Metrics.HAReadiness names hosts and the files in them, so the
+// same scope split applies.
+const (
+	dryRunReadinessHost = "readiness-secret.internal"
+	dryRunReadinessFile = "readiness-secret-file.txt"
+)
+
+var dryRunReadinessNeedles = []string{dryRunReadinessHost, dryRunReadinessFile}
+
 // dryRunReleaseRefusalHost is the release refusal needle (D1):
 // Box.Metrics.ReleaseRefusals names the hosts whose build this box rolled
 // back, so the same scope split applies. REQUIRED in status/boxes/*.json and
@@ -304,6 +314,8 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 		},
 		StartRefusalsTotal: 1,
 		SavedCopies:        map[string]SavedCopy{dryRunSavedCopyHost: {CheckedAt: time.Now()}},
+		HAReadiness: map[string]HAReadinessRow{dryRunReadinessHost: {CheckedAt: time.Now(),
+			Losses: []HAFileLoss{{Reason: "link", Count: 1, Examples: []string{dryRunReadinessFile}}}}},
 		// One rolled-back build (D1), for the same scope check.
 		ReleaseRefusals: []ReleaseRefusal{
 			{Host: dryRunReleaseRefusalHost, Version: "v-dryrun", Reason: "exited: status=2", RefusedAt: time.Now(), Kind: "wrong-program"},
@@ -494,6 +506,8 @@ func DryRun(dir string, out io.Writer) error {
 	// savedCopyKeySeen is the same positive half for the saved copy reports
 	// (dryRunSavedCopyNeedles).
 	savedCopyKeySeen := false
+	// readinessKeySeen is the same for the HA readiness rows.
+	readinessKeySeen := false
 	// releaseRefusalKeySeen is the same positive half for D1's release
 	// refusal list (dryRunReleaseRefusalNeedles).
 	releaseRefusalKeySeen := false
@@ -590,6 +604,18 @@ func DryRun(dir string, out io.Writer) error {
 			configRefusalKeySeen = true
 		} else if leaks := ScanForLeaks(body, dryRunConfigRefusalNeedles); len(leaks) > 0 {
 			return fmt.Errorf("dry run: %s leaked a config_refusals fixture %v — ConfigRefusals must never reach the public feed", key, leaks)
+		}
+
+		// dryRunReadinessNeedles: the same split for the HA readiness rows.
+		if strings.HasPrefix(key, "status/boxes/") {
+			for _, needle := range dryRunReadinessNeedles {
+				if leaks := ScanForLeaks(body, []string{needle}); len(leaks) == 0 {
+					return fmt.Errorf("dry run: %s: expected the HA readiness fixture %q, found none", key, needle)
+				}
+			}
+			readinessKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunReadinessNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked an HA readiness fixture %v", key, leaks)
 		}
 
 		// dryRunSavedCopyNeedles: the same split for the saved copy reports.
@@ -690,6 +716,9 @@ func DryRun(dir string, out io.Writer) error {
 	}
 	if !configRefusalKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — config_refusals scope check never ran")
+	}
+	if !readinessKeySeen {
+		return fmt.Errorf("dry run: no status/boxes object carried the HA readiness fixtures")
 	}
 	if !savedCopyKeySeen {
 		return fmt.Errorf("dry run: no status/boxes object carried the saved copy fixtures")

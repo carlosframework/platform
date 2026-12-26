@@ -491,6 +491,7 @@ Discussion #1645.
 | op-actions | operator | `operator suspend account`<br>`operator suspend person`<br>`operator takedown`<br>`operator restore`<br>`operator actions`<br>`operator notice` |  | Suspending an account or a person, taking an app offline, and undoing it. Owners of the ops account, and a moderator credential within its limits. No console page. |
 | op-apps | operator |  | `GET /fleet/apps` | Every app, its address, state and last deploy. |
 | op-alerts | operator | `system incidents` | `GET /fleet/alerts`<br>`GET /fleet/alerts/history`<br>`/fleet/alerts/connectors`<br>`/fleet/alerts/connectors/{id}/test`<br>`/fleet/alerts/connectors/{id}/confirm-link`<br>`/fleet/alerts/connectors/{id}/delete`<br>`/fleet/alerts/rules/{rule}`<br>`/fleet/alerts/rules/copy_unhealthy/apps`<br>`/fleet/alerts/rules/copy_unhealthy/apps/delete` | Fleet alert connectors and rules, operator pages only. |
+| op-ha-readiness | operator | `system ha-readiness` |  | Which instances could change to HA, and what stops the rest; no console page. |
 | op-alert-links | operator |  | `GET /alerts/confirm/{token}`<br>`POST /alerts/confirm/{token}`<br>`GET /alerts/unsubscribe/{token}`<br>`POST /alerts/unsubscribe/{token}`<br>`GET /alerts/snooze/{token}`<br>`POST /alerts/snooze/{token}` | Links in fleet alert emails; the token is the credential. |
 | op-protection | operator |  | `GET /fleet/protection`<br>`GET /fleet/protection/data` | The fleet-wide protection view. |
 | op-backups | operator |  | `GET /fleet/backups` | What the nightly restore tests found, region by region. |

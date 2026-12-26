@@ -378,6 +378,7 @@ system group status	operator	-	-	-	-	-
 system group-maintenance	box-local	-	-	-	-	-
 system guard-arm	box-local	-	-	-	-	-
 system guard-exec	box-local	-	-	-	-	-
+system ha-readiness	operator	-	-	-	-	-
 system hold	operator	-	-	-	-	-
 system host-env	box-local	-	-	-	-	-
 system hosts-used status	operator	-	-	-	-	-

@@ -116,15 +116,15 @@ func incidentsJSON(body []byte) []byte {
 	return out.Bytes()
 }
 
-// incidentsSession is the console session, or why there is none: in direct
-// bucket mode there is no console to ask.
-func incidentsSession(consoleFlag string) (*apiSession, error) {
+// systemConsoleSession is the console session for verb, or why there is
+// none: in direct bucket mode there is no console to ask.
+func systemConsoleSession(consoleFlag, verb string) (*apiSession, error) {
 	sess, err := resolveMode(consoleFlag)
 	if err != nil {
 		return nil, err
 	}
 	if sess == nil {
-		return nil, errors.New(fillLinkCopy(copyLinkDirectMode, "verb", "system incidents"))
+		return nil, errors.New(fillLinkCopy(copyLinkDirectMode, "verb", verb))
 	}
 	return sess, nil
 }
@@ -146,7 +146,7 @@ func runSystemIncidents(args []string) error {
 		fs.Usage()
 		return exitCode(2)
 	}
-	sess, err := incidentsSession(*consoleFlag)
+	sess, err := systemConsoleSession(*consoleFlag, "system incidents")
 	if err != nil {
 		return err
 	}

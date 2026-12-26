@@ -238,6 +238,7 @@ op-accounts	operator	operator	operator account	GET /fleet/accounts			The page li
 op-actions	operator	operator	operator suspend account ; operator suspend person ; operator takedown ; operator restore ; operator actions ; operator notice				Suspending an account or a person, taking an app offline, and undoing it. Owners of the ops account, and a moderator credential within its limits. No console page.
 op-apps	operator	operator		GET /fleet/apps			Every app, its address, state and last deploy.
 op-alerts	operator	operator	system incidents	GET /fleet/alerts ; GET /fleet/alerts/history ; /fleet/alerts/connectors ; /fleet/alerts/connectors/{id}/test ; /fleet/alerts/connectors/{id}/confirm-link ; /fleet/alerts/connectors/{id}/delete ; /fleet/alerts/rules/{rule} ; /fleet/alerts/rules/copy_unhealthy/apps ; /fleet/alerts/rules/copy_unhealthy/apps/delete			Fleet alert connectors and rules, operator pages only.
+op-ha-readiness	operator	operator	system ha-readiness				Which instances could change to HA, and what stops the rest; no console page.
 op-alert-links	operator	operator		GET /alerts/confirm/{token} ; POST /alerts/confirm/{token} ; GET /alerts/unsubscribe/{token} ; POST /alerts/unsubscribe/{token} ; GET /alerts/snooze/{token} ; POST /alerts/snooze/{token}			Links in fleet alert emails; the token is the credential.
 op-protection	operator	operator		GET /fleet/protection ; GET /fleet/protection/data			The fleet-wide protection view.
 op-backups	operator	operator		GET /fleet/backups			What the nightly restore tests found, region by region.

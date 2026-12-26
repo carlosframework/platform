@@ -1059,6 +1059,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/operator/people/{address}":           claimRead("operator view of one person, their accounts and apps; database only, writes nothing"),
 	"route GET /api/cli/operator/accounts/{account}":         claimRead("operator view of one account, its members and apps; database only, writes nothing"),
 	"route GET /api/cli/operator/activity":                   claimRead("operator list of activity rows; database only, writes nothing"),
+	"route GET /api/cli/system/ha-readiness":                 claimRead("every live record joined with the box reports and sidecar records as JSON; writes nothing"),
 	"route GET /api/cli/system/incidents":                    claimRead("the alert engine's incidents as JSON: alert_incidents rows, the firing view and the engine's job status; writes nothing"),
 	"route GET /apps":                                        claimRead("legacy redirect into the account"),
 	"route GET /apps/{app}":                                  claimRead("legacy redirect into the account"),

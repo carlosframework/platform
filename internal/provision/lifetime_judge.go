@@ -383,6 +383,7 @@ func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge
 				}
 				log.Printf("provision: skipping record %s: unreadable: %v", key, err)
 				complete = false
+				cov.Unread++
 				continue
 			}
 			if obs.Verdict == LifetimeStale {
@@ -438,7 +439,8 @@ func readAllRecordsJudged(ctx context.Context, s release.Store, j *LifetimeJudge
 			byKey[key] = lr
 		}
 	}
-	judge, cov := selectForWalk(listed, sel, strict)
+	var judge map[string]bool
+	judge, cov = selectForWalk(listed, sel, strict)
 	var judgedKeys []string
 	for _, key := range recordKeys {
 		if judge[key] {

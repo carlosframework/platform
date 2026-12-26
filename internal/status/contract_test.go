@@ -83,13 +83,17 @@ var allowedBoxKeys = map[string][]string{
 	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication": {"healthy", "lag_seconds"},
 	// capabilities names supported protocols only, in the bucket-private metrics.
-	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "start_refusals", "start_refusals_total", "saved_copies", "replica_store", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move", "demo_disk", "route_channels", "route_channels_reported"},
+	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "start_refusals", "start_refusals_total", "saved_copies", "replica_store", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib", "offline_move", "demo_disk", "route_channels", "route_channels_reported", "ha_readiness"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
-	"metrics.layout":         {"mode", "rows", "default", "default_blocked"},
-	"metrics.layout.rows":    {wildcardAnyKey},
-	"metrics.layout.rows.*":  {"layout", "reason", "note", "size"},
+	// ha_readiness (#2161) names hosts and files, in the private block.
+	"metrics.ha_readiness":            {wildcardAnyKey},
+	"metrics.ha_readiness.*":          {"checked_at", "replication", "files", "bytes", "losses", "error"},
+	"metrics.ha_readiness.*.losses[]": {"reason", "count", "examples"},
+	"metrics.layout":                  {"mode", "rows", "default", "default_blocked"},
+	"metrics.layout.rows":             {wildcardAnyKey},
+	"metrics.layout.rows.*":           {"layout", "reason", "note", "size"},
 	// config_refusals (amadan #213) names hosts and a closed reason word, in
 	// the private block only. Pinned to the field level so a future field on
 	// the refusal is a publication decision too.
@@ -369,6 +373,10 @@ func fixtureProbes() status.Probes {
 		Region:             "us-west-1",
 		Upstreams:          upstreams,
 		Layout:             layoutReport,
+		// One checked instance with a loss, so metrics.ha_readiness is
+		// exercised by the allowlist walk too.
+		HAReadiness: map[string]status.HAReadinessRow{"contract-readiness.internal": {CheckedAt: time.Now(), Replication: "batched", Files: 3, Bytes: 9,
+			Losses: []status.HAFileLoss{{Reason: "link", Count: 1, Examples: []string{`"contract-file"`}}}, Error: "timeout"}},
 		// One refusal so metrics.config_refusals is exercised by the
 		// allowlist walk and not merely permitted by it.
 		ConfigRefusals: []status.ConfigRefusal{

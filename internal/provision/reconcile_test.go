@@ -3639,12 +3639,12 @@ func TestReadAllRecordsTolerantNamesUnreadableHosts(t *testing.T) {
 		}
 	}
 	putReplace(t, s, RecordKey(sqid, "shop", "garbled.shop.example.com"), []byte("{not json"))
-	recs, complete, unreadable, err := readAllRecords(ctx, s, false, nil)
+	recs, complete, unreadable, unread, err := readAllRecords(ctx, s, false, nil)
 	if err != nil || !complete || len(recs) != 1 || recs[0].Host != "good.shop.example.com" {
 		t.Fatalf("recs %+v complete %v err %v", recs, complete, err)
 	}
-	if len(unreadable) != 1 || !unreadable["garbled.shop.example.com"] {
-		t.Fatalf("unreadable %v, want garbled.shop.example.com", unreadable)
+	if len(unreadable) != 1 || !unreadable["garbled.shop.example.com"] || unread != 0 {
+		t.Fatalf("unreadable %v, unread %d, want garbled.shop.example.com alone", unreadable, unread)
 	}
 }
 
