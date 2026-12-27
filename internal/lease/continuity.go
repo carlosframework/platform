@@ -472,37 +472,50 @@ func firstSync(ctx context.Context, db *litestream.DB, continuous bool) error {
 // The image is litestream's own when its first sync was a full one (a
 // first replication, or a WAL it could see was truncated or removed): the
 // replica sync that uploads it must succeed before this returns.
-// Otherwise a snapshot of the live file is written to the replica now.
-func startProtected(ctx context.Context, db *litestream.DB, continuous bool) error {
+// Otherwise a snapshot of the live file is written to the replica now. The
+// first sync's own level 0 file, a full image too (#1786), is then still
+// uploading. With fenced set, the start waits for it as well: the write
+// fence counts from the start and would stop an instance whose image takes
+// longer than the fence allows, before it wrote anything. A continuous
+// start waits for its first sync's file too, if there is one: a migration
+// in the process, or a WAL that restarted under the pin, can make that as
+// large as the database.
+//
+// before is newestLocalL0 as it was before the store opened: from then on
+// the database monitor may make the first sync itself.
+func startProtected(ctx context.Context, db *litestream.DB, before ltx.TXID, continuous, fenced bool) error {
 	if _, err := os.Stat(db.Path()); errors.Is(err, os.ErrNotExist) {
 		// A first start whose process has not created its file: nothing
 		// to lose. Local state was reset, so litestream's first sync of
 		// the file is a full image.
 		return nil
 	}
-	before := newestLocalL0(db)
 	if err := firstSync(ctx, db, continuous); err != nil {
 		return fmt.Errorf("lease: first sync of %s: %w", db.Path(), err)
 	}
-	if continuous {
+	if continuous && !fenced {
 		return nil
+	}
+	// Read at once: what the monitor captures from here on is not this
+	// start's to wait for.
+	pos, err := db.Pos()
+	if err != nil {
+		return fmt.Errorf("lease: position of %s: %w", db.Path(), err)
+	}
+	if continuous {
+		if pos.TXID == before {
+			return nil // the first sync captured nothing
+		}
+		return awaitFirstUpload(ctx, db, pos.TXID)
 	}
 	sctx, cancel := context.WithTimeout(ctx, imageBudget(db.Path()))
 	defer cancel()
 	if path, ok := firstLocalL0After(db, before); ok && fullImage(path) {
-		pos, err := db.Pos()
-		if err == nil {
-			err = awaitUploaded(sctx, db, pos.TXID)
-		}
-		if err != nil {
+		if err := awaitUploaded(sctx, db, pos.TXID); err != nil {
 			return fmt.Errorf("lease: upload of %s's full image: %w", db.Path(), err)
 		}
 		log.Printf("lease: %s: continuity with the last clean close not proven; full image %s uploaded before serving", db.Path(), filepath.Base(path))
 		return nil
-	}
-	pos, err := db.Pos()
-	if err != nil {
-		return fmt.Errorf("lease: position of %s: %w", db.Path(), err)
 	}
 	info, err := writeSnapshot(sctx, db)
 	if err != nil {
@@ -516,16 +529,45 @@ func startProtected(ctx context.Context, db *litestream.DB, continuous bool) err
 		info = &have
 	}
 	log.Printf("lease: %s: continuity with the last clean close not proven; snapshot 1-%s written before serving", db.Path(), info.MaxTXID)
-	return nil
+	if !fenced {
+		return nil
+	}
+	return awaitFirstUpload(ctx, db, pos.TXID)
+}
+
+// awaitFirstUpload waits until what a fenced start itself captured, level 0
+// to txid, is in the replica, within a full image's time of its own. A
+// failure is retried for firstSyncTimeout, with a last try at its end:
+// about as long as the fence would have given it.
+func awaitFirstUpload(ctx context.Context, db *litestream.DB, txid ltx.TXID) error {
+	ictx, stop := context.WithTimeout(ctx, imageBudget(db.Path()))
+	defer stop()
+	wait := firstSyncRetryBase
+	for retryUntil := time.Now().Add(firstSyncTimeout); ; wait = min(wait*2, 2*time.Second) {
+		err := awaitUploaded(ictx, db, txid)
+		if err == nil {
+			return nil
+		}
+		if left := time.Until(retryUntil); ictx.Err() == nil && left > 0 {
+			select {
+			case <-ictx.Done():
+			case <-time.After(min(wait, left)):
+				continue
+			}
+		}
+		return fmt.Errorf("lease: first upload of %s, before its write fence: %w", db.Path(), err)
+	}
 }
 
 // beforeImageSync, when set, runs before awaitUploaded's own replica
 // sync: tests only, to let the monitor take the upload first.
 var beforeImageSync func()
 
-// awaitUploaded syncs the replica and waits until its position reaches
+// awaitUploaded syncs the replica and waits until it holds the level 0 file
 // txid, ending at ctx's end whoever holds the upload, this sync or the
-// replica monitor's: a hung upload ends with the caller's store close.
+// replica monitor's: a hung upload ends with the caller's store close. A
+// later file, one the process wrote meanwhile, is not this wait's: neither
+// its failure nor its upload's time counts.
 func awaitUploaded(ctx context.Context, db *litestream.DB, txid ltx.TXID) error {
 	// Sync the replica here, monitor or not (#1786): a monitor whose
 	// first pass ran before the image was written waits a whole sync
@@ -536,24 +578,35 @@ func awaitUploaded(ctx context.Context, db *litestream.DB, txid ltx.TXID) error 
 	if beforeImageSync != nil {
 		beforeImageSync()
 	}
+	if db.Replica.Pos().TXID >= txid {
+		return nil
+	}
 	done := make(chan error, 1)
 	go func() { done <- db.Replica.Sync(ctx) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			return err
-		}
-	case <-ctx.Done():
-		return fmt.Errorf("the replica's upload did not finish: %w", ctx.Err())
-	}
+	look := time.NewTicker(50 * time.Millisecond)
+	defer look.Stop()
 	for {
-		if db.Replica.Pos().TXID >= txid {
-			return nil
-		}
 		select {
+		case err := <-done:
+			if err == nil {
+				return nil // it uploads to the local position, txid or later
+			}
+			// The sync goes on past txid, and a failure there clears the
+			// position it had reached: ask the store.
+			if have, lerr := db.Replica.MaxLTXFileInfo(ctx, 0); lerr == nil && have.MaxTXID >= txid {
+				return nil
+			}
+			return err
+		case <-look.C:
+			// This sync or the monitor's may be past txid, on a later file.
+			if db.Replica.Pos().TXID >= txid {
+				return nil
+			}
 		case <-ctx.Done():
-			return fmt.Errorf("the replica is at %s, the image at %s: %w", db.Replica.Pos().TXID, txid, ctx.Err())
-		case <-time.After(50 * time.Millisecond):
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && db.Replica.Pos().TXID >= txid {
+				return nil // stored since the last look
+			}
+			return fmt.Errorf("the replica's upload did not finish: %w", ctx.Err())
 		}
 	}
 }

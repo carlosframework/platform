@@ -1,0 +1,28 @@
+# Census approval: ha-first-upload
+
+Ruling `census-ruling-ha-first-upload`. The independent reviewer approves or rejects every change below, 2 with a new disposition; nothing goes to the census owner (Paul, #280, 2026-10-26).
+
+| unit | change | read sites | what changed |
+|---|---|---|---|
+| `internal/lease/checkpoint.go` `Held.Checkpoint` | body | unchanged (1) | Takes the newest local level 0 TXID (newestLocalL0) before store.Open and passes it to startProtected, with no wait for the first upload. No new read of a new path, no write. |
+| `internal/lease/continuity.go` `startProtected` | body | unchanged (1) | Takes the newest local level 0 TXID and whether a write fence will be armed. With a fence, it also waits until the file its first sync wrote is in the replica (awaitFirstUpload), within a full image's time budget, and fails the start otherwise. Same database path and replica client; no new path or input. |
+| `internal/lease/lease.go` `Held.Replicate` | body | unchanged (2) | Takes the newest local level 0 TXID before store.Open and tells startProtected whether this start arms a write fence. Same database path and replica client; no root decision. |
+
+Envelopes re-pinned: `internal/activator`, `internal/lease`.
+
+Review: a model from the other family than the author reads the branch's diff against main on the amadan.net remote (`origin` or `amadan`, whichever points at amadan.net) and gives a verdict for every unit and every re-pinned envelope above. For a unit, compare the change with its recorded disposition and basis below; for an envelope, read every changed function in the package and what it reaches. Reject if the change lets root open, run, query or follow anything it did not before from a path or input a tenant, an app or a box agent can create, write or name; if it weakens a check, refusal, validation, argument or environment the basis relies on; or if the diff cannot settle either. Otherwise approve. Record each verdict on #280 with the tip. A rejected unit goes back to the author to correct; nothing escalates to the census owner.
+
+Recorded dispositions, which each change must still satisfy:
+
+- `internal/lease/checkpoint.go` `Held.Checkpoint`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=J4;basis=root-input;rev3=census-ruling-replica-wake-gap;basis=Replicate before start (#1290): decides continuity (beginContinuity) before the store opens, runs startProtected (bounded first sync; a full image when continuity is unproven) before its sync, and writes the clean record after a successful close. Same database path the caller passed; no new path, input or root decision; the agent runs it as carlos.;rev3=census-ruling-replica-gap-l1-1786;basis=#1786: when continuity is not proven, calls db.ForceFullSync() before store.Open, so the first sync is a full image; no read added
+- `internal/lease/continuity.go` `startProtected`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=census-ruling-replica-wake-gap;basis=Stats the route database to tell a first start (no file) from an existing one; then litestream's own sync and, when continuity is unproven, a snapshot through the existing replica client. No new path or input.;rev3=census-ruling-replica-wake-gap-r3;basis=A pinned start's first sync retries within firstSyncTimeout (firstSync); a full image's upload is awaited from the replica's position (awaitUploaded) under imageBudget. Same database path and replica client; no new path or input.;rev3=census-ruling-replica-gap-l1-1786;basis=#1786: logs the full-image path; its upload wait (awaitUploaded) ends within imageBudget whoever holds the upload (the explicit Replica.Sync runs apart and the wait selects on ctx); no read added
+- `internal/lease/lease.go` `Held.Replicate`: legacy, task accepted-legacy. Basis: accepted-legacy;rev3=J4;basis=root-input;rev3=census-ruling-region-ha-p1a;basis=the agent as carlos: the Replicator it returns also carries the handle's ha flag, marker base and region, so an HA replicator releases through the marker only; the store setup, its five steps and the transfer are unchanged; the one site unchanged, no read added;rev3=census-ruling-g6-fence;basis=G6 F-C Task 2, the agent as carlos: for an HA lease at sync interval 0 only, wraps db.Replica.Client in the write fence's gate (fenceGate: cancels and refuses replica calls after the event, except the finalization's) before store.Open, and starts the fence goroutine (runFence) on db.WALPath(), the instance's own -wal; the Replicator gains done and fenced channels. The one site unchanged; no root read added; store setup, its steps and the transfer unchanged.;rev3=census-ruling-replica-wake-gap;basis=Adds beginContinuity before the store opens, a Stat of dbPath (no file: reset local litestream state so the first sync is a full image), and startProtected after Open; a failure closes the store and returns the error. Same dbPath, same replica client; no root decision.;rev3=census-ruling-replica-gap-l1-1786;basis=#1786: when continuity is not proven, calls db.ForceFullSync() before store.Open; no read added
+
+New dispositions, which census-propose wrote and the reviewer checks against the unit's reads and the diff:
+
+- new `internal/activator/hawake.go:mayTakeHALease`: reads +whole:Route; written legacy, accepted-legacy, frozen
+- new `internal/activator/rootfs_service.go:wakeCeilingFor`: reads +whole:Route; written legacy, accepted-legacy, frozen
+
+Seal: `a55288f4cd5a7b72d614a79b0c89f17a27891bb2d7ebcd110bbba185f4003f6a` → `ef34957e35617f05a57e935c639b92982a29648a6fb841e0a562b31527ff5496`.
+
+Overlay: `internal/provision/testdata/plan14-root-reads-ha-first-upload.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

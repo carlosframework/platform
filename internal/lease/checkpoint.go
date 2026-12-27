@@ -52,10 +52,11 @@ func (h *Held) Checkpoint(ctx context.Context, dbPath string) (receipt Checkpoin
 		// delta with older L0 files.
 		db.ForceFullSync()
 	}
+	before := newestLocalL0(db)
 	openErr := store.Open(opCtx)
 	var syncErr error
 	if openErr == nil {
-		syncErr = startProtected(opCtx, db, continuous)
+		syncErr = startProtected(opCtx, db, before, continuous, false)
 		if syncErr == nil {
 			syncErr = db.SyncAndWait(opCtx)
 		}

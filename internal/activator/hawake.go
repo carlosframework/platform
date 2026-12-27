@@ -154,6 +154,14 @@ func haLegacyRoute(rt registry.Route) bool {
 	return !rt.Provisioned || (rt.IsSidecar() && !rt.HA) || (rt.Kind != "instance" && !rt.IsSidecar())
 }
 
+// mayTakeHALease reports a route whose wake can end up with an HA lease.
+// The row's own mark (Route.HA) does not decide that: the lifetime index,
+// the record or an HA-format lock may each say so once the wake has begun
+// (acquireClassified).
+func mayTakeHALease(rt registry.Route) bool {
+	return !rt.IsDemo() && !haLegacyRoute(rt)
+}
+
 // isHA is the HA classification, its one place: record facts only, never
 // the lock. A legacy route (haLegacyRoute) is not HA and reads nothing.
 // Otherwise the lifetime index answers first; a miss, or an entry with no

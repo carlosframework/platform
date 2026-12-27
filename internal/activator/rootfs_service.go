@@ -58,15 +58,27 @@ func firstWakeBudgetFor(rt registry.Route) time.Duration {
 // context after it, whatever is left to do.
 const wakeBaseCeiling = 5 * time.Minute
 
+// haImageAllowance is the time an HA wake has for a second full image: a
+// start that cannot prove its copy waits for its level 0 upload as well as
+// its snapshot before the write fence starts (lease.startProtected). The
+// fence would have stopped it 30 s in, so this only adds to what a start
+// had.
+const haImageAllowance = 2 * time.Minute
+
 // wakeCeilingFor is how long one wake of rt may take in all (wake()'s
 // context) [pf R3.5]: wakeBaseCeiling, and for a rootfs row the longest a
 // release may run (runs.MaxTimeout, which caps releaseTimeout) on top, so
 // a migration inside a wake ends at its own timeout, never at the wake's.
+// A wake that may take an HA lease has haImageAllowance on top of either.
 func wakeCeilingFor(rt registry.Route) time.Duration {
+	ceiling := wakeBaseCeiling
 	if rt.Rootfs() {
-		return wakeBaseCeiling + runs.MaxTimeout
+		ceiling += runs.MaxTimeout
 	}
-	return wakeBaseCeiling
+	if mayTakeHALease(rt) {
+		ceiling += haImageAllowance
+	}
+	return ceiling
 }
 
 // The admission refusals (Plan 3 Task 7, INV-3), each asked before the

@@ -474,12 +474,13 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 		// delta with older L0 files.
 		db.ForceFullSync()
 	}
+	before := newestLocalL0(db)
 	if err := store.Open(opCtx); err != nil {
 		cancel()
 		closeErr := store.Close(opCtx)
 		return nil, errors.Join(fmt.Errorf("open litestream store: %w", err), closeErr)
 	}
-	if err := startProtected(opCtx, db, continuous); err != nil {
+	if err := startProtected(opCtx, db, before, continuous, gate != nil); err != nil {
 		cancel()
 		closeErr := store.Close(opCtx)
 		return nil, errors.Join(err, closeErr)

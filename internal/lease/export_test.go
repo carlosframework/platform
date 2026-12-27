@@ -3,6 +3,7 @@ package lease
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -199,3 +200,28 @@ func FullImageForTest(path string) bool { return fullImage(path) }
 // ReheadedImageForTest is reheadedImage: the full image raw as a snapshot
 // of 1 to max.
 var ReheadedImageForTest = reheadedImage
+
+// SetContinuityDecidedForTest runs f once, between a start's continuity
+// decision and its replication.
+func SetContinuityDecidedForTest(t interface{ Cleanup(func()) }, f func()) {
+	prev := continuityDecided
+	var once sync.Once
+	continuityDecided = func() { once.Do(f) }
+	t.Cleanup(func() { continuityDecided = prev })
+}
+
+// SetBeforeImageSyncForTest runs f before each wait for a full image's
+// upload.
+func SetBeforeImageSyncForTest(t interface{ Cleanup(func()) }, f func()) {
+	prev := beforeImageSync
+	beforeImageSync = f
+	t.Cleanup(func() { beforeImageSync = prev })
+}
+
+// SetFirstSyncTimeoutForTest sets how long a start retries its first sync,
+// and then its first upload.
+func SetFirstSyncTimeoutForTest(t interface{ Cleanup(func()) }, d time.Duration) {
+	prev := firstSyncTimeout
+	firstSyncTimeout = d
+	t.Cleanup(func() { firstSyncTimeout = prev })
+}

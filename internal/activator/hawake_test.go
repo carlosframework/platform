@@ -819,6 +819,9 @@ func TestIndexMissReadsRecordBeforeAcquire(t *testing.T) { // Review Focus 1
 	if !lockIsHA(t, b, rt) || recordGets(b) != 1 {
 		t.Fatalf("an HA host was treated as legacy after a restart (HA lock %v, %d record reads)", lockIsHA(t, b, rt), recordGets(b))
 	}
+	if got := wakeCeilingFor(rt); got != wakeBaseCeiling+haImageAllowance {
+		t.Errorf("a wake that took an HA lease has %s in all, without the first upload's allowance", got)
+	}
 	// The first wake: fresh, with an empty tree, and the leftover local
 	// copy set aside.
 	if err := os.MkdirAll(b.pathsFor(rt).dataDir, 0o700); err != nil {
