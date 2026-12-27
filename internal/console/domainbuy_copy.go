@@ -139,6 +139,21 @@ func accountDomainsRefusal(domains []string) string {
 	return fmt.Sprintf(accountDomainsCopy.Named, strings.Join(domains, ", "))
 }
 
+// accountFleetsCopy is account deletion's refusal while the account has a
+// managed box or an open managed operation. Named takes the fleets, comma
+// separated; Count is the store's own re-check, which knows only how many.
+// Approved by Paul, 2026-12-27.
+var accountFleetsCopy = struct{ Named, Count, Unreadable string }{
+	Named:      "This account can’t be deleted while its managed fleets have boxes: %s. Remove each one with carlos fleets remove, and wait until its boxes are terminated.",
+	Count:      "This account can’t be deleted while its managed fleets have boxes.",
+	Unreadable: "Could not check whether this account has managed fleets. Nothing was deleted.",
+}
+
+// accountFleetsRefusal is the deletion refusal naming managed fleets.
+func accountFleetsRefusal(fleets []string) string {
+	return fmt.Sprintf(accountFleetsCopy.Named, strings.Join(fleets, ", "))
+}
+
 // domainPointCopy is the point door's (Plan 2a Task 7). Approved by
 // delegation (Luna), 2026-11-19:
 // docs/superpowers/specs/LUNA-COPY-RESULT-DOMAINS-2A.md. Pointed and

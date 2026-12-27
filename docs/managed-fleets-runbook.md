@@ -206,6 +206,93 @@ lines and the console log lines for it. An operator command for both is a planne
 member cannot add boxes to the fleet or place apps on it, and a stopped box's machine keeps running and costing
 money; record that cost with the escalation.
 
+## An access key the console has no record of
+
+`carlos fleets show <fleet>` reports `needs-operator` with the reason `unrecorded_fleet_access_key`. The fleet's IAM
+user has a key that the console has no record of giving to a box. Boxes that are running keep running, but none can be
+added.
+
+There are two causes:
+
+- The console asked for a key and never got the answer. No box has that key.
+- The console's database was restored from a backup taken before a box was given the key. A running box may depend on
+  it, and deleting the key would cut that box off from the fleet's bucket.
+
+If the database was restored after the key was created, first work through "After restoring the console's database"
+below.
+
+Set the names as in steps 1 and 2 of "Delete a removed fleet's storage". On the console's machine, list the keys the console
+knows about, then list the ones the user has:
+
+```sh
+sqlite3 -readonly "$db" "SELECT key_id FROM managed_fleet_delivered_keys WHERE fleet = '$fleet'"
+aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].[AccessKeyId,CreateDate,Status]' --output text
+```
+
+For a key that is only in the second list, find out when it was last used:
+
+```sh
+aws iam get-access-key-last-used --access-key-id <key ID>
+```
+
+List the fleet's machines too, as in step 3 of "Delete a removed fleet's storage".
+
+Delete the key only if all three are true:
+
+- It has never been used (`N/A`).
+- It was created more than a day ago. IAM can take some hours to record a use.
+- Every machine of the fleet is `terminated`, or it never had one.
+
+Otherwise keep the key and escalate on #457. A box may depend on it. The boxes keep running in the meantime.
+
+To delete it:
+
+```sh
+aws iam delete-access-key --user-name "$user" --access-key-id <key ID>
+```
+
+Then ask the member to add boxes again with `carlos fleets boxes add`. That clears `needs-operator`. The account must be
+allowed to add boxes at that point.
+
+## After restoring the console's database
+
+A restored database has forgotten everything that happened after the backup: boxes that were launched or removed, and
+keys that were given to them. The machines, the keys and the data are still in the cloud account.
+
+**Before you start the console,** ask the restored database which boxes were still on their way:
+
+```sh
+sqlite3 -readonly <restored console.db> "SELECT fleet, label, state FROM managed_boxes WHERE state NOT IN ('ready', 'terminating', 'terminated')"
+```
+
+It must print nothing. A box it lists may have become ready after the backup and may be serving apps now. The console
+would take it for a box that never came up, and terminate its machine. If it lists any, start the console without
+`CARLOS_MANAGED_FLEETS_BACKEND`, so that it cannot touch a machine, and escalate on #457. Do not set it again until
+that is settled.
+
+If it prints nothing, start the console as usual. Then:
+
+1. Set `enabled` to `false` in the managed fleet settings. That stops new requests while you check.
+2. Wait until any open work has finished. On the console's machine, this must print nothing. It can take an hour or
+   more:
+
+   ```sh
+   sqlite3 -readonly /data/console/console.db "SELECT fleet, id FROM managed_ops WHERE state = 'open'"
+   ```
+
+3. Wait for the next orphan sweep that starts after that. Sweeps run once an hour, and an earlier one can miss a
+   machine.
+4. Settle each finding as described in "Orphan sweep findings" below. A machine with no box record is probably a box
+   launched after the backup. Ask the member before you terminate it.
+5. Run `carlos fleets show` for each managed fleet, or ask a member to. If it reports `unrecorded_fleet_access_key`,
+   follow the section above.
+6. Let accounts back in as you finish them. Put the ones you have checked in `allow_accounts` and set `enabled` to
+   `true`. An account whose only finding is a missing machine can go in too, because its member may have to add a box
+   to settle it. When every account is done, set both back to what they were.
+
+Until you finish, an account can look empty while one of its machines is still running. Do not delete an account that
+has had managed fleets. If a member deletes theirs, the sweep still reports the machine.
+
 ## Delete a removed fleet's storage
 
 `carlos fleets remove <fleet>` terminates a fleet's boxes and keeps its data. The bucket, the fleet's IAM user and
@@ -244,6 +331,14 @@ carlos fleets show --console <console> --account-id <account ID> -- <fleet>
 Go on only when no operation is in progress and every box is terminated. Work that was accepted before you started can
 still finish, so wait for it. If the command prints the whole fleet and then says that an operation finished with
 failures, that is an old failure. Check the boxes as usual. Any other error means stop.
+
+If the account has been deleted, nobody can run that. Use the console's database instead, on the console's machine, with
+`fleet` and `db` set as in the next commands. The first command must list only terminated boxes, and the second must print nothing:
+
+```sh
+sqlite3 -readonly "$db" "SELECT label, state FROM managed_boxes WHERE fleet = '$fleet'"
+sqlite3 -readonly "$db" "SELECT id, state FROM managed_ops WHERE fleet = '$fleet' AND state = 'open'"
+```
 
 Now ask the console's own databases. Run this on the console's machine. If the console service sets `CONSOLE_DB` or
 `CARLOS_REGISTRY`, use those paths instead of these. The commands only read:
@@ -348,6 +443,8 @@ Ask for a new answer in writing, now. The removal itself, or something they said
 - that all of it will be deleted for good
 - that the fleet's name can never be used again
 
+If the account has been deleted, ask the person who owned it.
+
 Go on only with a clear yes for that fleet. Keep their answer.
 
 ### 5. Delete it
@@ -435,6 +532,11 @@ Each finding is a console log line:
   claim one box. The recorded one is the box. Find out where the other came from before you touch either.
 - **A terminated box whose machine still runs** (`... is terminated here but machine <id> is <state>`). It costs
   money and the console no longer manages it. Check the tags, terminate it by exact ID, and report it as a bug.
+- **A deleted account that still has boxes** (`fleet <fleet> has boxes not terminated and its account <account ID> is
+  deleted`). The console does not delete an account that has boxes, so the account was deleted some other way, or the
+  database was restored. The boxes cost money and no member can remove them. Make sure that the account is meant to be
+  deleted. Then terminate each machine by its exact ID, and go on with "A machine was terminated in the cloud account"
+  above. If show would say that a box waits for another box, escalate on #457.
 - **A live box whose machine is terminated or missing** (`... is <state> here but machine <id> is terminated in
   <region>`, or `... is missing in <region>`). For a ready box the lost-box check takes over. Nothing to do unless
   show later says the machine cannot be found. For a box in another state (launching, or being removed), the
@@ -443,7 +545,7 @@ Each finding is a console log line:
   fails, and that region reports no findings this time. Check the console role's describe permission and the
   region in `system/managed-fleets.json`.
 
-The first three kinds are logged as `console: ERROR managed orphan sweep: ...`; the last two without `ERROR`. A
+The first four kinds are logged as `console: ERROR managed orphan sweep: ...`; the last two without `ERROR`. A
 terminated box whose machine is listed terminated, or no longer listed, is not a finding.
 
 ## Other cases

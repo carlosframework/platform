@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,7 +73,7 @@ func (f *fakeIAM) total() int {
 	return n
 }
 
-func (f *fakeIAM) keyMutations() int { return f.count("DeleteAccessKey") + f.count("CreateAccessKey") }
+func (f *fakeIAM) keyMutations() int { return f.count("CreateAccessKey") }
 
 func (f *fakeIAM) liveKeys(user string) []string {
 	f.mu.Lock()
@@ -242,18 +243,12 @@ func (f *fakeIAM) ListAccessKeys(ctx context.Context, in *iam.ListAccessKeysInpu
 	})
 }
 
-func (f *fakeIAM) DeleteAccessKey(ctx context.Context, in *iam.DeleteAccessKeyInput, _ ...func(*iam.Options)) (*iam.DeleteAccessKeyOutput, error) {
-	return &iam.DeleteAccessKeyOutput{}, f.call("DeleteAccessKey", aws.ToString(in.UserName), func(u *fakeUser) error {
-		for i, k := range u.keys {
-			if k.id == aws.ToString(in.AccessKeyId) {
-				if !f.dropDeletes {
-					u.keys = append(u.keys[:i:i], u.keys[i+1:]...)
-				}
-				return nil
-			}
-		}
-		return &iamtypes.NoSuchEntityException{}
-	})
+// deleteKey removes one key, as an operator does in IAM.
+func (f *fakeIAM) deleteKey(user, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u := f.users[user]
+	u.keys = slices.DeleteFunc(u.keys, func(k *fakeKey) bool { return k.id == id })
 }
 
 func (f *fakeIAM) CreateAccessKey(ctx context.Context, in *iam.CreateAccessKeyInput, optFns ...func(*iam.Options)) (*iam.CreateAccessKeyOutput, error) {
@@ -287,6 +282,16 @@ func preparedStorage(t *testing.T) (testStorage, string) {
 func rotate(t *testing.T, s testStorage, keep string, delivered ...string) fleetstore.Credentials {
 	t.Helper()
 	return rotateFleet(t, s, testFleet, keep, delivered...)
+}
+
+// unknownKey wants a rotation refused for a key nobody recorded, naming none.
+func unknownKey(t *testing.T, s testStorage, keep string, delivered ...string) {
+	t.Helper()
+	_, err := s.RotateFleetCredentials(context.Background(), testFleet, keep, delivered)
+	if !errors.Is(err, fleetstore.ErrUnknownKeyLive) {
+		t.Fatalf("rotate keep=%q: %v, want the unknown-key refusal", keep, err)
+	}
+	noLeak(t, err.Error())
 }
 
 func rotateFleet(t *testing.T, s testStorage, fleet, keep string, delivered ...string) fleetstore.Credentials {
@@ -431,20 +436,23 @@ func TestAWSFleetCredentialsDoubleLostRotation(t *testing.T) {
 		// K1 is delivered. K2 is minted, then its seal is lost.
 		k2 := rotate(t, s, k1, k1).ID
 		sameKeys(t, s.iam.liveKeys(user), k1, k2)
+		unknownKey(t, s, k1, k1)
+		sameKeys(t, s.iam.liveKeys(user), k1, k2)
+		s.iam.deleteKey(user, k2)
 		k3 := rotate(t, s, k1, k1).ID
 		sameKeys(t, s.iam.liveKeys(user), k1, k3)
-		k4 := rotate(t, s, k1, k1).ID
-		sameKeys(t, s.iam.liveKeys(user), k1, k4)
 	})
-	t.Run("keep on page 2 survives", func(t *testing.T) {
+	t.Run("an unknown key on either page is kept", func(t *testing.T) {
 		s, user := preparedStorage(t)
 		orphan := s.iam.addKey(user, iamtypes.StatusTypeActive)
 		keep := s.iam.addKey(user, iamtypes.StatusTypeActive)
-		c := rotate(t, s, keep, keep)
-		sameKeys(t, s.iam.liveKeys(user), keep, c.ID)
-		if c.ID == orphan {
-			t.Fatal("reused the orphan")
+		unknownKey(t, s, keep, keep)
+		unknownKey(t, s, orphan, orphan)
+		unknownKey(t, s, "")
+		if s.iam.keyMutations() != 0 {
+			t.Fatal("minted past an unknown key")
 		}
+		sameKeys(t, s.iam.liveKeys(user), keep, orphan)
 	})
 	t.Run("missing keep changes nothing", func(t *testing.T) {
 		s, user := preparedStorage(t)
@@ -565,11 +573,9 @@ func TestAWSFleetCredentialsDoubleLostRotation(t *testing.T) {
 		k3 := rotate(t, s, k2, k1, k2).ID
 		sameKeys(t, s.iam.liveKeys(user), k2, k3)
 	})
-	t.Run("empty keep reaps only undelivered orphans", func(t *testing.T) {
+	t.Run("a recorded delivery is the reason before an unknown key", func(t *testing.T) {
 		s, user := preparedStorage(t)
-		s.iam.addKey(user, iamtypes.StatusTypeActive) // an undelivered orphan
-		c := rotate(t, s, "")
-		sameKeys(t, s.iam.liveKeys(user), c.ID)
+		s.iam.addKey(user, iamtypes.StatusTypeActive) // unknown
 		delivered := s.iam.addKey(user, iamtypes.StatusTypeActive)
 		if _, err := s.RotateFleetCredentials(ctx, testFleet, "", []string{delivered}); !errors.Is(err, fleetstore.ErrDeliveredKeyStillLive) {
 			t.Fatalf("got %v", err)
@@ -596,35 +602,7 @@ func TestAWSFleetCredentialsDoubleLostRotation(t *testing.T) {
 
 func TestAWSFleetKeyFailures(t *testing.T) {
 	ctx := context.Background()
-	t.Run("failed deletion mints nothing", func(t *testing.T) {
-		s, user := preparedStorage(t)
-		k1 := rotate(t, s, "").ID
-		orphan := s.iam.addKey(user, iamtypes.StatusTypeActive)
-		s.iam.before = func(op string, _ int) error {
-			if op == "DeleteAccessKey" {
-				return apiErr("ServiceFailure")
-			}
-			return nil
-		}
-		if _, err := s.RotateFleetCredentials(ctx, testFleet, k1, []string{k1}); err == nil {
-			t.Fatal("rotated past a failed deletion")
-		}
-		if s.iam.count("CreateAccessKey") != 1 {
-			t.Fatal("minted after a failed deletion")
-		}
-		sameKeys(t, s.iam.liveKeys(user), k1, orphan)
-	})
-	t.Run("unconfirmed deletion mints nothing", func(t *testing.T) {
-		s, user := preparedStorage(t)
-		k1 := rotate(t, s, "").ID
-		orphan := s.iam.addKey(user, iamtypes.StatusTypeActive)
-		s.iam.dropDeletes = true
-		if _, err := s.RotateFleetCredentials(ctx, testFleet, k1, []string{k1}); err == nil || s.iam.count("CreateAccessKey") != 1 {
-			t.Fatal("minted while a reaped key still listed")
-		}
-		sameKeys(t, s.iam.liveKeys(user), k1, orphan)
-	})
-	t.Run("lost mint answer is reaped next time", func(t *testing.T) {
+	t.Run("a lost mint answer waits for an operator", func(t *testing.T) {
 		s, user := preparedStorage(t)
 		k1 := rotate(t, s, "").ID
 		s.iam.after = func(op string, _ int) error {
@@ -642,6 +620,12 @@ func TestAWSFleetKeyFailures(t *testing.T) {
 			t.Fatal("the lost mint left no orphan to prove the test")
 		}
 		s.iam.after = nil
+		unknownKey(t, s, k1, k1)
+		for _, id := range s.iam.liveKeys(user) {
+			if id != k1 {
+				s.iam.deleteKey(user, id)
+			}
+		}
 		k3 := rotate(t, s, k1, k1).ID
 		sameKeys(t, s.iam.liveKeys(user), k1, k3)
 	})
@@ -722,10 +706,17 @@ func TestAWSFleetKeyFailures(t *testing.T) {
 		}
 		mu.Unlock()
 		close(release)
+		// The second to run finds the first's key, which nobody recorded.
+		minted := 0
 		for range 2 {
-			if err := <-done; err != nil {
+			if err := <-done; err == nil {
+				minted++
+			} else if !errors.Is(err, fleetstore.ErrUnknownKeyLive) {
 				t.Fatal(err)
 			}
+		}
+		if minted != 1 {
+			t.Fatalf("%d rotations minted, want 1", minted)
 		}
 		keys := s.iam.liveKeys(user)
 		if len(keys) != 2 || !strings.Contains(strings.Join(keys, ","), k1) {
@@ -741,11 +732,12 @@ func TestAWSFleetKeyFailures(t *testing.T) {
 			t.Fatalf("%+v %v", c, err)
 		}
 		older := s.iam.addKey(user, iamtypes.StatusTypeActive)
-		s.iam.addKey(user, iamtypes.StatusTypeInactive)
+		inactive := s.iam.addKey(user, iamtypes.StatusTypeInactive)
 		c, err := s.FleetCredentials(ctx, testFleet)
 		if err != nil || c.ID != older || c.Secret != nil {
 			t.Fatalf("%+v %v", c, err)
 		}
+		s.iam.deleteKey(user, inactive)
 		newer := rotate(t, s, older, older).ID
 		s.iam.mu.Lock()
 		for _, k := range s.iam.users[user].keys {
@@ -771,7 +763,7 @@ func TestAWSFleetKeyFailures(t *testing.T) {
 			}
 			return out
 		}
-		wantIAM := []string{"CreateAccessKey", "CreateUser", "DeleteAccessKey", "GetUser", "GetUserPolicy", "ListAccessKeys", "ListAttachedUserPolicies", "ListGroupsForUser", "ListUserPolicies", "PutUserPolicy"}
+		wantIAM := []string{"CreateAccessKey", "CreateUser", "GetUser", "GetUserPolicy", "ListAccessKeys", "ListAttachedUserPolicies", "ListGroupsForUser", "ListUserPolicies", "PutUserPolicy"}
 		wantS3 := []string{"CreateBucket", "GetBucketEncryption", "GetBucketLifecycleConfiguration", "GetBucketLocation", "GetBucketTagging", "GetBucketVersioning",
 			"GetPublicAccessBlock", "PutBucketEncryption", "PutBucketLifecycleConfiguration", "PutBucketVersioning", "PutPublicAccessBlock"}
 		if got := methods((*iamAPI)(nil)); !reflect.DeepEqual(got, wantIAM) {

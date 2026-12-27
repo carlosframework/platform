@@ -743,13 +743,23 @@ func TestAWSManagedAdapterRecovery(t *testing.T) {
 		}
 
 		// The mint reply is lost after IAM made the key. The next adapter
-		// reaps that undelivered key and keeps the delivered one.
+		// refuses until an operator has deleted that key.
 		w.lose["CreateAccessKey"] = true
 		_, err = newITStorage(t, w).RotateFleetCredentials(ctx, itFleet, k1.ID, []string{k1.ID})
 		itAmbiguous(t, err)
 		w.lose["CreateAccessKey"] = false
 		if live := w.liveKeys(t); len(live) != 2 {
 			t.Fatalf("fixture: %v", live)
+		}
+		before, _ = w.snapshot()
+		_, err = newITStorage(t, w).RotateFleetCredentials(ctx, itFleet, k1.ID, []string{k1.ID})
+		if after, _ := w.snapshot(); !errors.Is(err, fleetstore.ErrUnknownKeyLive) || after != before {
+			t.Fatalf("after a lost mint: %v, %d mutations", err, after-before)
+		}
+		for _, id := range w.liveKeys(t) {
+			if id != k1.ID {
+				w.deleteKey(id)
+			}
 		}
 		k2, err := newITStorage(t, w).RotateFleetCredentials(ctx, itFleet, k1.ID, []string{k1.ID})
 		if err != nil || k2.ID == k1.ID || !slices.Equal(w.liveKeys(t), sortedPair(k1.ID, k2.ID)) {

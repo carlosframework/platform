@@ -4541,6 +4541,11 @@ The console finds out only when it next has to issue a key. Then
 added. A deactivated key can be made active again; giving the fleet a new key
 is not available yet.
 
+The console never deletes a key itself. If it finds one that it has no record of
+delivering, `carlos fleets show` reports the fleet as `needs-operator` with the
+reason `unrecorded_fleet_access_key`. No boxes can be added until an operator has
+checked that key.
+
 #### The platform's own binary
 
 `update` promotes a public release (or, with `--file`, a binary you built) to

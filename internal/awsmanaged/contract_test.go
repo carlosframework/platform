@@ -376,7 +376,6 @@ func TestContractFleetUserExtraAuthority(t *testing.T) {
 			s := merge(preparedBucket(), drillUser(), map[string][]fixture{
 				"iam:ListUserPolicies":  {fx("iam/ListUserPolicies-one.http")},
 				"iam:ListAccessKeys":    {fx("iam/ListAccessKeys-one.http")},
-				"iam:DeleteAccessKey":   {fx("iam/DeleteAccessKey.doc.http")},
 				"iam:CreateAccessKey":   {fx("iam/CreateAccessKey.doc.http")},
 				"iam:PutUserPolicy":     {fx("iam/PutUserPolicy.doc.http")},
 				"iam:GetUserPolicy":     {fx("iam/GetUserPolicy.http")},
@@ -453,7 +452,6 @@ func TestContractFleetKeys(t *testing.T) {
 		s := drillUser()
 		s["iam:ListUserPolicies"] = []fixture{fx("iam/ListUserPolicies-one.http")}
 		s["iam:ListAccessKeys"] = keys
-		s["iam:DeleteAccessKey"] = []fixture{fx("iam/DeleteAccessKey.doc.http")}
 		s["iam:CreateAccessKey"] = []fixture{fx("iam/CreateAccessKey.doc.http")}
 		return s
 	}
@@ -464,14 +462,21 @@ func TestContractFleetKeys(t *testing.T) {
 			t.Fatalf("FleetCredentials %q %v", got.ID, err)
 		}
 	})
-	t.Run("rotate reaps the undelivered key and mints one", func(t *testing.T) {
-		r := newReplay(t, user(fx("iam/ListAccessKeys-one.http"), fx("iam/ListAccessKeys-empty.http")))
+	t.Run("rotate mints the first key", func(t *testing.T) {
+		r := newReplay(t, user(fx("iam/ListAccessKeys-empty.http")))
 		got, err := ctStorage(t, r).RotateFleetCredentials(ctx, ctFleet, "", nil)
 		if err != nil || got.ID != "AKIAI44QH8DHBEXAMPLE" || len(got.Secret) == 0 {
 			t.Fatalf("RotateFleetCredentials %q %v", got.ID, err)
 		}
-		if w := r.writes(); !slices.Equal(w, []string{"DeleteAccessKey", "CreateAccessKey"}) {
+		if w := r.writes(); !slices.Equal(w, []string{"CreateAccessKey"}) {
 			t.Fatalf("writes %v", w)
+		}
+	})
+	t.Run("rotate keeps a key nobody recorded", func(t *testing.T) {
+		r := newReplay(t, user(fx("iam/ListAccessKeys-one.http")))
+		_, err := ctStorage(t, r).RotateFleetCredentials(ctx, ctFleet, "", nil)
+		if !errors.Is(err, fleetstore.ErrUnknownKeyLive) || len(r.writes()) != 0 {
+			t.Fatalf("err %v writes %v", err, r.writes())
 		}
 	})
 	t.Run("keep key present and active", func(t *testing.T) {

@@ -81,6 +81,8 @@ type managedRequest struct {
 }
 
 // COPY: store refusal messages await controller copy review.
+const msgManagedAccountDeleted = "this account has been deleted"
+const msgManagedAccountUnreadable = "could not check this account. nothing changed. try again in a minute"
 const msgManagedAliasLimit = "this operation has too many request IDs. retry with a request ID you already sent"
 
 type managedStoreError struct {
@@ -155,6 +157,39 @@ func (s *Store) migrateManaged() error {
 	}
 	_, e := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS managed_enrol_hash ON managed_boxes(json_extract(CAST(launch AS TEXT),'$.EnrolHash')) WHERE json_extract(CAST(launch AS TEXT),'$.EnrolHash') != ''`)
 	return e
+}
+
+// managedObligationsSQL names the fleets that keep an account from being
+// deleted: one with a box not terminated, or with an operation still open,
+// which may launch one. It takes the account id twice.
+const managedObligationsSQL = `SELECT b.fleet FROM managed_boxes b JOIN accounts a ON a.sqid = b.account WHERE a.id = ? AND b.state != 'terminated'
+ UNION SELECT o.fleet FROM managed_ops o JOIN accounts a ON a.sqid = o.account WHERE a.id = ? AND o.state = 'open'`
+
+// managedAccountDeleted reports whether this console has marked the account
+// deleted.
+func (s *Store) managedAccountDeleted(ctx context.Context, account string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM accounts WHERE sqid=? AND deleted_at!=0`, account).Scan(&n)
+	return n > 0, err
+}
+
+// ManagedFleetObligations lists, sorted, the managed fleets of an account
+// that still have a box or an operation under way.
+func (s *Store) ManagedFleetObligations(ctx context.Context, accountID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, managedObligationsSQL+` ORDER BY 1`, accountID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var f string
+		if err := rows.Scan(&f); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
 }
 
 // The console database has one connection; BEGIN IMMEDIATE makes quota
@@ -270,7 +305,6 @@ func (s *Store) ReserveManaged(ctx context.Context, r managedRequest, snap manag
 		if e != nil || existing {
 			return e
 		}
-
 		var owner string
 		e = c.QueryRowContext(ctx, `SELECT account FROM managed_ops WHERE fleet=? LIMIT 1`, r.Fleet).Scan(&owner)
 		if e != nil && e != sql.ErrNoRows {

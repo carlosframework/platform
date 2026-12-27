@@ -192,10 +192,41 @@ func (s *Server) readManagedConfigLocked(ctx context.Context, generation uint64)
 	}
 }
 
+// managedAccountRetired reports whether the account is deleted, here or in
+// the bucket. The bucket's tombstone is written first and decides: this
+// console's row can lag it, after a deletion whose SQL failed or a database
+// restored from before the deletion. It is asked once for each reservation,
+// preparation and launch, never on a timer, and an unreadable answer is an
+// error. Nothing that looks for, removes or cleans up a box asks it.
+func (s *Server) managedAccountRetired(ctx context.Context, account string) (bool, error) {
+	deleted, err := s.store.managedAccountDeleted(ctx, account)
+	if err != nil || deleted || s.cfg.Releases == nil {
+		return deleted, err
+	}
+	b, _, err := s.cfg.Releases.Get(ctx, AccountManifestKey(account))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var m accountManifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return false, fmt.Errorf("account manifest %s: %w", account, err)
+	}
+	if m.ID <= 0 || m.Sqid != account {
+		return false, fmt.Errorf("account manifest %s does not name that account", account)
+	}
+	return m.Deleted(), nil
+}
+
 // Only account permission is live for a frozen launch. A worker recovering
 // without a usable change watch can still check the settings object directly.
 // Never grant a new reservation this way.
 func (s *Server) managedLaunchAllowed(ctx context.Context, account string) (bool, error) {
+	if retired, err := s.managedAccountRetired(ctx, account); err != nil || retired {
+		return false, err
+	}
 	snap, err := s.managedSnapshot(ctx)
 	if err != nil {
 		if s.cfg.Releases == nil {

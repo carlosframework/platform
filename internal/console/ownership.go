@@ -260,7 +260,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 // deletionRefused re-checks the refusals that DeleteAccount enforces (the ops
-// account, apps, domains, platform links), before the bucket is touched, and
+// account, apps, domains, managed fleets, platform links), before the bucket is touched, and
 // answers whether it refused (the response is written). They are cheap, and
 // getting them in the wrong order is
 // expensive: tombstoning an account the store then refuses to delete would
@@ -325,6 +325,16 @@ func (s *Server) deletionRefused(w http.ResponseWriter, r *http.Request, acct *A
 		}
 		http.Redirect(w, r, "/a/"+acct.Sqid+"/settings", http.StatusSeeOther)
 		return true
+	}
+	// A managed box runs on the operator's cloud bill until somebody removes
+	// it, and only a member of its account can. The caller holds the
+	// lifecycle lock, which every managed reservation takes, so none can
+	// start between this check and the deletion.
+	if fleets, err := s.store.ManagedFleetObligations(ctx, acct.ID); err != nil {
+		log.Printf("console: managed fleets of %s: %v", acct.Sqid, err)
+		return refuse(accountFleetsCopy.Unreadable)
+	} else if len(fleets) > 0 {
+		return refuse(accountFleetsRefusal(fleets))
 	}
 	return false
 }
@@ -924,6 +934,9 @@ func deletionAdvice(err error) string {
 	if errors.Is(err, errAccountHoldsDomains) {
 		return accountDomainsCopy.Count
 	}
+	if errors.Is(err, errAccountHoldsManagedFleets) {
+		return accountFleetsCopy.Count
+	}
 	if strings.Contains(err.Error(), "still holds") {
 		return "This account still holds apps. Move or retire them first — deleting an account " +
 			"never deletes an app."
@@ -942,6 +955,10 @@ var errOpsAccountUndeletable = errors.New("console: the ops account cannot be de
 // errAccountHoldsDomains is DeleteAccount's refusal of an account holding a
 // registered domain or a purchase still under way (spec §4.3).
 var errAccountHoldsDomains = errors.New("console: the account holds domains")
+
+// errAccountHoldsManagedFleets is DeleteAccount's refusal of an account with
+// a managed box not yet terminated or a managed fleet operation still open.
+var errAccountHoldsManagedFleets = errors.New("console: the account has managed boxes")
 
 // ---- store ------------------------------------------------------------------
 
@@ -1002,7 +1019,10 @@ func (s *Store) TransferOwnership(accountID int64, from, to string, now time.Tim
 // homed here — an account row is cheap to delete and an app's objects, routes
 // and domains are not, so the two are never destroyed by one click. It
 // refuses too while the account holds a registered domain or a purchase
-// still under way (errAccountHoldsDomains, spec §4.3).
+// still under way (errAccountHoldsDomains, spec §4.3), or a managed box that
+// is not terminated or an open managed operation
+// (errAccountHoldsManagedFleets). A removed fleet's storage rows are kept:
+// the operator who deletes that storage by hand reads them.
 //
 // The accounts ROW is MARKED (deleted_at set), never removed — this is the
 // console's own path, and the identical resurrection hole the spec's §8
@@ -1046,6 +1066,14 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 	}
 	if doms > 0 {
 		return fmt.Errorf("console: this account has %d domain(s) registered or being bought: %w", doms, errAccountHoldsDomains)
+	}
+	var fleets int
+	if err := tx.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM (`+managedObligationsSQL+`)`,
+		accountID, accountID).Scan(&fleets); err != nil {
+		return err
+	}
+	if fleets > 0 {
+		return fmt.Errorf("console: %d managed fleet(s): %w", fleets, errAccountHoldsManagedFleets)
 	}
 	// A platform account is never deleted while it has a live customer or a
 	// promised one (a pending mint): either would be left linked to nothing.

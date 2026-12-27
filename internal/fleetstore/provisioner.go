@@ -20,6 +20,13 @@ var ErrKeepKeyMissing = errors.New("key to keep does not exist")
 // Nothing reactivates or replaces it automatically.
 var ErrKeepKeyInactive = errors.New("key to keep is not active")
 
+// ErrUnknownKeyLive refuses a rotation, before any key is minted, when a key
+// exists that is neither keep nor delivered. No record proves that no box
+// holds it: it is an undelivered mint whose answer was lost, or a key
+// delivered after the backup the console's database was restored from
+// (#2157). Only an operator can tell, so nothing deletes it automatically.
+var ErrUnknownKeyLive = errors.New("unknown key still live")
+
 type Credentials struct {
 	ID     string `json:"id"`
 	Secret []byte `json:"secret"`
@@ -28,13 +35,13 @@ type FleetStorage struct{ Bucket, Region string }
 type Provisioner interface {
 	EnsureFleetStorage(ctx context.Context, fleet, region string) (FleetStorage, error)
 	FleetCredentials(ctx context.Context, fleet string) (Credentials, error)
-	// RotateFleetCredentials keeps keep, removes every other key and mints
-	// one. delivered is every key ID ever handed to a box; if any of them
-	// other than keep still exists it returns ErrDeliveredKeyStillLive and
-	// changes nothing. If keep is nonempty and a complete listing proves it
-	// absent it returns ErrKeepKeyMissing, or deactivated ErrKeepKeyInactive,
-	// and changes nothing; both take precedence over
-	// ErrDeliveredKeyStillLive.
+	// RotateFleetCredentials mints one key beside keep and deletes none.
+	// delivered is every key ID ever handed to a box; if any of them other
+	// than keep still exists it returns ErrDeliveredKeyStillLive, and if any
+	// other key does, ErrUnknownKeyLive. If keep is nonempty and a complete
+	// listing proves it absent it returns ErrKeepKeyMissing, or deactivated
+	// ErrKeepKeyInactive. Each changes nothing; the keep errors take
+	// precedence, then ErrDeliveredKeyStillLive.
 	// Implementations check a complete key listing.
 	RotateFleetCredentials(ctx context.Context, fleet, keep string, delivered []string) (Credentials, error)
 }

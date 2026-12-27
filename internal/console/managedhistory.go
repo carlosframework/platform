@@ -54,10 +54,21 @@ const msgManagedKeepKeyInactive = "this fleet needs an operator (needs-operator)
 
 var errManagedKeepKeyInactive = fmt.Errorf("%w: %s", errManagedNeedsOperator, managedReasonKeepKeyInactive)
 
+// The unknown-key reason code and refusal (approved by Paul, 2026-12-27). The
+// fleet's IAM user has a key this console has no record of delivering, which
+// a box may hold (#2157).
+const managedReasonUnknownKeyLive = "unrecorded_fleet_access_key"
+const msgManagedUnknownKeyLive = "this fleet needs an operator (needs-operator): it has an access key the console has no record of. an operator must check that key before boxes can be added"
+
+var errManagedUnknownKeyLive = fmt.Errorf("%w: %s", errManagedNeedsOperator, managedReasonUnknownKeyLive)
+
 // managedNeedsOperatorReason is the reason code and refusal for a
-// needs-operator error; both are the delivered-key ones unless err is the
-// missing keep key.
+// needs-operator error; both are the delivered-key ones unless err is one
+// of the more specific errors.
 func managedNeedsOperatorReason(err error) (reason, msg string) {
+	if errors.Is(err, errManagedUnknownKeyLive) {
+		return managedReasonUnknownKeyLive, msgManagedUnknownKeyLive
+	}
 	if errors.Is(err, errManagedKeepKeyMissing) {
 		return managedReasonKeepKeyMissing, msgManagedKeepKeyMissing
 	}
@@ -138,6 +149,10 @@ func (s *Server) reserveManagedFleetChecked(ctx context.Context, r managedReques
 	if !validManagedRequest(r) {
 		return managedOp{}, nil, false, managedRefusal(400, "invalid managed fleet request", "")
 	}
+	// The account's deletion holds this lock from its check for managed
+	// boxes to its last write, so a reservation is either seen by that check
+	// or finds the account retired below.
+	defer s.lockPlatformLifecycle(r.Account)()
 	defer s.lockFleet(r.Fleet)()
 	if op, bs, found, e := s.store.lookupManagedRequest(ctx, r); found || e != nil {
 		return op, bs, found, e
@@ -145,6 +160,11 @@ func (s *Server) reserveManagedFleetChecked(ctx context.Context, r managedReques
 	snap, e := s.managedSnapshot(ctx)
 	if e != nil {
 		return managedOp{}, nil, false, managedRefusal(503, "managed configuration is unavailable", "")
+	}
+	if retired, e := s.managedAccountRetired(ctx, r.Account); e != nil {
+		return managedOp{}, nil, false, managedRefusal(503, msgManagedAccountUnreadable, "")
+	} else if retired {
+		return managedOp{}, nil, false, managedRefusal(409, msgManagedAccountDeleted, "")
 	}
 	if !snap.allowsAccount(r.Account) {
 		return managedOp{}, nil, false, managedRefusal(403, managedAccountDenied, "")
@@ -436,9 +456,15 @@ func (s *Server) managedSeal() (*connectorSeal, bool, error) {
 }
 
 // rotateManagedCredentials runs under the caller's fleet lock, outside any
-// SQL transaction. The provider sees every delivered ID; when one other than
-// keep is still live it reaps and mints nothing, and the fleet records
+// SQL transaction. It never deletes a key. The provider sees every delivered
+// ID; when one other than keep is still live, or any key this console has no
+// record of delivering, it mints nothing and the fleet records
 // needs-operator. A completed rotation is the proof that clears it.
+//
+// A missing delivery record is not proof that no box holds the key: a
+// database restored from a backup taken before an enrolment has forgotten it
+// (#2157). An empty machine listing is not proof either, because a listing
+// can lag. So a mint whose answer was lost waits for an operator too.
 func (s *Server) rotateManagedCredentials(ctx context.Context, fleet, account, keep string, seal *connectorSeal) (fleetstore.Credentials, error) {
 	if s.cfg.ManagedStorage == nil {
 		return fleetstore.Credentials{}, errManagedPreparation
@@ -450,6 +476,8 @@ func (s *Server) rotateManagedCredentials(ctx context.Context, fleet, account, k
 	cred, e := s.cfg.ManagedStorage.RotateFleetCredentials(ctx, fleet, keep, delivered)
 	var stuck error
 	switch {
+	case errors.Is(e, fleetstore.ErrUnknownKeyLive):
+		stuck = errManagedUnknownKeyLive
 	case errors.Is(e, fleetstore.ErrDeliveredKeyStillLive):
 		stuck = errManagedNeedsOperator
 	case keep != "" && errors.Is(e, fleetstore.ErrKeepKeyMissing):

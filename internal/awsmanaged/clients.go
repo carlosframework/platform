@@ -114,7 +114,6 @@ type iamAPI interface {
 	ListAttachedUserPolicies(context.Context, *iam.ListAttachedUserPoliciesInput, ...func(*iam.Options)) (*iam.ListAttachedUserPoliciesOutput, error)
 	ListGroupsForUser(context.Context, *iam.ListGroupsForUserInput, ...func(*iam.Options)) (*iam.ListGroupsForUserOutput, error)
 	ListAccessKeys(context.Context, *iam.ListAccessKeysInput, ...func(*iam.Options)) (*iam.ListAccessKeysOutput, error)
-	DeleteAccessKey(context.Context, *iam.DeleteAccessKeyInput, ...func(*iam.Options)) (*iam.DeleteAccessKeyOutput, error)
 	CreateAccessKey(context.Context, *iam.CreateAccessKeyInput, ...func(*iam.Options)) (*iam.CreateAccessKeyOutput, error)
 }
 
@@ -186,7 +185,6 @@ type iamMethods struct {
 	listAttached func(context.Context, *iam.ListAttachedUserPoliciesInput, ...func(*iam.Options)) (*iam.ListAttachedUserPoliciesOutput, error)
 	listGroups   func(context.Context, *iam.ListGroupsForUserInput, ...func(*iam.Options)) (*iam.ListGroupsForUserOutput, error)
 	listKeys     func(context.Context, *iam.ListAccessKeysInput, ...func(*iam.Options)) (*iam.ListAccessKeysOutput, error)
-	deleteKey    func(context.Context, *iam.DeleteAccessKeyInput, ...func(*iam.Options)) (*iam.DeleteAccessKeyOutput, error)
 	createKey    func(context.Context, *iam.CreateAccessKeyInput, ...func(*iam.Options)) (*iam.CreateAccessKeyOutput, error)
 }
 
@@ -222,10 +220,6 @@ func (m iamMethods) ListAccessKeys(ctx context.Context, in *iam.ListAccessKeysIn
 	return m.listKeys(ctx, in, opts...)
 }
 
-func (m iamMethods) DeleteAccessKey(ctx context.Context, in *iam.DeleteAccessKeyInput, opts ...func(*iam.Options)) (*iam.DeleteAccessKeyOutput, error) {
-	return m.deleteKey(ctx, in, opts...)
-}
-
 func (m iamMethods) CreateAccessKey(ctx context.Context, in *iam.CreateAccessKeyInput, opts ...func(*iam.Options)) (*iam.CreateAccessKeyOutput, error) {
 	return m.createKey(ctx, in, opts...)
 }
@@ -256,6 +250,6 @@ func loadIAM(ctx context.Context, region string, opts ...func(*awsconfig.LoadOpt
 	return iamMethods{
 		createUser: c.CreateUser, getUser: c.GetUser, putPolicy: c.PutUserPolicy, getPolicy: c.GetUserPolicy,
 		listPolicies: c.ListUserPolicies, listAttached: c.ListAttachedUserPolicies, listGroups: c.ListGroupsForUser,
-		listKeys: c.ListAccessKeys, deleteKey: c.DeleteAccessKey, createKey: c.CreateAccessKey,
+		listKeys: c.ListAccessKeys, createKey: c.CreateAccessKey,
 	}, nil
 }

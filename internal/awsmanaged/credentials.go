@@ -260,16 +260,16 @@ func (s *Storage) FleetCredentials(ctx context.Context, fleet string) (fleetstor
 	return fleetstore.Credentials{ID: best.id}, nil
 }
 
-// RotateFleetCredentials keeps keep, reaps every other key and mints one.
+// RotateFleetCredentials mints one key beside keep, and never deletes one.
 // Under the fleet lock it verifies the user and reads the complete key
 // inventory first. If any delivered key other than keep still exists, in
-// any state, it returns fleetstore.ErrDeliveredKeyStillLive and changes
-// nothing. A nonempty keep must exist (else fleetstore.ErrKeepKeyMissing)
-// and be active (else fleetstore.ErrKeepKeyInactive); those two are judged
-// before the delivered keys. Deletions are
-// confirmed by a second complete listing before the one CreateAccessKey,
-// which is sent exactly once: a lost answer leaves an undelivered key the
-// next rotation reaps. The secret is returned only from that mint.
+// any state, it returns fleetstore.ErrDeliveredKeyStillLive, and for any
+// other key fleetstore.ErrUnknownKeyLive, and changes nothing. A nonempty
+// keep must exist (else fleetstore.ErrKeepKeyMissing) and be active (else
+// fleetstore.ErrKeepKeyInactive); those two are judged first.
+// CreateAccessKey is sent exactly once: a lost answer leaves a key the next
+// rotation refuses on until an operator has checked it. The secret is
+// returned only from that mint.
 func (s *Storage) RotateFleetCredentials(ctx context.Context, fleet, keep string, delivered []string) (fleetstore.Credentials, error) {
 	if _, _, err := fleetResourceNames(s.cfg, fleet); err != nil {
 		return fleetstore.Credentials{}, err
@@ -301,8 +301,8 @@ func (s *Storage) RotateFleetCredentials(ctx context.Context, fleet, keep string
 	}
 	// The keep key is judged first (2b-2 Task 6, C2): when the key boxes use
 	// now is absent or deactivated, deleting an older delivered key cannot
-	// help, so that is the reason surfaced. Both refusals, like the
-	// protected-key one after them, come before any reap or mint.
+	// help, so that is the reason surfaced. Every refusal comes before the
+	// mint.
 	if keep != "" {
 		i := slices.IndexFunc(keys, func(k accessKey) bool { return k.id == keep })
 		if i < 0 {
@@ -320,20 +320,8 @@ func (s *Storage) RotateFleetCredentials(ctx context.Context, fleet, keep string
 			return fleetstore.Credentials{}, fmt.Errorf("awsmanaged: %w", fleetstore.ErrDeliveredKeyStillLive)
 		}
 	}
-	for _, k := range keys {
-		if k.id == keep {
-			continue
-		}
-		if _, err := s.users.DeleteAccessKey(ctx, &iam.DeleteAccessKeyInput{UserName: aws.String(user), AccessKeyId: aws.String(k.id)}); err != nil && apiCode(err) != "NoSuchEntity" {
-			return fleetstore.Credentials{}, uncertain(ctx, "delete undelivered key")
-		}
-	}
-	left, err := s.listKeys(ctx, user)
-	if err != nil {
-		return fleetstore.Credentials{}, err
-	}
-	if len(left) > 1 || len(left) == 1 && (left[0].id != keep || !left[0].active) || len(left) == 0 && keep != "" {
-		return fleetstore.Credentials{}, uncertain(ctx, "keys left after reaping")
+	if slices.ContainsFunc(keys, func(k accessKey) bool { return k.id != keep }) {
+		return fleetstore.Credentials{}, fmt.Errorf("awsmanaged: %w", fleetstore.ErrUnknownKeyLive)
 	}
 	out, err := s.users.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String(user)}, func(o *iam.Options) { o.RetryMaxAttempts = 1 })
 	if err != nil {

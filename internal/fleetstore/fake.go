@@ -66,14 +66,14 @@ func (f *Fake) RotateFleetCredentials(ctx context.Context, fleet, keep string, d
 			return Credentials{}, fmt.Errorf("%w: %s", ErrDeliveredKeyStillLive, id)
 		}
 	}
+	for id := range keys {
+		if id != keep {
+			return Credentials{}, fmt.Errorf("%w: %s", ErrUnknownKeyLive, id)
+		}
+	}
 	if keys == nil {
 		keys = make(map[string]bool)
 		f.keys[fleet] = keys
-	}
-	for id := range keys {
-		if id != keep {
-			delete(keys, id)
-		}
 	}
 	f.nextKey++
 	id := fmt.Sprintf("fake-key-%d", f.nextKey)

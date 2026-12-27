@@ -437,6 +437,16 @@ func TestManagedFleetCredentialsLostSealWrite(t *testing.T) {
 		if _, e = s.managedFleetCredentials(ctx, op.Fleet, op.Account); e == nil {
 			t.Fatal("failed seal accepted")
 		}
+		// The minted key was never recorded, so nothing here deletes it or
+		// mints past it until an operator has deleted it.
+		lost, e := spy.FleetCredentials(ctx, op.Fleet)
+		if e != nil || lost.ID == first.ID {
+			t.Fatal("no lost mint", lost.ID, e)
+		}
+		if _, e = s.managedFleetCredentials(ctx, op.Fleet, op.Account); !errors.Is(e, errManagedUnknownKeyLive) || !spy.KeyLive(op.Fleet, lost.ID) || !spy.KeyLive(op.Fleet, first.ID) {
+			t.Fatal("after a lost seal", e)
+		}
+		spy.DeleteKey(op.Fleet, lost.ID)
 	}
 	var delivered string
 	s.store.db.QueryRow(`SELECT delivered_key_id FROM managed_fleet_storage WHERE fleet=?`, op.Fleet).Scan(&delivered)

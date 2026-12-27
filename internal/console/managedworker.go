@@ -193,7 +193,18 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 			}
 		}
 		call, cancel := context.WithTimeout(ctx, managedCallTimeout)
-		e = s.prepareManagedFleet(call, op, owned)
+		// Before any bucket, user or key is made for a deleted account.
+		retired, e := s.managedAccountRetired(call, op.Account)
+		if e == nil && retired {
+			cancel()
+			if e = s.store.failManagedPreparation(ctx, op, "account_deleted"); e != nil {
+				return errManagedWorker
+			}
+			continue
+		}
+		if e == nil {
+			e = s.prepareManagedFleet(call, op, owned)
+		}
 		cancel()
 		if e != nil {
 			// Credentials, for one, may be unusable: no reservation of this

@@ -50,6 +50,7 @@ func TestFleetStorageFakeRotation(t *testing.T) {
 	if err != nil || second.ID == first.ID || reflect.DeepEqual(second.Secret, first.Secret) {
 		t.Fatal(second, err)
 	}
+	f.DeleteKey("fleet", second.ID)
 	third, err := f.RotateFleetCredentials(ctx, "fleet", first.ID, []string{first.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -72,9 +73,14 @@ func TestFleetCredentialsDoubleLostRotation(t *testing.T) {
 	f := NewFake()
 	delivered, _ := f.RotateFleetCredentials(ctx, "fleet", "", nil)
 	for i := 0; i < 2; i++ {
-		if _, err := f.RotateFleetCredentials(ctx, "fleet", delivered.ID, []string{delivered.ID}); err != nil {
+		lost, err := f.RotateFleetCredentials(ctx, "fleet", delivered.ID, []string{delivered.ID})
+		if err != nil {
 			t.Fatal(err)
 		}
+		if _, err := f.RotateFleetCredentials(ctx, "fleet", delivered.ID, []string{delivered.ID}); !errors.Is(err, ErrUnknownKeyLive) {
+			t.Fatal("rotated past an unknown key", err)
+		}
+		f.DeleteKey("fleet", lost.ID)
 		if len(f.keys["fleet"]) > 2 || !f.keys["fleet"][delivered.ID] {
 			t.Fatal(f.keys)
 		}
@@ -113,9 +119,9 @@ func TestFleetCredentialsDeliveredGuard(t *testing.T) {
 	if err != nil || k3.ID == k2.ID {
 		t.Fatal(k3, err)
 	}
-	// An undelivered key is never protected: the next rotation reaps it.
-	k4, err := f.RotateFleetCredentials(ctx, "fleet", k2.ID, []string{k1.ID, k2.ID})
-	if err != nil || f.KeyLive("fleet", k3.ID) || !f.KeyLive("fleet", k2.ID) || !f.KeyLive("fleet", k4.ID) {
-		t.Fatal("undelivered key survived", f.keys, err)
+	// A key nobody recorded delivering is kept too: no record proves that no
+	// box holds it.
+	if _, err := f.RotateFleetCredentials(ctx, "fleet", k2.ID, []string{k1.ID, k2.ID}); !errors.Is(err, ErrUnknownKeyLive) || !f.KeyLive("fleet", k3.ID) || !f.KeyLive("fleet", k2.ID) {
+		t.Fatal("unknown key not refused", f.keys, err)
 	}
 }

@@ -144,9 +144,6 @@ func (p *obStorage) EnsureFleetStorage(ctx context.Context, fleet, region string
 	return fleetstore.FleetStorage{Bucket: "carlos-fleet-" + hex.EncodeToString(sum[:])[:24], Region: got.Region}, nil
 }
 func (p *obStorage) RotateFleetCredentials(ctx context.Context, fleet, keep string, delivered []string) (fleetstore.Credentials, error) {
-	if _, err := p.Fake.RotateFleetCredentials(ctx, fleet, "", nil); err != nil {
-		return fleetstore.Credentials{}, err
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.n++

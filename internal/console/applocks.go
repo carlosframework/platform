@@ -100,7 +100,10 @@ func (s *Server) lockApp(sqid, app string) func() {
 // a platform's pending mints runs under it, and account deletion
 // (handleDeleteAccount) takes it for the account being deleted, so no
 // customer, pending or live, can appear between a deletion's last check and
-// its tombstone. Nothing else takes it, and it is not re-entrant.
+// its tombstone. A managed fleet reservation (reserveManagedFleetChecked)
+// takes it for its own account, before the fleet lock, for the same reason:
+// no managed box can appear in that window. Nothing else takes it, and it
+// is not re-entrant.
 //
 // LOCK ORDER (Astra r2-1): platform lifecycle, then account/plan
 // (lockAccount, planLock), then the billing hold (holdBilling). Never take

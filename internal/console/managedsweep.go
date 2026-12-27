@@ -35,6 +35,7 @@ const (
 	managedSweepTerminatedButLive = "terminated_but_live"
 	managedSweepLiveButTerminated = "live_but_terminated"
 	managedSweepLiveButMissing    = "live_but_missing"
+	managedSweepAccountDeleted    = "account_deleted"
 )
 
 // managedSweepMissing is a live_but_missing finding's State: the box's
@@ -185,6 +186,7 @@ func (s *Server) RunManagedOrphanSweep(ctx context.Context, now time.Time) (mana
 			rep.Findings = append(rep.Findings, managedSweepRegion(region, listed, boxes)...)
 		}
 		s.managedSweepStamp(ctx, rep.Findings, boxes, now)
+		rep.Findings = append(rep.Findings, s.managedSweepAccounts(ctx, boxes)...)
 		jobNoteOn(ctx, fmt.Sprintf("managed orphan sweep: %d regions, %d machines, %d findings", rep.Regions, rep.Machines, len(rep.Findings)))
 		return nil
 	})
@@ -221,6 +223,33 @@ func (s *Server) managedSweepInputs(ctx context.Context) ([]managedBox, []string
 	}
 	sort.Strings(regions)
 	return boxes, regions, nil
+}
+
+// managedSweepAccounts reports, once for each fleet, the boxes not
+// terminated whose account this console has marked deleted. The console's own
+// deletion refuses while there are any, but an account retired in the bucket
+// some other way, or a database restored from before its deletion, still
+// leaves them running with no member to remove them.
+func (s *Server) managedSweepAccounts(ctx context.Context, boxes []managedBox) []managedSweepFinding {
+	var out []managedSweepFinding
+	judged := map[string]bool{}
+	for _, b := range boxes {
+		if b.State == "terminated" || judged[b.Fleet] {
+			continue
+		}
+		judged[b.Fleet] = true
+		deleted, err := s.store.managedAccountDeleted(ctx, b.Account)
+		if err != nil {
+			log.Printf("console: managed orphan sweep: account of %s: %v", b.Fleet, err)
+			jobFailed(ctx, err)
+			continue
+		}
+		if deleted {
+			log.Printf("console: ERROR managed orphan sweep: fleet %s has boxes not terminated and its account %s is deleted; an operator must remove them", b.Fleet, b.Account)
+			out = append(out, managedSweepFinding{Kind: managedSweepAccountDeleted, Region: b.Region, CloudID: b.CloudID, State: b.State, Fleet: b.Fleet, Label: b.Label, Op: b.OpID})
+		}
+	}
+	return out
 }
 
 // managedSweepRegion compares region's complete listing with the box rows
