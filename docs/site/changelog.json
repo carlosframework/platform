@@ -3,6 +3,152 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.73.0",
+      "date": "2026-12-27",
+      "sha": "770ea353f5d8af1e090bf8baa250321bcc6793bd",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.73.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **Turn away requests for software your app doesn't have.** Scanners ask every site for WordPress and PHP pages, database dumps and the like. If your app has none of these, `carlos protection --app <a> --block-probes on` answers them with a 404 before they reach it, on your own servers too. It's off by default. Read [what to check first](https://carlosframework.com/docs/cli/#carlos-protection) before you turn it on.\n- **A slow first backup no longer stops a high-availability app.** When one of these apps starts, it may need to back up its whole database. If that took more than 30 seconds, the platform could stop the app while the backup was still running. The app now waits for it to finish before it starts serving.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **An instance that can't start gives up after seven minutes, not five.** The two extra minutes leave room for the backup above. An instance that runs a release step as it starts still has that step's time on top.\n- **Leave `CARLOS_HA_GENERATIONS=single` off for now.** It's a new setting for a region with one box, and we're still testing it. Nothing changes unless you set it. Once a box has it on, that box can't go back to a release before v0.73.0."
+      },
+      "changes": [
+        {
+          "sha": "770ea353f5d8af1e090bf8baa250321bcc6793bd",
+          "date": "2026-12-27",
+          "subject": "lease: start the write limit once a start's upload is stored (#2183)",
+          "branch": "ha-first-upload",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-first-upload",
+          "commits": 7,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2161,
+              "title": "Design offline moves for region HA, before quick moves slice 2",
+              "state": "open"
+            },
+            {
+              "id": 2183,
+              "title": "The write fence can stop an HA instance while its first full upload is still running",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "0f7b684658e02ff3b3e911ebdab18755c8841662",
+          "date": "2026-12-27",
+          "subject": "host, activator: storage generations for a box alone (#2161)",
+          "branch": "ha-conversion",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-conversion",
+          "commits": 19,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2161,
+              "title": "Design offline moves for region HA, before quick moves slice 2",
+              "state": "open"
+            },
+            {
+              "id": 2173,
+              "title": "Flaky: TestAForgedResumeMarker reads an upload's .tmp file as it is renamed",
+              "state": "closed"
+            },
+            {
+              "id": 2176,
+              "title": "A start in storage generations leaves out what only a snapshot has, and says nothing",
+              "state": "open"
+            },
+            {
+              "id": 2178,
+              "title": "A lost answer on the lock can stop a single box waking an HA instance until its agent restarts",
+              "state": "open"
+            },
+            {
+              "id": 2180,
+              "title": "Task 1: permission to copy exact versions",
+              "state": "closed"
+            },
+            {
+              "id": 2181,
+              "title": "Task 2: the single switch, and the lowest release",
+              "state": "closed"
+            },
+            {
+              "id": 2182,
+              "title": "Task 3: prove it, release it, drill it on dev",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a812f17126bdf3a5e5e02738db587b31a660490a",
+          "date": "2026-12-27",
+          "subject": "Let an app's owner block probes at the edge",
+          "branch": "block-probes-switch",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/block-probes-switch",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 2177,
+              "title": "Let an app's owner have the edge refuse WordPress and PHP probes, on fleets too",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-protection"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d1a097b5726a48d49cfc48c969a137253c6c1fe0",
+          "date": "2026-12-26",
+          "subject": "changelog: v0.72.0",
+          "branch": "changelog-v0.72.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.72.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.72.0",
       "date": "2026-12-26",
       "sha": "0b22567b2d28758e92139233c4900c6492293ad3",
