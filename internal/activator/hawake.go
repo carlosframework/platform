@@ -87,39 +87,63 @@ var (
 
 // generationsSwitchEnv is the box's storage-generations switch (region HA
 // storage generations §9): "on" takes every HA wake in generations mode
-// (the acquire table unchanged); "fast" is on plus slice 4's table change.
-// Unset, "0" or any other value is off. Set per group by the release
-// manager, never by default.
+// (the acquire table unchanged); "fast" is on plus slice 4's table change;
+// "single" is for a fixed box that serves its region's HA instances alone.
+// Unset, "0" or any other value is off. Set per group, or by hand on a
+// fixed box, never by default.
 const generationsSwitchEnv = "CARLOS_HA_GENERATIONS"
 
 // haGetenv is the environment the switch is read from, once per wake.
 var haGetenv = os.Getenv
 
-// generationsSwitch parses the switch: on for "on" and "fast", fast for
-// "fast" alone, and both false for anything else.
-func generationsSwitch(getenv func(string) string) (on, fast bool) {
-	switch getenv(generationsSwitchEnv) {
-	case "on":
-		return true, false
-	case "fast":
-		return true, true
-	}
-	return false, false
+// generationsMode is what the switch means on this box.
+type generationsMode struct {
+	Eligible bool // takes generations locks (hafresh.Proofs.GenerationsEligible)
+	Fast     bool // the acquire table's fast rows (GenerationsFast)
+	Single   bool // a fixed box on single
 }
 
-// generationsEligible is Option A (8a3d302 for Paul, 2026-11-19): only a
-// member of a region's group (host.env's CARLOS_BOX_REFERENCE=group, which
-// only a group member's boot writes) whose switch is on or fast takes a
-// storage-generations lock. A fixed box, or a member with the switch off,
-// refuses every one (hafresh.ReasonGenerationsIneligible), so the wake
-// fails there and a member serves the host. The group's generations_floor
-// lives only in the roll engine's group config, so it is not part of the
-// test here; the runbook requires it before the switch. Read once per wake
-// from getenv, never polled. fast is the switch's fast on an eligible box.
-func generationsEligible(getenv func(string) string) (eligible, fast bool) {
-	on, f := generationsSwitch(getenv)
+// generationsModeOf is Option A (8a3d302 for Paul, 2026-11-19) with the
+// single box beside it (#2161). A member of a region's group (host.env's
+// CARLOS_BOX_REFERENCE=group, which only a group member's boot writes)
+// takes storage-generations locks when its switch is on or fast. A fixed
+// box does when it is single, which brings the fast rows with it: nobody
+// else is there to take over after a crash. single needs the hibernation
+// prefix the box's permission covers (generationsPrefix). Any other box refuses every
+// one (hafresh.ReasonGenerationsIneligible), so the wake fails there. The
+// group's generations_floor lives only in the roll engine's group config,
+// so it is not part of the test here; the runbook requires it before the
+// switch. Read once per wake from getenv, never polled.
+func generationsModeOf(getenv func(string) string) generationsMode {
 	member := strings.TrimSpace(getenv(hostenv.BoxReference)) == hostenv.GroupReference
-	return on && member, f && on && member
+	switch v := getenv(generationsSwitchEnv); {
+	case member && v == "on":
+		return generationsMode{Eligible: true}
+	case member && v == "fast":
+		return generationsMode{Eligible: true, Fast: true}
+	case !member && v == "single" && strings.Trim(strings.TrimSpace(getenv("CARLOS_HIBERNATE_PREFIX")), "/") == generationsPrefix:
+		return generationsMode{Eligible: true, Fast: true, Single: true}
+	}
+	return generationsMode{}
+}
+
+// generationsPrefix is the one CARLOS_HIBERNATE_PREFIX a fixed box's
+// permission to copy backup files covers (infra's region-host,
+// single_box_generations). Under another, an instance would start in
+// generations and fail its every later wake.
+const generationsPrefix = "instances"
+
+// TakesGenerationsLocks is whether the box getenv describes takes
+// storage-generations locks: what its edges file says of it.
+func TakesGenerationsLocks(getenv func(string) string) bool {
+	return generationsModeOf(getenv).Eligible
+}
+
+// acquireOptions is what a wake's take is asked for: a member turns every
+// instance it wakes to generations; a single box only starts new ones
+// there, and leaves an ordinary lock ordinary.
+func (m generationsMode) acquireOptions() lease.AcquireOptions {
+	return lease.AcquireOptions{GenerationsOn: m.Eligible && !m.Single, GenerationsFirstWake: m.Single}
 }
 
 // haLegacyRoute reports a route that is legacy before any record lookup
@@ -497,17 +521,18 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 		ctx = lease.WithTerminationProof(ctx, &adapter)
 	}
 	// The switch and the box's group membership, read once for this wake
-	// (generationsEligible, Option A). Eligible, the take writes a
-	// generations lock over any lock, and the Restore takes a generation
-	// on it. Not eligible (a fixed box, or the switch off), the acquire
-	// table refuses every generations lock and the take writes none. fast
-	// (slice 4) lets the table take a generations lock without the marker
+	// (generationsModeOf, Option A). Eligible, the take writes a
+	// generations lock over any lock (on a single box, over an absent one
+	// or another generations lock), and the Restore takes a generation on
+	// it. Not eligible (a fixed box on anything but single, or the switch
+	// off), the acquire table refuses every generations lock and the take
+	// writes none. Fast (slice 4) lets the table take a generations lock without the marker
 	// wait or the owner's expiry, on the same proofs
 	// (hafresh.DecideAcquire); any other lock is decided as without it.
-	eligible, fast := generationsEligible(haGetenv)
-	proofs.GenerationsEligible = eligible
-	proofs.GenerationsFast = fast
-	opts := lease.AcquireOptions{GenerationsOn: eligible}
+	mode := generationsModeOf(haGetenv)
+	proofs.GenerationsEligible = mode.Eligible
+	proofs.GenerationsFast = mode.Fast
+	opts := mode.acquireOptions()
 	var held *lease.Held
 	if duty, ok := ctx.Value(dutyContextKey{}).(dutyRestriction); ok {
 		held, err = lease.AcquireHAForDuty(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs, duty.allow, opts)

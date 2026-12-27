@@ -285,6 +285,7 @@ func RunAgent(args []string) {
 	}
 	agentEntry(entryEnv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
 		startHASelfRetry(ctx, self, os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
+		warnSingleSwitch("/etc", os.Getenv, log.Printf)
 		runAgent(args, productionClaimFactory, inheritedListeners)
 	})
 }

@@ -773,35 +773,49 @@ func TestHAWakeHeadMovedRetriesOnce(t *testing.T) {
 	}
 }
 
-// The switch: on for "on" and "fast", fast only for "fast", off for
-// anything else.
+// The switch and the box's kind, together: a group member takes
+// generations on "on" and "fast", a fixed box on "single" alone, and
+// "fast" and "single" bring the fast rows. Anything else is off.
 func TestGenerationsSwitchParse(t *testing.T) {
-	for v, want := range map[string][2]bool{"": {}, "0": {}, "off": {}, "ON": {}, " on": {}, "1": {}, "on": {true, false}, "fast": {true, true}} {
-		on, fast := generationsSwitch(func(k string) string {
-			if k == "CARLOS_HA_GENERATIONS" {
-				return v
+	type modes struct{ member, fixed generationsMode }
+	for v, want := range map[string]modes{
+		"": {}, "0": {}, "off": {}, "ON": {}, " on": {}, "1": {}, "Single": {}, " single": {},
+		"on":     {member: generationsMode{Eligible: true}},
+		"fast":   {member: generationsMode{Eligible: true, Fast: true}},
+		"single": {fixed: generationsMode{Eligible: true, Fast: true, Single: true}},
+	} {
+		for ref, want := range map[string]generationsMode{"group": want.member, "": want.fixed} {
+			env := map[string]string{"CARLOS_HA_GENERATIONS": v, "CARLOS_BOX_REFERENCE": ref, "CARLOS_HIBERNATE_PREFIX": "instances"}
+			if got := generationsModeOf(func(k string) string { return env[k] }); got != want {
+				t.Errorf("switch %q, reference %q: %+v, want %+v", v, ref, got, want)
 			}
-			return ""
-		})
-		if [2]bool{on, fast} != want {
-			t.Fatalf("%q: on %v fast %v, want %v", v, on, fast, want)
+		}
+	}
+	// A fixed box's permission covers instances/ alone (region-host's
+	// single_box_generations): under any other prefix an instance would
+	// start and then never wake again, so single is off there.
+	for prefix, want := range map[string]bool{"instances": true, " /instances/ ": true, "": false, "fleet": false, "fleet/instances": false} {
+		env := map[string]string{"CARLOS_HA_GENERATIONS": "single", "CARLOS_HIBERNATE_PREFIX": prefix}
+		if got := generationsModeOf(func(k string) string { return env[k] }); got.Eligible != want || got.Single != want || got.Fast != want {
+			t.Errorf("single under prefix %q: %+v, want %v", prefix, got, want)
 		}
 	}
 }
 
 // The wake hands the acquire table its eligibility (Option A) and the
-// switch's `fast` (slice 4), and the take its `on`: only a group member
-// with the switch on or fast is eligible, and only an eligible box's take
-// is on; a fixed box, or a member with the switch unset, is neither,
-// whatever the switch says.
+// switch's `fast` (slice 4), and the take its options: a group member with
+// the switch on or fast is eligible and its takes are on; a fixed box on
+// single is eligible, and only its first wakes start in generations; any
+// other box is neither, whatever the switch says.
 func TestHAWakeProofsCarryTheFastSwitch(t *testing.T) {
 	for _, c := range []struct {
 		member         bool
 		env            string
 		eligible, fast bool
+		on, first      bool
 	}{
-		{true, "", false, false}, {true, "on", true, false}, {true, "fast", true, true},
-		{false, "", false, false}, {false, "on", false, false}, {false, "fast", false, false},
+		{true, "", false, false, false, false}, {true, "on", true, false, true, false}, {true, "fast", true, true, true, false}, {true, "single", false, false, false, false},
+		{false, "", false, false, false, false}, {false, "on", false, false, false, false}, {false, "fast", false, false, false, false}, {false, "single", true, true, false, true},
 	} {
 		t.Run(fmt.Sprintf("member=%v/switch=%s", c.member, c.env), func(t *testing.T) {
 			if c.member {
@@ -815,8 +829,8 @@ func TestHAWakeProofsCarryTheFastSwitch(t *testing.T) {
 			calls := 0
 			acquireHALease = func(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, opts lease.AcquireOptions) (*lease.Held, error) {
 				calls++
-				if p.GenerationsEligible != c.eligible || p.GenerationsFast != c.fast || opts.GenerationsOn != c.eligible {
-					t.Errorf("acquire with GenerationsEligible %v, GenerationsFast %v, GenerationsOn %v; want %v, %v, %v", p.GenerationsEligible, p.GenerationsFast, opts.GenerationsOn, c.eligible, c.fast, c.eligible)
+				if want := (lease.AcquireOptions{GenerationsOn: c.on, GenerationsFirstWake: c.first}); p.GenerationsEligible != c.eligible || p.GenerationsFast != c.fast || opts != want {
+					t.Errorf("acquire with GenerationsEligible %v, GenerationsFast %v, %+v; want %v, %v, %+v", p.GenerationsEligible, p.GenerationsFast, opts, c.eligible, c.fast, want)
 				}
 				return old(ctx, bucket, prefix, region, base, p, opts)
 			}
@@ -843,11 +857,12 @@ func generationsBox(t *testing.T, value string) {
 }
 
 // fixedBox makes this test's box a fixed box (no group reference) with the
-// switch set to value: never eligible for generations locks (Option A).
+// switch set to value: eligible for generations locks on single alone.
 func fixedBox(t *testing.T, value string) {
 	t.Helper()
 	t.Setenv("CARLOS_BOX_REFERENCE", "")
 	t.Setenv("CARLOS_HA_GENERATIONS", value)
+	t.Setenv("CARLOS_HIBERNATE_PREFIX", "instances")
 }
 
 // A truncated replica (Task 5 fix round 1): the clean marker records a
@@ -1215,8 +1230,8 @@ func requireIneligibleRefusal(t *testing.T, s *haSvc, err error, lock []byte) {
 }
 
 // A generations release marker is refused by a fixed box with the switch
-// on or fast and by a group member with the switch off, and taken by a
-// group member with the switch on.
+// on or fast and by a group member with the switch off or single, and
+// taken by a group member with the switch on and a fixed box on single.
 func TestOptionAOnlyEligibleBoxesTakeGenerationsLocks(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -1229,6 +1244,8 @@ func TestOptionAOnlyEligibleBoxesTakeGenerationsLocks(t *testing.T) {
 		{"member, switch off", generationsBox, "", false},
 		{"member, switch 0", generationsBox, "0", false},
 		{"member, switch on", generationsBox, "on", true},
+		{"fixed box, switch single", fixedBox, "single", true},
+		{"member, switch single", generationsBox, "single", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, e := haServiceEntry(t, "shop.example.com")

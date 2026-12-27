@@ -374,7 +374,7 @@ Set `CARLOS_HA_GENERATIONS` in the group's host.env, one group at a time. For gr
 
 Turn on `on` first and run the drills before `fast`.
 
-Only group members serve hosts with storage generations. A box takes such a host's lock only when it is a member of the region's group (its host.env has `CARLOS_BOX_REFERENCE=group`) and its switch is `on` or `fast`. A fixed box, or a member with the switch off, refuses the host's lock with `generations lock on a box that takes none (a fixed box, or the switch off)` and answers the request as unavailable. Requests are served only when they reach an eligible member through the region's ingress or placement. Fixed boxes still serve ordinary HA hosts as before.
+Group members serve hosts with storage generations. So does a fixed box set to `single`, described [below](#a-box-that-serves-its-region-alone). Any other box, such as a member with the switch off, refuses the host's lock with `generations lock on a box that takes none (a fixed box, or the switch off)` and answers the request as unavailable. Requests are served only when they reach a box that takes these locks, through the region's ingress or placement. Fixed boxes still serve ordinary HA hosts as before.
 
 A box on this release that takes no generations lock (a fixed box, or a member with the switch off) publishes `refuses-generations-lock-1` in its edges file. Placement and a member's drain never send a host whose lock is a generations lock to such a box. Boxes on an older release publish nothing either way and are chosen as before: an older member with the switch `on` or `fast` takes generations locks, but an older fixed box, or an older member with the switch off, refuses them. So switch every member on before rolling, roll the members first and the fixed boxes last, and keep fixed boxes out of member pools while generations are on until every box in the pool runs this release, as on dev, where sophie and leo are out of `hapair`. A drain leaves a generations host awake, and fails with `no successor takes the host`, when its check before the move finds no other box that can take it. A box that passes that check and then refuses the take still fails the move after the host has stopped.
 
@@ -383,6 +383,36 @@ Set `CARLOS_HA_GENERATIONS` to `on` on the region's fixed boxes too, in their ow
 Never turn the switch off on a group's members once a host has `head.json`. A member with the switch off refuses those hosts as a fixed box does, so with every member off they cannot wake anywhere.
 
 Before the first group in a deployment is switched on, the console must be at vG or later (see [the floor](#the-floor-nothing-below-vg)). Never roll the console back below vG while any host has `head.json`. An older console reads the host's root folder, not the folder `head.json` names. Its database door, backups, seed copies and drills then return stale data with no error for up to 7 days, and report no replica once the root folder is deleted.
+
+### A box that serves its region alone
+
+Set `CARLOS_HA_GENERATIONS` to `single` on a fixed box that is the only one serving its region's HA hosts. New HA hosts there start with storage generations, and each wake gets a new folder, as on a group member set to `fast`. HA hosts that were already there keep their ordinary storage. A group refuses this value.
+
+It adds about half a second to a typical wake. A host with many small backup files can take several seconds longer.
+
+Use it for test hosts only until #2176 and #2178 are closed. The first can lose recent changes after a crash. The second can stop the box waking a host until its agent restarts.
+
+Before you switch it on:
+
+- Set `single_box_generations` to `true` for the box in its `region-host` module, and apply it. Without this permission, a wake that has data to copy fails.
+- Every box that can serve the region, and the console, must be at vG or later (see [the floor](#the-floor-nothing-below-vg)).
+- `/opt/carlos/carlos`, `/opt/carlos/carlos.prev` and, if there is one, `/opt/carlos/system/guard/carlos` must all list `replica-generations-single-1` in `version --json`. If `carlos.prev` doesn't, install one more release first.
+- Hold releases until you have finished. No update may be waiting or running: the box runs the release its channel names, `carlos-system-update.service` is inactive, and `/opt/carlos/system/router/journal.json` does not exist.
+
+Then:
+
+1. Add `CARLOS_HA_GENERATIONS=single` to the box's `/etc/carlos/host.env`.
+2. Run `systemctl restart carlos-edge`. This takes the box's sites offline for about 11 seconds.
+3. Run `systemctl start carlos-adopt.service`, then check that `/etc/carlos/ha-generations-single-floor` exists.
+4. Repeat the last two checks above before you create an HA host there.
+
+Never remove or change the setting while any host there has `head.json`. No other box can start those hosts. If it does change, the agent logs this each time it starts:
+
+```text
+ALERT: storage generations: CARLOS_HA_GENERATIONS is no longer single; instances with head.json cannot start here
+```
+
+The box also refuses any release that does not list `replica-generations-single-1`, on the same paths as [the floor](#the-floor-nothing-below-vg), with `is or was single` in the refusal. That stays true after the setting is removed. Do not delete `/etc/carlos/ha-generations-single-floor` while any host there has `head.json`.
 
 ### The floor: nothing below vG
 

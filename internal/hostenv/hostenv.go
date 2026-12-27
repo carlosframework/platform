@@ -265,7 +265,7 @@ func Assemble(shared, regional map[string]string) (map[string]string, error) {
 	if err := validateProxySources(env); err != nil {
 		return nil, err
 	}
-	if err := validateGenerationsSwitch(env); err != nil {
+	if err := validateGenerationsSwitch(env, false); err != nil {
 		return nil, err
 	}
 	if err := validateAppsDomain(env); err != nil {
@@ -365,14 +365,20 @@ const generationsSwitch = "CARLOS_HA_GENERATIONS"
 
 // validateGenerationsSwitch refuses, at write, seed and group assembly, a
 // CARLOS_HA_GENERATIONS other than exactly "" (or absent), "0", "off",
-// "on" or "fast", with ErrValue naming the variable only. The agent turns
-// generations on only for "on" and "fast"; its activation floor arms on
-// anything but empty, "0" or "off", so a mistyped value never reaches a
-// box.
-func validateGenerationsSwitch(env map[string]string) error {
+// "on", "fast" or, outside a group, "single", with ErrValue naming the
+// variable only. The agent turns generations on only for "on" and "fast"
+// on a group member and "single" on a fixed box; its activation floor arms
+// on anything but empty, "0" or "off", so a mistyped value never reaches a
+// box. group is whether env is a group member's: a caller that cannot tell
+// (Assemble) passes false.
+func validateGenerationsSwitch(env map[string]string, group bool) error {
 	switch env[generationsSwitch] {
 	case "", "0", "off", "on", "fast":
 		return nil
+	case "single":
+		if !group {
+			return nil
+		}
 	}
 	return fmt.Errorf("%w: %s", ErrValue, generationsSwitch)
 }
@@ -566,6 +572,9 @@ func Fetch(ctx context.Context, p Params, deployment, region string) ([]byte, er
 		return nil, err
 	}
 	env[BoxReference] = GroupReference
+	if err := validateGenerationsSwitch(env, true); err != nil {
+		return nil, err
+	}
 	return Render(env)
 }
 
@@ -612,7 +621,8 @@ func Seed(ctx context.Context, p Params, deployment, region string, env map[stri
 	if err := validateProxySources(env); err != nil {
 		return Seeded{}, err
 	}
-	if err := validateGenerationsSwitch(env); err != nil {
+	// The parameters Seed writes are a group member's host.env (Fetch).
+	if err := validateGenerationsSwitch(env, true); err != nil {
 		return Seeded{}, err
 	}
 	if err := validateAppsDomain(env); err != nil {

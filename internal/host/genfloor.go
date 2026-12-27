@@ -6,8 +6,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -33,6 +35,14 @@ import (
 // boot and on the agent's stage and config passes), and by every
 // activation guard that finds the switch on. Only root can create
 // or remove it; nothing in the platform removes it.
+//
+// A fixed box on CARLOS_HA_GENERATIONS=single (single-box generations,
+// #2161) has a second floor beside it, the same in every way, with its own
+// feature (replica-generations-single-1) and record
+// (/etc/carlos/ha-generations-single-floor). A build with only the first
+// feature reads single as off: it would refuse every generations lock, and
+// no other box serves those instances. single arms both floors; on and
+// fast arm the first alone.
 
 // generationsFeature is the feature the guard asks a binary for.
 const generationsFeature = version.FeatureReplicaGenerations1
@@ -44,21 +54,48 @@ const generationsSwitchKey = "CARLOS_HA_GENERATIONS"
 // generationsFloorMarker is the sticky record's name under <etc>/carlos.
 const generationsFloorMarker = "ha-generations-floor"
 
-// generationsFloorMarkerBody is the record's content. Only its presence
-// is read.
-const generationsFloorMarkerBody = generationsFeature + "\n"
+// generationsSingleFeature is the feature a single box's floor asks for,
+// and generationsSingleFloorMarker its record's name.
+const (
+	generationsSingleFeature     = version.FeatureReplicaGenerationsSingle1
+	generationsSingleFloorMarker = "ha-generations-single-floor"
+)
 
-// generationsFeatureRefusal is the guard's refusal of binary.
-type generationsFeatureRefusal struct{ binary string }
+// generationsFloor is one of the two floors: the feature it asks of a
+// binary, its sticky record's name under <etc>/carlos (its content is the
+// feature and a newline; only its presence is read), and which switch
+// settings arm it.
+type generationsFloor struct {
+	feature, marker string
+	set             func(getenv func(string) string) bool
+}
+
+var (
+	generationsAnyFloor    = generationsFloor{generationsFeature, generationsFloorMarker, generationsSwitchSet}
+	generationsSingleFloor = generationsFloor{generationsSingleFeature, generationsSingleFloorMarker, generationsSwitchSingle}
+	// generationsFloors is both, in the order their features are asked for.
+	generationsFloors = []generationsFloor{generationsAnyFloor, generationsSingleFloor}
+)
+
+// generationsFeatureRefusal is the guard's refusal of binary; single is
+// the single box's floor.
+type generationsFeatureRefusal struct {
+	binary string
+	single bool
+}
 
 func (e *generationsFeatureRefusal) Error() string {
-	return "this box serves region HA storage generations (CARLOS_HA_GENERATIONS is or was on); " + e.binary +
-		" does not, so it cannot run here. Roll forward, or to a build at or above the first one with replica-generations-1."
+	was, feature := "on", generationsFeature
+	if e.single {
+		was, feature = "single", generationsSingleFeature
+	}
+	return "this box serves region HA storage generations (CARLOS_HA_GENERATIONS is or was " + was + "); " + e.binary +
+		" does not, so it cannot run here. Roll forward, or to a build at or above the first one with " + feature + "."
 }
 
 // generationsSwitchSet is the guard's own reading of the switch: any value
 // but empty, whitespace, "0" or "off" arms it. The activator turns
-// generations on only for "on" and "fast"; the guard fails closed on
+// generations on only for "on", "fast" and "single"; the guard fails closed on
 // anything else that is not plainly off, so a mistyped value never lets a
 // build below the floor back.
 func generationsSwitchSet(getenv func(string) string) bool {
@@ -69,10 +106,19 @@ func generationsSwitchSet(getenv func(string) string) bool {
 	return true
 }
 
-// generationsFloorMarkerPath is the sticky record under etcDir.
-func generationsFloorMarkerPath(etcDir string) string {
-	return filepath.Join(etcDir, "carlos", generationsFloorMarker)
+// generationsSwitchSingle is whether the switch is single, spaces around
+// it aside.
+func generationsSwitchSingle(getenv func(string) string) bool {
+	return strings.TrimSpace(getenv(generationsSwitchKey)) == "single"
 }
+
+// path is the floor's sticky record under etcDir.
+func (f generationsFloor) path(etcDir string) string {
+	return filepath.Join(etcDir, "carlos", f.marker)
+}
+
+// generationsFloorMarkerPath is the first floor's sticky record.
+func generationsFloorMarkerPath(etcDir string) string { return generationsAnyFloor.path(etcDir) }
 
 // generationsFloorMarked reports whether the sticky record is there:
 // anything at its path counts (it is never opened). An error other than
@@ -88,50 +134,59 @@ func generationsFloorMarked(path string) (bool, error) {
 	return false, err
 }
 
-// recordGenerationsFloor creates the sticky record under etcDir when it
-// is not there: create-only (a symlink or anything else at the path is
+// recordGenerationsFloor is record for the first floor.
+func recordGenerationsFloor(etcDir string) error { return generationsAnyFloor.record(etcDir) }
+
+// record creates the floor's sticky record under etcDir when it is not
+// there: create-only (a symlink or anything else at the path is
 // left alone and already counts), 0600, synced with its directory. It
 // never creates <etc>/carlos: a box without it has no host.env.
-func recordGenerationsFloor(etcDir string) error {
-	path := generationsFloorMarkerPath(etcDir)
+func (f generationsFloor) record(etcDir string) error {
+	path := f.path(etcDir)
 	if marked, err := generationsFloorMarked(path); err != nil || marked {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(generationsFloorMarkerBody); err != nil {
-		f.Close()
+	if _, err := file.WriteString(f.feature + "\n"); err != nil {
+		file.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
+	if err := file.Sync(); err != nil {
+		file.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := file.Close(); err != nil {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
 }
 
-// generationsGuardArmed is whether the guard applies: the switch set in
-// the process environment, or in host.env read from disk (an error arms
-// it, as for PROXY protocol), or the sticky record there (an error
-// reading it arms it too). Seeing the switch on records the sticky record
-// (record; best effort: the guard is armed either way, and the adopt pass
-// logs a failure). A nil seam is a source this caller does not have.
+// generationsGuardArmed is armed for the first floor.
 func generationsGuardArmed(getenv func(string) string, readHostEnv func() (func(string) string, error), marked func() (bool, error), record func() error) bool {
-	on := getenv != nil && generationsSwitchSet(getenv)
+	return generationsAnyFloor.armed(getenv, readHostEnv, marked, record)
+}
+
+// armed is whether the floor applies: the switch set for it in the process
+// environment, or in host.env read from disk (an error arms the first
+// floor, as for PROXY protocol, but is no sign of single: the second goes
+// by its record then), or its sticky record there (an error reading it
+// arms it too). Seeing the switch on records the sticky record (record; best
+// effort: the guard is armed either way, and the adopt pass logs a
+// failure). A nil seam is a source this caller does not have.
+func (f generationsFloor) armed(getenv func(string) string, readHostEnv func() (func(string) string, error), marked func() (bool, error), record func() error) bool {
+	on := getenv != nil && f.set(getenv)
 	if !on && readHostEnv != nil {
 		fileEnv, err := readHostEnv()
-		if err != nil {
+		if err != nil && f.feature != generationsSingleFeature {
 			return true
 		}
-		on = generationsSwitchSet(fileEnv)
+		on = err == nil && f.set(fileEnv)
 	}
 	if on {
 		if record != nil {
@@ -146,55 +201,96 @@ func generationsGuardArmed(getenv func(string) string, readHostEnv func() (func(
 	return err != nil || m
 }
 
-// generationsArmedAt is generationsGuardArmed for a root process over
-// etcDir: its environment, <etc>/carlos/host.env through the protected
-// reader (sandboxHostEnvironmentAt) and the sticky record beside it.
-func generationsArmedAt(etcDir string, getenv func(string) string) bool {
+// generationsRequiredAt is the features the armed floors ask for, for a
+// root process over etcDir: its environment, <etc>/carlos/host.env through
+// the protected reader (sandboxHostEnvironmentAt) and the sticky records
+// beside it. Empty, no floor applies.
+func generationsRequiredAt(etcDir string, getenv func(string) string) []string {
 	hostEnv := func() (func(string) string, error) {
 		return sandboxHostEnvironmentAt(filepath.Join(etcDir, "carlos", "host.env"))
 	}
-	marked := func() (bool, error) { return generationsFloorMarked(generationsFloorMarkerPath(etcDir)) }
-	record := func() error { return recordGenerationsFloor(etcDir) }
-	return generationsGuardArmed(getenv, hostEnv, marked, record)
-}
-
-// productionGenerationsArmed is generationsArmedAt for a root process
-// outside an applier: its own environment and /etc.
-func productionGenerationsArmed() bool {
-	return generationsArmedAt("/etc", os.Getenv)
-}
-
-// generationsArmedHere is the guard for this applier: its process
-// environment seam (proxyEnv: os.Getenv in production, nil in tests), and
-// host.env and the sticky record under its etcDir. With no etcDir only
-// the environment counts.
-func (a *systemApplier) generationsArmedHere() bool {
-	if a.etcDir == "" {
-		return generationsGuardArmed(a.proxyEnv, nil, nil, nil)
+	var required []string
+	for _, f := range generationsFloors {
+		marked := func() (bool, error) { return generationsFloorMarked(f.path(etcDir)) }
+		record := func() error { return f.record(etcDir) }
+		if f.armed(getenv, hostEnv, marked, record) {
+			required = append(required, f.feature)
+		}
 	}
-	return generationsArmedAt(a.etcDir, a.proxyEnv)
+	return required
+}
+
+// productionGenerationsRequired is generationsRequiredAt for a root process
+// outside an applier: its own environment and /etc.
+func productionGenerationsRequired() []string {
+	return generationsRequiredAt("/etc", os.Getenv)
+}
+
+// generationsRequiredHere is generationsRequiredAt for this applier: its
+// process environment seam (proxyEnv: os.Getenv in production, nil in
+// tests), and host.env and the sticky records under its etcDir. With no
+// etcDir only the environment counts.
+func (a *systemApplier) generationsRequiredHere() []string {
+	if a.etcDir != "" {
+		return generationsRequiredAt(a.etcDir, a.proxyEnv)
+	}
+	var required []string
+	for _, f := range generationsFloors {
+		if f.armed(a.proxyEnv, nil, nil, nil) {
+			required = append(required, f.feature)
+		}
+	}
+	return required
 }
 
 // generationsPrevAllowed is the guard for a predecessor outside an applier
 // (the recovery unit's gate and guard-exec's choice of carlos.prev): nil
-// when the box is not armed, without running anything, or when prev
-// reports the feature; otherwise the refusal.
-func generationsPrevAllowed(ctx context.Context, prev string, armed func() bool, run func(ctx context.Context, binary string, args ...string) ([]byte, error)) error {
-	if !armed() || binaryHasFeature(ctx, run, prev, generationsFeature) {
+// when no floor is armed, without running anything, or when prev reports
+// every feature they ask for; otherwise the refusal for the first it
+// lacks.
+func generationsPrevAllowed(ctx context.Context, prev string, required func() []string, run func(ctx context.Context, binary string, args ...string) ([]byte, error)) error {
+	want := required()
+	if len(want) == 0 {
 		return nil
 	}
-	return &generationsFeatureRefusal{binary: prev}
+	features, ok := binaryFeatures(ctx, run, prev)
+	for _, feature := range want {
+		if !ok || !slices.Contains(features, feature) {
+			return featureRefusal(feature, prev)
+		}
+	}
+	return nil
 }
 
-// noteGenerationsSwitch records the sticky record when the switch is set
-// in getenv: the adopt pass's call (ensureSystemUnits), as root. A failure is
+// noteGenerationsSwitch records the sticky record of each floor the switch
+// arms in getenv: the adopt pass's call (ensureSystemUnits), as root. A failure is
 // logged, never fatal: the pass's own work does not depend on it.
 func noteGenerationsSwitch(etcDir string, getenv func(string) string, logf func(string, ...any)) {
-	if !generationsSwitchSet(getenv) {
+	for _, f := range generationsFloors {
+		if !f.set(getenv) {
+			continue
+		}
+		if err := f.record(etcDir); err != nil {
+			logf("ALERT: storage generations floor: cannot record %s: %v", f.path(etcDir), err)
+		}
+	}
+}
+
+// warnSingleSwitch logs once, at the agent's start, when the box has run
+// single and its switch now says anything else (an instance with a
+// head.json then has no box to start on), or when it is single where the
+// activator takes no generations. It reads the switch exactly as the
+// activator does. It warns only on a record it can see: the guards, which
+// run as root, are what hold the floor.
+func warnSingleSwitch(etcDir string, getenv func(string) string, logf func(string, ...any)) {
+	if getenv(generationsSwitchKey) == "single" {
+		if !activator.TakesGenerationsLocks(getenv) {
+			logf("ALERT: storage generations: CARLOS_HA_GENERATIONS=single is ignored here: it needs a fixed box and CARLOS_HIBERNATE_PREFIX=instances")
+		}
 		return
 	}
-	if err := recordGenerationsFloor(etcDir); err != nil {
-		logf("ALERT: storage generations floor: cannot record %s: %v", generationsFloorMarkerPath(etcDir), err)
+	if marked, _ := generationsFloorMarked(generationsSingleFloor.path(etcDir)); marked {
+		logf("ALERT: storage generations: CARLOS_HA_GENERATIONS is no longer single; instances with head.json cannot start here")
 	}
 }
 
@@ -203,8 +299,8 @@ func noteGenerationsSwitch(etcDir string, getenv func(string) string, logf func(
 // carlos.prev for the storage generations floor, the same shape and exit
 // contract as proxy-allows-prev. Exit 0 when the box is not armed, without
 // running anything, or when carlos.prev passes the exec-sandbox rule and
-// reports replica-generations-1; 1 when it is armed and carlos.prev does
-// not, or the exec-sandbox rule refuses it (then it is never run); 2 for
+// reports what the armed floors ask for; 1 when it is armed and
+// carlos.prev does not, or the exec-sandbox rule refuses it (then it is never run); 2 for
 // any other arguments. Any non-zero exit makes the unit run the current
 // binary's recovery, which refuses the same carlos.prev itself.
 func RunSystemGenerationsAllowsPrev(args []string) {
@@ -223,27 +319,28 @@ func generationsAllowsPrevAt(ctx context.Context, args []string, prev, etcDir st
 	hostEnv := func() (func(string) string, error) {
 		return sandboxHostEnvironmentAt(filepath.Join(etcDir, "carlos", "host.env"))
 	}
-	armed := func() bool { return generationsArmedAt(etcDir, getenv) }
+	required := func() []string { return generationsRequiredAt(etcDir, getenv) }
 	sandbox := func(path string) error { return sandboxAllowsPrev(hostEnv, path) }
-	return generationsAllowsPrev(ctx, args, prev, armed, sandbox, run, logf)
+	return generationsAllowsPrev(ctx, args, prev, required, sandbox, run, logf)
 }
 
 // generationsAllowsPrev is the verb with its seams, proxyAllowsPrev's
-// shape: the one path it accepts, whether the box is armed, the
+// shape: the one path it accepts, what the box's floors ask for, the
 // exec-sandbox rule, how a binary is run, and where a refusal is logged.
-func generationsAllowsPrev(ctx context.Context, args []string, prev string, armed func() bool, sandbox func(string) error, run func(ctx context.Context, binary string, args ...string) ([]byte, error), logf func(string, ...any)) int {
+func generationsAllowsPrev(ctx context.Context, args []string, prev string, required func() []string, sandbox func(string) error, run func(ctx context.Context, binary string, args ...string) ([]byte, error), logf func(string, ...any)) int {
 	if len(args) != 1 || args[0] != prev {
 		logf("usage: carlos system generations-allows-prev %s", prev)
 		return 2
 	}
-	if !armed() {
+	want := required()
+	if len(want) == 0 {
 		return 0
 	}
 	if err := sandbox(prev); err != nil {
 		logf("%s: %v; not running it", prev, err)
 		return 1
 	}
-	if err := generationsPrevAllowed(ctx, prev, func() bool { return true }, run); err != nil {
+	if err := generationsPrevAllowed(ctx, prev, func() []string { return want }, run); err != nil {
 		logf("%v", err)
 		return 1
 	}

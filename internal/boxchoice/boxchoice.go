@@ -22,8 +22,9 @@ import (
 const Capability = "region-ha-1"
 
 // RefusesGenerationsLockCapability is published by a box that takes no
-// region HA storage-generations lock (#1767): under Option A, a fixed box,
-// or a group member whose CARLOS_HA_GENERATIONS is not on or fast. Such a
+// region HA storage-generations lock (#1767): under Option A, a fixed box
+// whose CARLOS_HA_GENERATIONS is not single, or a group member whose switch
+// is not on or fast. Such a
 // box refuses every generations lock at its acquire, so a host whose lock
 // is one is never placed on it or handed to it by a drain. A box that does
 // not publish it is not excluded: on an older release it may be a member,

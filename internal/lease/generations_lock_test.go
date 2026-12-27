@@ -203,6 +203,68 @@ func TestGenerationsStickyAcrossTakes(t *testing.T) {
 	}
 }
 
+// GenerationsFirstWake (a fixed box on single) starts an instance with no
+// lock in generations, and leaves every other lock's format as it is.
+func TestGenerationsFirstWakeOnlyOverAnAbsentLock(t *testing.T) {
+	now := time.Now()
+	first := lease.AcquireOptions{GenerationsFirstWake: true}
+	ordinary, _ := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Clean: true, At: now})
+	genMarker, _ := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Clean: true, At: now, Gen: true})
+	expired, _ := json.Marshal(hafresh.Lock{Generation: 3, ExpiresAt: now.Add(-time.Minute), Owner: hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a"}, 9, true)})
+	ineligible := eligibleProofs()
+	ineligible.GenerationsEligible = false
+	duty := func(fx *leasetest.LockFixture, p hafresh.Proofs, opts ...lease.AcquireOptions) (*lease.Held, error) {
+		return lease.AcquireHAForDuty(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: "L1"}, p, nil, opts...)
+	}
+	for _, c := range []struct {
+		name   string
+		body   []byte
+		proofs hafresh.Proofs
+		opts   []lease.AcquireOptions
+		gen    int64
+		want   string
+	}{
+		{"absent", nil, eligibleProofs(), []lease.AcquireOptions{first}, 1, replicagen.Name(1)},
+		{"absent, merged with another option", nil, eligibleProofs(), []lease.AcquireOptions{first, {}}, 1, replicagen.Name(1)},
+		{"absent, a box that takes none", nil, ineligible, []lease.AcquireOptions{first}, 1, ""},
+		{"ordinary marker", ordinary, eligibleProofs(), []lease.AcquireOptions{first}, 4, ""},
+		{"ordinary expired lock", expired, eligibleProofs(), []lease.AcquireOptions{first}, 4, ""},
+		{"generations marker", genMarker, eligibleProofs(), []lease.AcquireOptions{first}, 4, replicagen.Name(4)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			haBox(t)
+			fx := leasetest.NewLockFixture(t)
+			if c.body != nil {
+				fx.PutLock("instances/h", c.body)
+			}
+			h, err := duty(fx, c.proofs, c.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Release(ctx)
+			if v := lockView(t, fx, "instances/h"); v.Lock.Generation != c.gen || v.Lock.GenName != c.want || h.GenName() != c.want {
+				t.Fatalf("took %+v (held %q), want generation %d %q", v.Lock, h.GenName(), c.gen, c.want)
+			}
+		})
+	}
+	// The format follows the round that won: a first wake that loses its
+	// write to an ordinary marker takes an ordinary lock.
+	t.Run("absent, then an ordinary marker", func(t *testing.T) {
+		haBox(t)
+		fx := leasetest.NewLockFixture(t)
+		var once sync.Once
+		fx.BeforeWrite(func(string, string) { once.Do(func() { fx.PutLock("instances/h", ordinary) }) })
+		h, err := duty(fx, eligibleProofs(), first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Release(ctx)
+		if v := lockView(t, fx, "instances/h"); v.Lock.Generation != 4 || v.Generations() || h.GenName() != "" {
+			t.Fatalf("took %+v, want an ordinary lock at generation 4", v.Lock)
+		}
+	})
+}
+
 // The mode is derived inside each CAS round: a round that loses to a
 // generations marker written after its read reclassifies it, and its take
 // writes carlos_generation, the switch off.

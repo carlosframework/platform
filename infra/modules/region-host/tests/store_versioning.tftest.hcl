@@ -204,3 +204,43 @@ run "refuses_an_overlapping_fleet_prefix_with_fleets_off" {
   }
   expect_failures = [aws_iam_policy.host_store_versioning]
 }
+
+# single_box_generations (single-box generations plan, Task 1). The digest is
+# of the fixed box's whole bucket policy with the switch off: a change to
+# that policy updates it here. On, taking the one new statement away must
+# leave the same policy.
+run "single_box_generations_off_by_default" {
+  command = plan
+  assert {
+    condition     = sha256(aws_iam_role_policy.host_buckets.policy) == "6c577140e56ed59491c6cd260c88019206770ed87733875e85c115dc2e8736fb"
+    error_message = "with single_box_generations off a fixed box's bucket policy must stay byte for byte what it was"
+  }
+}
+
+run "single_box_generations_grants_exact_backup_versions" {
+  command = plan
+  variables {
+    single_box_generations = true
+  }
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : s
+      if contains(flatten([s.Action]), "s3:GetObjectVersion")
+      ] == [{
+        Effect   = "Allow"
+        Action   = ["s3:GetObjectVersion"]
+        Resource = ["arn:aws:s3:::carlos-test-ie/instances/*/????/????????????????-????????????????.ltx"]
+    }]
+    error_message = "a single box reads old versions of database backup files in its data bucket, and of nothing else"
+  }
+  assert {
+    condition = sha256(jsonencode({
+      Version = "2012-10-17"
+      Statement = [
+        for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : s
+        if !contains(flatten([s.Action]), "s3:GetObjectVersion")
+      ]
+    })) == "6c577140e56ed59491c6cd260c88019206770ed87733875e85c115dc2e8736fb"
+    error_message = "single_box_generations adds one statement and changes nothing else"
+  }
+}

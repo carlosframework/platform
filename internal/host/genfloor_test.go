@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -277,11 +278,11 @@ func TestGenerationsFloorIsSticky(t *testing.T) {
 	t.Run("recorded by the guard", func(t *testing.T) {
 		f, _ := applyHappy(t)
 		armGenerations(t, f.a.etcDir, "on")
-		if !f.a.generationsArmedHere() {
+		if len(f.a.generationsRequiredHere()) == 0 {
 			t.Fatal("not armed with the switch on")
 		}
 		armGenerations(t, f.a.etcDir, "0") // the switch turned off
-		if !f.a.generationsArmedHere() {
+		if len(f.a.generationsRequiredHere()) == 0 {
 			t.Fatal("the switch's removal lifted the floor")
 		}
 		answerVersionJSON(f, noFeatures)
@@ -418,7 +419,13 @@ func TestGenerationsAllowsPrevVerb(t *testing.T) {
 			var logged []string
 			logf := func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
 			sandbox := func(path string) error { return nil }
-			if got := generationsAllowsPrev(context.Background(), tc.args, prev, func() bool { return tc.armed }, sandbox, run, logf); got != tc.want {
+			required := func() []string {
+				if tc.armed {
+					return []string{generationsFeature}
+				}
+				return nil
+			}
+			if got := generationsAllowsPrev(context.Background(), tc.args, prev, required, sandbox, run, logf); got != tc.want {
 				t.Fatalf("exit %d, want %d", got, tc.want)
 			}
 			if ran != tc.ran {
@@ -487,11 +494,16 @@ func TestRecoverUnitGatesPrevOnGenerations(t *testing.T) {
 // current binary's recovery when carlos.prev lacks the feature.
 func TestGuardExecRecoveryPassesOverPrevBelowGenerations(t *testing.T) {
 	for _, tc := range []struct {
+		value     string
 		out, want string
 	}{
-		{proxyFeatureLine, "current"},
-		{generationsFeatureLine, "prev"},
+		{"on", proxyFeatureLine, "current"},
+		{"on", generationsFeatureLine, "prev"},
+		{"single", generationsFeatureLine, "current"},
+		{"single", generationsSingleFeatureLine, "prev"},
 	} {
+		etc := t.TempDir()
+		armGenerations(t, etc, tc.value)
 		opt := t.TempDir()
 		os.MkdirAll(systemRootDir(opt), 0o755)
 		writeJSONDurable(filepath.Join(systemRootDir(opt), "journal.json"), systemJournal{Phase: systemPhaseInstalled, Target: "v2", PrevBuild: "v1"}, 0o600)
@@ -508,7 +520,7 @@ func TestGuardExecRecoveryPassesOverPrevBelowGenerations(t *testing.T) {
 				return nil
 			},
 			prevAllowed: func(ctx context.Context, prev string) error {
-				return generationsPrevAllowed(ctx, prev, func() bool { return true }, func(context.Context, string, ...string) ([]byte, error) {
+				return generationsPrevAllowed(ctx, prev, func() []string { return generationsRequiredAt(etc, envOf(nil)) }, func(context.Context, string, ...string) ([]byte, error) {
 					return []byte(tc.out), nil
 				})
 			},
@@ -524,6 +536,257 @@ func TestGuardExecRecoveryPassesOverPrevBelowGenerations(t *testing.T) {
 		}
 		if ran != want {
 			t.Fatalf("%s: ran %s, want %s", tc.want, ran, want)
+		}
+	}
+}
+
+// ---- the single box's floor: CARLOS_HA_GENERATIONS=single, or its record ----
+
+// generationsSingleFeatureLine is what a build at the single box's floor
+// prints for `version --json`.
+const generationsSingleFeatureLine = `{"version":"v9","features":["ingress-proxy-v2","replica-generations-1","replica-generations-single-1"]}` + "\n"
+
+// singleMarked reports whether the single box's record is there.
+func singleMarked(t *testing.T, etcDir string) bool {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(etcDir, "carlos", "ha-generations-single-floor"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return false
+	}
+	if string(b) != "replica-generations-single-1\n" {
+		t.Fatalf("single record body %q", b)
+	}
+	return true
+}
+
+// Which features the generations floors ask for: replica-generations-1
+// for any switch value but off, as before, and replica-generations-single-1
+// too for single. Each is sticky by its own record.
+func TestGenerationsRequiredFeatures(t *testing.T) {
+	any, single := []string{"replica-generations-1"}, []string{"replica-generations-1", "replica-generations-single-1"}
+	for _, tc := range []struct {
+		name  string
+		steps []string // host.env's switch, in turn; the last is judged
+		want  []string
+	}{
+		{"never on", []string{"", "0", "off"}, nil},
+		{"on", []string{"on"}, any},
+		{"fast", []string{"fast"}, any},
+		{"single", []string{"single"}, single},
+		{"single, then removed", []string{"single", ""}, single},
+		{"single, then on", []string{"single", "on"}, single},
+		{"on, then single, then off", []string{"on", "single", "off"}, single},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			etc := t.TempDir()
+			var got []string
+			for _, v := range tc.steps {
+				armGenerations(t, etc, v)
+				got = generationsRequiredAt(etc, envOf(nil))
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("required %v, want %v", got, tc.want)
+			}
+			if singleMarked(t, etc) != (len(tc.want) == 2) {
+				t.Fatalf("single record there: %v", singleMarked(t, etc))
+			}
+		})
+	}
+	// An unreadable host.env arms the first floor, as before. It is no sign
+	// of single: on a box that never ran it, asking for the second feature
+	// would refuse a carlos.prev the first floor allows.
+	for _, before := range []string{"", "on", "single"} {
+		t.Run("host.env unreadable after switch "+before, func(t *testing.T) {
+			etc := t.TempDir()
+			armGenerations(t, etc, before)
+			generationsRequiredAt(etc, envOf(nil))
+			hostEnvUnreadable(t, etc)
+			want := any
+			if before == "single" {
+				want = single
+			}
+			if got := generationsRequiredAt(etc, envOf(nil)); !slices.Equal(got, want) {
+				t.Fatalf("required %v, want %v", got, want)
+			}
+		})
+	}
+	t.Run("single record unreadable", func(t *testing.T) {
+		marked := func() (bool, error) { return false, errors.New("permission denied") }
+		unread := func() (func(string) string, error) { return nil, errors.New("permission denied") }
+		if !generationsSingleFloor.armed(envOf(nil), unread, marked, nil) {
+			t.Fatal("not armed")
+		}
+	})
+}
+
+// hostEnvUnreadable puts a directory where host.env was, so every read of
+// it fails.
+func hostEnvUnreadable(t *testing.T, etcDir string) {
+	t.Helper()
+	path := filepath.Join(etcDir, "carlos", "host.env")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A box that never ran single, its host.env unreadable, still recovers
+// carlos.prev from before the single box's feature.
+func TestRecoveryWithoutHostEnvKeepsTheFirstFloor(t *testing.T) {
+	for before, restored := range map[string]bool{"on": true, "single": false} {
+		t.Run(before, func(t *testing.T) {
+			f := recoveryOnGenerationsBox(t)
+			armGenerations(t, f.a.etcDir, before)
+			generationsRequiredAt(f.a.etcDir, envOf(nil))
+			hostEnvUnreadable(t, f.a.etcDir)
+			answerVersionJSON(f, func(string) (string, bool) { return generationsFeatureLine, true })
+			err := f.a.Run(context.Background(), true)
+			bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+			if got := err == nil && strings.Contains(string(bin), "carlos v1"); got != restored {
+				t.Fatalf("restored %v (%v), want %v", got, err, restored)
+			}
+		})
+	}
+}
+
+// The adopt pass records both floors on single, and only the first on the
+// other values.
+func TestNoteGenerationsSwitchSingle(t *testing.T) {
+	for value, want := range map[string]bool{"on": false, "fast": false, "single": true} {
+		etc := t.TempDir()
+		os.MkdirAll(filepath.Join(etc, "carlos"), 0o755)
+		noteGenerationsSwitch(etc, envOf(map[string]string{"CARLOS_HA_GENERATIONS": value}), t.Logf)
+		assertMarked(t, etc)
+		if got := singleMarked(t, etc); got != want {
+			t.Fatalf("%s: single record %v, want %v", value, got, want)
+		}
+	}
+}
+
+// On a single box, every activation refuses a build that has only
+// replica-generations-1, names the missing feature, and takes one that has
+// both: at stage, in recovery, and in the recovery unit's verb.
+func TestSingleBoxFloorRefusesOlderGenerationsBuilds(t *testing.T) {
+	const want = "this box serves region HA storage generations (CARLOS_HA_GENERATIONS is or was single); "
+	reports := func(line string) func(string) (string, bool) {
+		return func(string) (string, bool) { return line, true }
+	}
+	t.Run("stage", func(t *testing.T) {
+		f, _ := applyHappy(t)
+		armGenerations(t, f.a.etcDir, "single")
+		answerVersionJSON(f, reports(generationsFeatureLine))
+		before, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+		if err := f.a.Run(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.result(); r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, want) || !strings.Contains(r.Reason, "replica-generations-single-1") {
+			t.Fatalf("result = %+v", r)
+		}
+		if after, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); string(after) != string(before) {
+			t.Fatal("the running binary changed")
+		}
+		f, req := applyHappy(t)
+		armGenerations(t, f.a.etcDir, "single")
+		answerVersionJSON(f, reports(generationsSingleFeatureLine))
+		if err := f.a.Run(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+			t.Fatalf("result = %+v", r)
+		}
+	})
+	t.Run("recovery", func(t *testing.T) {
+		f := recoveryOnGenerationsBox(t)
+		armGenerations(t, f.a.etcDir, "single")
+		answerVersionJSON(f, reports(generationsFeatureLine))
+		if err := f.a.Run(context.Background(), true); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("recovery: %v", err)
+		}
+		if bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); !strings.Contains(string(bin), "carlos v2") {
+			t.Fatal("the current binary was replaced")
+		}
+		f = recoveryOnGenerationsBox(t)
+		armGenerations(t, f.a.etcDir, "single")
+		answerVersionJSON(f, reports(generationsSingleFeatureLine))
+		if err := f.a.Run(context.Background(), true); err != nil {
+			t.Fatal(err)
+		}
+		if bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); !strings.Contains(string(bin), "carlos v1") {
+			t.Fatal("carlos.prev not restored")
+		}
+	})
+	t.Run("a swapped restore copy", func(t *testing.T) {
+		f := recoveryOnGenerationsBox(t)
+		armGenerations(t, f.a.etcDir, "single")
+		answerVersionJSON(f, reports(generationsSingleFeatureLine))
+		f.a.beforeSwap = func() {
+			if err := os.WriteFile(systemBinaryPath(f.a.optDir)+".restore", []byte("#!/bin/sh\necho carlos v0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.a.Run(context.Background(), true); !errors.As(err, new(*generationsFeatureRefusal)) {
+			t.Fatalf("recovery: %v", err)
+		}
+	})
+	t.Run("verb", func(t *testing.T) {
+		prev := "/opt/carlos/carlos.prev"
+		for out, want := range map[string]int{generationsFeatureLine: 1, generationsSingleFeatureLine: 0} {
+			etc := t.TempDir()
+			armGenerations(t, etc, "single")
+			ran := 0
+			run := func(context.Context, string, ...string) ([]byte, error) { ran++; return []byte(out), nil }
+			required := func() []string { return generationsRequiredAt(etc, envOf(nil)) }
+			if got := generationsAllowsPrev(context.Background(), []string{prev}, prev, required, func(string) error { return nil }, run, t.Logf); got != want || ran != 1 {
+				t.Fatalf("%s: exit %d after %d runs, want %d after one", out, got, ran, want)
+			}
+		}
+	})
+}
+
+// The agent warns once at its start when the switch is no longer single on
+// a box that ran it (nothing else can start those instances), and when it
+// is single where that does nothing.
+func TestWarnSingleSwitch(t *testing.T) {
+	const alert = "ALERT: storage generations: CARLOS_HA_GENERATIONS is no longer single; instances with head.json cannot start here"
+	etc := t.TempDir()
+	var logged []string
+	logf := func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	warn := func(v string) {
+		warnSingleSwitch(etc, envOf(map[string]string{"CARLOS_HA_GENERATIONS": v, "CARLOS_HIBERNATE_PREFIX": "instances"}), logf)
+	}
+	armGenerations(t, etc, "")
+	warn("") // no record
+	warn("on")
+	generationsRequiredAt(etc, envOf(map[string]string{"CARLOS_HA_GENERATIONS": "single"}))
+	warn("single")
+	if len(logged) != 0 {
+		t.Fatalf("logged %q", logged)
+	}
+	for _, v := range []string{"", "0", "on", "fast", " single"} { // the activator matches single exactly
+		logged = nil
+		warn(v)
+		if len(logged) != 1 || logged[0] != alert {
+			t.Fatalf("switch %q: logged %q", v, logged)
+		}
+	}
+	// single where the activator takes none: said, with or without a record.
+	const ignored = "ALERT: storage generations: CARLOS_HA_GENERATIONS=single is ignored here: it needs a fixed box and CARLOS_HIBERNATE_PREFIX=instances"
+	for _, env := range []map[string]string{
+		{"CARLOS_HA_GENERATIONS": "single"},
+		{"CARLOS_HA_GENERATIONS": "single", "CARLOS_HIBERNATE_PREFIX": "fleet"},
+		{"CARLOS_HA_GENERATIONS": "single", "CARLOS_HIBERNATE_PREFIX": "instances", "CARLOS_BOX_REFERENCE": "group"},
+	} {
+		for _, dir := range []string{etc, t.TempDir()} {
+			logged = nil
+			warnSingleSwitch(dir, envOf(env), logf)
+			if len(logged) != 1 || logged[0] != ignored {
+				t.Fatalf("%v: logged %q", env, logged)
+			}
 		}
 	}
 }

@@ -241,7 +241,7 @@ func (b *ExecBackend) liveHolderTerminated(v hafresh.View) bool {
 	if b.LiveHolderProof == nil {
 		return false
 	}
-	if _, fast := generationsEligible(haGetenv); !fast {
+	if !generationsModeOf(haGetenv).Fast {
 		return false
 	}
 	if v.Absent || v.Lock.Release != nil || !v.Generations() {
@@ -356,11 +356,10 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	pv := a.peers.snapshotForLocked(now, rt.Host, s.Serving)
 	local := a.LocalEligible(rt)
 	if resolved.View != nil && resolved.View.Generations() {
-		// #1767: a box that takes no generations lock (a fixed box, or
-		// the switch off) places a generations host elsewhere, as a box
-		// outside the pool does.
-		eligible, _ := generationsEligible(haGetenv)
-		local = local && eligible
+		// #1767: a box that takes no generations lock (a fixed box not on
+		// single, or the switch off) places a generations host elsewhere,
+		// as a box outside the pool does.
+		local = local && generationsModeOf(haGetenv).Eligible
 	}
 	d := DecidePlacement(rt, r.self(), resolved.View, s, local, pv, now)
 	var token uint64

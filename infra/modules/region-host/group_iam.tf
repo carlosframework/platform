@@ -16,15 +16,15 @@ locals {
       Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
       Resource = [var.deployment_bucket_arn, var.data_bucket_arn]
     },
-    # Only a group member takes a generation. lease.CopyStart copies
-    # exact LTX versions from the root or a g-* directory. IAM's * spans
-    # slashes, so one pattern covers both layouts (lease.parseLTXKey).
+    # A member's boot reads its bootstrap objects by version, and its takes
+    # copy backup files by version. A fixed box gets the second only, with
+    # single_box_generations (main.tf).
     {
       Effect = "Allow"
       Action = ["s3:GetObjectVersion"]
       Resource = [
         "${var.deployment_bucket_arn}/${local.group_bootstrap_object_prefix}*",
-        "${var.data_bucket_arn}/instances/*/????/????????????????-????????????????.ltx",
+        local.replica_ltx_objects,
       ]
     },
     local.replica_version_list,

@@ -131,23 +131,21 @@ func (a *systemApplier) proxyArmedHere() bool {
 
 // requiredFeatures is what this box asks of every binary it activates, in
 // order: ingress-proxy-v2 when it is armed for PROXY protocol, then
-// replica-generations-1 when its storage generations floor is armed
-// (genfloor.go). Empty, the guards do not apply.
+// what its storage generations floors ask for (genfloor.go):
+// replica-generations-1, and on a single box replica-generations-single-1
+// too. Empty, the guards do not apply.
 func (a *systemApplier) requiredFeatures() []string {
 	var required []string
 	if a.proxyArmedHere() {
 		required = append(required, ingressProxyFeature)
 	}
-	if a.generationsArmedHere() {
-		required = append(required, generationsFeature)
-	}
-	return required
+	return append(required, a.generationsRequiredHere()...)
 }
 
 // featureRefusal is the refusal of binary for lacking feature.
 func featureRefusal(feature, binary string) error {
-	if feature == generationsFeature {
-		return &generationsFeatureRefusal{binary: binary}
+	if feature == generationsFeature || feature == generationsSingleFeature {
+		return &generationsFeatureRefusal{binary: binary, single: feature == generationsSingleFeature}
 	}
 	return &proxyFeatureRefusal{binary: binary}
 }

@@ -205,6 +205,16 @@ run "group_no_control_writes" {
   }
 }
 
+# A group member already copies exact backup versions
+# (group_iam_exact_scope): the fixed box's switch is refused on a group.
+run "group_refuses_single_box_generations" {
+  command = plan
+  variables {
+    single_box_generations = true
+  }
+  expect_failures = [var.single_box_generations]
+}
+
 # Group members leave the load balancer through the region HA drain only
 # (fixed-edge ingress drain spec §4.1): the ingress drain's read right and
 # its host.env value are for fixed boxes, so group mode refuses the input.

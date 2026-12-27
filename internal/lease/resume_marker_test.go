@@ -48,12 +48,14 @@ func (g *gapRig) snapshotAt(at uint64) {
 }
 
 // files is every file of the replica by its content, and the newest position.
+// An upload in progress is a .tmp file, renamed when it is whole: it is not
+// in the replica yet, and may be gone before it can be read.
 func (g *gapRig) files() (sums map[string]string, newest uint64) {
 	g.t.Helper()
 	sums = map[string]string{}
 	root := filepath.Join(g.replica, "ltx")
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
 			return err
 		}
 		raw, err := os.ReadFile(p)

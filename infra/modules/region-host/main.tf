@@ -185,6 +185,11 @@ locals {
     Resource  = [var.data_bucket_arn]
     Condition = { StringLike = { "s3:prefix" = "instances/*/" } }
   }
+  # What a box that takes storage generations copies: exact versions of a
+  # database's LTX files, from the root or a g-* directory
+  # (lease.CopyStart). IAM's * spans slashes, so one pattern covers both
+  # layouts (lease.parseLTXKey).
+  replica_ltx_objects = "${var.data_bucket_arn}/instances/*/????/????????????????-????????????????.ltx"
 }
 
 # Scoped to exactly the deployment bucket, this region's data bucket, and
@@ -254,6 +259,11 @@ resource "aws_iam_role_policy" "host_buckets" {
         Resource = "*"
       },
       ],
+      var.single_box_generations ? [{
+        Effect   = "Allow"
+        Action   = ["s3:GetObjectVersion"]
+        Resource = [local.replica_ltx_objects]
+      }] : [],
       [for arn in var.sibling_staging_arns : {
         Effect   = "Allow"
         Action   = ["s3:PutObject", "s3:DeleteObject"]

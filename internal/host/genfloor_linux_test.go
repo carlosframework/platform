@@ -34,6 +34,21 @@ func TestGenerationsAllowsPrevAtIsSticky(t *testing.T) {
 	if code := generationsAllowsPrevAt(context.Background(), []string{prev}, prev, etc, envOf(nil), old, t.Logf); code != 1 || ran != 2 {
 		t.Fatalf("switch removed: exit %d, ran %d", code, ran)
 	}
+	// On single, a build with only the first feature is refused too, and
+	// still is once the switch is gone.
+	single := t.TempDir()
+	answer := func(line string) func(context.Context, string, ...string) ([]byte, error) {
+		return func(context.Context, string, ...string) ([]byte, error) { return []byte(line), nil }
+	}
+	armGenerations(t, single, "single")
+	for _, step := range []string{"switch on", "switch removed"} {
+		for line, want := range map[string]int{generationsFeatureLine: 1, generationsSingleFeatureLine: 0} {
+			if code := generationsAllowsPrevAt(context.Background(), []string{prev}, prev, single, envOf(nil), answer(line), t.Logf); code != want {
+				t.Fatalf("single, %s: exit %d for %s, want %d", step, code, line, want)
+			}
+		}
+		writeHostEnvLines(t, single)
+	}
 	never := t.TempDir()
 	writeHostEnvLines(t, never, "CARLOS_HA_GENERATIONS=0")
 	if code := generationsAllowsPrevAt(context.Background(), []string{prev}, prev, never, envOf(nil), old, t.Logf); code != 0 || ran != 2 {

@@ -882,6 +882,43 @@ func TestGenerationsSwitchHostEnv(t *testing.T) {
 	}
 }
 
+// "single" is a fixed box's value (single-box generations): a box that
+// serves its region's HA instances alone. The region's parameters build a
+// group member's host.env, so Seed, Fetch and AssembleGroup refuse it, and
+// nothing is written. Assemble has no box reference to judge by and
+// passes it on.
+func TestGenerationsSingleRefusedForAGroup(t *testing.T) {
+	const key = "CARLOS_HA_GENERATIONS"
+	refused := func(what string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrValue) || !strings.Contains(err.Error(), key) {
+			t.Fatalf("%s: %v, want ErrValue naming %s", what, err, key)
+		}
+	}
+	env := today()
+	env[key] = "single"
+	shared, regional := Split(env)
+	if got, err := Assemble(shared, regional); err != nil || got[key] != "single" {
+		t.Fatalf("Assemble gave %q, %v", got[key], err)
+	}
+	p := &fakeParams{vals: map[string]string{}}
+	_, err := Seed(t.Context(), p, "shop", "ie", env)
+	refused("Seed", err)
+	if len(p.vals) != 0 {
+		t.Fatalf("a refused seed wrote %v", p.vals)
+	}
+	if _, err := Seed(t.Context(), p, "shop", "ie", today()); err != nil {
+		t.Fatal(err)
+	}
+	p.vals["/carlos/shop/ie/"+key] = "single"
+	_, err = Fetch(t.Context(), p, "shop", "ie")
+	refused("Fetch", err)
+	gc, genv := groupEnvFixture()
+	genv[key] = "single"
+	_, err = AssembleGroup(nil, genv, gc, "queue")
+	refused("AssembleGroup", err)
+}
+
 // The pool caps, fair share and crawler lane modes may be delivered to a box's host.env.
 func TestBackhaulPoolSettingsAllowed(t *testing.T) {
 	for _, k := range []string{"CARLOS_BACKHAUL_QUEUE", "CARLOS_BACKHAUL_CRAWLER_LANE", "CARLOS_BACKHAUL_FAIR_SHARE", "CARLOS_BACKHAUL_MAX_INFLIGHT", "CARLOS_BACKHAUL_MAX_STREAMS"} {

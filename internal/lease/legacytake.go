@@ -68,7 +68,7 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 	}
 	// The legacy acquire never switches generations on, and it refuses
 	// every generations lock (HA-format) before a take could keep it.
-	lease, _, _, _, err := classifyAndTake(ctx, client, l.Bucket, key, l.Owner, l.TTL, false, nil, func(v hafresh.View) error {
+	lease, _, _, _, err := classifyAndTake(ctx, client, l.Bucket, key, l.Owner, l.TTL, AcquireOptions{}, nil, func(v hafresh.View) error {
 		if v.Absent {
 			return nil
 		}
@@ -104,16 +104,16 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 // Storage generations (spec §9) are sticky, and decided in each round from
 // the view that round classified: the written lock carries
 // carlos_generation, replicagen.Name of its own generation, when that view
-// is a generations lock (View.Generations) or generationsOn (the box's
-// switch). Off, over an ordinary lock, the write is today's. genName is
-// the winning write's carlos_generation, "" for none.
+// is a generations lock (View.Generations) or opts, the box's switch, asks
+// for one over it (AcquireOptions). Otherwise the write is today's.
+// genName is the winning write's carlos_generation, "" for none.
 //
 // A generations lock's write also carries its take's bound as
 // carlos_min_txid (lockBound: the round's view's TakeBound), so the bound
 // a clean release set survives a holder that dies at any point before its
 // switch: the next take over that held lock reads it there. clock, when
 // not nil, records the winning write's Date (the holder's store clock).
-func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner string, ttl time.Duration, generationsOn bool, clock *storeClock, decide func(hafresh.View) error) (lease *litestream.Lease, genName string, view hafresh.View, started time.Time, err error) {
+func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner string, ttl time.Duration, opts AcquireOptions, clock *storeClock, decide func(hafresh.View) error) (lease *litestream.Lease, genName string, view hafresh.View, started time.Time, err error) {
 	for round := 0; round < takeRounds; round++ {
 		view, err = readView(ctx, client, bucket, key)
 		if err != nil {
@@ -127,7 +127,7 @@ func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner 
 			next.Generation = view.Lock.Generation + 1
 		}
 		genName = ""
-		if view.Generations() || generationsOn {
+		if opts.generations(view) {
 			genName = replicagen.Name(next.Generation)
 		}
 		started = time.Now()

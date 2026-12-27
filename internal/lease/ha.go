@@ -73,10 +73,22 @@ func AcquireHA(ctx context.Context, bucket, prefix, region string, base hafresh.
 // turns a generations host back. Only a box whose proofs say it is
 // eligible (hafresh.Proofs.GenerationsEligible, Option A) takes a
 // generations lock at all: without that, DecideAcquire refuses every
-// one, and GenerationsOn is ignored, so an ineligible box never writes
+// one, and both options are ignored, so an ineligible box never writes
 // one either.
+//
+// GenerationsFirstWake is a fixed box's switch (CARLOS_HA_GENERATIONS
+// single): the take writes a generations lock over an absent lock only. An
+// ordinary lock or marker stays ordinary, so no instance changes layout
+// by being woken there.
 type AcquireOptions struct {
-	GenerationsOn bool
+	GenerationsOn        bool
+	GenerationsFirstWake bool
+}
+
+// generations reports whether a take over v writes a generations lock:
+// v's own mode is sticky, and the options decide the rest.
+func (o AcquireOptions) generations(v hafresh.View) bool {
+	return v.Generations() || o.GenerationsOn || (o.GenerationsFirstWake && v.Absent)
 }
 
 // AcquireHAForDuty adds a refusal callback to each classified CAS round.
@@ -86,6 +98,7 @@ func AcquireHAForDuty(ctx context.Context, bucket, prefix, region string, base h
 	var o AcquireOptions
 	for _, x := range opts {
 		o.GenerationsOn = o.GenerationsOn || x.GenerationsOn
+		o.GenerationsFirstWake = o.GenerationsFirstWake || x.GenerationsFirstWake
 	}
 	return acquireHARestricted(ctx, bucket, prefix, region, base, p, LeaseTTL, allow, o)
 }
@@ -96,7 +109,7 @@ func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafre
 
 func acquireHARestricted(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration, allow func(hafresh.View) error, opts AcquireOptions) (*Held, error) {
 	if !p.GenerationsEligible {
-		opts.GenerationsOn = false // Option A: an ineligible box writes no generations lock
+		opts = AcquireOptions{} // Option A: an ineligible box writes no generations lock
 	}
 	if p.LocalEligible == nil || !p.LocalEligible() {
 		return nil, &RefusedError{Reason: hafresh.ReasonPoolIneligible}
@@ -134,7 +147,7 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 	// won is the last round's decision: the one whose write landed.
 	var won hafresh.Decision
 	var acquired storeClock // the winning write's Date: the holder's store clock starts there
-	lease, genName, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, opts.GenerationsOn, &acquired, func(v hafresh.View) error {
+	lease, genName, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, opts, &acquired, func(v hafresh.View) error {
 		if p.LocalEligible == nil || !p.LocalEligible() {
 			return &RefusedError{Reason: hafresh.ReasonPoolIneligible}
 		}

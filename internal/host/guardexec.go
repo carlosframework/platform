@@ -85,7 +85,7 @@ func RunSystemGuardExec(args []string) {
 				if err := proxyPrevAllowed(ctx, prev, productionProxyArmed, run); err != nil {
 					return err
 				}
-				return generationsPrevAllowed(ctx, prev, productionGenerationsArmed, run)
+				return generationsPrevAllowed(ctx, prev, productionGenerationsRequired, run)
 			},
 			exec: func(path string, args []string) error { return d.Exec(path, platform, args, os.Environ(), "router") },
 			logf: log.Printf,

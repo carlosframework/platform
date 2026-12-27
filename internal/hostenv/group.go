@@ -141,7 +141,7 @@ func AssembleGroup(shared, regional map[string]string, c GroupConfig, queue stri
 	if err := validateProxySources(env); err != nil {
 		return nil, err
 	}
-	if err := validateGenerationsSwitch(env); err != nil {
+	if err := validateGenerationsSwitch(env, true); err != nil {
 		return nil, err
 	}
 	if err := validateAppsDomain(env); err != nil {

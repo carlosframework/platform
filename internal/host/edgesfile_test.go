@@ -2789,21 +2789,25 @@ func TestEdgesFilePublishesExactClaimUnderKeptName(t *testing.T) {
 
 // #1767: refuses-generations-lock-1 says the box takes no storage-
 // generations lock: anything but a group member whose switch is on or fast
-// (Option A). Placement and the drain never hand such a box a generations
+// (Option A), or a fixed box whose switch is single. Placement and the drain never hand such a box a generations
 // host.
 func TestEdgesFileRefusesGenerationsLockCapability(t *testing.T) {
 	for _, c := range []struct {
 		ref, value string
+		prefix     string
 		refuses    bool
 	}{
-		{"group", "on", false},
-		{"group", "fast", false},
-		{"group", "off", true},
-		{"group", "", true},
-		{"", "on", true},
-		{"", "fast", true},
+		{"group", "on", "", false},
+		{"group", "fast", "", false},
+		{"group", "off", "", true},
+		{"group", "", "", true},
+		{"", "on", "instances", true},
+		{"", "fast", "instances", true},
+		{"", "single", "instances", false},
+		{"", "single", "", true},
+		{"group", "single", "instances", true},
 	} {
-		env := map[string]string{"CARLOS_BOX_REFERENCE": c.ref, "CARLOS_HA_GENERATIONS": c.value}
+		env := map[string]string{"CARLOS_BOX_REFERENCE": c.ref, "CARLOS_HA_GENERATIONS": c.value, "CARLOS_HIBERNATE_PREFIX": c.prefix}
 		caps := edgesFileCapabilities(func(k string) string { return env[k] })
 		if got := slices.Contains(caps, "refuses-generations-lock-1"); got != c.refuses {
 			t.Fatalf("reference %q, switch %q: refuses-generations-lock-1 %v, want %v (%v)", c.ref, c.value, got, c.refuses, caps)

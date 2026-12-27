@@ -315,9 +315,8 @@ func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption
 	ctx = context.WithValue(ctx, adoptionCauseKey{}, req.Ref)
 	// No GenerationsFast: adoption keeps today's table under `fast` (safe,
 	// only slower). A box that takes no generations lock (Option A:
-	// generationsEligible) refuses to adopt one.
-	eligible, _ := generationsEligible(haGetenv)
-	proofs := hafresh.Proofs{LocalEligible: func() bool { return b.poolEligible(rt) }, SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt), GenerationsEligible: eligible}
+	// generationsModeOf) refuses to adopt one.
+	proofs := hafresh.Proofs{LocalEligible: func() bool { return b.poolEligible(rt) }, SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt), GenerationsEligible: generationsModeOf(haGetenv).Eligible}
 	if b.TerminationProofs != nil {
 		adapter := *b.TerminationProofs
 		adapter.Observe = func(iid string, gone bool, err error) { b.reportTakeover(ctx, rt, iid, gone, err) }

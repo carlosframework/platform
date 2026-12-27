@@ -312,6 +312,17 @@ variable "store_versioning" {
   default     = false
 }
 
+variable "single_box_generations" {
+  description = "Let a fixed box, one that serves its region's HA instances alone, copy exact versions of its database backup files. Set it before CARLOS_HA_GENERATIONS=single in the box's host.env (docs/region-ha-runbook.md). Off by default: the role gets no new permission. A group's members always have it, so a group refuses it."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.single_box_generations || var.mode != "group"
+    error_message = "single_box_generations is for a fixed box; a group's members already have the permission."
+  }
+}
+
 variable "store_write_credentials" {
   description = "Let stores issue write credentials: temporary credentials that can only upload under one folder of a store, for a service such as a LiveKit recorder. Adds GetFederationToken for session names under carlos-write- and the two multipart actions to the store user boundary; only a store's writer user, which never holds a lasting key, has an inline policy that uses them. Off by default: the boundary does not change. The console role gets no new permissions either way. Set it only with store_bucket_prefix, together with CARLOS_STORE_WRITE_CREDENTIALS=1 on the console."
   type        = bool
