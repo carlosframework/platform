@@ -29,14 +29,25 @@ func validProtectionMode(mode string) bool {
 	return mode == "" || mode == telemetry.ProtectRecordOnly
 }
 
-// setProtectionMode writes mode into st. Off removes the block, so the
-// stored object holds only what someone set.
-func setProtectionMode(st *telemetry.Settings, mode string) {
-	if mode == telemetry.ProtectRecordOnly {
-		st.Protection = &telemetry.Protection{Mode: mode}
-		return
+// validProtectionProbes reports whether probes is a value an owner may store
+// for the block-probes switch: block, or "" for recorded and let through.
+func validProtectionProbes(probes string) bool {
+	return probes == "" || probes == telemetry.ProbesBlock
+}
+
+// setProtection makes one change to st's protection switches and leaves the
+// other switch as it was. With both off the block is removed, so the stored
+// object holds only what someone set.
+func setProtection(st *telemetry.Settings, change func(*telemetry.Protection)) {
+	var p telemetry.Protection
+	if st.Protection != nil {
+		p = *st.Protection
 	}
-	st.Protection = nil
+	change(&p)
+	st.Protection = &p
+	if p == (telemetry.Protection{}) {
+		st.Protection = nil
+	}
 }
 
 // protectionAudit is the audit row's detail for a save of mode.
@@ -77,7 +88,7 @@ func (s *Server) handleAppProtectionSetting(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := s.appSettingWrite(r.Context(), acct, app, "protection-setting", func(st *telemetry.Settings) {
-		setProtectionMode(st, mode)
+		setProtection(st, func(p *telemetry.Protection) { p.Mode = mode })
 	}); errors.Is(err, errSettingAppGone) {
 		http.NotFound(w, r)
 		return

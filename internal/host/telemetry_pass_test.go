@@ -93,9 +93,9 @@ func testTelemetryPassRecordOnlySerialized(t *testing.T, armed, beforeRead bool)
 		analyticsSink.Store(prevA)
 		protectionSink.Store(prevP)
 		assetOwnersSource.Store(prevO)
-		recordOnlyLast.reset()
+		protectionLast.reset()
 	})
-	recordOnlyLast.reset()
+	protectionLast.reset()
 	clearChangeIndex()
 	if armed {
 		armedChangeWatch.Store(release.NewChangeWatch(s))
@@ -168,10 +168,10 @@ func testTelemetryPassRecordOnlySerialized(t *testing.T, armed, beforeRead bool)
 		e.SetAnalyticsOn(m)
 		events <- event{"analytics", m["bab/shop"]}
 	})
-	setProtectionSink(func(m map[string]bool) {
+	setProtectionSink(func(m map[string]edge.ProtectionSwitches) {
 		assertLocked()
-		e.SetProtectionRecordOnly(m)
-		events <- event{"record-only", m["bab/shop"]}
+		e.SetProtectionSwitches(m)
+		events <- event{"record-only", m["bab/shop"].RecordOnly}
 		if protectionCalls.Add(1) == 1 {
 			close(published)
 			<-finishPublish
@@ -220,9 +220,9 @@ func testTelemetryPassRecordOnlySerialized(t *testing.T, armed, beforeRead bool)
 		t.Error("second pass entered before the first finished publishing")
 	default:
 	}
-	recordOnlyLast.mu.Lock()
-	firstRemembered := recordOnlyLast.m["bab/shop"]
-	recordOnlyLast.mu.Unlock()
+	protectionLast.mu.Lock()
+	firstRemembered := protectionLast.m["bab/shop"].RecordOnly
+	protectionLast.mu.Unlock()
 	if firstRemembered {
 		t.Error("first pass remembered on, want the off value it read")
 	}
@@ -253,16 +253,16 @@ func testTelemetryPassRecordOnlySerialized(t *testing.T, armed, beforeRead bool)
 	if len(meter.obs) != 1 {
 		t.Errorf("analytics observations = %d, want 1", len(meter.obs))
 	}
-	recordOnlyLast.mu.Lock()
-	remembered := recordOnlyLast.m["bab/shop"]
-	recordOnlyLast.mu.Unlock()
+	protectionLast.mu.Lock()
+	remembered := protectionLast.m["bab/shop"].RecordOnly
+	protectionLast.mu.Unlock()
 	if !remembered {
 		t.Error("remembered record-only value is off, want the latest read's on value")
 	}
 	// A failed read must reuse the newer remembered value too.
 	assetOwnersSource.Store(nil)
 	setAnalyticsSink(e.SetAnalyticsOn)
-	setProtectionSink(e.SetProtectionRecordOnly)
+	setProtectionSink(e.SetProtectionSwitches)
 	armedChangeWatch.Store(nil)
 	failed := &keysFailingStore{ciCountingStore: s}
 	failed.failing(telemetry.AppKey("bab", "shop"))
@@ -360,11 +360,17 @@ func TestTelemetryPassRecordOnlyMap(t *testing.T) {
 		analyticsSink.Store(prevA)
 		protectionSink.Store(prevP)
 		assetOwnersSource.Store(prevO)
-		recordOnlyLast.reset()
+		protectionLast.reset()
 	})
-	recordOnlyLast.reset()
+	protectionLast.reset()
 	setAnalyticsSink(func(map[string]bool) {})
-	setProtectionSink(func(m map[string]bool) { pushed = append(pushed, maps.Clone(m)) })
+	setProtectionSink(func(m map[string]edge.ProtectionSwitches) {
+		on := map[string]bool{}
+		for k, sw := range m {
+			on[k] = sw.RecordOnly
+		}
+		pushed = append(pushed, on)
+	})
 	// bdk/cart is served here only as declared assets homed on another box.
 	setAssetOwnersSource(func() []registry.Route {
 		return []registry.Route{{Host: "cart.example.com", Account: "bdk", App: "cart", Kind: "instance"}}
@@ -440,7 +446,7 @@ func TestTelemetryPassRecordOnlyGatedForAssetOwners(t *testing.T) {
 		return set
 	}
 	cs.reset()
-	if set := pass(); set.recordOnly["bdk/cart"] || len(set.unread) != 0 {
+	if set := pass(); set.protection["bdk/cart"].RecordOnly || len(set.unread) != 0 {
 		t.Fatalf("first pass %+v", set)
 	}
 	if n := cs.count("Get", telemetry.AppKey("bdk", "cart")); n != 1 {
@@ -461,10 +467,70 @@ func TestTelemetryPassRecordOnlyGatedForAssetOwners(t *testing.T) {
 	clock.add(time.Minute)
 	pollWatch(t, w)
 	cs.reset()
-	if set := pass(); !set.recordOnly["bdk/cart"] {
+	if set := pass(); !set.protection["bdk/cart"].RecordOnly {
 		t.Fatalf("after the far app's change %+v, want it on", set)
 	}
 	if got := cs.got(); !slices.Equal(got, []string{"Get " + telemetry.AppKey("bdk", "cart")}) {
 		t.Fatalf("after the far app's change the pass read %v, want its telemetry.json only", got)
 	}
+}
+
+// Both of an app's switches come from the one read and go to the edge in the
+// one map, for the box's routes and its far asset apps alike, and a failed
+// read keeps an app's last known pair. Neither switch follows the other: an
+// app may have both, either or none.
+func TestTelemetryPassProtectionSwitches(t *testing.T) {
+	ctx := context.Background()
+	cs := newCICountingStore(t)
+	fs := &keysFailingStore{ciCountingStore: cs}
+	reg := telemetryRoutes(t, "bab", "shop", "blog")
+	set := func(acct, app string, p *telemetry.Protection) {
+		t.Helper()
+		if err := telemetry.Update(ctx, cs, telemetry.AppKey(acct, app), func(st *telemetry.Settings) { st.Protection = p }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set("bab", "shop", &telemetry.Protection{Mode: telemetry.ProtectRecordOnly, Probes: telemetry.ProbesBlock})
+	set("bab", "blog", &telemetry.Protection{Mode: telemetry.ProtectRecordOnly})
+	set("bdk", "cart", &telemetry.Protection{Probes: telemetry.ProbesBlock})
+
+	var pushed []map[string]edge.ProtectionSwitches
+	prevA, prevP, prevO := analyticsSink.Load(), protectionSink.Load(), assetOwnersSource.Load()
+	t.Cleanup(func() {
+		analyticsSink.Store(prevA)
+		protectionSink.Store(prevP)
+		assetOwnersSource.Store(prevO)
+		protectionLast.reset()
+	})
+	protectionLast.reset()
+	setAnalyticsSink(func(map[string]bool) {})
+	setProtectionSink(func(m map[string]edge.ProtectionSwitches) { pushed = append(pushed, maps.Clone(m)) })
+	setAssetOwnersSource(func() []registry.Route {
+		return []registry.Route{{Host: "cart.example.com", Account: "bdk", App: "cart", Kind: "instance"}}
+	})
+	want := func(when string, w map[string]edge.ProtectionSwitches) {
+		t.Helper()
+		pushed = nil
+		telemetryPass(ctx, fs, reg)
+		if len(pushed) != 1 || !maps.Equal(pushed[0], w) {
+			t.Fatalf("%s: pushed %+v, want %+v once", when, pushed, w)
+		}
+	}
+	first := map[string]edge.ProtectionSwitches{
+		"bab/shop": {RecordOnly: true, BlockProbes: true},
+		"bab/blog": {RecordOnly: true},
+		"bdk/cart": {BlockProbes: true},
+	}
+	want("first pass", first)
+
+	// The reads fail while both apps change: nothing moves until they succeed.
+	fs.failing(telemetry.AppKey("bab", "shop"), telemetry.AppKey("bdk", "cart"))
+	set("bab", "shop", &telemetry.Protection{Probes: telemetry.ProbesBlock})
+	set("bdk", "cart", nil)
+	want("reads failing", first)
+	fs.failing()
+	want("reads back", map[string]edge.ProtectionSwitches{
+		"bab/shop": {BlockProbes: true},
+		"bab/blog": {RecordOnly: true},
+	})
 }

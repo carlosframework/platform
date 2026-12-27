@@ -459,14 +459,14 @@ func TestGuardStateAllocs(t *testing.T) {
 	var keep *guardState
 	// A switch map is set and the route is in it, so the lookup is paid for.
 	rt := registry.Route{Host: "shop.example.com", Account: "bdk", App: "shop", Kind: "instance"}
-	g.e.SetProtectionRecordOnly(map[string]bool{"bdk/shop": true})
+	g.e.SetProtectionSwitches(recordOnlyFor("bdk/shop"))
 	if n := testing.AllocsPerRun(100, func() { keep = g.e.newGuardState(rt) }); n != 1 {
 		t.Fatalf("newGuardState allocates %v times, want 1 (the struct)", n)
 	}
 	if keep.mint == nil {
 		t.Fatal("no mint function bound")
 	}
-	if !keep.recordOnly {
+	if !keep.switches.RecordOnly {
 		t.Fatal("the app's record-only switch did not reach its guard state")
 	}
 }

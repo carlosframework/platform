@@ -154,8 +154,22 @@ func (s *Server) handleAPITelemetryGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// telemetryPutBody is the PUT's body: telemetry.Settings, except that the
+// block-probes switch has a key of its own. An absent or empty protection
+// mode has always meant record only off, so a console from before that switch
+// would read a protection half naming only probes as a change to record only.
+// It refuses a body holding only this key, and changes nothing.
+type telemetryPutBody struct {
+	Errors     *telemetry.Errors    `json:"errors"`
+	Analytics  *telemetry.Analytics `json:"analytics"`
+	Protection *struct {
+		Mode string `json:"mode"`
+	} `json:"protection"`
+	ProtectionProbes *string `json:"protection_probes"`
+}
+
 // handleAPITelemetryPut sets the app-level telemetry object: the errors log
-// level, the analytics keys, the protection mode, or any of them in one
+// level, the analytics keys, the protection switches, or any of them in one
 // call. Operate only — an app's own token must not widen what its owner
 // sees.
 func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
@@ -163,7 +177,7 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body telemetry.Settings
+	var body telemetryPutBody
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
 		jsonError(w, http.StatusBadRequest, "body: want {\"errors\":{\"log_level\":\"error|warn\"}} or {\"analytics\":{\"count\":\"edge|off\",\"door\":\"on|off\"}}")
 		return
@@ -171,12 +185,16 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	// Either half may be absent — a caller setting the log level must not
 	// have to restate the analytics keys, and vice versa — but a body that
 	// sets nothing is a mistake worth naming rather than a silent no-op.
-	if body.Errors == nil && body.Analytics == nil && body.Protection == nil {
+	if body.Errors == nil && body.Analytics == nil && body.Protection == nil && body.ProtectionProbes == nil {
 		jsonError(w, http.StatusBadRequest, "nothing to set: want errors, analytics, protection or more than one")
 		return
 	}
 	if body.Protection != nil && !validProtectionMode(body.Protection.Mode) {
 		jsonError(w, http.StatusBadRequest, "protection.mode: want record or empty")
+		return
+	}
+	if body.ProtectionProbes != nil && !validProtectionProbes(*body.ProtectionProbes) {
+		jsonError(w, http.StatusBadRequest, "protection_probes: want block or empty")
 		return
 	}
 	if body.Errors != nil && !telemetry.ValidLogLevel(body.Errors.LogLevel) {
@@ -210,7 +228,10 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 			mergeAnalytics(st, body.Analytics.Count, body.Analytics.Door)
 		}
 		if body.Protection != nil {
-			setProtectionMode(st, body.Protection.Mode)
+			setProtection(st, func(p *telemetry.Protection) { p.Mode = body.Protection.Mode })
+		}
+		if body.ProtectionProbes != nil {
+			setProtection(st, func(p *telemetry.Protection) { p.Probes = *body.ProtectionProbes })
 		}
 	}); err != nil {
 		log.Printf("console: api telemetry %s/%s: %v", acct.Sqid, app, err)
@@ -237,8 +258,10 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 			changed = append(changed, "the analytics browser door to "+d)
 		}
 	}
-	if body.Protection != nil {
+	if body.Protection != nil || body.ProtectionProbes != nil {
 		actions = append(actions, "protection-setting")
+	}
+	if body.Protection != nil {
 		resp["protection_mode"] = body.Protection.Mode
 		if body.Protection.Mode == telemetry.ProtectRecordOnly {
 			changed = append(changed, "protection to record only")
@@ -246,12 +269,20 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 			changed = append(changed, "protection to block again")
 		}
 	}
+	if body.ProtectionProbes != nil {
+		resp["protection_probes"] = *body.ProtectionProbes
+		if *body.ProtectionProbes == telemetry.ProbesBlock {
+			changed = append(changed, "protection to block probes")
+		} else {
+			changed = append(changed, "protection to let probes through")
+		}
+	}
 	action := actions[0]
 	if len(actions) > 1 {
 		action = "telemetry" // more than one half in one call
 	}
 	s.audit(acct, app, principal, action, "set "+strings.Join(changed, " and "))
-	if body.Analytics != nil || body.Protection != nil {
+	if body.Analytics != nil || body.Protection != nil || body.ProtectionProbes != nil {
 		// The analytics and protection switches are BOX-consumed: the edge
 		// counts or does not, refuses or only records, so every box has to
 		// hear about the change rather than wait for the hourly floor. The

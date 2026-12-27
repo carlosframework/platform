@@ -294,10 +294,10 @@ type Edge struct {
 	// every app nobody has switched on.
 	analyticsMeter atomic.Pointer[analyticsMeterRef]
 	analyticsOn    atomic.Pointer[map[string]bool]
-	// protectRecordOnly is the record-only switch map (guard.go), keyed as
-	// analyticsOn is and replaced by the same pass. Nil = no app is record
-	// only, which is every box until the pass first runs.
-	protectRecordOnly atomic.Pointer[map[string]bool]
+	// protectSwitches is each app's protection switches (guard.go), keyed as
+	// analyticsOn is and replaced by the same pass. Nil = no app has either
+	// on, which is every box until the pass first runs.
+	protectSwitches atomic.Pointer[map[string]ProtectionSwitches]
 	// requestRecords, when set, receives every response the observer defer
 	// sees and every protection-rule match (reqrecords.go). Atomic like
 	// analyticsMeter, so it can be wired after construction while serving

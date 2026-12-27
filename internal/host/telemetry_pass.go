@@ -1,7 +1,8 @@
 // The analytics switch pass (spec 2026-09-07 §3.3): resolve
 // telemetry.json app → account → default for every (account, app) this
 // box serves and hand the edge a fresh switch map. The same reads give the
-// edge the record-only switch map (probe-burst spec §5a), app level only.
+// edge each app's protection switches (probe-burst spec §5a and §5b), app
+// level only.
 // Rides the serial-triggered full pass and the five-minute instances loop,
 // so a console write lands within seconds and the hourly floor stands
 // underneath.
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/telemetry"
@@ -26,42 +28,44 @@ var analyticsSink atomic.Pointer[func(map[string]bool)]
 // SetAnalyticsOn), the way setUpstreamSource publishes the prober table.
 func setAnalyticsSink(fn func(map[string]bool)) { analyticsSink.Store(&fn) }
 
-// protectionSink is where the record-only switch map goes (the edge's
-// SetProtectionRecordOnly, probe-burst spec §5a): the same pass, the same
-// keys, its own map.
-var protectionSink atomic.Pointer[func(map[string]bool)]
+// protectionSink is where the protection switches go (the edge's
+// SetProtectionSwitches, probe-burst spec §5a and §5b): the same pass, the
+// same keys, one map holding both of each app's switches.
+var protectionSink atomic.Pointer[func(map[string]edge.ProtectionSwitches)]
 
-func setProtectionSink(fn func(map[string]bool)) { protectionSink.Store(&fn) }
+func setProtectionSink(fn func(map[string]edge.ProtectionSwitches)) { protectionSink.Store(&fn) }
 
 // assetOwnersSource lists the apps the edge's far asset catch serves without
 // a local route (the edge's AssetOwners). The pass resolves their
-// record-only switch too, so an edge serving only an app's declared assets
-// never refuses for an app whose owner turned refusals off.
+// protection switches too, so an edge serving only an app's declared assets
+// never refuses for an app whose owner turned refusals off, and refuses its
+// probes when its owner asked for that.
 var assetOwnersSource atomic.Pointer[func() []registry.Route]
 
 func setAssetOwnersSource(fn func() []registry.Route) { assetOwnersSource.Store(&fn) }
 
-// recordOnlyLast is the last known record-only value per app, across
+// protectionLast is the last known protection switches per app, across
 // passes, armed or not: an app whose settings cannot be read keeps it, so a
 // failed read never turns refusals on or off. The armed gate's last good
 // object covers most of this; this covers the disarmed pass and an app the
 // gate has no good object for yet.
-var recordOnlyLast = &recordOnlyMemory{}
+var protectionLast = &protectionMemory{}
 
 var telemetryPassMu sync.Mutex
 
-type recordOnlyMemory struct {
+type protectionMemory struct {
 	mu sync.Mutex
-	m  map[string]bool
+	m  map[string]edge.ProtectionSwitches
 }
 
 // settle is the switch map to push: read's values, and the last known value
-// (off when there is none) for each key in unread. Keys in neither are
-// forgotten, so an app that returns starts from what is read for it.
-func (rm *recordOnlyMemory) settle(read map[string]bool, unread []string) map[string]bool {
+// (both off when there is none) for each key in unread. Keys in neither are
+// forgotten, so an app that returns starts from what is read for it. An app
+// with both switches off is left out.
+func (rm *protectionMemory) settle(read map[string]edge.ProtectionSwitches, unread []string) map[string]edge.ProtectionSwitches {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	next := make(map[string]bool, len(read)+len(unread))
+	next := make(map[string]edge.ProtectionSwitches, len(read)+len(unread))
 	for k, v := range read {
 		next[k] = v
 	}
@@ -69,28 +73,28 @@ func (rm *recordOnlyMemory) settle(read map[string]bool, unread []string) map[st
 		next[k] = rm.m[k]
 	}
 	rm.m = next
-	on := map[string]bool{}
+	on := map[string]edge.ProtectionSwitches{}
 	for k, v := range next {
-		if v {
-			on[k] = true
+		if v != (edge.ProtectionSwitches{}) {
+			on[k] = v
 		}
 	}
 	return on
 }
 
-func (rm *recordOnlyMemory) reset() {
+func (rm *protectionMemory) reset() {
 	rm.mu.Lock()
 	rm.m = nil
 	rm.mu.Unlock()
 }
 
 // telemetrySwitchSet is one pass's answer: the analytics switch map, the
-// record-only value of every app whose app-level settings were read (or
+// protection switches of every app whose app-level settings were read (or
 // stood in for by the gate's last good object), and the apps whose settings
 // could not be had at all.
 type telemetrySwitchSet struct {
 	analytics  map[string]bool
-	recordOnly map[string]bool
+	protection map[string]edge.ProtectionSwitches
 	unread     []string
 }
 
@@ -155,18 +159,18 @@ func telemetrySwitchesWith(ctx context.Context, s release.Store, reg *registry.R
 }
 
 // telemetrySettle is the pass over r at now: the analytics switch and the
-// record-only switch for each distinct (account, app) among the box's
-// routes, and the record-only switch for each of owners (the far asset
+// protection switches for each distinct (account, app) among the box's
+// routes, and the protection switches for each of owners (the far asset
 // catch's apps) that no route already names.
 //
 // Over a watch, each account's telemetry.json is read at most once per pass,
 // however many of its apps the box serves, and each app's at most once; a
 // read is skipped when r's gate says its scope has not moved and r holds a
 // last good value. A pair with no good value at either level is left OFF for
-// analytics and logged: off is the safe side of that switch. The record-only
-// switch reads the app level only, so an app's own read decides it, and an
+// analytics and logged: off is the safe side of that switch. The protection
+// switches read the app level only, so an app's own read decides them, and an
 // app with no good value is reported unread for the caller's last known
-// value. Without a watch (disarmed), it is main's pass.
+// values. Without a watch (disarmed), it is main's pass.
 //
 // Request budget: the owners add one app-level read per far asset app per
 // pass, behind the same gate (none while the app's scope is quiet), and
@@ -182,7 +186,7 @@ func telemetrySettle(ctx context.Context, s release.Store, reg *registry.Registr
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	pass := map[string]error{} // keys this pass has settled, and the error when there is no good value
-	set := telemetrySwitchSet{analytics: map[string]bool{}, recordOnly: map[string]bool{}}
+	set := telemetrySwitchSet{analytics: map[string]bool{}, protection: map[string]edge.ProtectionSwitches{}}
 	seen := map[string]bool{}
 	for _, rt := range routes {
 		if rt.Kind == "status" || rt.App == "" {
@@ -196,9 +200,9 @@ func telemetrySettle(ctx context.Context, s release.Store, reg *registry.Registr
 		seen[key] = true
 		acct, errAcct := r.read(ctx, s, telemetry.AccountKey(sqid), now, pass)
 		app, errApp := r.read(ctx, s, telemetry.AppKey(sqid, rt.App), now, pass)
-		set.noteRecordOnly(key, app, errApp)
+		set.noteProtection(key, app, errApp)
 		if err := errors.Join(errAcct, errApp); err != nil {
-			log.Printf("agent: telemetry resolve %s: %v (analytics stays off; record only keeps its last known value if the app level failed)", key, err)
+			log.Printf("agent: telemetry resolve %s: %v (analytics stays off; protection keeps its last known switches if the app level failed)", key, err)
 			continue
 		}
 		if telemetry.Fold(acct, app).Count == telemetry.CountEdge {
@@ -214,9 +218,9 @@ func telemetrySettle(ctx context.Context, s release.Store, reg *registry.Registr
 		seen[key] = true
 		app, err := r.read(ctx, s, telemetry.AppKey(sqid, rt.App), now, pass)
 		if err != nil {
-			log.Printf("agent: telemetry resolve %s (assets): %v (record only keeps its last known value)", key, err)
+			log.Printf("agent: telemetry resolve %s (assets): %v (protection keeps its last known switches)", key, err)
 		}
-		set.noteRecordOnly(key, app, err)
+		set.noteProtection(key, app, err)
 	}
 	// Objects no route or owner needs any more are forgotten, so a returning
 	// app is read afresh.
@@ -228,14 +232,14 @@ func telemetrySettle(ctx context.Context, s release.Store, reg *registry.Registr
 	return set, nil
 }
 
-// noteRecordOnly files key's record-only value from its app-level settings,
-// or marks it unread when there are none to be had.
-func (set *telemetrySwitchSet) noteRecordOnly(key string, app telemetry.Settings, err error) {
+// noteProtection files key's protection switches from its app-level
+// settings, or marks it unread when there are none to be had.
+func (set *telemetrySwitchSet) noteProtection(key string, app telemetry.Settings, err error) {
 	if err != nil {
 		set.unread = append(set.unread, key)
 		return
 	}
-	set.recordOnly[key] = telemetry.RecordOnly(app)
+	set.protection[key] = edge.ProtectionSwitches{RecordOnly: telemetry.RecordOnly(app), BlockProbes: telemetry.BlockProbes(app)}
 }
 
 // telemetrySettleResolve is the pass with no change index armed, as before
@@ -247,9 +251,9 @@ func telemetrySettleResolve(ctx context.Context, s release.Store, reg *registry.
 	if err != nil {
 		return telemetrySwitchSet{}, err
 	}
-	set := telemetrySwitchSet{analytics: map[string]bool{}, recordOnly: map[string]bool{}}
+	set := telemetrySwitchSet{analytics: map[string]bool{}, protection: map[string]edge.ProtectionSwitches{}}
 	// No store is every default, as telemetry.Resolve answers it: nothing
-	// counted, nothing record only.
+	// counted, every protection switch off.
 	if s == nil {
 		return set, nil
 	}
@@ -266,9 +270,9 @@ func telemetrySettleResolve(ctx context.Context, s release.Store, reg *registry.
 		seen[key] = true
 		acct, _, errAcct := telemetry.Read(ctx, s, telemetry.AccountKey(sqid))
 		app, _, errApp := telemetry.Read(ctx, s, telemetry.AppKey(sqid, rt.App))
-		set.noteRecordOnly(key, app, errApp)
+		set.noteProtection(key, app, errApp)
 		if err := errors.Join(errAcct, errApp); err != nil {
-			log.Printf("agent: telemetry resolve %s: %v (analytics stays off; record only keeps its last known value if the app level failed)", key, err)
+			log.Printf("agent: telemetry resolve %s: %v (analytics stays off; protection keeps its last known switches if the app level failed)", key, err)
 			continue
 		}
 		if telemetry.Fold(acct, app).Count == telemetry.CountEdge {
@@ -284,9 +288,9 @@ func telemetrySettleResolve(ctx context.Context, s release.Store, reg *registry.
 		seen[key] = true
 		app, _, err := telemetry.Read(ctx, s, telemetry.AppKey(sqid, rt.App))
 		if err != nil {
-			log.Printf("agent: telemetry resolve %s (assets): %v (record only keeps its last known value)", key, err)
+			log.Printf("agent: telemetry resolve %s (assets): %v (protection keeps its last known switches)", key, err)
 		}
-		set.noteRecordOnly(key, app, err)
+		set.noteProtection(key, app, err)
 	}
 	return set, nil
 }
@@ -349,6 +353,6 @@ func telemetryPass(ctx context.Context, s release.Store, reg *registry.Registry)
 		(*aSink)(set.analytics)
 	}
 	if pSink != nil {
-		(*pSink)(recordOnlyLast.settle(set.recordOnly, set.unread))
+		(*pSink)(protectionLast.settle(set.protection, set.unread))
 	}
 }

@@ -264,6 +264,26 @@ func TestAPITelemetryProtectionAuditLine(t *testing.T) {
 	}
 }
 
+// The block-probes switch's Activity lines, on its own and beside record
+// only (PB-C20, PB-C21): each names the switches its call named.
+func TestAPITelemetryBlockProbesAuditLine(t *testing.T) {
+	fx, _ := ptFixture(t)
+	putURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-ps-probes-audit")
+	for _, c := range []struct{ body, want string }{
+		{`{"protection_probes":"block"}`, "set protection to block probes"},
+		{`{"protection_probes":""}`, "set protection to let probes through"},
+		{`{"protection":{"mode":"record"},"protection_probes":"block"}`, "set protection to record only and protection to block probes"},
+	} {
+		if status, _, resp := rawReq(t, http.MethodPut, putURL, owner, c.body); status != http.StatusOK {
+			t.Fatalf("%s = %d %s", c.body, status, resp)
+		}
+		if got := psAudits(t, fx)[0].Detail; got != c.want {
+			t.Fatalf("%s: audit detail %q, want %q", c.body, got, c.want)
+		}
+	}
+}
+
 // The read beside the PUT: the app's stored settings as stored, for an
 // Operate credential or an owner. A member reads the protection half alone,
 // as the Protection tab shows it to them (#491).
@@ -318,5 +338,77 @@ func TestAPITelemetryGet(t *testing.T) {
 	stranger := cliToken(t, fx, "sam@keymail.dev", "code-ps-get-stranger")
 	if status, _, body := rawReq(t, http.MethodGet, getURL, stranger, ""); status == http.StatusOK {
 		t.Fatalf("non-member GET = %d %s, want a refusal", status, body)
+	}
+}
+
+// The block-probes switch (discussion 2177) shares the protection half with
+// the record-only switch, and each PUT moves only the one it names: turning
+// record only on and off again, by the API or by the tab's button, leaves
+// probes blocked.
+func TestAPITelemetryProtectionSwitchesAreSeparate(t *testing.T) {
+	fx, paul := ptFixture(t)
+	putURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-ps-probes")
+	put := func(body string) map[string]string {
+		t.Helper()
+		serial := psSerial(t, fx)
+		status, _, resp := rawReq(t, http.MethodPut, putURL, owner, body)
+		var out map[string]string
+		if status != http.StatusOK || json.Unmarshal([]byte(resp), &out) != nil {
+			t.Fatalf("%s = %d %s", body, status, resp)
+		}
+		if got := psSerial(t, fx); got <= serial {
+			t.Fatalf("%s did not move the serial (%d -> %d)", body, serial, got)
+		}
+		return out
+	}
+	want := func(when string, recordOnly, blockProbes bool) {
+		t.Helper()
+		st := psStored(t, fx)
+		if telemetry.RecordOnly(st) != recordOnly || telemetry.BlockProbes(st) != blockProbes {
+			t.Fatalf("%s stored %+v, want record only %v, block probes %v", when, st.Protection, recordOnly, blockProbes)
+		}
+	}
+	resp := put(`{"protection_probes":"block"}`)
+	if _, named := resp["protection_mode"]; named || resp["protection_probes"] != "block" {
+		t.Fatalf("probes on answered %v", resp)
+	}
+	want("probes on", false, true)
+	put(`{"protection":{"mode":"record"}}`)
+	want("record only on", true, true)
+	put(`{"protection":{"mode":""}}`)
+	want("record only off", false, true)
+	for _, mode := range []string{telemetry.ProtectRecordOnly, ""} {
+		if status, _ := psPost(t, fx, paul, mode); status != http.StatusSeeOther {
+			t.Fatalf("the tab's mode %q = %d", mode, status)
+		}
+		want("the tab's mode "+mode, mode != "", true)
+	}
+	put(`{"protection":{"mode":"record"},"protection_probes":""}`)
+	want("both at once", true, false)
+	// The protection half reads as it did before the second switch had a key
+	// of its own: null and an empty half are the default mode, a null after a
+	// value leaves the value, and a key it doesn't know is ignored.
+	put(`{"protection":{"mode":null},"protection_probes":"block"}`)
+	want("a null mode", false, true)
+	put(`{"protection":{"mode":"record","mode":null}}`)
+	want("a null after a value", true, true)
+	put(`{"protection":{}}`)
+	want("an empty half", false, true)
+	put(`{"protection":{"mode":"record","probes":""}}`)
+	want("a key the half doesn't know", true, true)
+	put(`{"protection":{"mode":"record"},"protection_probes":null}`)
+	want("null probes, which name nothing", true, true)
+	put(`{"protection":{"mode":""},"protection_probes":""}`)
+	if st := psStored(t, fx); st.Protection != nil {
+		t.Fatalf("both off left a protection block behind: %+v", st.Protection)
+	}
+
+	serial := psSerial(t, fx)
+	if status, _, body := rawReq(t, http.MethodPut, putURL, owner, `{"protection_probes":"tarpit"}`); status != http.StatusBadRequest {
+		t.Fatalf("an unknown probes value = %d %s, want 400", status, body)
+	}
+	if st := psStored(t, fx); st.Protection != nil || psSerial(t, fx) != serial {
+		t.Fatalf("a refused PUT wrote %+v", st.Protection)
 	}
 }

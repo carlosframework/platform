@@ -2423,12 +2423,26 @@ Logs and errors are kept for 7 days, up to 50 MiB per app on each server, whiche
 ### carlos protection
 
 ```sh
-carlos protection [--account a] [--app x] [--record-only on|off]
+carlos protection [--account a] [--app x] [--record-only on|off] [--block-probes on|off]
 ```
 
-Show or set whether protection only records on this app. When this is on,
-protection records what it would have blocked on this app and blocks nothing.
-Use it if protection is stopping something real while you fix it.
+With no switch, it shows what protection does on this app. With
+`--record-only on`, protection records what it would have blocked on this
+app and blocks nothing. Use it if protection is stopping something real
+while you fix it.
+
+Scanners ask every site for software it may not have: WordPress and PHP
+pages, Java and CGI addresses, database dumps. Protection records these
+requests and lets them through, because it can't tell whether your app has
+such a page. If you know it doesn't, turn on `--block-probes`. They then get
+a 404 from the edge and never reach your app, on your own servers too.
+
+Before you turn it on, see what it would block:
+`carlos logs --app <a> --stream edge --grep 'watch probe'`. If any of those
+are real pages of yours, or your app serves files ending in `.php`, `.sql`,
+`.db` or `.bak`, leave it off. It doesn't block admin pages such as `/admin`
+and `/admin/login`, unless they end in `.php`. While record only is on,
+nothing is blocked.
 
 ### carlos errors
 

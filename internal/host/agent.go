@@ -1469,10 +1469,10 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		am := analytics.NewMeter(dataDir(), status.Label(readMachineID()), time.Now)
 		e.EnableAnalytics(am)
 		setAnalyticsSink(e.SetAnalyticsOn)
-		// The record-only switch rides the same pass (probe-burst spec §5a):
-		// the apps this box routes, and the apps its far asset catch serves
-		// without a route.
-		setProtectionSink(e.SetProtectionRecordOnly)
+		// The protection switches ride the same pass (probe-burst spec §5a and
+		// §5b): the apps this box routes, and the apps its far asset catch
+		// serves without a route.
+		setProtectionSink(e.SetProtectionSwitches)
 		setAssetOwnersSource(e.AssetOwners)
 		go usageLoop(m.Drain, am, !instancesOff)
 		// Edge request records (spec 2026-10-24-edge-request-protection-design):

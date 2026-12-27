@@ -94,3 +94,35 @@ func TestResolveRecordOnly(t *testing.T) {
 		t.Fatalf("stored %s %v", raw, err)
 	}
 }
+
+// The block-probes switch is the app's own, as record only is: an account
+// cannot set it for every app. It stands beside the mode, so each is read
+// without the other, and a value no box knows is off.
+func TestResolveBlockProbes(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := Update(ctx, s, AccountKey("bab"), func(st *Settings) { st.Protection = &Protection{Probes: ProbesBlock} }); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := Resolve(ctx, s, "bab", "shop"); err != nil || r.BlockProbes {
+		t.Fatalf("an account-level switch resolved %+v (%v), want off", r, err)
+	}
+	for _, c := range []struct {
+		p                       *Protection
+		blockProbes, recordOnly bool
+	}{
+		{&Protection{Probes: ProbesBlock}, true, false},
+		{&Protection{Mode: ProtectRecordOnly, Probes: ProbesBlock}, true, true},
+		{&Protection{Mode: ProtectRecordOnly}, false, true},
+		{&Protection{Probes: "tarpit"}, false, false},
+		{nil, false, false},
+	} {
+		if err := Update(ctx, s, AppKey("bab", "shop"), func(st *Settings) { st.Protection = c.p }); err != nil {
+			t.Fatal(err)
+		}
+		r, err := Resolve(ctx, s, "bab", "shop")
+		if err != nil || r.BlockProbes != c.blockProbes || r.RecordOnly != c.recordOnly {
+			t.Fatalf("%+v resolved %+v (%v)", c.p, r, err)
+		}
+	}
+}

@@ -192,6 +192,33 @@ default.
   platform-wide cool-down still covers that client on other apps.
 - Its words go through copy review.
 
+## 5b. The block-probes switch (discussion 2177, 2026-12-27)
+
+A per-app setting, off by default, in which the owner says the app serves
+none of the pages the probe rules name. The edge then answers a match on a
+watching probe rule as it answers a hard one: the 404 block page with its
+own reference code.
+
+- **Why.** The edge can't tell whether an app that isn't a static site has a
+  `/wp-login.php`, so the probe tier only records. The burst limit never
+  refuses for a fleet app (§4), for the same reason. The owner knows.
+- **What it covers.** Probe rules whose mode is watch. Burst-mode rules
+  (`probe/admin`) are untouched: real admins open those pages. A static
+  site's own files are still served, by the existing check.
+- **Fleet apps.** Covered, at the hub: this rests on the owner's word, not on
+  the hub's view of the files. The burst limit's own exemption stands.
+- **What beats it.** Record only (§5a), and a box whose
+  `CARLOS_EDGE_PROTECT` is `watch` or `off`.
+- **Stored apart from record only**, as `protection.probes` beside
+  `protection.mode`, so record only turned on and off again leaves it as it
+  was. In the PUT it is a key of its own, `protection_probes`, beside
+  `protection`, whose absent mode has always meant record only off. So a
+  console from before this refuses a PUT naming only the new switch and
+  changes nothing, and the CLI says that console is too old. A box from
+  before this ignores the stored key.
+- **Who, and how fast.** As §5a: the app's owners, on the same settings file
+  and pass, within seconds. An unreadable file keeps the last known value.
+
 ## 6. Rollout
 
 1. **Watch.** Ship with the limit counting, tripping, sharing and recording

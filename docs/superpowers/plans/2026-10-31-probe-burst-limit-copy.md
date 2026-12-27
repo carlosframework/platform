@@ -38,7 +38,7 @@ The rules (the same as the Protection tab deck,
 | PB-C07 | internal/console/templates/app_protection.html (notice while on) | (new) | Protection is recording only for this app. Nothing is blocked. | gate | approved |
 | PB-C08 | internal/console/protectionsetting.go (flash, switch saved, on) | (new) | Protection now records only for this app. It takes effect within seconds. | gate | approved |
 | PB-C09 | internal/console/protectionsetting.go (flash, switch saved, off) | (new) | Protection can block on this app again. It takes effect within seconds. | gate | approved |
-| PB-C10 | protection_cmd.go (CLI help) | (new) | carlos protection [--account a] [--app x] [--record-only on|off]: show or set whether protection only records on this app | gate | approved |
+| PB-C10 | protection_cmd.go (CLI help) | carlos protection [--account a] [--app x] [--record-only on|off]: show or set whether protection only records on this app | carlos protection [--account a] [--app x] [--record-only on|off] [--block-probes on|off]: show or set what protection does on this app | gate | approved |
 | PB-C11 | protection_cmd.go (CLI result, on) | (new) | Protection records only on {app}. Nothing is blocked. | TestProtectionCmdSetsAndShows | approved |
 | PB-C12 | protection_cmd.go (CLI result, off) | (new) | Protection can block on {app} again. | TestProtectionCmdSetsAndShows | approved |
 
@@ -51,3 +51,19 @@ PB-C13..C17 approved 2026-11-01 by Paul in copy review, unchanged from the draft
 | PB-C15 | internal/console/apierrors.go (Activity line, CLI/API, on) | (new) | set protection to record only | TestAPITelemetryProtectionAuditLine | approved |
 | PB-C16 | internal/console/apierrors.go (Activity line, CLI/API, off) | (new) | set protection to block again | TestAPITelemetryProtectionAuditLine | approved |
 | PB-C17 | protection_cmd.go (flag help for --record-only) | (new) | on \| off | gate | approved |
+
+The block-probes switch (spec §5b). PB-C18..C24, and PB-C10's text as it now
+stands, approved 2026-12-27 by Paul in copy review, unchanged from the draft.
+PB-C24's sentence about admin pages was corrected after review, and Paul
+approved the new one the same day.
+The help for `--block-probes` is PB-C17's text.
+
+| id | where | old | new | checked by | status |
+| --- | --- | --- | --- | --- | --- |
+| PB-C18 | protection_cmd.go (CLI result, block probes on) | (new) | Requests for software {app} doesn't run, such as WordPress and PHP pages, get a 404 and never reach it. | TestProtectionCmdBlockProbes | approved |
+| PB-C19 | protection_cmd.go (CLI result, block probes off) | (new) | Requests for software {app} doesn't run, such as WordPress and PHP pages, are recorded and let through. | TestProtectionCmdBlockProbes | approved |
+| PB-C20 | internal/console/apierrors.go (Activity line, CLI/API, block probes on) | (new) | set protection to block probes | TestAPITelemetryBlockProbesAuditLine | approved |
+| PB-C21 | internal/console/apierrors.go (Activity line, CLI/API, block probes off) | (new) | set protection to let probes through | TestAPITelemetryBlockProbesAuditLine | approved |
+| PB-C22 | docs/site/cli.md (carlos protection, first paragraph) | Show or set whether protection only records on this app. When this is on, protection records what it would have blocked on this app and blocks nothing. Use it if protection is stopping something real while you fix it. | With no switch, it shows what protection does on this app. With `--record-only on`, protection records what it would have blocked on this app and blocks nothing. Use it if protection is stopping something real while you fix it. | gate | approved |
+| PB-C23 | docs/site/cli.md (carlos protection, second paragraph) | (new) | Scanners ask every site for software it may not have: WordPress and PHP pages, Java and CGI addresses, database dumps. Protection records these requests and lets them through, because it can't tell whether your app has such a page. If you know it doesn't, turn on `--block-probes`. They then get a 404 from the edge and never reach your app, on your own servers too. | gate | approved |
+| PB-C24 | docs/site/cli.md (carlos protection, third paragraph) | (new) | Before you turn it on, see what it would block: `carlos logs --app <a> --stream edge --grep 'watch probe'`. If any of those are real pages of yours, or your app serves files ending in `.php`, `.sql`, `.db` or `.bak`, leave it off. It doesn't block admin pages such as `/admin` and `/admin/login`, unless they end in `.php`. While record only is on, nothing is blocked. | gate | approved |

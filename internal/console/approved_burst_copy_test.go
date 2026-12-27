@@ -46,6 +46,15 @@ var burstCopyBuilt = map[string]bool{
 	"PB-C15": true,
 	"PB-C16": true,
 	"PB-C17": true,
+	// The block-probes switch (spec §5b): `carlos protection`'s answers, the
+	// Activity lines and the docs page.
+	"PB-C18": true,
+	"PB-C19": true,
+	"PB-C20": true,
+	"PB-C21": true,
+	"PB-C22": true,
+	"PB-C23": true,
+	"PB-C24": true,
 }
 
 func parseBurstCopyDeck(t *testing.T) []navCopyRow {

@@ -26,6 +26,9 @@ const (
 	// ProtectRecordOnly is the protection mode in which the edge records
 	// what it would have refused on the app and refuses nothing.
 	ProtectRecordOnly = "record"
+	// ProbesBlock is the probes setting in which the edge refuses requests
+	// that match a watching probe rule.
+	ProbesBlock = "block"
 )
 
 // Analytics is the analytics half. Empty strings mean "not set here".
@@ -39,11 +42,17 @@ type Errors struct {
 	LogLevel string `json:"log_level,omitempty"`
 }
 
-// Protection is the edge protection switch (probe-burst spec §5a). Mode
-// ProtectRecordOnly turns refusals off for the app; empty is the default,
-// protection refusing as its mode says.
+// Protection is the app's two edge protection switches. Mode
+// ProtectRecordOnly turns refusals off for the app (probe-burst spec §5a);
+// empty is the default, protection refusing as its mode says. Probes
+// ProbesBlock is the owner's word that the app serves none of the pages the
+// probe rules name (discussion 2177), so the edge refuses them; empty is the
+// default, recorded and let through. They are stored apart so that record
+// only, turned on and off again while something is fixed, leaves Probes as
+// it was. Mode wins while it is on.
 type Protection struct {
-	Mode string `json:"mode,omitempty"`
+	Mode   string `json:"mode,omitempty"`
+	Probes string `json:"probes,omitempty"`
 }
 
 // Settings is the wire shape at either level. Additive: unknown keys are
@@ -108,13 +117,15 @@ func Update(ctx context.Context, s release.Store, key string, fn func(*Settings)
 }
 
 // Resolved is what a reader acts on, with each value's provenance so a
-// settings page can say "inherited from the account". RecordOnly has none:
-// it is the app's own switch, and an account cannot set it for every app.
+// settings page can say "inherited from the account". RecordOnly and
+// BlockProbes have none: they are the app's own switches, and an account
+// cannot set them for every app.
 type Resolved struct {
 	LogLevel, LogLevelFrom string
 	Count, CountFrom       string
 	Door, DoorFrom         string
 	RecordOnly             bool
+	BlockProbes            bool
 }
 
 // Resolve reads both levels and folds them over the defaults. A store
@@ -161,10 +172,11 @@ func Fold(acct, appSt Settings) Resolved {
 			}
 		}
 	}
-	// The record-only switch is per app (the plan's call): an account-level
+	// The protection switches are per app (the plan's call): an account-level
 	// protection block is never read, so no one setting can stop protection
-	// refusing on every app of an account.
+	// refusing on every app of an account, or start it refusing more.
 	r.RecordOnly = RecordOnly(appSt)
+	r.BlockProbes = BlockProbes(appSt)
 	return r
 }
 
@@ -173,4 +185,11 @@ func Fold(acct, appSt Settings) Resolved {
 // a value no box knows never stops protection.
 func RecordOnly(st Settings) bool {
 	return st.Protection != nil && st.Protection.Mode == ProtectRecordOnly
+}
+
+// BlockProbes reports whether the app-level settings st have the edge refuse
+// the app's probes. Any value other than ProbesBlock does not: a value no box
+// knows never refuses anybody.
+func BlockProbes(st Settings) bool {
+	return st.Protection != nil && st.Protection.Probes == ProbesBlock
 }

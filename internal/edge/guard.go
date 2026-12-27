@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -93,15 +94,16 @@ type guardVerdict struct {
 // client is in a probe-burst cool-down (cooling): the edge's limiter and the
 // route's owner, which ServeHTTP fills in once it knows the route.
 //
-// recordOnly is the app's record-only switch: with it on nothing blocks,
+// switches is the app's protection switches, read once so that the whole
+// request is judged by one configuration. With RecordOnly nothing blocks,
 // whatever the mode, and every match is still recorded.
 type guardState struct {
-	mode       guardMode
-	mint       func(reqrec.Tier, string) string
-	verdict    *guardVerdict
-	recordOnly bool
-	burst      *burstLimiter
-	acct, app  string
+	mode      guardMode
+	mint      func(reqrec.Tier, string) string
+	verdict   *guardVerdict
+	switches  ProtectionSwitches
+	burst     *burstLimiter
+	acct, app string
 }
 
 // newGuardState is the guard's state for one request to rt's app. It costs
@@ -114,42 +116,51 @@ func (e *Edge) newGuardState(rt registry.Route) *guardState {
 	if mint == nil {
 		mint = e.mintRef
 	}
-	return &guardState{mode: e.guard, mint: mint, burst: e.burst, recordOnly: e.protectionRecordOnly(rt)}
+	return &guardState{mode: e.guard, mint: mint, burst: e.burst, switches: e.protectionSwitches(rt)}
 }
 
-// SetProtectionRecordOnly replaces the record-only switch map: sqid+"/"+app
-// → protection records and refuses nothing for that app (probe-burst spec
-// §5a). The host's telemetry pass pushes it with the analytics switches. The
-// map is copied before it is stored, as SetAnalyticsOn's is, for the same
-// reason: every serving goroutine reads the stored copy without a lock.
-func (e *Edge) SetProtectionRecordOnly(m map[string]bool) {
+// ProtectionSwitches is one app's two protection switches. RecordOnly records
+// what protection would have refused and refuses nothing (probe-burst spec
+// §5a). BlockProbes refuses a match on a watching probe rule, on the owner's
+// word that the app has no such page (§5b).
+type ProtectionSwitches struct{ RecordOnly, BlockProbes bool }
+
+// SetProtectionSwitches replaces every app's switches, keyed sqid+"/"+app. The
+// host's telemetry pass pushes them with the analytics switches. Both of an
+// app's switches are in the one map, so a request never sees one from before
+// a change and one from after it. The map is copied before it is stored, as
+// SetAnalyticsOn's is, for the same reason: every serving goroutine reads the
+// stored copy without a lock.
+func (e *Edge) SetProtectionSwitches(m map[string]ProtectionSwitches) {
 	if len(m) == 0 {
-		e.protectRecordOnly.Store(nil)
+		e.protectSwitches.Store(nil)
 		return
 	}
-	cp := make(map[string]bool, len(m))
-	for k, v := range m {
-		if v {
-			cp[k] = true
-		}
-	}
-	e.protectRecordOnly.Store(&cp)
+	cp := maps.Clone(m)
+	e.protectSwitches.Store(&cp)
 }
 
-// protectionRecordOnly reports whether rt's app has the record-only switch
-// on.
-func (e *Edge) protectionRecordOnly(rt registry.Route) bool {
-	m := e.protectRecordOnly.Load()
+// protectionSwitches is rt's app's switches, both off when it has none.
+func (e *Edge) protectionSwitches(rt registry.Route) ProtectionSwitches {
+	m := e.protectSwitches.Load()
 	if m == nil {
-		return false
+		return ProtectionSwitches{}
 	}
 	return (*m)[release.RouteAccount(rt)+"/"+rt.App]
 }
 
 // blocks reports whether a match on rule is answered here rather than
-// forwarded: the mode says so and the app's record-only switch is off.
+// forwarded: the app's record-only switch is off, and either the mode says
+// so or the app refuses probes and rule is a probe rule that watches. The
+// probe rules in burst mode are admin pages, which real visitors open, so
+// that switch leaves them alone; and it only adds to the catalogue's modes,
+// so a box set to watch still blocks nothing.
 func (st *guardState) blocks(rule *edgeguard.Rule) bool {
-	return !st.recordOnly && st.mode.blocks(rule)
+	if st.switches.RecordOnly {
+		return false
+	}
+	return st.mode.blocks(rule) ||
+		st.switches.BlockProbes && st.mode == guardCatalogue && rule.Tier == reqrec.TierProbe && rule.Mode == edgeguard.ModeWatch
 }
 
 // cooling reports whether r's client is in a probe-burst cool-down, when it

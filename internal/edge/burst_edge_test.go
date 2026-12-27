@@ -299,7 +299,7 @@ func TestBurstCatalogueRefusesByDefault(t *testing.T) {
 		t.Fatalf("a client not cooling: match %+v, want the probe watch", m)
 	}
 
-	g.e.SetProtectionRecordOnly(map[string]bool{"bdk/shop": true})
+	g.e.SetProtectionSwitches(recordOnlyFor("bdk/shop"))
 	n = g.upstream.Load()
 	if w := g.get(burstHost, "/wp-login.php"); w.Code != 404 || w.Body.String() != "the app's own 404" || g.upstream.Load() != n+1 {
 		t.Fatalf("record only: %d %q, want the app's answer", w.Code, w.Body.String())
@@ -809,7 +809,7 @@ func TestBurstRecordOnlyBlocksNothing(t *testing.T) {
 	} {
 		r, out := withOutcome(httptest.NewRequest("GET", "http://"+burstHost+"/.env", nil))
 		out.guard = g.e.newGuardState(registry.Route{Host: burstHost, Account: "bdk", App: "shop", Kind: "instance"})
-		out.guard.recordOnly = true
+		out.guard.switches.RecordOnly = true
 		w := httptest.NewRecorder()
 		if tc.decide(w, r) || w.Code != 200 || w.Body.Len() != 0 {
 			t.Fatalf("%s: answered %d %q with record-only on", tc.name, w.Code, w.Body.String())
@@ -980,7 +980,7 @@ func TestBurstStaleBrowserFillCountedNowhere(t *testing.T) {
 func TestRecordOnlyNeverRefuses(t *testing.T) {
 	g := newBurstRig(t, "block")
 	until := g.trip(t, burstHost)
-	g.e.SetProtectionRecordOnly(map[string]bool{"bdk/shop": true})
+	g.e.SetProtectionSwitches(recordOnlyFor("bdk/shop"))
 
 	n := g.upstream.Load()
 	w := g.get(burstHost, "/wp-login.php")
@@ -1019,7 +1019,7 @@ func TestRecordOnlyNeverRefuses(t *testing.T) {
 	g.wantRefused(t, g.get(burstOther, "/wp-login.php"), until)
 
 	// Off again: the same request is refused.
-	g.e.SetProtectionRecordOnly(nil)
+	g.e.SetProtectionSwitches(nil)
 	g.wantRefused(t, g.get(burstHost, "/wp-login.php"), until)
 }
 
@@ -1037,7 +1037,7 @@ func TestRecordOnlyReachesFarAssetEdge(t *testing.T) {
 	// The home serves the app from its own route, as the pass resolves it
 	// there; the far edge has no route for it, only the published asset
 	// block.
-	x.home.e.SetProtectionRecordOnly(map[string]bool{"abc/shop": true})
+	x.home.e.SetProtectionSwitches(recordOnlyFor("abc/shop"))
 	if _, ok := x.s.e.lookupUpstream(laHost); ok {
 		t.Fatal("the far edge has a route for the app")
 	}
@@ -1050,14 +1050,14 @@ func TestRecordOnlyReachesFarAssetEdge(t *testing.T) {
 
 	// What the pass does with the owners: the same key it builds for a route.
 	owners := x.s.e.AssetOwners()
-	on := map[string]bool{}
+	on := map[string]ProtectionSwitches{}
 	for _, rt := range owners {
-		on[release.RouteAccount(rt)+"/"+rt.App] = true
+		on[release.RouteAccount(rt)+"/"+rt.App] = ProtectionSwitches{RecordOnly: true}
 	}
-	if len(owners) != 1 || !on["abc/shop"] || owners[0].Host != laHost {
+	if len(owners) != 1 || !on["abc/shop"].RecordOnly || owners[0].Host != laHost {
 		t.Fatalf("asset owners %+v, want abc/shop for %s", owners, laHost)
 	}
-	x.s.e.SetProtectionRecordOnly(on)
+	x.s.e.SetProtectionSwitches(on)
 
 	w = x.s.get(t, "/assets/.env")
 	x.waitHome(t, 1)
