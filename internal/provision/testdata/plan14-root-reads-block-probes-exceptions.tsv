@@ -1,0 +1,12 @@
+# Census overlay block-probes-exceptions, written by census-propose (#369). census-ruling-block-probes-exceptions, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-block-probes-exceptions.md.
+# 0 body, 0 sites, 5 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+# 2 new dispositions: 0 reads re-frozen at their disposition with the claim, 1 new units frozen accepted-legacy, 1 quiet units retired while they read nothing, 0 other.
+@legacy	d89da69c20b157788df2e9aea075ae2f74dc27e8ed65b84cb7661c1074513127	internal/telemetry/telemetry.go	UpdateIf	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-block-probes-exceptions;basis=Update's read-change-write loop, moved here with its one Read of the same settings object; the only difference is that an error from the callback returns before the write. Callers are Update and the console's telemetry PUT; the key still comes from AppKey or AccountKey.	file:Read@177	4af306d06f458a43525ace75d9963da221da51835b89b529b3abead43fae657b
+internal/telemetry/telemetry.go	UpdateIf	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-block-probes-exceptions;basis=Update's read-change-write loop, moved here with its one Read of the same settings object; the only difference is that an error from the callback returns before the write. Callers are Update and the console's telemetry PUT; the key still comes from AppKey or AccountKey.	file:Read@177	4af306d06f458a43525ace75d9963da221da51835b89b529b3abead43fae657b
+@remove	internal/telemetry/telemetry.go	Update
+@removed	internal/telemetry/telemetry.go	Update	H3	census-ruling-block-probes-exceptions;basis=Now calls UpdateIf with a callback that never refuses, so the Read is UpdateIf's; what it reads and writes is unchanged.
+@coverage	.	ee05f5c0e3fea21e22fe0058285ea3b68147c33cb9170d7081ffaf13ed4693a6
+@coverage	internal/edge	5c9c0e7cf03c7a44928fce37cee98e2828024659dbd550fd5459cec651e38be3
+@coverage	internal/edgeguard	5f725470c5f3edce78ad383761875763b875baa96af2506067a8ae520caf5dc0
+@coverage	internal/host	5c666568ffc8744e126c99d2ce2c841cc189a91a7e3eed0d7de1ba2250de08ea
+@coverage	internal/telemetry	1f58a3492946d7337decec8db792e63d921c9e1813a365abcd61574837ced9d0

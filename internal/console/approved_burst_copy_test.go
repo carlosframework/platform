@@ -55,6 +55,14 @@ var burstCopyBuilt = map[string]bool{
 	"PB-C22": true,
 	"PB-C23": true,
 	"PB-C24": true,
+	// Exceptions to it (spec §5c).
+	"PB-C25": true,
+	"PB-C26": true,
+	"PB-C27": true,
+	"PB-C28": true,
+	"PB-C29": true,
+	"PB-C30": true,
+	"PB-C31": true,
 }
 
 func parseBurstCopyDeck(t *testing.T) []navCopyRow {

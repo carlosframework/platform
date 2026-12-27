@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"context"
+	"errors"
+	"os"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -124,5 +126,98 @@ func TestResolveBlockProbes(t *testing.T) {
 		if err != nil || r.BlockProbes != c.blockProbes || r.RecordOnly != c.recordOnly {
 			t.Fatalf("%+v resolved %+v (%v)", c.p, r, err)
 		}
+	}
+}
+
+// Exceptions are stored so that a box or console from v0.73.0, which knows
+// block probes but not exceptions, lets every probe through rather than
+// refuse a page the owner excepted: with any, Probes holds a value it
+// doesn't know. If such a console rewrites the file it drops the list, and
+// a list that has gone missing blocks nothing either.
+func TestProtectionProbesExceptions(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		p        Protection
+		block    bool
+		except   string
+		v073Does bool
+	}{
+		{"on, no exceptions", Protection{Probes: ProbesBlock}, true, "", true},
+		{"on, with exceptions", Protection{Probes: ProbesBlockExcept, ProbesExcept: "/wordpress"}, true, "/wordpress", false},
+		{"on, the list dropped", Protection{Probes: ProbesBlockExcept}, false, "", false},
+		{"off, with exceptions kept", Protection{Probes: ProbesOffExcept, ProbesExcept: "/wordpress"}, false, "/wordpress", false},
+		{"off, the list dropped", Protection{Probes: ProbesOffExcept}, false, "", false},
+		{"a value no box knows", Protection{Probes: "tarpit", ProbesExcept: "/wordpress"}, false, "/wordpress", false},
+	} {
+		st := Settings{Protection: &c.p}
+		if got := BlockProbes(st); got != c.block {
+			t.Errorf("%s: BlockProbes %v, want %v", c.name, got, c.block)
+		}
+		if got := ProbesExcept(st); got != c.except {
+			t.Errorf("%s: ProbesExcept %q, want %q", c.name, got, c.except)
+		}
+		if got := c.p.Probes == "block"; got != c.v073Does {
+			t.Errorf("%s: v0.73.0 blocks %v, want %v", c.name, got, c.v073Does)
+		}
+	}
+	if ProbesExcept(Settings{}) != "" {
+		t.Error("no protection block has exceptions")
+	}
+}
+
+// SetProbes keeps the stored pair in that form whichever half changes.
+func TestProtectionSetProbes(t *testing.T) {
+	var p Protection
+	step := func(name string, change func(), want Protection) {
+		t.Helper()
+		if change(); p != want {
+			t.Fatalf("%s: %+v, want %+v", name, p, want)
+		}
+	}
+	step("exceptions first", func() { p.SetProbesExcept("/wordpress") }, Protection{Probes: ProbesOffExcept, ProbesExcept: "/wordpress"})
+	step("then on", func() { p.SetProbes(true) }, Protection{Probes: ProbesBlockExcept, ProbesExcept: "/wordpress"})
+	step("on again", func() { p.SetProbes(true) }, Protection{Probes: ProbesBlockExcept, ProbesExcept: "/wordpress"})
+	step("another list", func() { p.SetProbesExcept("/blog") }, Protection{Probes: ProbesBlockExcept, ProbesExcept: "/blog"})
+	step("off keeps the list", func() { p.SetProbes(false) }, Protection{Probes: ProbesOffExcept, ProbesExcept: "/blog"})
+	step("on", func() { p.SetProbes(true) }, Protection{Probes: ProbesBlockExcept, ProbesExcept: "/blog"})
+	step("none", func() { p.SetProbesExcept("") }, Protection{Probes: ProbesBlock})
+	step("off", func() { p.SetProbes(false) }, Protection{})
+	// The list went missing, so nothing is blocked. Clearing a list that isn't
+	// there must not start blocking.
+	p = Protection{Probes: ProbesBlockExcept}
+	step("clearing a dropped list", func() { p.SetProbesExcept("") }, Protection{})
+	// Nor does turning the switch on or off forget that there was a list.
+	for _, lost := range []Protection{{Probes: ProbesBlockExcept}, {Probes: ProbesOffExcept}} {
+		p = lost
+		if !ExceptionsLost(Settings{Protection: &p}) {
+			t.Fatalf("%+v: the list is not reported lost", p)
+		}
+		step("on with the list dropped", func() { p.SetProbes(true) }, Protection{Probes: ProbesBlockExcept})
+		step("off with the list dropped", func() { p.SetProbes(false) }, Protection{Probes: ProbesOffExcept})
+		step("a new list", func() { p.SetProbesExcept("/blog") }, Protection{Probes: ProbesOffExcept, ProbesExcept: "/blog"})
+	}
+	for _, kept := range []Protection{{}, {Probes: ProbesBlock}, {Probes: ProbesBlockExcept, ProbesExcept: "/a"}, {Probes: ProbesOffExcept, ProbesExcept: "/a"}} {
+		if ExceptionsLost(Settings{Protection: &kept}) {
+			t.Fatalf("%+v: reported lost", kept)
+		}
+	}
+	if ExceptionsLost(Settings{}) {
+		t.Fatal("no protection block: reported lost")
+	}
+}
+
+func TestUpdateIfRefusedWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	key, refused := AppKey("bab", "web"), errors.New("refused")
+	refuse := func(st *Settings) error {
+		st.Protection = &Protection{Mode: ProtectRecordOnly}
+		return refused
+	}
+	if err := UpdateIf(ctx, s, key, refuse); err != refused {
+		t.Fatalf("err = %v", err)
+	}
+	if _, _, err := s.Get(ctx, key); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused update made the object: %v", err)
 	}
 }

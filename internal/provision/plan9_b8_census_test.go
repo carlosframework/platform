@@ -1131,7 +1131,7 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/zonehost/route53zones/route53.go", "identity", "key-site", "key:recordKey", "15bd5d3e0a13461acd6a145185d62c7b74af3c6af278933f1987e89f516d370c"},
 	// Declares that local DNS identity type; the name matches the census.
 	{"internal/zonehost/route53zones/route53.go", "type recordKey", "key-site", "key:recordKey", "975b882bc7a785aeafcc0ad7d0569fd3abc82f0cca205cfcd474a92d4da51d48"},
-	{"internal/telemetry/telemetry.go", "Update", "nonrecord", "sel:Put", "7b0af146e7cd4904f2e5294de91eb287154f146e1c3d6b7a26e1a4e58a71a975"},
+	{"internal/telemetry/telemetry.go", "UpdateIf", "nonrecord", "sel:Put", "4af306d06f458a43525ace75d9963da221da51835b89b529b3abead43fae657b"},
 	{"internal/usage/edge.go", "UpsertEdgeDay", "nonrecord", "sel:Put", "ddd80746e03de810dbc2147195ef6a319292da124c02358e06eb17f10194946b"},
 	{"internal/usage/statement.go", "UpsertStatement", "nonrecord", "sel:Put", "d4e69ee3b62fb292111680f1119fab74749ae4aa6d9ab09c75a839b47ee61fda"},
 	{"internal/usage/statement.go", "CreateDayObject", "nonrecord", "sel:Put", "047ea4bfa15d794d655f13dab54720fea80ee9a2e8a25be02a4c4c1d0b71fc81"},

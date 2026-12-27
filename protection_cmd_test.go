@@ -129,7 +129,7 @@ func TestProtectionCmdSetsAndShows(t *testing.T) {
 	}
 	// The help line is the deck's (PB-C10).
 	out, _ := e.run(t, "-h")
-	if !strings.Contains(out, "carlos protection [--account a] [--app x] [--record-only on|off] [--block-probes on|off]: show or set what protection does on this app") {
+	if !strings.Contains(out, "carlos protection [--account a] [--app x] [--record-only on|off] [--block-probes on|off] [--except /path,/path|none]: show or set what protection does on this app") {
 		t.Fatalf("help:\n%s", out)
 	}
 }
@@ -249,5 +249,260 @@ func TestProtectionBlockProbesKeepsOtherRefusals(t *testing.T) {
 	_, err := protection(context.Background(), sess, apiAcct{}, "shop", map[string]string{"probes": telemetry.ProbesBlock})
 	if err == nil || !strings.Contains(err.Error(), "want block or empty") || strings.Contains(err.Error(), "predates") {
 		t.Fatalf("a refusal from a console that knows the switch gave %v", err)
+	}
+}
+
+// carlos protection --except through a real console: the list is kept while
+// the switch goes off and on, each use replaces it, and the answer says what
+// it does now (PB-C25 to PB-C28).
+func TestProtectionCmdExceptions(t *testing.T) {
+	e := newProtectionE2E(t)
+	const (
+		records = "Protection records only on shop. Nothing is blocked.\n"
+		blocks  = "Protection can block on shop again.\n"
+		probes  = "Requests for software shop doesn't run, such as WordPress and PHP pages, get a 404 and never reach it.\n"
+		through = "Requests for software shop doesn't run, such as WordPress and PHP pages, are recorded and let through.\n"
+		none    = "shop has no exceptions.\n"
+	)
+	still := func(paths string) string { return "Requests under " + paths + " still reach it.\n" }
+	saved := func(paths string) string {
+		return "Requests under " + paths + " will still reach shop once you turn on --block-probes.\n"
+	}
+	stored := func() (blocking bool, except string) {
+		t.Helper()
+		st, _, err := telemetry.Read(context.Background(), e.rel, telemetry.AppKey(release.OpsAccount, "shop"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return telemetry.BlockProbes(st), telemetry.ProbesExcept(st)
+	}
+	for _, c := range []struct {
+		args     []string
+		want     string
+		blocking bool
+		except   string
+	}{
+		{[]string{"--except", "/WordPress/"}, saved("/wordpress"), false, "/wordpress"},
+		{nil, blocks + saved("/wordpress"), false, "/wordpress"},
+		{[]string{"--block-probes", "on"}, probes + still("/wordpress"), true, "/wordpress"},
+		{nil, blocks + probes + still("/wordpress"), true, "/wordpress"},
+		{[]string{"--except", "/wordpress,/blog"}, probes + still("/wordpress, /blog"), true, "/wordpress,/blog"},
+		{[]string{"--record-only", "on"}, records, true, "/wordpress,/blog"},
+		{[]string{"--record-only", "off"}, blocks, true, "/wordpress,/blog"},
+		{[]string{"--block-probes", "off"}, through + saved("/wordpress, /blog"), false, "/wordpress,/blog"},
+		{[]string{"--block-probes", "on", "--except", "/pma"}, probes + still("/pma"), true, "/pma"},
+		{[]string{"--except", "none"}, probes + none, true, ""},
+		{[]string{"--block-probes", "off", "--except", "none"}, through + none, false, ""},
+		{nil, blocks, false, ""},
+	} {
+		args := append([]string{"--app", "shop", "--account", "bab"}, c.args...)
+		out, err := e.run(t, args...)
+		if err != nil || out != c.want {
+			t.Fatalf("carlos protection %v: %v\n%q, want %q", c.args, err, out, c.want)
+		}
+		if b, x := stored(); b != c.blocking || x != c.except {
+			t.Fatalf("after carlos protection %v: blocking %v, exceptions %q, want %v, %q", c.args, b, x, c.blocking, c.except)
+		}
+	}
+	// A bad list, or one a script left empty, turns nothing on.
+	for list, want := range map[string]string{"/": "whole app", "wordpress": "starts with /", "": "--except wants"} {
+		out, err := e.run(t, "--app", "shop", "--account", "bab", "--block-probes", "on", "--except", list)
+		if err == nil || !strings.Contains(out, want) {
+			t.Fatalf("--except %q: %v\n%s", list, err, out)
+		}
+		if b, x := stored(); b || x != "" {
+			t.Fatalf("--except %q wrote: blocking %v, exceptions %q", list, b, x)
+		}
+	}
+}
+
+// v073Console is a console from v0.73.0, over the stored object *stored: it
+// knows block probes and not exceptions, so it drops the list from every
+// answer and every rewrite, and refuses a PUT holding only the list.
+func v073Console(t *testing.T, stored *string) *apiSession {
+	t.Helper()
+	type protection struct {
+		Mode   string `json:"mode,omitempty"`
+		Probes string `json:"probes,omitempty"`
+	}
+	type settings struct {
+		Protection *protection `json:"protection,omitempty"`
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var st settings
+		if err := json.Unmarshal([]byte(*stored), &st); err != nil {
+			t.Error(err)
+		}
+		if r.Method == http.MethodGet {
+			json.NewEncoder(w).Encode(st)
+			return
+		}
+		var body struct {
+			Protection       *protection `json:"protection"`
+			ProtectionProbes *string     `json:"protection_probes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Protection == nil && body.ProtectionProbes == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":"nothing to set: want errors, analytics, protection or more than one"}`))
+			return
+		}
+		out := map[string]string{}
+		if st.Protection == nil {
+			st.Protection = &protection{}
+		}
+		if body.Protection != nil {
+			st.Protection.Mode, out["protection_mode"] = body.Protection.Mode, body.Protection.Mode
+		}
+		if body.ProtectionProbes != nil {
+			st.Protection.Probes, out["protection_probes"] = *body.ProtectionProbes, *body.ProtectionProbes
+		}
+		b, _ := json.Marshal(st)
+		*stored = string(b)
+		json.NewEncoder(w).Encode(out)
+	}))
+	t.Cleanup(ts.Close)
+	return &apiSession{c: newConsoleClient(ts.URL, "person-token"), console: ts.URL}
+}
+
+// Against a v0.73.0 console, which is a platform rolled back or halfway
+// through an update, no call of this CLI leaves block probes on without the
+// exceptions the owner stored or asked for.
+func TestProtectionExceptionsOnV073(t *testing.T) {
+	const (
+		blocking = `{"protection":{"probes":"block-except","probes_except":"/wordpress"}}`
+		off      = `{"protection":{"probes":"off-except","probes_except":"/wordpress"}}`
+	)
+	for _, start := range []string{blocking, off, `{}`} {
+		for _, c := range []struct {
+			change map[string]string
+			err    string
+		}{
+			{map[string]string{"probes": telemetry.ProbesBlock}, "exceptions"},
+			{map[string]string{"probes": ""}, "exceptions"},
+			{map[string]string{"mode": "", "probes": telemetry.ProbesBlock}, "exceptions"},
+			{map[string]string{"except": "/wordpress"}, "predates --except"},
+			{map[string]string{"mode": telemetry.ProtectRecordOnly, "probes": telemetry.ProbesBlock}, "exceptions"},
+			{map[string]string{"probes": telemetry.ProbesBlock, "except": "/wordpress"}, "predates --except"},
+			{map[string]string{"mode": "", "probes": telemetry.ProbesBlock, "except": "/wordpress"}, "predates --except"},
+		} {
+			if start == `{}` && c.err == "exceptions" {
+				continue // no exceptions to lose
+			}
+			stored := start
+			sess := v073Console(t, &stored)
+			if _, err := protection(context.Background(), sess, apiAcct{}, "shop", c.change); err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Fatalf("%v over %s: %v, want %q", c.change, start, err, c.err)
+			}
+			if stored != start {
+				t.Fatalf("%v over %s changed it to %s", c.change, start, stored)
+			}
+		}
+	}
+	// Named again beside a switch being turned down, the list still goes
+	// first, so the refusal comes before the marker can be lost.
+	for _, start := range []string{blocking, off} {
+		stored := start
+		sess := v073Console(t, &stored)
+		if _, err := protection(context.Background(), sess, apiAcct{}, "shop", map[string]string{"probes": "", "except": "/blog"}); err == nil || stored != start {
+			t.Fatalf("over %s: %v, stored %s", start, err, stored)
+		}
+	}
+	// Record only works there, and what it rewrites still says there were
+	// exceptions, so the next change to block probes is refused too.
+	stored := blocking
+	sess := v073Console(t, &stored)
+	for _, mode := range []string{telemetry.ProtectRecordOnly, ""} {
+		if _, err := protection(context.Background(), sess, apiAcct{}, "shop", map[string]string{"mode": mode}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := protection(context.Background(), sess, apiAcct{}, "shop", map[string]string{"probes": telemetry.ProbesBlock}); err == nil || strings.Contains(stored, `"block"`) {
+		t.Fatalf("block probes on after a rewrite: %v, stored %s", err, stored)
+	}
+}
+
+// A call that sets exceptions beside a switch makes more than one PUT:
+// what blocks less, the exceptions, then what blocks more. So after each, a
+// page that is excepted or let through both before and after the call still
+// is, and a call that fails part way leaves it so.
+func TestProtectionExceptionsOrder(t *testing.T) {
+	record, block := telemetry.ProtectRecordOnly, telemetry.ProbesBlock
+	var puts []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Write([]byte(`{}`))
+			return
+		}
+		var body struct {
+			Protection *struct{ Mode string }
+			Probes     *string `json:"protection_probes"`
+			Except     *string `json:"protection_probes_except"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		var sent []string
+		out := map[string]string{}
+		if body.Protection != nil {
+			sent = append(sent, "mode="+body.Protection.Mode)
+			out["protection_mode"] = body.Protection.Mode
+		}
+		if body.Probes != nil {
+			sent = append(sent, "probes="+*body.Probes)
+			out["protection_probes"] = *body.Probes
+		}
+		if body.Except != nil {
+			sent = append(sent, "except="+*body.Except)
+			out["protection_probes_except"] = *body.Except
+		}
+		puts = append(puts, strings.Join(sent, " "))
+		json.NewEncoder(w).Encode(out)
+	}))
+	t.Cleanup(ts.Close)
+	sess := &apiSession{c: newConsoleClient(ts.URL, "person-token"), console: ts.URL}
+	for _, c := range []struct {
+		change map[string]string
+		want   string
+	}{
+		{map[string]string{"except": "/a"}, "except=/a"},
+		{map[string]string{"probes": block, "except": "/a"}, "except=/a, probes=block"},
+		{map[string]string{"probes": "", "except": ""}, "probes=, except="},
+		{map[string]string{"mode": "", "except": "/a"}, "except=/a, mode="},
+		{map[string]string{"mode": record, "except": ""}, "mode=record, except="},
+		{map[string]string{"mode": record, "probes": block, "except": ""}, "mode=record, except=, probes=block"},
+		{map[string]string{"mode": "", "probes": "", "except": "/a"}, "probes=, except=/a, mode="},
+		{map[string]string{"mode": "", "probes": block, "except": "/a"}, "except=/a, mode= probes=block"},
+		{map[string]string{"mode": record, "probes": "", "except": ""}, "mode=record probes=, except="},
+		{map[string]string{"mode": "", "probes": block}, "mode= probes=block"},
+		{map[string]string{"mode": record, "probes": block}, "mode=record probes=block"},
+	} {
+		puts = nil
+		if _, err := protection(context.Background(), sess, apiAcct{}, "shop", c.change); err != nil || strings.Join(puts, ", ") != c.want {
+			t.Fatalf("%v: %v, sent %q, want %q", c.change, err, strings.Join(puts, ", "), c.want)
+		}
+	}
+}
+
+// When the second PUT fails, the error says which half is set.
+func TestProtectionExceptionsHalfSet(t *testing.T) {
+	n := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n++; n%2 == 0 {
+			w.WriteHeader(http.StatusBadGateway)
+			w.Write([]byte(`{"error":"could not write the setting"}`))
+			return
+		}
+		w.Write([]byte(`{"protection_mode":"record","protection_probes_except":"/blog"}`))
+	}))
+	t.Cleanup(ts.Close)
+	sess := &apiSession{c: newConsoleClient(ts.URL, "person-token"), console: ts.URL}
+	for want, change := range map[string]map[string]string{
+		"--record-only is set, but --except is not":  {"mode": telemetry.ProtectRecordOnly, "except": "/blog"},
+		"--except is set, but --block-probes is not": {"probes": telemetry.ProbesBlock, "except": "/blog"},
+	} {
+		n = 0
+		if _, err := protectionSet(context.Background(), sess, apiAcct{}, "shop", change, false); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%v: %v, want %q", change, err, want)
+		}
 	}
 }

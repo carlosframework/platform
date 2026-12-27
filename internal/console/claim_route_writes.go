@@ -32,8 +32,17 @@ func (s *Server) appMutation(ctx context.Context, acct *Account, app, action str
 // one app mutation. The account-wide default (telemetry.AccountKey) names no
 // app and stays a plain write.
 func (s *Server) updateAppTelemetry(ctx context.Context, acct *Account, app, action string, fn func(*telemetry.Settings)) error {
+	return s.updateAppTelemetryIf(ctx, acct, app, action, func(st *telemetry.Settings) error {
+		fn(st)
+		return nil
+	})
+}
+
+// updateAppTelemetryIf is updateAppTelemetry with telemetry.UpdateIf: an
+// error from fn writes nothing.
+func (s *Server) updateAppTelemetryIf(ctx context.Context, acct *Account, app, action string, fn func(*telemetry.Settings) error) error {
 	return s.appMutation(ctx, acct, app, action, func(ctx context.Context) error {
-		return telemetry.Update(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app), fn)
+		return telemetry.UpdateIf(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app), fn)
 	})
 }
 

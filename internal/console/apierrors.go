@@ -9,12 +9,14 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/apperr"
+	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/telemetry"
 )
 
@@ -158,15 +160,21 @@ func (s *Server) handleAPITelemetryGet(w http.ResponseWriter, r *http.Request) {
 // block-probes switch has a key of its own. An absent or empty protection
 // mode has always meant record only off, so a console from before that switch
 // would read a protection half naming only probes as a change to record only.
-// It refuses a body holding only this key, and changes nothing.
+// It refuses a body holding only this key, and changes nothing. The
+// exceptions to it have a key of their own for the same reason.
 type telemetryPutBody struct {
 	Errors     *telemetry.Errors    `json:"errors"`
 	Analytics  *telemetry.Analytics `json:"analytics"`
 	Protection *struct {
 		Mode string `json:"mode"`
 	} `json:"protection"`
-	ProtectionProbes *string `json:"protection_probes"`
+	ProtectionProbes       *string `json:"protection_probes"`
+	ProtectionProbesExcept *string `json:"protection_probes_except"`
 }
+
+// errProbeExceptionsLost refuses a probes change on an app whose exceptions
+// an older console dropped.
+var errProbeExceptionsLost = errors.New("console: the app's probe exceptions are missing")
 
 // handleAPITelemetryPut sets the app-level telemetry object: the errors log
 // level, the analytics keys, the protection switches, or any of them in one
@@ -185,7 +193,7 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	// Either half may be absent — a caller setting the log level must not
 	// have to restate the analytics keys, and vice versa — but a body that
 	// sets nothing is a mistake worth naming rather than a silent no-op.
-	if body.Errors == nil && body.Analytics == nil && body.Protection == nil && body.ProtectionProbes == nil {
+	if body.Errors == nil && body.Analytics == nil && body.Protection == nil && body.ProtectionProbes == nil && body.ProtectionProbesExcept == nil {
 		jsonError(w, http.StatusBadRequest, "nothing to set: want errors, analytics, protection or more than one")
 		return
 	}
@@ -196,6 +204,14 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	if body.ProtectionProbes != nil && !validProtectionProbes(*body.ProtectionProbes) {
 		jsonError(w, http.StatusBadRequest, "protection_probes: want block or empty")
 		return
+	}
+	if body.ProtectionProbesExcept != nil {
+		list, err := edgeguard.ParseExceptions(*body.ProtectionProbesExcept)
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, "protection_probes_except: "+err.Error())
+			return
+		}
+		body.ProtectionProbesExcept = &list
 	}
 	if body.Errors != nil && !telemetry.ValidLogLevel(body.Errors.LogLevel) {
 		jsonError(w, http.StatusBadRequest, "errors.log_level: want error or warn")
@@ -220,7 +236,11 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	if err := s.updateAppTelemetry(ctx, acct, app, "telemetry", func(st *telemetry.Settings) {
+	err := s.updateAppTelemetryIf(ctx, acct, app, "telemetry", func(st *telemetry.Settings) error {
+		// Decided on the object being replaced, so a retry decides again.
+		if body.ProtectionProbes != nil && body.ProtectionProbesExcept == nil && telemetry.ExceptionsLost(*st) {
+			return errProbeExceptionsLost
+		}
 		if body.Errors != nil {
 			st.Errors = &telemetry.Errors{LogLevel: body.Errors.LogLevel}
 		}
@@ -230,10 +250,19 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 		if body.Protection != nil {
 			setProtection(st, func(p *telemetry.Protection) { p.Mode = body.Protection.Mode })
 		}
-		if body.ProtectionProbes != nil {
-			setProtection(st, func(p *telemetry.Protection) { p.Probes = *body.ProtectionProbes })
+		if body.ProtectionProbesExcept != nil {
+			setProtection(st, func(p *telemetry.Protection) { p.SetProbesExcept(*body.ProtectionProbesExcept) })
 		}
-	}); err != nil {
+		if body.ProtectionProbes != nil {
+			setProtection(st, func(p *telemetry.Protection) { p.SetProbes(*body.ProtectionProbes == telemetry.ProbesBlock) })
+		}
+		return nil
+	})
+	if errors.Is(err, errProbeExceptionsLost) {
+		jsonError(w, http.StatusConflict, "protection_probes: the app's exceptions are missing, because an older console rewrote its settings; name them in protection_probes_except, or send it empty for none")
+		return
+	}
+	if err != nil {
 		log.Printf("console: api telemetry %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not write the setting")
 		return
@@ -258,7 +287,8 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 			changed = append(changed, "the analytics browser door to "+d)
 		}
 	}
-	if body.Protection != nil || body.ProtectionProbes != nil {
+	protection := body.Protection != nil || body.ProtectionProbes != nil || body.ProtectionProbesExcept != nil
+	if protection {
 		actions = append(actions, "protection-setting")
 	}
 	if body.Protection != nil {
@@ -277,12 +307,21 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 			changed = append(changed, "protection to let probes through")
 		}
 	}
+	if body.ProtectionProbesExcept != nil {
+		list := *body.ProtectionProbesExcept
+		resp["protection_probes_except"] = list
+		if list == "" {
+			changed = append(changed, "protection to make no exceptions for probes")
+		} else {
+			changed = append(changed, "protection to let probes through under "+strings.ReplaceAll(list, ",", ", "))
+		}
+	}
 	action := actions[0]
 	if len(actions) > 1 {
 		action = "telemetry" // more than one half in one call
 	}
 	s.audit(acct, app, principal, action, "set "+strings.Join(changed, " and "))
-	if body.Analytics != nil || body.Protection != nil || body.ProtectionProbes != nil {
+	if body.Analytics != nil || protection {
 		// The analytics and protection switches are BOX-consumed: the edge
 		// counts or does not, refuses or only records, so every box has to
 		// hear about the change rather than wait for the hourly floor. The

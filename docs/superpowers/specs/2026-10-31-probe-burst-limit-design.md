@@ -219,6 +219,39 @@ own reference code.
 - **Who, and how fast.** As §5a: the app's owners, on the same settings file
   and pass, within seconds. An unreadable file keeps the last known value.
 
+## 5c. Exceptions to block probes (discussion 2177, 2026-12-27)
+
+A list of addresses block probes (§5b) leaves alone, per app.
+
+- **Why.** An app can have a real page at an address a probe rule names. One
+  whose customers choose the first segment of the address has a live
+  `/wordpress`, which the switch would refuse.
+- **What it covers.** The address and everything under it, whole segments
+  only, read as the rules read a path. A path that leaves the address once
+  decoded or cleaned is not covered. An image resize goes by its source.
+- **What it doesn't.** Only what the switch itself would refuse. Hard rules,
+  the burst limit's cool-down and a box set to `block` are as before. An
+  excepted match is still recorded, as `watch`.
+- **Stored** as `protection.probes_except`, comma separated, and kept while
+  the switch is off. At most 20, of 100 bytes each; `/` is refused.
+- **A box or console from v0.73.0** knows block probes and not exceptions.
+  With exceptions, `protection.probes` is `block-except`, a value that box
+  doesn't know, so it lets every probe through until it is updated. With the
+  switch off it is `off-except`.
+- **If the list is lost.** That console drops the list when it rewrites the
+  file and keeps the value, so `-except` with no list means the exceptions
+  are missing. It blocks nothing, and the console and the CLI refuse to turn
+  the switch on or off until somebody names them again or says there are
+  none.
+- **The order of a change.** That console refuses the new key,
+  `protection_probes_except`, when sent alone, so the CLI sends the exceptions
+  in a PUT of their own: after whatever blocks less, before whatever blocks
+  more.
+- **What is left.** On a platform rolled back to v0.73.0, a v0.73.0 CLI can
+  still turn the switch on, and that console writes a plain `block`. Both are
+  the older version doing what it does, and no value stored for it could stop
+  a v0.73.0 box from acting on it.
+
 ## 6. Rollout
 
 1. **Watch.** Ship with the limit counting, tripping, sharing and recording

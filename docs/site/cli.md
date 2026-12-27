@@ -2423,7 +2423,7 @@ Logs and errors are kept for 7 days, up to 50 MiB per app on each server, whiche
 ### carlos protection
 
 ```sh
-carlos protection [--account a] [--app x] [--record-only on|off] [--block-probes on|off]
+carlos protection [--account a] [--app x] [--record-only on|off] [--block-probes on|off] [--except /path,/path|none]
 ```
 
 With no switch, it shows what protection does on this app. With
@@ -2439,10 +2439,17 @@ a 404 from the edge and never reach your app, on your own servers too.
 
 Before you turn it on, see what it would block:
 `carlos logs --app <a> --stream edge --grep 'watch probe'`. If any of those
-are real pages of yours, or your app serves files ending in `.php`, `.sql`,
-`.db` or `.bak`, leave it off. It doesn't block admin pages such as `/admin`
-and `/admin/login`, unless they end in `.php`. While record only is on,
-nothing is blocked.
+are real pages of yours, make an exception for them first. If your app
+serves files ending in `.php`, `.sql`, `.db` or `.bak` in many places, leave
+it off. It doesn't block admin pages such as `/admin` and `/admin/login`,
+unless they end in `.php`. While record only is on, nothing is blocked.
+
+To make an exception, name the address:
+`carlos protection --app <a> --except /wordpress`. Everything under
+`/wordpress` then reaches your app, scanners included. Separate several with
+commas. Each time you use `--except` it replaces the whole list, and
+`--except none` clears it. Requests for secrets, such as `/.env`, are still
+blocked everywhere.
 
 ### carlos errors
 

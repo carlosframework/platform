@@ -29,6 +29,15 @@ const (
 	// ProbesBlock is the probes setting in which the edge refuses requests
 	// that match a watching probe rule.
 	ProbesBlock = "block"
+	// ProbesBlockExcept is ProbesBlock with exceptions (ProbesExcept). It is a
+	// value of its own so that a box from before exceptions, which would
+	// refuse the pages they name, doesn't know it and refuses no probe at all.
+	ProbesBlockExcept = "block-except"
+	// ProbesOffExcept is off with exceptions kept. It does nothing, and is
+	// there so that a console from before exceptions, which drops the list
+	// when it rewrites the file, leaves word that there was one
+	// (ExceptionsLost).
+	ProbesOffExcept = "off-except"
 )
 
 // Analytics is the analytics half. Empty strings mean "not set here".
@@ -50,9 +59,51 @@ type Errors struct {
 // default, recorded and let through. They are stored apart so that record
 // only, turned on and off again while something is fixed, leaves Probes as
 // it was. Mode wins while it is on.
+//
+// ProbesExcept lists the addresses Probes leaves alone, comma separated, as
+// edgeguard.ParseExceptions writes them. It is kept while Probes is off, so
+// that turning Probes off and on again doesn't block a real page. SetProbes
+// and SetProbesExcept keep the two in step.
 type Protection struct {
-	Mode   string `json:"mode,omitempty"`
-	Probes string `json:"probes,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	Probes       string `json:"probes,omitempty"`
+	ProbesExcept string `json:"probes_except,omitempty"`
+}
+
+// blocksProbes reports whether p refuses probes. With exceptions promised but
+// none listed (a console from before them rewrote the file and dropped the
+// list) it does not: the pages the owner excepted are no longer known.
+func (p Protection) blocksProbes() bool {
+	return p.Probes == ProbesBlock || p.Probes == ProbesBlockExcept && p.ProbesExcept != ""
+}
+
+// exceptionsLost reports whether p had exceptions that are no longer listed.
+func (p Protection) exceptionsLost() bool {
+	return p.ProbesExcept == "" && (p.Probes == ProbesBlockExcept || p.Probes == ProbesOffExcept)
+}
+
+// SetProbes turns refusing probes on or off and keeps the exceptions, and the
+// word that there were some if they were lost.
+func (p *Protection) SetProbes(on bool) {
+	except := p.ProbesExcept != "" || p.exceptionsLost()
+	switch {
+	case on && except:
+		p.Probes = ProbesBlockExcept
+	case on:
+		p.Probes = ProbesBlock
+	case except:
+		p.Probes = ProbesOffExcept
+	default:
+		p.Probes = ""
+	}
+}
+
+// SetProbesExcept replaces the exceptions and leaves probes refused or not,
+// as they were.
+func (p *Protection) SetProbesExcept(list string) {
+	on := p.blocksProbes()
+	p.Probes, p.ProbesExcept = "", list
+	p.SetProbes(on)
 }
 
 // Settings is the wire shape at either level. Additive: unknown keys are
@@ -93,13 +144,24 @@ func Read(ctx context.Context, s release.Store, key string) (Settings, string, e
 // Update applies fn to the object at key under compare-and-swap, three
 // attempts, so two owners editing different halves at once both land.
 func Update(ctx context.Context, s release.Store, key string, fn func(*Settings)) error {
+	return UpdateIf(ctx, s, key, func(st *Settings) error {
+		fn(st)
+		return nil
+	})
+}
+
+// UpdateIf is Update for a caller that may refuse what it finds: an error
+// from fn is returned as it is, and nothing is written.
+func UpdateIf(ctx context.Context, s release.Store, key string, fn func(*Settings) error) error {
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
 		st, etag, err := Read(ctx, s, key)
 		if err != nil {
 			return err
 		}
-		fn(&st)
+		if err := fn(&st); err != nil {
+			return err
+		}
 		body, err := json.Marshal(st)
 		if err != nil {
 			return err
@@ -188,8 +250,25 @@ func RecordOnly(st Settings) bool {
 }
 
 // BlockProbes reports whether the app-level settings st have the edge refuse
-// the app's probes. Any value other than ProbesBlock does not: a value no box
+// the app's probes, but for its exceptions (ProbesExcept). A value no box
 // knows never refuses anybody.
 func BlockProbes(st Settings) bool {
-	return st.Protection != nil && st.Protection.Probes == ProbesBlock
+	return st.Protection != nil && st.Protection.blocksProbes()
+}
+
+// ExceptionsLost reports whether the app had exceptions that a console from
+// before them has since dropped. Turning block probes on would refuse the
+// pages they named, so it waits for somebody to name them again or say there
+// are none.
+func ExceptionsLost(st Settings) bool {
+	return st.Protection != nil && st.Protection.exceptionsLost()
+}
+
+// ProbesExcept is the addresses the app-level settings st except from
+// BlockProbes, on or off, comma separated.
+func ProbesExcept(st Settings) string {
+	if st.Protection == nil {
+		return ""
+	}
+	return st.Protection.ProbesExcept
 }

@@ -239,7 +239,11 @@ func (set *telemetrySwitchSet) noteProtection(key string, app telemetry.Settings
 		set.unread = append(set.unread, key)
 		return
 	}
-	set.protection[key] = edge.ProtectionSwitches{RecordOnly: telemetry.RecordOnly(app), BlockProbes: telemetry.BlockProbes(app)}
+	sw := edge.ProtectionSwitches{RecordOnly: telemetry.RecordOnly(app), BlockProbes: telemetry.BlockProbes(app)}
+	if sw.BlockProbes {
+		sw.ProbesExcept = telemetry.ProbesExcept(app)
+	}
+	set.protection[key] = sw
 }
 
 // telemetrySettleResolve is the pass with no change index armed, as before

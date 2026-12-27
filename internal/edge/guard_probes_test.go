@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/imageurl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/reqrec"
 )
@@ -161,5 +162,58 @@ func TestProtectionSwitchesChangeTogether(t *testing.T) {
 	}
 	if got := g.e.newGuardState(rt).switches; got != (ProtectionSwitches{}) {
 		t.Fatalf("the next request saw %+v", got)
+	}
+}
+
+func exceptFor(list string, keys ...string) map[string]ProtectionSwitches {
+	return switchesFor(ProtectionSwitches{BlockProbes: true, ProbesExcept: list}, keys)
+}
+
+// An address the owner excepted reaches the app, and is still recorded as a
+// probe that was let through. Everything else on the app is blocked as
+// before, a hard rule under the exception included.
+func TestBlockProbesExceptions(t *testing.T) {
+	g := guardEdge(t, false, false, http.StatusOK, "app")
+	g.e.SetProtectionSwitches(exceptFor("/wordpress", "bab/shop"))
+	for _, path := range []string{"/wordpress", "/wordpress/2026", "/wordpress/index.php", "/WordPress/"} {
+		n, records := g.upstream.Load(), len(g.rec.match)
+		if w := g.get(path); w.Code != 200 || g.upstream.Load() != n+1 {
+			t.Fatalf("%s: %d, want the app's answer", path, w.Code)
+		}
+		if len(g.rec.match) != records+1 || g.rec.match[records].Kind != reqrec.KindWatch {
+			t.Fatalf("%s: records %+v, want one watch", path, g.rec.match[records:])
+		}
+	}
+	for _, path := range []string{"/wp-login.php", "/wordpressx/a.php", "/wordpress/.env", "/wordpress/../wp-login.php"} {
+		n := g.upstream.Load()
+		if w := g.get(path); w.Code != 404 || g.upstream.Load() != n {
+			t.Fatalf("%s: %d, want the edge's 404", path, w.Code)
+		}
+	}
+	// An image resize is judged by its source, so it is excepted by it too.
+	for source, kind := range map[string]reqrec.Kind{"/wordpress/a.php": reqrec.KindWatch, "/a.php": reqrec.KindBlock} {
+		records := len(g.rec.match)
+		g.get(imageurl.Prefix + "w=100" + source)
+		if len(g.rec.match) != records+1 || g.rec.match[records].Kind != kind {
+			t.Fatalf("a resize of %s: records %+v, want one %s", source, g.rec.match[records:], kind)
+		}
+	}
+	// Another app's exceptions are its own.
+	g.e.SetProtectionSwitches(map[string]ProtectionSwitches{
+		"bab/shop": {BlockProbes: true}, "bab/other": {BlockProbes: true, ProbesExcept: "/wordpress"},
+	})
+	if w := g.get("/wordpress"); w.Code != 404 {
+		t.Fatalf("another app's exception let a probe through: %d", w.Code)
+	}
+}
+
+// An exception only takes back what block probes added. A box set to block
+// refuses probes by its own mode, whatever an app's owner excepts.
+func TestBlockProbesExceptionsYieldToTheBox(t *testing.T) {
+	g := guardEdge(t, false, false, http.StatusOK, "app")
+	g.e.guard = guardBlock
+	g.e.SetProtectionSwitches(exceptFor("/wordpress", "bab/shop"))
+	if w := g.get("/wordpress"); w.Code != 404 {
+		t.Fatalf("a box set to block let it through: %d", w.Code)
 	}
 }

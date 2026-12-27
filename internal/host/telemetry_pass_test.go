@@ -533,4 +533,16 @@ func TestTelemetryPassProtectionSwitches(t *testing.T) {
 		"bab/shop": {BlockProbes: true},
 		"bab/blog": {RecordOnly: true},
 	})
+
+	// The owner's exceptions go with the switch, and only while it is on.
+	excepted := &telemetry.Protection{}
+	excepted.SetProbesExcept("/wordpress")
+	set("bab", "blog", excepted)
+	set("bab", "shop", nil)
+	want("exceptions, not blocking", map[string]edge.ProtectionSwitches{})
+	excepted.SetProbes(true)
+	set("bab", "blog", excepted)
+	want("exceptions, blocking", map[string]edge.ProtectionSwitches{
+		"bab/blog": {BlockProbes: true, ProbesExcept: "/wordpress"},
+	})
 }

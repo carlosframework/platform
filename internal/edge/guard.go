@@ -122,8 +122,12 @@ func (e *Edge) newGuardState(rt registry.Route) *guardState {
 // ProtectionSwitches is one app's two protection switches. RecordOnly records
 // what protection would have refused and refuses nothing (probe-burst spec
 // §5a). BlockProbes refuses a match on a watching probe rule, on the owner's
-// word that the app has no such page (§5b).
-type ProtectionSwitches struct{ RecordOnly, BlockProbes bool }
+// word that the app has no such page (§5b), but for the addresses in
+// ProbesExcept, a list as edgeguard.ParseExceptions writes it (§5c).
+type ProtectionSwitches struct {
+	RecordOnly, BlockProbes bool
+	ProbesExcept            string
+}
 
 // SetProtectionSwitches replaces every app's switches, keyed sqid+"/"+app. The
 // host's telemetry pass pushes them with the analytics switches. Both of an
@@ -161,6 +165,21 @@ func (st *guardState) blocks(rule *edgeguard.Rule) bool {
 	}
 	return st.mode.blocks(rule) ||
 		st.switches.BlockProbes && st.mode == guardCatalogue && rule.Tier == reqrec.TierProbe && rule.Mode == edgeguard.ModeWatch
+}
+
+// excepted reports whether r is at an address the app's owner excepted from
+// block probes, when that switch is the only thing that would refuse it on
+// rule. An image resize is at its source's address, which is what the rules
+// matched. The list is read only here, once a rule has matched.
+func (st *guardState) excepted(r *http.Request, rule *edgeguard.Rule) bool {
+	if st.switches.ProbesExcept == "" || st.mode.blocks(rule) {
+		return false
+	}
+	path := r.URL.Path
+	if source, ok := imageSourcePath(path); ok {
+		path = source
+	}
+	return edgeguard.Excepted(path, st.switches.ProbesExcept)
 }
 
 // cooling reports whether r's client is in a probe-burst cool-down, when it
@@ -237,7 +256,7 @@ func guardDecide(w http.ResponseWriter, r *http.Request, hit edgeguard.Hit) (ser
 		return false
 	}
 	st := out.guard
-	block := st.blocks(hit.Rule)
+	block := st.blocks(hit.Rule) && !st.excepted(r, hit.Rule)
 	if !verdictWouldStand(st, block) {
 		return false
 	}

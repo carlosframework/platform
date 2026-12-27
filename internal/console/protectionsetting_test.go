@@ -8,8 +8,10 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -274,6 +276,9 @@ func TestAPITelemetryBlockProbesAuditLine(t *testing.T) {
 		{`{"protection_probes":"block"}`, "set protection to block probes"},
 		{`{"protection_probes":""}`, "set protection to let probes through"},
 		{`{"protection":{"mode":"record"},"protection_probes":"block"}`, "set protection to record only and protection to block probes"},
+		{`{"protection_probes_except":"/wordpress"}`, "set protection to let probes through under /wordpress"},
+		{`{"protection_probes_except":"/wordpress,/blog"}`, "set protection to let probes through under /wordpress, /blog"},
+		{`{"protection_probes_except":""}`, "set protection to make no exceptions for probes"},
 	} {
 		if status, _, resp := rawReq(t, http.MethodPut, putURL, owner, c.body); status != http.StatusOK {
 			t.Fatalf("%s = %d %s", c.body, status, resp)
@@ -410,5 +415,105 @@ func TestAPITelemetryProtectionSwitchesAreSeparate(t *testing.T) {
 	}
 	if st := psStored(t, fx); st.Protection != nil || psSerial(t, fx) != serial {
 		t.Fatalf("a refused PUT wrote %+v", st.Protection)
+	}
+}
+
+// The exceptions have a key of their own, a comma-separated list that each
+// PUT replaces. They outlive the switch being turned off and on, are stored
+// as the edge compares them, and a bad list changes nothing.
+func TestAPITelemetryProbesExceptions(t *testing.T) {
+	fx, _ := ptFixture(t)
+	putURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-ps-except")
+	for _, c := range []struct {
+		body   string
+		echo   string
+		stored *telemetry.Protection
+	}{
+		{`{"protection_probes_except":"/WordPress/, /blog/old"}`, "/wordpress,/blog/old", &telemetry.Protection{Probes: telemetry.ProbesOffExcept, ProbesExcept: "/wordpress,/blog/old"}},
+		{`{"protection_probes":"block"}`, "", &telemetry.Protection{Probes: telemetry.ProbesBlockExcept, ProbesExcept: "/wordpress,/blog/old"}},
+		{`{"protection":{"mode":"record"}}`, "", &telemetry.Protection{Mode: "record", Probes: telemetry.ProbesBlockExcept, ProbesExcept: "/wordpress,/blog/old"}},
+		{`{"protection":{"mode":""},"protection_probes_except":"/blog"}`, "/blog", &telemetry.Protection{Probes: telemetry.ProbesBlockExcept, ProbesExcept: "/blog"}},
+		{`{"protection_probes":""}`, "", &telemetry.Protection{Probes: telemetry.ProbesOffExcept, ProbesExcept: "/blog"}},
+		{`{"protection_probes":"block","protection_probes_except":""}`, "", &telemetry.Protection{Probes: telemetry.ProbesBlock}},
+		{`{"protection_probes":""}`, "", nil},
+	} {
+		serial := psSerial(t, fx)
+		status, _, resp := rawReq(t, http.MethodPut, putURL, owner, c.body)
+		var out map[string]string
+		if status != http.StatusOK || json.Unmarshal([]byte(resp), &out) != nil {
+			t.Fatalf("%s = %d %s", c.body, status, resp)
+		}
+		if echo, named := out["protection_probes_except"]; echo != c.echo || named != strings.Contains(c.body, "except") {
+			t.Fatalf("%s answered %v", c.body, out)
+		}
+		if got := psStored(t, fx).Protection; (got == nil) != (c.stored == nil) || got != nil && *got != *c.stored {
+			t.Fatalf("%s stored %+v, want %+v", c.body, got, c.stored)
+		}
+		if psSerial(t, fx) <= serial {
+			t.Fatalf("%s did not move the serial", c.body)
+		}
+	}
+	for _, bad := range []string{`"/"`, `"wordpress"`, `"/a/../b"`, `["/wordpress"]`} {
+		body := `{"protection_probes":"block","protection_probes_except":` + bad + `}`
+		if status, _, resp := rawReq(t, http.MethodPut, putURL, owner, body); status != http.StatusBadRequest {
+			t.Fatalf("%s = %d %s, want 400", body, status, resp)
+		}
+		if st := psStored(t, fx); st.Protection != nil {
+			t.Fatalf("a refused PUT wrote %+v", st.Protection)
+		}
+	}
+}
+
+// v0.73.0 drops the exceptions when it rewrites the file, but keeps the value
+// that says there were some. Until somebody names them again, or says there
+// are none, turning block probes on or off is refused and changes nothing,
+// whatever else the PUT holds. Record only still works.
+func TestAPITelemetryProbesExceptionsLost(t *testing.T) {
+	fx, _ := ptFixture(t)
+	putURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-ps-lost")
+	// The stored bytes hold a field this version does not know, so any
+	// rewrite at all, even of the same settings, would change them.
+	key := telemetry.AppKey(fx.sqid, "shop")
+	stored := func() (string, string) {
+		t.Helper()
+		b, etag, err := fx.rel.Get(context.Background(), key)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return string(b), etag
+	}
+	lose := func(probes string) string {
+		t.Helper()
+		_, etag := stored()
+		raw := `{"later": 1, "protection": {"probes": "` + probes + `"}}`
+		if _, err := fx.rel.Put(context.Background(), key, []byte(raw), etag); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for _, marker := range []string{telemetry.ProbesBlockExcept, telemetry.ProbesOffExcept} {
+		for _, body := range []string{`{"protection_probes":"block"}`, `{"protection_probes":""}`, `{"protection":{"mode":"record"},"protection_probes":"block"}`} {
+			raw := lose(marker)
+			audits, serial := len(psAudits(t, fx)), psSerial(t, fx)
+			status, _, resp := rawReq(t, http.MethodPut, putURL, owner, body)
+			if status != http.StatusConflict || !strings.Contains(resp, "exceptions") {
+				t.Fatalf("%s over %s = %d %s, want 409", body, marker, status, resp)
+			}
+			if got, _ := stored(); got != raw || len(psAudits(t, fx)) != audits || psSerial(t, fx) != serial {
+				t.Fatalf("%s over %s wrote something: %s", body, marker, got)
+			}
+		}
+		for body, want := range map[string]*telemetry.Protection{
+			`{"protection":{"mode":"record"}}`:                                 {Mode: "record", Probes: marker},
+			`{"protection_probes":"block","protection_probes_except":"/blog"}`: {Probes: telemetry.ProbesBlockExcept, ProbesExcept: "/blog"},
+			`{"protection_probes":"block","protection_probes_except":""}`:      {Probes: telemetry.ProbesBlock},
+		} {
+			lose(marker)
+			if status, _, resp := rawReq(t, http.MethodPut, putURL, owner, body); status != http.StatusOK || *psStored(t, fx).Protection != *want {
+				t.Fatalf("%s over %s = %d %s, stored %+v", body, marker, status, resp, psStored(t, fx).Protection)
+			}
+		}
 	}
 }
