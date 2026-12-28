@@ -36,9 +36,10 @@ const haGenUsage = `usage: carlos ops ha-generations list <host>
        carlos ops ha-generations point <host> --gen <g-N> --accept-loss-after <txid> [--yes]
 
 For a region HA host whose wake was refused (ha_generation_refused): list
-and verify only read data. point is a dry run unless --yes: it points the
-host at a complete generation and permanently gives up every transaction
-after <txid>, which must be that generation's newest L0 transaction.
+and verify only read data. point is a dry run unless --yes: it copies a
+complete generation into a new one, points the host at the copy and
+permanently gives up every transaction after <txid>, which must be the
+newest L0 transaction of the generation it copies.
 `
 
 // haGenRun is one run of the verb with what it reads from the box named,
@@ -354,10 +355,18 @@ func (r haGenRun) point(ctx context.Context, a haGenArgs, loc string) int {
 	fmt.Fprintln(w, lossSentence(a.host, res))
 	switch {
 	case !a.yes:
-		fmt.Fprintln(w, "Dry run: nothing written. Run it again with --yes to write these two documents.")
-		fmt.Fprintf(w, "head.json, If-Match %s:\n%s\n", res.HeadETag, res.HeadBody)
-		fmt.Fprintf(w, "lock.json, If-Match %s:\n%s\n", res.LockETag, res.LockBody)
+		fmt.Fprintln(w, "Dry run: nothing written. Run it again with --yes to do this, in this order.")
+		fmt.Fprintf(w, "1. Write lock.json, to reserve %s, If-Match %s:\n%s\n", res.NewGeneration, res.LockETag, res.FenceBody)
+		fmt.Fprintf(w, "2. Copy %s from %s to %s.\n", copySize(res), res.Generation, res.NewGeneration)
+		fmt.Fprintf(w, "3. Write head.json, with the time the copy is done, If-Match %s:\n%s\n", res.HeadETag, res.HeadBody)
+		fmt.Fprintf(w, "4. Write lock.json, If-Match the lock.json from step 1:\n%s\n", res.LockBody)
 	default:
+		if res.FenceWritten {
+			fmt.Fprintf(w, "Wrote lock.json, to reserve %s:\n%s\n", res.NewGeneration, res.FenceBody)
+		}
+		if res.Copied {
+			fmt.Fprintf(w, "Copied %s from %s to %s.\n", copySize(res), res.Generation, res.NewGeneration)
+		}
 		if res.HeadWritten {
 			fmt.Fprintf(w, "Wrote head.json:\n%s\n", res.HeadBody)
 		}
@@ -366,10 +375,19 @@ func (r haGenRun) point(ctx context.Context, a haGenArgs, loc string) int {
 		}
 	}
 	if we != nil {
-		fmt.Fprintf(r.Err, "ha-generations point: %s\n", writeFailure(we, a))
+		fmt.Fprintf(r.Err, "ha-generations point: %s\n", writeFailure(we, a, res))
 		return 1
 	}
 	return 0
+}
+
+// copySize is what a point copies.
+func copySize(res lease.PointResult) string {
+	files := "files"
+	if res.CopyFiles == 1 {
+		files = "file"
+	}
+	return fmt.Sprintf("%d %s (%d bytes)", res.CopyFiles, files, res.CopyBytes)
 }
 
 // lossSentence names what a point keeps and what it gives up. A point at
@@ -399,25 +417,36 @@ func lossSentence(host string, res lease.PointResult) string {
 		host, res.Generation, res.NewestL0, res.Generation, stamp(ended), old.Generation, old.StartTXID, res.OldReached, recorded, res.OldBound)
 }
 
-// rerun is the recovery every lost write names.
+// rerun is the recovery when nothing was written.
 func rerun(host string) string {
 	return fmt.Sprintf("Run \"carlos ops ha-generations list %s\", then point again.", host)
 }
 
-func writeFailure(we *lease.PointWriteError, a haGenArgs) string {
+// resume is the recovery once a point has written something or may have, or
+// the lock moved under it: a box may have started the host since, and a
+// second point would give up what it wrote.
+func resume(host, gen string) string {
+	return fmt.Sprintf("Run \"carlos ops ha-generations list %s\". If a box has started the host since, do not point again: that would give up its new writes. Otherwise point at %s.", host, gen)
+}
+
+func writeFailure(we *lease.PointWriteError, a haGenArgs, res lease.PointResult) string {
 	switch {
+	case we.Doc == lease.PointCopy:
+		return fmt.Sprintf("copying %s to %s failed: %v. head.json was not written, so what the host starts from has not changed. %s", a.gen, res.NewGeneration, we.Err, resume(a.host, a.gen))
 	case we.Doc == "head.json" && we.Conflict:
-		return "head.json changed after it was read, so nothing was written. " + rerun(a.host)
+		return "head.json changed after it was read, so it was not written. " + resume(a.host, a.gen)
 	case we.Doc == "head.json":
-		return fmt.Sprintf("writing head.json failed, and whether it landed is unknown: %v. lock.json was not written. %s", we.Err, rerun(a.host))
+		return fmt.Sprintf("writing head.json failed, and whether it landed is unknown: %v. The last write to lock.json was not made. %s", we.Err, resume(a.host, "the generation head.json names if it is "+res.NewGeneration+", or at "+a.gen+" if it is not"))
 	case we.HeadWritten && we.Conflict:
-		return fmt.Sprintf("head.json now names %s, but lock.json changed after it was read, so it was not written; a box may have taken the lock. %s", a.gen, rerun(a.host))
+		return fmt.Sprintf("head.json now names %s, the copy of %s, but lock.json changed after the first write, so the last one was not made; a box may have taken the lock. %s", res.NewGeneration, a.gen, resume(a.host, res.NewGeneration))
 	case we.HeadWritten:
-		return fmt.Sprintf("head.json now names %s, but writing lock.json failed, and whether it landed is unknown: %v. %s", a.gen, we.Err, rerun(a.host))
+		return fmt.Sprintf("head.json now names %s, the copy of %s, but the last write to lock.json failed, and whether it landed is unknown: %v. %s", res.NewGeneration, a.gen, we.Err, resume(a.host, res.NewGeneration))
+	case res.FenceWritten:
+		return "lock.json changed during the copy, so head.json was not written; a box may have taken the lock. " + resume(a.host, a.gen)
 	case we.Conflict:
-		return "lock.json changed after it was read, so nothing was written. " + rerun(a.host)
+		return "lock.json changed after it was read, so nothing was written; a box may have taken the lock. " + resume(a.host, a.gen)
 	default:
-		return fmt.Sprintf("writing lock.json failed, and whether it landed is unknown: %v. %s", we.Err, rerun(a.host))
+		return fmt.Sprintf("writing lock.json failed, and whether it landed is unknown: %v. head.json was not written. %s", we.Err, resume(a.host, a.gen))
 	}
 }
 
@@ -425,6 +454,8 @@ func (r haGenRun) refusal(pr *lease.PointRefusal, a haGenArgs, loc string) strin
 	switch pr.Reason {
 	case lease.PointLockHeld:
 		return fmt.Sprintf("the lock is held by %s until %s. Point only a host no box holds.", pr.Owner, stamp(pr.Until))
+	case lease.PointNotReleased:
+		return fmt.Sprintf("the lock expired at %s, but %s has not released it. Send the host a request, then run \"carlos ops ha-generations list %s\". If the host started, do not point it. If the lock now shows a release, point again. If the lock has not changed, the wake was refused before it took the lock: the box's journal says why, and that has to be fixed first.", stamp(pr.Until), pr.Owner, a.host)
 	case lease.PointLockAbsent:
 		return fmt.Sprintf("%s has no lock.json, so there is no lease for a take to start from.", a.host)
 	case lease.PointLockUnknown:
@@ -442,9 +473,11 @@ func (r haGenRun) refusal(pr *lease.PointRefusal, a haGenArgs, loc string) strin
 	case lease.PointVerifyFailed:
 		return fmt.Sprintf("%s failed verify: %v", a.gen, pr.Err)
 	case lease.PointLockChanged:
-		return "lock.json changed while the point was verifying. Nothing was written; run it again."
+		return "lock.json changed while the point was verifying, so nothing was written; a box may have taken the lock. " + resume(a.host, a.gen)
 	case lease.PointHeadChanged:
 		return "head.json changed while the point was verifying. Nothing was written; run point again."
+	case lease.PointGenChanged:
+		return fmt.Sprintf("the files in %s changed while the point was verifying. Nothing was written. %s", a.gen, rerun(a.host))
 	case lease.PointNoHead:
 		return fmt.Sprintf("%s has no head.json, so there is no generation a point can return it to.", a.host)
 	case lease.PointNotRetained:

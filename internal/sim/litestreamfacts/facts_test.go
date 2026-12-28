@@ -488,11 +488,14 @@ func TestFact_R5_1_L0ExpiryAndAFreshBox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// TXID-based retention at the snapshot level
-	if err := db.EnforceRetentionByTXID(context.Background(), 0, snap.MaxTXID+1); err != nil {
+	// A snapshot is followed by a row of litestream's own, which starts the WAL
+	// again. It is uploaded here, and not at some time of the replica's own.
+	sync(t, db)
+	n := snap.MaxTXID + 1 // the newest level-0 file's TXID, the position
+	// TXID-based retention at the position
+	if err := db.EnforceRetentionByTXID(context.Background(), 0, n+1); err != nil {
 		t.Fatal(err)
 	}
-	n := snap.MaxTXID // the newest level-0 file's TXID, the position
 	newest := fmt.Sprintf("[%d,%d]", n, n)
 	byTXID := ranges(files(t, client, 0))
 	if byTXID != newest {
@@ -506,11 +509,7 @@ func TestFact_R5_1_L0ExpiryAndAFreshBox(t *testing.T) {
 	}
 	closeDB(t, db)
 	t.Logf("FACT R5-1f: after TXID-based level-0 retention at %d the level-0 listing is %s; after time-based L0 expiry it is %s (L9 %s; L1 %s)", n+1, byTXID, ranges(files(t, client, 0)), ranges(files(t, client, 9)), ranges(files(t, client, 1)))
-	// The newest level-0 file survives time-based expiry too, by identity. The
-	// close then uploaded one more: a snapshot is followed by a row of
-	// litestream's own, which starts the WAL again.
-	n++
-	newest = fmt.Sprintf("%s [%d,%d]", newest, n, n)
+	// The newest level-0 file survives time-based expiry too, by identity.
 	mustRanges(t, client, 0, newest)
 	out := filepath.Join(dir, "out.db")
 	if err := restore(t, client, out); err != nil {

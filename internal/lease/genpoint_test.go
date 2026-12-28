@@ -116,11 +116,12 @@ func refusedHost(t *testing.T, fx *genFixture) (g1 string, t1 uint64, g2 string,
 }
 
 // The end-to-end witness: a refused host, pointed at its earlier
-// generation with --yes, takes again from that generation. head.json names
-// g-1 with g-2 now in its history, the marker's bound is lowered to g-1's
-// newest L0 and nothing else in it changed, and the next take (through
-// StartGeneration) copies g-1 at exactly that TXID and restores g-1's rows,
-// none of g-2's.
+// generation with --yes, takes again from a copy of it. head.json names the
+// copy, in the generation after the lock's, with g-2 now in its history; the
+// lock is one generation on, its bound lowered to g-1's newest L0 and
+// nothing else in it changed; and the next take (through StartGeneration)
+// starts from the copy at exactly that TXID and restores g-1's rows, none of
+// g-2's.
 func TestPointThenTakeSucceedsFromThePointedGeneration(t *testing.T) {
 	haBox(t)
 	fx := newGenFixture(t)
@@ -140,12 +141,14 @@ func TestPointThenTakeSucceedsFromThePointedGeneration(t *testing.T) {
 	for _, k := range fx.keys("point", false) {
 		puts = append(puts, strings.TrimPrefix(k, fx.loc+"/"))
 	}
-	if !slices.Equal(puts, []string{"head.json", "lock.json"}) {
-		t.Fatalf("point wrote %v, want head.json then lock.json", puts)
+	next := replicagen.Name(before.Lock.Generation + 1)
+	if n := len(puts); n < 3 || puts[0] != "lock.json" || puts[n-1] != "head.json" ||
+		slices.ContainsFunc(puts[1:n-1], func(k string) bool { return !strings.HasPrefix(k, next+"/") }) {
+		t.Fatalf("point wrote %v, want lock.json, files of %s, then head.json (and lock.json again)", puts, next)
 	}
 	head, _, _ := fx.head(t)
-	if head.Generation != g1 || head.Predecessor != g2 || head.CreatedBy.Box != lease.PointCreator ||
-		head.CreatedBy.LockGeneration != before.Lock.Generation || head.CreatedBy.At.IsZero() {
+	if head.Generation != next || head.Predecessor != g1 || head.StartTXID != t1 || head.CreatedBy.Box != lease.PointCreator ||
+		head.CreatedBy.LockGeneration != before.Lock.Generation+1 || head.CreatedBy.At.IsZero() {
 		t.Fatalf("head after the point: %+v", head)
 	}
 	if len(head.History) == 0 || head.History[0].Generation != g2 || !head.History[0].CreatedAt.Equal(oldHead.CreatedBy.At) ||
@@ -165,7 +168,7 @@ func TestPointThenTakeSucceedsFromThePointedGeneration(t *testing.T) {
 	want := *before.Lock.Release
 	want.MinTXID = t1
 	if after.Lock.Release == nil || *after.Lock.Release != want || after.Lock.Owner != before.Lock.Owner ||
-		after.Lock.Generation != before.Lock.Generation || !after.Lock.ExpiresAt.Equal(before.Lock.ExpiresAt) || !after.Generations() {
+		after.Lock.Generation != before.Lock.Generation+1 || !after.Lock.ExpiresAt.Equal(before.Lock.ExpiresAt) || !after.Generations() {
 		t.Fatalf("lock after the point: %+v, want %+v with TXID %d", after.Lock, before.Lock, t1)
 	}
 	if string(res.LockBody) != string(mustCurrent(t, fx, "lock.json")) || string(res.HeadBody) != string(mustCurrent(t, fx, "head.json")) {
@@ -178,8 +181,8 @@ func TestPointThenTakeSucceedsFromThePointedGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the take after the point: %v", err)
 	}
-	if tk.Predecessor != g1 || tk.StartTXID != t1 {
-		t.Fatalf("take %+v, want from %s at %d", tk, g1, t1)
+	if tk.Predecessor != next || tk.StartTXID != t1 {
+		t.Fatalf("take %+v, want from %s at %d", tk, next, t1)
 	}
 	path := filepath.Join(t.TempDir(), "after.db")
 	if ok, err := lease.RestoreTake(ctx, path, tk); err != nil || !ok {
@@ -202,8 +205,8 @@ func mustCurrent(t *testing.T, fx *genFixture, name string) []byte {
 	return b
 }
 
-// A point without Write reads, checks and verifies, returns the two
-// documents a write would put, and sends no write at all.
+// A point without Write reads, checks and verifies, returns the documents
+// a write would put and the size of the copy, and sends no write at all.
 func TestPointDryRunWritesNothing(t *testing.T) {
 	haBox(t)
 	fx := newGenFixture(t)
@@ -220,19 +223,18 @@ func TestPointDryRunWritesNothing(t *testing.T) {
 	if fx.m.Snapshot() != before {
 		t.Fatal("a dry run changed the bucket")
 	}
-	if res.HeadWritten || res.LockWritten || len(res.HeadBody) == 0 || len(res.LockBody) == 0 {
+	if res.FenceWritten || res.Copied || res.HeadWritten || res.LockWritten || len(res.FenceBody) == 0 || len(res.HeadBody) == 0 ||
+		len(res.LockBody) == 0 || res.CopyFiles == 0 || res.CopyBytes == 0 {
 		t.Fatalf("dry run %+v", res)
 	}
 }
 
-// Pointing at the generation head.json already names still rewrites
-// head.json, If-Match the head it read: the rewrite is the fence that
-// stops a switch an expired holder already sent (Task 14 R1). head.json
-// keeps naming the generation, with the previous head as a history entry
-// and created_by refreshed; the clean marker's TXID is lowered to the
-// generation's newest L0, its min_txid set to it, and it stays clean. A
-// second point writes both again.
-func TestPointAtTheCurrentGenerationRewritesBoth(t *testing.T) {
+// Pointing at the generation head.json already names copies it too: an
+// upload its last holder sent may still land in it (#2192). head.json names
+// the copy, with the previous head as a history entry; the marker is unclean
+// and settled, bound at the generation's newest L0, so no box keeps a local
+// copy that may be ahead of it. A second point, at the copy, copies again.
+func TestPointAtTheCurrentGenerationCopiesIt(t *testing.T) {
 	haBox(t)
 	fx := newGenFixture(t)
 	fx.seed(t, time.Minute, 3)
@@ -249,20 +251,18 @@ func TestPointAtTheCurrentGenerationRewritesBoth(t *testing.T) {
 		t.Fatalf("point %+v", res)
 	}
 	head, etag, _ := fx.head(t)
-	if head.Generation != g2 || etag == oldETag || head.Predecessor != oldHead.Predecessor || head.StartTXID != oldHead.StartTXID ||
+	next := replicagen.Name(before.Lock.Generation + 1)
+	if head.Generation != next || res.NewGeneration != next || etag == oldETag || head.Predecessor != g2 || head.StartTXID != t2 ||
 		head.CreatedBy.Box != lease.PointCreator || len(head.History) != len(oldHead.History)+1 || head.History[0].Generation != g2 {
 		t.Fatalf("head after the point %+v, was %+v", head, oldHead)
 	}
 	want := *before.Lock.Release
-	want.TXID, want.MinTXID = t2, t2
-	if got := fx.lockView(t).Lock.Release; got == nil || *got != want || !got.Clean {
+	want.Clean, want.Settled, want.TXID, want.MinTXID = false, true, 0, t2
+	if got := fx.lockView(t).Lock.Release; got == nil || *got != want {
 		t.Fatalf("marker after the point: %+v, want %+v", got, want)
 	}
-	if w := fx.keys("point", false); !slices.Equal(w, []string{fx.loc + "/head.json", fx.loc + "/lock.json"}) {
-		t.Fatalf("wrote %v, want head.json then lock.json", w)
-	}
 	fx.setPhase("again")
-	if res, err = fx.point(t, g2, t2, true); err != nil || !res.HeadWritten || !res.LockWritten {
+	if res, err = fx.point(t, next, t2, true); err != nil || !res.HeadWritten || !res.LockWritten || res.NewGeneration != replicagen.Name(before.Lock.Generation+2) {
 		t.Fatalf("second point %+v %v", res, err)
 	}
 }
@@ -287,7 +287,8 @@ func TestPointSetsAnExactBound(t *testing.T) {
 	if b := fx.lockView(t).TakeBound(); b != 0 {
 		t.Fatalf("fixture: bound %d, want 0", b)
 	}
-	if _, err := fx.point(t, g1, t1, true); err != nil {
+	res, err := fx.point(t, g1, t1, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	after := fx.lockView(t)
@@ -295,7 +296,7 @@ func TestPointSetsAnExactBound(t *testing.T) {
 		t.Fatalf("lock after the point %+v, want an unclean settled marker bound at %d", after.Lock.Release, t1)
 	}
 	newest := ""
-	for _, k := range fx.current(t, replicagen.Prefix(fx.loc, g1)+"0000/") {
+	for _, k := range fx.current(t, replicagen.Prefix(fx.loc, res.NewGeneration)+"0000/") {
 		if strings.HasSuffix(k, fmt.Sprintf("-%016x.ltx", t1)) {
 			newest = k
 		}
@@ -318,9 +319,9 @@ func TestPointSetsAnExactBound(t *testing.T) {
 // A switch an expired holder already sent (its PUT in flight, conditional
 // on the head ETag it read) cannot land after a point, even a point at the
 // generation head.json already names: the point's own conditional
-// rewrite changed the ETag first (Task 14 R1). The lock the point lowers
-// here is that holder's expired held lock (carlos_min_txid), and the next
-// take, over it, starts from the pointed generation.
+// rewrite changed the ETag first (Task 14 R1). That holder's own lock,
+// expired but not released, is refused: it may still owe its release. A
+// wake over it that is given up releases it, and the point goes ahead.
 func TestPointFencesADelayedSwitch(t *testing.T) {
 	haBox(t)
 	clock := boxClockAhead(t) // the box's clock, and the store's (its Date header)
@@ -348,26 +349,37 @@ func TestPointFencesADelayedSwitch(t *testing.T) {
 	clock.set(time.Until(held.Lock.ExpiresAt.Add(lease.RenewMargin + 1500*time.Millisecond)))
 
 	fx.setPhase("point")
+	_, err = fx.point(t, g1, t1, true)
+	var pr *lease.PointRefusal
+	if !errors.As(err, &pr) || pr.Reason != lease.PointNotReleased || pr.Owner != held.Lock.Owner || pr.Until.IsZero() {
+		t.Fatalf("point over an expired lock nobody released: %v, want not_released", err)
+	}
+	if w := fx.keys("point", false); len(w) != 0 {
+		t.Fatalf("a refused point wrote %v", w)
+	}
+	given := fx.acquire(t, time.Minute)
+	if err := given.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
 	res, err := fx.point(t, g1, t1, true)
 	if err != nil || !res.HeadWritten || !res.LockWritten {
 		t.Fatalf("point %+v: %v", res, err)
 	}
-	if got := fx.lockView(t).Lock; got.MinTXID != t1 || got.GenName != held.Lock.GenName || got.Owner != held.Lock.Owner ||
-		got.Generation != held.Lock.Generation || !got.ExpiresAt.Equal(held.Lock.ExpiresAt) || got.Release != nil {
-		t.Fatalf("held lock after the point %+v, want %+v with carlos_min_txid %d", got, held.Lock, t1)
+	if got := fx.lockView(t); got.TakeBound() != t1 || got.Lock.Release == nil || got.Lock.Generation != held.Lock.Generation+2 {
+		t.Fatalf("lock after the point %+v, want a marker two generations on bound at %d", got.Lock, t1)
 	}
 	release()
 	if err := <-done; !errors.Is(err, lease.ErrHeadMoved) {
 		t.Fatalf("the delayed switch: %v, want ErrHeadMoved", err)
 	}
-	if head, _, _ := fx.head(t); head.Generation != g1 {
-		t.Fatalf("head names %s after the delayed switch, want the pointed %s", head.Generation, g1)
+	if head, _, _ := fx.head(t); head.Generation != res.NewGeneration {
+		t.Fatalf("head names %s after the delayed switch, want the point's %s", head.Generation, res.NewGeneration)
 	}
 	fx.setPhase("")
 	next := fx.acquire(t, time.Minute)
 	tk2, err := next.StartGeneration(ctx, fx.st, fx.vs, lease.TakeOptions{Self: selfA, Lifetime: "L3"})
-	if err != nil || tk2.Predecessor != g1 || tk2.StartTXID != t1 || tk2.Bound != t1 {
-		t.Fatalf("the take after the point %+v: %v, want from %s at %d", tk2, err, g1, t1)
+	if err != nil || tk2.Predecessor != res.NewGeneration || tk2.StartTXID != t1 || tk2.Bound != t1 {
+		t.Fatalf("the take after the point %+v: %v, want from %s at %d", tk2, err, res.NewGeneration, t1)
 	}
 	if err := next.Release(ctx); err != nil {
 		t.Fatal(err)
@@ -440,6 +452,24 @@ func TestPointRefusalsWriteNothing(t *testing.T) {
 		}
 		fx.m.Put(fx.bucket, fx.loc+"/head.json", head)
 	})
+	t.Run("generation-changed", func(t *testing.T) {
+		before := fx.keys("", false)
+		var late string
+		_, err := lease.PointGeneration(ctx, lease.PointRequest{Bucket: fx.bucket, Loc: fx.loc, Region: fx.region,
+			Generation: g1, TXID: t1, Write: true, Verify: func(ctx context.Context, gen string) (uint64, error) {
+				n, err := fx.pointVerify(t)(ctx, gen)
+				late = fx.lateUpload(g1, t1)
+				return n, err
+			}})
+		var pr *lease.PointRefusal
+		if !errors.As(err, &pr) || pr.Reason != lease.PointGenChanged {
+			t.Fatalf("point: %v, want generation_changed", err)
+		}
+		if after := fx.keys("", false); !slices.Equal(after, before) {
+			t.Fatalf("a refused point wrote: %v, before it %v", after, before)
+		}
+		fx.m.BareDelete(fx.bucket, late)
+	})
 	t.Run("verify", func(t *testing.T) {
 		refused(t, lease.PointVerifyFailed, g1, t1, func(context.Context, string) (uint64, error) {
 			return 0, errors.New("integrity_check: page 2 is never used")
@@ -457,16 +487,17 @@ func TestPointRefusalsWriteNothing(t *testing.T) {
 	})
 }
 
-// A lost condition on either write: head.json changed since the point
-// read it (nothing written), or lock.json changed after head.json was
-// rewritten (head written, lock not; the error says which).
+// A lost condition on a write: lock.json changed since the point read it
+// (nothing written), head.json did (what a wake starts from is unchanged),
+// or lock.json changed after head.json was rewritten (head written, the
+// bound not; the error says which).
 func TestPointConditionalWrites(t *testing.T) {
 	haBox(t)
 	t.Run("head", func(t *testing.T) {
 		fx := newGenFixture(t)
 		g1, t1, _, _ := refusedHost(t, fx)
 		head := mustCurrent(t, fx, "head.json")
-		lock := mustCurrent(t, fx, "lock.json")
+		bound := fx.lockView(t).TakeBound()
 		fx.setHook(func(r *http.Request, keys []string) func(int) {
 			if r.Method == http.MethodPut && slices.Contains(keys, fx.loc+"/head.json") {
 				fx.m.Put(fx.bucket, fx.loc+"/head.json", append(slices.Clone(head), ' '))
@@ -478,29 +509,54 @@ func TestPointConditionalWrites(t *testing.T) {
 		if !errors.As(err, &we) || we.Doc != "head.json" || !we.Conflict || we.HeadWritten {
 			t.Fatalf("point: %v, want a head.json conflict", err)
 		}
-		if got := mustCurrent(t, fx, "lock.json"); string(got) != string(lock) {
-			t.Fatal("the lock was written after a head conflict")
+		if got := fx.lockView(t).TakeBound(); got != bound {
+			t.Fatalf("the bound is %d after a head conflict, was %d", got, bound)
 		}
 	})
-	t.Run("lock", func(t *testing.T) {
+	t.Run("lock-first", func(t *testing.T) {
 		fx := newGenFixture(t)
 		g1, t1, _, _ := refusedHost(t, fx)
 		lock := mustCurrent(t, fx, "lock.json")
+		fx.setPhase("point")
 		fx.setHook(func(r *http.Request, keys []string) func(int) {
-			if r.Method == http.MethodPut && slices.Contains(keys, fx.loc+"/lock.json") {
+			if r.Method == http.MethodPut {
 				fx.m.Put(fx.bucket, fx.loc+"/lock.json", append(slices.Clone(lock), ' '))
 			}
 			return nil
 		})
 		res, err := fx.point(t, g1, t1, true)
 		var we *lease.PointWriteError
+		if !errors.As(err, &we) || we.Doc != "lock.json" || !we.Conflict || we.HeadWritten || res.FenceWritten {
+			t.Fatalf("point %+v: %v, want a conflict on the first write", res, err)
+		}
+		if w := fx.keys("point", false); !slices.Equal(w, []string{fx.loc + "/lock.json"}) {
+			t.Fatalf("wrote %v after the first write's conflict", w)
+		}
+	})
+	t.Run("lock", func(t *testing.T) {
+		fx := newGenFixture(t)
+		g1, t1, _, _ := refusedHost(t, fx)
+		fx.setHook(fx.lockMovesAtHead(t))
+		res, err := fx.point(t, g1, t1, true)
+		var we *lease.PointWriteError
 		if !errors.As(err, &we) || we.Doc != "lock.json" || !we.Conflict || !we.HeadWritten || !res.HeadWritten || res.LockWritten {
 			t.Fatalf("point %+v: %v, want a lock.json conflict after head.json was written", res, err)
 		}
-		if h, _, _ := fx.head(t); h.Generation != g1 {
-			t.Fatalf("head names %s, want %s", h.Generation, g1)
+		if h, _, _ := fx.head(t); h.Generation != res.NewGeneration {
+			t.Fatalf("head names %s, want %s", h.Generation, res.NewGeneration)
 		}
 	})
+}
+
+// lockMovesAtHead rewrites lock.json as head.json is written, so that a
+// point's last write loses its condition.
+func (fx *genFixture) lockMovesAtHead(t *testing.T) func(*http.Request, []string) func(int) {
+	return func(r *http.Request, keys []string) func(int) {
+		if r.Method == http.MethodPut && slices.Contains(keys, fx.loc+"/head.json") {
+			fx.m.Put(fx.bucket, fx.loc+"/lock.json", append(slices.Clone(mustCurrent(t, fx, "lock.json")), ' '))
+		}
+		return nil
+	}
 }
 
 // list: head.json, every generation with its newest L0, and the lock.

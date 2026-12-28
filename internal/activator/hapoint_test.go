@@ -22,9 +22,7 @@ import (
 // (carlos ops ha-generations point) at a sibling generation that reached
 // the same TXID as the marker with different contents, the marker's own
 // box must not keep its local copy: the wake restores the pointed
-// generation. DecideKeep alone passes (the marker's TXID, files generation
-// and box are its), and so does the take's TXID, so only the generation
-// the take read tells them apart.
+// generation. The point leaves the marker unclean, so nothing is kept.
 func TestHAWakeAfterAPointRestoresThePointedGeneration(t *testing.T) {
 	generationsBox(t, "on")
 	s, e := haServiceEntry(t, "shop.example.com")
@@ -66,8 +64,8 @@ func TestHAWakeAfterAPointRestoresThePointedGeneration(t *testing.T) {
 	if err != nil || !res.HeadWritten || !res.LockWritten {
 		t.Fatalf("point %+v: %v", res, err)
 	}
-	if got := s.lockView(t).Lock.Release; got == nil || got.TXID != m.TXID || got.Box != m.Box || !got.Clean {
-		t.Fatalf("the point changed the marker's keep fields: %+v", got)
+	if got := s.lockView(t).Lock.Release; got == nil || got.Clean || !got.Settled || got.MinTXID != m.TXID {
+		t.Fatalf("marker after the point %+v, want an unclean settled one bound at %d", got, m.TXID)
 	}
 
 	e, err = s.wakeForTest(context.Background())
@@ -77,8 +75,8 @@ func TestHAWakeAfterAPointRestoresThePointedGeneration(t *testing.T) {
 	if n, want := countRows(t, s.b.pathsFor(s.rt).dbPath), int(m.TXID)*dbdoortest.Rows; n != want {
 		t.Fatalf("the wake serves %d rows, want the pointed generation's %d (5 is the kept local copy)", n, want)
 	}
-	if h, _ := s.head(t); h.Predecessor != sib {
-		t.Fatalf("head after the wake %+v, want a take from %s", h, sib)
+	if h, _ := s.head(t); h.Predecessor != res.NewGeneration {
+		t.Fatalf("head after the wake %+v, want a take from %s, the copy of %s", h, res.NewGeneration, sib)
 	}
 	s.stopForTest(e)
 }

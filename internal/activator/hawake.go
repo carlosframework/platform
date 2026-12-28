@@ -872,9 +872,11 @@ func (b *ExecBackend) restoreHAGenerations(ctx context.Context, rt registry.Rout
 		// The local copy is the marker holder's: it may stand for the
 		// replica only when the take copied from the generation that
 		// holder wrote, g-<its lock generation> (or the root layout, with
-		// no head.json). An operator's point (carlos ops ha-generations)
-		// can name another generation that reached the same TXID with
-		// different contents (Task 14 R1).
+		// no head.json), and another generation can reach the same TXID
+		// with different contents (Task 14 R1). An operator's point
+		// (carlos ops ha-generations) names a copy after the lock's own
+		// generation, so it leaves the marker unclean instead: nothing is
+		// kept after one.
 		if read := take.HeadGeneration(); keep && read != replicagen.Root && read != replicagen.Name(v.Lock.Generation) {
 			keep, reason = false, fmt.Sprintf("head %s, marker holder's %s", read, replicagen.Name(v.Lock.Generation))
 		}

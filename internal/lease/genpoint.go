@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -25,10 +26,12 @@ import (
 // refused (ha_generation_refused; Task 14, `carlos ops ha-generations`).
 // ListGenerations and VerifyGeneration only read. PointGeneration is the
 // one operator path that accepts data loss, and the only code outside a
-// take or a release that writes head.json or lock.json: it repoints
-// head.json at a complete generation g-N and lowers the lock's take bound
-// to g-N's newest L0 TXID, so the next take starts from g-N and keeps
-// exactly the transactions up to that TXID.
+// take or a release that writes head.json or lock.json: it copies a
+// complete generation g-N, as it is now, into a new generation, points
+// head.json at the copy and sets the lock's take bound to g-N's newest L0
+// TXID, so the next take starts from the copy and keeps exactly the
+// transactions up to that TXID. An upload a dead holder already sent can
+// still land in g-N; nothing reads it from there any more (#2192).
 //
 // Every request is per operator invocation: nothing here polls.
 
@@ -216,7 +219,7 @@ func VerifyGeneration(ctx context.Context, bucket, loc, region, gen, dir string)
 	return uint64(T), nil
 }
 
-// PointRequest is one point: repoint s3://Bucket/Loc at Generation,
+// PointRequest is one point: restart s3://Bucket/Loc from Generation,
 // accepting the loss of every transaction after TXID, which must be
 // exactly Generation's newest L0 TXID. Without Write it reads, checks
 // and verifies, and returns the documents it would write. Verify is the
@@ -232,13 +235,20 @@ type PointRequest struct {
 
 // PointResult is what a point changed, or would change.
 //
-// HeadBody is the exact head.json the point writes, conditional on
-// HeadETag, and LockBody the exact lock.json, conditional on LockETag: a
-// point always writes both, head.json first (PointGeneration). HeadWritten
-// and LockWritten say which writes landed.
+// A point always makes the same three writes and one copy, in this order
+// (PointGeneration): FenceBody, the lock.json that reserves NewGeneration,
+// conditional on LockETag; the copy of Generation into NewGeneration;
+// HeadBody, the exact head.json, conditional on HeadETag; LockBody, the
+// exact final lock.json, conditional on the ETag the first write got.
+// FenceWritten, Copied, HeadWritten and LockWritten say which landed.
 type PointResult struct {
 	Generation string
-	NewestL0   uint64
+	// NewGeneration is the copy head.json names after the point.
+	NewGeneration string
+	// CopyFiles and CopyBytes are what the copy holds.
+	CopyFiles int
+	CopyBytes int64
+	NewestL0  uint64
 	// OldHead is head.json as the point read it; Generation is its
 	// generation or one of its history entries.
 	OldHead Head
@@ -247,14 +257,17 @@ type PointResult struct {
 	// OldBound is the lock's take bound before the point
 	// (hafresh.View.TakeBound); after it, the bound is exactly the
 	// accepted TXID.
-	OldBound    uint64
-	Lock        hafresh.View
-	HeadBody    []byte
-	HeadETag    string
-	LockBody    []byte
-	LockETag    string
-	HeadWritten bool
-	LockWritten bool
+	OldBound     uint64
+	Lock         hafresh.View
+	FenceBody    []byte
+	HeadBody     []byte
+	HeadETag     string
+	LockBody     []byte
+	LockETag     string
+	FenceWritten bool
+	Copied       bool
+	HeadWritten  bool
+	LockWritten  bool
 }
 
 // Point refusal reasons. Each refuses before any write.
@@ -262,6 +275,7 @@ const (
 	PointLockAbsent    = "lock_absent"         // no lock.json: there is no lease to take
 	PointLockUnknown   = "lock_unknown_fields" // lock.json has carlos_ fields a later release wrote
 	PointLockHeld      = "lock_held"           // a box holds the lock and it has not expired
+	PointNotReleased   = "not_released"        // the lock expired without a release: its holder may still owe one
 	PointNoStoreTime   = "no_store_time"       // the store sent no Date: head.json's times would have none
 	PointNoHead        = "no_head"             // there is no head.json: no generation is retained (head_missing)
 	PointNotRetained   = "not_retained"        // Generation is neither head.json's generation nor a history entry
@@ -272,6 +286,7 @@ const (
 	PointVerifyFailed  = "verify_failed"       // the restore or the integrity check failed
 	PointLockChanged   = "lock_changed"        // lock.json changed while the point verified
 	PointHeadChanged   = "head_changed"        // head.json changed while the point verified
+	PointGenChanged    = "generation_changed"  // Generation's files changed while the point verified
 	PointBadGeneration = "bad_generation"      // Generation is not a g-<N> name
 )
 
@@ -297,12 +312,20 @@ func (r *PointRefusal) Error() string {
 
 func (r *PointRefusal) Unwrap() error { return r.Err }
 
+// pointCopyMargin is how long a point waits after its copy before it reads
+// the time it publishes the copy at. S3 dates an object in whole seconds, and
+// a read at a time before now leaves out what is not older than it: the copy
+// must be a whole second older than the generation it makes current.
+const pointCopyMargin = time.Second
+
 // PointWriteError is a write of a point that did not land, or whose
-// outcome is unknown. Doc is "head.json" or "lock.json"; Conflict says the
-// write's condition failed (412: the document changed since the point
-// read it, so it was not written); otherwise the outcome is unknown.
-// HeadWritten says head.json was rewritten before it: a lock.json failure
-// leaves head.json naming the generation with the lock's bound as it was.
+// outcome is unknown. Doc is "head.json", "lock.json" or, for the copy,
+// PointCopy; Conflict says the write's condition failed (412: the document
+// changed since the point read it, so it was not written); otherwise the
+// outcome is unknown. HeadWritten says head.json was rewritten before it: a
+// lock.json failure then leaves head.json naming the new generation with
+// the lock's bound as it was. Before that, nothing a wake or a reader
+// starts from has changed.
 type PointWriteError struct {
 	Doc         string
 	Conflict    bool
@@ -310,10 +333,16 @@ type PointWriteError struct {
 	Err         error
 }
 
+// PointCopy is PointWriteError.Doc for the copy.
+const PointCopy = "copy"
+
 func (e *PointWriteError) Error() string {
 	what := "outcome unknown"
-	if e.Conflict {
+	switch {
+	case e.Conflict:
 		what = "it changed since it was read"
+	case e.Doc == PointCopy:
+		what = "not completed"
 	}
 	s := fmt.Sprintf("lease: point: write %s: %s", e.Doc, what)
 	if e.HeadWritten {
@@ -324,14 +353,16 @@ func (e *PointWriteError) Error() string {
 
 func (e *PointWriteError) Unwrap() error { return e.Err }
 
-// PointGeneration repoints s3://Bucket/Loc at Generation. It is the one
+// PointGeneration restarts s3://Bucket/Loc from Generation. It is the one
 // function that writes head.json and lock.json for an operator, and it
 // writes only with Write:
 //
 //  1. Read lock.json (with the store's Date) and refuse an absent lock,
-//     one with carlos_ fields this binary does not know, and a held lock
-//     that has not expired by the store's time (lockHeld: expiry plus the
-//     renewal margin). Read head.json, and refuse a Generation that is not
+//     one with carlos_ fields this binary does not know, and one that is
+//     not a release marker, expired or not: its holder may still owe the
+//     marker that frees the host, which can no longer land once this has
+//     written the lock. A refused wake releases, so a host that needs a
+//     point has a marker, or gets one at its next wake. Read head.json, and refuse a Generation that is not
 //     its generation or one of its history entries (not_retained; with no
 //     head.json at all, no_head): retirement never deletes those, while
 //     an abandoned prefix may still have an earlier holder's deletes in
@@ -340,35 +371,41 @@ func (e *PointWriteError) Unwrap() error { return e.Err }
 //     not start from (PlanStart's own refusals), and a TXID that is not
 //     exactly its newest L0. Verify it (Verify), which must restore to
 //     that same TXID.
-//  3. Read lock.json and head.json again: either changed since step 1
-//     refuses (lock_changed, head_changed). The lock read's Date is the
-//     time head.json records (the store's, never this box's).
-//  4. Build both documents, always. head.json: Generation current from
-//     now, created_by PointCreator with the lock's own generation, the
-//     previous head prepended to history as ended now (even when it names
-//     Generation: the rewrite is the fence below), trimmed as a take trims
-//     it; predecessor the generation it replaced, or the previous head's
-//     own predecessor when that was Generation. lock.json: the same lock
-//     with its effective take bound (hafresh.View.TakeBound) exactly TXID,
-//     raised or lowered: a marker's min_txid set to TXID and a clean
-//     marker's TXID lowered to it when above; a held lock's
-//     carlos_min_txid set to TXID. Its format (carlos_release_g or
-//     carlos_release), owner, generation and expiry are unchanged. An
-//     exact bound makes the next take refuse any plan that ends below the
-//     TXID the operator accepted.
-//  5. With Write: head.json first, If-Match the ETag step 1 read, then
-//     lock.json, If-Match the ETag step 1 read (which step 3 proved still
-//     current: its re-read found the same ETag, so step 1's is the one the
-//     lock has now); one PUT each, the SDK's retries off. head.json goes first so that a bound is never set while
-//     head.json still names a generation the operator did not choose, and
-//     its write always changes head.json's ETag, so a switch an expired
-//     holder already sent (conditional on the old ETag) can no longer
-//     land. A failed head.json write stops there, nothing written. A
-//     failed lock.json write after it leaves head.json naming Generation
-//     and the lock's bound as it was (a *PointWriteError with
-//     HeadWritten): the next take over a higher bound is refused again,
-//     and the recovery is to read the state again (list) and point again.
-//     Neither write is undone.
+//  3. Plan Generation again: the same files at the same versions, so what
+//     Verify read is what the copy copies (generation_changed). Then read
+//     lock.json and head.json again: either changed since step 1 refuses
+//     (lock_changed, head_changed). The lock read's Date is the time
+//     head.json records (the store's, never this box's).
+//  4. Build the three documents, always. Lock generation L+1 is reserved
+//     for the point, so NewGeneration, its name, is no other writer's:
+//     a take names its generation by the lock generation it wrote.
+//     The first lock.json (fenceLock): the same lock at L+1 with the same
+//     take bound; a marker is no longer clean, because what a box kept
+//     locally is not what the host restarts from. head.json: NewGeneration
+//     current from now, created_by PointCreator, start_txid TXID,
+//     predecessor Generation, the previous head prepended to history as
+//     ended now, trimmed as a take trims it. The last lock.json: the first
+//     with its bound exactly TXID, raised or lowered (exactBound), which
+//     makes the next take refuse any plan that ends below the TXID the
+//     operator accepted. The format (carlos_release_g or carlos_release)
+//     and owner are unchanged throughout.
+//  5. With Write, each a single PUT with the SDK's retries off, except the
+//     copy: the first lock.json, If-Match the ETag step 1 read; the copy
+//     (CopyStart: exact versions, create-only), into a prefix that holds
+//     nothing; head.json, If-Match the ETag step 1 read, built again with
+//     the store's time once the copy is done, so that a read at a time
+//     before that still finds the generation that was current; the last
+//     lock.json, If-Match the first one's ETag.
+//     A failure stops there, and nothing is undone. Until head.json is
+//     written the host stands where it stood: the wake it was refused is
+//     refused again, and a later point takes a later generation, so it
+//     never meets what this one copied. The bound changes last, so that it
+//     is never lowered while head.json names a generation the operator did
+//     not choose; a failed last write leaves the bound as it was, and the
+//     recovery is to read the state again (list) and, unless a box has
+//     taken the host since, point at the copy.
+//     head.json's new ETag also stops a switch an expired holder already
+//     sent.
 //
 // Refusals are *PointRefusal; a write that did not land, or whose outcome
 // is unknown, is *PointWriteError. The result describes what was written,
@@ -409,8 +446,12 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 	if readAt.IsZero() {
 		return res, &PointRefusal{Reason: PointNoStoreTime, Err: ErrNoStoreTime}
 	}
-	if v.Lock.Release == nil && !strings.HasPrefix(v.Lock.Owner, hafresh.MarkerOwnerPrefix) && lockHeld(v.Lock.ExpiresAt, readAt) {
-		return res, &PointRefusal{Reason: PointLockHeld, Owner: v.Lock.Owner, Until: v.Lock.ExpiresAt}
+	if v.Lock.Release == nil {
+		reason := PointNotReleased
+		if !strings.HasPrefix(v.Lock.Owner, hafresh.MarkerOwnerPrefix) && lockHeld(v.Lock.ExpiresAt, readAt) {
+			reason = PointLockHeld
+		}
+		return res, &PointRefusal{Reason: reason, Owner: v.Lock.Owner, Until: v.Lock.ExpiresAt}
 	}
 	oldHead, headETag, headFound, err := ReadHead(ctx, s.st, loc)
 	if err != nil {
@@ -434,12 +475,9 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 	if !hasCurrent(listed) {
 		return res, &PointRefusal{Reason: PointNoGeneration, Err: fmt.Errorf("%s holds no object", prefix)}
 	}
-	predecessor := oldHead.Generation
-	if gen == oldHead.Generation {
-		predecessor = oldHead.Predecessor
-	}
-	// The head the next take reads, as far as PlanStart looks at it.
-	plan, err := PlanStart(ctx, s.vs, req.Bucket, loc, Head{V: HeadVersion, Generation: gen, Predecessor: replicagen.Root}, true, 0)
+	// The head a take from gen would read, as far as PlanStart looks at it.
+	from := Head{V: HeadVersion, Generation: gen, Predecessor: replicagen.Root}
+	plan, err := PlanStart(ctx, s.vs, req.Bucket, loc, from, true, 0)
 	if err != nil {
 		var sr *StartRefusal
 		if errors.As(err, &sr) {
@@ -469,8 +507,17 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 			Err: fmt.Errorf("verify restored %s to transaction %d, its newest L0 is %d", gen, restored, plan.T)}
 	}
 
-	// 3. The lock and head.json again: unchanged since step 1, and the
-	// store's time now.
+	// 3. The generation's plan, the lock and head.json again: unchanged,
+	// and the store's time now.
+	if same, err := PlanStart(ctx, s.vs, req.Bucket, loc, from, true, 0); err != nil {
+		var sr *StartRefusal
+		if errors.As(err, &sr) {
+			return res, &PointRefusal{Reason: PointGenChanged, Err: err}
+		}
+		return res, err
+	} else if same.T != plan.T || !slices.Equal(same.Files, plan.Files) {
+		return res, &PointRefusal{Reason: PointGenChanged, NewestL0: same.T}
+	}
 	var second storeClock
 	again, err := readViewClock(ctx, s.client, req.Bucket, key, &second)
 	if err != nil {
@@ -488,38 +535,85 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 	if now.IsZero() {
 		return res, &PointRefusal{Reason: PointNoStoreTime, Err: ErrNoStoreTime}
 	}
-	// A Date has whole seconds; a take's times are a Date plus the local
-	// monotonic time since it. Never end the old head before it began:
-	// history stays ordered, and every time in it is still the store's.
-	if now.Before(oldHead.CreatedBy.At) {
-		now = oldHead.CreatedBy.At
-	}
 
 	// 4. The documents.
-	history := append([]HeadHistory{{Generation: oldHead.Generation, StartTXID: oldHead.StartTXID, CreatedAt: oldHead.CreatedBy.At, EndedAt: now}}, oldHead.History...)
-	head := Head{V: HeadVersion, Generation: gen, CreatedBy: HeadCreator{LockGeneration: v.Lock.Generation, Box: PointCreator, At: now},
-		StartTXID: recordedStart(oldHead, gen), Predecessor: predecessor,
-		History: TrimHistory(history, now, SnapshotRetention+RetireGrace)}
-	if res.HeadBody, err = headBody(head); err != nil {
+	fence := fenceLock(v)
+	res.NewGeneration = replicagen.Name(fence.Generation)
+	res.CopyFiles = len(plan.Files)
+	for _, f := range plan.Files {
+		res.CopyBytes += f.Size
+	}
+	// headAt is head.json published at at, the store's time.
+	headAt := func(at time.Time) ([]byte, error) {
+		// A Date has whole seconds; a take's times are a Date plus the
+		// local monotonic time since it. Never end the old head before it
+		// began: history stays ordered, and every time in it is still the
+		// store's.
+		if at.Before(oldHead.CreatedBy.At) {
+			at = oldHead.CreatedBy.At
+		}
+		history := append([]HeadHistory{{Generation: oldHead.Generation, StartTXID: oldHead.StartTXID, CreatedAt: oldHead.CreatedBy.At, EndedAt: at}}, oldHead.History...)
+		return headBody(Head{V: HeadVersion, Generation: res.NewGeneration, CreatedBy: HeadCreator{LockGeneration: fence.Generation, Box: PointCreator, At: at},
+			StartTXID: req.TXID, Predecessor: gen,
+			History: TrimHistory(history, at, SnapshotRetention+RetireGrace)})
+	}
+	if res.HeadBody, err = headAt(now); err != nil {
 		return res, err
 	}
-	if res.LockBody, err = json.Marshal(exactBound(v.Lock, req.TXID)); err != nil {
+	if res.FenceBody, err = json.Marshal(fence); err != nil {
+		return res, fmt.Errorf("lease: point: encode lock: %w", err)
+	}
+	if res.LockBody, err = json.Marshal(exactBound(fence, req.TXID)); err != nil {
 		return res, fmt.Errorf("lease: point: encode lock: %w", err)
 	}
 	if !req.Write {
 		return res, nil
 	}
 
-	// 5. The writes: head.json, then lock.json.
+	// 5. The writes: the lock's generation, the copy, head.json, the bound.
 	hk, err := headKey(loc)
 	if err != nil {
 		return res, err
 	}
-	if err := putIfMatch(ctx, s.client, req.Bucket, hk, res.HeadBody, res.HeadETag); err != nil {
+	fenced, err := putIfMatch(ctx, s.client, req.Bucket, key, res.FenceBody, res.LockETag)
+	if err != nil {
+		return res, &PointWriteError{Doc: "lock.json", Conflict: conditionFailed(err) || lockAbsent(err), Err: err}
+	}
+	res.FenceWritten = true
+	// The next take starts from every file it finds there, not only from
+	// what this copies.
+	to := replicagen.Prefix(loc, res.NewGeneration)
+	if there, err := s.vs.ListVersions(ctx, req.Bucket, to); err != nil {
+		return res, &PointWriteError{Doc: PointCopy, Err: fmt.Errorf("lease: point: list %s: %w", to, err)}
+	} else if hasCurrent(there) {
+		return res, &PointWriteError{Doc: PointCopy, Err: fmt.Errorf("lease: point: %s already holds files", res.NewGeneration)}
+	}
+	if err := CopyStart(ctx, s.vs, req.Bucket, loc, plan, res.NewGeneration); err != nil {
+		return res, &PointWriteError{Doc: PointCopy, Err: err}
+	}
+	res.Copied = true
+	select {
+	case <-time.After(pointCopyMargin):
+	case <-ctx.Done():
+		return res, &PointWriteError{Doc: PointCopy, Err: ctx.Err()}
+	}
+	var published storeClock
+	if held, err := readViewClock(ctx, s.client, req.Bucket, key, &published); err != nil {
+		return res, &PointWriteError{Doc: PointCopy, Err: err}
+	} else if held.Absent || held.ETag != fenced {
+		return res, &PointWriteError{Doc: "lock.json", Conflict: true, Err: errors.New("lease: point: another writer took the lock during the copy")}
+	}
+	if now = published.last(); now.IsZero() {
+		return res, &PointWriteError{Doc: PointCopy, Err: ErrNoStoreTime}
+	}
+	if res.HeadBody, err = headAt(now); err != nil {
+		return res, err
+	}
+	if _, err := putIfMatch(ctx, s.client, req.Bucket, hk, res.HeadBody, res.HeadETag); err != nil {
 		return res, &PointWriteError{Doc: headName, Conflict: conditionFailed(err) || lockAbsent(err), Err: err}
 	}
 	res.HeadWritten = true
-	if err := putIfMatch(ctx, s.client, req.Bucket, key, res.LockBody, res.LockETag); err != nil {
+	if _, err := putIfMatch(ctx, s.client, req.Bucket, key, res.LockBody, fenced); err != nil {
 		return res, &PointWriteError{Doc: "lock.json", Conflict: conditionFailed(err) || lockAbsent(err), HeadWritten: true, Err: err}
 	}
 	res.LockWritten = true
@@ -550,35 +644,26 @@ func hasCurrent(listed []ObjectVersion) bool {
 	return false
 }
 
-// recordedStart is the start_txid head.json recorded for gen, as its
-// current generation or in its history (the newest entry).
-func recordedStart(h Head, gen string) uint64 {
-	if h.Generation == gen {
-		return h.StartTXID
-	}
-	for _, e := range h.History {
-		if e.Generation == gen {
-			return e.StartTXID
-		}
-	}
-	return 0
+// fenceLock is v's lock, a release marker, one generation on, which reserves
+// that generation's name for a point and leaves what a wake decides by as it
+// was, except that the marker is unclean: settled if it was clean or settled,
+// so any box may still take it at once, and with the bound its clean TXID
+// gave in min_txid.
+func fenceLock(v hafresh.View) hafresh.Lock {
+	l, m := v.Lock, *v.Lock.Release
+	l.Generation++
+	m.Settled = m.Settled || m.Clean
+	m.Clean, m.TXID, m.MinTXID = false, 0, v.TakeBound()
+	l.Release = &m
+	return l
 }
 
-// exactBound is l with its effective take bound (hafresh.View.TakeBound)
-// exactly txid, raised or lowered as the format carries it: a marker's
-// min_txid set to txid and a clean marker's TXID lowered to txid when
-// above it (a lock-level carlos_min_txid on a marker lowered too); a held
-// lock's carlos_min_txid set to txid. Nothing else changes.
+// exactBound is l, fenceLock's, with its effective take bound
+// (hafresh.View.TakeBound) exactly txid, raised or lowered: the marker's
+// min_txid, and a lock-level carlos_min_txid lowered to it.
 func exactBound(l hafresh.Lock, txid uint64) hafresh.Lock {
-	if l.Release == nil {
-		l.MinTXID = txid
-		return l
-	}
 	m := *l.Release
 	m.MinTXID = txid
-	if m.Clean {
-		m.TXID = min(m.TXID, txid)
-	}
 	l.Release = &m
 	l.MinTXID = min(l.MinTXID, txid)
 	return l
@@ -587,9 +672,9 @@ func exactBound(l hafresh.Lock, txid uint64) hafresh.Lock {
 // putIfMatch writes body at key, If-Match etag: one PUT, the SDK's own
 // retries off, so a lost condition, or a response that never came, is the
 // operator's to read again (a retried PUT could otherwise report a 412
-// for a write that landed).
-func putIfMatch(ctx context.Context, client lss3.S3API, bucket, key string, body []byte, etag string) error {
-	_, err := client.PutObject(ctx, &awss3.PutObjectInput{
+// for a write that landed). It returns the ETag the write got.
+func putIfMatch(ctx context.Context, client lss3.S3API, bucket, key string, body []byte, etag string) (string, error) {
+	out, err := client.PutObject(ctx, &awss3.PutObjectInput{
 		Bucket:      aws.String(bucket),
 		Key:         aws.String(key),
 		Body:        bytes.NewReader(body),
@@ -597,7 +682,7 @@ func putIfMatch(ctx context.Context, client lss3.S3API, bucket, key string, body
 		IfMatch:     aws.String(etag),
 	}, noRetries)
 	if err != nil {
-		return fmt.Errorf("lease: write %s: %w", key, err)
+		return "", fmt.Errorf("lease: write %s: %w", key, err)
 	}
-	return nil
+	return aws.ToString(out.ETag), nil
 }

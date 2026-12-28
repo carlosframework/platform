@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -242,23 +243,59 @@ func TestHAGenerationsVerify(t *testing.T) {
 	}
 }
 
-// expectedDocs are the two documents a point at g-5 writes, as the dry run
-// must print them.
-func (fx *hgFixture) expectedDocs(t *testing.T) (head, lock []byte) {
+// g8 is the generation a point over the fixture's lock copies into: the
+// one after the lock's.
+var g8 = replicagen.Name(8)
+
+// expectedDocs are the three documents a point at g-5 writes, in order, as
+// the dry run must print them, and the size of its copy.
+func (fx *hgFixture) expectedDocs(t *testing.T) (fence, head, lock []byte, size string) {
 	t.Helper()
-	h := lease.Head{V: 1, Generation: fx.g5, StartTXID: 0, Predecessor: fx.g7,
-		CreatedBy: lease.HeadCreator{LockGeneration: 7, Box: lease.PointCreator, At: hgNow},
+	h := lease.Head{V: 1, Generation: g8, StartTXID: fx.t5, Predecessor: fx.g5,
+		CreatedBy: lease.HeadCreator{LockGeneration: 8, Box: lease.PointCreator, At: hgNow},
 		History:   []lease.HeadHistory{{Generation: fx.g7, StartTXID: fx.t5, CreatedAt: fx.head.CreatedBy.At, EndedAt: hgNow}, fx.head.History[0]}}
 	head, err := json.Marshal(h)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := fx.marker
-	m.TXID, m.MinTXID = fx.t5, fx.t5
-	if lock, err = hafresh.MarkerBody(7, m); err != nil {
+	m.Clean, m.Settled, m.TXID, m.MinTXID = false, true, 0, fx.marker.TXID
+	if fence, err = hafresh.MarkerBody(8, m); err != nil {
 		t.Fatal(err)
 	}
-	return head, lock
+	m.MinTXID = fx.t5
+	if lock, err = hafresh.MarkerBody(8, m); err != nil {
+		t.Fatal(err)
+	}
+	vs, err := lease.NewVersionedS3(context.Background(), map[string]string{rsBucket: "us-east-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := lease.PlanStart(context.Background(), vs, rsBucket, hgLoc, lease.Head{V: 1, Generation: fx.g5}, true, 0)
+	if err != nil || len(p.Files) < 2 {
+		t.Fatalf("fixture: plan of g-5 %+v: %v, want several files", p, err)
+	}
+	var n int64
+	for _, f := range p.Files {
+		n += f.Size
+	}
+	return fence, head, lock, fmt.Sprintf("%d files (%d bytes)", len(p.Files), n)
+}
+
+// pointWrites is a whole point's writes: the lock, the copy, head.json, the
+// lock, from what the fixture counted.
+func pointWrites(t *testing.T, w []string, to string) {
+	t.Helper()
+	lock, head, copied := "PUT "+hgLoc+"/lock.json", "PUT "+hgLoc+"/head.json", "PUT "+replicagen.Prefix(hgLoc, to)
+	n := len(w)
+	if n < 4 || w[0] != lock || w[n-2] != head || w[n-1] != lock {
+		t.Fatalf("writes %v, want lock.json, the copy, head.json, lock.json", w)
+	}
+	for _, k := range w[1 : n-2] {
+		if !strings.HasPrefix(k, copied) {
+			t.Fatalf("writes %v, want only copies into %s between the first lock.json and head.json", w, to)
+		}
+	}
 }
 
 // etagOf is the ETag leasetest's S3 gives body: its MD5, quoted.
@@ -267,19 +304,22 @@ func etagOf(b []byte) string {
 }
 
 // A point without --yes writes nothing (no PUT, POST or DELETE at all) and
-// prints exactly the loss and the two documents it would write.
+// prints exactly the loss and what it would write, in order.
 func TestHAGenerationsPointDryRun(t *testing.T) {
 	fx := newHGFixture(t)
 	headBefore, lockBefore := fx.current(t, "head.json"), fx.current(t, "lock.json")
 	code, out := fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5))
-	head, lock := fx.expectedDocs(t)
+	fence, head, lock, size := fx.expectedDocs(t)
 	want := fmt.Sprintf(`Pointing shop.example.com at %[1]s keeps its data up to transaction %[2]d and permanently gives up everything written since %[1]s stopped being current at 2026-11-18T10:00:00Z (the old head, %[7]s, started at transaction %[2]d and reached %[3]d; the marker recorded %[4]d).
-Dry run: nothing written. Run it again with --yes to write these two documents.
-head.json, If-Match %[5]s:
+Dry run: nothing written. Run it again with --yes to do this, in this order.
+1. Write lock.json, to reserve %[10]s, If-Match %[8]s:
+%[11]s
+2. Copy %[12]s from %[1]s to %[10]s.
+3. Write head.json, with the time the copy is done, If-Match %[5]s:
 %[6]s
-lock.json, If-Match %[8]s:
+4. Write lock.json, If-Match the lock.json from step 1:
 %[9]s
-`, fx.g5, fx.t5, fx.t7, fx.t7+50, etagOf(headBefore), head, fx.g7, etagOf(lockBefore), lock)
+`, fx.g5, fx.t5, fx.t7, fx.t7+50, etagOf(headBefore), head, fx.g7, etagOf(lockBefore), lock, g8, fence, size)
 	if code != 0 || out != want {
 		t.Fatalf("dry run exit %d:\n%s\nwant:\n%s", code, out, want)
 	}
@@ -289,24 +329,26 @@ lock.json, If-Match %[8]s:
 	fx.noScratch(t)
 }
 
-// point --yes writes exactly the documents the dry run printed, head.json
-// first, and says so.
+// point --yes writes exactly the documents the dry run printed, in that
+// order, and says so.
 func TestHAGenerationsPointYes(t *testing.T) {
 	fx := newHGFixture(t)
 	code, out := fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
-	head, lock := fx.expectedDocs(t)
+	fence, head, lock, size := fx.expectedDocs(t)
 	want := fmt.Sprintf(`Pointing shop.example.com at %[1]s keeps its data up to transaction %[2]d and permanently gives up everything written since %[1]s stopped being current at 2026-11-18T10:00:00Z (the old head, %[7]s, started at transaction %[2]d and reached %[3]d; the marker recorded %[4]d).
+Wrote lock.json, to reserve %[8]s:
+%[9]s
+Copied %[10]s from %[1]s to %[8]s.
 Wrote head.json:
 %[5]s
 Wrote lock.json:
 %[6]s
-`, fx.g5, fx.t5, fx.t7, fx.t7+50, head, lock, fx.g7)
+`, fx.g5, fx.t5, fx.t7, fx.t7+50, head, lock, fx.g7, g8, fence, size)
 	if code != 0 || out != want {
 		t.Fatalf("point exit %d:\n%s\nwant:\n%s", code, out, want)
 	}
-	if _, w := fx.counts(); strings.Join(w, ",") != "PUT "+hgLoc+"/head.json,PUT "+hgLoc+"/lock.json" {
-		t.Fatalf("writes %v, want head.json then lock.json", w)
-	}
+	_, w := fx.counts()
+	pointWrites(t, w, g8)
 	if got := fx.current(t, "head.json"); !bytes.Equal(got, head) {
 		t.Fatalf("head.json %s, want %s", got, head)
 	}
@@ -314,17 +356,21 @@ Wrote lock.json:
 		t.Fatalf("lock.json %s, want %s", got, lock)
 	}
 
-	// Again, at the generation head.json now names: both documents are
-	// written again (the head rewrite is the fence), and the sentence says
-	// what a point at head.json's own generation gives up.
+	// Again, at the generation head.json now names. The next one, g-9, is the
+	// fixture's abandoned one: what it holds would be read as the copy's, so
+	// the point stops there, and the one after it takes g-10. The sentence says what a point at head.json's own
+	// generation gives up.
+	code, out = fx.run(t, "point", hgHost, "--gen", g8, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
+	if want := replicagen.Name(9) + " already holds files. head.json was not written"; code != 1 || !strings.Contains(out, want) || !bytes.Equal(fx.current(t, "head.json"), head) {
+		t.Fatalf("a point into a generation that holds files: exit %d: %q, want %q", code, out, want)
+	}
 	fx.reset()
-	code, out = fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
-	if want := fmt.Sprintf("Pointing shop.example.com at %[1]s, the generation head.json names, keeps its data up to transaction %[2]d and permanently gives up every transaction after it (%[1]s started at transaction 0 and reached %[2]d; the marker recorded %[2]d).\n", fx.g5, fx.t5); code != 0 || !strings.HasPrefix(out, want) {
+	code, out = fx.run(t, "point", hgHost, "--gen", g8, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
+	if want := fmt.Sprintf("Pointing shop.example.com at %[1]s, the generation head.json names, keeps its data up to transaction %[2]d and permanently gives up every transaction after it (%[1]s started at transaction %[2]d and reached %[2]d; the marker recorded %[2]d).\n", g8, fx.t5); code != 0 || !strings.HasPrefix(out, want) {
 		t.Fatalf("second point exit %d: %q, want %q...", code, out, want)
 	}
-	if _, w := fx.counts(); strings.Join(w, ",") != "PUT "+hgLoc+"/head.json,PUT "+hgLoc+"/lock.json" {
-		t.Fatalf("second point writes %v, want head.json then lock.json", w)
-	}
+	_, w = fx.counts()
+	pointWrites(t, w, replicagen.Name(10))
 }
 
 // Every refusal exits 1, says why, and writes nothing.
@@ -390,13 +436,14 @@ func TestHAGenerationsPointRefusals(t *testing.T) {
 	})
 }
 
-// A lost condition: head.json changed before its write (nothing written),
-// or lock.json changed after head.json was rewritten (head.json written,
-// the lock not; the output says so and how to recover).
+// A lost condition: lock.json changed before the first write (nothing
+// written); head.json changed before its write (what the host starts from
+// has not changed); or lock.json changed after head.json was rewritten (the
+// bound not set; the output says so and how to recover). A failed copy also
+// leaves head.json alone.
 func TestHAGenerationsPointConflicts(t *testing.T) {
 	t.Run("head", func(t *testing.T) {
 		fx := newHGFixture(t)
-		lockBefore := fx.current(t, "lock.json")
 		moved := fx.head
 		moved.StartTXID++
 		fx.beforeW = func(r *http.Request, key string) {
@@ -405,27 +452,68 @@ func TestHAGenerationsPointConflicts(t *testing.T) {
 			}
 		}
 		code, out := fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
-		if !strings.HasSuffix(out, "head.json changed after it was read, so nothing was written. Run \"carlos ops ha-generations list shop.example.com\", then point again.\n") || code != 1 {
+		if !strings.HasSuffix(out, "head.json changed after it was read, so it was not written. Run \"carlos ops ha-generations list shop.example.com\". If a box has started the host since, do not point again: that would give up its new writes. Otherwise point at "+fx.g5+".\n") || code != 1 {
 			t.Fatalf("exit %d:\n%s", code, out)
 		}
-		if _, w := fx.counts(); strings.Join(w, ",") != "PUT "+hgLoc+"/head.json" {
-			t.Fatalf("writes %v, want only the refused head.json PUT", w)
+		if _, w := fx.counts(); w[len(w)-1] != "PUT "+hgLoc+"/head.json" {
+			t.Fatalf("writes %v, want none after the refused head.json", w)
 		}
-		if got := fx.current(t, "lock.json"); !bytes.Equal(got, lockBefore) {
-			t.Fatal("lock.json was written after head.json's conflict")
+		if fence, _, _, _ := fx.expectedDocs(t); !bytes.Equal(fx.current(t, "lock.json"), fence) {
+			t.Fatal("the lock's bound changed after head.json's conflict")
+		}
+	})
+	t.Run("copy", func(t *testing.T) {
+		fx := newHGFixture(t)
+		headBefore := fx.current(t, "head.json")
+		var once sync.Once // the copies are concurrent
+		fx.beforeW = func(r *http.Request, key string) {
+			if strings.HasPrefix(key, replicagen.Prefix(hgLoc, g8)) {
+				once.Do(func() { fx.m.Put(rsBucket, key, []byte("something is there already")) })
+			}
+		}
+		code, out := fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
+		if want := fmt.Sprintf("ha-generations point: copying %s to %s failed: ", fx.g5, g8); code != 1 || !strings.Contains(out, want) || !strings.HasSuffix(out, "head.json was not written, so what the host starts from has not changed. Run \"carlos ops ha-generations list shop.example.com\". If a box has started the host since, do not point again: that would give up its new writes. Otherwise point at "+fx.g5+".\n") {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		if !bytes.Equal(fx.current(t, "head.json"), headBefore) {
+			t.Fatal("head.json was written after a failed copy")
+		}
+	})
+	t.Run("taken-during-the-copy", func(t *testing.T) {
+		fx := newHGFixture(t)
+		headBefore := fx.current(t, "head.json")
+		var once sync.Once
+		fx.beforeW = func(r *http.Request, key string) {
+			if strings.HasPrefix(key, replicagen.Prefix(hgLoc, g8)) {
+				once.Do(func() { fx.m.Put(rsBucket, hgLoc+"/lock.json", append(bytes.Clone(fx.current(t, "lock.json")), ' ')) })
+			}
+		}
+		code, out := fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
+		if want := "lock.json changed during the copy, so head.json was not written; a box may have taken the lock. "; code != 1 || !strings.Contains(out, want) || !bytes.Equal(fx.current(t, "head.json"), headBefore) {
+			t.Fatalf("exit %d:\n%s\nwant %q and head.json as it was", code, out, want)
+		}
+	})
+	t.Run("lock-first", func(t *testing.T) {
+		fx := newHGFixture(t)
+		lockBefore := fx.current(t, "lock.json")
+		fx.beforeW = func(r *http.Request, key string) {
+			fx.m.Put(rsBucket, hgLoc+"/lock.json", append(bytes.Clone(lockBefore), ' '))
+		}
+		code, out := fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
+		if _, w := fx.counts(); code != 1 || len(w) != 1 || !strings.HasSuffix(out, "lock.json changed after it was read, so nothing was written; a box may have taken the lock. Run \"carlos ops ha-generations list shop.example.com\". If a box has started the host since, do not point again: that would give up its new writes. Otherwise point at "+fx.g5+".\n") {
+			t.Fatalf("exit %d, writes %v:\n%s", code, w, out)
 		}
 	})
 	t.Run("lock", func(t *testing.T) {
 		fx := newHGFixture(t)
-		lockBefore := fx.current(t, "lock.json")
 		fx.beforeW = func(r *http.Request, key string) {
-			if key == hgLoc+"/lock.json" {
-				fx.m.Put(rsBucket, hgLoc+"/lock.json", append(bytes.Clone(lockBefore), ' '))
+			if key == hgLoc+"/head.json" {
+				fx.m.Put(rsBucket, hgLoc+"/lock.json", append(bytes.Clone(fx.current(t, "lock.json")), ' '))
 			}
 		}
 		code, out := fx.run(t, "point", hgHost, "--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5), "--yes")
-		head, _ := fx.expectedDocs(t)
-		want := fmt.Sprintf("Wrote head.json:\n%s\nha-generations point: head.json now names %s, but lock.json changed after it was read, so it was not written; a box may have taken the lock. Run \"carlos ops ha-generations list shop.example.com\", then point again.\n", head, fx.g5)
+		_, head, _, _ := fx.expectedDocs(t)
+		want := fmt.Sprintf("Wrote head.json:\n%s\nha-generations point: head.json now names %s, the copy of %s, but lock.json changed after the first write, so the last one was not made; a box may have taken the lock. Run \"carlos ops ha-generations list shop.example.com\". If a box has started the host since, do not point again: that would give up its new writes. Otherwise point at %[2]s.\n", head, g8, fx.g5)
 		if code != 1 || !strings.HasSuffix(out, want) {
 			t.Fatalf("exit %d:\n%s\nwant suffix:\n%s", code, out, want)
 		}
@@ -495,5 +583,24 @@ func TestHAGenerationsCommandTree(t *testing.T) {
 	}
 	if !slices.Equal(names, []string{"list", "verify", "point"}) {
 		t.Fatalf("subcommands %v", names)
+	}
+}
+
+// Whenever a box may have taken the host since, the advice never sends the
+// operator straight to a second point: that would give up what the box wrote.
+func TestHAGenerationsPointAdviceAllowsForAWakeSince(t *testing.T) {
+	a := haGenArgs{host: hgHost, gen: "g-5"}
+	const never = "do not point again: that would give up its new writes"
+	if got := writeFailure(&lease.PointWriteError{Doc: "lock.json", Err: errors.New("reset")}, a, lease.PointResult{}); !strings.Contains(got, "whether it landed is unknown: reset") || !strings.Contains(got, never) {
+		t.Errorf("a first write with no answer: %s", got)
+	}
+	if got := (haGenRun{}).refusal(&lease.PointRefusal{Reason: lease.PointLockChanged}, a, hgLoc); !strings.Contains(got, never) {
+		t.Errorf("a lock that changed during verify: %s", got)
+	}
+	got := (haGenRun{}).refusal(&lease.PointRefusal{Reason: lease.PointNotReleased, Owner: "a box"}, a, hgLoc)
+	for _, want := range []string{"If the host started, do not point it.", "If the lock now shows a release, point again.", "If the lock has not changed, the wake was refused before it took the lock"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("an expired lock's refusal lacks %q: %s", want, got)
+		}
 	}
 }
