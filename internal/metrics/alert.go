@@ -137,6 +137,10 @@ type Observation struct {
 	// of its record (ReadVerify). nil is "no reading" and leaves every
 	// verify rule as it was.
 	Verify *VerifyReading
+	// CrashCopies is each host with a database copy a crash left on the box
+	// and how many crashes it stands for. nil is "no reading" and leaves
+	// every ha_crash_copy rule as it was; empty is none.
+	CrashCopies map[string]int
 	// BackhaulSheds is how many hops the edge's backhaul refused since the
 	// last tick (BackhaulShedsSince). nil is no reading and leaves the
 	// backhaul_shed rule as it was.
@@ -481,6 +485,10 @@ func Evaluate(r Rules, st AlertState, obs Observation) (AlertState, []Event) {
 
 	if obs.Verify != nil {
 		events = append(events, evalVerify(out.Rules, obs.Verify, obs.At, st.Box)...)
+	}
+
+	if obs.CrashCopies != nil {
+		events = append(events, evalCrashCopies(out.Rules, obs.CrashCopies, obs.At, st.Box)...)
 	}
 
 	// backhaul_shed: a count over the last tick, so no sustain. It fires

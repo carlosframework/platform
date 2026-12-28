@@ -456,6 +456,22 @@ A host refused with `head_missing` has no `head.json`, and `carlos ops` has no r
 
 A host refused with `lock_not_generations` had its lock taken by a binary below the floor, or edited by hand. Point does not fix it. The host's next wake on a group member with the switch on takes it in generations mode and copies from the folder `head.json` names. Changes the binary below the floor wrote are then not served, and the box later deletes them with the root folder. To find them, list the host's root layout, the files under `instances/<host>/` outside its `g-<number>/` folders, and look for LTX files written after `created_by.at` in `head.json`. If you find any, copy them somewhere safe and ask what to do with them. Then find the box below the floor and roll it forward.
 
+### Recover writes after a crash
+
+When the agent or the box crashes, the next start takes the host's data from the store. Writes the app accepted in about the last second before the crash may not have been uploaded, and the start doesn't use them. The box keeps the old database and files, and raises the `ha_crash_copy` alert. A clean stop, a restart or a release never raises it. Neither does a crash whose host started next on another box.
+
+A copy may hold nothing extra: the box can't tell. To find out, and to recover what it holds, work on the box as the carlos user:
+
+1. Read `/data/.ha-crash/<host>.json` (or `.ha-crash` under `CARLOS_DATA_DIR`). Each entry in `copies` is one crash: `copy` is the old database, `files` is the old files folder and `at` is when the new start found them. The box keeps up to three. If there are three already, it doesn't keep the copy of the next crash. Take the steps below for each entry whose copy is still there.
+2. Copy the database somewhere safe before you open it, with its `-wal` file if there is one. The two names must match: `crash.db` and `crash.db-wal`.
+3. Check the copy with `sqlite3 crash.db 'PRAGMA integrity_check'`.
+4. Get the database the new start began from: `carlos db pull --app <app> --instance <host> --at <time> --out start.db`, with the time from `at`. It can be missing the last few writes that the store had.
+5. Compare the two with `sqldiff start.db crash.db`. Leave out tables whose names start with `_litestream`. Any other difference may be a write that only the copy has: look for it in the live database too, and leave out what is there already. Compare the files folder with the host's current one in the same way.
+6. Give the rows and files to the app's owner, who decides what to do with them. The app has been running since, so never put the copy in place of the live database.
+7. Delete the database copy, its `-wal` file and the files folder, and your own copies. Leave the record file as it is. The alert clears within a few minutes of deleting the last copy.
+
+If the record file can't be read, the alert still fires, but its count may be wrong. The copies are beside the host's database, with `.crash-` in their names. When you have dealt with them, delete the record file. Until then, the box keeps no new copies for that host.
+
 ### Old folders and the clock
 
 After each successful wake, the box deletes folders older than the 7-day restore window plus an hour. It also deletes folders that no `head.json` ever named once they are a day old. Age comes from the storage service's own clock, never the box's. A box with a wrong clock therefore cannot delete data still inside the window. If the storage service returns no time on the lock writes, the wake fails its switch: nothing is deleted, and the host is not served by that wake. If only the switch write returns no time, the box skips deleting and logs `ha_generation_retire_failed`.

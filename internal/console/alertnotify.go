@@ -240,6 +240,13 @@ var alertCopy = map[string]string{
 	"rule.verify_coverage.how_long":   alerting.BoxRuleText["verify_coverage"].HowLong,
 	"rule.verify_coverage.what_to_do": alerting.BoxRuleText["verify_coverage"].WhatToDo,
 
+	// A crash's database copy (#2176), per host: every line is alerting's.
+	"rule.ha_crash_copy.title":      alerting.CrashCopyTitle,
+	"rule.ha_crash_copy.what":       alerting.CrashCopyWhat,
+	"rule.ha_crash_copy.what.none":  alerting.CrashCopyWhatNone,
+	"rule.ha_crash_copy.how_long":   alerting.CrashCopyHowLong,
+	"rule.ha_crash_copy.what_to_do": alerting.CrashCopyWhatToDo,
+
 	// The backhaul refusal rule (#1535): every line is alerting's.
 	"rule.backhaul_shed.title":      alerting.BackhaulShedTitle,
 	"rule.backhaul_shed.what":       alerting.BackhaulShedWhat,

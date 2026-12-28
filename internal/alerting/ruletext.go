@@ -86,12 +86,37 @@ var BoxRuleText = map[string]RuleText{
 		HowLong:  "Nothing is down. Owners see an old test date until it catches up.",
 		WhatToDo: "Give the nightly run more time on that box, or spread its instances over more boxes.",
 	},
+	// ha_crash_copy is per host (#2176): copies of the database that crashes
+	// left are on the box.
+	"ha_crash_copy": {
+		Title:    CrashCopyTitle,
+		HowLong:  CrashCopyHowLong,
+		WhatToDo: CrashCopyWhatToDo,
+	},
 	"backhaul_shed": {
 		Title:    BackhaulShedTitle,
 		HowLong:  BackhaulShedHowLong,
 		WhatToDo: BackhaulShedWhatToDo,
 	},
 }
+
+// The ha_crash_copy rule's words, every one in this block.
+const (
+	CrashCopyTitle   = "Database copy kept after a crash"
+	CrashCopyHowLong = "There is no fixed time. Up to about a second of writes from just before the crash may be only in this copy. The box keeps up to three of these for an instance, and doesn't keep the copy of a later crash."
+	// Plain text and quotes, no backticks: an alert message is plain text.
+	CrashCopyWhatToDo = "Follow \"Recover writes after a crash\" in the region HA runbook. The alert clears when you delete the copies."
+	// CrashCopyWhat and CrashCopyWhatNone open a message; %s is the box.
+	CrashCopyWhat     = "An instance on %s crashed and restarted from the store. The box kept its database from before the crash."
+	CrashCopyWhatNone = "An instance crashed and restarted from the store. Its box kept its database from before the crash."
+	// CrashCopyWhen and CrashCopyThreshold are the Rules page's.
+	CrashCopyWhen      = "A box still has the database an instance left when it crashed. Each instance is its own alert."
+	CrashCopyThreshold = "Fixed at one copy. Not configurable."
+	// CrashCopyValueOne and CrashCopyValue are the last reading: how many
+	// copies there are.
+	CrashCopyValueOne = "1 copy"
+	CrashCopyValue    = "%d copies"
+)
 
 // The backhaul_shed rule's words (#1535), every one in this block: a box
 // refused requests it was forwarding to the box that hosts their app (the

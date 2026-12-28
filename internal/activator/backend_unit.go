@@ -322,6 +322,14 @@ func (b *SplitBackend) StoppedOutside(host string) bool {
 	return ok && so.StoppedOutside(host)
 }
 
+// noteFailedWake passes a failed wake on. Only the exec backend starts HA
+// instances.
+func (b *SplitBackend) noteFailedWake(host string, l Lease) {
+	if n, ok := b.Exec.(failedWakeNoter); ok {
+		n.noteFailedWake(host, l)
+	}
+}
+
 func (b *SplitBackend) pick(rt registry.Route) Backend {
 	if rt.Backing == registry.BackingUnit {
 		return b.Unit
@@ -497,10 +505,12 @@ func (b *SplitBackend) writeHARecord(rt registry.Route, m hafresh.Marker, files 
 }
 
 var (
-	_ haFilesOpener = (*SplitBackend)(nil)
-	_ haReleaser    = (*SplitBackend)(nil)
-	_ haFilesOpener = (*ExecBackend)(nil)
-	_ haReleaser    = (*ExecBackend)(nil)
+	_ haFilesOpener   = (*SplitBackend)(nil)
+	_ haReleaser      = (*SplitBackend)(nil)
+	_ failedWakeNoter = (*SplitBackend)(nil)
+	_ haFilesOpener   = (*ExecBackend)(nil)
+	_ haReleaser      = (*ExecBackend)(nil)
+	_ failedWakeNoter = (*ExecBackend)(nil)
 )
 
 func (b *SplitBackend) Seed(ctx context.Context, rt registry.Route) error {

@@ -94,6 +94,11 @@ func (b *ExecBackend) haReleaseBase(rt registry.Route) hafresh.Marker {
 // empty: that copy is never kept.
 func (b *ExecBackend) writeHARecord(rt registry.Route, m hafresh.Marker, files hostfiles.Baseline) error {
 	p := b.pathsFor(rt)
+	if m.Finalized {
+		if w, ok := b.haWakes.get(rt.Host); ok && w.held != nil {
+			b.noteOver(rt.Host, w.held.GenName())
+		}
+	}
 	if m.Clean {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err := lease.TruncateWAL(ctx, p.dbPath)

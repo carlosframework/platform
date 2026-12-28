@@ -2654,7 +2654,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	return w, err
 }
 
-func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, error) {
+func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance, werr error) {
 	a.mu.Lock()
 	admissionErr := a.tenantStartRefusal(e.route)
 	a.mu.Unlock()
@@ -2991,8 +2991,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 		return w, err
 	}
 	*w.stopOutcome = stopObservation{}
-	acquireCtx := ctx
-	cancelAcquire := func() {}
+	acquireCtx, cancelAcquire := ctx, func() {}
 	if !e.haAcquireUntil.IsZero() {
 		acquireCtx, cancelAcquire = context.WithDeadline(ctx, e.haAcquireUntil)
 	}
@@ -3018,6 +3017,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 		}
 		return w, err
 	}
+	defer a.noteIfFailed(host, lease, &werr)
 	if rt.IsDemo() {
 		if _, ok := lease.(localDemoLease); !ok {
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)

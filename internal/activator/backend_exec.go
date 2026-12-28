@@ -464,6 +464,11 @@ type ExecBackend struct {
 	// host's files are published (<hibernate prefix>/files/0/). Nil: an HA
 	// restore that needs the files fails.
 	FilesStore release.Store
+	// CrashDir is where the box notes each storage generations instance's
+	// last run and the copies its crashes left (hacrash.go, #2176), a
+	// directory of the agent's own outside every instance's tree. Empty
+	// notes nothing and keeps no copy.
+	CrashDir string
 	// EscrowKeys is the box's secrets keys (appconfig.LoadKeys): an
 	// instance's secrets are sealed to the P-256 key's public half and
 	// opened with whichever key the envelope needs. EscrowKeys.P256() nil:

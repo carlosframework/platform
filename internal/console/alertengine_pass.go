@@ -826,6 +826,11 @@ func alertValueText(rule string, value float64) string {
 		return fmt.Sprintf("%d restarts in 10 minutes", int(value))
 	case "backhaul_shed":
 		return fmt.Sprintf(alerting.BackhaulShedValue, int(value))
+	case "ha_crash_copy":
+		if value == 1 {
+			return alerting.CrashCopyValueOne
+		}
+		return fmt.Sprintf(alerting.CrashCopyValue, int(value))
 	case "verify_unverified":
 		// A reason, not a measurement (alerting.VerifyReasons).
 		if label, ok := alerting.VerifyReasonLabel(value); ok {

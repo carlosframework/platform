@@ -195,7 +195,8 @@ func haService(t *testing.T, host string) *haSvc {
 			h.mu.Unlock()
 		}
 	})
-	s.a = newTrackedService(t, Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
+	s.a = newTrackedService(t, Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, &SplitBackend{Exec: b}, // as in production
+		b.Registry)
 	t.Cleanup(s.abandon)
 	return s
 }
@@ -317,7 +318,8 @@ func (s *haSvc) peer(t *testing.T) *haSvc {
 	t.Cleanup(func() { haFixtures.Delete(b) })
 	s2 := &haSvc{t: t, b: b, rt: s.rt, fx: s.fx, ctl: s.ctl, unit: s.unit, owedDir: s.owedDir}
 	s2.wire(b)
-	s2.a = newTrackedService(t, Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
+	s2.a = newTrackedService(t, Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, &SplitBackend{Exec: b}, // as in production
+		b.Registry)
 	t.Cleanup(s2.abandon)
 	return s2
 }

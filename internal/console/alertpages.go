@@ -205,6 +205,10 @@ var alertPageCopy = map[string]string{
 	"rules.when.verify_coverage":   "An instance on a box hasn't had a restore test for more than 7 days.",
 	"rules.th.verify_coverage":     "Fixed at 7 days. Not configurable.",
 
+	// A crash's database copy (#2176); its words are alerting's.
+	"rules.when.ha_crash_copy": alerting.CrashCopyWhen,
+	"rules.th.ha_crash_copy":   alerting.CrashCopyThreshold,
+
 	// The backhaul refusal rule (#1535); its words are alerting's.
 	"rules.when.backhaul_shed": alerting.BackhaulShedWhen,
 	"rules.th.backhaul_shed":   alerting.BackhaulShedThreshold,
@@ -260,7 +264,7 @@ const (
 // the console's. It names every rule in alertRuleLevels
 // (TestAlertRuleOrderCoversEveryRule).
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
-	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed",
+	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed", "ha_crash_copy",
 	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", copyUnhealthyKind,
 	"seal_key", consoleBackupRule, unpaidBoxesRule, overPlacesRule}
 

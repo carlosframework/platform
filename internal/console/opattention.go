@@ -98,6 +98,11 @@ func alertsNotSaid(alerts []FiringAlert, boxes []dashBox, f *status.Fleet) []Fir
 // alertVerifyRule is whether rule is one of the restore test's.
 func alertVerifyRule(rule string) bool { return strings.HasPrefix(alertRuleKind(rule), "verify_") }
 
+// alertHostRule is whether rule's subject is an instance's host.
+func alertHostRule(rule string) bool {
+	return alertVerifyRule(rule) || alertRuleKind(rule) == metrics.CrashCopyRule
+}
+
 // alertAttentionItems is one item per open incident in alerts, in incident
 // order. A box in boxes (the Boxes rows) links to its row; any other is
 // plain text. The restore-test rules name their subject host in the rule
@@ -142,9 +147,11 @@ func (s *Server) alertAttention(group []FiringAlert, boxes []dashBox, now time.T
 		out.WhatToDo = alertRuleCopy(rule, "what_to_do")
 	}
 	var refs []attentionRef
+	if alertHostRule(rule) {
+		refs = s.verifyRefs(rule)
+	}
 	if alertVerifyRule(rule) {
 		out.BackupsHref = "/fleet/backups"
-		refs = s.verifyRefs(rule)
 		if alertRuleKind(rule) == "verify_unverified" {
 			for _, a := range group {
 				if !a.HasValue {

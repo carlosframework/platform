@@ -50,7 +50,8 @@ type systemIncidentChecks struct {
 // (verify_unverified@<host>). Account and App are the sqid and the app name
 // a restore-test rule's host names, AccountName the account's name when it
 // is found. ReasonCode and Reason are set only for a restore test that is
-// not running. Since is the earliest time a member now firing began, which
+// not running, Reading only for the copies crashes left: how many there
+// are. Since is the earliest time a member now firing began, which
 // can be after OpenedAt once a flapping incident fires again; OpenedAt when
 // the engine has not said.
 type systemIncident struct {
@@ -72,6 +73,7 @@ type systemIncident struct {
 	App         string     `json:"app,omitempty"`
 	ReasonCode  string     `json:"reason_code,omitempty"`
 	Reason      string     `json:"reason,omitempty"`
+	Reading     string     `json:"reading,omitempty"`
 	HowLong     string     `json:"how_long,omitempty"`
 	WhatToDo    string     `json:"what_to_do,omitempty"`
 	URL         string     `json:"url"`
@@ -187,7 +189,7 @@ func (s *Server) systemIncidentOf(in alertIncident, firing []FiringAlert) system
 	if _, ok := alertCopy["rule."+kind+".what_to_do"]; ok {
 		out.HowLong, out.WhatToDo = alertRuleCopy(in.Rule, "how_long"), alertRuleCopy(in.Rule, "what_to_do")
 	}
-	if app, sqid, ok := s.verifyHost(in.Rule); ok && alertVerifyRule(in.Rule) {
+	if app, sqid, ok := s.verifyHost(in.Rule); ok && alertHostRule(in.Rule) {
 		out.App, out.Account = app, sqid
 		if acct, err := s.store.OperatorAccountBySqid(sqid); err != nil {
 			log.Printf("console: incident %d account %q: %v", in.ID, sqid, err)
@@ -196,6 +198,7 @@ func (s *Server) systemIncidentOf(in alertIncident, firing []FiringAlert) system
 		}
 	}
 	var since time.Time
+	copies, unread := 0.0, 0
 	for _, f := range firing {
 		if !f.Since.IsZero() && (since.IsZero() || f.Since.Before(since)) {
 			since = f.Since
@@ -203,6 +206,13 @@ func (s *Server) systemIncidentOf(in alertIncident, firing []FiringAlert) system
 		if kind == "verify_unverified" && f.HasValue && out.ReasonCode == "" {
 			out.ReasonCode, out.Reason = verifyReason(f.Value)
 		}
+		copies += f.Value
+		if !f.HasValue {
+			unread++
+		}
+	}
+	if kind == metrics.CrashCopyRule && len(firing) > 0 && unread == 0 { // each box counts its own
+		out.Reading = alertValueText(in.Rule, copies)
 	}
 	if !since.IsZero() {
 		out.Since = since

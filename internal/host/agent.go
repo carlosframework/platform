@@ -290,6 +290,19 @@ func RunAgent(args []string) {
 	})
 }
 
+// setStartRecords opens what this box notes of each instance's last run, in
+// the agent's own directory, outside every instance's tree.
+func setStartRecords(eb *activator.ExecBackend, dd string) {
+	// Replicate before start (#1290): without its clean records nothing is
+	// trusted and every start takes a full image.
+	if err := lease.SetContinuityDir(filepath.Join(dd, ".continuity")); err != nil {
+		log.Printf("agent: continuity records: %v (every start takes a full image)", err)
+	}
+	// The local copies crashes left behind (#2176): the metrics loop
+	// raises ha_crash_copy from the same directory.
+	eb.CrashDir = crashDir(dd)
+}
+
 func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.InheritedListeners) {
 	_, sandboxEffective, sandboxErr := execSandboxConfig(os.Getenv)
 	if sandboxErr != nil {
@@ -625,12 +638,7 @@ func runAgent(args []string, buildClaims ClaimFactory, inheritedListeners *edge.
 		if err := lease.SetObligationDir(filepath.Join(dd, ".ha-owed")); err != nil {
 			log.Printf("agent: region HA: obligation store: %v (every HA wake on this box refuses until it opens)", err)
 		}
-		// Replicate before start (#1290): clean records live in the agent's
-		// own directory, outside every instance's tree. Without it nothing
-		// is trusted and every start takes a full image.
-		if err := lease.SetContinuityDir(filepath.Join(dd, ".continuity")); err != nil {
-			log.Printf("agent: continuity records: %v (every start takes a full image)", err)
-		}
+		setStartRecords(eb, dd)
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
 		}

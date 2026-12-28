@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/crashcopy"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
@@ -571,6 +572,8 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 		GeoIP:    geoIPAlertReading(latest.At),
 		Restarts: extra.restarts,
 		Verify:   extra.verify,
+		// ha_crash_copy (#2176): the crash copies left on this box.
+		CrashCopies: extra.crashCopies,
 		// backhaul_shed (#1535): refusals since the last tick.
 		BackhaulSheds: extra.backhaulSheds,
 	}
@@ -645,6 +648,9 @@ type alertReadings struct {
 	// verify is the restore drill's standing, read from its local copy
 	// each tick (verifyWatch); nil leaves the verify rules as they were.
 	verify *metrics.VerifyReading
+	// crashCopies is each host with a crash's copy on this box and how many
+	// crashes it stands for (crashWatch); nil leaves its rules as they were.
+	crashCopies map[string]int
 	// demoFill is a demo box's highest use of /data's blocks and inodes and
 	// /run's bytes and inodes, and which it was (demoDiskFill); the disk
 	// rule reads the higher of it and the data disk's blocks. nil on any
@@ -728,6 +734,42 @@ func (w *verifyWatch) read(at time.Time) *metrics.VerifyReading {
 		log.Printf("agent: restore test record: %v; its alerts hold until it reads", err)
 	}
 	return v
+}
+
+// crashDir is where the wakes on this box record the local copy a crash
+// left behind (internal/crashcopy), under the agent's data directory.
+func crashDir(data string) string { return filepath.Join(data, ".ha-crash") }
+
+// crashWatch reads the crash records for the alert rules. Like verifyWatch
+// it logs a failed read once and reads nothing on an agent run as root. A
+// record that does not read raises its own host's alert; a directory that
+// does not holds them all.
+type crashWatch struct {
+	dir     string
+	lastErr string
+}
+
+func newCrashWatch(euid int, dir func() string) *crashWatch {
+	if !drillRecordsArmed(euid) {
+		return &crashWatch{}
+	}
+	return &crashWatch{dir: dir()}
+}
+
+func (w *crashWatch) read() map[string]int {
+	if w.dir == "" {
+		return nil
+	}
+	out, err := crashcopy.Kept(w.dir)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	if msg != "" && msg != w.lastErr {
+		log.Printf("agent: crash records: %v", err)
+	}
+	w.lastErr = msg
+	return out
 }
 
 // diskAlertFrac is the disk rule's line on a disk of total bytes: the
@@ -1084,8 +1126,9 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 	if verify.path == "" {
 		log.Printf("agent: restore test record: agent runs as root, so its alerts are off")
 	}
+	crashes := newCrashWatch(euid, func() string { return crashDir(dataDir()) })
 	restartTick := func(at time.Time) alertReadings {
-		extra := alertReadings{restarts: restarts.tick(at, probes.restarts()), verify: verify.read(at)}
+		extra := alertReadings{restarts: restarts.tick(at, probes.restarts()), verify: verify.read(at), crashCopies: crashes.read()}
 		if probes.demoDisk != nil {
 			extra.demoFill = demoDiskFill(probes.demoDisk())
 		}

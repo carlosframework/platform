@@ -893,6 +893,9 @@ func (b *ExecBackend) restoreHAGenerations(ctx context.Context, rt registry.Rout
 			}
 			keep, reason = false, hafresh.KeepFilesGen
 		}
+		if err := b.keepCrashCopy(p, host, v, take, lifetime); err != nil {
+			return false, fmt.Errorf("%s: keep the copy a crash left: %w", host, err)
+		}
 		if err := b.setAside(p, host); err != nil {
 			return false, fmt.Errorf("%s: set aside the local copy: %w", host, err)
 		}
@@ -915,6 +918,7 @@ func (b *ExecBackend) restoreHAGenerations(ctx context.Context, rt registry.Rout
 	if err != nil {
 		return false, fmt.Errorf("%s: files fence: %w", host, err)
 	}
+	b.noteStart(p, host, lifetime, take)
 	if err := take.Switch(ctx); err != nil {
 		return false, fmt.Errorf("%s: switch head.json to %s: %w", host, take.Generation, err)
 	}
