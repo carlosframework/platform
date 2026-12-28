@@ -3,6 +3,114 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.76.0",
+      "date": "2026-12-28",
+      "sha": "33ba54b0a5a761279ac3bd42fe186e0465e12cf6",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.76.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **A high-availability (HA) app no longer stores a broken snapshot as it starts.** v0.74.0 fixed daily snapshots, but an HA app starting from a restored copy could still store one that mixed two moments. It now throws that copy away and reads the database again.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **Writes left behind by a crash are kept for you to recover.** This applies to HA instances that use storage generations. When the box or its agent crashes, the next start uses the data in storage, which can lack about the last second of writes. The box now keeps the old database and files, up to three crashes for each instance, and raises the `ha_crash_copy` alert. Follow \"Recover writes after a crash\" in the region HA runbook to see what a copy holds. The alert clears once you delete it."
+      },
+      "changes": [
+        {
+          "sha": "33ba54b0a5a761279ac3bd42fe186e0465e12cf6",
+          "date": "2026-12-28",
+          "subject": "activator: a crash test keeps no value it never reads (#2176)",
+          "branch": "ha-crash-lint",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-crash-lint",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 2176,
+              "title": "A start in storage generations leaves out what only a snapshot has, and says nothing",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "877e9fc475b782a59a6dc24e8753b4bb3e79d2f7",
+          "date": "2026-12-28",
+          "subject": "changelog: v0.75.0",
+          "branch": "changelog-v0.75.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.75.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "713eba187c1178308ab91399aec00b4e252fe8fb",
+          "date": "2026-12-28",
+          "subject": "activator: a crashed run's data is kept, and raises an incident (#2176)",
+          "branch": "ha-crash-incident-2",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-crash-incident-2",
+          "commits": 15,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2176,
+              "title": "A start in storage generations leaves out what only a snapshot has, and says nothing",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "5036e75ed044bd08782b46cab73753ca7e7cac56",
+          "date": "2026-12-28",
+          "subject": "litestream, lease: a start's own snapshot is of one moment (#2144)",
+          "branch": "ha-start-snapshot-2",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-start-snapshot-2",
+          "commits": 13,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2144,
+              "title": "A snapshot can store the wrong page when the WAL restarts during its upload",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.75.0",
       "date": "2026-12-28",
       "sha": "947f7385ef3b72d52f7d12a1a304ca6a310d162f",
