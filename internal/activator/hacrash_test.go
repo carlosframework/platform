@@ -143,7 +143,7 @@ func TestACrashKeepsACopy(t *testing.T) {
 	want := []int{12}
 	for i := range 3 {
 		next = next.crash(t, u, 10, 6+i)
-		if e, err = next.wakeForTest(ctx); err != nil {
+		if _, err = next.wakeForTest(ctx); err != nil {
 			t.Fatal(err)
 		}
 		requireRows(t, next, 10)
