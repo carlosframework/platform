@@ -197,7 +197,7 @@ func besideOurOwnWork(t *testing.T, stop bool, beside string, commits int, open 
 	s.db.Replica.Client = c
 	var err error
 	if stop {
-		_, err = writeSnapshot(ctx, s.db)
+		_, _, err = writeSnapshot(ctx, s.db)
 	} else {
 		err = startProtected(ctx, s.db, newestLocalL0(s.db), false, false)
 	}
@@ -308,20 +308,431 @@ func oldReader(t *testing.T, before string, commits int) {
 			s.touch(40 + i)
 		}
 	}
-	if _, err := c.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, r); err != nil {
-		t.Fatal(err)
-	}
-	if before == "the app's checkpoint" && commits == 20 {
+	_, err = c.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, r)
+	if before == "the app's checkpoint" && commits > 0 {
 		// The app had put its whole log into the database file, so our read
 		// lock is on that alone, and its commits start the log again under the
-		// reader. A start did this before, and still does.
-		t.Log("known: this one can be of no one moment")
+		// reader. What was read can be of no one moment: it must not be kept.
+		if !errors.Is(err, litestream.ErrWALChanged) {
+			t.Fatalf("a snapshot whose log began again: %v", err)
+		}
+		if have, err := s.db.Replica.MaxLTXFileInfo(ctx, litestream.SnapshotLevel); err != nil || have.MaxTXID >= pos.TXID {
+			t.Fatalf("it is in the replica: 1-%s, %v", have.MaxTXID, err)
+		}
 		return
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	c.wantCopy(s, s.db.SyncAndWait)
 	if before == "a daily one during it" {
 		<-during
 	}
+}
+
+// The app puts its whole log into the database file just before a start's first
+// sync, and its commits start the log again while the start's snapshot is read
+// (#2144). The start drops that one and stores another, which is whole; and an
+// upload that fails for any other reason still fails the start.
+func TestAStartReadsItsSnapshotAgainWhenTheLogBeginsAgain(t *testing.T) {
+	t.Parallel()
+	for _, commits := range []int{1, 20} {
+		for _, fenced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d commits/fenced=%v", commits, fenced), func(t *testing.T) {
+				t.Parallel()
+				g := newGapDB(t, "")
+				g.touch(1)
+				g.sync()
+				s := g.nextBox()
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+				defer cancel()
+				release := s.db.HoldSnapshots() // as Replicate does
+				defer release()
+				s.exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+				tries := &everySnapshot{ReplicaClient: s.db.Replica.Client, dir: t.TempDir(), meanwhile: func(int) {
+					for i := range commits {
+						s.touch(40 + i)
+					}
+				}}
+				s.db.Replica.Client = tries
+				if err := startProtected(ctx, s.db, newestLocalL0(s.db), false, fenced); err != nil {
+					t.Fatal(err)
+				}
+				if at := s.db.Replica.Pos(); fenced && at.TXID < tries.last {
+					t.Fatalf("a fenced start did not wait for its upload to %s: %s", tries.last, at.TXID)
+				}
+				if tries.n != 2 {
+					t.Fatalf("%d snapshots read, want the one that was dropped and one more", tries.n)
+				}
+				release()
+				kept := &slowSnapshot{copyTo: filepath.Join(tries.dir, "2")}
+				kept.wantCopy(s, s.db.SyncAndWait)
+				s.sync()
+				s.wantWhole()
+			})
+		}
+	}
+}
+
+// What the app does between the copy of its log and the reading of the pages
+// isn't in the snapshot: it is of its own position, and no later one. Nor is it
+// where a checkpoint of ours left no read lock, and the app's own could put
+// anything in the database file; or where the log that began again is shorter
+// than the last one.
+func TestASnapshotReadersPositionIsWhatItHolds(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"as it is", "no read lock", "a log that is cut"} {
+		for _, commits := range []int{1, 20} {
+			t.Run(fmt.Sprintf("%s/%d commits", state, commits), func(t *testing.T) {
+				t.Parallel()
+				g := newGapDB(t, "")
+				g.touch(1)
+				g.sync()
+				s := g.nextBox()
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+				defer cancel()
+				if state == "a log that is cut" {
+					s.exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+				}
+				if err := firstSync(ctx, s.db, false); err != nil {
+					t.Fatal(err)
+				}
+				if state == "no read lock" {
+					lost := errors.New("no read lock")
+					s.hook = func(step string) error {
+						if step == "pinned" {
+							return lost
+						}
+						return nil
+					}
+					if err := s.db.Checkpoint(ctx, litestream.CheckpointModePassive); !errors.Is(err, lost) {
+						t.Fatalf("checkpoint = %v", err)
+					}
+					s.touch(41) // so that the next lock is on a frame
+				}
+				write := func(checkpoint bool) {
+					if state == "a log that is cut" {
+						s.exec(`PRAGMA journal_size_limit = 0`)
+					}
+					for i := range commits {
+						s.touch(40 + i)
+					}
+					s.exec(`DELETE FROM t WHERE id = 7`)
+					if checkpoint {
+						s.exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+					}
+				}
+				begun := false
+				s.hook = func(step string) error {
+					if step == "reader begun" {
+						begun = true
+						if state != "a log that is cut" {
+							write(true)
+						}
+					}
+					return nil
+				}
+				pos, r, err := s.db.SnapshotReader(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !begun {
+					t.Fatal("the reader has no such step")
+				}
+				size := func() int64 {
+					fi, err := os.Stat(s.path + "-wal")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return fi.Size()
+				}
+				before := size()
+				c := &slowSnapshot{ReplicaClient: s.db.Replica.Client, copyTo: t.TempDir(), meanwhile: func() { write(state != "a log that is cut") }}
+				_, err = c.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, r)
+				if state == "a log that is cut" {
+					if after := size(); commits == 1 && after >= before {
+						t.Fatalf("case not reached: the log had %d bytes and has %d", before, after)
+					}
+					if !errors.Is(err, litestream.ErrWALChanged) {
+						t.Fatalf("a snapshot whose log began again: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.hook = nil
+				c.wantCopy(s, s.db.SyncAndWait)
+			})
+		}
+	}
+}
+
+// A second snapshot that fails for another reason fails the start, whatever
+// older one the replica holds.
+func TestAStartsSecondSnapshotMustBeStored(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"upload", "read"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			g := newGapDB(t, "")
+			g.touch(1)
+			g.sync()
+			if _, err := g.db.Snapshot(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s := g.nextBox()
+			defer s.db.HoldSnapshots()()
+			s.exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+			out := errors.New("the second one fails")
+			readers := 0
+			s.hook = func(step string) error {
+				if step == "reader begun" {
+					if readers++; readers == 2 && kind == "read" {
+						return out
+					}
+				}
+				return nil
+			}
+			s.db.Replica.Client = &everySnapshot{ReplicaClient: s.db.Replica.Client, dir: t.TempDir(), meanwhile: func(int) { s.touch(40) },
+				refuse: func(n int) error {
+					if n == 2 && kind == "upload" {
+						return out
+					}
+					return nil
+				}}
+			if err := startProtected(t.Context(), s.db, newestLocalL0(s.db), false, true); !errors.Is(err, out) {
+				t.Fatalf("start = %v, want the failure", err)
+			}
+		})
+	}
+}
+
+// restartsUnder is a start whose app put its whole log into the database file
+// before it, and begins the log again with write under the first snapshot.
+func restartsUnder(t *testing.T, write func(s *gapDB)) (*gapDB, *everySnapshot) {
+	t.Helper()
+	g := newGapDB(t, "")
+	g.exec(`CREATE TABLE big (id INTEGER PRIMARY KEY, b BLOB)`)
+	g.exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 400) INSERT INTO big SELECT i, randomblob(3000) FROM c`)
+	g.sync()
+	s := g.nextBox()
+	t.Cleanup(s.db.HoldSnapshots())
+	s.exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	c := &everySnapshot{ReplicaClient: s.db.Replica.Client, dir: t.TempDir(), meanwhile: func(n int) {
+		if n == 1 {
+			write(s)
+		}
+	}}
+	s.db.Replica.Client = c
+	return s, c
+}
+
+// An app's write that is cancelled begins the log again too, and nothing in it
+// is ever copied: the start's snapshot is of the position before it.
+func TestACancelledWriteUnderAStartsSnapshot(t *testing.T) {
+	t.Parallel()
+	s, c := restartsUnder(t, func(s *gapDB) {
+		tx, err := s.connect("cache_size(10) cache_spill(1)").BeginTx(t.Context(), nil)
+		if err == nil {
+			_, err = tx.ExecContext(t.Context(), `UPDATE big SET b = randomblob(3000)`)
+			err = errors.Join(err, tx.Rollback())
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	if err := startProtected(t.Context(), s.db, newestLocalL0(s.db), false, true); err != nil {
+		t.Fatal(err)
+	}
+	if c.n != 2 {
+		t.Fatalf("case not reached: %d snapshots", c.n)
+	}
+	kept := &slowSnapshot{copyTo: filepath.Join(c.dir, "2")}
+	kept.wantCopy(s, s.db.SyncAndWait)
+	s.wantWhole()
+}
+
+// uploadGate holds each upload to level 0 past the TXID after.
+type uploadGate struct {
+	litestream.ReplicaClient
+	after   ltx.TXID
+	reached chan struct{} // closed at the first one held
+	once    sync.Once
+	open    chan struct{}
+}
+
+func (c *uploadGate) WriteLTXFile(ctx context.Context, level int, lo, hi ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == 0 && hi > c.after {
+		c.once.Do(func() { close(c.reached) })
+		select {
+		case <-c.open:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return c.ReplicaClient.WriteLTXFile(ctx, level, lo, hi, r)
+}
+
+// A fenced start waits for the upload to the position of the snapshot it kept,
+// not of the one that was dropped.
+func TestAFencedStartWaitsForItsLastSnapshotsUpload(t *testing.T) {
+	t.Parallel()
+	gate := &uploadGate{reached: make(chan struct{}), open: make(chan struct{})}
+	s, c := restartsUnder(t, func(s *gapDB) {
+		pos, err := s.db.Pos()
+		if err != nil {
+			t.Error(err)
+		}
+		s.sync() // all there is before the log begins again
+		gate.after = pos.TXID
+		s.touch(40)
+	})
+	gate.ReplicaClient, c.ReplicaClient = c.ReplicaClient, gate
+	gate.after = 1 << 40
+	done := make(chan error, 1)
+	go func() { done <- startProtected(t.Context(), s.db, newestLocalL0(s.db), false, true) }()
+	select {
+	case <-gate.reached:
+	case err := <-done:
+		t.Fatalf("the start did not wait for its own upload: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the start went on without its upload: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(gate.open)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if at := s.db.Replica.Pos(); at.TXID < c.last || c.last <= gate.after {
+		t.Fatalf("uploaded to %s, the snapshot is of %s, the dropped one of %s", at.TXID, c.last, gate.after)
+	}
+}
+
+// The log begins again, and shorter, while the reader's own copy of it is at
+// work: that is a snapshot to read again, not a failure.
+func TestALogCutUnderTheReadersCopyIsReadAgain(t *testing.T) {
+	t.Parallel()
+	s, c := restartsUnder(t, func(*gapDB) {})
+	s.exec(`PRAGMA journal_size_limit = 0`)
+	if err := firstSync(t.Context(), s.db, false); err != nil {
+		t.Fatal(err)
+	}
+	cut := false
+	s.hook = func(step string) error {
+		if step == "wal size read" && !cut {
+			cut = true
+			s.touch(40)
+		}
+		return nil
+	}
+	if _, _, err := writeSnapshot(t.Context(), s.db); !cut || !errors.Is(err, litestream.ErrWALChanged) || !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("cut %v: %v", cut, err)
+	}
+	if _, _, err := writeSnapshot(t.Context(), s.db); err != nil || c.n != 1 {
+		t.Fatalf("read again: %v, %d stored", err, c.n)
+	}
+	s.sync()
+	s.wantWhole()
+}
+
+// hungListing is a store that never answers a listing of one level.
+type hungListing struct {
+	litestream.ReplicaClient
+	level int
+	began chan struct{}
+}
+
+func (c *hungListing) LTXFiles(ctx context.Context, level int, seek ltx.TXID, meta bool) (ltx.FileIterator, error) {
+	if level == c.level {
+		close(c.began)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, meta)
+}
+
+// A listing of the store that hangs, as a compaction's can, holds up no copy of
+// the log, and so no start.
+func TestAListingThatHangsHoldsUpNoCopy(t *testing.T) {
+	t.Parallel()
+	g := newGapDB(t, "")
+	g.touch(1)
+	g.sync()
+	c := &hungListing{ReplicaClient: g.db.Replica.Client, level: 3, began: make(chan struct{})}
+	g.db.Replica.Client = c
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	listed := make(chan error, 1)
+	go func() { _, err := g.db.MaxLTXFileInfo(ctx, 3); listed <- err }()
+	<-c.began
+	g.touch(2)
+	copied := make(chan error, 1)
+	go func() { copied <- g.db.Sync(t.Context()) }()
+	select {
+	case err := <-copied:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Error("the copy waits for the listing")
+	}
+	stop()
+	if err := <-listed; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the listing: %v", err)
+	}
+}
+
+// A copy of the log ends with its context.
+func TestACopyOfTheLogEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+	g := newGapDB(t, "")
+	g.touch(1)
+	g.sync()
+	g.touch(2)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	g.hook = func(step string) error {
+		if step == "mapped" {
+			cancel()
+		}
+		return nil
+	}
+	if err := g.db.Sync(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("sync = %v", err)
+	}
+	g.hook = nil
+	g.sync()
+	g.wantWhole()
+}
+
+// everySnapshot pauses each snapshot after its first byte, and keeps a copy of
+// the nth under dir/n.
+type everySnapshot struct {
+	litestream.ReplicaClient
+	dir       string
+	n         int
+	meanwhile func(n int)
+	refuse    func(n int) error // nil: none is refused
+	last      ltx.TXID          // the newest one's
+}
+
+func (c *everySnapshot) WriteLTXFile(ctx context.Context, level int, lo, hi ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level != litestream.SnapshotLevel {
+		return c.ReplicaClient.WriteLTXFile(ctx, level, lo, hi, r)
+	}
+	c.n++
+	c.last = hi
+	n := c.n
+	if c.refuse != nil {
+		if err := c.refuse(n); err != nil {
+			return nil, err
+		}
+	}
+	one := &slowSnapshot{ReplicaClient: c.ReplicaClient, copyTo: filepath.Join(c.dir, fmt.Sprint(n)), meanwhile: func() { c.meanwhile(n) }}
+	return one.WriteLTXFile(ctx, level, lo, hi, r)
 }
 
 // hungSnapshot is a store that never takes a snapshot.

@@ -390,6 +390,9 @@ func TestNoSnapshotOfAClosedDatabase(t *testing.T) {
 	if _, err := g.db.Snapshot(t.Context()); !errors.Is(err, litestream.ErrDBNotReady) {
 		t.Errorf("snapshot = %v, want that it is not ready", err)
 	}
+	if _, _, err := g.db.SnapshotReader(t.Context()); !errors.Is(err, litestream.ErrDBNotReady) {
+		t.Errorf("a start's or a stop's = %v, want that it is not ready", err)
+	}
 	if runtime.GOOS != "linux" {
 		return // it reads /proc/self/fd
 	}

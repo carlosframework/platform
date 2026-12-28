@@ -461,6 +461,13 @@ func TestAFirstCommitThatIsDamagedGetsNoFullImage(t *testing.T) {
 			if err := stop(); err != nil {
 				t.Fatal(err)
 			}
+			if read {
+				// Nor does a planned stop's own, which takes no write lock: what
+				// is in the database file is past its position.
+				if _, _, err := writeSnapshot(t.Context(), g.db); err == nil {
+					t.Error("a stop's snapshot holds what was not copied")
+				}
+			}
 			_, err := g.db.Snapshot(t.Context())
 			if read && err != nil { // it starts the WAL again, for the one after it
 				_, err = g.db.Snapshot(t.Context())

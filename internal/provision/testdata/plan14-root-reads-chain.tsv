@@ -472,3 +472,4 @@ plan14-root-reads-import-account-guard-2117.tsv	84f8d1930f0e972b2fae1049e021cb5f
 plan14-root-reads-ha-small-fixes.tsv	2324549ace5fb3a3e62e382e3e17b008fe34bc91a2657a85b8254c6fdd74256a
 plan14-root-reads-ha-lease-fixes.tsv	6c1f57676c1d3d3ff006008dd63be4438b67845dbdfa0aee3f9675abb7bc0124
 plan14-root-reads-ha-point-copy.tsv	d548717c4ade8b70c57f7549e92a64e0908b690caa1c9d595f9ea42578c4ec99
+plan14-root-reads-ha-start-snapshot.tsv	c336983c20ac1b2a1450e51ff304bd6cc00e05d271877c5610920fcc86b7d2c3

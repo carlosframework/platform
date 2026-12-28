@@ -96,7 +96,8 @@ type DB struct {
 	// last file info for each level
 	maxLTXFileInfos struct {
 		sync.Mutex
-		m map[int]*ltx.FileInfo
+		m     map[int]*ltx.FileInfo
+		drops int // carlos #2144: how often something was dropped from m
 	}
 
 	// Cached position from the latest L0 LTX file.
@@ -521,6 +522,7 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	// Clear cached LTX file info
 	db.maxLTXFileInfos.Lock()
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+	db.maxLTXFileInfos.drops++
 	db.maxLTXFileInfos.Unlock()
 
 	db.resumed.Store(0) // CARLOS patch: its marker went with the files
@@ -1836,6 +1838,10 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 		return info, nil
 	}
 
+	if err := db.step("wal size read"); err != nil {
+		return info, err
+	}
+
 	// If we can't verify the last page is in the last LTX file, then we need to snapshot.
 	lastPageMatch, err := db.lastPageMatch(ctx, dec, prevWALOffset, frameSize)
 	if err != nil {
@@ -1873,6 +1879,9 @@ func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset
 	// Verify that the last page in the WAL exists in the last LTX file.
 	buf := make([]byte, dec.Header().PageSize)
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, err // carlos #2144: the file can be large
+		}
 		var hdr ltx.PageHeader
 		if err := dec.DecodePage(&hdr, buf); errors.Is(err, io.EOF) {
 			return false, nil // page not found in LTX file
@@ -2055,7 +2064,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		var pfmError *PrevFrameMismatchError
 		if rd, err = NewWALReaderWithOffset(ctx, walFile, info.offset, info.salt1, info.salt2, walReaderLogger); errors.As(err, &pfmError) && errors.Is(err, io.EOF) {
 			db.fullNextSync.Store(true)
-			return result, fmt.Errorf("%w: %w", errWALChanged, err)
+			return result, fmt.Errorf("%w: %w", ErrWALChanged, err)
 		} else if err != nil {
 			return result, fmt.Errorf("new wal reader with offset: %w", err)
 		}
@@ -2084,7 +2093,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if same, err := db.walHasSalts(info.salt1, info.salt2); err != nil {
 		return result, fmt.Errorf("re-read wal header: %w", err)
 	} else if !same {
-		return result, errWALChanged
+		return result, ErrWALChanged
 	}
 	if err := db.step("mapped"); err != nil {
 		return result, err
@@ -2210,7 +2219,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if same, err := db.walHasSalts(info.salt1, info.salt2); err != nil {
 		return result, fmt.Errorf("re-read wal header: %w", err)
 	} else if !same {
-		return result, errWALChanged
+		return result, ErrWALChanged
 	}
 
 	// Sync & close LTX file.
@@ -2233,6 +2242,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if err := os.Rename(tmpFilename, filename); err != nil {
 		db.maxLTXFileInfos.Lock()
 		delete(db.maxLTXFileInfos.m, 0) // clear cache if in unknown state
+		db.maxLTXFileInfos.drops++
 		db.maxLTXFileInfos.Unlock()
 		db.invalidatePosCache()
 		return result, fmt.Errorf("rename ltx file: %w", err)
@@ -2277,9 +2287,10 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	return result, nil
 }
 
-// errWALChanged is a sync that published nothing, because the WAL is not the
-// one that verify decided about.
-var errWALChanged = errors.New("the wal restarted while it was read; not kept")
+// ErrWALChanged is a sync that published nothing, because the WAL is not the
+// one that verify decided about, or a SnapshotReader that ended early, because
+// it is not the one the pages were noted in.
+var ErrWALChanged = errors.New("the wal restarted while it was read; not kept")
 
 // walHasSalts reports whether the WAL still has these salts.
 func (db *DB) walHasSalts(salt1, salt2 uint32) (bool, error) {
@@ -2347,6 +2358,9 @@ func (db *DB) writeLTXFromWAL(ctx context.Context, enc *ltx.Encoder, walFile *os
 
 	data := make([]byte, db.pageSize)
 	for _, pgno := range pgnos {
+		if err := ctx.Err(); err != nil {
+			return err // carlos #2144
+		}
 		offset := pageMap[pgno]
 
 		db.Logger.Log(ctx, internal.LevelTrace, "encode page from wal", "txid", enc.Header().MinTXID, "offset", offset, "pgno", pgno, "type", "walonly")
@@ -2672,62 +2686,62 @@ func (db *DB) checkpointRow(ctx context.Context, q interface {
 	return row, nil
 }
 
-// SnapshotReader returns the current position of the database & a reader that
-// contains a full database snapshot. It is for a start and a planned stop. It
-// notes where the pages are in the WAL and reads them as fast as the upload
-// takes them, so the WAL must not begin again meanwhile. Until the reader has
-// been read to its end or closed, no checkpoint and no snapshot of ours runs:
-// whoever asks for it must do one of the two.
+// SnapshotReader copies what the WAL holds and returns that position and a
+// reader of the database there. It is for a start and a planned stop: unlike
+// DB.Snapshot, the daily one, it commits nothing and does not ask for the
+// write lock, so an app that keeps a write open does not hold it up. Until the
+// reader has been read to its end or closed, no checkpoint and no snapshot of
+// ours runs: whoever asks for it must do one of the two.
 //
-// carlos patch. litestream 0.5.14 let the checkpoint lock go when this
-// returned, while the encoder below still read. An app that has put its whole
-// WAL into the database file just before our first sync can still start it
-// again under this. DB.Snapshot, the daily one, reads another way and can't be
-// caught by that (beginSnapshot).
-func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
+// carlos patch. What it reads is of one moment, because our read lock is never
+// past the position:
+//
+//   - Pages committed up to the position come from the WAL, and nothing after
+//     it is looked at.
+//   - The rest come from the database file, where no checkpoint puts anything
+//     past the read lock.
+//   - With the read lock on a frame the WAL can't begin again. With it on the
+//     database file alone, after an app put its whole WAL there, the next
+//     commit does begin it again. The reader then ends with ErrWALChanged
+//     instead of the file's end.
+func (db *DB) SnapshotReader(ctx context.Context) (_ ltx.Pos, _ io.Reader, err error) {
 	db.execMu.Lock()
-	pageSize := db.PageSize()
-	// A snapshot that began just before this may have left the WAL for the next
-	// commit to start again, under this one.
-	err := db.payOwedRow(ctx)
-	var pos ltx.Pos
-	if err == nil {
-		pos, err = db.Pos()
+	defer db.execMu.Unlock()
+	if !db.IsOpen() { // the copy below would open it again
+		return ltx.Pos{}, nil, &DBNotReadyError{Reason: "database closed"}
 	}
-	release := db.HoldSnapshots()
-	db.execMu.Unlock()
-	encoding := false
-	defer func() {
-		if !encoding {
-			release()
-		}
-	}()
-
-	if pageSize == 0 {
+	if db.PageSize() == 0 {
 		db.Logger.Debug("page size not initialized yet", "pageSize", 0)
 		return ltx.Pos{}, nil, &DBNotReadyError{Reason: "page size not initialized"}
 	}
-	if err != nil {
-		return pos, nil, fmt.Errorf("pos: %w", err)
+	// A snapshot that began just before this may have left the WAL for the next
+	// commit to start again, under this one.
+	if err := db.payOwedRow(ctx); err != nil {
+		return ltx.Pos{}, nil, err
 	}
 
-	db.Logger.Debug("snapshot", "txid", pos.TXID.String())
-
-	// Prevent internal checkpoints during sync.
+	// Both under execMu, as a checkpoint and a daily snapshot take it.
+	release := db.HoldSnapshots()
 	db.chkMu.RLock()
+	encoding := false
 	defer func() {
 		if !encoding {
 			db.chkMu.RUnlock()
+			release()
 		}
 	}()
-
-	// TODO(ltx): Read database size from database header.
-
-	fi, err := db.f.Stat()
+	start, err := db.beginSnapshotReader(ctx)
 	if err != nil {
-		return pos, nil, err
+		return ltx.Pos{}, nil, err
 	}
-	commit := uint32(fi.Size() / int64(pageSize))
+	db.Logger.Debug("snapshot", "txid", start.pos.TXID.String(), "walEnd", start.walEnd)
+	if err := db.step("reader begun"); err != nil {
+		return ltx.Pos{}, nil, err
+	}
+	walFile, err := os.Open(db.WALPath())
+	if err != nil {
+		return ltx.Pos{}, nil, err
+	}
 
 	// Execute encoding in a separate goroutine so the caller can initialize before reading.
 	pr, pw := io.Pipe()
@@ -2735,77 +2749,67 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 	go func() {
 		defer release()
 		defer db.chkMu.RUnlock()
-		walFile, err := os.Open(db.WALPath())
-		if err != nil {
-			pw.CloseWithError(err)
-			return
-		}
 		defer walFile.Close()
-
-		rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
+		err := db.encodeSnapshot(ctx, pw, start, walFile)
 		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new wal reader: %w", err))
-			return
+			// A WAL that began again can also be too short to read from.
+			if same, serr := db.walHasSalts(start.salt1, start.salt2); serr == nil && !same {
+				err = fmt.Errorf("%w: %w", ErrWALChanged, err)
+			}
 		}
-
-		// Build a mapping of changed page numbers and their latest content.
-		pageMap, maxOffset, walCommit, err := rd.PageMap(ctx)
-		if err != nil {
-			pw.CloseWithError(fmt.Errorf("page map: %w", err))
-			return
-		}
-		if walCommit > 0 {
-			commit = walCommit
-		}
-
-		var sz int64
-		if maxOffset > 0 {
-			sz = maxOffset - rd.Offset()
-		}
-
-		db.Logger.Debug("encode snapshot header",
-			"txid", pos.TXID.String(),
-			"commit", commit,
-			"walOffset", rd.Offset(),
-			"walSize", sz,
-			"salt1", rd.salt1,
-			"salt2", rd.salt2)
-
-		enc, err := ltx.NewEncoder(pw)
-		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new ltx encoder: %w", err))
-			return
-		}
-		if err := enc.EncodeHeader(ltx.Header{
-			Version:   ltx.Version,
-			Flags:     ltx.HeaderFlagNoChecksum,
-			PageSize:  uint32(pageSize),
-			Commit:    commit,
-			MinTXID:   1,
-			MaxTXID:   pos.TXID,
-			Timestamp: time.Now().UnixMilli(),
-			WALOffset: rd.Offset(),
-			WALSize:   sz,
-			WALSalt1:  rd.salt1,
-			WALSalt2:  rd.salt2,
-		}); err != nil {
-			pw.CloseWithError(fmt.Errorf("encode ltx snapshot header: %w", err))
-			return
-		}
-
-		if err := db.writeLTXFromDB(ctx, enc, walFile, commit, pageMap); err != nil {
-			pw.CloseWithError(fmt.Errorf("write snapshot ltx: %w", err))
-			return
-		}
-
-		if err := enc.Close(); err != nil {
-			pw.CloseWithError(fmt.Errorf("close ltx snapshot encoder: %w", err))
-			return
-		}
-		_ = pw.Close()
+		pw.CloseWithError(err) // closed with nil, it ends as a whole file does
 	}()
+	return start.pos, pr, nil
+}
 
-	return pos, pr, nil
+// beginSnapshotReader copies the WAL to its end and answers what the snapshot
+// of that position is made of. execMu must be held, and chkMu for reading.
+func (db *DB) beginSnapshotReader(ctx context.Context) (start snapshotStart, err error) {
+	exec, err := db.newSyncExecutor(ctx) // takes the read lock if there is none
+	if err != nil {
+		return start, err
+	} else if exec == nil {
+		return start, &DBNotReadyError{Reason: "database not open"}
+	}
+	defer db.applySyncExecutor(exec, true)
+	was, err := readWALHeader(db.WALPath())
+	if err != nil {
+		return start, fmt.Errorf("read wal header: %w", err)
+	}
+	result, err := db.verifyAndSyncWithExecutor(ctx, true, exec)
+	if err != nil {
+		// A WAL that began again meanwhile can be too short for the copy.
+		if hdr, herr := readWALHeader(db.WALPath()); herr == nil && !bytes.Equal(hdr[16:24], was[16:24]) {
+			err = fmt.Errorf("%w: %w", ErrWALChanged, err)
+		}
+		return start, fmt.Errorf("cannot copy wal before snapshot: %w", err)
+	}
+	exec.applySyncResult(result)
+	last, err := db.ltxHeader(exec.pos.TXID)
+	if err != nil {
+		return start, err
+	}
+	hdr, err := readWALHeader(db.WALPath())
+	if err != nil {
+		return start, fmt.Errorf("read wal header: %w", err)
+	}
+	start = snapshotStart{pos: exec.pos, pageSize: db.pageSize, pages: last.Commit, moved: db.snapshots.moved.Load(),
+		salt1: binary.BigEndian.Uint32(hdr[16:]), salt2: binary.BigEndian.Uint32(hdr[20:])}
+	switch {
+	case db.damaged == [2]uint32{start.salt1, start.salt2}:
+		// The database file can hold commits of it that were not copied. Only a
+		// snapshot that takes the write lock can tell, and one has.
+		return start, errWALNotCopied
+	case start.salt1 == last.WALSalt1 && start.salt2 == last.WALSalt2:
+		start.walEnd = last.WALOffset + last.WALSize
+	case db.allCopied:
+		// It began again after the last one was copied and all put in the
+		// database file, where the read lock now is: nothing is taken from it.
+		start.walEnd = WALHeaderSize
+	default:
+		return start, ErrWALChanged
+	}
+	return start, nil
 }
 
 // snapshotStart is what a snapshot is of: the database at pos, whose last
@@ -3734,11 +3738,14 @@ func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 
 // MaxLTXFileInfo returns the metadata for the last LTX file in a level.
 // If cached, it will returned the local copy. Otherwise, it fetches from the replica.
+//
+// carlos #2144: the replica is asked without the lock. Every copy of the WAL
+// takes it, and a store can take minutes to answer.
 func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, error) {
 	db.maxLTXFileInfos.Lock()
-	defer db.maxLTXFileInfos.Unlock()
-
 	info, ok := db.maxLTXFileInfos.m[level]
+	drops := db.maxLTXFileInfos.drops
+	db.maxLTXFileInfos.Unlock()
 	if ok {
 		return *info, nil
 	}
@@ -3748,7 +3755,14 @@ func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, erro
 		return ltx.FileInfo{}, fmt.Errorf("cannot determine L%d max ltx file for %q: %w", level, db.Path(), err)
 	}
 
-	db.maxLTXFileInfos.m[level] = &remoteInfo
+	db.maxLTXFileInfos.Lock()
+	defer db.maxLTXFileInfos.Unlock()
+	if info, ok := db.maxLTXFileInfos.m[level]; ok {
+		return *info, nil // a file written meanwhile
+	}
+	if db.maxLTXFileInfos.drops == drops {
+		db.maxLTXFileInfos.m[level] = &remoteInfo
+	}
 	return remoteInfo, nil
 }
 

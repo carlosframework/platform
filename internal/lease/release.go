@@ -37,7 +37,8 @@ func (r *Replicator) snapshotWithin(ctx context.Context) (*ltx.FileInfo, error) 
 		ctx, cancel = context.WithTimeout(ctx, time.Until(d)/2)
 		defer cancel()
 	}
-	return writeSnapshot(ctx, r.db)
+	_, info, err := writeSnapshot(ctx, r.db)
+	return info, err
 }
 
 // releaseWithMarker is the one HA release. lease never deletes an HA lock:

@@ -517,8 +517,21 @@ func startProtected(ctx context.Context, db *litestream.DB, before ltx.TXID, con
 		log.Printf("lease: %s: continuity with the last clean close not proven; full image %s uploaded before serving", db.Path(), filepath.Base(path))
 		return nil
 	}
-	info, err := writeSnapshot(sctx, db)
+	pos, info, err := writeSnapshot(sctx, db)
+	// The app can have put its whole log into the database file just before
+	// the first sync, and its commits then start the log again under the
+	// snapshot, which is dropped (#2144). Our read lock is still on the
+	// database file alone, and the new log can't begin again under that; a
+	// checkpoint of ours before the next try can move the lock, so there are a
+	// few, all in the one budget.
+	for try := 1; errors.Is(err, litestream.ErrWALChanged) && try < snapshotTries; try++ {
+		log.Printf("lease: %s: the app's log began again while the start's snapshot was read; reading it again", db.Path())
+		pos, info, err = writeSnapshot(sctx, db)
+	}
 	if err != nil {
+		if pos.TXID == 0 {
+			return fmt.Errorf("lease: snapshot of %s (continuity not proven): %w", db.Path(), err)
+		}
 		// An upload can fail to answer after the store has the file. The
 		// daily snapshot can't have written it: Replicate holds that back.
 		have, lerr := db.Replica.MaxLTXFileInfo(sctx, litestream.SnapshotLevel)
@@ -682,15 +695,21 @@ func fullImage(path string) bool {
 	return h.Commit > 0 && want > h.Commit
 }
 
-// writeSnapshot is litestream's DB.Snapshot, closing its reader on every
-// outcome (snapshotWithin says why).
-func writeSnapshot(ctx context.Context, db *litestream.DB) (*ltx.FileInfo, error) {
+// snapshotTries is how many snapshots a start reads when the app's log begins
+// again under each.
+const snapshotTries = 4
+
+// writeSnapshot stores a snapshot of db as it is now and answers the position
+// it is of, which is zero when it could not be read. It closes its reader on
+// every outcome (snapshotWithin says why).
+func writeSnapshot(ctx context.Context, db *litestream.DB) (ltx.Pos, *ltx.FileInfo, error) {
 	pos, rd, err := db.SnapshotReader(ctx)
 	if err != nil {
-		return nil, err
+		return ltx.Pos{}, nil, err
 	}
 	if c, ok := rd.(io.Closer); ok {
 		defer c.Close()
 	}
-	return db.Replica.Client.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, rd)
+	info, err := db.Replica.Client.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, rd)
+	return pos, info, err
 }
