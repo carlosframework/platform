@@ -463,3 +463,4 @@ plan14-root-reads-block-probes-switch.tsv	1ba928c78e68a5b43c8bb03d3aeedfe5115daa
 plan14-root-reads-single-box-generations.tsv	a55288f4cd5a7b72d614a79b0c89f17a27891bb2d7ebcd110bbba185f4003f6a
 plan14-root-reads-ha-first-upload.tsv	ef34957e35617f05a57e935c639b92982a29648a6fb841e0a562b31527ff5496
 plan14-root-reads-block-probes-exceptions.tsv	466bac394320187f0460b1285309d75d5387049053ec803ce0daf8e31215a8a1
+plan14-root-reads-snapshot-one-moment.tsv	ec9a00a0cfb5c16a358004bd7d13fb4970dd09750164e4570919bbf71e05bf8a

@@ -86,6 +86,9 @@ func SetFenceTicksForTest(ticks <-chan time.Time, sampled chan<- bool) (restore 
 // with no replica upload.
 func CaptureForTest(r *Replicator) error { return r.db.Sync(context.Background()) }
 
+// HoldSnapshotsForTest keeps r's daily snapshot from beginning until release.
+func HoldSnapshotsForTest(r *Replicator) (release func()) { return r.db.HoldSnapshots() }
+
 // CheckpointForTest checkpoints r's database through litestream.
 func CheckpointForTest(r *Replicator, mode string) error {
 	return r.db.Checkpoint(context.Background(), mode)

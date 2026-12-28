@@ -22,12 +22,13 @@ import (
 // of ctx's budget, so a slow one never leaves the store's close (its own
 // final sync, which decides the release's clean flag) a spent context.
 //
-// It is litestream's DB.Snapshot (v0.5.14 db.go) with one difference: it
-// owns the snapshot reader and closes it on every outcome. The reader is
-// a pipe whose encoder holds the WAL open; DB.Snapshot leaves it open when
-// the upload fails without draining it, and the encoder, blocked on the
-// pipe, then keeps the WAL descriptor for good (generationClient's
-// WriteLTXFile closes it the same way, claimgeneration.go). Skipping
+// It is not litestream's DB.Snapshot, which commits a row of its own and so
+// needs a database that goes on: this reads one that no app writes to any more.
+// Like that one, it closes the reader on every outcome. The reader is a pipe
+// whose encoder holds the WAL open and keeps checkpoints out: left open after
+// an upload that failed without draining it, the encoder waits on the pipe for
+// good (generationClient's WriteLTXFile closes it the same way,
+// claimgeneration.go). Skipping
 // DB.Snapshot's update of the DB's cached level-9 info is harmless: the
 // store closes right after.
 func (r *Replicator) snapshotWithin(ctx context.Context) (*ltx.FileInfo, error) {

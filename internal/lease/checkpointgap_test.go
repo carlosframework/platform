@@ -54,6 +54,7 @@ type gapDB struct {
 	app           *sql.DB
 	db            *litestream.DB
 	hook          func(step string) error
+	monitor       time.Duration // open runs litestream's monitor this often, never if 0
 }
 
 func newGapDB(t *testing.T, pragmas string) *gapDB {
@@ -73,7 +74,7 @@ func newGapDB(t *testing.T, pragmas string) *gapDB {
 func (g *gapDB) open() {
 	g.Helper()
 	g.db = litestream.NewDB(g.path)
-	g.db.MonitorInterval, g.db.CheckpointInterval, g.db.MinCheckpointPageN = 0, 0, 1<<20
+	g.db.MonitorInterval, g.db.CheckpointInterval, g.db.MinCheckpointPageN = g.monitor, 0, 1<<20
 	g.db.Replica = litestream.NewReplicaWithClient(g.db, lsfile.NewReplicaClient(g.replica))
 	g.db.Replica.MonitorEnabled = false
 	if err := g.db.Open(); err != nil {

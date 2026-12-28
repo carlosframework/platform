@@ -46,14 +46,22 @@ type lateWrites struct {
 
 func newLateWrites(t *testing.T, fx *genFixture) *lateWrites {
 	lw := &lateWrites{healed: make(chan struct{}), held: make(chan struct{})}
-	lw.heal = sync.OnceFunc(func() { close(lw.healed) })
+	lw.heal = sync.OnceFunc(func() {
+		lw.mu.Lock()
+		defer lw.mu.Unlock()
+		close(lw.healed)
+	})
 	t.Cleanup(lw.heal)
 	fx.setHook(func(r *http.Request, keys []string) func(int) {
 		if !lw.partitioned.Load() || r.Method == http.MethodGet || r.Method == http.MethodHead || isControlKey(keys) || !lw.under(keys) {
 			return nil
 		}
-		lw.applied.Add(1)
 		lw.mu.Lock()
+		if isClosed(lw.healed) { // it was never held, and land may be waiting
+			lw.mu.Unlock()
+			return nil
+		}
+		lw.applied.Add(1)
 		lw.keys = append(lw.keys, keys...)
 		lw.mu.Unlock()
 		lw.holdOnce.Do(func() { close(lw.held) })

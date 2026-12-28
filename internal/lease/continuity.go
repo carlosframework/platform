@@ -519,9 +519,8 @@ func startProtected(ctx context.Context, db *litestream.DB, before ltx.TXID, con
 	}
 	info, err := writeSnapshot(sctx, db)
 	if err != nil {
-		// litestream's own snapshot monitor runs at Open and, when a
-		// snapshot is due, writes the same file at the same moment.
-		// Either copy will do if it reaches this position.
+		// An upload can fail to answer after the store has the file. The
+		// daily snapshot can't have written it: Replicate holds that back.
 		have, lerr := db.Replica.MaxLTXFileInfo(sctx, litestream.SnapshotLevel)
 		if lerr != nil || have.MinTXID != 1 || have.MaxTXID < pos.TXID {
 			return fmt.Errorf("lease: snapshot of %s (continuity not proven): %w", db.Path(), err)

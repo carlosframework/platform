@@ -183,6 +183,9 @@ func fencedReplicatorAt(t *testing.T, h *lease.Held, client litestream.ReplicaCl
 		t.Fatal(err)
 	}
 	g.r = r
+	// Nothing uploads here unless a test asks. A daily snapshot writes a row
+	// of ours, which would wait while the test's clock runs ahead.
+	lease.HoldSnapshotsForTest(r)
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 
 	"github.com/benbjohnson/litestream/internal"
 )
@@ -202,12 +203,21 @@ func (r *WALReader) readFrame(ctx context.Context, data []byte, verifyChecksum b
 // map of pgno to offset of the latest version of each page. Also returns the
 // max offset of the wal segment read, and the final database size, in pages.
 func (r *WALReader) PageMap(ctx context.Context) (m map[uint32]int64, maxOffset int64, commit uint32, err error) {
+	return r.pageMapTo(ctx, math.MaxInt64)
+}
+
+// pageMapTo is PageMap for the transactions up to end, an offset in the WAL
+// where one ends. A WAL that ends before that is an error (carlos patch).
+func (r *WALReader) pageMapTo(ctx context.Context, end int64) (m map[uint32]int64, maxOffset int64, commit uint32, err error) {
+	frameSize := int64(WALFrameHeaderSize) + int64(r.pageSize)
 	m = make(map[uint32]int64)
 	txMap := make(map[uint32]int64)
 	data := make([]byte, r.pageSize)
-	for i := 0; ; i++ {
+	for WALHeaderSize+int64(r.frameN+1)*frameSize <= end {
 		pgno, fcommit, err := r.ReadFrame(ctx, data)
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) && end != math.MaxInt64 {
+			return nil, 0, 0, fmt.Errorf("wal ends after %d frames, want it to %d: %w", r.frameN, end, io.ErrUnexpectedEOF)
+		} else if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return nil, 0, 0, err
@@ -223,6 +233,7 @@ func (r *WALReader) PageMap(ctx context.Context) (m map[uint32]int64, maxOffset 
 			for pgno, offset := range txMap {
 				m[pgno] = offset
 			}
+			clear(txMap)
 			commit = fcommit
 		}
 	}
@@ -241,18 +252,16 @@ func (r *WALReader) PageMap(ctx context.Context) (m map[uint32]int64, maxOffset 
 	}
 
 	// Compute the highest page offsets.
-	var end int64
+	var last int64
 	for _, offset := range m {
-		if end == 0 || offset > end {
-			end = offset
-		}
+		last = max(last, offset)
 	}
 
 	// Extend to the end of the last frame read.
-	end += WALFrameHeaderSize + int64(r.pageSize)
+	last += frameSize
 
-	r.logger.Log(ctx, internal.LevelTrace, "page map complete", "n", len(m), "end", end, "commit", commit)
-	return m, end, commit, nil
+	r.logger.Log(ctx, internal.LevelTrace, "page map complete", "n", len(m), "end", last, "commit", commit)
+	return m, last, commit, nil
 }
 
 // FrameSaltsUntil returns a set of all unique frame salts in the WAL file.

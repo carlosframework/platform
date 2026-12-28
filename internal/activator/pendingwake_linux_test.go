@@ -411,7 +411,8 @@ func TestRetirementFencesAPendingWake(t *testing.T) {
 // appendRow adds one row to a database writeUsableDB made.
 func appendRow(t *testing.T, dbPath string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", dbPath)
+	// The monitor's snapshot at a start has the write lock for a moment.
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

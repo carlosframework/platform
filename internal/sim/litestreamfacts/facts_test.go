@@ -32,6 +32,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"go/build"
 	"io"
@@ -129,10 +130,11 @@ func mustRows(t *testing.T, path string, want map[int]string) {
 	}
 }
 
-// exec runs one statement in its own transaction.
+// exec runs one statement in its own transaction. It waits for the write lock,
+// as an app has to: a snapshot, like a checkpoint, takes it for a moment.
 func exec(t *testing.T, path, stmt string, args ...any) {
 	t.Helper()
-	d, err := sql.Open("sqlite", path)
+	d, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +506,12 @@ func TestFact_R5_1_L0ExpiryAndAFreshBox(t *testing.T) {
 	}
 	closeDB(t, db)
 	t.Logf("FACT R5-1f: after TXID-based level-0 retention at %d the level-0 listing is %s; after time-based L0 expiry it is %s (L9 %s; L1 %s)", n+1, byTXID, ranges(files(t, client, 0)), ranges(files(t, client, 9)), ranges(files(t, client, 1)))
-	mustRanges(t, client, 0, newest) // the newest level-0 file survives time-based expiry too, by identity
+	// The newest level-0 file survives time-based expiry too, by identity. The
+	// close then uploaded one more: a snapshot is followed by a row of
+	// litestream's own, which starts the WAL again.
+	n++
+	newest = fmt.Sprintf("%s [%d,%d]", newest, n, n)
+	mustRanges(t, client, 0, newest)
 	out := filepath.Join(dir, "out.db")
 	if err := restore(t, client, out); err != nil {
 		t.Fatal(err)
@@ -685,8 +692,10 @@ func TestFact_R5_3_SnapshotRetention(t *testing.T) {
 	}
 	t.Logf("FACT R5-3e: restore from the newest snapshot: ok (rows %d)", count(t, filepath.Join(dir, "newest.db")))
 	mustCount(t, filepath.Join(dir, "newest.db"), 19) // 1 row, then 3 rounds of 3 syncs of 2 rows
-	// the rooted restore fails closed, with litestream's own error (R6-2)
-	want := fmt.Sprintf("non-contiguous ltx files: have up to %016x but next file starts at %016x", uint64(snap1.MaxTXID), 5)
+	// the rooted restore fails closed, with litestream's own error (R6-2).
+	// The next file starts at 6 and not at 5: a row of litestream's own followed the
+	// original snapshot, before the round of three writes that is gone.
+	want := fmt.Sprintf("non-contiguous ltx files: have up to %016x but next file starts at %016x", uint64(snap1.MaxTXID), 6)
 	if errRooted == nil || !strings.Contains(errRooted.Error(), want) {
 		t.Fatalf("expected the rooted restore to fail closed with %q, got %v", want, errRooted)
 	}
@@ -717,6 +726,21 @@ func TestFact_R6_5_AnchorReplayBytes(t *testing.T) {
 	}
 }
 
+// seq is how many rows of its own litestream has written to the database: each
+// one adds to the same number.
+func seq(t *testing.T, path string) (n int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT seq FROM _litestream_seq WHERE id = 1`).Scan(&n); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // TestGate_AnchoredLineageThroughStore: one anchored lineage through the
 // production Store configuration (internal/lease Held.Replicate: a DB with
 // its own metadata directory, a replica client, litestream.NewStore with
@@ -725,11 +749,12 @@ func TestFact_R6_5_AnchorReplayBytes(t *testing.T) {
 // the test: repeated writes with distinct bodies, updates and deletes,
 // level-1 to level-3 compaction, snapshot rotation and retention,
 // time-based level-0 expiry, then disk loss and a cold restore, three
-// times over. Exact positions (every sync advances the position by one,
-// and a reopened box continues at exactly the newest remote level-0 TXID
-// plus one) and exact row contents are asserted; each maintenance event
-// is awaited as a condition, not assumed after a sleep; the last round
-// forces a restore that consumes compacted continuation files (R7-5).
+// times over. Positions (every write advances the position by one, each row
+// of litestream's own, which follows a snapshot, by one more at most, and a
+// reopened box continues at exactly the newest remote level-0 TXID plus
+// one) and exact row contents are asserted; each maintenance event is
+// awaited as a condition, not assumed after a sleep; the last round forces
+// a restore that consumes compacted continuation files (R7-5).
 func TestGate_AnchoredLineageThroughStore(t *testing.T) {
 	src, snap := source(t, 5)
 	dir := t.TempDir()
@@ -775,13 +800,18 @@ func TestGate_AnchoredLineageThroughStore(t *testing.T) {
 		store.SnapshotRetention = 400 * time.Millisecond
 		store.SetL0Retention(200 * time.Millisecond) // NewStore copied the default into the DB; SetL0Retention propagates
 		store.L0RetentionCheckInterval = 50 * time.Millisecond
+		// atMost is the highest position after n writes in this round. It is
+		// asked after the position is: a row can be there and not copied yet.
+		first, seqBefore := pos, seq(t, path)
+		atMost := func(n int) int { return first + n + seq(t, path) - seqBefore }
 		if err := store.Open(ctx); err != nil {
 			t.Fatalf("round %d: open store: %v", round, err)
 		}
 		snapsBefore := maxOf(9)
 		l0Before := len(files(t, gen, 0))
 		// eight transactions: inserts of distinct bodies, an update and a
-		// delete among them, each advancing the position by exactly one
+		// delete among them, each advancing the position by exactly one but
+		// for litestream's own rows
 		for i := 0; i < 8; i++ {
 			switch {
 			case i == 3:
@@ -798,14 +828,14 @@ func TestGate_AnchoredLineageThroughStore(t *testing.T) {
 				next++
 			}
 			sync(t, db)
-			pos++
 			p, err := db.Pos()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if int(p.TXID) != pos {
-				t.Fatalf("round %d write %d: position %d, want exactly %d (a reopened box continues at the newest remote level-0 TXID plus one)", round, i, p.TXID, pos)
+			if got, most := int(p.TXID), atMost(i+1); got <= pos || got > most {
+				t.Fatalf("round %d write %d: position %d, want %d to %d (a reopened box continues at the newest remote level-0 TXID plus one)", round, i, got, pos+1, most)
 			}
+			pos = int(p.TXID)
 			time.Sleep(120 * time.Millisecond) // the monitors run between writes
 		}
 		// the maintenance events, each as a condition: a snapshot rotated
@@ -816,18 +846,13 @@ func TestGate_AnchoredLineageThroughStore(t *testing.T) {
 		for _, lvl := range []int{1, 2, 3} {
 			waitFor(t, fmt.Sprintf("a level-%d compaction", lvl), 5*time.Second, func() bool { return len(files(t, gen, lvl)) > 0 })
 		}
-		// Retention is awaited at the state that lasts: one snapshot, at the
-		// round's final position. One snapshot alone can be a moment in
-		// passing. The monitor snapshots every interval and keeps the previous
-		// snapshot while it is younger than the retention, so a tick that runs
-		// 100 ms late removes the previous one and leaves a single snapshot
-		// that is behind the position; the next tick adds the final snapshot
-		// beside it, and a round that had stopped waiting closed the store
-		// with two (#266). Once the only snapshot is at the final position a
-		// later tick can only rewrite that same file.
+		// Retention is awaited at the state that lasts: no snapshot from before
+		// the last write. One snapshot alone can be a moment in passing (#266),
+		// and there can be two at any time: the monitor makes one every interval,
+		// also of a quiet database, since a row follows the one before.
 		waitFor(t, "snapshot retention", 5*time.Second, func() bool {
 			l9 := files(t, gen, 9)
-			return len(l9) == 1 && int(l9[0].MaxTXID) == pos
+			return len(l9) > 0 && int(l9[0].MaxTXID) >= pos
 		})
 		waitFor(t, "level-0 expiry", 5*time.Second, func() bool { return len(files(t, gen, 0)) < l0Before+8 })
 		if err := store.Close(ctx); err != nil {
@@ -835,12 +860,18 @@ func TestGate_AnchoredLineageThroughStore(t *testing.T) {
 		}
 		l0, l1, l9 := files(t, gen, 0), files(t, gen, 1), files(t, gen, 9)
 		t.Logf("GATE round %d: position %d, rows %d; L0 %s (%d files, %d before); L1 %s; L2 %s; L3 %s; L9 %s", round, pos, len(want), ranges(l0), len(l0), l0Before, ranges(l1), ranges(files(t, gen, 2)), ranges(files(t, gen, 3)), ranges(l9))
-		if len(l0) == 0 || int(l0[len(l0)-1].MaxTXID) != pos {
-			t.Fatalf("round %d: newest remote level-0 file is %s, want MaxTXID exactly %d", round, ranges(l0), pos)
+		if len(l0) == 0 {
+			t.Fatalf("round %d: no remote level-0 file", round)
 		}
-		if len(l9) != 1 || int(l9[0].MaxTXID) <= snapsBefore {
-			t.Fatalf("round %d: snapshot retention did not leave exactly the newest snapshot: L9 %s", round, ranges(l9))
+		// The close uploaded all there was: the next box goes on from here.
+		last := int(l0[len(l0)-1].MaxTXID)
+		if most := atMost(8); last < pos || last > most {
+			t.Fatalf("round %d: newest remote level-0 file is %s, want a MaxTXID of %d to %d", round, ranges(l0), pos, most)
 		}
+		if len(l9) == 0 || int(l9[0].MaxTXID) < pos || int(l9[len(l9)-1].MaxTXID) > last {
+			t.Fatalf("round %d: want only snapshots from %d to %d left: L9 %s", round, pos, last, ranges(l9))
+		}
+		pos = last
 		// disk loss, cold restore: exact contents, row by row
 		wipe(t, path, meta)
 		if err := restore(t, gen, path); err != nil {

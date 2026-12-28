@@ -486,7 +486,9 @@ func (b *fleetBox) write(host, v string) {
 	if !ok {
 		t.Fatalf("%s: write %s: not awake", b.label, host)
 	}
-	db, err := sql.Open("sqlite", b.dbPath(host))
+	// As an app has to: a snapshot shuts writers out for a moment as it begins,
+	// and the first one is often just after a start.
+	db, err := sql.Open("sqlite", "file:"+b.dbPath(host)+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

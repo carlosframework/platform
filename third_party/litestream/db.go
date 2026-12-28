@@ -66,6 +66,9 @@ const (
 type DB struct {
 	mu        sync.RWMutex
 	execMu    sync.Mutex
+	rowOwed   ltx.TXID      // the position a snapshot left without a row of ours after it, 0 for none; execMu
+	held      atomic.Int32  // no snapshot begins while this is over 0 (HoldSnapshots)
+	damaged   [2]uint32     // the salts of a WAL that SQLite has more commits in than we could copy; execMu
 	path      string        // part to database
 	metaPath  string        // Path to the database metadata.
 	db        *sql.DB       // target database
@@ -75,7 +78,18 @@ type DB struct {
 	pageSize  int           // page size, in bytes
 	notify    chan struct{} // closes on WAL change
 	chkMu     sync.RWMutex  // checkpoint lock
-	opened    bool          // true if Open() was called and Close() not yet called
+
+	// carlos patch: the snapshot being read, which holds chkMu. There is one
+	// at a time (turn), as each moves the read lock, under which it reads.
+	// moved counts how often that lock was moved or let go.
+	snapshots struct {
+		sync.Mutex
+		turn  chan struct{}
+		moved atomic.Int64
+		wg    sync.WaitGroup // their encoders
+		m     map[*runningSnapshot]struct{}
+	}
+	opened    bool // true if Open() was called and Close() not yet called
 	syncState syncState
 	syncDiag  diagState
 
@@ -323,6 +337,7 @@ func NewDB(path string) *DB {
 		Logger:               slog.With(LogKeyDB, filepath.Base(path)),
 	}
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+	db.snapshots.turn = make(chan struct{}, 1)
 
 	db.dbSizeGauge = dbSizeGaugeVec.WithLabelValues(db.path)
 	db.walSizeGauge = walSizeGaugeVec.WithLabelValues(db.path)
@@ -799,6 +814,11 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.execMu.Lock()
 	defer db.execMu.Unlock()
 
+	// carlos patch: a snapshot's encoder reads the files closed below, under
+	// the read lock released below. None can start while execMu is held.
+	db.stopSnapshots(errSnapshotClosed, func(*runningSnapshot) bool { return true })
+	db.snapshots.wg.Wait()
+
 	// Perform a final db sync, if initialized.
 	if db.db != nil {
 		if e := db.syncLocked(ctx); e != nil {
@@ -1224,6 +1244,7 @@ func (db *DB) renewReadLock(ctx context.Context) error {
 	}
 	old := db.rtx
 	db.rtx = tx
+	db.snapshots.moved.Add(1)
 	return rollback(old)
 }
 
@@ -1262,6 +1283,7 @@ func (db *DB) releaseReadLock() error {
 	// both attempt to release the read lock. See issue #934.
 	err := rollback(db.rtx)
 	db.rtx = nil
+	db.snapshots.moved.Add(1)
 	return err
 }
 
@@ -1285,6 +1307,9 @@ func (db *DB) syncLocked(ctx context.Context) (err error) {
 		}
 		db.syncSecondsCounter.Add(float64(time.Since(t).Seconds()))
 	}()
+
+	// carlos patch: before this sync writes a copy of what is new in the WAL.
+	db.stopSnapshotsIfWALGrew()
 
 	exec, err := db.newSyncExecutor(ctx)
 	if err != nil {
@@ -1766,7 +1791,7 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	// can say. Its new size says nothing either: a checkpoint, or a
 	// journal_size_limit, may have cut it.
 	if salt1 != info.salt1 || salt2 != info.salt2 {
-		if !db.allCopied {
+		if !db.allCopied || db.damaged == [2]uint32{info.salt1, info.salt2} {
 			return full("wal restarted, and frames may have been lost with it")
 		}
 		db.Logger.Log(ctx, internal.LevelTrace, "wal restarted",
@@ -2397,6 +2422,7 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		})
 	// Try getting a checkpoint lock, will fail during snapshots.
 	if !db.chkMu.TryLock() {
+		db.Logger.Debug("no checkpoint while a snapshot is read", "mode", mode)
 		return nil
 	}
 	defer db.chkMu.Unlock()
@@ -2464,6 +2490,12 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		return err
 	}
 
+	// carlos patch: a PASSIVE checkpoint leaves the file as large as it ever
+	// was. After a snapshot kept checkpoints out for long, cut it here, where
+	// waiting for other readers holds up no commit.
+	if size, err := db.walFileSize(); mode == CheckpointModePassive && err == nil && size >= walKeepSize {
+		mode = CheckpointModeTruncate
+	}
 	if complete && mode != CheckpointModePassive {
 		if err := db.resetWAL(ctx, mode); err != nil {
 			return err
@@ -2606,6 +2638,19 @@ func (db *DB) resetWAL(ctx context.Context, mode string) error {
 func (db *DB) execCheckpoint(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, mode string) (complete, left bool, err error) {
+	row, err := db.checkpointRow(ctx, q, mode)
+	if err != nil {
+		return false, false, err
+	}
+	return row[0] == 0 && row[1] == row[2], row[1] != row[2], nil
+}
+
+// checkpointRow is execCheckpoint with SQLite's own answer: 1 if something kept
+// it from finishing, the frames in the WAL, and how many of those are in the
+// database file. Both are -1 when another checkpoint was running.
+func (db *DB) checkpointRow(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, mode string) (row [3]int, err error) {
 	// Track checkpoint metrics.
 	t := time.Now()
 	defer func() {
@@ -2620,20 +2665,43 @@ func (db *DB) execCheckpoint(ctx context.Context, q interface {
 	// See: https://www.sqlite.org/pragma.html#pragma_wal_checkpoint
 	rawsql := `PRAGMA wal_checkpoint(` + mode + `);`
 
-	var row [3]int
 	if err := q.QueryRowContext(ctx, rawsql).Scan(&row[0], &row[1], &row[2]); err != nil {
-		return false, false, err
+		return row, err
 	}
 	db.Logger.Debug("checkpoint", "mode", mode, "result", fmt.Sprintf("%d,%d,%d", row[0], row[1], row[2]))
-	return row[0] == 0 && row[1] == row[2], row[1] != row[2], nil
+	return row, nil
 }
 
-// SnapshotReader returns the current position of the database & a reader that contains a full database snapshot.
+// SnapshotReader returns the current position of the database & a reader that
+// contains a full database snapshot. It is for a start and a planned stop. It
+// notes where the pages are in the WAL and reads them as fast as the upload
+// takes them, so the WAL must not begin again meanwhile. Until the reader has
+// been read to its end or closed, no checkpoint and no snapshot of ours runs:
+// whoever asks for it must do one of the two.
+//
+// carlos patch. litestream 0.5.14 let the checkpoint lock go when this
+// returned, while the encoder below still read. An app that has put its whole
+// WAL into the database file just before our first sync can still start it
+// again under this. DB.Snapshot, the daily one, reads another way and can't be
+// caught by that (beginSnapshot).
 func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 	db.execMu.Lock()
 	pageSize := db.PageSize()
-	pos, err := db.Pos()
+	// A snapshot that began just before this may have left the WAL for the next
+	// commit to start again, under this one.
+	err := db.payOwedRow(ctx)
+	var pos ltx.Pos
+	if err == nil {
+		pos, err = db.Pos()
+	}
+	release := db.HoldSnapshots()
 	db.execMu.Unlock()
+	encoding := false
+	defer func() {
+		if !encoding {
+			release()
+		}
+	}()
 
 	if pageSize == 0 {
 		db.Logger.Debug("page size not initialized yet", "pageSize", 0)
@@ -2647,7 +2715,11 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 
 	// Prevent internal checkpoints during sync.
 	db.chkMu.RLock()
-	defer db.chkMu.RUnlock()
+	defer func() {
+		if !encoding {
+			db.chkMu.RUnlock()
+		}
+	}()
 
 	// TODO(ltx): Read database size from database header.
 
@@ -2659,7 +2731,10 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 
 	// Execute encoding in a separate goroutine so the caller can initialize before reading.
 	pr, pw := io.Pipe()
+	encoding = true
 	go func() {
+		defer release()
+		defer db.chkMu.RUnlock()
 		walFile, err := os.Open(db.WALPath())
 		if err != nil {
 			pw.CloseWithError(err)
@@ -2733,6 +2808,327 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.Reader, error) {
 	return pos, pr, nil
 }
 
+// snapshotStart is what a snapshot is of: the database at pos, whose last
+// commit ends at walEnd in the WAL that has the salts.
+type snapshotStart struct {
+	pos          ltx.Pos
+	pageSize     int
+	pages        uint32 // its size
+	walEnd       int64
+	salt1, salt2 uint32
+
+	// moved is snapshots.moved when it began. The read lock of that moment
+	// keeps the pages as they are.
+	moved int64
+
+	// pinned says that the read lock was moved to the WAL's end: it can be on
+	// the database file alone, and the next commit starts the WAL again.
+	pinned bool
+
+	// backfilled says that the database file holds it all.
+	backfilled bool
+}
+
+// beginSnapshot copies what the WAL holds, moves the read lock to its end and
+// backfills it, with nothing able to commit meanwhile. Position, read lock and
+// files then name one state, and no commit after it reaches the snapshot:
+//
+//   - The database file stays as it is for as long as the read lock is held:
+//     nothing past the lock is backfilled, and the rest already is. So the
+//     snapshot is read from it alone, and the WAL may even restart, as the
+//     next commit does to one that was all backfilled when the lock was taken.
+//   - Another reader can keep some of the WAL from being backfilled. Then the
+//     lock is on a frame, which lets nothing restart, and the snapshot takes
+//     the pages it finds in the WAL up to walEnd from there.
+//
+// execMu must be held, and chkMu for reading.
+func (db *DB) beginSnapshot(ctx context.Context) (start snapshotStart, err error) {
+	exec, err := db.newSyncExecutor(ctx)
+	if err != nil {
+		return start, err
+	} else if exec == nil {
+		return start, &DBNotReadyError{Reason: "database not open"}
+	}
+	defer db.applySyncExecutor(exec, true)
+	if err := db.ensureWALExists(ctx); err != nil {
+		return start, fmt.Errorf("ensure wal exists: %w", err)
+	}
+
+	// Most of it without the write lock, as before a checkpoint.
+	result, err := db.verifyAndSyncWithExecutor(ctx, true, exec)
+	if err != nil {
+		return start, fmt.Errorf("cannot copy wal before snapshot: %w", err)
+	}
+	exec.applySyncResult(result)
+	if err := db.renewReadLock(ctx); err != nil {
+		return start, fmt.Errorf("renew read lock: %w", err)
+	}
+	db.rowOwed = exec.pos.TXID // the next commit may start the WAL again (startWAL)
+	if _, _, err := db.execCheckpoint(ctx, db.db, CheckpointModePassive); err != nil {
+		return start, fmt.Errorf("backfill before snapshot: %w", err)
+	}
+	if err := db.step("snapshot backfilled"); err != nil {
+		return start, err
+	}
+
+	tx, err := db.lockWrites(ctx)
+	if err != nil {
+		return start, err
+	}
+	defer func() {
+		if rerr := rollback(tx); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("release write lock: %w", rerr))
+		}
+	}()
+	// The app cut the WAL since: all of it was backfilled when the read lock
+	// was taken. Nothing is lost, but there is no header to copy from until the
+	// next commit, which can't come under this lock.
+	if n, err := db.walFileSize(); err != nil {
+		return start, fmt.Errorf("wal size: %w", err)
+	} else if n < WALHeaderSize {
+		return start, errWALCut
+	}
+	exec.verified = true
+	result, err = db.verifyAndSyncWithExecutor(ctx, true, exec)
+	exec.verified = false
+	if err != nil {
+		return start, fmt.Errorf("cannot copy wal for snapshot: %w", err)
+	}
+	exec.applySyncResult(result)
+	if err := db.step("snapshot copied"); err != nil {
+		return start, err
+	}
+	if err := db.renewReadLock(ctx); err != nil {
+		return start, fmt.Errorf("renew read lock: %w", err)
+	}
+	start.pinned, db.rowOwed = true, exec.pos.TXID
+	// SQLite counts the frames itself. Our own offset is unset after a start
+	// that found nothing new. An app's checkpoint can be in the way. It may be
+	// waiting for the write lock, and the app's commits do: Snapshot lets go of
+	// it for BusyTimeout before it asks again.
+	var row [3]int
+	for deadline := time.Now().Add(min(db.BusyTimeout, 20*time.Millisecond)); ; {
+		if row, err = db.checkpointRow(ctx, db.db, CheckpointModePassive); err != nil {
+			return start, fmt.Errorf("backfill for snapshot: %w", err)
+		} else if row[1] >= 0 {
+			break
+		} else if time.Now().After(deadline) {
+			return start, errCheckpointRuns
+		}
+		select {
+		case <-ctx.Done():
+			return start, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// The file can be larger than the database in it.
+	if err := db.rtx.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&start.pages); err != nil {
+		return start, fmt.Errorf("page count: %w", err)
+	}
+	hdr, err := readWALHeader(db.WALPath())
+	if err != nil {
+		return start, fmt.Errorf("read wal header: %w", err)
+	}
+	start.pos = exec.pos
+	start.pageSize = db.pageSize
+	start.walEnd = WALHeaderSize + int64(row[1])*int64(WALFrameHeaderSize+db.pageSize)
+	start.salt1 = binary.BigEndian.Uint32(hdr[16:])
+	start.salt2 = binary.BigEndian.Uint32(hdr[20:])
+	if row[1] > 0 {
+		// A damaged frame is the WAL's end to the copy above, but not to
+		// SQLite, which backfills what comes after it. The snapshot would hold
+		// commits that its position does not.
+		last, err := db.ltxHeader(start.pos.TXID)
+		if err != nil {
+			return start, err
+		}
+		if end := last.WALOffset + last.WALSize; last.WALSalt1 != start.salt1 || last.WALSalt2 != start.salt2 || end != start.walEnd {
+			// The row that starts the WAL again would lose them, whenever it
+			// gets in: a full image follows (verify). Not where no file of ours
+			// has this WAL's salts yet: that is as upstream until a snapshot of
+			// the next WAL. A full image sooner could hold half of a commit.
+			db.damaged = [2]uint32{start.salt1, start.salt2}
+			return start, fmt.Errorf("%w: it ends at %d and was copied to %d", errWALNotCopied, start.walEnd, end)
+		}
+	}
+	start.moved = db.snapshots.moved.Load()
+	start.backfilled = row[0] == 0 && row[1] == row[2]
+	return start, nil
+}
+
+// ltxHeader reads the header of the local L0 file of txid.
+func (db *DB) ltxHeader(txid ltx.TXID) (ltx.Header, error) {
+	path := db.LTXPath(0, txid, txid)
+	f, err := os.Open(path)
+	if err != nil {
+		return ltx.Header{}, NewLTXError("open", path, 0, uint64(txid), uint64(txid), err)
+	}
+	defer f.Close()
+	dec := ltx.NewDecoder(f)
+	if err := dec.DecodeHeader(); err != nil {
+		return ltx.Header{}, NewLTXError("decode", path, 0, uint64(txid), uint64(txid), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
+	}
+	return dec.Header(), nil
+}
+
+// snapshotReader is the daily snapshot's reader. Its context ends with
+// ErrSnapshotGaveWay or errSnapshotClosed when the snapshot is stopped.
+func (db *DB) snapshotReader(ctx context.Context) (_ ltx.Pos, _ *io.PipeReader, _ context.Context, err error) {
+	// Waited for here, where syncs go on and can stop the one being read.
+	select {
+	case db.snapshots.turn <- struct{}{}:
+	case <-ctx.Done():
+		return ltx.Pos{}, nil, nil, context.Cause(ctx)
+	}
+	encoding := false
+	defer func() {
+		if !encoding {
+			<-db.snapshots.turn
+		}
+	}()
+
+	db.execMu.Lock()
+	defer db.execMu.Unlock()
+
+	// Closed while this waited: what follows would open it again.
+	if !db.IsOpen() {
+		return ltx.Pos{}, nil, nil, &DBNotReadyError{Reason: "database closed"}
+	}
+
+	// A close that comes from here on waits for execMu, so it ends this first.
+	ctx, end := context.WithCancelCause(ctx)
+	unhook := context.AfterFunc(db.ctx, func() { end(errSnapshotClosed) })
+	defer func() {
+		if !encoding {
+			unhook()
+			end(nil)
+		}
+	}()
+	if db.PageSize() == 0 {
+		db.Logger.Debug("page size not initialized yet", "pageSize", 0)
+		return ltx.Pos{}, nil, nil, &DBNotReadyError{Reason: "page size not initialized"}
+	}
+
+	// Taken under execMu, as a checkpoint takes it, so it never waits.
+	db.chkMu.RLock()
+	defer func() {
+		if !encoding {
+			db.chkMu.RUnlock()
+		}
+	}()
+
+	if db.held.Load() > 0 {
+		return ltx.Pos{}, nil, nil, errSnapshotHeld
+	}
+	start, err := db.beginSnapshot(ctx)
+	defer func() {
+		// One that is handed over leaves this to its caller.
+		if !encoding && start.pinned && ctx.Err() == nil {
+			err = errors.Join(err, db.startWAL(ctx))
+		}
+	}()
+	if err != nil {
+		return start.pos, nil, nil, err
+	}
+	db.Logger.Debug("snapshot", "txid", start.pos.TXID.String(), "walEnd", start.walEnd, "backfilled", start.backfilled)
+	if err := db.step("snapshot begun"); err != nil {
+		return start.pos, nil, nil, err
+	}
+
+	walFile, err := os.Open(db.WALPath())
+	if err != nil {
+		return start.pos, nil, nil, err
+	}
+
+	// Execute encoding in a separate goroutine so the caller can initialize before reading.
+	pr, pw := io.Pipe()
+	ctx, done := db.trackSnapshot(ctx, pw)
+	encoding = true
+	go func() {
+		defer func() { <-db.snapshots.turn }()
+		defer end(nil)
+		defer unhook()
+		defer done()
+		defer db.chkMu.RUnlock()
+		defer walFile.Close()
+		defer func() { _ = db.step("snapshot ended") }()
+		// Closed with nil, the pipe ends as a whole file does.
+		pw.CloseWithError(db.encodeSnapshot(ctx, pw, start, walFile))
+	}()
+
+	return start.pos, pr, ctx, nil
+}
+
+// encodeSnapshot writes start's snapshot to w.
+func (db *DB) encodeSnapshot(ctx context.Context, w io.Writer, start snapshotStart, walFile *os.File) error {
+	pageMap := map[uint32]int64{} // the pages to take from the WAL
+	if !start.backfilled {
+		rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
+		if err != nil {
+			return fmt.Errorf("new wal reader: %w", err)
+		}
+		if rd.salt1 != start.salt1 || rd.salt2 != start.salt2 {
+			return errWALRestarted
+		}
+		if pageMap, _, _, err = rd.pageMapTo(ctx, start.walEnd); err != nil {
+			return fmt.Errorf("page map: %w", err)
+		}
+	}
+	walOffset, walSize := snapshotHeaderWALRange(start.walEnd, int64(WALFrameHeaderSize+start.pageSize))
+
+	db.Logger.Debug("encode snapshot header",
+		"txid", start.pos.TXID.String(),
+		"commit", start.pages,
+		"walOffset", walOffset,
+		"walSize", walSize,
+		"salt1", start.salt1,
+		"salt2", start.salt2)
+
+	enc, err := ltx.NewEncoder(w)
+	if err != nil {
+		return fmt.Errorf("new ltx encoder: %w", err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{
+		Version:   ltx.Version,
+		Flags:     ltx.HeaderFlagNoChecksum,
+		PageSize:  uint32(start.pageSize),
+		Commit:    start.pages,
+		MinTXID:   1,
+		MaxTXID:   start.pos.TXID,
+		Timestamp: time.Now().UnixMilli(),
+		WALOffset: walOffset,
+		WALSize:   walSize,
+		WALSalt1:  start.salt1,
+		WALSalt2:  start.salt2,
+	}); err != nil {
+		return fmt.Errorf("encode ltx snapshot header: %w", err)
+	}
+
+	if err := db.writeLTXFromDB(ctx, enc, walFile, start.pages, pageMap); err != nil {
+		return fmt.Errorf("write snapshot ltx: %w", err)
+	}
+
+	// The locks rule both out. If one came all the same, the pages may be
+	// other pages, and this must not become a backup.
+	if db.snapshots.moved.Load() != start.moved {
+		return errors.New("the read lock was let go during snapshot")
+	}
+	if !start.backfilled {
+		hdr, err := readWALHeader(db.WALPath())
+		if err != nil {
+			return fmt.Errorf("read wal header after snapshot: %w", err)
+		}
+		if binary.BigEndian.Uint32(hdr[16:]) != start.salt1 || binary.BigEndian.Uint32(hdr[20:]) != start.salt2 {
+			return errWALRestarted
+		}
+	}
+
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close ltx snapshot encoder: %w", err)
+	}
+	return nil
+}
+
 // Compact performs a compaction of the LTX file at the previous level into dstLevel.
 // Returns metadata for the newly written compaction file. Returns ErrNoCompaction
 // if no new files are available to be compacted.
@@ -2755,14 +3151,175 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 	return info, nil
 }
 
+// snapshotHeaderWALRange is the WAL range a snapshot's header names, the last
+// frame it read, as litestream 0.5.15 has it.
+func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
+	if maxOffset <= WALHeaderSize || frameSize <= 0 {
+		return WALHeaderSize, 0
+	}
+	offset = max(maxOffset-frameSize, WALHeaderSize)
+	return offset, maxOffset - offset
+}
+
+var (
+	errWALRestarted = errors.New("wal restarted during snapshot")
+
+	// ErrSnapshotGaveWay is a snapshot stopped because the WAL grew too large
+	// while it kept checkpoints out.
+	ErrSnapshotGaveWay = errors.New("snapshot stopped: the wal grew too large while it was read")
+
+	// errCheckpointRuns, errWALCut and errSnapshotHeld are as short of an
+	// answer as a busy database is.
+	errCheckpointRuns = errors.New("another checkpoint runs: the wal's end is unknown")
+	errWALCut         = errors.New("the app cut the wal while a snapshot began")
+	errSnapshotHeld   = errors.New("a snapshot of a start or a stop is being stored")
+
+	errWALNotCopied = errors.New("the wal was not copied whole: is a frame damaged?")
+
+	// errSnapshotClosed is a snapshot stopped because the database closes.
+	errSnapshotClosed = fmt.Errorf("snapshot stopped: the database is closing: %w", context.Canceled)
+)
+
+const (
+	// maxSnapshotWALGrowth is how much the WAL may grow during a snapshot.
+	// It gives way earlier where that would leave less than diskReserve
+	// free, but for minSnapshotWALGrowth or half of what is free it does not.
+	maxSnapshotWALGrowth = 500 << 20
+	minSnapshotWALGrowth = 16 << 20
+	diskReserve          = 1 << 30
+
+	// walKeepSize is the largest WAL file a checkpoint leaves as it is.
+	walKeepSize = 64 << 20
+
+	// snapshotTimeout ends an upload that is stuck. A database of more MB
+	// than it has seconds gets a second for each.
+	snapshotTimeout = time.Hour
+
+	// snapshotTries is how often a snapshot asks for the write lock.
+	snapshotTries = 20
+)
+
+// runningSnapshot is a snapshot whose encoder runs.
+type runningSnapshot struct {
+	pw      *io.PipeWriter
+	cancel  context.CancelCauseFunc
+	walSize int64 // the WAL file's size when it began
+}
+
+// trackSnapshot notes a snapshot being read, until done is called.
+func (db *DB) trackSnapshot(ctx context.Context, pw *io.PipeWriter) (_ context.Context, done func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	size, _ := db.walFileSize()
+	s := &runningSnapshot{pw: pw, cancel: cancel, walSize: size}
+	db.snapshots.Lock()
+	defer db.snapshots.Unlock()
+	if db.snapshots.m == nil {
+		db.snapshots.m = make(map[*runningSnapshot]struct{})
+	}
+	db.snapshots.m[s] = struct{}{}
+	db.snapshots.wg.Add(1)
+	return ctx, func() {
+		db.snapshots.Lock()
+		delete(db.snapshots.m, s)
+		db.snapshots.Unlock()
+		cancel(nil)
+		db.snapshots.wg.Done()
+	}
+}
+
+// stopSnapshots asks the encoders of the snapshots that match to stop. The
+// reader of one that hasn't ended gets err, never an end of file, and it lets
+// the checkpoint lock go once it has stopped.
+func (db *DB) stopSnapshots(err error, match func(*runningSnapshot) bool) {
+	db.snapshots.Lock()
+	defer db.snapshots.Unlock()
+	for s := range db.snapshots.m {
+		if match(s) {
+			s.cancel(err)
+			s.pw.CloseWithError(err)
+		}
+	}
+}
+
+// stopSnapshotsIfWALGrew has the snapshots give way that would let the WAL
+// fill the disk: each keeps every checkpoint out for as long as its upload
+// takes, however long that is.
+func (db *DB) stopSnapshotsIfWALGrew() {
+	db.snapshots.Lock()
+	n := len(db.snapshots.m)
+	db.snapshots.Unlock()
+	if n == 0 {
+		return
+	}
+	size, err := db.walFileSize()
+	if err != nil {
+		return
+	}
+	limit := int64(maxSnapshotWALGrowth)
+	if db.TruncatePageN > 0 {
+		limit = min(limit, calcWALSize(uint32(db.pageSize), uint32(db.TruncatePageN)))
+	}
+	if free, ok := FreeSpace(filepath.Dir(db.path)); ok {
+		limit = min(limit, max(free-diskReserve, min(minSnapshotWALGrowth, free/2)))
+	}
+	db.stopSnapshots(ErrSnapshotGaveWay, func(s *runningSnapshot) bool {
+		grown := size - s.walSize
+		return grown > 0 && grown >= limit
+	})
+}
+
+// isSnapshotBusy reports whether err says only that a snapshot could not begin
+// because the database was in use just then.
+func isSnapshotBusy(err error) bool {
+	return isSQLiteBusyError(err) || errors.Is(err, errCheckpointRuns) || errors.Is(err, errWALCut) || errors.Is(err, errSnapshotHeld)
+}
+
 // SnapshotDB writes a snapshot to the replica for the current position of the database.
 func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
-	pos, r, err := db.SnapshotReader(ctx)
+	// carlos patch: with a time limit, and ended with the snapshot itself: an
+	// upload that waits for the network does not see its reader fail.
+	limit := snapshotTimeout
+	if fi, err := os.Stat(db.path); err == nil {
+		limit = max(limit, time.Duration(fi.Size()>>20)*time.Second)
+	}
+	ctx, cancel := context.WithTimeoutCause(ctx, limit, fmt.Errorf("snapshot stopped: the upload took over %v", limit))
+	defer cancel()
+	uctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+
+	// An app that writes without a pause can keep the write lock from us for
+	// longer than BusyTimeout, as can a checkpoint of its own. Nothing has been
+	// uploaded by then.
+	pos, r, snap, err := db.snapshotReader(ctx)
+	for try := 1; isSnapshotBusy(err) && try < snapshotTries; try++ {
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(db.BusyTimeout):
+		}
+		pos, r, snap, err = db.snapshotReader(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
-	info, err := db.Replica.Client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
+	defer r.Close() // an encoder left waiting on it would keep the lock
+	defer context.AfterFunc(snap, func() {
+		if err := context.Cause(snap); errors.Is(err, ErrSnapshotGaveWay) || errors.Is(err, errSnapshotClosed) {
+			stop(err)
+		}
+	})()
+	db.execMu.Lock()
+	err = db.startWAL(ctx)
+	db.execMu.Unlock()
 	if err != nil {
+		db.Logger.Warn("the wal was not started again after a snapshot began", "error", err)
+	}
+
+	info, err := db.Replica.Client.WriteLTXFile(uctx, SnapshotLevel, 1, pos.TXID, r)
+	if err != nil {
+		if cause := context.Cause(uctx); cause != nil && !errors.Is(err, cause) {
+			err = errors.Join(cause, err)
+		}
 		return info, err
 	}
 
@@ -2773,6 +3330,67 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	return info, nil
 }
 
+// startWAL writes and copies a row of ours, as a checkpoint does when it is
+// done: the first write after either starts the WAL again, and CARLOS's write
+// fence takes a WAL for lost that was never copied. An app's transaction that
+// stays open would leave it one for as long. If one got in before this, so it
+// does, as it can after a checkpoint.
+//
+// execMu must be held: a Close between the row and the copy would have the copy
+// open the database again.
+func (db *DB) startWAL(ctx context.Context) error {
+	if db.db == nil {
+		return nil
+	}
+	if err := db.writeSeq(ctx); err != nil {
+		return err
+	}
+	db.rowOwed = 0
+	return db.syncLocked(ctx)
+}
+
+// WriteOwedRow tries again to start the WAL, where a write of the app's kept
+// startWAL from it. If that write is cancelled and nothing follows it, the WAL
+// has begun again and nothing in it was ever copied, which the write fence can't
+// tell from a write that didn't reach the store. It is owed once: whatever was
+// copied since does as well. Like any write of ours it waits for the write lock
+// for as long as BusyTimeout. The monitor calls it before each sync.
+func (db *DB) WriteOwedRow(ctx context.Context) {
+	db.execMu.Lock()
+	defer db.execMu.Unlock()
+	if err := db.payOwedRow(ctx); err != nil {
+		db.Logger.Debug("the wal was not started again after a snapshot", "error", err)
+	}
+}
+
+// payOwedRow writes the row, if it is still owed. execMu must be held.
+func (db *DB) payOwedRow(ctx context.Context) error {
+	if db.rowOwed == 0 {
+		return nil
+	}
+	if pos, err := db.Pos(); err != nil {
+		return err
+	} else if pos.TXID != db.rowOwed {
+		db.rowOwed = 0
+		return nil
+	}
+	return db.startWAL(ctx)
+}
+
+// HoldSnapshots keeps a snapshot of ours from beginning until the func it
+// returns is called, which may be more than once. One moves the read lock, and
+// the next commit then starts the WAL again under whoever reads it.
+func (db *DB) HoldSnapshots() (release func()) {
+	db.held.Add(1)
+	return sync.OnceFunc(func() { db.held.Add(-1) })
+}
+
+// writeSeq commits a row of ours.
+func (db *DB) writeSeq(ctx context.Context) error {
+	_, err := db.db.ExecContext(ctx, `INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1`)
+	return err
+}
+
 // FullImageReadHook, when set, runs in a snapshotting sync between its
 // two reads of the WAL (carlos #1786): tests only.
 var FullImageReadHook func(walPath string)
@@ -2781,6 +3399,10 @@ var FullImageReadHook func(walPath string)
 // with the name of the step just done. An error it returns is that step's:
 // tests only.
 var StepHook func(dbPath, step string) error
+
+// FreeSpace is the space left for this process on the disk that holds dir.
+// Only tests replace it.
+var FreeSpace = freeSpace
 
 func (db *DB) step(name string) error {
 	if h := StepHook; h != nil {
@@ -3023,6 +3645,8 @@ func (db *DB) monitor() {
 			}
 		}
 
+		db.WriteOwedRow(db.ctx)
+
 		// Sync the database to the shadow WAL.
 		if err := db.Sync(db.ctx); err != nil && !errors.Is(err, context.Canceled) {
 			consecutiveErrs++
@@ -3072,6 +3696,9 @@ func (db *DB) monitor() {
 // unable to checkpoint during this time.
 //
 // If dst is set, the database file is copied to that location before checksum.
+//
+// carlos: a checkpoint is skipped while a snapshot is read, and the checksum is
+// then of a file that is behind the position. Nothing of ours calls this.
 func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 	db.execMu.Lock()
 	defer db.execMu.Unlock()

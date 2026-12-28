@@ -308,7 +308,7 @@ func (c *recordingReplica) WriteLTXFile(ctx context.Context, level int, minTXID,
 
 func addRows(t *testing.T, path string, n int) {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

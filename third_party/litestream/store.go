@@ -96,6 +96,10 @@ type Store struct {
 
 	// The frequency of snapshots.
 	SnapshotInterval time.Duration
+
+	// SnapshotRetryInterval is when a snapshot that failed is tried again. It
+	// doubles three times while they fail (carlos patch: it was the next day).
+	SnapshotRetryInterval time.Duration
 	// The duration of time that snapshots are kept before being deleted.
 	SnapshotRetention time.Duration
 
@@ -141,6 +145,7 @@ func NewStore(dbs []*DB, levels CompactionLevels) *Store {
 		levels: levels,
 
 		SnapshotInterval:         DefaultSnapshotInterval,
+		SnapshotRetryInterval:    time.Hour,
 		SnapshotRetention:        DefaultSnapshotRetention,
 		L0Retention:              DefaultL0Retention,
 		L0RetentionCheckInterval: DefaultL0RetentionCheckInterval,
@@ -539,6 +544,7 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 	s.Logger.Info("starting compaction monitor", "level", lvl.Level, "interval", lvl.Interval)
 
 	retryDeadline := time.Time{}
+	failed := make(map[*DB]int) // tries in a row (carlos patch)
 	timer := time.NewTimer(time.Nanosecond)
 	defer timer.Stop()
 
@@ -551,7 +557,7 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 		}
 
 		now := time.Now()
-		nextDelay := time.Until(lvl.NextCompactionAt(now))
+		next := lvl.NextCompactionAt(now)
 
 		var notReadyDBs []string
 
@@ -566,8 +572,16 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 			case errors.Is(err, ErrDBNotReady):
 				db.Logger.Debug("db not ready, skipping", "level", lvl.Level, "path", db.Path(), "error", err)
 				notReadyDBs = append(notReadyDBs, db.Path())
-			case err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded):
+			case err != nil && (snapshotFailed(lvl, err) || !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)):
 				db.Logger.Error("compaction failed", "level", lvl.Level, "error", err)
+				// carlos patch: not a day later, but less and less often, as
+				// each try can upload most of the database.
+				if at := time.Now().Add(s.SnapshotRetryInterval << min(failed[db], 3)); lvl.Level == SnapshotLevel && at.Before(next) {
+					next = at
+				}
+				failed[db]++
+			case err == nil:
+				delete(failed, db)
 			}
 
 			if lvl.Level == SnapshotLevel {
@@ -578,6 +592,7 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 			}
 		}
 
+		nextDelay := time.Until(next)
 		timedOut := !retryDeadline.IsZero() && now.After(retryDeadline)
 		if len(notReadyDBs) > 0 && !timedOut {
 			if retryDeadline.IsZero() {
@@ -601,6 +616,13 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 		}
 		timer.Reset(nextDelay)
 	}
+}
+
+// snapshotFailed reports whether a snapshot ended with err for a reason of its
+// own, though it looks like the end of ctx: it gave way to a large WAL, or its
+// upload ran into a time limit (carlos patch).
+func snapshotFailed(lvl *CompactionLevel, err error) bool {
+	return lvl.Level == SnapshotLevel && (errors.Is(err, ErrSnapshotGaveWay) || errors.Is(err, context.DeadlineExceeded))
 }
 
 func (s *Store) monitorL0Retention(ctx context.Context) {

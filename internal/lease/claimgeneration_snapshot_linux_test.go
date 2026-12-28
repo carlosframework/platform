@@ -25,6 +25,10 @@ func TestGenerationRefusedSnapshotReleasesWAL(t *testing.T) {
 	if err := db.SyncAndWait(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	// The first snapshot can open one more connection, which stays.
+	if _, err := db.Snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	wal := path + "-wal"
 	baseline := openDescriptors(t, wal)
 	pos, reader, err := db.SnapshotReader(t.Context())

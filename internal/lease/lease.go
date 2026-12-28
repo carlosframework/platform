@@ -475,6 +475,9 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 		db.ForceFullSync()
 	}
 	before := newestLocalL0(db)
+	// The store's daily snapshot can be due at once. It waits for the start's.
+	release := db.HoldSnapshots()
+	defer release()
 	if err := store.Open(opCtx); err != nil {
 		cancel()
 		closeErr := store.Close(opCtx)

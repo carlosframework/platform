@@ -424,7 +424,8 @@ func TestUnsettledGenMarkerTakenAtOnce(t *testing.T) {
 
 func witnessExec(t *testing.T, path string, qs ...string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	// The monitor's snapshot at a start has the write lock for a moment.
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

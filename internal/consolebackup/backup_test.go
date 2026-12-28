@@ -1593,8 +1593,10 @@ func TestFirstCopyStartsWithNoRecords(t *testing.T) {
 	h.open().serve()
 	h.waitCopied()
 	h.stop()
-	if keys, err = h.cfg.Store.List(t.Context(), h.prefix()+"/"); err != nil || newest(keys) > 2 {
-		t.Errorf("the first copy ends at %d, want its image and one tick: %v, %v", newest(keys), keys, err)
+	// Its image is 1, a tick 2 and a daily snapshot's row 3. With the old
+	// records it goes on from them, and ends at 5: that is the fault.
+	if keys, err = h.cfg.Store.List(t.Context(), h.prefix()+"/"); err != nil || newest(keys) > 3 {
+		t.Errorf("the first copy ends at %d, want its image, one tick and at most a daily snapshot's row: %v, %v", newest(keys), keys, err)
 	}
 	h.wantCopy("0,1,2")
 }

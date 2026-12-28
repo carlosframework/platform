@@ -12,17 +12,14 @@ import (
 // WriteLTXFile closes a pipe body on every outcome, as the fence gate
 // and generationClient do, and as snapshotWithin closes its own reader.
 //
-// litestream's DB.Snapshot never closes its reader when the write fails
-// (#811). The reader is a pipe whose encoder, a goroutine nothing can
-// join, holds the WAL open. The store's snapshot monitor runs a pass at
-// Open, so a teardown soon after a wake can land while that snapshot
-// uploads: the store's Close cancels the monitor, and if the cancel comes
+// The vendored DB.Snapshot closes its reader itself now. litestream 0.5.14's
+// did not when the write failed (#811), and this stays for whoever reads a
+// snapshot without it (writeSnapshot). The reader is a pipe whose encoder
+// holds the WAL open and keeps checkpoints out. If an upload is cancelled
 // after litestream has peeked the LTX header, the S3 uploader refuses the
-// cancelled context before it reads the body. The encoder then waits on
-// the pipe for good, holding the WAL descriptor (and its goroutine) for
-// the life of the process, after a teardown that has otherwise closed
-// the database (TestTeardownReleasesACancelledSnapshot). Closing the pipe
-// fails the encoder's next write, and it closes the WAL as it returns.
+// cancelled context before it reads the body, and the encoder waits on the
+// pipe for good (TestTeardownReleasesACancelledSnapshot). Closing the pipe fails the
+// encoder's next write, and it closes the WAL as it returns.
 //
 // It hides the inner client's optional ReplicaClientV3, which litestream
 // uses only to restore; nothing restores through a store's replica.
