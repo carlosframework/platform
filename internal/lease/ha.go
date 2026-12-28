@@ -50,6 +50,9 @@ var ErrNoSelf = errors.New("lease: this box's identity (reference, instance id, 
 //     unexpired owner on the same live proofs (hafresh.DecideAcquire).
 //  4. Held: *HeldError. Refused: *RefusedError. Nothing written.
 //  5. A lost condition re-reads and reclassifies, at most three rounds.
+//  6. A take whose answer is lost is read back (classifyAndTake). One that
+//     may have landed when the acquire fails is owed its release in memory
+//     (oweTakes), so this process's next wake is never refused by it.
 //
 // The renewer starts from the write's own send time. If the safe deadline
 // has passed by the time the write is acknowledged, the lease is released
@@ -147,7 +150,9 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 	// won is the last round's decision: the one whose write landed.
 	var won hafresh.Decision
 	var acquired storeClock // the winning write's Date: the holder's store clock starts there
-	lease, genName, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, opts, &acquired, func(v hafresh.View) error {
+	lease, genName, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, opts, &acquired, func(open []sentTake) {
+		oweTakes(bucket, region, key, base, me, open)
+	}, func(v hafresh.View) error {
 		if p.LocalEligible == nil || !p.LocalEligible() {
 			return &RefusedError{Reason: hafresh.ReasonPoolIneligible}
 		}
@@ -184,13 +189,8 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 	if err != nil {
 		return nil, fmt.Errorf("acquire HA lease: %w", err)
 	}
-	if base.Box == "" {
-		base.Box = me.Ref
-	}
-	if base.IID == "" {
-		base.IID = me.IID
-	}
-	base.V = 1
+	supersede(pendingFor(bucket, key))
+	base = baseOf(base, me)
 	rn := startRenewerGen(client, leaser, lease, genName, lockBound(view, genName), started, marginForTTL(ttl))
 	rn.clock.adopt(&acquired)
 	if err := rn.Err(); err != nil {
@@ -199,17 +199,35 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 		cur := rn.stop()
 		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		// Nothing replicated under it: the marker is settled. A generations
-		// lock's take never ran, so the bound it would have enforced is
-		// carried forward (hafresh.Marker.MinTXID).
-		m := uncleanMarker(base, 0, true)
-		if genName != "" {
-			m.MinTXID = view.TakeBound()
-		}
-		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, rn, region, cur, m))
+		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, rn, region, cur, unusedMarker(base, genName, view)))
 	}
 	log.Printf("lease: %s: HA lease acquired in %s (%s)", prefix, time.Since(began).Round(time.Millisecond), takeWord(won, view))
 	return &Held{leaser: leaser, region: region, rn: rn, ha: true, view: view, base: base, lockGen: lease.Generation}, nil
+}
+
+// baseOf is base with this box's own reference and instance id where it
+// names none.
+func baseOf(base hafresh.Marker, me hafresh.Self) hafresh.Marker {
+	if base.Box == "" {
+		base.Box = me.Ref
+	}
+	if base.IID == "" {
+		base.IID = me.IID
+	}
+	base.V = 1
+	return base
+}
+
+// unusedMarker releases a take nothing ever ran under. Nothing replicated
+// under it: the marker is settled. A generations lock's take never ran, so
+// the bound it would have enforced is carried forward
+// (hafresh.Marker.MinTXID).
+func unusedMarker(base hafresh.Marker, genName string, view hafresh.View) hafresh.Marker {
+	m := uncleanMarker(base, 0, true)
+	if genName != "" {
+		m.MinTXID, m.Gen = view.TakeBound(), true
+	}
+	return m
 }
 
 // takeWord names the rule that won the take, d, for the acquire's log:

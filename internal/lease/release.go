@@ -48,7 +48,9 @@ func (r *Replicator) snapshotWithin(ctx context.Context) (*ltx.FileInfo, error) 
 // wrote carlos_generation (rn.genName), an ordinary one otherwise.
 //
 //   - written: nil;
-//   - 412: nil (the lock changed since cur; someone else holds it now);
+//   - 412: nil (the lock changed since cur; someone else holds it now),
+//     unless the lock is rn's own last renewal, whose answer was lost
+//     (renewer.sent): then that one is released;
 //   - anything else: the obligation is persisted (owe) and returned as
 //     *ObligationError.
 func releaseWithMarker(ctx context.Context, rn *renewer, region string, cur *litestream.Lease, m hafresh.Marker) error {
@@ -71,7 +73,10 @@ func releaseWithMarker(ctx context.Context, rn *renewer, region string, cur *lit
 	if leaser.Path != "" {
 		key = leaser.Path + "/" + lss3.DefaultLeasePath
 	}
-	o := Obligation{Bucket: leaser.Bucket, Region: region, Key: key, ETag: cur.ETag, Body: body}
+	rn.mu.Lock()
+	sent := rn.sent
+	rn.mu.Unlock()
+	o := Obligation{Bucket: leaser.Bucket, Region: region, Key: key, ETag: cur.ETag, Body: body, Sent: sent}
 	err = putMarker(ctx, leaser.Client(), o)
 	if err == nil || errors.Is(err, ErrObligationVoid) {
 		return nil
@@ -79,18 +84,45 @@ func releaseWithMarker(ctx context.Context, rn *renewer, region string, cur *lit
 	return owe(o, err)
 }
 
-// putMarker is one conditional write of an obligation's marker: one PUT,
-// with the SDK's own retries off. The obligation queue owns the retries
-// (RetryPending's spacing, AcquireHA's settle), so a 503 costs one request
-// per attempt, not the SDK's three.
+// putMarker is one attempt at an obligation's marker, with the SDK's own
+// retries off. The obligation queue owns the retries (RetryPending's
+// spacing, AcquireHA's settle), so a 503 costs one request per attempt, not
+// the SDK's three.
+//
+// It is one PUT, conditional on o.ETag. When that condition fails and
+// o.Sent is a renewal whose answer was lost, the lock is read, and if it is
+// that renewal the marker is written over it. For takes in doubt (o.Takes)
+// the lock is always read first: the one they were conditional on is not
+// this process's to release. The marker is the one of the take that landed.
 func putMarker(ctx context.Context, client lss3.S3API, o Obligation) error {
+	if len(o.Takes) == 0 {
+		err := putMarkerIf(ctx, client, o, o.Body, o.ETag)
+		if len(o.Sent) == 0 || !errors.Is(err, ErrObligationVoid) {
+			return err
+		}
+	}
+	v, body, err := readLockBody(ctx, client, o.Bucket, o.Key, nil, noRetries)
+	if err != nil {
+		return err
+	}
+	if marker := o.markerOver(body); marker != nil {
+		return putMarkerIf(ctx, client, o, marker, v.ETag)
+	}
+	if len(o.Takes) > 0 && sameLock(v, hafresh.View{Absent: o.ETag == "", ETag: o.ETag}) {
+		return errNotLanded
+	}
+	return ErrObligationVoid
+}
+
+// putMarkerIf writes marker at o's key if the lock is still at etag.
+func putMarkerIf(ctx context.Context, client lss3.S3API, o Obligation, marker []byte, etag string) error {
 	markerPutHook()
 	_, err := client.PutObject(ctx, &awss3.PutObjectInput{
 		Bucket:      aws.String(o.Bucket),
 		Key:         aws.String(o.Key),
-		Body:        bytes.NewReader(o.Body),
+		Body:        bytes.NewReader(marker),
 		ContentType: aws.String("application/json"),
-		IfMatch:     aws.String(o.ETag),
+		IfMatch:     aws.String(etag),
 	}, noRetries)
 	if err == nil {
 		return nil

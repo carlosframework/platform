@@ -113,6 +113,7 @@ type renewer struct {
 	clock  storeClock
 	mu     sync.Mutex
 	lease  *litestream.Lease
+	sent   []byte // the body of a failed last renewal, nil otherwise
 	err    error
 	until  time.Time
 	margin time.Duration
@@ -303,15 +304,19 @@ func (rn *renewer) renew(ctx context.Context) {
 				rn.cancel()
 				return
 			}
-			renewed, err := renewLease(attemptCtx, rn.client, rn.leaser, cur, rn.genName, rn.minTXID.Load(), started.Add(rn.leaser.TTL), &rn.clock)
+			renewed, sent, err := renewLease(attemptCtx, rn.client, rn.leaser, cur, rn.genName, rn.minTXID.Load(), started.Add(rn.leaser.TTL), &rn.clock)
 			attemptErr := attemptCtx.Err()
 			cancel()
 			rn.mu.Lock()
 			health = rn.checkLocked()
 			// Retain the newest ETag solely for conditional cleanup, including a late
 			// success. It never repairs a latched loss or extends a stopped handle.
+			// A renewal that failed may have landed all the same, or may yet:
+			// what it sent lets the release know the lock as its own.
 			if err == nil {
-				rn.lease = renewed
+				rn.lease, rn.sent = renewed, nil
+			} else {
+				rn.sent = sent
 			}
 			if health == nil {
 				if attemptErr == nil && !time.Now().Before(deadline) {

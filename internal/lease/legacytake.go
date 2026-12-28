@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 	}
 	// The legacy acquire never switches generations on, and it refuses
 	// every generations lock (HA-format) before a take could keep it.
-	lease, _, _, _, err := classifyAndTake(ctx, client, l.Bucket, key, l.Owner, l.TTL, AcquireOptions{}, nil, func(v hafresh.View) error {
+	lease, _, _, _, err := classifyAndTake(ctx, client, l.Bucket, key, l.Owner, l.TTL, AcquireOptions{}, nil, nil, func(v hafresh.View) error {
 		if v.Absent {
 			return nil
 		}
@@ -96,6 +97,17 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 // (412, 409, or the classified lock gone) goes back to the read, at most
 // takeRounds times.
 //
+// A write can land and its answer be lost: the SDK then sends it again and
+// is refused by the lock the first one wrote, or the attempt ends with no
+// answer at all (#2178). So a lock read back after a write that failed is
+// compared with exactly what that write sent, and one that is equal byte
+// for byte is that write's: its owner names this process and its expiry is
+// that send's own instant. It won, and its deadline still counts from its
+// send. Every write over the lock last read stays known, since any of them
+// can still arrive while that lock stands. When classifyAndTake returns an
+// error with such writes, they are handed to doubt (nil: to nobody). A read
+// that settles nothing never makes a lease.
+//
 // The written lease is generation 1 on an absent lock and the classified
 // generation plus one otherwise, owned by owner, expiring ttl after the
 // write was sent. started is when the winning write was sent: the safe
@@ -113,11 +125,54 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self haf
 // a clean release set survives a holder that dies at any point before its
 // switch: the next take over that held lock reads it there. clock, when
 // not nil, records the winning write's Date (the holder's store clock).
-func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner string, ttl time.Duration, opts AcquireOptions, clock *storeClock, decide func(hafresh.View) error) (lease *litestream.Lease, genName string, view hafresh.View, started time.Time, err error) {
+func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner string, ttl time.Duration, opts AcquireOptions, clock *storeClock, doubt func([]sentTake), decide func(hafresh.View) error) (lease *litestream.Lease, genName string, view hafresh.View, started time.Time, err error) {
+	var open []sentTake // the writes over the lock last read that failed and may land
+	// wrote is the one of them that wrote body; it forgets them all when now,
+	// the lock read, says that none can land any more.
+	wrote := func(now hafresh.View, body []byte) (w sentTake, ok bool) {
+		if len(open) == 0 {
+			return w, false
+		}
+		if i := slices.IndexFunc(open, func(s sentTake) bool { return bytes.Equal(body, s.body) }); i >= 0 {
+			w, ok = open[i], true
+		}
+		if !sameLock(now, open[0].view) {
+			open = nil // their condition can never hold again
+		}
+		return w, ok
+	}
+	won := func(w sentTake, etag string, seen *storeClock) (*litestream.Lease, string, hafresh.View, time.Time, error) {
+		w.lease.ETag = etag
+		if clock != nil {
+			clock.adopt(seen)
+		}
+		log.Printf("lease: %s: the answer to the take was lost; read back, the lock is the one it wrote", key)
+		return w.lease, w.genName, w.view, w.started, nil
+	}
+	defer func() {
+		if err != nil && len(open) > 0 && doubt != nil {
+			doubt(open)
+		}
+	}()
 	for round := 0; round < takeRounds; round++ {
-		view, err = readView(ctx, client, bucket, key)
+		var seen storeClock
+		var body []byte
+		view, body, err = readLockBody(ctx, client, bucket, key, &seen)
 		if err != nil {
 			return nil, "", view, time.Time{}, err
+		}
+		if w, ok := wrote(view, body); ok {
+			return won(w, view.ETag, &seen)
+		}
+		// A take of this process that landed after the acquire settled what
+		// it owed: nothing runs under it, so no decision is made over it,
+		// by decide or by the caller's own check in it. It is released, and
+		// the lock read again.
+		if e := pendingFor(bucket, key); e != nil && e.o.markerOver(body) != nil {
+			if err := settle(ctx, e); err != nil {
+				return nil, "", view, time.Time{}, fmt.Errorf("settle the owed release first: %w", err)
+			}
+			continue
 		}
 		if err := decide(view); err != nil {
 			return nil, "", view, time.Time{}, err
@@ -132,10 +187,24 @@ func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner 
 		}
 		started = time.Now()
 		next.ExpiresAt = started.Add(ttl)
-		etag, err := putLock(ctx, client, bucket, key, next, genName, lockBound(view, genName), view, clock)
+		sent, err := marshalLock(next, genName, lockBound(view, genName))
 		if err != nil {
+			return nil, "", view, time.Time{}, err
+		}
+		etag, err := putLockBody(ctx, client, bucket, key, sent, view, clock)
+		if err != nil {
+			open = append(open, sentTake{lease: next, genName: genName, view: view, started: started, body: sent})
 			if preconditionFailed(err) || (!view.Absent && lockAbsent(err)) {
 				continue
+			}
+			if ctx.Err() == nil {
+				var seen storeClock
+				now, body, rerr := readLockBody(ctx, client, bucket, key, &seen)
+				if rerr == nil {
+					if w, ok := wrote(now, body); ok {
+						return won(w, now.ETag, &seen)
+					}
+				}
 			}
 			return nil, "", view, time.Time{}, err
 		}
@@ -143,6 +212,23 @@ func classifyAndTake(ctx context.Context, client lss3.S3API, bucket, key, owner 
 		return next, genName, view, started, nil
 	}
 	return nil, "", view, time.Time{}, fmt.Errorf("%w (%d rounds)", errLockContended, takeRounds)
+}
+
+// sentTake is one conditional write of a take: what it wrote (body, and
+// the lease and carlos_generation in it), over which view, and when it was
+// sent.
+type sentTake struct {
+	lease   *litestream.Lease
+	genName string
+	view    hafresh.View
+	started time.Time
+	body    []byte
+}
+
+// sameLock reports whether a and b are the same lock object: both absent,
+// or read at one ETag. A write conditional on one can land on the other.
+func sameLock(a, b hafresh.View) bool {
+	return a.Absent == b.Absent && a.ETag == b.ETag
 }
 
 // lockBody is every held lock.json this package writes (the takes,
@@ -189,32 +275,39 @@ func readView(ctx context.Context, client lss3.S3API, bucket, key string) (hafre
 // readViewClock is readView that, when clock is not nil, records the
 // response's Date (the store's time of the read) in clock.
 func readViewClock(ctx context.Context, client lss3.S3API, bucket, key string, clock *storeClock) (hafresh.View, error) {
-	out, err := client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	v, _, err := readLockBody(ctx, client, bucket, key, clock)
+	return v, err
+}
+
+// readLockBody is readViewClock with the bytes the view was decoded from,
+// nil for an absent lock.
+func readLockBody(ctx context.Context, client lss3.S3API, bucket, key string, clock *storeClock, opts ...func(*awss3.Options)) (hafresh.View, []byte, error) {
+	out, err := client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, opts...)
 	if err != nil {
 		if lockAbsent(err) {
-			return hafresh.View{Absent: true}, nil
+			return hafresh.View{Absent: true}, nil, nil
 		}
-		return hafresh.View{}, fmt.Errorf("lease: read %s: %w", key, err)
+		return hafresh.View{}, nil, fmt.Errorf("lease: read %s: %w", key, err)
 	}
 	defer out.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(out.Body, lockBodyLimit+1))
 	if err != nil {
-		return hafresh.View{}, fmt.Errorf("lease: read %s: %w", key, err)
+		return hafresh.View{}, nil, fmt.Errorf("lease: read %s: %w", key, err)
 	}
 	if len(body) > lockBodyLimit {
-		return hafresh.View{}, fmt.Errorf("lease: %s is larger than a lock", key)
+		return hafresh.View{}, nil, fmt.Errorf("lease: %s is larger than a lock", key)
 	}
 	if out.ETag == nil || *out.ETag == "" {
-		return hafresh.View{}, fmt.Errorf("lease: %s came back without an ETag", key)
+		return hafresh.View{}, nil, fmt.Errorf("lease: %s came back without an ETag", key)
 	}
 	v, err := hafresh.DecodeLock(body, *out.ETag)
 	if err != nil {
-		return hafresh.View{}, fmt.Errorf("lease: %s: %w", key, err)
+		return hafresh.View{}, nil, fmt.Errorf("lease: %s: %w", key, err)
 	}
 	if clock != nil {
 		clock.observeMetadata(out.ResultMetadata)
 	}
-	return v, nil
+	return v, body, nil
 }
 
 // putLock writes next at key, carrying genName as carlos_generation and
@@ -226,6 +319,11 @@ func putLock(ctx context.Context, client lss3.S3API, bucket, key string, next *l
 	if err != nil {
 		return "", err
 	}
+	return putLockBody(ctx, client, bucket, key, data, v, clock)
+}
+
+// putLockBody is putLock for a body already marshalled.
+func putLockBody(ctx context.Context, client lss3.S3API, bucket, key string, data []byte, v hafresh.View, clock *storeClock) (string, error) {
 	in := &awss3.PutObjectInput{
 		Bucket:      aws.String(bucket),
 		Key:         aws.String(key),

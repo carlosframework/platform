@@ -52,6 +52,8 @@ type LockFixture struct {
 	seen        map[string]int         // verb -> requests served so far
 	failAt      map[string]map[int]int // verb -> request number -> status
 	failWhen    []matchFault
+	loseAnswer  func(key string, body []byte) bool
+	beforeRead  func(key string)
 	beforeWrite func(method, key string)
 	afterWrite  func(method, key string)
 	// replicaFaults is every FailReplicaPuts fault in force, by id, to
@@ -174,6 +176,15 @@ func (f *LockFixture) BeforeWrite(hook func(method, key string)) {
 	f.beforeWrite = hook
 }
 
+// BeforeRead runs hook before each GET of an object is answered, after it is
+// logged, with no lock held: a hook may change the store (PutLock) to make
+// a write land between two reads.
+func (f *LockFixture) BeforeRead(hook func(key string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeRead = hook
+}
+
 // FailNextMatching fails the next request of verb whose key and body
 // match with status, before it touches any object. Unlike FailNext it
 // does not count requests, so a request it does not match (a lease
@@ -182,6 +193,16 @@ func (f *LockFixture) FailNextMatching(verb string, status int, match func(key s
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failWhen = append(f.failWhen, matchFault{verb: verb, status: status, match: match})
+}
+
+// LoseNextAnswer applies the next PUT whose key and body match, and then
+// drops its connection without an answer: the write is stored and the
+// client cannot know it. The SDK sends such a request again by itself, and
+// that one meets the lock the first one wrote.
+func (f *LockFixture) LoseNextAnswer(match func(key string, body []byte) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loseAnswer = match
 }
 
 // AfterWrite runs hook after each PUT or DELETE has been decided (applied,
@@ -306,7 +327,7 @@ func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
 	if !failing && verb == http.MethodPut && f.replicaFaultLocked(key) {
 		status, failing = http.StatusForbidden, true
 	}
-	hook, after := f.beforeWrite, f.afterWrite
+	hook, after, onRead := f.beforeWrite, f.afterWrite, f.beforeRead
 	f.mu.Unlock()
 	if failing {
 		s3error(w, status, codeFor(status))
@@ -317,6 +338,9 @@ func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write := r.Method == http.MethodPut || r.Method == http.MethodDelete
+	if onRead != nil && verb == http.MethodGet {
+		onRead(key)
+	}
 	if hook != nil && write {
 		hook(r.Method, key)
 	}
@@ -372,6 +396,10 @@ func (f *LockFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		o := f.storeLocked(key, body)
+		if f.loseAnswer != nil && f.loseAnswer(key, body) {
+			f.loseAnswer = nil
+			panic(http.ErrAbortHandler) // the server closes the connection; nothing is logged
+		}
 		w.Header().Set("ETag", o.etag)
 		w.Header().Set("x-amz-version-id", o.version)
 	case r.Method == http.MethodDelete && key != "":

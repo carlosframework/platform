@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -68,17 +69,22 @@ func createLease(ctx context.Context, client *awss3.Client, l *lss3.Leaser) (*li
 // resends this same body) cannot carry a post-resume expiry to S3. G2 drill
 // 2 is the case: an overdue renewal resumed by SIGCONT must not move the
 // lock's expiry past the moment the holder stopped running.
-func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *litestream.Lease, genName string, minTXID uint64, expires time.Time, clock *storeClock) (*litestream.Lease, error) {
+//
+// A renewal can land and its answer be lost (#2178), so one that fails with
+// ctx still running reads the lock back: exactly the bytes sent, and it
+// landed. sent is those bytes, on an error too, when a request was made:
+// the release compares them again (renewer.sent).
+func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *litestream.Lease, genName string, minTXID uint64, expires time.Time, clock *storeClock) (renewed *litestream.Lease, sent []byte, err error) {
 	if cur == nil {
-		return nil, lss3.ErrLeaseRequired
+		return nil, nil, lss3.ErrLeaseRequired
 	}
 	if cur.ETag == "" {
-		return nil, lss3.ErrLeaseETagRequired
+		return nil, nil, lss3.ErrLeaseETagRequired
 	}
 	next := &litestream.Lease{Generation: cur.Generation, ExpiresAt: expires, Owner: l.Owner}
 	data, err := marshalLock(next, genName, minTXID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	key := lss3.DefaultLeasePath
 	if l.Path != "" {
@@ -92,10 +98,18 @@ func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *lit
 		IfMatch:     aws.String(cur.ETag),
 	})
 	if err != nil {
-		if preconditionFailed(err) {
-			return nil, litestream.ErrLeaseNotHeld
+		if ctx.Err() == nil {
+			v, body, rerr := readLockBody(ctx, client, l.Bucket, key, clock)
+			if rerr == nil && bytes.Equal(body, data) {
+				log.Printf("lease: %s: the answer to a renewal was lost; read back, the lock is the one it wrote", key)
+				next.ETag = v.ETag
+				return next, data, nil
+			}
 		}
-		return nil, fmt.Errorf("put lock file: %w", err)
+		if preconditionFailed(err) {
+			return nil, data, litestream.ErrLeaseNotHeld
+		}
+		return nil, data, fmt.Errorf("put lock file: %w", err)
 	}
 	if out.ETag != nil {
 		next.ETag = *out.ETag
@@ -103,7 +117,7 @@ func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *lit
 	if clock != nil {
 		clock.observeMetadata(out.ResultMetadata)
 	}
-	return next, nil
+	return next, data, nil
 }
 
 // preconditionFailed is litestream's isPreconditionFailed (unexported
