@@ -354,7 +354,7 @@ func (r spanReplica) OpenLTXFile(_ context.Context, _ int, minTXID, maxTXID ltx.
 	if maxTXID == 2 {
 		at = r.to
 	}
-	h := ltx.Header{Version: ltx.Version, PageSize: 4096, Commit: 2, MinTXID: minTXID, MaxTXID: maxTXID, Timestamp: at.UnixMilli()}
+	h := ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 2, MinTXID: minTXID, MaxTXID: maxTXID, Timestamp: at.UnixMilli()}
 	b, err := h.MarshalBinary()
 	if err != nil {
 		return nil, err

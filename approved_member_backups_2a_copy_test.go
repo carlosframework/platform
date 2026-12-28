@@ -30,6 +30,8 @@ var memberBackups2aCopyIDs = []string{
 	// The final fix wave (Fable P2-5): storage errors are unverified, not
 	// failed. Pending Paul's approval of the text before merge.
 	"verify.reason.storage_unavailable",
+	// Pending Paul's approval of the text before merge.
+	"verify.reason.import_aborted",
 	"ops.hibernate_verify.flag.budget",
 	"ops.hibernate_verify.flag.publish_every",
 	// The second review (approved-copy-2): the Rules section's lines.

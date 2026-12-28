@@ -12,6 +12,8 @@ import (
 
 	"github.com/benbjohnson/litestream"
 	"github.com/superfly/ltx"
+
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // ReplicaReader is the read half of a litestream replica client: the two
@@ -113,6 +115,19 @@ func (l *listing) files(ctx context.Context, level int) ([]LTXFile, error) {
 	return out.Files, nil
 }
 
+// listAll lists every level, the uploads first and the snapshots last. A
+// file is removed only once a file at a higher level, or a newer snapshot,
+// holds its transactions, so in this order a compaction or a snapshot running
+// meanwhile cannot make a whole copy look as if a file were missing.
+func (l *listing) listAll(ctx context.Context) error {
+	for level := 0; level <= litestream.SnapshotLevel; level++ {
+		if _, err := l.files(ctx, level); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (l *listing) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
 	fs, err := l.files(ctx, level)
 	if err != nil {
@@ -153,7 +168,9 @@ var _ litestream.ReplicaClient = (*listing)(nil)
 // rd directly: the newest copy when at is zero, else the copy holding every
 // file listed before at rounded down to its second. Its errors are
 // RestoreAsOf's: ErrNothingReplicated, a *BeforeHistoryError naming the
-// oldest point kept, ErrNoTimes.
+// oldest point kept, ErrNoTimes. A newest copy the planner refuses with
+// every level listed is lease.ErrNoRestorableBackup; an error in the
+// listing itself is returned as it is.
 func PlanFrom(ctx context.Context, rd ReplicaReader, at time.Time) (RestorePlan, error) {
 	return planFrom(ctx, &listing{rd: rd, asOf: !at.IsZero(), maxFiles: -1}, at)
 }
@@ -199,6 +216,9 @@ func planFrom(ctx context.Context, l *listing, at time.Time) (RestorePlan, error
 		}
 		ts = at.Truncate(time.Second)
 	}
+	if err := l.listAll(ctx); err != nil {
+		return RestorePlan{}, err
+	}
 	infos, err := litestream.CalcRestorePlan(ctx, l, 0, ts, slog.Default())
 	switch {
 	case errors.Is(err, ErrNoTimes):
@@ -217,6 +237,12 @@ func planFrom(ctx context.Context, l *listing, at time.Time) (RestorePlan, error
 			return RestorePlan{}, nothingOrUnrestorable(ctx, l)
 		}
 		return RestorePlan{}, ErrNothingReplicated
+	case err != nil && ts.IsZero():
+		// Every level was listed whole above, so this is the planner's own
+		// refusal of what is there (a gap where a file is missing, or words
+		// this code does not know), never the storage's: a restore of the
+		// newest copy is refused the same way.
+		return RestorePlan{}, fmt.Errorf("%w: %w", lease.ErrNoRestorableBackup, err)
 	case err != nil:
 		return RestorePlan{}, err
 	case len(infos) == 0:

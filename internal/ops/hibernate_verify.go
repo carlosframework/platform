@@ -69,6 +69,7 @@ type HibernatingRoute struct {
 	Sidecar   bool
 	HA        bool
 	Hibernate bool
+	Gated     bool // behind an import's gate: no visitor is served from it
 	image     imageRoute
 }
 
@@ -93,7 +94,7 @@ func HibernatingHosts(reg *registry.Registry) ([]HibernatingRoute, error) {
 		if !r.Stateless && r.ActivatorLeased() && r.DBPath != "" {
 			hosts = append(hosts, HibernatingRoute{Host: r.Host, DBPath: r.DBPath,
 				Account: registry.EffectiveAccount(r.Account), App: r.App, Sidecar: r.IsSidecar(), HA: r.HA,
-				Hibernate: r.Hibernate, image: localImageRoute(r)})
+				Hibernate: r.Hibernate, Gated: r.ImportGate != "", image: localImageRoute(r)})
 		}
 	}
 	sort.Slice(hosts, func(i, j int) bool { return hosts[i].Host < hosts[j].Host })
@@ -110,6 +111,10 @@ const (
 	// ReasonMoving: the instance was mid-move when the bracket opened or
 	// closed.
 	ReasonMoving = "moving"
+	// ReasonImportAborted: the instance's import was aborted or refused and is
+	// not fully undone yet. That takes minutes, so it counts towards the streak: three
+	// such nights running alert.
+	ReasonImportAborted = "import_aborted"
 	// ReasonRecordUnreadable: the record could not be read to open or close
 	// the bracket, so nothing the restore found can be bound to an
 	// instance.
@@ -120,11 +125,12 @@ const (
 	// compacted away before it could be read, twice running.
 	ReasonPlanMoved = "plan_moved"
 	// ReasonRestoreError: the replica restored into a copy its check proved
-	// damaged, or its LTX failed its checksum or was not LTX (a failed
+	// damaged, its LTX failed its checksum or was not LTX, or no restore can
+	// be planned from the files it holds, because one is missing (a failed
 	// verdict). Only proven damage is failed.
 	ReasonRestoreError = "restore_error"
-	// ReasonStorageUnavailable: listing or planning failed, or the restore
-	// failed any way that is not proven damage: on the storage (an API,
+	// ReasonStorageUnavailable: listing failed, or the restore failed any
+	// way that is not proven damage: on the storage (an API,
 	// network or credential error, a body cut short), on this box's own
 	// disk (out of space, permissions, a copy that would not open), or with
 	// an error the drill does not recognise. It says nothing certain about
@@ -527,6 +533,8 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		return unverified(dbverify.ReasonNoRecord, detail)
 	case dbreads.CodeMoving:
 		return unverified(ReasonMoving, "the instance was moving when the test began")
+	case codeImportAborted:
+		return unverified(ReasonImportAborted, "its import was aborted or refused, and is not fully undone yet")
 	}
 	// A move that has landed here and not yet been promoted by the first
 	// wake (R1): its record is at rest, but the copy the instance will wake
@@ -769,9 +777,11 @@ func inspectDrillAt(ctx context.Context, rd lease.ReplicaReader, prefix, dir str
 //
 // Only proven damage is restoreFailed: a copy the check proved damaged
 // (lease.ErrCheckFailed: integrity_check not ok, SQLite's corrupt or
-// not-a-database verdict, no tables), or an LTX that failed its checksum or
+// not-a-database verdict, no tables), an LTX that failed its checksum or
 // was not an LTX file (ltxDamage) with no storage or transport error behind
-// it. Every other error is restoreUnavailable: a planning error, the
+// it, or files the planner refuses with every level listed, twice
+// (lease.ErrNoRestorableBackup: a file is missing). Every other error is
+// restoreUnavailable: a listing that failed or broke off, the
 // storage's or this box's disk's (storageError), a body cut short
 // (io.ErrUnexpectedEOF), a check that could not open the copy, and any
 // error the drill does not recognise. An error once ctx has ended is the
@@ -785,18 +795,27 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 		return restoreResult{kind: restoreUnavailable, err: fmt.Errorf("plan: %w", err)}
 	}
 	var last restoreResult
+	refused := false
 	for attempt := 0; attempt < 2; attempt++ {
 		plan, listed, err := d.plan(ctx, rd)
 		switch {
 		case errors.Is(err, dbdoor.ErrNothingReplicated):
 			return restoreResult{kind: restoreNothing, err: err}
 		case errors.Is(err, lease.ErrNoRestorableBackup):
-			// Backup files with no chain a restore can start from: proven
-			// damage, a failure, never "no replica yet" (#2053).
-			return restoreResult{kind: restoreFailed, err: fmt.Errorf("plan: %w", err)}
+			// Backup files no restore can be planned from (no file to start
+			// at, or one missing further on): proven damage, a failure, never
+			// "no replica yet" (#2053). It is said of a whole listing, and
+			// only once a second one says the same, because it pages.
+			last = restoreResult{kind: restoreFailed, err: fmt.Errorf("plan: %w", err)}
+			if !refused {
+				refused, attempt = true, 0 // the next attempt is the last one
+			}
+			continue
 		case err != nil && ctx.Err() == nil && errors.Is(err, os.ErrNotExist):
 			last = restoreResult{kind: restorePlanMoved, err: fmt.Errorf("plan: %w", err)}
 			continue
+		case ltxDamage(err) && !storageError(err):
+			return restoreResult{kind: restoreFailed, err: fmt.Errorf("plan: %w", err)}
 		case err != nil:
 			return restoreResult{kind: restoreUnavailable, err: fmt.Errorf("plan: %w", err)}
 		}

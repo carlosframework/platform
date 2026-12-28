@@ -7,15 +7,20 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/benbjohnson/litestream"
 	lsfile "github.com/benbjohnson/litestream/file"
 	"github.com/superfly/ltx"
@@ -94,6 +99,137 @@ func TestReadRePlansOnceThenSaysChangedTwice(t *testing.T) {
 			t.Fatal("a chunk exists for a read that never ran")
 		}
 	}
+}
+
+// lastHeader hands the plan's one header read to open.
+type lastHeader struct {
+	dbdoor.ReplicaReader
+	open func(whole func() (io.ReadCloser, error)) (io.ReadCloser, error)
+}
+
+func (h lastHeader) OpenLTXFile(ctx context.Context, level int, lo, hi ltx.TXID, off, size int64) (io.ReadCloser, error) {
+	read := func() (io.ReadCloser, error) { return h.ReplicaReader.OpenLTXFile(ctx, level, lo, hi, off, size) }
+	if off == 0 && size == ltx.HeaderSize {
+		return h.open(read)
+	}
+	return read()
+}
+
+// A last file no restore takes fails the check, and says so. A read of it
+// that broke off is not that, and still asks for another try.
+func TestReadTellsABadLastFileFromABrokenRead(t *testing.T) {
+	t.Parallel()
+	type whole = func() (io.ReadCloser, error)
+	broken := func(after int64, err error) func(string, whole) (io.ReadCloser, error) {
+		return func(_ string, read whole) (io.ReadCloser, error) {
+			rc, oerr := read()
+			if oerr != nil {
+				return nil, oerr
+			}
+			return struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(io.LimitReader(rc, after), iotest.ErrReader(err)), rc}, nil
+		}
+	}
+	edited := func(edit func(b []byte, last string) []byte) func(string, whole) (io.ReadCloser, error) {
+		return func(last string, read whole) (io.ReadCloser, error) {
+			b, err := os.ReadFile(last)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(last, edit(b, last), 0o600); err != nil {
+				return nil, err
+			}
+			return read()
+		}
+	}
+	for name, c := range map[string]struct {
+		open func(last string, read whole) (io.ReadCloser, error)
+		want string
+	}{
+		"flags no restore takes": {edited(func(b []byte, _ string) []byte { b[4] = 0x80; return b }), CodeCheckFailed},
+		"another file's": {edited(func(_ []byte, last string) []byte {
+			b, err := os.ReadFile(filepath.Join(filepath.Dir(last), ltx.FormatFilename(1, 1)))
+			if err != nil {
+				t.Error(err)
+			}
+			return b
+		}), CodeCheckFailed},
+		"not a backup file": {edited(func(b []byte, _ string) []byte { return bytes.Repeat([]byte("0"), len(b)) }), CodeCheckFailed},
+
+		"breaks off":            {broken(50, io.ErrUnexpectedEOF), CodeInterrupted},
+		"ends early":            {broken(50, io.EOF), CodeInterrupted},
+		"ends before it starts": {broken(0, io.EOF), CodeInterrupted},
+		"connection reset":      {broken(50, syscall.ECONNRESET), CodeInterrupted},
+		"times out":             {broken(50, context.DeadlineExceeded), CodeInterrupted},
+		"times out opening": {func(string, whole) (io.ReadCloser, error) {
+			return nil, fmt.Errorf("get object: %w", context.DeadlineExceeded)
+		}, CodeInterrupted},
+		"the store answers with an error": {func(string, whole) (io.ReadCloser, error) {
+			return nil, fmt.Errorf("get object: %w", &smithy.GenericAPIError{Code: "SlowDown", Message: "reduce your request rate"})
+		}, CodeInterrupted},
+
+		"written again meanwhile": {edited(func(b []byte, _ string) []byte { return rewritten(t, b) }), ""},
+		"removed meanwhile": {func(last string, read whole) (io.ReadCloser, error) {
+			b, err := os.ReadFile(last)
+			if err != nil {
+				return nil, err
+			}
+			defer os.WriteFile(last, b, 0o600) // back for the second plan
+			if err := os.Remove(last); err != nil {
+				return nil, err
+			}
+			return read()
+		}, CodeChangedTwice},
+	} {
+		for _, op := range []string{OpQuery, OpPull} {
+			t.Run(name+"/"+op, func(t *testing.T) {
+				t.Parallel()
+				fx := newFixture(t, 3)
+				client := lsfile.NewReplicaClient(fx.replica)
+				plan, err := dbdoor.PlanFrom(context.Background(), client, time.Time{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f := plan.Planned[len(plan.Planned)-1]
+				last := client.LTXFilePath(f.Level, ltx.TXID(f.MinTXID), ltx.TXID(f.MaxTXID))
+				rd := lastHeader{client, func(read whole) (io.ReadCloser, error) { return c.open(last, read) }}
+				a, _ := fx.agent("uk-1", func(cfg *AgentConfig, _ *inProcWorkers) {
+					cfg.OpenReplica = func(context.Context, string, time.Time) (lease.Resolved, error) { return resolvedRoot(rd), nil }
+				})
+				req, answer := fx.request("SELECT count(*) FROM t", ""), fx.answer
+				if op == OpPull {
+					req, answer = fx.pullRequest(""), fx.answerPull
+				}
+				a.consider(context.Background(), fx.submit(req))
+				a.Wait()
+				_, s, r := answer(req.ID)
+				if r.Code != c.want {
+					t.Fatalf("result %+v %q, want %q", r, s.Error, c.want)
+				}
+				if (s.Error != "") != (c.want == CodeCheckFailed) {
+					t.Errorf("detail %q with %q", s.Error, r.Code)
+				}
+			})
+		}
+	}
+}
+
+// rewritten is the backup file b as a compaction would write it again.
+func rewritten(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	c, err := ltx.NewCompactor(&out, []io.Reader{bytes.NewReader(b)})
+	if err != nil {
+		t.Error(err)
+		return b
+	}
+	c.HeaderFlags = ltx.HeaderFlagNoChecksum
+	if err := c.Compact(context.Background()); err != nil {
+		t.Error(err)
+	}
+	return out.Bytes()
 }
 
 // Plan review finding 10: after a vanished file, the retry waits for the

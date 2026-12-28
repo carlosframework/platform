@@ -341,7 +341,7 @@ func (r *listedReplica) LTXFiles(ctx context.Context, level int, _ ltx.TXID, _ b
 }
 
 func (r *listedReplica) OpenLTXFile(_ context.Context, _ int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
-	h := ltx.Header{Version: ltx.Version, PageSize: 4096, Commit: 2, MinTXID: minTXID, MaxTXID: maxTXID, Timestamp: r.at.UnixMilli()}
+	h := ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 2, MinTXID: minTXID, MaxTXID: maxTXID, Timestamp: r.at.UnixMilli()}
 	b, err := h.MarshalBinary()
 	if err != nil {
 		return nil, err

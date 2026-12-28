@@ -33,6 +33,15 @@ import (
 // streak and leaves coverage.
 const codeNoRecord = "no-record"
 
+// codeImportAborted is its code for an import that was aborted, or refused
+// after its swap, on a row that was behind the import's gate when the run
+// began: the rollback deletes the copy file by file, so what is left of it
+// says nothing about a backup. The gate is what keeps the skip from hiding
+// an instance that serves: only a commit opens it to visitors, a committed
+// import can be neither aborted nor refused, and a rollback puts the
+// original address route back in the row's place.
+const codeImportAborted = "import-aborted"
+
 // drillRecord is what the bracket reads from a host's record, whatever its
 // family.
 type drillRecord struct {
@@ -81,8 +90,10 @@ func moveStamp(m *provision.MoveOutcome) string {
 // codeNoRecord when there is no record of the family, it names another
 // host, or it places the host outside region (on a fleet box, region is
 // its placement); dbreads.CodeMoving, with the identity, when the instance
-// is mid-move. detail says why for a code. err is a record that could not
-// be read or whose identity cannot be computed.
+// is mid-move; codeImportAborted, with the identity, when its import was
+// aborted or refused and its row is still behind the import's gate. detail
+// says why for a code. err is a record that could not be read or whose
+// identity cannot be computed.
 func captureDrillIdentity(ctx context.Context, s release.Store, region string, rt HibernatingRoute) (id drillIdentity, code, detail string, err error) {
 	rec, detail, err := readDrillRecord(ctx, s, rt)
 	if err != nil || detail != "" {
@@ -103,6 +114,9 @@ func captureDrillIdentity(ctx context.Context, s release.Store, region string, r
 		lastMove: rec.lastMove, record: rec.stamp, fixed: rec.fixed, instance: rec.instance}
 	if rec.moving {
 		return id, dbreads.CodeMoving, "", nil
+	}
+	if rt.Gated && rec.instance != nil && (rec.instance.Seed.Abandoned() || rec.instance.Seed.Refused()) {
+		return id, codeImportAborted, "", nil
 	}
 	return id, "", "", nil
 }

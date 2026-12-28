@@ -56,6 +56,9 @@ func (s *SeedSource) Abandoned() bool {
 	return s != nil && (s.State == seeds.StateAborted || s.State == seeds.StateRolledBack)
 }
 
+// Refused reports an import the box declined to swap in.
+func (s *SeedSource) Refused() bool { return s != nil && s.State == seeds.StateRefused }
+
 // Unfinished reports a seed that still needs a door, a box or the console
 // to act before it is done: the states claim activation refuses over
 // (hostops, merge review S2), because none of those acts on a claim

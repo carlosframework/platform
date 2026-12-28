@@ -99,14 +99,16 @@ func finishPlan(ctx context.Context, c litestream.ReplicaClient, infos []*ltx.Fi
 	if err := h.UnmarshalBinary(buf); err != nil {
 		return RestorePlan{}, fmt.Errorf("dbdoor: the last planned file's header: %w", err)
 	}
-	// The header is the replica's word, so untrusted, and UnmarshalBinary
-	// checks only its magic. A page size SQLite allows (512 to 65536)
-	// bounds the product below 2^48, so it cannot wrap; a zero commit is
-	// no database; and TXIDs other than the listed file's mean the header
-	// describes some other file.
+	if err := h.Validate(); err != nil { // as a restore's decoder does
+		return RestorePlan{}, fmt.Errorf("dbdoor: the last planned file's header: %w: %w", ltx.ErrInvalidFile, err)
+	}
+	// The header is the replica's word, so untrusted. A page size SQLite
+	// allows (512 to 65536) bounds the product below 2^48, so it cannot
+	// wrap; a zero commit is no database; and TXIDs other than the listed
+	// file's mean the header describes some other file.
 	if !ltx.IsValidPageSize(h.PageSize) || h.Commit == 0 || h.MinTXID != last.MinTXID || h.MaxTXID != last.MaxTXID {
-		return RestorePlan{}, fmt.Errorf("dbdoor: the last planned file's header does not describe it (level %d %s: page size %d, commit %d, txids %s)",
-			last.Level, Span(uint64(last.MinTXID), uint64(last.MaxTXID)), h.PageSize, h.Commit, Span(uint64(h.MinTXID), uint64(h.MaxTXID)))
+		return RestorePlan{}, fmt.Errorf("dbdoor: the last planned file's header does not describe it (level %d %s: page size %d, commit %d, txids %s): %w",
+			last.Level, Span(uint64(last.MinTXID), uint64(last.MaxTXID)), h.PageSize, h.Commit, Span(uint64(h.MinTXID), uint64(h.MaxTXID)), ltx.ErrInvalidFile)
 	}
 	p.RestoredBytes = int64(h.Commit) * int64(h.PageSize)
 	p.At = time.UnixMilli(h.Timestamp).UTC()

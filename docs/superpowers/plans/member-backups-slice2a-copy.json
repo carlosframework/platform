@@ -28,6 +28,7 @@
     {"id": "verify.reason.record_unreadable", "file": "internal/alerting/ruletext.go", "text": "the instance's details couldn't be read"},
     {"id": "verify.reason.no_record", "file": "internal/alerting/ruletext.go", "text": "there's no instance record for it"},
     {"id": "verify.reason.storage_unavailable", "file": "internal/alerting/ruletext.go", "text": "the copy's storage couldn't be reached"},
+    {"id": "verify.reason.import_aborted", "file": "internal/alerting/ruletext.go", "text": "the instance's import was stopped and is still being undone"},
     {"id": "rules.when.verify_failed", "file": "internal/console/alertpages.go", "text": "A nightly restore test of an instance's copy fails. Each instance is its own alert."},
     {"id": "rules.th.verify_failed", "file": "internal/console/alertpages.go", "text": "Fixed at one failed test. Not configurable."},
     {"id": "rules.when.verify_unverified", "file": "internal/console/alertpages.go", "text": "A restore test can't run for an instance three nights in a row. Each instance is its own alert."},

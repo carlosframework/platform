@@ -439,8 +439,8 @@ func TestVerifyReasonValuesRoundTrip(t *testing.T) {
 			t.Errorf("%s: label %q %v", r.Code, l, ok)
 		}
 	}
-	if len(VerifyReasons) != 11 {
-		t.Errorf("%d reasons, want the 11 in the copy record", len(VerifyReasons))
+	if len(VerifyReasons) != 12 {
+		t.Errorf("%d reasons, want the 12 in the copy record", len(VerifyReasons))
 	}
 	// Append only: a console reads the number a box of any version wrote.
 	if v := VerifyReasonValue("storage_unavailable"); v != 11 {

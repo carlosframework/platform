@@ -205,6 +205,8 @@ func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, a
 		return failB(CodeHistoryGone, Summary{})
 	case errors.Is(err, os.ErrNotExist):
 		return Result{}, true
+	case errors.Is(err, ltx.ErrInvalidFile): // read whole, and no restore takes it: another try can't help
+		return failB(CodeCheckFailed, Summary{Error: err.Error()})
 	case err != nil:
 		a.logf("dbreads: %s: plan: %v", req.ID, err)
 		return fail(CodeInterrupted, Summary{})
