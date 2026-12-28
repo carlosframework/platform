@@ -3,6 +3,125 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.74.0",
+      "date": "2026-12-28",
+      "sha": "19f32f5dc95d0313a1d0774494829e9c6c2e6880",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.74.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **A daily snapshot no longer mixes two moments of a busy database.** If an app wrote a lot while its snapshot was being taken, the backup could hold a broken database and still report success. Each daily snapshot now captures a single moment. Set `busy_timeout` on every SQLite connection your app opens. Without it, a write can fail with `database is locked` as a snapshot starts, about once more a day than before.\n- **Block probes without blocking a real page.** If your app has a page at an address scanners also ask for, such as `/wordpress`, run `carlos protection --app <a> --except /wordpress` before you turn on `--block-probes`. Everything under that address still reaches your app, scanners included. Read [how exceptions work](https://carlosframework.com/docs/cli/#carlos-protection).\n- **An account can't be deleted while its managed fleets have boxes.** Remove each fleet with `carlos fleets remove` first, and wait until its boxes are terminated.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **Snapshots made before you upgrade aren't repaired.** Each instance takes a good one, normally within a day of being awake. Until the older ones expire, usually after seven days, going back to an earlier moment can still restore a broken database. One case isn't fixed yet: an instance that starts from a restored copy can still store a broken snapshot as it starts. The next good one replaces it.\n- **A high-availability app that's slow to start can miss its daily snapshot.** If its first upload takes more than about 20 seconds, the snapshot waits an hour. An app that goes back to sleep before then every day never gets one. That alone loses no data, but a restore takes longer.\n- **Exceptions to block probes need the new console and boxes.** An older console refuses `--except`. If an app has exceptions, a box still on v0.73.0 blocks no probes for it until you upgrade the box. If you go back to a v0.73.0 console, an app's exceptions can be lost, so don't turn block probes on or off until you've upgraded again.\n- **The console no longer deletes a managed fleet's access keys.** If it finds a key it has no record of giving to a box, `carlos fleets show` says the fleet needs an operator, and no boxes can be added until you've checked the key. This keeps running boxes connected to their storage after you restore the console's database from a backup."
+      },
+      "changes": [
+        {
+          "sha": "19f32f5dc95d0313a1d0774494829e9c6c2e6880",
+          "date": "2026-12-28",
+          "subject": "litestream: a daily snapshot is of one moment, or it fails (#2144)",
+          "branch": "snapshot-daily",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/snapshot-daily",
+          "commits": 11,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2137,
+              "title": "Fix backups numbered below the newest snapshot after a box is lost",
+              "state": "open"
+            },
+            {
+              "id": 2144,
+              "title": "A snapshot can store the wrong page when the WAL restarts during its upload",
+              "state": "open"
+            },
+            {
+              "id": 2183,
+              "title": "The write fence can stop an HA instance while its first full upload is still running",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a9073daa46d992bad430aed39444cdf9d796eed3",
+          "date": "2026-12-27",
+          "subject": "managed fleets: keep unknown keys, refuse deletion with boxes running",
+          "branch": "managed-fleet-customer-gaps",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-fleet-customer-gaps",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 2157,
+              "title": "Managed fleets: restoring an early console backup can delete a running box's key",
+              "state": "closed"
+            }
+          ],
+          "docs": [
+            "/docs/cli#managed-fleet-providers-on-the-console"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "a4db478446204fdfbf1d01cf001457c82272e9c0",
+          "date": "2026-12-27",
+          "subject": "Let an app's owner except addresses from block probes",
+          "branch": "block-probes-exceptions",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/block-probes-exceptions",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 2177,
+              "title": "Let an app's owner have the edge refuse WordPress and PHP probes, on fleets too",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-protection"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "d6d1e6b13b499befff6def2fb8ab3a8989bdb103",
+          "date": "2026-12-27",
+          "subject": "changelog: v0.73.0",
+          "branch": "changelog-v0.73.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.73.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.73.0",
       "date": "2026-12-27",
       "sha": "770ea353f5d8af1e090bf8baa250321bcc6793bd",
