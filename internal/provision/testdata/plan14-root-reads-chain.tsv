@@ -465,3 +465,4 @@ plan14-root-reads-ha-first-upload.tsv	ef34957e35617f05a57e935c639b92982a29648a6f
 plan14-root-reads-block-probes-exceptions.tsv	466bac394320187f0460b1285309d75d5387049053ec803ce0daf8e31215a8a1
 plan14-root-reads-snapshot-one-moment.tsv	ec9a00a0cfb5c16a358004bd7d13fb4970dd09750164e4570919bbf71e05bf8a
 plan14-root-reads-upkeep-20261228.tsv	ec9a00a0cfb5c16a358004bd7d13fb4970dd09750164e4570919bbf71e05bf8a
+plan14-root-reads-ha-mark-reload.tsv	4d905244d0788163ed80e4e75b1f6d601c1ecc13929b3ccf3fd8eeab925265cf

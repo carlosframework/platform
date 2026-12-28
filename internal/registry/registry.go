@@ -261,8 +261,8 @@ type Route struct {
 	// says, and SetHA only sets it. The activator's classification
 	// (activator.ExecBackend.IsHA) reads it beside the record facts; it is
 	// never the whole answer, since a row minted before the field, or a
-	// lock that is HA-format, says nothing here. Not in Fingerprint: it
-	// changes how a wake runs, not what the edge serves.
+	// lock that is HA-format, says nothing here. In Fingerprint, when set:
+	// the edge serves an HA host only from a route that carries the mark.
 	HA bool
 	// Runtime is how the row's process is launched: "" is a binary (the
 	// existing launch), RuntimeRootfsV1 is a rootfs image under a mount
@@ -4245,7 +4245,7 @@ SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
        assets_off, asset_gen, pages_off, incarnation, serving_seq, image_keys,
-       host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at, signin,
+       host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at, signin, ha,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -4255,7 +4255,7 @@ FROM routes ORDER BY rowid`)
 	h := sha256.New()
 	n := 0
 	for rows.Next() {
-		var rowid, hibernate, assetsOff, pagesOff, platform, forwardInert, stateless int64
+		var rowid, hibernate, assetsOff, pagesOff, platform, forwardInert, stateless, ha int64
 		var fleetBoxes, replicaIncarnation string
 		var copies int
 		var replicaRevision uint64
@@ -4269,7 +4269,7 @@ FROM routes ORDER BY rowid`)
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
 			&assetsOff, &assetGen, &pagesOff, &pair.Incarnation, &pair.ServingSeq, &imageKeys,
-			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &signin, &forwardInert); err != nil {
+			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &signin, &ha, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -4294,6 +4294,12 @@ FROM routes ORDER BY rowid`)
 		}
 		if platform != 0 {
 			fmt.Fprint(h, "\x1fplatform=1")
+		}
+		// The HA mark decides which box serves the host. SetHA on an existing
+		// row changes nothing else, so without it the edge keeps the unmarked
+		// route and answers 503 (#2188). Folded only when set.
+		if ha != 0 {
+			fmt.Fprint(h, "\x1fha=1")
 		}
 		// A forward row's admission reads every ForwardForbidden column
 		// (InertForward), most of which no other term hashes: one bit says
