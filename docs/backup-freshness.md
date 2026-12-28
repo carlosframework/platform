@@ -12,6 +12,16 @@ UNKNOWN alone leaves the service successful and sends no alert. A failed restore
 
 To roll back, restore the previous platform binary. The next run will again label clean restores with unknown freshness as ok.
 
+## The full copy a restore starts from
+
+An awake instance's database is copied in full once a day, and a restore starts from the newest full copy and adds every change since. If that copy is more than two days older than the instance's newest change, that alone does not fail the check, because the backup restores. The `verify_snapshot` alert is raised for that instance. It clears at the first check that restores from a full copy at most two days older than the newest change. It stays up through nights when nothing could be restored, and while the instance sleeps.
+
+One case can be wrong for a while. If the check can't publish its record one night and can't restore the instance or date its full copy the next, the alert can go back to what it was before those two nights. The next check that does both puts it right.
+
+This covers the instances the agent runs, as `carlos-hibernate-verify.service` checks them. It does not cover the databases the box-wide backup service copies, which `carlos-restore-verify.service` checks: instances that run as a systemd unit of their own, and the console's own database.
+
+Update the console before the boxes: an older console shows the alert as a warning, under its raw name. If a box goes back to an older binary while the alert is up, it stays up until the box is updated again.
+
 ## Sleeping instances
 
 MATCHES means the restored copy matched the committed pages of the sleeping database at the time of the check. DIFFERS fails the check and raises the existing stale backup alert. The comparison can catch changes made by another service while the instance was asleep.

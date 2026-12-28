@@ -86,18 +86,9 @@ func finishPlan(ctx context.Context, c litestream.ReplicaClient, infos []*ltx.Fi
 	}
 	last := infos[len(infos)-1]
 	p.TXID = uint64(last.MaxTXID)
-	rc, err := c.OpenLTXFile(ctx, last.Level, last.MinTXID, last.MaxTXID, 0, ltx.HeaderSize)
+	h, err := readHeader(ctx, c, last.Level, last.MinTXID, last.MaxTXID)
 	if err != nil {
 		return RestorePlan{}, fmt.Errorf("dbdoor: read the last planned file's header: %w", err)
-	}
-	defer rc.Close()
-	buf := make([]byte, ltx.HeaderSize)
-	if _, err := io.ReadFull(rc, buf); err != nil {
-		return RestorePlan{}, fmt.Errorf("dbdoor: read the last planned file's header: %w", err)
-	}
-	var h ltx.Header
-	if err := h.UnmarshalBinary(buf); err != nil {
-		return RestorePlan{}, fmt.Errorf("dbdoor: the last planned file's header: %w", err)
 	}
 	if err := h.Validate(); err != nil { // as a restore's decoder does
 		return RestorePlan{}, fmt.Errorf("dbdoor: the last planned file's header: %w: %w", ltx.ErrInvalidFile, err)
@@ -113,4 +104,36 @@ func finishPlan(ctx context.Context, c litestream.ReplicaClient, infos []*ltx.Fi
 	p.RestoredBytes = int64(h.Commit) * int64(h.PageSize)
 	p.At = time.UnixMilli(h.Timestamp).UTC()
 	return p, nil
+}
+
+// FullCopyAt is when the full copy that a restore of p starts from was made,
+// by its own header. The file's date in the store is not that: a copy into
+// another generation, or of an instance that moved, gets a new one.
+func FullCopyAt(ctx context.Context, c ReplicaReader, p RestorePlan) (time.Time, error) {
+	if len(p.Planned) == 0 {
+		return time.Time{}, ErrNothingReplicated
+	}
+	f := p.Planned[0]
+	h, err := readHeader(ctx, c, f.Level, ltx.TXID(f.MinTXID), ltx.TXID(f.MaxTXID))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("dbdoor: read the first planned file's header: %w", err)
+	}
+	if uint64(h.MinTXID) != f.MinTXID || uint64(h.MaxTXID) != f.MaxTXID || h.Timestamp <= 0 {
+		return time.Time{}, fmt.Errorf("dbdoor: the first planned file's header does not describe it (txids %s, time %d)", Span(uint64(h.MinTXID), uint64(h.MaxTXID)), h.Timestamp)
+	}
+	return time.UnixMilli(h.Timestamp).UTC(), nil
+}
+
+func readHeader(ctx context.Context, c ReplicaReader, level int, from, to ltx.TXID) (h ltx.Header, err error) {
+	rc, err := c.OpenLTXFile(ctx, level, from, to, 0, ltx.HeaderSize)
+	if err != nil {
+		return h, err
+	}
+	defer rc.Close()
+	buf := make([]byte, ltx.HeaderSize)
+	if _, err := io.ReadFull(rc, buf); err != nil {
+		return h, err
+	}
+	err = h.UnmarshalBinary(buf)
+	return h, err
 }

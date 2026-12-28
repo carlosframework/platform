@@ -202,6 +202,8 @@ var alertPageCopy = map[string]string{
 	"rules.th.verify_failed":       "Fixed at one failed test. Not configurable.",
 	"rules.when.verify_unverified": "A restore test can't run for an instance three nights in a row. Each instance is its own alert.",
 	"rules.th.verify_unverified":   "Fixed at 3 nights in a row. Not configurable.",
+	"rules.when.verify_snapshot":   "An instance's newest full copy is more than two days older than its newest change. Each instance is its own alert.",
+	"rules.th.verify_snapshot":     "Fixed at two days. Not configurable.",
 	"rules.when.verify_coverage":   "An instance on a box hasn't had a restore test for more than 7 days.",
 	"rules.th.verify_coverage":     "Fixed at 7 days. Not configurable.",
 
@@ -264,7 +266,7 @@ const (
 // the console's. It names every rule in alertRuleLevels
 // (TestAlertRuleOrderCoversEveryRule).
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
-	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed", "ha_crash_copy",
+	"verify_failed", "verify_unverified", "verify_snapshot", "verify_coverage", "backhaul_shed", "ha_crash_copy",
 	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", copyUnhealthyKind,
 	"seal_key", consoleBackupRule, unpaidBoxesRule, overPlacesRule}
 

@@ -868,6 +868,7 @@ var alertRuleLevels = map[string]string{
 	"restarts":              alerting.LevelIncident,
 	"verify_failed":         alerting.LevelIncident,
 	"verify_unverified":     alerting.LevelWarning,
+	"verify_snapshot":       alerting.LevelIncident,
 	"verify_coverage":       alerting.LevelWarning,
 	"backhaul_shed":         alerting.LevelWarning,
 	metrics.CrashCopyRule:   alerting.LevelWarning,

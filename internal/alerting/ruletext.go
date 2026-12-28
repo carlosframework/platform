@@ -67,10 +67,11 @@ var BoxRuleText = map[string]RuleText{
 		HowLong:  "The service may be down or unreliable after repeated restarts.",
 		WhatToDo: "Read the service's journal on that box to find out why it restarted repeatedly.",
 	},
-	// The nightly restore drill's three rules (member backups slice 2a,
+	// The nightly restore drill's rules (member backups slice 2a,
 	// approved 2026-11-11, docs/superpowers/plans/member-backups-slice2a-copy.json).
 	// verify_failed and verify_unverified are per host, reported as
-	// "verify_failed@<host>"; verify_coverage is one per box.
+	// "verify_failed@<host>", as is verify_snapshot; verify_coverage is
+	// one per box.
 	"verify_failed": {
 		Title:    "Restore test failed",
 		HowLong:  "The live instance is not affected, but its copy may not restore if it's needed.",
@@ -80,6 +81,11 @@ var BoxRuleText = map[string]RuleText{
 		Title:    "Restore test not running",
 		HowLong:  "Nothing is down, but nobody knows whether this copy would restore.",
 		WhatToDo: "Check the reason above. If the instance is moving or was just recreated, it clears on its own.",
+	},
+	"verify_snapshot": {
+		Title:    "No recent full copy",
+		HowLong:  "The live instance is not affected, but a restore would take longer. It starts from the older full copy and adds every change backed up since.",
+		WhatToDo: "Read the agent's journal on that box for \"compaction failed\" lines with level 9. They say why the full copy failed. If there are none, the instance may never be awake long enough to finish one.",
 	},
 	"verify_coverage": {
 		Title:    "Restore tests behind",

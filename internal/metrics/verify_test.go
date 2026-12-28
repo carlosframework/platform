@@ -1,10 +1,11 @@
 package metrics
 
 import (
-	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 func writeVerify(t *testing.T, rec *dbverify.Record, now time.Time) *VerifyReading {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "verify.json")
-	body, err := json.Marshal(rec)
+	body, err := dbverify.MarshalFitted(rec, dbverify.LocalMax)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +121,33 @@ func TestEvaluateVerifyRules(t *testing.T) {
 	}
 	if _, kept := st.Rules[failed]; !kept {
 		t.Fatalf("a present host's quiet key went: %+v", st.Rules)
+	}
+}
+
+// verify_snapshot fires while the record says that a host's full copy is too
+// old, also where the record had to be cut to what the rules need, and for that
+// host alone.
+func TestVerifySnapshotRule(t *testing.T) {
+	now := time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC)
+	rule := RuleFor("verify_snapshot", "shop")
+	for _, hosts := range []int{1, 7000} {
+		rec := &dbverify.Record{V: 2, Box: "b", Hosts: map[string]dbverify.Verdict{}}
+		for i := range hosts {
+			rec.Hosts[fmt.Sprintf("other-%04d", i)] = dbverify.Verdict{Result: dbverify.ResultPassed, LastDecidedAt: now, Prefix: strings.Repeat("p", 200)}
+		}
+		st := AlertState{V: 1, Box: "b"}
+		for _, step := range []struct {
+			result string
+			old    bool
+			events int
+		}{{dbverify.ResultPassed, false, 0}, {dbverify.ResultPassed, true, 1}, {dbverify.ResultUnverified, true, 0}, {dbverify.ResultPassed, false, 1}} {
+			rec.Hosts["shop"] = dbverify.Verdict{Result: step.result, LastDecidedAt: now, SnapshotOld: step.old}
+			var ev []Event
+			st, ev = Evaluate(DefaultRules(), st, Observation{At: now, Verify: writeVerify(t, rec, now)})
+			if len(ev) != step.events || step.events > 0 && ev[0].Rule != rule || st.Rules[rule].Firing != step.old {
+				t.Errorf("%d other hosts, %+v: events %+v, rule %+v", hosts, step, ev, st.Rules[rule])
+			}
+		}
 	}
 }
 

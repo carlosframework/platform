@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benbjohnson/litestream"
 	lsfile "github.com/benbjohnson/litestream/file"
@@ -353,5 +355,74 @@ func TestPlanRestoreFollowsAShrinkingDatabase(t *testing.T) {
 	}
 	if st.Size() != small.RestoredBytes {
 		t.Fatalf("restored %d bytes, planned %d", st.Size(), small.RestoredBytes)
+	}
+}
+
+// A full copy is as old as it says itself. A copy of the file, such as a new
+// generation starts from, has a new date in the store.
+func TestFullCopyAtReadsTheFirstPlannedFile(t *testing.T) {
+	dir := t.TempDir()
+	c := lsfile.NewReplicaClient(dir)
+	src := dbdoortest.Replicate(t, dir, 1)
+	// The first file is a full image, as a snapshot is.
+	first, snapshot := c.LTXFilePath(0, 1, 1), c.LTXFilePath(litestream.SnapshotLevel, 1, 1)
+	raw, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h ltx.Header
+	if err := h.UnmarshalBinary(raw[:ltx.HeaderSize]); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO t (body) VALUES ('later')`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbdoortest.Sync(t, src, dir)
+	if err := os.MkdirAll(filepath.Dir(snapshot), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(first, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(snapshot, time.Now(), time.Now().Add(72*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanRestore(t.Context(), NewClient(newTestDoor(t, dir).do), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Planned) < 2 || plan.Planned[0].Level != litestream.SnapshotLevel {
+		t.Fatalf("plan %+v, want the snapshot and what came after it", plan.Planned)
+	}
+	at, err := FullCopyAt(t.Context(), c, plan)
+	if want := time.UnixMilli(h.Timestamp); err != nil || !at.Equal(want) {
+		t.Errorf("the full copy is from %v, %v; want %v", at, err, want)
+	}
+
+	// A header without a time, or of other transactions, dates nothing.
+	for name, spoil := range map[string]func(*ltx.Header){
+		"no time":           func(h *ltx.Header) { h.Timestamp = 0 },
+		"a time below 0":    func(h *ltx.Header) { h.Timestamp = -1 },
+		"another end":       func(h *ltx.Header) { h.MaxTXID++ },
+		"another beginning": func(h *ltx.Header) { h.MinTXID++ },
+	} {
+		bad := h
+		spoil(&bad)
+		b, err := bad.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(snapshot, append(b, raw[ltx.HeaderSize:]...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if at, err := FullCopyAt(t.Context(), c, plan); err == nil || !at.IsZero() {
+			t.Errorf("%s: the full copy is from %v, %v; want an error", name, at, err)
+		}
 	}
 }

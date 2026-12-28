@@ -13,12 +13,13 @@ import (
 	"github.com/carlosframework/platform/internal/dbverify"
 )
 
-// The restore drill's rules (member backups slice 2a). verify_failed and
-// verify_unverified are per host, like restarts; verify_coverage is one per
+// The restore drill's rules (member backups slice 2a). verify_failed,
+// verify_unverified and verify_snapshot are per host, like restarts; verify_coverage is one per
 // box.
 const (
 	verifyFailedRule     = "verify_failed"
 	verifyUnverifiedRule = "verify_unverified"
+	verifySnapshotRule   = "verify_snapshot"
 	verifyCoverageRule   = "verify_coverage"
 )
 
@@ -48,6 +49,8 @@ type VerifyReading struct {
 	// streak (dbverify.Verdict.UnverifiedRuns) and its latest reason code.
 	UnverifiedStreak map[string]int
 	UnverifiedReason map[string]string
+	// OldSnapshot is the hosts with dbverify.Verdict.SnapshotOld, sorted.
+	OldSnapshot []string
 	// Behind is the hosts past VerifyBehindAfter, sorted, never a no_record
 	// one.
 	Behind []string
@@ -85,6 +88,9 @@ func ReadVerify(path string, now time.Time) (*VerifyReading, error) {
 		case !vd.OK():
 			v.Failed = append(v.Failed, host)
 		}
+		if vd.SnapshotOld {
+			v.OldSnapshot = append(v.OldSnapshot, host)
+		}
 		since := vd.LastDecidedAt
 		if since.IsZero() {
 			since = vd.FirstSeen
@@ -96,6 +102,7 @@ func ReadVerify(path string, now time.Time) (*VerifyReading, error) {
 	}
 	sort.Strings(v.Hosts)
 	sort.Strings(v.Failed)
+	sort.Strings(v.OldSnapshot)
 	sort.Strings(v.Behind)
 	return v, nil
 }
@@ -104,8 +111,10 @@ func ReadVerify(path string, now time.Time) (*VerifyReading, error) {
 // one reading and returns their transitions, sorted by rule.
 //
 // verify_failed@<host> fires while the host's latest verdict is failed, and
-// verify_unverified@<host> while its streak is VerifyUnverifiedRuns or more;
-// each clears when that stops, or when the host leaves the record. A cleared
+// verify_unverified@<host> while its streak is VerifyUnverifiedRuns or more,
+// and verify_snapshot@<host> while its full copy is too old
+// (dbverify.Verdict.SnapshotOld); each clears when that stops, or when the
+// host leaves the record. A cleared
 // rule stays as a quiet key, as restarts' do, so the console reads the
 // clear. Unlike a box's units, hosts come and go, so a quiet key whose host
 // has left the record is dropped on a later tick, after its clear went out.
@@ -122,7 +131,7 @@ func evalVerify(rules map[string]RuleState, v *VerifyReading, at time.Time, box 
 	}
 	perHost := func(rule string) (host string, ok bool) {
 		name, host := SplitRule(rule)
-		return host, host != "" && (name == verifyFailedRule || name == verifyUnverifiedRule)
+		return host, host != "" && (name == verifyFailedRule || name == verifyUnverifiedRule || name == verifySnapshotRule)
 	}
 	for rule, cur := range rules {
 		if host, ok := perHost(rule); ok && !cur.Firing && !present[host] {
@@ -133,6 +142,9 @@ func evalVerify(rules map[string]RuleState, v *VerifyReading, at time.Time, box 
 	want := map[string]float64{}
 	for _, h := range v.Failed {
 		want[RuleFor(verifyFailedRule, h)] = 1
+	}
+	for _, h := range v.OldSnapshot {
+		want[RuleFor(verifySnapshotRule, h)] = 1
 	}
 	for h, n := range v.UnverifiedStreak {
 		if n >= VerifyUnverifiedRuns {

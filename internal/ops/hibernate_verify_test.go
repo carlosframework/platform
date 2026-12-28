@@ -373,6 +373,20 @@ func (fx *drillFx) plan() dbdoor.RestorePlan {
 	return p
 }
 
+// fullCopyAt is when the shared replica's first file was written.
+func (fx *drillFx) fullCopyAt() time.Time {
+	fx.t.Helper()
+	raw, err := os.ReadFile(lsfile.NewReplicaClient(fx.replica).LTXFilePath(0, 1, 1))
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	var h ltx.Header
+	if err := h.UnmarshalBinary(raw[:ltx.HeaderSize]); err != nil {
+		fx.t.Fatal(err)
+	}
+	return time.UnixMilli(h.Timestamp).UTC()
+}
+
 func (fx *drillFx) scratchEmpty() {
 	fx.t.Helper()
 	ents, err := os.ReadDir(fx.tmp)
@@ -420,6 +434,8 @@ func TestVerifyHibernatingVerdicts(t *testing.T) {
 
 	if v := got["good.example.com"]; !v.OK() {
 		t.Fatalf("clean replica verdict = %+v", v)
+	} else if made := fx.fullCopyAt(); !v.SnapshotAt.Equal(made) {
+		t.Fatalf("the full copy it started from is dated %v, want %v", v.SnapshotAt, made)
 	}
 	if v := got["damaged.example.com"]; v.Result != dbverify.ResultFailed || v.Reason != ReasonRestoreError {
 		t.Fatalf("damaged replica must be a failure, got %+v", v)
@@ -728,7 +744,7 @@ func TestVerifyHibernatingBindsIdentity(t *testing.T) {
 	want := dbverify.Verdict{
 		Result: dbverify.ResultPassed, Identity: fx.identity("shop.example.com"), Prefix: fx.prefix("shop.example.com"),
 		BracketOpenedAt: opened, VerifiedAt: opened.Add(3 * time.Minute),
-		TXID: plan.TXID, WrittenAt: plan.At, RestoredBytes: plan.RestoredBytes,
+		TXID: plan.TXID, WrittenAt: plan.At, RestoredBytes: plan.RestoredBytes, SnapshotAt: fx.fullCopyAt(),
 		Freshness: dbverify.FreshnessUnknown, ImageCheck: imagePlacement,
 	}
 	v.Detail = ""

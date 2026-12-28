@@ -956,18 +956,19 @@ func TestFleetAlertHistoryShowsLinkedIncident(t *testing.T) {
 	}
 }
 
-// The restore drill's three box rules have a place in the Rules section,
-// after restarts, and their levels: a failed restore test is an incident,
-// like restarts; a test that is not running or is behind is a warning,
-// like disk_eta and geoip.
+// The restore drill's four box rules have a place in the Rules section,
+// after restarts, and their levels: a failed restore test and a full copy that
+// is too old are incidents, like restarts; a test that is not running or is
+// behind is a warning, like disk_eta and geoip.
 func TestAlertRuleOrderCoversVerify(t *testing.T) {
 	i := slices.Index(alertRuleOrder, "restarts")
-	want := []string{"verify_failed", "verify_unverified", "verify_coverage"}
-	if i < 0 || len(alertRuleOrder) < i+4 || !slices.Equal(alertRuleOrder[i+1:i+4], want) {
+	want := []string{"verify_failed", "verify_unverified", "verify_snapshot", "verify_coverage"}
+	if i < 0 || len(alertRuleOrder) < i+5 || !slices.Equal(alertRuleOrder[i+1:i+5], want) {
 		t.Fatalf("alertRuleOrder = %v, want %v after restarts", alertRuleOrder, want)
 	}
 	for rule, level := range map[string]string{
-		"verify_failed": alerting.LevelIncident, "verify_unverified": alerting.LevelWarning, "verify_coverage": alerting.LevelWarning,
+		"verify_failed": alerting.LevelIncident, "verify_snapshot": alerting.LevelIncident,
+		"verify_unverified": alerting.LevelWarning, "verify_coverage": alerting.LevelWarning,
 	} {
 		if alertRuleLevels[rule] != level {
 			t.Errorf("%s level = %q, want %q", rule, alertRuleLevels[rule], level)
@@ -981,6 +982,8 @@ func TestAlertRuleOrderCoversVerify(t *testing.T) {
 			"Fixed at one failed test. Not configurable."},
 		"verify_unverified": {"A restore test can't run for an instance three nights in a row. Each instance is its own alert.",
 			"Fixed at 3 nights in a row. Not configurable."},
+		"verify_snapshot": {"An instance's newest full copy is more than two days older than its newest change. Each instance is its own alert.",
+			"Fixed at two days. Not configurable."},
 		"verify_coverage": {"An instance on a box hasn't had a restore test for more than 7 days.",
 			"Fixed at 7 days. Not configurable."},
 	} {

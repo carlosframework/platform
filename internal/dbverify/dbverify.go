@@ -145,16 +145,18 @@ func alertBody(rec *Record) ([]byte, error) {
 		Reason string    `json:"reason,omitempty"`
 		Runs   int       `json:"unverified_runs,omitempty"`
 		Since  time.Time `json:"last_decided_at,omitzero"`
+		Old    bool      `json:"snap_old,omitempty"`
 	}
 	rows := make(map[string]alert, len(rec.Hosts))
 	for h, v := range rec.Hosts {
-		a := alert{Result: v.Result, Since: v.LastDecidedAt}
+		a := alert{Result: v.Result, Since: v.LastDecidedAt, Old: v.SnapshotOld}
 		if v.Unverified() {
 			a.Reason, a.Runs = v.Reason, v.UnverifiedRuns
 		}
 		if a.Since.IsZero() {
 			a.Since = v.FirstSeen
 		}
+		a.Since = a.Since.Truncate(time.Second) // 10 bytes a host
 		rows[h] = a
 	}
 	return json.Marshal(map[string]any{"v": rec.V, "box": rec.Box, "checked_at": rec.CheckedAt, "hosts": rows})
@@ -315,6 +317,8 @@ type Verdict struct {
 	TXID          uint64    `json:"txid,omitempty"`
 	WrittenAt     time.Time `json:"written_at,omitzero"`
 	RestoredBytes int64     `json:"restored_bytes,omitempty"`
+	// SnapshotAt is when the full copy that restore started from was made.
+	SnapshotAt time.Time `json:"snapshot_at,omitzero"`
 	// Freshness is stale, unknown or not_stale.
 	Freshness string `json:"freshness,omitempty"`
 	// ImageCheck records the sleeping comparison or the reason it was
@@ -339,6 +343,9 @@ type Verdict struct {
 	// LastDecidedAt is the VerifiedAt of the last passed or failed
 	// verdict for this identity; unverified runs leave it where it was.
 	LastDecidedAt time.Time `json:"last_decided_at,omitzero"`
+	// SnapshotOld says that SnapshotAt was over SnapshotOldAfter before
+	// WrittenAt at the last test that knew both.
+	SnapshotOld bool `json:"snap_old,omitempty"`
 
 	// Plain is the daily plain copy's standing (plain-backup spec §4.8):
 	// set by the drill on a pass of a host slice 1 covers, and kept by
@@ -548,6 +555,11 @@ func MergeLeftOut(prior *Record, ref string, now time.Time, fleet []string, resu
 	return rec
 }
 
+// SnapshotOldAfter is how much older than its newest change an instance's
+// newest full copy may be. One is due every day, and one that failed is tried
+// again the next day at the latest, so by then two in a row have failed.
+const SnapshotOldAfter = 48 * time.Hour
+
 func mergeOne(p Verdict, had bool, r Verdict, now time.Time) Verdict {
 	// An unknown identity is not evidence of another instance: it keeps
 	// the last known one, so a later known identity is still compared
@@ -566,6 +578,9 @@ func mergeOne(p Verdict, had bool, r Verdict, now time.Time) Verdict {
 		r.FirstSeen = now
 	}
 	r.LastDecidedAt = p.LastDecidedAt
+	if r.SnapshotOld = p.SnapshotOld; !r.SnapshotAt.IsZero() {
+		r.SnapshotOld = r.WrittenAt.Sub(r.SnapshotAt) > SnapshotOldAfter
+	}
 	r.Plain = MergePlain(p.Plain, r.Plain)
 	// Carry the observation, never its old verdict. A later comparison
 	// recomputes the full binding before it can count the first night.

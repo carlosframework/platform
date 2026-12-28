@@ -234,6 +234,12 @@ var alertCopy = map[string]string{
 	"rule.verify_unverified.how_long":   alerting.BoxRuleText["verify_unverified"].HowLong,
 	"rule.verify_unverified.what_to_do": alerting.BoxRuleText["verify_unverified"].WhatToDo,
 
+	"rule.verify_snapshot.title":      alerting.BoxRuleText["verify_snapshot"].Title,
+	"rule.verify_snapshot.what":       "An instance on %s has no full copy from the two days before its newest change.",
+	"rule.verify_snapshot.what.none":  "An instance has no full copy from the two days before its newest change.",
+	"rule.verify_snapshot.how_long":   alerting.BoxRuleText["verify_snapshot"].HowLong,
+	"rule.verify_snapshot.what_to_do": alerting.BoxRuleText["verify_snapshot"].WhatToDo,
+
 	"rule.verify_coverage.title":      alerting.BoxRuleText["verify_coverage"].Title,
 	"rule.verify_coverage.what":       "Some instances on %s haven't had a restore test for more than 7 days.",
 	"rule.verify_coverage.what.none":  "Some instances haven't had a restore test for more than 7 days.",

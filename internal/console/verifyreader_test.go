@@ -1007,6 +1007,9 @@ func TestSameVerdictComparesAcceptanceFields(t *testing.T) {
 		// previous observation and MismatchSince dates it. The next drill
 		// reads both directly from the box record, never this candidate set.
 		"ImageCheck": true, "ImageMismatch": true, "MismatchSince": true,
+		// No console surface reads the full copy's date or age: the box
+		// raises verify_snapshot from its own record.
+		"SnapshotAt": true, "SnapshotOld": true,
 	}
 	base := vrPass("H", vrT0)
 	base.Prefix = "p"
@@ -1024,6 +1027,8 @@ func TestSameVerdictComparesAcceptanceFields(t *testing.T) {
 			*v += "-other"
 		case *time.Time:
 			*v = v.Add(time.Second)
+		case *bool:
+			*v = !*v
 		case *int:
 			*v++
 		case *int64:

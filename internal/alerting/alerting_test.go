@@ -454,7 +454,7 @@ func TestVerifyReasonValuesRoundTrip(t *testing.T) {
 			t.Errorf("value %v has label %q", v, l)
 		}
 	}
-	for _, rule := range []string{"verify_failed", "verify_unverified", "verify_coverage"} {
+	for _, rule := range []string{"verify_failed", "verify_unverified", "verify_snapshot", "verify_coverage"} {
 		if tx := BoxRuleText[rule]; tx.Title == "" || tx.HowLong == "" || tx.WhatToDo == "" {
 			t.Errorf("%s has no rule text: %+v", rule, tx)
 		}

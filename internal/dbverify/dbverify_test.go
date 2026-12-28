@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -1194,4 +1195,68 @@ func TestPublishOverFitsAfterRemovals(t *testing.T) {
 			t.Fatalf("%d plain outcomes, want the record as it is", plains(got))
 		}
 	})
+}
+
+// A full copy is too old when it is over two days older than the newest change
+// that came back with it. A night that restored nothing leaves that as it was,
+// another instance under the same name does not.
+func TestMergeSnapshotOld(t *testing.T) {
+	now := at("2026-12-20T03:00:00Z")
+	restored := func(id Identity, older time.Duration) Verdict {
+		v := passed(id, now)
+		v.WrittenAt, v.SnapshotAt = now, now.Add(-older)
+		return v
+	}
+	const h = "a.example.com"
+	var rec *Record
+	for _, night := range []struct {
+		name string
+		v    map[string]Verdict
+		old  bool
+	}{
+		{"two days to the second", map[string]Verdict{h: restored(idA, 48*time.Hour)}, false},
+		{"older", map[string]Verdict{h: restored(idA, 48*time.Hour+time.Second)}, true},
+		{"not reached", nil, true},
+		{"not tested", map[string]Verdict{h: unverified(idA, "storage_unavailable", now)}, true},
+		{"failed", map[string]Verdict{h: failed(idA, now)}, true},
+		{"passed, and its full copy has no date", map[string]Verdict{h: passed(idA, now)}, true},
+		{"a new full copy", map[string]Verdict{h: restored(idA, time.Hour)}, false},
+		{"failed, and it was fine", map[string]Verdict{h: failed(idA, now)}, false},
+		{"older again", map[string]Verdict{h: restored(idA, 72*time.Hour)}, true},
+		{"another instance, not tested", map[string]Verdict{h: unverified(idB, "storage_unavailable", now)}, false},
+	} {
+		rec = Merge(rec, "box-a", now, []string{h}, night.v)
+		if got := rec.Hosts[h].SnapshotOld; got != night.old {
+			t.Errorf("%s: old = %v", night.name, got)
+		}
+	}
+}
+
+// A box with 6,400 hosts, every one with an old full copy, still fits the
+// agent's copy of the record: over its limit, no rule would hear anything.
+func TestTheLocalRecordFitsWithOldSnapshots(t *testing.T) {
+	now := at("2026-12-20T03:00:00Z").Add(123456789)
+	rec := &Record{V: 2, Box: "box-a", CheckedAt: now, Hosts: map[string]Verdict{}}
+	for i := range 6400 {
+		v := unverified(idA, "storage_unavailable", now)
+		v.Prefix, v.UnverifiedRuns, v.FirstSeen, v.LastDecidedAt, v.SnapshotOld = strings.Repeat("p", 60), 3, now, now, true
+		rec.Hosts[fmt.Sprintf("sleeping-%04d.example.org", i)] = v
+	}
+	raw, err := MarshalFitted(rec, LocalMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Record
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	old := 0
+	for _, v := range got.Hosts {
+		if v.SnapshotOld && v.UnverifiedRuns == 3 {
+			old++
+		}
+	}
+	if len(raw) > LocalMax || len(got.Hosts) != 6400 || old != 6400 {
+		t.Errorf("%d bytes, %d hosts, %d old; want 6400 and 6400 within %d", len(raw), len(got.Hosts), old, LocalMax)
+	}
 }

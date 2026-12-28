@@ -202,7 +202,7 @@ type AlertState struct {
 	V         int                  `json:"v"` // 1
 	Box       string               `json:"box"`
 	UpdatedAt time.Time            `json:"updated_at"`
-	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent","verify_coverage","backhaul_shed"; "restarts@<unit>" per unit; "verify_failed@<host>", "verify_unverified@<host>" per host
+	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent","verify_coverage","backhaul_shed"; "restarts@<unit>" per unit; "verify_failed@<host>", "verify_unverified@<host>", "verify_snapshot@<host>" per host
 }
 
 // Event is emitted on a firing or clearing transition — never on every

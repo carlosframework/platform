@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -488,6 +489,7 @@ type restoreResult struct {
 	counter    uint32
 	counterErr error
 	generation string
+	snapshotAt time.Time // when the full copy it started from was made
 	err        error
 }
 
@@ -637,6 +639,7 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		return v, drillDecided
 	}
 	v.TXID, v.WrittenAt, v.RestoredBytes = res.plan.TXID, res.plan.At, res.plan.RestoredBytes
+	v.SnapshotAt = res.snapshotAt
 	if check.result.state == imageMatches || check.result.state == imageDiffers {
 		if !imageLeaseAbsent(lockState(ctx, d.Cfg.Bucket, prefix, d.Cfg.Region)) {
 			check.result = imageResult{state: imageLease}
@@ -828,7 +831,13 @@ func (d Drill) restore(ctx context.Context, prefix, dir string) restoreResult {
 		switch {
 		case err == nil || errors.Is(err, errNoDrillCounter):
 			resolved, _ := rd.(generationReader)
-			return restoreResult{kind: restoreClean, plan: plan, counter: counter, counterErr: err, generation: resolved.generation}
+			made, aerr := dbdoor.FullCopyAt(ctx, listed, plan)
+			if aerr != nil {
+				// The restore is as good, and the copy's age is what it was
+				// last found to be.
+				log.Printf("restore drill: %s: the full copy's date is unknown: %v", prefix, aerr)
+			}
+			return restoreResult{kind: restoreClean, plan: plan, counter: counter, counterErr: err, generation: resolved.generation, snapshotAt: made}
 		case ctx.Err() != nil:
 			return restoreResult{kind: restoreUnavailable, plan: plan, err: err}
 		case errors.Is(err, lease.ErrCheckFailed):
