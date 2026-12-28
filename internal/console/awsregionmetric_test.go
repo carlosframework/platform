@@ -1,5 +1,10 @@
 package console
 
+// The deprecated CBOR package is the only public codec for the bytes these
+// tests put on the wire and read back; its replacement is internal to
+// smithy-go. No production code here uses it.
+//lint:file-ignore SA1019 smithy-go's replacement for encoding/cbor is internal to it
+
 import (
 	"compress/gzip"
 	"context"
