@@ -66,7 +66,45 @@ func TestBillingPageBoxes(t *testing.T) {
 		{name: "not paid", owned: 1, edit: func(t *testing.T, o *boxFixture, sub string) {
 			o.editSub(sub, func(s *billing.Subscription) { s.ProviderStatus, s.PeriodPaid, s.Collecting = "past_due", false, true })
 			o.sync(t, sub)
-		}, has: []string{copyOf("boxes.state_unpaid"), stop}, not: []string{buy, copyOf("boxes.renews", date)}},
+		}, has: []string{copyOf("boxes.state_unpaid"), stop, copyOf("boxes.stop_hint_retrying", date)},
+			not: []string{buy, copyOf("boxes.renews", date), copyOf("boxes.stop_hint", date)}},
+		{name: "not paid and set to stop", owned: 1, edit: func(t *testing.T, o *boxFixture, sub string) {
+			o.editSub(sub, func(s *billing.Subscription) { s.ProviderStatus, s.PeriodPaid, s.Collecting = "past_due", false, true })
+			if r, err := o.stop(t); err != nil || r.Text != copyOf("boxes.stopped_retrying", billingDate(o.boxes(t).PeriodEnd)) {
+				t.Fatalf("stop = %+v, %v", r, err)
+			}
+		}, has: []string{copyOf("boxes.state_unpaid"), copyOf("boxes.state_ending_retrying", date)},
+			not: []string{buy, stop, copyOf("boxes.state_ending", date)}},
+		// The first payment failed and its payment page is still open: buying
+		// again replaces both.
+		{name: "the first payment failed", edit: func(t *testing.T, o *boxFixture, _ string) {
+			if _, err := o.buy(t, boxAsk{Size: "small", Places: 2}); err != nil {
+				t.Fatal(err)
+			}
+			o.put(o.boxSub("sub_box", "incomplete", map[string]int64{"small": 2}))
+			o.sync(t, "sub_box")
+		}, has: []string{copyOf("boxes.state_open", 2, "small boxes"), copyOf("boxes.use_none"), buy, copyOf("boxes.buy")},
+			not: []string{stop, copyOf("boxes.state_waiting"), copyOf("boxes.use", 0, 2)}},
+		{name: "the first payment failed and its page closed", edit: func(t *testing.T, o *boxFixture, _ string) {
+			o.put(o.boxSub("sub_box", "incomplete", map[string]int64{"small": 2}))
+			o.sync(t, "sub_box")
+		}, has: []string{copyOf("boxes.state_waiting")}, not: []string{buy, stop}},
+		{name: "ended with boxes running", owned: 3, edit: func(t *testing.T, o *boxFixture, sub string) {
+			if err := o.reserve("one", "production", "small", 2); err != nil {
+				t.Fatal(err)
+			}
+			o.put(o.boxSub(sub, "canceled", map[string]int64{"small": 3}))
+			o.sync(t, sub)
+		}, has: []string{copyOf("boxes.state_ended"), copyOf("boxes.use_unpaid", 2), `value="2" min="1" max="5"`, buy},
+			not: []string{stop, copyOf("boxes.lede"), copyOf("boxes.use", 2, 0)}},
+		{name: "ended with none left", owned: 1, edit: func(t *testing.T, o *boxFixture, sub string) {
+			if err := o.reserve("one", "production", "small", 1); err != nil {
+				t.Fatal(err)
+			}
+			o.setBox(t, "production", "box-1", "terminated", "$.x", "1")
+			o.put(o.boxSub(sub, "canceled", map[string]int64{"small": 1}))
+			o.sync(t, sub)
+		}, has: []string{copyOf("boxes.lede"), copyOf("boxes.use_none"), buy}, not: []string{stop, copyOf("boxes.state_ended")}},
 		{name: "a payment waiting", owned: 1, edit: func(t *testing.T, o *boxFixture, _ string) {
 			o.fake.Lock()
 			o.fake.FailPayment = 1

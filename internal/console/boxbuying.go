@@ -406,7 +406,7 @@ func (s *Server) stopBoxesLocked(h billingHold, ctx context.Context, acct *Accou
 	if sub.State == billing.StatePending {
 		return changeReply{}, errBoxesOutstanding // the provider changes nothing before the first payment
 	}
-	stopped := changeReply{Kind: "ok", Text: fmt.Sprintf(billingCopy["boxes.stopped"], billingDate(sub.PeriodEnd))}
+	stopped := changeReply{Kind: "ok", Text: fmt.Sprintf(billingCopy[monthKey("boxes.stopped", sub.PeriodPaid)], billingDate(sub.PeriodEnd))}
 	if box.ended() { // the 7 days run already
 		stopped = changeFlash("ok", "boxes.stopped_unpaid")
 	}

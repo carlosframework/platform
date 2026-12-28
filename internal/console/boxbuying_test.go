@@ -693,6 +693,11 @@ func TestAnUnsettledRaiseOutlivesItsSubscription(t *testing.T) {
 	if o.sessions() != before {
 		t.Fatal("a second subscription could start")
 	}
+	// Nor does the page offer it.
+	section := o.boxesSection(t)
+	if !strings.Contains(section, html.EscapeString(billingCopy["boxes.state_waiting"])) || strings.Contains(section, `/billing/boxes"`) {
+		t.Fatalf("section = %s", section)
+	}
 }
 
 // With our own box prices broken, a live subscription with any role may be a

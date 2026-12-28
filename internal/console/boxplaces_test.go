@@ -109,6 +109,18 @@ func TestReserveNeedsAPlace(t *testing.T) {
 	o.wantNoPlace(t, o.reserve("wait", "fourth", "small", 1), 409)
 }
 
+// While a renewal is retried the way out is paying it, not buying more.
+func TestReserveWhileThePaymentIsRetried(t *testing.T) {
+	o := newPlaceFixture(t)
+	sub := o.owned(t, 1)
+	o.editSub(sub, func(s *billing.Subscription) { s.ProviderStatus, s.PeriodPaid, s.Collecting = "past_due", false, true })
+	err := o.reserve("late", "first", "small", 1)
+	o.wantNoPlace(t, err, 409)
+	if want := fmt.Sprintf(msgManagedPlacesRetrying, o.srv.cfg.Origin+billingPagePath(o.acct.Sqid)); !strings.Contains(err.Error(), want) {
+		t.Fatalf("refusal = %q, want %q", err, want)
+	}
+}
+
 func TestTwoReservationsShareNoPlace(t *testing.T) {
 	o := newPlaceFixture(t)
 	o.owned(t, 1)

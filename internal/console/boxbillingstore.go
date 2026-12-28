@@ -70,6 +70,11 @@ func (b *boxBilling) granted() map[string]int {
 	return b.Places
 }
 
+// retrying is whether a renewal hasn't been paid and may still be.
+func (b *boxBilling) retrying() bool {
+	return b != nil && b.Live && !b.PeriodPaid && !b.Unfinished && !b.ended()
+}
+
 func (s *Store) migrateBoxBilling() error {
 	_, err := s.db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS billing_boxes (
   account_id           INTEGER PRIMARY KEY,

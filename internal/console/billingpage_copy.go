@@ -96,7 +96,13 @@ var billingCopy = map[string]string{
 	"boxes.stop_names":     "Your boxes are %s.",
 	"boxes.confirm_line":   "You'll pay about %s now for the rest of this month, plus any tax.",
 	"boxes.no_estimate":    "Stripe charges the difference for the rest of this month.",
-	"delete.boxes":         "This account still pays for managed boxes. Stop them, then delete the account after the paid month ends.",
+	"boxes.state_ended":    "Nobody pays for these boxes any more. Pay for them again to keep them.",
+	"boxes.use_unpaid":     "%d in use, not paid for",
+	// While this month's payment is still being retried (monthKey).
+	"boxes.stop_hint_retrying":    "Your boxes won't renew again. If this month's payment goes through, nothing changes until %s. If it doesn't, you have 7 days to move your apps once we stop retrying.",
+	"boxes.stopped_retrying":      "You've stopped paying for boxes, so they won't renew again. If this month's payment goes through, nothing changes until %s. If it doesn't, you have 7 days to move your apps once we stop retrying.",
+	"boxes.state_ending_retrying": "Your boxes are set to stop. If this month's payment goes through, nothing changes until %s. If it doesn't, you have 7 days to move your apps once we stop retrying.",
+	"delete.boxes":                "This account still pays for managed boxes. Stop them, then delete the account after the paid month ends.",
 
 	// The page (Task 8).
 	"page.title":               "Billing",

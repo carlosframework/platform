@@ -42,7 +42,28 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 	if err != nil {
 		return nil, err
 	}
-	live := box != nil && box.Live
+	intent, err := s.store.CheckoutIntentOf(acct.ID, billing.RoleBoxes)
+	if err != nil {
+		return nil, err
+	}
+	paying := intent != nil && !intentTerminal(intent)
+	// A first payment that failed leaves a subscription behind for as long as
+	// its payment page is open. It pays for nothing, and buying again replaces
+	// both, so until then the account is one that is still buying.
+	live := box != nil && box.Live && !(box.Unfinished && paying)
+	ended := box.ended()
+	// Nothing can be bought until a purchase is settled, one on a subscription
+	// that has ended since too (refuseBoxOpsLocked). A stop is settled by the
+	// next purchase itself (finishBoxStopLocked).
+	var op *billingOp
+	if box != nil {
+		if op, err = s.store.OutstandingOp(box.Subscription); err != nil {
+			return nil, err
+		}
+		if op != nil && !live && op.Kind != opBoxes {
+			op = nil
+		}
+	}
 	if !live {
 		box = &boxBilling{}
 	}
@@ -63,16 +84,6 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 	if err != nil {
 		return nil, err
 	}
-	intent, err := s.store.CheckoutIntentOf(acct.ID, billing.RoleBoxes)
-	if err != nil {
-		return nil, err
-	}
-	var op *billingOp
-	if live {
-		if op, err = s.store.OutstandingOp(box.Subscription); err != nil {
-			return nil, err
-		}
-	}
 
 	v := &boxesView{Button: billingCopy["boxes.change"]}
 	waiting := op != nil || box.PendingUpdate || box.Unfinished || box.Collecting && box.PeriodPaid
@@ -80,7 +91,16 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 	buying := acting && len(in.Problems) == 0 && !waiting && (!live || box.PeriodPaid && !box.CancelAtPeriodEnd)
 	if !live {
 		v.Lede, v.Button = billingCopy["boxes.lede"], billingCopy["boxes.buy"]
-		if intent != nil && !intentTerminal(intent) {
+		inUse := 0
+		for _, n := range used {
+			inUse += n
+		}
+		if ended && inUse > 0 {
+			v.Lede, v.States = "", append(v.States, billingCopy["boxes.state_ended"])
+		}
+		if waiting {
+			v.States = append(v.States, billingCopy["boxes.state_waiting"])
+		} else if paying {
 			for _, size := range heldPacks(intent.Packs) {
 				v.States = append(v.States, fmt.Sprintf(billingCopy["boxes.state_open"], intent.Packs[size], boxCount(intent.Packs[size], size)))
 			}
@@ -115,7 +135,10 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 			row.Use = fmt.Sprintf(billingCopy["boxes.use"], used[size], paid)
 		}
 		if !live {
-			row.Value, row.Min = 1, 1
+			if used[size] > 0 {
+				row.Use = fmt.Sprintf(billingCopy["boxes.use_unpaid"], used[size])
+			}
+			row.Value, row.Min = max(1, min(used[size], row.Max)), 1
 		} else if slices.Contains(box.Earlier, size) {
 			row.Price = "" // what it was sold at, which isn't today's price
 		}
@@ -124,7 +147,7 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 	}
 	v.CanStop = live && acting && !waiting && !box.CancelAtPeriodEnd
 	if v.CanStop && !box.ended() {
-		v.Stop = fmt.Sprintf(billingCopy["boxes.stop_hint"], billingDate(box.PeriodEnd))
+		v.Stop = fmt.Sprintf(billingCopy[monthKey("boxes.stop_hint", box.PeriodPaid)], billingDate(box.PeriodEnd))
 		names, err := s.managedBoxNames(ctx, acct.Sqid)
 		if err != nil {
 			return nil, err
@@ -151,7 +174,7 @@ func boxStates(box *boxBilling, in billingPageInput, waiting, onSale bool) []str
 	noPlan := in.Billing == nil || in.Billing.State != billing.StatePaid
 	switch {
 	case box.CancelAtPeriodEnd:
-		return append(out, fmt.Sprintf(billingCopy["boxes.state_ending"], billingDate(box.PeriodEnd)))
+		return append(out, fmt.Sprintf(billingCopy[monthKey("boxes.state_ending", box.PeriodPaid)], billingDate(box.PeriodEnd)))
 	case noPlan:
 		out = append(out, billingCopy["boxes.state_no_plan"])
 	case !onSale:
@@ -161,6 +184,16 @@ func boxStates(box *boxBilling, in billingPageInput, waiting, onSale bool) []str
 		out = append(out, fmt.Sprintf(billingCopy["boxes.renews"], billingDate(box.PeriodEnd)))
 	}
 	return out
+}
+
+// monthKey is the copy key for what ends with the month: key itself, or its
+// "_retrying" twin while the month's payment is still being retried, when
+// nothing can be promised until the month's end.
+func monthKey(key string, paid bool) string {
+	if paid {
+		return key
+	}
+	return key + "_retrying"
 }
 
 // managedBoxNames is the account's boxes as "fleet/box-1, ...".

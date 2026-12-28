@@ -21,16 +21,20 @@ import (
 // one means places aren't enforced here.
 type boxPlaces struct {
 	Paid map[string]int
-	URL  string // where an owner buys more
+	// Retrying is whether this month's payment is still being retried, which
+	// is why Paid is empty.
+	Retrying bool
+	URL      string // where an owner buys more, or pays
 }
 
 // Approved 2026-12-28.
 const (
-	msgManagedNoPlaces      = "this account doesn't pay for any %s boxes. an owner can buy them at %s"
-	msgManagedNoPlace       = "this account pays for %d %s and uses %d. an owner can buy more at %s"
-	msgManagedPlacesUnread  = "could not check what this account pays for. nothing changed. try again in a few minutes"
-	msgManagedPlacesLinked  = "managed fleets aren't available to an account another platform runs"
-	managedRefusalPlaceCode = "places"
+	msgManagedPlacesRetrying = "this month's payment for this account's boxes hasn't gone through, so you can't create one yet. an owner can pay it at %s"
+	msgManagedNoPlaces       = "this account doesn't pay for any %s boxes. an owner can buy them at %s"
+	msgManagedNoPlace        = "this account pays for %d %s and uses %d. an owner can buy more at %s"
+	msgManagedPlacesUnread   = "could not check what this account pays for. nothing changed. try again in a few minutes"
+	msgManagedPlacesLinked   = "managed fleets aren't available to an account another platform runs"
+	managedRefusalPlaceCode  = "places"
 )
 
 // boxPlacesNeeded is whether a box needs a place on this console.
@@ -116,7 +120,7 @@ func (s *Server) boxPlacesLocked(h billingHold, ctx context.Context, acct *Accou
 	} else if err != nil {
 		return nil, err
 	}
-	return &boxPlaces{Paid: box.granted()}, nil
+	return &boxPlaces{Paid: box.granted(), Retrying: box.retrying()}, nil
 }
 
 type managedQuerier interface {
@@ -168,7 +172,10 @@ func (p *boxPlaces) refuse(ctx context.Context, q managedQuerier, account, size 
 	}
 	if paid := p.Paid[size]; n > paid-used[size] {
 		why := fmt.Sprintf(msgManagedNoPlace, paid, boxCount(paid, size), used[size], p.URL)
-		if paid == 0 {
+		switch {
+		case p.Retrying:
+			why = fmt.Sprintf(msgManagedPlacesRetrying, p.URL)
+		case paid == 0:
 			why = fmt.Sprintf(msgManagedNoPlaces, size, p.URL)
 		}
 		return &managedStoreError{Status: http.StatusConflict, Code: managedRefusalPlaceCode, Reason: why}
