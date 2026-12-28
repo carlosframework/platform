@@ -3,6 +3,340 @@
   "repo": "https://amadan.net/carlos/platform",
   "releases": [
     {
+      "tag": "v0.75.0",
+      "date": "2026-12-28",
+      "sha": "947f7385ef3b72d52f7d12a1a304ca6a310d162f",
+      "published": true,
+      "notes_url": "https://github.com/carlosframework/releases/releases/tag/v0.75.0",
+      "notes": {
+        "form": "markdown",
+        "md": "#### What's new\n\n- **A failed copy no longer deletes data at its hostname.** When `carlos instances create` with `--from` or `--seed-file` failed partway, undoing it could delete data stored at the new hostname that belonged to another instance. Now that data is kept and the people who run your platform are told. You can't create an instance at that hostname while the data is there. Choose another one, or ask an operator to look at it.\n- **High-availability (HA) apps recover when a reply from storage is lost.** A box locks an HA app before it starts it. If storage saved the lock but the reply was lost, the app could be refused each time it tried to wake. The box now recognises the lock as its own.\n- **An HA app that starts slowly gets its daily snapshot.** In v0.74.0, an app that went back to sleep too soon could go without one.\n\n#### For operators\n\n- **Roll the console first, then canary boxes, then stable boxes.** Roll group members one at a time.\n- **You can charge for managed boxes by the month, but leave it off for now.** Managed boxes are servers you run for one account's fleets. Owners pay for them on the Billing page and can create only as many as they pay for. It's off until you set `CARLOS_BILLING_BOX_PRICES`. We haven't tried it from start to finish with Stripe yet, so wait for a release that says it's ready.\n- **Once an account has paid for a managed box, don't roll the console back to an earlier release.** An older console doesn't check what the account pays for, and it can mistake the box subscription for a yearly plan.\n- **Managed boxes no longer count towards fleet box hours.** Usage and cost figures leave them out, whether or not you set box prices.\n- **An instance you mark as high availability answers straight away.** Before, it could answer 503 until something else changed on the same box.\n- **`carlos ops ha-generations point` starts the app from a copy of the data you choose.** An upload that arrives late can no longer bring back what you gave up. Run it without `--yes` first to see what it writes and what is lost.\n- **An instance that is being imported keeps its account.** `carlos accounts migrate` and the platform's own domain checks leave it alone until the import is done, so its first start finds its data."
+      },
+      "changes": [
+        {
+          "sha": "947f7385ef3b72d52f7d12a1a304ca6a310d162f",
+          "date": "2026-12-28",
+          "subject": "ops: ha-generations point copies the generation it restarts from (#2192)",
+          "branch": "ha-point-copy",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-point-copy",
+          "commits": 9,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2144,
+              "title": "A snapshot can store the wrong page when the WAL restarts during its upload",
+              "state": "open"
+            },
+            {
+              "id": 2192,
+              "title": "carlos ops ha-generations point doesn't hold its chosen end against a late upload",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-ops"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "309cd091be8967874ecab3b1aa02396d680d8299",
+          "date": "2026-12-28",
+          "subject": "console: tell owners and operators when boxes go unpaid (#457)",
+          "branch": "managed-box-lapse",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-box-lapse",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 457,
+              "title": "Self-service managed fleets: rent EC2 boxes in carloku’s AWS account for rootfs apps",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/plans#turning-it-on"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "204307de26fe3b1966a01534ae5613605dbbaed6",
+          "date": "2026-12-28",
+          "subject": "lease: a lock write whose answer is lost is known again (#2178)",
+          "branch": "ha-lease-fixes",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-lease-fixes",
+          "commits": 10,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2178,
+              "title": "A lost answer on the lock can stop a single box waking an HA instance until its agent restarts",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "2d46242780e0d3e268579970220ad56ce92f660f",
+          "date": "2026-12-28",
+          "subject": "ha: settings reach the edge, exact kept files, snapshot tries (#2191)",
+          "branch": "ha-small-fixes",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-small-fixes",
+          "commits": 11,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 1996,
+              "title": "Flaky: TestEdgeRulesFailedArmReloadRecoversThroughWatch gets 200, want 503",
+              "state": "closed"
+            },
+            {
+              "id": 2132,
+              "title": "Flaky: TestTerminatedHolderTakenOnProofAlone sees the old holder's snapshot land late",
+              "state": "closed"
+            },
+            {
+              "id": 2144,
+              "title": "A snapshot can store the wrong page when the WAL restarts during its upload",
+              "state": "open"
+            },
+            {
+              "id": 2179,
+              "title": "A kept HA wake can go on with a files manifest its release never named",
+              "state": "closed"
+            },
+            {
+              "id": 2191,
+              "title": "Two more route columns the edge reads can change without a reload: pool and provisioned",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "04e0d59929bf2203bb6831e9a9e3d7a7c6534102",
+          "date": "2026-12-28",
+          "subject": "domains: the pass and migrate leave an import's route alone (#2117)",
+          "branch": "imports-keep-their-account",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/imports-keep-their-account",
+          "commits": 5,
+          "discussions": [
+            {
+              "id": 2117,
+              "title": "import: a changed account name before the first wake leaves the import unplaced",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "ed32c10aa488f0ada0f9a265447de7b8062d855b",
+          "date": "2026-12-28",
+          "subject": "console: an undone copy leaves what is stored at its hostname (#2113)",
+          "branch": "undo-keeps-stored-data",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/undo-keeps-stored-data",
+          "commits": 3,
+          "discussions": [
+            {
+              "id": 2113,
+              "title": "Finishing a rolled-back seed can delete another app's stored database",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-instances"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "b5f16c23ac5adea259823a3e54c328f2c568475d",
+          "date": "2026-12-28",
+          "subject": "console: sell managed boxes by the month (#457)",
+          "branch": "managed-box-places",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-box-places",
+          "commits": 14,
+          "discussions": [
+            {
+              "id": 457,
+              "title": "Self-service managed fleets: rent EC2 boxes in carloku’s AWS account for rootfs apps",
+              "state": "open"
+            }
+          ],
+          "docs": [
+            "/docs/cli#carlos-fleets-create",
+            "/docs/cli#carlos-fleets-show",
+            "/docs/plans#turning-it-on"
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "e4fe00de50859e57dd1110e8f57451ee8404e0b9",
+          "date": "2026-12-28",
+          "subject": "registry: marking a route HA reloads the edge (#2188)",
+          "branch": "ha-mark-reload",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/ha-mark-reload",
+          "commits": 2,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            },
+            {
+              "id": 2188,
+              "title": "An instance marked HA after its route exists answers 503 until another route changes",
+              "state": "closed"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "58a7af9516a219d1352090854a8eb5b5b4ebc264",
+          "date": "2026-12-28",
+          "subject": "billing: tell a box subscription from the yearly plan (#457)",
+          "branch": "managed-fleet-billing-design",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/managed-fleet-billing-design",
+          "commits": 6,
+          "discussions": [
+            {
+              "id": 457,
+              "title": "Self-service managed fleets: rent EC2 boxes in carloku’s AWS account for rootfs apps",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "45c7b7a76bde0db19588b7927d6acf208d44ba94",
+          "date": "2026-12-28",
+          "subject": "console: keep a test's CBOR codec past its deprecation",
+          "branch": "deps/upkeep-20261228-lint",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/deps%2Fupkeep-20261228-lint",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "9668b27c3f79a14c98ea22dcf6bc2eabe88e0041",
+          "date": "2026-12-28",
+          "subject": "go: smithy-go v1.33.0, go-strftime v1.3.0 (upkeep 2026-12-28)",
+          "branch": "deps/upkeep-20261228",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/deps%2Fupkeep-20261228",
+          "commits": 1,
+          "discussions": [
+            {
+              "id": 280,
+              "title": "Root trusts service-writable hostguard and health records under /data (claim root paths)",
+              "state": "open"
+            }
+          ],
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        },
+        {
+          "sha": "96af587f6ccfbcb1aa2d0c507e65634b3bbfb43c",
+          "date": "2026-12-28",
+          "subject": "changelog: v0.74.0",
+          "branch": "changelog-v0.74.0",
+          "branch_url": "https://amadan.net/carlos/platform/-/branch/changelog-v0.74.0",
+          "commits": 1,
+          "credit": [
+            {
+              "person": "Paul Campbell",
+              "agents": [
+                "claude"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "tag": "v0.74.0",
       "date": "2026-12-28",
       "sha": "19f32f5dc95d0313a1d0774494829e9c6c2e6880",
