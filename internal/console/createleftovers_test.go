@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -61,6 +63,7 @@ func leftoverFixture(t *testing.T, code string) *leftoverFx {
 	fx.srv.cfg.HibernateBucket = "data-test"
 	fx.srv.cfg.HibernatePrefix = "instances"
 	fx.srv.cfg.Region = "ie"
+	fx.srv.cfg.SeedData = release.NewDirStore(root)
 	opens := new(atomic.Int32)
 	fx.srv.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		opens.Add(1)
@@ -137,6 +140,215 @@ func TestCreateRefusesLeftoverReplica(t *testing.T) {
 				t.Fatal("a refused create wrote a record anyway")
 			}
 		})
+	}
+}
+
+// Published files count too, with no replica beside them, at both doors. A
+// listing that fails refuses with 503. Another host's files do not count.
+func TestCreateRefusesLeftoverFiles(t *testing.T) {
+	for _, d := range leftoverDoors {
+		for name, c := range map[string]struct {
+			key    string
+			broken bool
+			none   bool
+			want   int
+		}{
+			"the current files": {key: "instances/" + d.host + "/files/0/app.env", want: http.StatusConflict},
+			"an old generation": {key: "instances/" + d.host + "/files/g-1/manifest.json", want: http.StatusConflict},
+			"another host's":    {key: "instances/" + d.host + ".example/files/0/app.env", want: http.StatusCreated},
+			"unreadable":        {broken: true, want: http.StatusServiceUnavailable},
+			"no client":         {none: true, want: http.StatusServiceUnavailable},
+		} {
+			t.Run(d.name+"/"+name, func(t *testing.T) {
+				fx := leftoverFixture(t, "code-left-files-"+d.name)
+				data := release.NewDirStore(fx.root)
+				fx.srv.cfg.SeedData = data
+				if c.broken {
+					fx.srv.cfg.SeedData = noPageStore{data}
+				} else if c.none {
+					fx.srv.cfg.SeedData = nil
+				} else if _, err := data.Put(context.Background(), c.key, []byte("x"), ""); err != nil {
+					t.Fatal(err)
+				}
+				status, _, out := rawReq(t, http.MethodPost, d.url(fx.consoleFixture), fx.token, d.body)
+				if status != c.want {
+					t.Fatalf("create = %d %s, want %d", status, out, c.want)
+				}
+				if status == http.StatusConflict && !strings.Contains(out, "still holds data from a deleted") {
+					t.Fatalf("create = %s, want the leftover-data sentence", out)
+				}
+				if got := d.exists(t, fx.consoleFixture); got != (c.want == http.StatusCreated) {
+					t.Fatalf("record written = %v after %d", got, status)
+				}
+			})
+		}
+	}
+}
+
+// locksFromSeedData has s read hosts' locks from its data store, for a data
+// bucket that is a directory.
+func locksFromSeedData(s *Server) {
+	s.hostLock = func(ctx context.Context, prefix string) (hafresh.View, error) {
+		raw, etag, err := s.cfg.SeedData.Get(ctx, prefix+"/lock.json")
+		if errors.Is(err, os.ErrNotExist) {
+			return hafresh.View{Absent: true}, nil
+		}
+		if err != nil {
+			return hafresh.View{}, err
+		}
+		return hafresh.DecodeLock(raw, etag)
+	}
+}
+
+// A copy is let through on the store's own word that there is no lock, and
+// on nothing else: not on a 404 from something that isn't the store. The
+// lock is read by the console's production reader, over HTTP.
+func TestACopyNeedsTheStoresWordThatThereIsNoLock(t *testing.T) {
+	const host = "copy.shop.example.com"
+	for name, c := range map[string]struct {
+		status   int
+		body     string
+		admitted bool
+	}{
+		"no such key":           {404, `<Error><Code>NoSuchKey</Code></Error>`, true},
+		"a 404 that isn't S3's": {404, `<html>not found</html>`, false},
+		"a 404 with no body":    {404, "", false},
+		"not found, but no key": {404, `<Error><Code>NotFound</Code></Error>`, false},
+		"access denied":         {403, `<Error><Code>AccessDenied</Code></Error>`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFromFixture(t, 1)
+			var mu sync.Mutex
+			var asked []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				asked = append(asked, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			}))
+			t.Cleanup(srv.Close)
+			t.Setenv("CARLOS_S3_ENDPOINT", srv.URL)
+			t.Setenv("AWS_ACCESS_KEY_ID", "test-key")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+			t.Setenv("AWS_SESSION_TOKEN", "")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+			t.Setenv("AWS_PROFILE", "")
+			t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "absent"))
+			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "absent"))
+			f.fx.srv.cfg.HibernateRegion = "us-east-1"
+			f.fx.srv.hostLock = f.fx.srv.readHostLock
+
+			code, out := f.create(t, `{"host":"`+host+`","from":{"host":"`+fromSource+`"}}`)
+			mu.Lock()
+			defer mu.Unlock()
+			if want := "GET /data-test/instances/" + host + "/lock.json"; !slices.Contains(asked, want) {
+				t.Fatalf("asked the store %q, want %q among them", asked, want)
+			}
+			if c.admitted {
+				if code >= 300 {
+					t.Fatalf("copy = %d %v, want it started", code, out)
+				}
+				return
+			}
+			if code != http.StatusServiceUnavailable {
+				t.Fatalf("copy = %d %v, want 503", code, out)
+			}
+			f.requireNoRecord(t, host)
+		})
+	}
+}
+
+// NewServer is what a console runs with: its lock reader is the strict one.
+func TestTheConsoleReadsLocksStrictly(t *testing.T) {
+	fx := roleFixture(t)
+	if got, want := reflect.ValueOf(fx.srv.hostLock).Pointer(), reflect.ValueOf(fx.srv.readHostLock).Pointer(); got != want {
+		t.Fatal("a new console doesn't read locks with readHostLock")
+	}
+}
+
+// noPageStore is a data store with no page listing.
+type noPageStore struct{ release.Store }
+
+// A box never places a seed under a high availability lock, so a copy is
+// refused over one. An ordinary lock is taken once it expires, and a create
+// that brings no data can run as high availability.
+func TestCopyRefusesAnHALock(t *testing.T) {
+	const host = "copy.shop.example.com"
+	marker, err := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true, At: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		lock   string
+		seeded bool
+		held   bool
+		broken bool
+	}{
+		"a release marker":         {lock: string(marker), seeded: true, held: true},
+		"a later release's lock":   {lock: `{"generation":3,"owner":"x","expires_at":"2026-01-01T00:00:00Z","carlos_new":1}`, seeded: true, held: true},
+		"an ordinary lock":         {lock: `{"generation":3,"owner":"x","expires_at":"2026-01-01T00:00:00Z"}`, seeded: true},
+		"no lock":                  {seeded: true},
+		"not a lock":               {lock: "x", seeded: true, broken: true},
+		"a marker, but not a copy": {lock: string(marker)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFromFixture(t, 0)
+			if c.lock != "" {
+				if _, err := f.data.Put(context.Background(), "instances/"+host+"/lock.json", []byte(c.lock), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			held, err := f.fx.srv.hostHoldsFiles(context.Background(), host, c.seeded)
+			if held != c.held || (err != nil) != c.broken {
+				t.Fatalf("held %v, %v; want held %v, an error %v", held, err, c.held, c.broken)
+			}
+		})
+	}
+	f := newFromFixture(t, 1)
+	if _, err := f.data.Put(context.Background(), "instances/"+host+"/lock.json", marker, ""); err != nil {
+		t.Fatal(err)
+	}
+	code, out := f.create(t, `{"host":"`+host+`","from":{"host":"`+fromSource+`"}}`)
+	if code != http.StatusConflict {
+		t.Fatalf("copy over a high availability lock = %d %v, want 409", code, out)
+	}
+	f.requireNoRecord(t, host)
+}
+
+// With the hostname history off nothing at the box checks an import's
+// hostname, so the door does.
+func TestImportRefusesLeftoverFilesWithoutTheHistory(t *testing.T) {
+	const host = "in.shop.example.com"
+	f := newImportFixture(t)
+	if f.fx.srv.hostsActive() {
+		t.Fatal("the fixture's history is on")
+	}
+	if _, err := f.data.Put(context.Background(), "instances/"+host+"/files/0/app.env", []byte("x"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := beginImport(t, f, host, strings.Repeat("a", 64), 4096); code != http.StatusConflict {
+		t.Fatalf("import over leftover files = %d %v, want 409", code, out)
+	}
+	f.requireNoRecord(t, host)
+}
+
+// Files refuse a create only. A move or a placement of an instance that is
+// already there finds its own files, and must not be stopped by them.
+func TestOwnFilesNeverRefuseAMove(t *testing.T) {
+	fx := leftoverFixture(t, "code-left-files-move")
+	data := release.NewDirStore(fx.root)
+	fx.srv.cfg.SeedData = data
+	if _, err := data.Put(context.Background(), "instances/shop.example.com/files/0/app.env", []byte("x"), ""); err != nil {
+		t.Fatal(err)
+	}
+	for files, want := range map[bool]transferVerdict{true: transferHeld, false: transferAdmitted} {
+		got := fx.srv.dataTransferVerdict(context.Background(), dataTransfer{logTag: "test", files: files, to: "ie",
+			recs: []transferRec{{"shop.example.com", ""}}})
+		if got.verdict != want {
+			t.Errorf("files %v: verdict %v, want %v", files, got.verdict, want)
+		}
 	}
 }
 

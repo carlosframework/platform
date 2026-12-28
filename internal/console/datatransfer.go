@@ -59,6 +59,12 @@ type dataTransfer struct {
 	// A create still has to win its mark. Moves and placement bind
 	// existing records whose history must already be readable.
 	creating bool
+	// files: leftover published files count as data too (hostHoldsFiles).
+	// Never for a move or a placement: the instance may have published
+	// them itself.
+	files bool
+	// seeded: with files, a high availability lock counts as well.
+	seeded bool
 	// to is the destination in the record's Region form ("" home,
 	// "fleet/<name>").
 	to string
@@ -123,6 +129,17 @@ func (s *Server) dataTransferVerdict(ctx context.Context, t dataTransfer) transf
 			if held {
 				log.Printf("console: %s: refused: %s still holds replica data (H3-M6)", t.logTag, rec.host)
 				return transferOutcome{transferHeld, rec.host, place}
+			}
+			if t.files {
+				held, err := s.hostHoldsFiles(ctx, rec.host, t.seeded)
+				if err != nil {
+					log.Printf("console: %s: leftover files check for %s: %v", t.logTag, rec.host, err)
+					return transferOutcome{transferUnsure, rec.host, place}
+				}
+				if held {
+					log.Printf("console: %s: refused: %s still holds files from a deleted record (#2113)", t.logTag, rec.host)
+					return transferOutcome{transferHeld, rec.host, place}
+				}
 			}
 		case s.leftoverOutOfSight(t.to, rec.pool):
 			if outOfSight == "" {

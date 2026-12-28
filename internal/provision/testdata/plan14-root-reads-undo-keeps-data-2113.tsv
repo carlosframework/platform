@@ -1,0 +1,5 @@
+# Census overlay undo-keeps-data-2113, written by census-propose (#369). census-ruling-undo-keeps-data-2113, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-undo-keeps-data-2113.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	032ab6f2c8f4761e2de4c5e4c26de79eb11ded971a7ebb59eda4e04e94ed8b94
+@coverage	internal/host	a6114647c23bc1d30b2b37cd8b05c79e32044d27528ca1231ce90b0411198b0d
+@coverage	internal/provision	26f0fe2392538abe143bf05ea80d1f02e90388de8d70b089c7337093bf3647c7

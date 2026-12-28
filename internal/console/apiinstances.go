@@ -52,6 +52,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/seeds"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -2599,8 +2600,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// hostname is the data it brings back, and its duplicate and staging
 	// answers are restoreProof's (the admission table's rows 4 and 12).
 	if restore == nil {
-		if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
+		if ref := s.leftoverReplicaRefusal(r.Context(), instanceDoorAnswers(leftoverCreate{
 			HAData: s.shouldStampHA(rec) && !seeded && rec.DerivesPaths(),
+			// An import is looked at here only when its box won't do it: with
+			// the history on the box checks the whole prefix, and an import
+			// into high availability is about to be refused.
+			files:  rec.DerivesPaths() && (req.Import == nil || req.Import.Kind == seeds.KindFile || !s.hostsActive() && !s.shouldStampHA(rec)),
+			seeded: seeded,
 			logTag: "api instances create " + acct.Sqid + "/" + app,
 			host:   host, region: region, pool: rec.Pool, proofExempt: seeded || !rec.DataKind(),
 			exists: func(ctx context.Context) (bool, error) {
@@ -2612,12 +2618,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 				}
 				return err == nil, err
 			},
-			// The same two answers the CreateRecord call below gives.
-			duplicate:  doorRefusal{Status: http.StatusConflict, Msg: "instance " + host + " already exists"},
-			readFailed: doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"},
-			taken:      host + " still holds data from a deleted instance. Choose another address, or ask an operator to purge it.",
-			unsure:     "could not check whether " + host + " is free. Try again.",
-		}); ref != nil {
+		})); ref != nil {
 			setNoCapacityRetryAfter(w, ref)
 			jsonError(w, ref.Status, ref.Msg)
 			return

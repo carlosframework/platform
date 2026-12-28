@@ -443,7 +443,7 @@ func (s *Server) runFrom(j *fromCopy) {
 	// The reason a copy that failed after the answer leaves on its record.
 	// The aborted record holds the host until the box and the next sweep
 	// finish it, so a retry before then finds the host taken.
-	failed := fmt.Sprintf("could not copy %s, so no instance was created. %s is free again within about 5 minutes. Try again then.", source, host)
+	failed := fmt.Sprintf("could not copy %s, so no instance was created. %s is free again within about 5 minutes, unless other data is stored under it. Try again then.", source, host)
 	abort := func(reason, why string) {
 		bg, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
 		defer cancel()

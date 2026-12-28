@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -49,6 +50,33 @@ func finishFixture(t *testing.T) fromFixture {
 	finishLeases[f.fx.srv] = leases
 	t.Cleanup(func() { delete(finishLeases, f.fx.srv) })
 	return f
+}
+
+// operatorPages is the bodies of the operator pages a test sent.
+type operatorPages struct{ bodies []string }
+
+func capturePages(t *testing.T) *operatorPages {
+	t.Helper()
+	p, was := &operatorPages{}, pageDomainPurchase
+	pageDomainPurchase = func(_ context.Context, _, _, body string) error {
+		p.bodies = append(p.bodies, body)
+		return nil
+	}
+	t.Cleanup(func() { pageDomainPurchase = was })
+	return p
+}
+
+// want is one page for each of hosts, in order, and no other.
+func (p *operatorPages) want(t *testing.T, hosts ...string) {
+	t.Helper()
+	if len(p.bodies) != len(hosts) {
+		t.Fatalf("operator pages = %q, want one for each of %v", p.bodies, hosts)
+	}
+	for i, host := range hosts {
+		if !strings.Contains(p.bodies[i], " at "+host+" from a copy") || !strings.Contains(p.bodies[i], "bab/"+fromApp) {
+			t.Fatalf("operator page = %q, want it about %s", p.bodies[i], host)
+		}
+	}
 }
 
 // finishLeases is each finish fixture's lease bucket.
@@ -155,11 +183,13 @@ func replicaKeys(t *testing.T, f fromFixture, host string) []string {
 }
 
 // The whole finish for a --from seed that failed after its first upload:
-// its own store torn down for real, its snapshot and its replica deleted,
-// and the record last. The host is then free for the same copy again: no
-// leftover store for §4 to refuse, no replica for the #199 rail to refuse.
+// its own store torn down for real, its snapshot deleted, and the record
+// last. What was uploaded at the hostname is left, and an operator is told
+// (#2113). Once it is dealt with the same copy goes through again: no
+// leftover store for §4 to refuse.
 func TestFinishSeedTearsDownAndFreesTheHost(t *testing.T) {
 	f := finishFixture(t)
+	pages := capturePages(t)
 	rec := f.copy(t, fromBody)
 	requireReady(t, rec)
 	id := rec.Seed.ID
@@ -177,6 +207,7 @@ func TestFinishSeedTearsDownAndFreesTheHost(t *testing.T) {
 	if held, err := f.fx.srv.hostHoldsReplicaData(context.Background(), fromHost); err != nil || !held {
 		t.Fatalf("replica before the finish: %v, %v", held, err)
 	}
+	placed := replicaKeys(t, f, fromHost)
 	sourceReplica := replicaKeys(t, f, fromSource)
 	f.rollBack(t, fromHost, id)
 
@@ -192,12 +223,10 @@ func TestFinishSeedTearsDownAndFreesTheHost(t *testing.T) {
 	if _, _, err := f.data.Get(context.Background(), seeds.SnapshotKey(fromHost, id)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("snapshot after the finish: %v; want it gone", err)
 	}
-	if keys := replicaKeys(t, f, fromHost); len(keys) != 0 {
-		t.Fatalf("replica after the finish: %v", keys)
+	if got := replicaKeys(t, f, fromHost); len(got) == 0 || !slices.Equal(got, placed) {
+		t.Fatalf("replica after the finish:\n before %v\n after  %v", placed, got)
 	}
-	if held, err := f.fx.srv.hostHoldsReplicaData(context.Background(), fromHost); err != nil || held {
-		t.Fatalf("the rail after the finish: %v, %v", held, err)
-	}
+	pages.want(t, fromHost)
 	if got := replicaKeys(t, f, fromSource); !slices.Equal(got, sourceReplica) {
 		t.Fatalf("the source's replica changed:\n before %v\n after  %v", sourceReplica, got)
 	}
@@ -206,6 +235,28 @@ func TestFinishSeedTearsDownAndFreesTheHost(t *testing.T) {
 	// Idempotent: a second finish (the sweep after an inline one) is done.
 	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatalf("a second finish: %v", err)
+	}
+	// The same copy is refused while the data is there, and goes through once
+	// an operator has dealt with it.
+	if code, out := f.create(t, fromBody); code != http.StatusConflict || !strings.Contains(fmt.Sprint(out), "still holds data") {
+		t.Fatalf("a copy over the leftover = %d %v, want it refused", code, out)
+	}
+	for _, key := range placed {
+		if err := f.data.Delete(context.Background(), key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The files an HA instance published beside its replica count too, on
+	// their own: whoever cleared the replica may have missed them.
+	files := "instances/" + fromHost + "/files/0/" + fromHost + ".env"
+	if _, err := f.data.Put(context.Background(), files, []byte("x"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := f.create(t, fromBody); code != http.StatusConflict || !strings.Contains(fmt.Sprint(out), "still holds data") {
+		t.Fatalf("a copy over leftover files = %d %v, want it refused", code, out)
+	}
+	if err := f.data.Delete(context.Background(), files); err != nil {
+		t.Fatal(err)
 	}
 	again := f.copy(t, fromBody)
 	requireReady(t, again)
@@ -463,8 +514,8 @@ func TestFinishSeedNeedsAStorageBackend(t *testing.T) {
 	}
 }
 
-// An import's finish deletes its snapshot and never the host's replica:
-// only a --from seed's replica is known to be its own.
+// An import's finish deletes its snapshot and never looks at the host's
+// replica: its box's rollback answers for that.
 func TestFinishSeedLeavesAnImportsReplica(t *testing.T) {
 	f := finishFixture(t)
 	id := newSeedID(t)
@@ -544,6 +595,7 @@ func TestFinishSeedWaitsForTheHostsLease(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := finishFixture(t)
+			pages := capturePages(t)
 			id, keys := f.rolledBackFrom(t, fromHost)
 			if c.expiresIn != nil {
 				f.putLease(t, fromHost, time.Now().Add(*c.expiresIn))
@@ -553,9 +605,10 @@ func TestFinishSeedWaitsForTheHostsLease(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := replicaKeys(t, f, fromHost); len(got) != 0 {
-					t.Fatalf("replica after the finish: %v", got)
+				if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
+					t.Fatalf("replica after the finish: %v, want it left", got)
 				}
+				pages.want(t, fromHost)
 				f.requireRecordGone(t, fromHost)
 				return
 			}
@@ -568,6 +621,7 @@ func TestFinishSeedWaitsForTheHostsLease(t *testing.T) {
 			if got, err := f.record(t, fromHost); err != nil || got.Seed.State != seeds.StateRolledBack {
 				t.Fatalf("record under a held lease = %+v, %v; want it kept, rolled-back", got, err)
 			}
+			pages.want(t)
 		})
 	}
 }
@@ -616,13 +670,12 @@ func (f fromFixture) recreateHost(t *testing.T, host string) func() {
 	}
 }
 
-// Review I2: the replica delete is fenced on the record. A record deleted
+// The finish's look at the hostname is fenced on the record. A record deleted
 // and created again for the same host, between the store teardown and the
-// replica step, or while the replica is listed, keeps every replica key:
-// they may be the new instance's. The finish answers an error (the
-// record it was finishing is not gone in the sense that matters: the host
-// has a record), and the new record is untouched.
-func TestFinishSeedNeverDeletesANewInstancesReplica(t *testing.T) {
+// look, or while the replica is listed, is a new instance's: it stays, with
+// every replica key, and the old seed's finish is done, now or on the next
+// one.
+func TestFinishSeedLeavesANewInstanceAlone(t *testing.T) {
 	for name, wrap := range map[string]func(f fromFixture) *recreatingData{
 		"before the replica step": func(f fromFixture) *recreatingData {
 			return &recreatingData{Store: f.data, recreate: f.recreateHost(t, fromHost),
@@ -638,11 +691,13 @@ func TestFinishSeedNeverDeletesANewInstancesReplica(t *testing.T) {
 			id, keys := f.rolledBackFrom(t, fromHost)
 			d := wrap(f)
 			f.fx.srv.cfg.SeedData = d
-			if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
-				t.Fatal("a re-created host answered nil")
-			}
+			_ = f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id)
 			if !d.done {
 				t.Fatal("the record was never re-created: the test did not reach its window")
+			}
+			f.fx.srv.cfg.SeedData = f.data
+			if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
+				t.Fatal(err)
 			}
 			if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
 				t.Fatalf("the new instance's replica:\n before %v\n after  %v", keys, got)
@@ -650,27 +705,17 @@ func TestFinishSeedNeverDeletesANewInstancesReplica(t *testing.T) {
 			if got, err := f.record(t, fromHost); err != nil || got.Seed != nil {
 				t.Fatalf("the new record = %+v, %v; want it untouched", got, err)
 			}
-			// The sweep's next finish of the old seed leaves the new
-			// instance alone and is done.
-			f.fx.srv.cfg.SeedData = f.data
-			if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
-				t.Fatal(err)
-			}
-			if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
-				t.Fatalf("the retry touched the new instance's replica: %v", got)
-			}
 		})
 	}
 }
 
 // A record rewritten in place while the replica is listed (an ordinary
-// writer, the same seed still rolled-back) stops the deletes too: the
-// finish only deletes under the record it read. The next finish resumes.
-func TestFinishSeedStopsWhenTheRecordChangesMidReplica(t *testing.T) {
+// writer, the same seed still rolled-back) is read again and finished.
+func TestFinishSeedRereadsARecordThatChanged(t *testing.T) {
 	f := finishFixture(t)
 	id, keys := f.rolledBackFrom(t, fromHost)
 	key := provision.RecordKey("bab", fromApp, fromHost)
-	f.fx.srv.cfg.SeedData = &recreatingData{Store: f.data,
+	d := &recreatingData{Store: f.data,
 		onList: func(prefix string) bool { return strings.HasPrefix(prefix, "instances/") },
 		recreate: func() {
 			ctx := context.Background()
@@ -682,18 +727,12 @@ func TestFinishSeedStopsWhenTheRecordChangesMidReplica(t *testing.T) {
 				t.Error(err)
 			}
 		}}
-	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err == nil {
-		t.Fatal("a record changed mid-replica answered nil")
+	f.fx.srv.cfg.SeedData = d
+	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil || !d.done {
+		t.Fatalf("finish = %v, record rewritten %v", err, d.done)
 	}
 	if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
-		t.Fatalf("replica after the record changed:\n before %v\n after  %v", keys, got)
-	}
-	f.fx.srv.cfg.SeedData = f.data
-	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
-		t.Fatal(err)
-	}
-	if got := replicaKeys(t, f, fromHost); len(got) != 0 {
-		t.Fatalf("replica after the resumed finish: %v", got)
+		t.Fatalf("replica after the finish: %v, want it left", got)
 	}
 	f.requireRecordGone(t, fromHost)
 }
@@ -718,21 +757,77 @@ func TestFinishSeedStopsWhenAnotherFinishDeletedTheRecord(t *testing.T) {
 	}
 }
 
-// The prefix stops at the host: a host that extends this one's name keeps
-// its replica.
-func TestFinishSeedReplicaPrefixStopsAtTheHost(t *testing.T) {
+// The sweep and a delete can finish one seed at once, and both see its record
+// go. An operator is told once.
+func TestFinishSeedTwiceAtOnceTellsOnce(t *testing.T) {
 	f := finishFixture(t)
+	pages := capturePages(t)
 	id, _ := f.rolledBackFrom(t, fromHost)
-	sibling := f.putReplicaKeys(t, fromHost+".au", 2)
+	finish := func() {
+		if err := f.fx.srv.finishSeed(t.Context(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
+			t.Error(err)
+		}
+	}
+	f.fx.srv.cfg.SeedData = &recreatingData{Store: f.data, recreate: finish,
+		onList: func(prefix string) bool { return strings.HasPrefix(prefix, "instances/") }}
+	finish()
+	pages.want(t, fromHost)
+}
+
+// Two apps of one account can both hold a record for one hostname (#2113).
+// The finish of one's undone copy keeps what is stored there, which may be the
+// other's, and the other's record. A page that can't be sent doesn't stop it.
+func TestFinishSeedKeepsAnotherAppsData(t *testing.T) {
+	f := finishFixture(t)
+	was := pageDomainPurchase
+	pageDomainPurchase = func(context.Context, string, string, string) error { return errors.New("no answer") }
+	t.Cleanup(func() { pageDomainPurchase = was })
+	id, keys := f.rolledBackFrom(t, fromHost)
+	other := provision.Record{Schema: 1, Host: fromHost, Slug: "canary", App: "other", Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := provision.CreateRecord(t.Context(), f.fx.rel, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.fx.srv.finishSeed(t.Context(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
+		t.Fatal(err)
+	}
+	f.requireRecordGone(t, fromHost)
+	if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
+		t.Fatalf("stored at the hostname:\n before %v\n after  %v", keys, got)
+	}
+	if _, err := provision.GetRecord(t.Context(), f.fx.rel, "bab", "other", fromHost); err != nil {
+		t.Fatalf("the other app's record: %v", err)
+	}
+}
+
+// A lease file alone is not stored data: nobody is told about one.
+func TestFinishSeedIgnoresALoneLeaseFile(t *testing.T) {
+	f := finishFixture(t)
+	pages := capturePages(t)
+	id := newSeedID(t)
+	f.seedRecord(t, fromHost, "canary", id, seeds.KindReplica, seeds.StateRolledBack)
+	if _, err := f.data.Put(t.Context(), "instances/"+fromHost+"/lock.json", []byte(`{}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.fx.srv.finishSeed(t.Context(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
+		t.Fatal(err)
+	}
+	pages.want(t)
+	f.requireRecordGone(t, fromHost)
+}
+
+// The look stops at the host: another host's data, whose name extends this
+// one's, is not reported.
+func TestFinishSeedLooksOnlyAtTheHost(t *testing.T) {
+	f := finishFixture(t)
+	pages := capturePages(t)
+	id := newSeedID(t)
+	f.seedRecord(t, fromHost, "canary", id, seeds.KindReplica, seeds.StateRolledBack)
+	f.putReplicaKeys(t, fromHost+".au", 2)
 	if err := f.fx.srv.finishSeed(context.Background(), testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
-	if got := replicaKeys(t, f, fromHost); len(got) != 0 {
-		t.Fatalf("replica after the finish: %v", got)
-	}
-	if got := replicaKeys(t, f, fromHost+".au"); !slices.Equal(got, sibling) {
-		t.Fatalf("the sibling host's replica:\n before %v\n after  %v", sibling, got)
-	}
+	pages.want(t)
+	f.requireRecordGone(t, fromHost)
 }
 
 // A replica outside this console's data bucket (another region) is not

@@ -7,7 +7,7 @@ package console
 const (
 	// FS-13: the delete door's 202 for a file seed it aborted; %s is the
 	// host. The console sends it, the CLI prints it.
-	fileSeedDeletingCopy = "%s is being deleted. Its hostname is free again once its box has cleaned up."
+	fileSeedDeletingCopy = "%s is being deleted. Its hostname is free again once its box has cleaned up, unless other data is stored under it."
 	// FS-15: a region record outside this console's region; %s is the
 	// console's region, then the host. In place of the import's SD-N118.
 	fileSeedRegionCopy = "a seeded instance runs in this console’s region, %s. To run %s elsewhere, create it here and then run carlos move."
@@ -48,7 +48,7 @@ const (
 
 	// FS-33: %s is the host. The delete door's 409 for an aborted fleet
 	// file seed whose box has not yet proved it clean.
-	fileSeedHeldCopy = "%s was not created. Its hostname is free again once its box has cleaned up."
+	fileSeedHeldCopy = "%s was not created. Its hostname is free again once its box has cleaned up, unless other data is stored under it."
 	// FS-34: %s is the host, then the location (FS-36, FS-37 or FS-38).
 	// The delete door's 409 for FS-30 with a held place (decision D12).
 	fileSeedHeldInStorageCopy = "%s keeps its hostname while a copy of its data is still in the fleet’s storage, under %s. Remove everything there, and the hostname is free again after the box’s next pass."

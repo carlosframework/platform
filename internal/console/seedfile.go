@@ -404,8 +404,8 @@ func fileSeedUnreadied(rec *provision.Record) bool {
 //     nothing. Only the fleet's box can release the hostname, by reporting
 //     rolledback to the seeds door once it has proved the seed gone; until
 //     then the answer says why it is held (fleetSeedHeldSentence).
-//   - rolled-back: the console's finish (store, snapshot, replica, then
-//     the record), answered as a finished delete.
+//   - rolled-back: the console's finish (store, snapshot, then the
+//     record), answered as a finished delete.
 //
 // The record holds the hostname until the finish deletes it. A region
 // ready or a placed file seed is not here: it takes the ordinary delete,

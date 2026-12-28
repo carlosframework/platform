@@ -134,7 +134,7 @@ func TestSeedFileCreateRefusalBeforeUploadPrintsNoUploadLine(t *testing.T) {
 }
 
 func TestSeedFileCreateAbortedPrintsReason(t *testing.T) {
-	const hold = "\n  the hostname is free again once its box has cleaned up"
+	const hold = "\n  the hostname is free again once its box has cleaned up, unless other data is stored under it"
 	for _, tc := range []struct{ name, rec, want string }{
 		{"reason", seedFileRec("aborted", "the seed file on the box failed its integrity check"), "the seed file on the box failed its integrity check" + hold},
 		{"no reason", seedFileRec("rolled-back", ""), "the seed file was not kept, so new.example.com was not created. Try again." + hold},
@@ -149,7 +149,7 @@ func TestSeedFileCreateAbortedPrintsReason(t *testing.T) {
 }
 
 func TestSeedFileCreateAbortedAddsHoldLine(t *testing.T) {
-	const hold = "\n  the hostname is free again once its box has cleaned up"
+	const hold = "\n  the hostname is free again once its box has cleaned up, unless other data is stored under it"
 	// A 422 (FS-17, the door aborted the seed) gets the hold line.
 	c := newSeedFileConsole()
 	c.uploadCode = http.StatusUnprocessableEntity
@@ -250,7 +250,7 @@ func TestSeedCellFileRows(t *testing.T) {
 // membership sentence.
 func TestSeedFileCreateRecordGonePrintsNotKept(t *testing.T) {
 	_, err := runSeedFile(t, newSeedFileConsole(seedFileRec("reserving", ""), ""), "abc")
-	want := "the seed file was not kept, so new.example.com was not created. Try again.\n  the hostname is free again once its box has cleaned up"
+	want := "the seed file was not kept, so new.example.com was not created. Try again.\n  the hostname is free again once its box has cleaned up, unless other data is stored under it"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
 	}
@@ -260,7 +260,7 @@ func TestSeedFileCreateRecordGonePrintsNotKept(t *testing.T) {
 // never became ready) prints the console's FS-13 sentence, not the
 // ordinary deleted line.
 func TestInstancesDeletePendingPrintsSentence(t *testing.T) {
-	const fs13 = "new.example.com is being deleted. Its hostname is free again once its box has cleaned up."
+	const fs13 = "new.example.com is being deleted. Its hostname is free again once its box has cleaned up, unless other data is stored under it."
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		io.WriteString(w, `{"state":"aborting","message":"`+fs13+`"}`)

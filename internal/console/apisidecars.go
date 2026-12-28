@@ -437,7 +437,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	// is derived from its name, so a name reused after a delete lands on the
 	// deleted sidecar's replica. Refused, after every validation above.
 	if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
-		HAData: rec.HA, sidecar: true,
+		HAData: rec.HA, sidecar: true, files: true,
 		logTag: "api sidecars create " + acct.Sqid + "/" + app,
 		host:   rec.Host, region: region, pool: rec.Pool,
 		exists: func(ctx context.Context) (bool, error) {

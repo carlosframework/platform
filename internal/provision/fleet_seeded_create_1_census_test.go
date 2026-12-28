@@ -28,7 +28,7 @@ package provision
 //     SeedAbortFileUploadBecause (a CAS that acts only while it is still
 //     reserving), then the serial and a 202 with FS-13. Aborted: the same
 //     202, no write. Rolled-back: finishSeed (through finishImport), which
-//     deletes the record after its store, snapshot and replica.
+//     deletes the record after its store and snapshot.
 //     record-writer / key:SetRecordSeed, as importDeleteRule.
 //
 // Re-pinned:
@@ -42,10 +42,10 @@ package provision
 //     Server.handleAPIImportAbort (console): importGate takes upload=false,
 //     so a file seed is refused there (SD-N59) as before; their writes are
 //     unchanged.
-//   - Server.finishSeedOnce (console): a file seed's finish deletes the
+//   - Server.finishSeedOnce (console): a file seed's finish looks at the
 //     region replica as a --from seed's does (KindFile beside
-//     KindReplica); deleteSeedReplica's own rail is unchanged. A read of
-//     the record key, as before.
+//     KindReplica) and deletes none of it (#2113). A read of the record
+//     key, as before.
 //   - Reconcile (provision): Task 4's abortRetiresRow(rec) in place of the
 //     inline replica check, so an aborted file seed's row is retired
 //     before its rollback, as --from's. The key site is unchanged.

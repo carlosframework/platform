@@ -45,6 +45,7 @@ import (
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/fleetstore"
 	"github.com/carlosframework/platform/internal/geo"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/infraview"
@@ -1276,8 +1277,11 @@ type Server struct {
 	// from their request (apiinstanceseed.go, apiinstanceimport.go), so a
 	// test can wait for one to finish.
 	seedCopies sync.WaitGroup
-	cfg        Config
-	store      *Store
+	// leftoversTold is the seeds whose stored data an operator was paged
+	// about: two finishes of one seed can both see its record go.
+	leftoversTold sync.Map
+	cfg           Config
+	store         *Store
 	// appRegionOf, beforeClaimInsert and beforeClaimRegion are TEST SEAMS
 	// (nil in production): a store failure on the app-region read (C20), a
 	// competing insert landing after the region was resolved, and a change
@@ -1313,6 +1317,10 @@ type Server struct {
 	// generation head.json names (at at, when set). NewServer points it at
 	// cachedReadReplica; tests point it at a file replica.
 	dbReplica func(ctx context.Context, prefix, gen string, at time.Time) (lease.Resolved, error)
+	// hostLock reads the lock under an instance's prefix in the data bucket
+	// for a create (hostHoldsFiles). NewServer points it at readHostLock;
+	// tests whose data bucket is a directory point it there.
+	hostLock func(ctx context.Context, prefix string) (hafresh.View, error)
 	// replicaHealth reads the hub's live copy table (replicaview.go). nil is
 	// the agent's private snapshot socket; tests set a fixed table.
 	replicaHealth func(ctx context.Context) (map[string]replicas.Snapshot, error)
@@ -2211,6 +2219,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		s.dbHandleKey = dbHandleSecret(key)
 	}
 	s.dbReplica = s.cachedReadReplica
+	s.hostLock = s.readHostLock
 	s.dbStreams = newDBStreamLimits(dbMaxStreams, dbMaxStreamsPerPrincipal)
 	s.dbStreamIdle = dbStreamIdleDefault
 	s.dbReads = newDBStreamLimits(dbreads.OpenPerConsole, dbreads.OpenPerPerson)

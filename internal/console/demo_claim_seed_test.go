@@ -96,6 +96,7 @@ func claimSeedConsole(t *testing.T) (*Server, claimOp) {
 	claimSeedReadyFixture(t, s, 2, true, "v1.0.0")
 	root := t.TempDir()
 	s.cfg.SeedData = release.NewDirStore(root)
+	locksFromSeedData(s)
 	s.cfg.HibernateBucket = "data-test"
 	s.cfg.HibernatePrefix = "instances"
 	s.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
@@ -105,6 +106,16 @@ func claimSeedConsole(t *testing.T) (*Server, claimOp) {
 }
 func TestDemoClaimFreshSeed(t *testing.T) {
 	s, op := claimSeedConsole(t)
+	files := "instances/" + op.Target.Host + "/files/0/app.env"
+	if _, err := s.cfg.SeedData.Put(t.Context(), files, []byte("x"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.createDemoClaimSeed(t.Context(), testSigninHold(s), op); err == nil || err.Error() != demoClaimReserveFailed {
+		t.Fatalf("a claim over leftover files: %v", err)
+	}
+	if err := s.cfg.SeedData.Delete(t.Context(), files); err != nil {
+		t.Fatal(err)
+	}
 	rec, err := s.createDemoClaimSeed(t.Context(), testSigninHold(s), op)
 	if err != nil {
 		t.Fatal(err)
@@ -243,8 +254,8 @@ func TestDemoClaimSeedCommitCleanup(t *testing.T) {
 				if err != nil || !done {
 					t.Fatalf("cleanup: %v %v", done, err)
 				}
-				if _, _, err := s.cfg.SeedData.Get(t.Context(), key); !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("replica retained")
+				if _, _, err := s.cfg.SeedData.Get(t.Context(), key); err != nil {
+					t.Fatalf("what was stored at the hostname: %v, want it left", err)
 				}
 				if _, _, err := s.readRecord(t.Context(), rec.Account, rec.App, rec.Host); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("record retained")

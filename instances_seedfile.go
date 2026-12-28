@@ -22,18 +22,18 @@ const (
 	// seedFileMaxBytes is the console's cap on one seed file.
 	seedFileMaxBytes = 4 << 30
 
-	cliSeedFileCopyFlag     = "start the new instance from this SQLite database file, at most 4 GiB. Not with --from" // FS-1
-	cliSeedFileCopyBoth     = "use --seed-file or --from, not both"                                                   // FS-2
-	cliSeedFileCopyRead     = "could not read %s. Check the path, then try again."                                    // FS-3
-	cliSeedFileCopySize     = "%s must be more than 0 bytes and at most 4 GiB"                                        // FS-4
-	cliSeedFileCopyChecking = "checking %s. A large database can take several minutes."                               // FS-6
-	cliSeedFileCopyAwaiting = "seed file awaiting upload"                                                             // FS-7
-	cliSeedFileCopyReady    = "seed file awaiting first start"                                                        // FS-8
-	cliSeedFileCopyPlaced   = "seeded from a file %s"                                                                 // FS-9
-	cliSeedFileCopyNotMade  = "not created: %s"                                                                       // FS-10
-	cliSeedFileCopyNotKept  = "the seed file was not kept, so %s was not created. Try again."                         // FS-11
-	cliSeedFileCopyHeld     = "the hostname is free again once its box has cleaned up"                                // FS-12
-	cliSeedFileCopyRestore  = "a restore is a plain instance. Drop --seed-file."                                      // FS-14
+	cliSeedFileCopyFlag     = "start the new instance from this SQLite database file, at most 4 GiB. Not with --from"        // FS-1
+	cliSeedFileCopyBoth     = "use --seed-file or --from, not both"                                                          // FS-2
+	cliSeedFileCopyRead     = "could not read %s. Check the path, then try again."                                           // FS-3
+	cliSeedFileCopySize     = "%s must be more than 0 bytes and at most 4 GiB"                                               // FS-4
+	cliSeedFileCopyChecking = "checking %s. A large database can take several minutes."                                      // FS-6
+	cliSeedFileCopyAwaiting = "seed file awaiting upload"                                                                    // FS-7
+	cliSeedFileCopyReady    = "seed file awaiting first start"                                                               // FS-8
+	cliSeedFileCopyPlaced   = "seeded from a file %s"                                                                        // FS-9
+	cliSeedFileCopyNotMade  = "not created: %s"                                                                              // FS-10
+	cliSeedFileCopyNotKept  = "the seed file was not kept, so %s was not created. Try again."                                // FS-11
+	cliSeedFileCopyHeld     = "the hostname is free again once its box has cleaned up, unless other data is stored under it" // FS-12
+	cliSeedFileCopyRestore  = "a restore is a plain instance. Drop --seed-file."                                             // FS-14
 )
 
 // restoreRefusal is the sentence for --restore beside a seeded flag: FS-14

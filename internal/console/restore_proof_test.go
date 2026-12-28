@@ -36,7 +36,7 @@ func (s *stagingStore) ListPage(ctx context.Context, prefix, startAfter string, 
 	s.listed = append(s.listed, prefix)
 	fail := s.fail
 	s.mu.Unlock()
-	if fail != nil {
+	if fail != nil && !strings.HasSuffix(prefix, "/files/") { // the create rail's own look
 		return nil, fail
 	}
 	return s.DirStore.ListPage(ctx, prefix, startAfter, limit)

@@ -661,7 +661,7 @@ func reopenDemoJobs(t *testing.T, s *Server) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return &Server{cfg: s.cfg, store: st, demoJobs: demoJobHub{peers: s.demoJobs.peers}}
+	return &Server{cfg: s.cfg, store: st, demoJobs: demoJobHub{peers: s.demoJobs.peers}, hostLock: s.hostLock}
 }
 func TestDemoJobDurableResultSurvivesRestart(t *testing.T) {
 	s, _ := demoJobServer(t)

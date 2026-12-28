@@ -291,6 +291,13 @@ func removeOrphanedLocal(reg *registry.Registry, cfg ReconcileConfig, j registry
 // A record naming another seed, or none, or another record for the host,
 // means the replica is someone else's: ours is false, and why says so.
 // Anything this pass cannot tell is an error, and the cleanup waits.
+//
+// This is the one accepted exception to "an undo never deletes what is kept
+// under the hostname alone" (#2113; Paul, 2026-12-24). It cannot tell the
+// import's upload from a late one: when an earlier instance of a released
+// hostname was deleted and its last upload lands after the import's storage
+// check, aborting that import deletes the upload too. Leaving the data would
+// instead refuse the retry of every import that had been opened.
 func replicaIsTheImports(ctx context.Context, s release.Store, j registry.ImportJournal, rec *Record) (ours bool, why string, err error) {
 	if rec != nil {
 		switch {

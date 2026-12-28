@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -457,24 +458,26 @@ func TestFileSeedUploadMismatchLeavesAPublishedSeed(t *testing.T) {
 	requireFileState(t, rec, id, seeds.StateReady, "")
 }
 
-func TestFinishFileSeedDeletesRegionReplica(t *testing.T) {
+func TestFinishFileSeedLeavesRegionReplica(t *testing.T) {
 	f := finishFixture(t)
+	pages := capturePages(t)
 	id := newSeedID(t)
 	f.seedRecord(t, fromHost, "canary", id, seeds.KindFile, seeds.StateRolledBack)
 	ctx := context.Background()
 	if _, err := f.data.Put(ctx, seeds.SnapshotKey(fromHost, id), []byte("snapshot"), ""); err != nil {
 		t.Fatal(err)
 	}
-	f.putReplicaKeys(t, fromHost, 3)
+	keys := f.putReplicaKeys(t, fromHost, 3)
 	if err := f.fx.srv.finishSeed(ctx, testSigninHold(f.fx.srv), "bab", fromApp, fromHost, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := f.data.Get(ctx, seeds.SnapshotKey(fromHost, id)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("snapshot after the finish: %v; want it gone", err)
 	}
-	if keys := replicaKeys(t, f, fromHost); len(keys) != 0 {
-		t.Fatalf("replica after the finish: %v", keys)
+	if got := replicaKeys(t, f, fromHost); !slices.Equal(got, keys) {
+		t.Fatalf("replica after the finish: %v, want it left", got)
 	}
+	pages.want(t, fromHost)
 	f.requireRecordGone(t, fromHost)
 }
 
@@ -533,7 +536,7 @@ func TestDeleteRegionFileSeedReservingAborts(t *testing.T) {
 
 	code, out := deleteInstance(t, f, fromHost)
 	if code != http.StatusAccepted || out["state"] != "aborting" ||
-		out["message"] != "canary.shop.example.com is being deleted. Its hostname is free again once its box has cleaned up." {
+		out["message"] != "canary.shop.example.com is being deleted. Its hostname is free again once its box has cleaned up, unless other data is stored under it." {
 		t.Fatalf("delete = %d %v, want 202 aborting with FS-13", code, out)
 	}
 	rec, err := f.record(t, fromHost)

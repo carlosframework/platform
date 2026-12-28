@@ -185,11 +185,12 @@ func seedAction(rec Record, row *registry.Route, cfg ReconcileConfig, nested fun
 	return seedSkip
 }
 
-// retireAbortedSeedRow removes the row of an aborted --from seed that this
+// retireAbortedSeedRow removes the row of an aborted --from or file seed that this
 // box minted (task-4 review I1). The seed can be aborted after its publish
 // landed (a lost publish answer), and then a box may have minted the row and
 // be running it, holding the host's lease and writing its replica. The
-// console's finish deletes that replica, so the row must stop first. The
+// console's finish looks at what is stored there and then frees the record,
+// so the row must stop first. The
 // record stays aborted this pass; a later pass that finds no row rolls the
 // seed back (finishAbortedSeed).
 //
@@ -203,7 +204,7 @@ func seedAction(rec Record, row *registry.Route, cfg ReconcileConfig, nested fun
 // would not). A row it may not remove is left alone, logged, and the seed
 // stays aborted.
 //
-// Only --from seeds: an import's row is the instance the import replaces,
+// Never an import's (abortRetiresRow): its row is the instance the import replaces,
 // which its rollback restores (Plan 7) and never removes.
 //
 // The record must be this box's too (ownsRecord, managed fleets 1b): the
@@ -293,7 +294,7 @@ func rollbackArmed(h *SeedHooks) bool {
 // landed (a lost publish answer), and a wake then placed its database at
 // the host's default nested path, where a later plain instance at the
 // host would open it as a warm cache. The console's finish deletes the
-// replica and the record, so nothing else would ever remove the file.
+// record, so nothing else would ever remove the file.
 //
 // It is Plan 7's rule for an import whose row is gone (removeOrphanedLocal),
 // decided from the file: the database goes only when its <db>.seed marker

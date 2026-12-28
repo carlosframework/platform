@@ -524,7 +524,6 @@ var recordsKept = map[string]string{
 	"clearPlanState: s.cfg.Releases.Delete(ctx, plans.LimitsKey(acct.Sqid))":                         "the account's limits",
 	"sweepOrphanGrants: s.cfg.Releases.Delete(ctx, o.Key)":                                           "interactive grants",
 	"finishSeedOnce: snapshots.Delete(ctx, snapshot)":                                                "the seed's snapshot",
-	"deleteSeedReplica: s.cfg.SeedData.Delete(ctx, key)":                                             "the seed's replica, in the data bucket",
 	"seedsPass: o.store.Delete(ctx, o.key)":                                                          "seed snapshots",
 	"clearAppPolicy: apppolicy.Delete(ctx, s.cfg.Releases, acct.Sqid, app)":                          "the app's policy",
 	"writeImageKeyState: release.DeleteIfMatch(ctx, s, key, etag)":                                   "the app's image key state",

@@ -24,6 +24,7 @@ func claimActivationFixture(t *testing.T, s *Server) {
 	s.km = NewKeymail("https://mail.example.com", s.cfg.Origin)
 	s.cfg.AppsDomain = "apps.example.com"
 	s.cfg.SeedData = release.NewDirStore(t.TempDir())
+	locksFromSeedData(s)
 	s.cfg.HibernateBucket = "data-test"
 	s.cfg.HibernatePrefix = "instances"
 	s.recordView = provision.NewRecordView(s.cfg.Releases, release.NewChangeWatch(s.cfg.Releases))

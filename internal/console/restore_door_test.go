@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -771,8 +772,9 @@ func TestCreateWithoutRestoreUnchanged(t *testing.T) {
 			if _, ok := reply["restore"]; ok {
 				t.Fatalf("an ordinary create's answer carries restore: %s", out)
 			}
-			if len(d.data.listed) != 0 {
-				t.Fatalf("an ordinary create of a fresh host listed %q", d.data.listed)
+			// One bounded look for files an undone copy left (#2113).
+			if want := []string{"instances/" + ltFresh + "/files/"}; !slices.Equal(d.data.listed, want) {
+				t.Fatalf("an ordinary create of a fresh host listed %q, want %q", d.data.listed, want)
 			}
 			rows := lineage(t, d.fx.st, ltFresh)
 			if len(rows) != 1 || !rows[0].RestoreOrigin || rows[0].RestoreOf != "" {

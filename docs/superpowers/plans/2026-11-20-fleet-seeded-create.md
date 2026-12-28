@@ -145,21 +145,21 @@ using https://console.example.com as you@example.com
 uploading shop.db (24.0MB)
 checking shop.db. A large database can take several minutes.
 instances create: the upload is not a database that passes an integrity check, so it was not kept.
-  the hostname is free again once its box has cleaned up
+  the hostname is free again once its box has cleaned up, unless other data is stored under it
 
 # The file changed while it uploaded: the console aborts the seed as it answers.
 $ carlos instances create --app shop --host new.example.com --seed-file shop.db
 using https://console.example.com as you@example.com
 uploading shop.db (24.0MB)
 instances create: the upload does not match the file this create began with, so it was not kept.
-  the hostname is free again once its box has cleaned up
+  the hostname is free again once its box has cleaned up, unless other data is stored under it
 
 # The other endings after "checking", each followed by the same indented line,
 # on a region and a fleet alike:
 instances create: checking the upload took longer than 30 minutes, so it was not kept.
 instances create: could not store the upload. Try again.
 instances create: the seed file was not kept, so new.example.com was not created. Try again.
-  the hostname is free again once its box has cleaned up
+  the hostname is free again once its box has cleaned up, unless other data is stored under it
 
 # 4. The SEED column, one row per value (the columns between are left out).
 $ carlos instances list --app shop
@@ -181,10 +181,10 @@ new.example.com could not start from its seed: a copy of data already exists for
 # Before the first start (seed file awaiting upload or first start), 202:
 $ carlos instances delete --app shop --host new.example.com
 using https://console.example.com as you@example.com
-new.example.com is being deleted. Its hostname is free again once its box has cleaned up.
+new.example.com is being deleted. Its hostname is free again once its box has cleaned up, unless other data is stored under it.
 
 # Already deleted, or the seed failed (any reason but a copy in storage), 409:
-instances delete: new.example.com was not created. Its hostname is free again once its box has cleaned up.
+instances delete: new.example.com was not created. Its hostname is free again once its box has cleaned up, unless other data is stored under it.
 
 # A copy of its data is still in the fleet's storage (s8 above), 409. The box
 # says which place holds it; the console builds the path.
@@ -822,8 +822,8 @@ House rules applied: no em dashes; curly apostrophes; placeholders in their orde
 | FS-9 | (SEED cell, placed) seeded from a file %s | same | approved (Paul, 2026-11-20) |
 | FS-10 | (SEED cell, aborted with a reason) not created: %s | same | approved (Paul, 2026-11-20) |
 | FS-11 | the seed file was not kept, so %s was not created. Try again. | the seed file was not kept, so %s was not created. Try again | approved (Paul, 2026-11-20) |
-| FS-12 | (indented line under FS-11, an upload's reason or FS-17, on a region and a fleet) the hostname is free again once its box has cleaned up | the hostname stays taken until the fleet’s box has cleaned up | approved (Paul, 2026-11-20) |
-| FS-13 | %s is being deleted. Its hostname is free again once its box has cleaned up. | %s is being deleted. Its hostname is free once its box has cleaned up. | approved (Paul, 2026-11-20) (console sends, CLI prints) |
+| FS-12 | (indented line under FS-11, an upload's reason or FS-17, on a region and a fleet) the hostname is free again once its box has cleaned up, unless other data is stored under it | the hostname is free again once its box has cleaned up | approved (Paul, 2026-12-24) |
+| FS-13 | %s is being deleted. Its hostname is free again once its box has cleaned up, unless other data is stored under it. | %s is being deleted. Its hostname is free again once its box has cleaned up. | approved (Paul, 2026-12-24) (console sends, CLI prints) |
 | FS-14 | a restore is a plain instance. Drop --seed-file. | new | approved (Paul, 2026-11-20) (`--restore` with `--seed-file`) |
 | — | a seeded instance is an ordinary instance. Drop --kind, --addr and --role. | same | approved (Paul, 2026-11-20); reused (SD-N36) |
 | — | (create success line, and "the host comes live on the next reconcile pass on its box") | same | approved (Paul, 2026-11-20); reused |
@@ -848,7 +848,7 @@ House rules applied: no em dashes; curly apostrophes; placeholders in their orde
 | FS-28 | the seed file on the box failed its integrity check | the file is not a database that passes an integrity check, so it was not used | approved (Paul, 2026-11-20) (Seed.Reason) |
 | FS-29 | a copy of data already exists for this hostname | same | approved (Paul, 2026-11-20) (Seed.Reason; design §3.6's words) |
 | FS-30 | a copy of its data is still in the fleet’s storage | same | approved (Paul, 2026-11-20) (Seed.Reason; design §3.6's words) |
-| FS-33 | %s was not created. Its hostname is free again once its box has cleaned up. | %s is already being deleted. Its hostname is free once its box has cleaned up. | approved (Paul, 2026-11-20) |
+| FS-33 | %s was not created. Its hostname is free again once its box has cleaned up, unless other data is stored under it. | %s was not created. Its hostname is free again once its box has cleaned up. | approved (Paul, 2026-12-24) |
 | FS-34 | %s keeps its hostname while a copy of its data is still in the fleet’s storage, under %s. Remove everything there, and the hostname is free again after the box’s next pass. | %s keeps its hostname because a copy of its data is still in the fleet’s storage. Remove the host’s copy from the fleet’s bucket, and the hostname is freed on the box’s next pass. | approved (Paul, 2026-11-20) |
 | FS-36 | (FS-34's location, `held` replica) %s/ (after the box’s CARLOS_HIBERNATE_PREFIX, if set) | new | approved (Paul, 2026-11-20) (Decision D12) |
 | FS-37 | (FS-34's location, `held` staging) moves/%s/ | new | approved (Paul, 2026-11-20) (Decision D12) |

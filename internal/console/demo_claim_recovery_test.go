@@ -353,6 +353,10 @@ type claimObjectFaultStore struct {
 	fault *claimObjectFault
 }
 
+func (s *claimObjectFaultStore) ListPage(ctx context.Context, prefix, after string, n int) ([]string, error) {
+	return s.Store.(release.PageLister).ListPage(ctx, prefix, after, n)
+}
+
 func (s *claimObjectFaultStore) mutation(key string, write func() (string, error)) (string, error) {
 	f := s.fault
 	f.count++

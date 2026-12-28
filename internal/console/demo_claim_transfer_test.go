@@ -76,6 +76,7 @@ func claimTransferFixtureBefore(t *testing.T, before func(*Server, DemoRow, demo
 	s.demoJobs.peers["box"].ready.MovedCapability = democlaim.MovedCapability
 	dataRoot := t.TempDir()
 	s.cfg.SeedData = release.NewDirStore(dataRoot)
+	locksFromSeedData(s)
 	s.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(dataRoot, prefix)), nil
 	})

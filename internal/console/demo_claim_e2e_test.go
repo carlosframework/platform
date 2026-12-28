@@ -66,6 +66,7 @@ func claimE2ESource(t *testing.T) (*Server, string, DemoRow) {
 	})}
 	dataRoot := t.TempDir()
 	s.cfg.SeedData = release.NewDirStore(dataRoot)
+	locksFromSeedData(s)
 	s.dbReplica = rootReplica(func(_ context.Context, prefix string) (replicaReader, error) {
 		return lsfile.NewReplicaClient(filepath.Join(dataRoot, prefix)), nil
 	})

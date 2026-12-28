@@ -672,6 +672,10 @@ func TestHAP2RequestBudget(t *testing.T) {
 				// Then one listing of what offline moves left.
 				want = append(want, "moves/@offline/"+host+"/")
 			}
+			if mode == "legacy" {
+				// And one for files an undone copy left (#2113).
+				want = append(want, "instances/"+host+"/files/")
+			}
 			if !reflect.DeepEqual(got, want) || dataGets != 0 {
 				t.Errorf("data HTTP attempts=%v + %d non-LIST; want %v", got, dataGets, want)
 			}

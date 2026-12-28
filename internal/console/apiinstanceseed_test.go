@@ -38,7 +38,7 @@ const (
 	fromFailed = "could not copy main.shop.example.com. Nothing was created. Try again."
 	// fromAbortedReason is what a copy that fails after the answer leaves on
 	// its record: the host stays taken until the sweep finishes it.
-	fromAbortedReason = "could not copy main.shop.example.com, so no instance was created. canary.shop.example.com is free again within about 5 minutes. Try again then."
+	fromAbortedReason = "could not copy main.shop.example.com, so no instance was created. canary.shop.example.com is free again within about 5 minutes, unless other data is stored under it. Try again then."
 	fromGrew          = "the copy of main.shop.example.com grew past its planned size, so it was stopped and no instance was created."
 )
 
@@ -72,6 +72,7 @@ func newFromFixture(t *testing.T, txns int) fromFixture {
 	fx.srv.cfg.Region = ""
 	data := release.NewDirStore(t.TempDir())
 	fx.srv.cfg.SeedData = data
+	locksFromSeedData(fx.srv)
 	scratch := filepath.Join(t.TempDir(), "scratch", "seeds")
 	if err := clearSeedScratch(scratch); err != nil {
 		t.Fatal(err)
@@ -667,6 +668,10 @@ func TestFromUploadFailureAborts(t *testing.T) {
 }
 
 type failingPuts struct{ release.Store }
+
+func (s failingPuts) ListPage(ctx context.Context, prefix, after string, n int) ([]string, error) {
+	return s.Store.(release.PageLister).ListPage(ctx, prefix, after, n)
+}
 
 func (failingPuts) Put(context.Context, string, []byte, string) (string, error) {
 	return "", errors.New("access denied")

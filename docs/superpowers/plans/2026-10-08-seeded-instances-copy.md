@@ -183,7 +183,7 @@ Columns: id, file, text, status.
 | SD-N129 | instances_import.go | the import of <host> has ended. It was deleted, or another import of <host> began. Check carlos instances list. | approved |
 | SD-N130 | instances_import.go | <host> is not an instance of <app>, so there is no import to abort. An import that was aborted and cleaned up leaves no instance behind. | approved |
 | SD-N131 | internal/console/apiinstanceseed.go | <source> has replicated up to txid <latest>, so there is no txid <txid> to copy yet. Leave out --at to copy the latest. | approved |
-| SD-N132 | internal/console/apiinstanceseed.go | could not copy <source>, so no instance was created. <host> is free again within about 5 minutes. Try again then. | approved |
+| SD-N132 | internal/console/apiinstanceseed.go | could not copy <source>, so no instance was created. <host> is free again within about 5 minutes, unless other data is stored under it. Try again then. | approved |
 | SD-N133 | internal/console/apiinstanceseed.go | environment <env> is already used by another instance of <app>. A seeded instance gets a new environment named after its host, so choose another host. | approved |
 | SD-N134 | system_legacy_routes.go | say which account and app the routes an operator filed by hand belong to | approved |
 | SD-N135 | internal/console/apilegacyroutes.go | the routes are filed under <name>, so they can only be assigned to an app named <name>. Use --to <account>/<name>. | approved |

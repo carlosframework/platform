@@ -2,7 +2,8 @@
 // codex R6-1). Once a box has rolled a seed back, or the delete door has
 // moved an import no box swapped straight to rolled-back, the record still
 // holds the hostname. finishSeed is what frees it: the store the seed made,
-// the seed's snapshot, a --from seed's replica, and the record last.
+// the seed's snapshot, and the record last. What is stored under the hostname
+// itself is never deleted.
 
 package console
 
@@ -36,14 +37,11 @@ import (
 //  2. The seed's snapshot, seeds/<host>/<id>/snapshot.db; for a fleet file
 //     seed, apps/<sqid>/<app>/seeds/<host>/<id>/snapshot.db in the
 //     deployment bucket (seedSnapshotTarget), which needs no data bucket.
-//  3. For a --from seed, every key under the host's replica prefix in the
-//     data bucket (M11). It is this seed's: the record is create-only and
-//     the create door's leftover-replica rail refused the host if anything
-//     was there, so only this seed's instance has written there since.
-//     That holds only while the record still names this seed, so the
-//     record is re-read before the listing and before every batch of
-//     deletes (review I2); and nothing is deleted while the host's lease is
-//     held, because a row may still be writing (review I1).
+//  3. For a --from seed, a look at what is stored under the hostname in the
+//     data bucket. None of it is deleted: it is keyed by hostname alone, so
+//     nothing proves whose it is (#2113). An operator is told once, after
+//     the record is gone. The step waits while the host's lease is held,
+//     because a row may still be writing (review I1).
 //  4. The record, by CAS on the etag of the last read that saw this seed
 //     in rolled-back. It goes last because until then it holds the
 //     hostname, so a re-import of the host never meets a leftover store.
@@ -112,7 +110,7 @@ func (s *Server) finishSeedOnce(ctx context.Context, h signinHold, sqid, app, ho
 		ctx = withDemoClaimOperation(ctx, op.ID)
 	}
 	// A fleet file seed's snapshot is in the deployment bucket, and its
-	// replica is the fleet's own, which this console never deletes: its
+	// replica is the fleet's own, which this console never looks at: its
 	// box proved it gone before it reported rolledback (design §3.6).
 	onFleet := seedOnFleet(rec)
 	snapshots, snapshot := s.seedSnapshotTarget(rec)
@@ -130,10 +128,11 @@ func (s *Server) finishSeedOnce(ctx context.Context, h signinHold, sqid, app, ho
 	}
 	// A region file seed places as a --from seed does, so its rollback may
 	// leave a replica too. A fleet one's replica is never this console's
-	// (deleteSeedReplica would refuse it anyway, leftoverCheckApplies).
+	// (seedLeavesData would pass it by anyway, leftoverCheckApplies).
+	left := false
 	if !onFleet && (rec.Seed.Kind == seeds.KindReplica || rec.Seed.Kind == seeds.KindFile || rec.Seed.DemoClaim()) {
 		var gone bool
-		if etag, gone, err = s.deleteSeedReplica(ctx, rec, etag); err != nil {
+		if etag, left, gone, err = s.seedLeavesData(ctx, rec, etag); err != nil {
 			return err
 		}
 		if gone {
@@ -169,6 +168,15 @@ func (s *Server) finishSeedOnce(ctx context.Context, h signinHold, sqid, app, ho
 	}
 	log.Printf("console: finished seed %s of %s/%s/%s", seedID, sqid, app, host)
 	s.bumpSerial(ctx)
+	if !left {
+		return nil
+	}
+	if _, told := s.leftoversTold.LoadOrStore(seedID, true); !told {
+		// One page, best effort: the log line in seedLeavesData is the record.
+		if err := s.alertOperator(ctx, seedLeftoverSubject, fmt.Sprintf(seedLeftoverBody, host, sqid+"/"+app)); err != nil {
+			log.Printf("console: finish seed %s of %s: %v", seedID, host, err)
+		}
+	}
 	return nil
 }
 
@@ -280,73 +288,69 @@ func (s *Server) otherInstanceInEnvironment(ctx context.Context, sqid, app, host
 	return "", false, nil
 }
 
-// seedReplicaBatch is how many replica keys are deleted between two
-// re-reads of the record.
-const seedReplicaBatch = 100
+// The operator page about data an undone copy left. %[1]s is the hostname,
+// %[2]s its account and app.
+const (
+	seedLeftoverSubject = "An undone copy left stored data"
+	seedLeftoverBody    = "CARLOS undid an instance that %[2]s was creating at %[1]s from a copy. %[1]s still has stored data. CARLOS can't tell whose it is, so it left it there. It may be a customer's.\n\nFind out whose it is before anyone deletes it. CARLOS has no command for that yet."
+)
 
-// deleteSeedReplica deletes every key under a --from seed's replica prefix
-// in the data bucket, and answers the etag the record delete is to be
-// conditional on (the last read that saw this seed rolled-back), or gone
-// when the record was deleted meanwhile (another finish).
+// seedLeavesData looks at what is stored under a rolled-back seed's
+// hostname and deletes none of it. An earlier instance's last upload can land
+// after the create found the hostname empty, and two apps can hold records
+// for one hostname, so what is there need not be this seed's (#2113). It
+// answers the etag the record delete is to be conditional on (the last read
+// that saw this seed rolled-back), whether anything is stored, or gone when
+// the record was deleted meanwhile (another finish).
 //
-// The rail that makes the delete safe (createleftovers.go) only checked a
-// record this console can see; a record outside that (another region, a
-// pool, a fleet) was never checked, so its prefix here is not known to be
-// this seed's and is left alone.
+// A record outside this console's data bucket (another region, a pool, a
+// fleet) is not looked at.
 //
-// Nothing is deleted while the host's lease (lock.json under the prefix) is
-// held by the lease package's own rule (lease.LockState): a row this seed
-// started may still be running and writing there. A lease that is absent,
-// released or expired past its margin does not block, so a box that died
-// does not hold the host for ever. A held lease is an error, and the
-// record stays rolled-back for the next finish.
-func (s *Server) deleteSeedReplica(ctx context.Context, rec *provision.Record, etag string) (string, bool, error) {
+// While the host's lease (lock.json under the prefix) is held by the lease
+// package's own rule (lease.LockState), a row this seed started may still be
+// running and writing there. That is an error, and the record stays
+// rolled-back, holding the hostname, for the next finish. A lease that is
+// absent, released or expired past its margin does not block, so a box that
+// died does not hold the host for ever.
+func (s *Server) seedLeavesData(ctx context.Context, rec *provision.Record, etag string) (_ string, left, gone bool, _ error) {
 	sqid, app, host, seedID := rec.Account, rec.App, rec.Host, rec.Seed.ID
 	if !s.leftoverCheckApplies(rec.Region, rec.Pool) {
-		log.Printf("console: finish seed %s of %s: its replica is outside this console's data bucket; not deleting it", seedID, host)
-		return etag, false, nil
+		log.Printf("console: finish seed %s of %s: its replica is outside this console's data bucket; not looking at it", seedID, host)
+		return etag, false, false, nil
 	}
-	// The read before the teardown can be a minute old: the host may have
-	// been finished and created again since, by a new instance that is
-	// writing here now.
+	// The read before the teardown can be a minute old.
 	etag, gone, err := s.seedRecordETag(ctx, sqid, app, host, seedID)
 	if gone || err != nil {
-		return "", gone, err
+		return "", false, gone, err
 	}
 	location := activator.HibernatePrefix(s.cfg.HibernatePrefix, host)
 	held, owner, expires, err := lease.LockState(ctx, s.cfg.HibernateBucket, location, s.cfg.HibernateRegion)
 	if err != nil {
-		return "", false, fmt.Errorf("read the lease of %s: %w", host, err)
+		return "", false, false, fmt.Errorf("read the lease of %s: %w", host, err)
 	}
 	if held {
-		return "", false, fmt.Errorf("finish seed %s of %s: its lease is held by %q until %s, so its replica is not deleted yet",
+		return "", false, false, fmt.Errorf("finish seed %s of %s: its lease is held by %q until %s, so what it stored is not final yet",
 			seedID, host, owner, expires.UTC().Format(time.RFC3339))
 	}
 	// The trailing slash keeps app.example.co from covering
-	// app.example.com's keys.
-	prefix := location + "/"
-	keys, err := s.cfg.SeedData.List(ctx, prefix)
+	// app.example.com's keys. The lease file alone is not data.
+	keys, err := s.cfg.SeedData.List(ctx, location+"/")
 	if err != nil {
-		return "", false, fmt.Errorf("list the replica of %s: %w", host, err)
+		return "", false, false, fmt.Errorf("list what %s stores: %w", host, err)
 	}
-	for start := 0; start < len(keys); start += seedReplicaBatch {
-		now, gone, err := s.seedRecordETag(ctx, sqid, app, host, seedID)
-		if gone || err != nil {
-			return "", gone, err
-		}
-		if now != etag {
-			return "", false, fmt.Errorf("finish seed %s of %s: the record changed while its replica was being deleted", seedID, host)
-		}
-		for _, key := range keys[start:min(start+seedReplicaBatch, len(keys))] {
-			if err := s.cfg.SeedData.Delete(ctx, key); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return "", false, fmt.Errorf("delete the replica of %s: %w", host, err)
-			}
-		}
-	}
+	stored := len(keys)
+	keys = slices.DeleteFunc(keys, func(key string) bool { return key == location+"/lock.json" })
 	if len(keys) > 0 {
-		log.Printf("console: finish seed %s of %s: deleted %d replica objects under %s", seedID, host, len(keys), prefix)
+		log.Printf("console: finish seed %s of %s/%s/%s: OPERATOR: %d stored objects are left under %s/; nothing proves whose they are, so they are not deleted",
+			seedID, sqid, app, host, len(keys), location)
+	} else if stored > 0 {
+		// Not a page: it holds nobody's data. But an import of this
+		// hostname that checks its storage is refused while it is there
+		// (provision.ImportStorageClear).
+		log.Printf("console: finish seed %s of %s/%s/%s: OPERATOR: only an old lease file is left, %s/lock.json; while the hostname history is active, an import of the hostname is refused until it is removed",
+			seedID, sqid, app, host, location)
 	}
-	return etag, false, nil
+	return etag, len(keys) > 0, false, nil
 }
 
 // seedRecordETag re-reads host's record and answers its etag while it

@@ -45,6 +45,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
@@ -143,6 +144,53 @@ func (s *Server) replicaDataBesideOffline(ctx context.Context, host string) (boo
 	// generations host is refused (spec §6.3), so its staging has none.
 	held, err = s.prefixHoldsGenerations(ctx, loc, res.Client)
 	return held, res.Client, err
+}
+
+// hostHoldsFiles reports whether anything is stored under host's files
+// prefix: the sealed env file and keys a box publishes there for every
+// instance it runs (internal/activator/escrow.go). They can be all that is
+// left of an undone copy (seedLeavesData keeps them, #2113), and
+// hostHoldsReplicaData cannot see them, so without this a create would be
+// admitted over them. For creates only: a live instance's files are its own.
+//
+// With seeded, a high availability lock counts too. A box takes a host with
+// one as high availability from then on and never places a seed there
+// (restoreRow), so the copy could not wake. An ordinary lock is taken once it
+// has expired, and doesn't count.
+//
+// Two creates don't ask: an import while the hostname history is on, whose
+// box checks the whole prefix itself (SeedSource.CheckStorage), and an
+// instance at fixed addresses, which never loads the files. A console with no
+// data bucket has nowhere to look. One with a bucket and no client for it
+// cannot say, except that a seeded create is about to be refused for that by
+// its own door.
+func (s *Server) hostHoldsFiles(ctx context.Context, host string, seeded bool) (bool, error) {
+	if s.cfg.SeedData == nil {
+		if s.cfg.HibernateBucket == "" || seeded {
+			return false, nil
+		}
+		return false, errors.New("no client for the data bucket")
+	}
+	prefix := activator.HibernatePrefix(s.cfg.HibernatePrefix, host)
+	if class, err := firstHALeftover(ctx, s.cfg.SeedData, prefix+"/files/"); class != "" || err != nil {
+		return class != "", err
+	}
+	if !seeded {
+		return false, nil
+	}
+	v, err := s.hostLock(ctx, prefix)
+	if err != nil {
+		return false, err
+	}
+	return v.HAOn() || len(v.Unknown) > 0, nil
+}
+
+// readHostLock reads the lock as a box does (lease.ReadLock): only the
+// store's own word that there is no such key is an absent lock. The data
+// store's Get takes any 404 for one, an endpoint that is not the store
+// included, and a create let through on that would never wake.
+func (s *Server) readHostLock(ctx context.Context, prefix string) (hafresh.View, error) {
+	return lease.ReadLock(ctx, s.cfg.HibernateBucket, prefix, s.cfg.HibernateRegion)
 }
 
 // offlineReplicaMark is in the key of every object of a staged replica
@@ -307,6 +355,8 @@ func anyLTXFile(ctx context.Context, rd replicaReader, level int) (bool, error) 
 type leftoverCreate struct {
 	sidecar            bool
 	HAData             bool   // prospective plain HA socket, before stamping
+	files              bool   // leftover published files refuse it too (hostHoldsFiles)
+	seeded             bool   // and so does a high availability lock
 	logTag             string // "api instances create <sqid>/<app>"
 	host, region, pool string
 	// exists reads the record this create would write.
@@ -332,6 +382,17 @@ type leftoverCreate struct {
 	// service record: it never wakes a database, and its kind cannot
 	// change (provision.ErrKindChange).
 	proofExempt bool
+}
+
+// instanceDoorAnswers fills in what the instance create door
+// (handleAPIInstanceCreate) says for c: duplicate and readFailed are the
+// same two answers its own CreateRecord call gives.
+func instanceDoorAnswers(c leftoverCreate) leftoverCreate {
+	c.duplicate = doorRefusal{Status: http.StatusConflict, Msg: "instance " + c.host + " already exists"}
+	c.readFailed = doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"}
+	c.taken = c.host + " still holds data from a deleted instance. Choose another address, or ask an operator to purge it."
+	c.unsure = "could not check whether " + c.host + " is free. Try again."
+	return c
 }
 
 // leftoverReplicaRefusal is the rail as the doors call it. It answers nil
@@ -379,6 +440,8 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 		}
 		return s.dataTransferRefusal(ctx, dataTransfer{
 			creating: true,
+			files:    c.files,
+			seeded:   c.seeded,
 			logTag:   c.logTag,
 			recs:     []transferRec{{c.host, c.pool}},
 			to:       c.region,

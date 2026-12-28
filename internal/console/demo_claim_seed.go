@@ -167,6 +167,9 @@ func (s *Server) createDemoClaimSeed(ctx context.Context, h signinHold, op claim
 		return nil, errors.New(demoClaimUnavailable)
 	}
 	held, err := s.hostHoldsReplicaData(ctx, op.Target.Host)
+	if err == nil && !held {
+		held, err = s.hostHoldsFiles(ctx, op.Target.Host, true)
+	}
 	if err != nil {
 		return nil, err
 	}

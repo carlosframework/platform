@@ -295,8 +295,8 @@ func deleteReplica(data release.Store, prefix string) func(ctx context.Context, 
 	}
 }
 
-// The caller holds the destination lease before this read. Abort cleanup
-// cannot delete its replica while that lease is held, and a wake that takes
+// The caller holds the destination lease before this read. The
+// console's finish leaves the record while that lease is held, and a wake that takes
 // the lease after an abort observes the terminal record before any exec.
 func claimSeedWakeHook(deploy release.Store, judge *provision.LifetimeJudge) func(context.Context, registry.Route, *seeds.RowSeed) error {
 	return func(ctx context.Context, rt registry.Route, src *seeds.RowSeed) error {
