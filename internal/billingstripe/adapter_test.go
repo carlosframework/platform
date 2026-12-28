@@ -209,7 +209,7 @@ func TestSubscriptionMapsFields(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/subscriptions/sub_1":
 			fmt.Fprintf(w, `{"id":"sub_1","customer":"cus_1","status":"past_due","livemode":false,"currency":"usd",
- "current_period_end":%d,"cancel_at_period_end":true,"metadata":{"account_sqid":"bab"},
+ "current_period_end":%d,"cancel_at_period_end":true,"metadata":{"account_sqid":"bab","role":"boxes"},
  "items":{"has_more":false,"data":[
   {"id":"si_1","quantity":1,"price":{"id":"price_p","currency":"usd"}},
   {"id":"si_2","quantity":3,"price":{"id":"price_a","currency":"usd"}}]}}`, end.Unix())
@@ -228,7 +228,7 @@ func TestSubscriptionMapsFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := billing.Subscription{
-		ID: "sub_1", Customer: "cus_1", Account: "bab", ProviderStatus: "past_due", State: billing.StatePaid, Live: true,
+		ID: "sub_1", Customer: "cus_1", Account: "bab", Role: "boxes", ProviderStatus: "past_due", State: billing.StatePaid, Live: true,
 		Currency: "usd", LiveMode: false, PeriodEnd: end, CancelAtPeriodEnd: true, ItemsComplete: true,
 		Items:          []billing.Item{{ItemID: "si_1", PriceID: "price_p", Quantity: 1, Currency: "usd"}, {ItemID: "si_2", PriceID: "price_a", Quantity: 3, Currency: "usd"}},
 		Collecting:     true, // past due: still collecting

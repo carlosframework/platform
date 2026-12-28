@@ -263,6 +263,7 @@ func subscriptionOf(s *Subscription, date time.Time) *billing.Subscription {
 		ID:                s.ID,
 		Customer:          s.CustomerID,
 		Account:           s.Metadata["account_sqid"],
+		Role:              s.Metadata["role"],
 		ProviderStatus:    s.Status,
 		State:             stateOf(s.Status),
 		Live:              liveOf(s.Status),

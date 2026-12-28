@@ -43,6 +43,7 @@ type Item struct {
 type Subscription struct {
 	ID, Customer   string
 	Account        string // the account sqid the purchase metadata names
+	Role           string // what the metadata says it pays for; "" is the plan
 	ProviderStatus string // the provider's own word, for operators
 	State          State  // the adapter's mapping: what the plan does with it
 	// Live is settlement, separate from entitlement: true while the

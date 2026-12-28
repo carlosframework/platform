@@ -50,6 +50,10 @@ func liveState(s billing.State) bool { return s == billing.StatePaid || s == bil
 //
 //   - the subscription is in the other mode, or names another account: a
 //     problem, nothing saved (an identity contradiction never moves a plan);
+//   - it has a role and is not the recorded subscription: it is not a plan,
+//     so it is never adopted and never compared with one. Live, it opens a
+//     problem; ended, there is nothing to do. The recorded one is known by
+//     its ID, so its own end still applies whatever its metadata says;
 //   - another subscription of this account is still live and this one is
 //     too: a second subscription, a problem, nothing saved;
 //   - another subscription is recorded and this one has ended: an old
@@ -72,6 +76,12 @@ func decideBilling(in billingInput) billingDecision {
 	}
 	if sub.Account != in.AccountSqid {
 		return billingDecision{Problem: &problemNote{problemAccountMismatch, fmt.Sprintf("subscription metadata names account %q", sub.Account)}}
+	}
+	if sub.Role != "" && prev.Subscription != sub.ID {
+		if !sub.Live && !liveState(sub.State) {
+			return billingDecision{}
+		}
+		return billingDecision{Problem: &problemNote{problemUnrecognised, fmt.Sprintf("subscription has the role %q, which is not a plan's", sub.Role)}}
 	}
 	other := prev.Subscription != "" && prev.Subscription != sub.ID
 	if other && liveState(prev.State) && liveState(sub.State) {
@@ -260,7 +270,7 @@ func (s *Server) syncSubscriptionReadLocked(h billingHold, ctx context.Context, 
 		// The customer changed between the two reads: settle it next time.
 		return nil, fmt.Errorf("billing: subscription %s changed customer during the sync", subscriptionID)
 	}
-	if prev.Subscription != "" && prev.Subscription != sub.ID && liveState(prev.State) && liveState(sub.State) {
+	if sub.Role == "" && prev.Subscription != "" && prev.Subscription != sub.ID && liveState(prev.State) && liveState(sub.State) {
 		old, err := cfg.Provider.Subscription(ctx, prev.Subscription)
 		switch {
 		case errors.Is(err, billing.ErrNotFound):

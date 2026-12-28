@@ -167,6 +167,95 @@ func TestDecideUnrecognisedOpensAProblem(t *testing.T) {
 	}
 }
 
+// A subscription with a role is not a plan: it is never adopted, whatever
+// became of the recorded one, and it opens the same problem whichever of
+// the two is read first.
+func TestDecideNeverAdoptsARole(t *testing.T) {
+	recorded := map[string]*billingAccount{
+		"none":  nil,
+		"ended": {AccountID: 7, Customer: "cus_1", Subscription: "sub_a", State: billing.StateEnded, PaidPacks: map[string]int{}},
+		"live":  {AccountID: 7, Customer: "cus_1", Subscription: "sub_a", State: billing.StatePaid, PaidPacks: map[string]int{}},
+	}
+	for name, prev := range recorded {
+		for _, status := range []string{"active", "past_due", "incomplete", "unpaid", "canceled"} {
+			for _, unrecognised := range []error{nil, billing.ErrUnrecognised} {
+				sub := paidSub("sub_b", status, nil)
+				sub.Live, sub.Role = billingLiveFor(status), "boxes"
+				in := decideIn(prev, sub, nil)
+				in.Unrecognised = unrecognised
+				d := decideBilling(in)
+				if d.Save || d.Plan != nil {
+					t.Errorf("recorded %s, %s: adopted: %+v", name, status, d)
+				}
+				if sub.Live != (d.Problem != nil) || (d.Problem != nil && d.Problem.Reason != problemUnrecognised) {
+					t.Errorf("recorded %s, %s: problem = %+v, want one %v", name, status, d.Problem, sub.Live)
+				}
+			}
+		}
+	}
+	// The recorded one is known by its ID: a role added to it by hand
+	// doesn't keep its limits alive after it ends.
+	prev := &billingAccount{AccountID: 7, Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, PaidPacks: map[string]int{}}
+	sub := paidSub("sub_1", "canceled", nil)
+	sub.Role = "boxes"
+	if d := decideBilling(decideIn(prev, sub, nil)); !d.Save || d.Plan == nil || d.Plan.Plan != "free" {
+		t.Errorf("the recorded subscription's end = %+v", d)
+	}
+}
+
+// Every order of the plan's and another subscription's events leaves the
+// plan as the plan's own events alone would.
+func TestAnotherSubscriptionNeverMovesThePlan(t *testing.T) {
+	ctx := context.Background()
+	steps := map[string]func(*billingFixture){
+		"plan bought": func(bf *billingFixture) { bf.put(bf.personalSub("sub_plan", "active", nil)) },
+		"plan ended":  func(bf *billingFixture) { bf.put(bf.personalSub("sub_plan", "canceled", nil)) },
+		"boxes bought": func(bf *billingFixture) {
+			b := bf.personalSub("sub_boxes", "active", nil)
+			b.Role = "boxes"
+			bf.put(b)
+		},
+		"boxes ended": func(bf *billingFixture) {
+			b := bf.personalSub("sub_boxes", "canceled", nil)
+			b.Role = "boxes"
+			bf.put(b)
+		},
+	}
+	for _, order := range [][]string{
+		{"boxes bought", "plan bought", "boxes ended", "plan ended"},
+		{"boxes bought", "plan bought", "plan ended", "boxes ended"},
+		{"boxes bought", "boxes ended", "plan bought", "plan ended"},
+		{"plan bought", "boxes bought", "plan ended", "boxes ended"},
+		{"plan bought", "boxes bought", "boxes ended", "plan ended"},
+		{"plan bought", "plan ended", "boxes bought", "boxes ended"},
+	} {
+		bf := newBillingFixture(t)
+		want, now := "", billingNow
+		for _, step := range order {
+			steps[step](bf)
+			switch step {
+			case "plan bought":
+				want = "personal"
+			case "plan ended":
+				want = "free"
+			}
+			// Both subscriptions' events are delivered, the boxes' twice.
+			for _, id := range []string{"sub_boxes", "sub_plan", "sub_boxes"} {
+				now = now.Add(time.Minute)
+				if err := bf.srv.syncSubscription(ctx, id, now); err != nil {
+					t.Fatalf("%v, %s, %s: %v", order, step, id, err)
+				}
+			}
+			if got := bf.plan(t); got != want {
+				t.Errorf("%v: after %q the plan is %q, want %q", order, step, got, want)
+			}
+			if b, _ := bf.st.BillingAccount(bf.acct.ID); b == nil || b.Subscription == "sub_boxes" {
+				t.Errorf("%v: after %q the boxes subscription was recorded as the plan: %+v", order, step, b)
+			}
+		}
+	}
+}
+
 func TestPackReductionHoldsUntilRenewal(t *testing.T) {
 	sub := paidSub("sub_1", "active", nil)
 	d := decideBilling(decideIn(nil, sub, map[string]int{"apps": 3}))
