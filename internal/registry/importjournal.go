@@ -28,6 +28,27 @@ const ImportGateClosed = "closed"
 // hold: no row or another seed's, a row already there, a changed route.
 var ErrImportJournal = errors.New("registry: the import journal does not allow this")
 
+// ErrImportUnderway is the answer of a write that leaves a host alone while
+// the import journal holds a row for it, in any state (SetAccount,
+// MintRoute). Nothing was written; the host can be written again once the
+// import has finished or been undone.
+var ErrImportUnderway = errors.New("registry: an import is under way at this host")
+
+// noImportAt is ErrImportUnderway when the journal holds a row for host.
+// It reads the host alone, so a row whose original no longer parses still
+// counts.
+func noImportAt(ctx context.Context, q queryer, host string) error {
+	var one int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM import_journal WHERE host = ?`, host).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return ErrImportUnderway
+}
+
 // What the host's own env file (<host>.env, at the nested path the swap
 // gives the import's row) held when the swap ran, before any launch of the
 // import: ImportJournal.EnvBefore. The platform mints the instance key into
@@ -79,11 +100,13 @@ func (r *Registry) migrateImportJournal() error {
 
 type queryer interface {
 	QueryRow(query string, args ...any) *sql.Row
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 type txer interface {
 	queryer
 	Exec(query string, args ...any) (sql.Result, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
 const journalCols = `host, seed_id, original, record_key, state, fence_gen, at, env_before`

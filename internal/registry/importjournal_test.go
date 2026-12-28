@@ -730,8 +730,20 @@ func TestDeleteIfUnchanged(t *testing.T) {
 			t.Fatalf("%s: deleted %v err %v", name, ok, err)
 		}
 	}
+	// The journal still holds the host, so even the row as listed stays.
+	if ok, err := reg.DeleteIfUnchanged(stored); err != nil || ok {
+		t.Fatalf("a journaled host: deleted %v err %v", ok, err)
+	}
 	if got := mustRoute(t, reg, importHost); got != stored {
 		t.Fatalf("the restored row changed: %+v", got)
+	}
+	if err := reg.DeleteImportJournal(importHost, importSeedID); err != nil {
+		t.Fatal(err)
+	}
+	for name, stale := range map[string]Route{"the gated import row": listed, "the closed import row": closed} {
+		if ok, err := reg.DeleteIfUnchanged(stale); err != nil || ok {
+			t.Fatalf("%s, after the import: deleted %v err %v", name, ok, err)
+		}
 	}
 	for name, mutate := range map[string]func(*Route){
 		"another account":  func(r *Route) { r.Account = "bbw" },
@@ -741,6 +753,9 @@ func TestDeleteIfUnchanged(t *testing.T) {
 		"a gate":           func(r *Route) { r.ImportGate = ImportGateClosed },
 		"a seed column":    func(r *Route) { r.SeedSource = `{"id":"` + importSeedID + `"}` },
 		"another creation": func(r *Route) { r.CreatedAt++ },
+		"another channel":  func(r *Route) { r.Channel = "canary/old" },
+		"the platform's":   func(r *Route) { r.Platform = !r.Platform },
+		"a canary":         func(r *Route) { r.Canary = !r.Canary },
 	} {
 		stale := stored
 		mutate(&stale)

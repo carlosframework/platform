@@ -14,11 +14,10 @@ import (
 // recordingRegistry stands in for it when the steps run as a plan.
 type appRegistry interface {
 	List() ([]registry.Route, error)
-	Upsert(registry.Route) error
-	Delete(host string) error
+	MintRoute(registry.Route) error
 	DeleteIfUnchanged(registry.Route) (bool, error)
 	SetAccount(host, acct string) error
-	ImportJournals() ([]registry.ImportJournal, error)
+	ImportJournalHosts() ([]string, error)
 }
 
 var _ appRegistry = (*registry.Registry)(nil)
@@ -33,17 +32,12 @@ type recordingRegistry struct {
 
 func (r *recordingRegistry) List() ([]registry.Route, error) { return r.reg.List() }
 
-func (r *recordingRegistry) ImportJournals() ([]registry.ImportJournal, error) {
-	return r.reg.ImportJournals()
+func (r *recordingRegistry) ImportJournalHosts() ([]string, error) {
+	return r.reg.ImportJournalHosts()
 }
 
-func (r *recordingRegistry) Upsert(rt registry.Route) error {
+func (r *recordingRegistry) MintRoute(rt registry.Route) error {
 	r.mutations = append(r.mutations, "upsert "+rt.Host)
-	return nil
-}
-
-func (r *recordingRegistry) Delete(host string) error {
-	r.mutations = append(r.mutations, "delete "+host)
 	return nil
 }
 

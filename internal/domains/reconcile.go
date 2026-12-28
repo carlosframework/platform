@@ -301,9 +301,26 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 	// its marker sits under the tenant's sqid — and the app would go on
 	// serving from its custom domain forever. Stamping a row that is about to
 	// be deleted costs one write and buys "ALL of them".
+	//
+	// A host in the import journal is an import's for now, and nothing here
+	// changes it: not its account (#2117: the import finds its record, its
+	// build and its settings by it), and no mint creates or replaces a route
+	// there. SetAccount, MintRoute and DeleteIfUnchanged refuse such a host
+	// in the write itself, so those hold for an import that starts after the
+	// reading below too. The reading also keeps an import's row from being
+	// the one a mint copies; a later import's row can still be copied from.
+	// A journal that can't be read could hide any host, so then this pass
+	// stamps and mints nothing.
+	journaled, jerr := importJournalHosts(reg)
+	if jerr != nil {
+		logf("domains: the import journal could not be read: %v (this pass changes no route's account, creates no route, and removes no route of a trashed app)", jerr)
+	}
 	for i := range routes {
 		if routes[i].App == "" {
 			continue // an app-less route (status page, bare proxy) has no account
+		}
+		if jerr != nil || journaled[routes[i].Host] {
+			continue
 		}
 		acct := resolveRouteAccount(routes[i], owners[routes[i].App], cfg.AppsDomain)
 		if acct == "" || routes[i].Account == acct {
@@ -311,6 +328,9 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 		}
 		if err := reg.SetAccount(routes[i].Host, acct); err != nil {
 			logf("domains: stamp account on %s: %v", routes[i].Host, err)
+			if errors.Is(err, registry.ErrImportUnderway) {
+				journaled[routes[i].Host] = true // it began since the reading
+			}
 			continue
 		}
 		routes[i].Account = acct
@@ -335,10 +355,6 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 	// delete is conditional on the row still being the one listed
 	// (DeleteIfUnchanged); a row that changed is left for the next pass.
 	if len(trashed) > 0 {
-		journaled, jerr := importJournalHosts(reg)
-		if jerr != nil {
-			logf("domains: the import journal could not be read: %v (no route of a trashed app is removed this pass)", jerr)
-		}
 		keptLive := routes[:0]
 		for _, rt := range routes {
 			// A forward row is retired by the hub's forward phase alone,
@@ -417,20 +433,38 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 			hasApex[appKey{release.RouteAccount(rt), rt.App}] = true
 		}
 	}
-	for _, k := range candidateApps(routes) {
-		if hasApex[k] {
-			continue
+	// An import's own row is no reason to mint and nothing to copy from: its
+	// account hasn't been checked above, and a mint made on the strength of
+	// it outlives the import. The app's other routes still count.
+	settled := routes
+	if len(journaled) > 0 {
+		settled = nil
+		for _, rt := range routes {
+			if !journaled[rt.Host] {
+				settled = append(settled, rt)
+			}
+		}
+	}
+	for _, k := range candidateApps(settled) {
+		if jerr != nil {
+			break // the journal could not be read: nothing is minted
+		}
+		if hasApex[k] || trashed[k] != nil {
+			continue // a trashed app's route can outlive its removal by a pass
 		}
 		host := fmt.Sprintf("%s.%s.%s", k.app, k.acct, cfg.AppsDomain)
 		if byHost[host] {
 			continue // already minted — idempotent
 		}
-		src := firstReadyUpstream(routes, k)
+		if journaled[host] {
+			continue // an import has this name until it finishes
+		}
+		src := firstReadyUpstream(routes, settled, k)
 		if src == nil {
 			continue // nothing serving to copy an upstream from; next pass
 		}
 		nr := mintedRoute(host, k.app, k.acct, *src)
-		if err := reg.Upsert(nr); err != nil {
+		if err := reg.MintRoute(nr); err != nil {
 			logf("domains: mint %s: %v", host, err)
 			continue
 		}
@@ -467,11 +501,11 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 				break
 			}
 		}
-		if followed {
+		if followed || jerr != nil {
 			continue
 		}
 		acct := k.acct
-		src := firstReadyUpstream(routes, k)
+		src := firstReadyUpstream(routes, settled, k)
 		if src == nil {
 			continue // app has nothing serving yet; the pointer waits
 		}
@@ -490,15 +524,29 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 			continue
 		}
 		host := fmt.Sprintf("%s.%s.%s.%s", name, app, acct, cfg.AppsDomain)
+		if journaled[host] {
+			continue // an import has this name until it finishes
+		}
+		at := slices.IndexFunc(routes, func(rt registry.Route) bool { return rt.Host == host })
+		if at >= 0 && !(routes[at].Platform && routes[at].Canary && routes[at].App == app && release.RouteAccount(routes[at]) == acct) {
+			// Somebody's route, which a mint never replaces. One of our own
+			// that no longer follows its channel (above) is rebuilt.
+			logf("domains: canary channel %s for app %s has no host: %s is another route's — skipping", channel, app, host)
+			continue
+		}
 		nr := mintedRoute(host, app, acct, *src)
 		nr.Channel = channel
 		nr.Canary = true
-		if err := reg.Upsert(nr); err != nil {
+		if err := reg.MintRoute(nr); err != nil {
 			logf("domains: mint canary %s: %v", host, err)
 			continue
 		}
 		logf("domains: minted canary domain %s (channel %s)", host, channel)
-		routes = append(routes, nr)
+		if at >= 0 {
+			routes[at] = nr // not the old row too: that one could read as retired
+		} else {
+			routes = append(routes, nr)
+		}
 		byHost[host] = true
 	}
 	// Removal: ONLY canary hosts this pass minted, whose pointer is now gone
@@ -508,13 +556,24 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 	// legitimately carries a canary channel too, since that's how it finds
 	// its tar — removing it on retirement would delete the app's platform
 	// domain and re-mint it next pass, forever), and the channel prefix.
+	//
+	// The app is found by the row's account, so a row the journal kept from
+	// being stamped above is left here too. The list is from the top of the pass,
+	// so the delete is of the row listed or nothing, as the trash's is: the
+	// hostname may be another route's by now, or an import's.
 	kept := routes[:0]
 	for _, rt := range routes {
-		if rt.Platform && rt.Canary && strings.HasPrefix(rt.Channel, "canary/") &&
+		if jerr == nil && !journaled[rt.Host] && rt.Platform && rt.Canary && strings.HasPrefix(rt.Channel, "canary/") &&
 			!canaryChannels[appKey{release.RouteAccount(rt), rt.App}][rt.Channel] {
-			if err := reg.Delete(rt.Host); err != nil {
+			deleted, err := reg.DeleteIfUnchanged(rt)
+			if err != nil {
 				logf("domains: remove retired canary route %s: %v", rt.Host, err)
 				kept = append(kept, rt) // still there; stamp it honestly below
+				continue
+			}
+			if !deleted {
+				logf("domains: not removing retired canary route %s: the row changed since this pass listed it", rt.Host)
+				kept = append(kept, rt) // judged again next pass, from a fresh list
 				continue
 			}
 			logf("domains: removed retired canary route %s (channel %s)", rt.Host, rt.Channel)
@@ -1299,8 +1358,11 @@ func candidateApps(routes []registry.Route) []appKey {
 // upstream (Socket or Addr) for instances and services, or — for static
 // routes — the release channel, since a static route's backend IS its
 // channel pointer, not a socket.
-func firstReadyUpstream(routes []registry.Route, k appKey) *registry.Route {
-	for _, rt := range routes {
+//
+// It picks from routes. An app with a demo's route anywhere in all, an
+// import's rows included, has nothing to copy.
+func firstReadyUpstream(all, routes []registry.Route, k appKey) *registry.Route {
+	for _, rt := range all {
 		if rt.IsDemo() && rt.App == k.app && release.RouteAccount(rt) == k.acct {
 			return nil
 		}
@@ -1443,15 +1505,17 @@ func certExpiry(path string) int64 {
 	return 0
 }
 
-// importJournalHosts is every host the registry's import journal holds.
+// importJournalHosts is every host the registry's import journal holds. It
+// reads the hosts alone, so a row whose original no longer parses holds its
+// own host and no other.
 func importJournalHosts(reg appRegistry) (map[string]bool, error) {
-	js, err := reg.ImportJournals()
+	listed, err := reg.ImportJournalHosts()
 	if err != nil {
 		return nil, err
 	}
-	hosts := make(map[string]bool, len(js))
-	for _, j := range js {
-		hosts[j.Host] = true
+	hosts := make(map[string]bool, len(listed))
+	for _, h := range listed {
+		hosts[h] = true
 	}
 	return hosts, nil
 }

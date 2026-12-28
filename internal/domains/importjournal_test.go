@@ -2,7 +2,6 @@ package domains_test
 
 import (
 	"context"
-	"database/sql"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -85,25 +84,6 @@ func TestReconcileTrashLeavesAJournaledImportsRow(t *testing.T) {
 	if rt, _ := reg.Get(gated.Host); rt != nil {
 		t.Fatalf("the trashed app's restored route survived: %+v", rt)
 	}
-}
-
-// A journal that cannot be read could hide any host: no route of a
-// trashed app is removed that pass.
-func TestReconcileTrashRemovesNothingWhenTheJournalCannotBeRead(t *testing.T) {
-	s, reg, path, gated := trashedImportScene(t)
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE import_journal SET original = '{' WHERE host = ?`, gated.Host); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
-		t.Fatal(err)
-	}
-	mustGet(t, reg, gated.Host)
-	mustGet(t, reg, "b.shop.example.com")
 }
 
 // hookStore runs once, on the first read of one key, a change another

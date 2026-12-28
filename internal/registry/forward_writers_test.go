@@ -363,6 +363,18 @@ func routeWriterCases() []writerCase {
 					return false, r.UpsertUnlessRootfs(rt)
 				}
 			}},
+		// The one row a mint replaces is the platform's own canary.
+		{name: "MintRoute", encloses: []string{"upsertRoute"}, refuses: true,
+			setup: func(t *testing.T, r *Registry) (string, writerCall) {
+				own := func(rt *Route) { rt.Platform, rt.Canary = true, true }
+				host := plainRow(t, r, own)
+				return host, func(bool) (bool, error) {
+					rt := fwRow()
+					own(&rt)
+					rt.Channel = "beta"
+					return false, r.MintRoute(rt)
+				}
+			}},
 		// Upsert moves the source's socket and carries the tenant's alias
 		// (carryAliasesTx, registry.go's upsert). The forward row is the alias.
 		{name: "Upsert carrying an alias", encloses: []string{"carryAliasesTx"}, moves: fwHost, check: aliasMoved,

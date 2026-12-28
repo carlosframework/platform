@@ -309,7 +309,7 @@ func groupNameProducers(t *testing.T, body []byte) map[string]string {
 			case *ast.CallExpr:
 				if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
 					switch sel.Sel.Name {
-					case "Upsert", "InsertRoute", "mintRoute", "UpsertAlias", "UpsertPath", "UpsertWildcardDomain", "UpsertRegionalDomain":
+					case "Upsert", "MintRoute", "InsertRoute", "mintRoute", "UpsertAlias", "UpsertPath", "UpsertWildcardDomain", "UpsertRegionalDomain":
 						produces = true
 					}
 				}
@@ -571,7 +571,10 @@ var groupNameProducerInventory = map[string]string{
 	// so the producer is reconcileApps and Reconcile no longer mints. Same
 	// names from the same values; planApps runs the same code over a
 	// recording registry that mints nothing. No new name class.
-	"../domains/reconcile.go:reconcileApps":   "0daa204fd14a84903c476ec077d19615f5a90fc6969d695ff9f08157fbab81c9",
+	// #2117: a hostname the import journal holds is minted and stamped by no
+	// pass until the import is over, and a mint only ever creates a route. It
+	// mints no name it did not mint before.
+	"../domains/reconcile.go:reconcileApps":   "7826f16e3cc8f8ab03e1585e81ea569abfde971d1d83411bd29b7fd84e29ccf2",
 	"../domains/reconcile.go:mintedRoute":     "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
 	"../edge/assetcatch.go:*Edge.AssetOwners": "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	// Name resolution and owner binding unchanged in class; farForward now resolves owner and destination from one snapshot via backhaul; no new name class produced.

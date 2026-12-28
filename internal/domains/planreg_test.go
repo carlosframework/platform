@@ -240,14 +240,13 @@ func TestPlanAppsMakesNoWrites(t *testing.T) {
 
 	got := sc.plan(t)
 	want := []string{
-		"set-account blog.example.com " + sq,        // 1b: an unstamped route
-		"delete-if-unchanged gone.example.com",      // 1c: a trashed app's route
-		"delete-if-unchanged b.shop.example.com",    // 1c: unjournaled; a.shop is journaled, kept
-		"purge " + sq + "/derp",                     // 1d: past the cooloff
-		"upsert blog." + sq + ".oncarlos.test",      // 2: a static app's platform domain
-		"upsert shop." + sq + ".oncarlos.test",      // 2: the kept journaled row still mints (today's pass)
-		"upsert beta.blog." + sq + ".oncarlos.test", // 3: a canary pointer's host
-		"delete old.blog." + sq + ".oncarlos.test",  // 3: a retired canary host
+		"set-account blog.example.com " + sq,                    // 1b: an unstamped route
+		"delete-if-unchanged gone.example.com",                  // 1c: a trashed app's route
+		"delete-if-unchanged b.shop.example.com",                // 1c: unjournaled; a.shop is journaled, kept
+		"purge " + sq + "/derp",                                 // 1d: past the cooloff
+		"upsert blog." + sq + ".oncarlos.test",                  // 2: a static app's platform domain
+		"upsert beta.blog." + sq + ".oncarlos.test",             // 3: a canary pointer's host
+		"delete-if-unchanged old.blog." + sq + ".oncarlos.test", // 3: a retired canary host
 	}
 	if !reflect.DeepEqual(sortedCopy(got), sortedCopy(want)) {
 		t.Fatalf("plan mutations:\n got %q\nwant %q", sortedCopy(got), sortedCopy(want))

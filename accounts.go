@@ -385,13 +385,8 @@ func runAccountsMigrate(args []string) {
 		log.Fatal(err)
 	}
 	defer r.Close()
-	// The destination must be MATERIALIZED first: moving an app into an
-	// account the bucket has never described would put it at a prefix nothing
-	// can resolve an identity for.
-	if id, _, err := r.AccountBySqid(*to); err != nil {
-		log.Fatal(err)
-	} else if id == 0 {
-		log.Fatalf("accounts migrate: no account %s is materialized here — run `carlos accounts create` (or reconcile) first", *to)
+	if err := refuseMigrationTo(r, *app, *to); err != nil {
+		log.Fatalf("accounts migrate: %v", err)
 	}
 
 	dst := release.AppPrefix(*to, *app)
@@ -458,18 +453,16 @@ func runAccountsMigrate(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, rt := range routes {
-		if rt.App != *app || rt.Account == *to {
-			continue
+	if *dryRun {
+		for _, rt := range routes {
+			if migrationRelabels(rt, *app, *to) {
+				warnf(os.Stdout, "would stamp account %s on route %s (was %q)\n", *to, rt.Host, rt.Account)
+			}
 		}
-		if *dryRun {
-			warnf(os.Stdout, "would stamp account %s on route %s (was %q)\n", *to, rt.Host, rt.Account)
-			continue
-		}
-		if err := r.SetAccount(rt.Host, *to); err != nil {
-			log.Fatalf("accounts migrate: stamp %s: %v", rt.Host, err)
-		}
-		fmt.Printf("%s account %s on route %s\n", colorFor(os.Stdout).ok("stamped"), *to, rt.Host)
+	} else if err := relabelRoutes(r, routes, *app, *to, func(host string) {
+		fmt.Printf("%s account %s on route %s\n", colorFor(os.Stdout).ok("stamped"), *to, host)
+	}); err != nil {
+		log.Fatalf("accounts migrate: %v", err)
 	}
 
 	// The console keeps its OWN app→account row, and this binary deliberately
@@ -487,6 +480,93 @@ func runAccountsMigrate(args []string) {
 	fmt.Println("verify first (every channel pointer resolves qualified, one adopt pass is a")
 	fmt.Println("no-op), and only then delete the old objects by hand.")
 	fmt.Printf("\nThe console keeps its own app→account row: run this on the console's box to\ncomplete the move:\n\n    %s\n", followUp)
+}
+
+// copy: NEW, both.
+const (
+	// msgMigrateImport takes the hostnames, joined.
+	msgMigrateImport = "an import is under way at %s, so nothing was copied. Run this again when the import has finished or been undone."
+	// msgMigrateImportStarted takes the hostnames, joined.
+	msgMigrateImportStarted = "an import started while the app was being copied, so these routes still have their old account: %s. Run this again when the import has finished or been undone."
+)
+
+// migrationRelabels reports whether the migration of app to the account to
+// gives rt a new account.
+func migrationRelabels(rt registry.Route, app, to string) bool {
+	return rt.App == app && rt.Account != to
+}
+
+// refuseMigrationTo is what the registry says against moving app to the
+// account to, asked before anything is copied.
+func refuseMigrationTo(r *registry.Registry, app, to string) error {
+	// The destination must be MATERIALIZED first: moving an app into an
+	// account the bucket has never described would put it at a prefix nothing
+	// can resolve an identity for.
+	id, _, err := r.AccountBySqid(to)
+	if err != nil {
+		return err
+	}
+	if id == 0 {
+		return fmt.Errorf("no account %s is materialized here — run `carlos accounts create` (or reconcile) first", to)
+	}
+	// SetAccount leaves a route an import holds in its account, so the move
+	// could not be finished.
+	return refuseImportsUnderway(r, app, to)
+}
+
+// refuseImportsUnderway refuses a migration that would relabel a route an
+// import holds on this box, whichever account the route is in now. An import
+// that starts later is met by SetAccount, which leaves its route alone.
+func refuseImportsUnderway(r *registry.Registry, app, to string) error {
+	importing, err := r.ImportJournalHosts()
+	if err != nil {
+		return err
+	}
+	routes, err := r.List()
+	if err != nil {
+		return err
+	}
+	var held []string
+	for _, rt := range routes {
+		if migrationRelabels(rt, app, to) && slices.Contains(importing, rt.Host) {
+			held = append(held, rt.Host)
+		}
+	}
+	if len(held) > 0 {
+		return fmt.Errorf(msgMigrateImport, strings.Join(held, ", "))
+	}
+	return nil
+}
+
+// relabelRoutes gives app's routes their new account, and calls stamped for
+// each one it changed. An import that started since refuseImportsUnderway
+// looked keeps its route's account; the other routes are still changed, and
+// the error names every one that wasn't.
+func relabelRoutes(r *registry.Registry, routes []registry.Route, app, to string, stamped func(host string)) error {
+	var held []string
+	for _, rt := range routes {
+		if !migrationRelabels(rt, app, to) {
+			continue
+		}
+		err := r.SetAccount(rt.Host, to)
+		if errors.Is(err, registry.ErrImportUnderway) {
+			held = append(held, rt.Host)
+			continue
+		}
+		if err != nil {
+			return errors.Join(heldBack(held), fmt.Errorf("stamp %s: %w", rt.Host, err))
+		}
+		stamped(rt.Host)
+	}
+	return heldBack(held)
+}
+
+// heldBack is the refusal that names the routes imports kept, nil for none.
+func heldBack(held []string) error {
+	if len(held) == 0 {
+		return nil
+	}
+	return fmt.Errorf(msgMigrateImportStarted, strings.Join(held, ", "))
 }
 
 // copyOp is one object the migration moves. pointer marks a channel pointer —

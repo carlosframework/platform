@@ -1635,6 +1635,38 @@ func (r *Registry) UpsertUnlessRootfs(t Route) error {
 	return err
 }
 
+// MintRoute writes t, a platform route a domains pass derived. It creates
+// the row, or rebuilds a canary's that is the platform's own already, for the
+// same app and account; it replaces no other route. It writes nothing and
+// answers ErrImportUnderway while the import journal holds t's host, which is
+// the import's until it lets go, ErrForwardRow over a forward row, and
+// ErrMintTaken over any other route. The check and the write are one
+// transaction that takes the write lock first, so an import that started
+// after the caller looked is seen here.
+func (r *Registry) MintRoute(t Route) error {
+	if t.IsForward() {
+		return ErrForwardRow
+	}
+	if r.remote != nil {
+		return errRemoteMethod
+	}
+	return r.inImmediateTx(func(tx txer) error {
+		// The transaction runs on no caller's context (inImmediateTx).
+		if err := noImportAt(context.Background(), tx, t.Host); err != nil {
+			return err
+		}
+		err := upsertRoute(tx, t, ` AND routes.platform = 1 AND routes.canary = 1 AND excluded.platform = 1 AND excluded.canary = 1
+AND routes.app = excluded.app AND routes.account = excluded.account`)
+		if errors.Is(err, ErrClaimOwnership) {
+			return ErrMintTaken
+		}
+		return err
+	})
+}
+
+// ErrMintTaken is MintRoute's answer for a host that has another route.
+var ErrMintTaken = errors.New("registry: this host already has a route")
+
 // upsert is Upsert's statement. guard, when not "", is ANDed onto the
 // conflict arm's WHERE; a conflict it refuses writes nothing and reads as
 // ErrClaimOwnership here. A stored row with a runtime keeps its hibernation
@@ -2200,14 +2232,28 @@ func (r *Registry) WithHoldsFrozen(fn func(held []Route) error) error {
 // reconcile pass re-stamps this every tick from the bucket manifests, and a
 // read-modify-write Upsert racing a deploy's SetVersions (or the activator's
 // SetNextDue) would clobber those columns.
+//
+// It leaves the account of a host in the import journal alone: the import
+// finds its record, its build and its settings by it (#2117), and a rollback
+// puts the original row back whole. The UPDATE itself passes such a host over, and
+// the answer is ErrImportUnderway. One transaction holds the UPDATE and the
+// reading that explains it, so the answer is about the same moment. A host
+// with no row is no error, as before.
 func (r *Registry) SetAccount(host, account string) error {
 	if r.remote != nil {
 		_, err := r.remote.call(context.Background(), remoteRequest{Method: "SetAccount", Host: host, Account: account}, nil)
 		return err
 	}
 
-	_, err := r.sql.Exec(`UPDATE routes SET account = ? WHERE host = ? AND kind <> 'forward'`, account, host)
-	return err
+	return r.inImmediateTx(func(tx txer) error {
+		// The transaction runs on no caller's context (inImmediateTx).
+		ctx := context.Background()
+		if _, err := tx.ExecContext(ctx, `UPDATE routes SET account = ? WHERE host = ? AND kind <> 'forward'
+AND NOT EXISTS (SELECT 1 FROM import_journal WHERE import_journal.host = routes.host)`, account, host); err != nil {
+			return err
+		}
+		return noImportAt(ctx, tx, host)
+	})
 }
 
 // SetChannel repoints a route's release-channel subscription as a narrow
