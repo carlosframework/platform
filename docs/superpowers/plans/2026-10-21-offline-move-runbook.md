@@ -380,7 +380,7 @@ What `move.sh` does, in order (Appendix A has the script):
    - `seal` copies whatever is newer than the last stage and checks the copy;
    - the source slice's process count (it should be 0);
    - `flip` stops the instance in the source region for good and lands it on the target;
-   - **the gate**: `facts` on the target must show the row `landing` in `uk` at `/data/<host>.db` (flat), and the same env file sha and instance key digest, the same `config.env` sha, the same files count and digest and the same timer names as the baseline;
+   - **the gate**: `facts` on the target must show the row `landing` in `uk` at `/data/<host>.db` (flat), and the same env file sha and instance key digest, the same `config.env` sha, the same files count and digest, in a directory that is there, and the same timer names as the baseline;
    - `open` serves it from the target.
 4. **The probe**: requests `$PROBE_PATH` through the target every 2 seconds until the first 2xx, prints the offline seconds since T0, then checks the host through the source box and through DNS, and prints `status`.
 
@@ -480,7 +480,7 @@ else echo "STOP: no request was sent. Go to 15.7"; fi
 | The row on the target | `ready`, region `uk`, layout `flat` with `/data/<host>.db`. It is `nested`, with the path in the instance's own directory, after the nesting stop (section 9), or if the box made the row again after `open` and nests its instances (15.2). No `db NOT IN THE ROW` line in either case |
 | Env file and instance key | the same sha and key digest as the baseline |
 | `config.env` | the same sha and names; it was written at landing, before the first request (the journal's "config updated" comes before "opened") |
-| Files | the same file count and digest |
+| Files | the same file count and digest, and the target's line names a directory, never `none`. For an instance with no files, the source may show `none` or an empty directory |
 | Rows | the per-table digests up to the recorded rowids are identical to the source's just before `start`. Table count, total rows and the counts digest also match if the app has written nothing since it woke; if it has, they grow, and only the digests have to match |
 | Database | `quick_check ok`, for the path in the row |
 | Timers | the same timer names on the target as in the baseline. Compare them before `finish` even if `status` says `timers` is OK: a target box whose registry went back to before the landing opens the instance without its timers, and still reports every item OK. `run` without `--no-finish` finishes without this comparison, and relies on the rule in section 0. If names are missing, don't run `finish`: go to 15.7. (A box that lost its disk and its registry loses them too. For that, see the end of 15.2.) Also a schedule tick in its journal or the app's own tick rows after `open`; `carlos schedule ls` shows the instance on the target box. Ticks due while the instance was offline were refused ("maintenance fence active") and do not run later; a once-timer that came due during the move fires once at the first wake |
@@ -1163,7 +1163,7 @@ for d in $DIRS; do f=$d/$H.config.env; [ -f $f ] && echo "  config.env $f ($(sta
 FD=""; for d in $DIRS; do [ -d $d/$H ] && { FD=$d/$H; break; }; done
 if [ -n "$FD" ]; then
   echo "  files: $FD $(cd $FD && find . -type f | wc -l) files, digest $(cd $FD && find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-16)"
-else echo "  files: none 0 files, digest none"; fi
+else echo "  files: none 0 files, digest $(printf "" | sha256sum | cut -c1-16)"; fi  # as for an empty directory, which the target always makes
 if [ -f "$DB" ]; then echo "  db: $DB $(stat -c %s "$DB") bytes"; else echo "  db: ${DB:-none} (no file)"; fi
 echo "  $DBS"
 ls $NEST 2>/dev/null | tr '\n' ' ' | sed 's/^/  instance dir: /'; echo
@@ -1415,6 +1415,7 @@ echo "$B" | grep -q -F "row: [('landing', '', '$TO', '/data/$H.db'" || fail="$fa
 echo "$B" | grep -q -E "^  env file: /data/$H.env $ENVSHA key-sha $KEYSHA " || fail="$fail env/key"
 [ "$(echo "$B" | sed -n -E 's/^  config.env .* sha ([0-9a-f]{16}): .*/\1/p')" = "$CFGSHA" ] || fail="$fail config"
 [ "$(echo "$B" | sed -n -E 's/^  files: \S+ (.*)$/\1/p')" = "$FILES" ] || fail="$fail files"
+echo "$B" | grep -q -F "  files: /data/$H " || fail="$fail files-directory"  # the landing always makes one, for no files too
 [ "$(echo "$B" | sed -n -E 's/^  timer names: (.*)$/\1/p')" = "$TIMERS" ] || fail="$fail timers"
 [ -z "$fail" ] || back_out "gate failed:$fail"
 echo "gate before open: ok $(now)"
