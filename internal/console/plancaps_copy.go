@@ -110,6 +110,17 @@ var planNoticeCopy = map[string]string{
 	"cli.lapse_off":        "turned off because this account's plan no longer covers them: %s. settings and data are kept. covered things come back within a few minutes. only owners can choose what stays",
 	"email.lapse_off":      "- Turned off: %s. Settings and data are kept. Covered things come back within a few minutes.",
 	"email.lapse_off_list": "Turned off: %s.\n\nChoose what stays for apps, instances and workers:\n%s",
+	// Boxes nobody pays for (managed box billing, slice 3). The email is its
+	// own message: account, box names, date, Billing page.
+	"usage.unpaid_boxes":  "%d unpaid boxes",
+	"banner.boxes_grace":  "This account no longer pays for its boxes. They keep running until %s. After that we can stop them at any time. Pay for them again on the Billing page, or move your apps before then.",
+	"cli.boxes_grace":     "this account no longer pays for its boxes. they keep running until %s. after that we can stop them at any time. an owner can pay for them again on the billing page, or move your apps before then",
+	"banner.boxes_due":    "This account no longer pays for its boxes and its 7 days are over, so we can stop them at any time. To keep them, pay for them again on the Billing page.",
+	"cli.boxes_due":       "this account no longer pays for its boxes and its 7 days are over, so we can stop them at any time. to keep them, an owner can pay for them again on the billing page",
+	"email.boxes.subject": "[carlos] Account %s: your boxes aren't paid for",
+	"email.boxes_grace":   "Account %s no longer pays for its boxes: %s.\n\nThey keep running until %s. After that we can stop them at any time. If we do, what's saved to your fleet's storage is kept, and everything else on them is lost.\n\nTo keep them, pay for them again before then. If your plan has ended too, buy one that includes fleets first:\n%s\n\nIf you don't need them, move your apps off them and remove them with carlos fleets boxes remove.",
+	"email.boxes_due":     "Account %s no longer pays for its boxes: %s.\n\nThe 7 days ended on %s, so we can stop them at any time. If we do, what's saved to your fleet's storage is kept, and everything else on them is lost.\n\nTo keep them, pay for them again now. If your plan has ended too, buy one that includes fleets first:\n%s\n\nIf you don't need them, move your apps off them and remove them with carlos fleets boxes remove.",
+	"email.boxes_stay":    "Your boxes are paid for separately. They keep running and renew every month until you stop them on the Billing page.",
 	// Platform accounts slice 1 (plan "Copy table"; approved, Luna pass +
 	// Paul 2026-11-19): a customer account's notices go to its platform's
 	// owners, who manage it with carlos platform, not in the customer's

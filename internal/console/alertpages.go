@@ -116,6 +116,9 @@ var alertPageCopy = map[string]string{
 	"rules.when.console_backup":        "The console's own database hasn't been copied to the bucket for 20 minutes, or its copy belongs to another console.",
 	"rules.when.mailer_unarmed":        "A server hosts an app switched to mail submission and its mailer isn't working.",
 	"rules.when.demo_sandbox":          "A demo box runs a sandbox other than the intended one, or can't confirm which it runs.",
+	"rules.when.managed_boxes_unpaid":  "An account stopped paying for its managed boxes 7 days ago and they are still running.",
+	"rules.when.managed_boxes_over":    "An account has more managed boxes than it pays for.",
+	"rules.th.managed_boxes_unpaid":    "Fixed at 7 days. Not configurable.",
 	"rules.th.disk":                    "Default: 90 percent. Each box can set CARLOS_ALERT_DISK_PCT in its host.env.",
 	"rules.th.mem":                     "Default: 90 percent. Each box can set CARLOS_ALERT_MEM_PCT in its host.env.",
 	"rules.th.cpu":                     "Default: 95 percent. Each box can set CARLOS_ALERT_CPU_PCT in its host.env.",
@@ -259,7 +262,7 @@ const (
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
 	"verify_failed", "verify_unverified", "verify_coverage", "backhaul_shed",
 	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "mailer_unarmed", "demo_sandbox", copyUnhealthyKind,
-	"seal_key", consoleBackupRule}
+	"seal_key", consoleBackupRule, unpaidBoxesRule, overPlacesRule}
 
 // alertThresholdBounds are the editable thresholds' whole-number bounds, by
 // kind: box_silent in minutes, cert_expiring in days (ruling R-29),

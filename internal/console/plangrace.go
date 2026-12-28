@@ -20,16 +20,19 @@ const (
 	capAwakeHours    capID = "awake_hours"    // hours, per UTC month
 	capSidecars      capID = "sidecars"       // workers beyond the per-app cap, summed; lapse only
 	capCustomDomains capID = "custom_domains" // custom domains on a plan without them; lapse only
+	capUnpaidBoxes   capID = "unpaid_boxes"   // managed boxes nobody pays for any more (boxlapse.go)
 )
 
 // capOrder is the order caps are listed in, everywhere.
-var capOrder = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF, capMedia, capAwakeHours, capSidecars, capCustomDomains}
+var capOrder = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF, capMedia, capAwakeHours, capSidecars, capCustomDomains, capUnpaidBoxes}
 
 // leftoverCap names the caps only a lapse measures (plans 4d): what an
-// account kept from a plan it no longer has. Their level is ok (nothing
+// account kept from a plan, or from a box subscription, it no longer has. Their level is ok (nothing
 // left over) or over (anything left over), never warn or ceiling; grace is
 // 7 days and they have no period.
-func leftoverCap(c capID) bool { return c == capSidecars || c == capCustomDomains }
+func leftoverCap(c capID) bool {
+	return c == capSidecars || c == capCustomDomains || c == capUnpaidBoxes
+}
 
 // capLevel is how close to its limit an account is on one cap.
 type capLevel string

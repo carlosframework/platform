@@ -123,12 +123,17 @@ type managedQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
+// managedPlacedBoxes is every box of the account that takes a place: neither
+// terminated nor confirmed lost, the ones the limits count too.
+func managedPlacedBoxes(ctx context.Context, q managedQuerier, account string) ([]managedBox, error) {
+	return managedLoadBoxes(ctx, q, `WHERE account=? AND state!='terminated' AND json_extract(launch,'$.lost.confirmed_at') IS NULL`, account)
+}
+
 // managedPlacesUsed is how many places the account's boxes take, by size:
-// every box that is neither terminated nor confirmed lost, the ones the
-// limits count too, and every box an open operation asked for and hasn't
+// managedPlacedBoxes, and every box an open operation asked for and hasn't
 // made yet.
 func managedPlacesUsed(ctx context.Context, q managedQuerier, account string) (map[string]int, error) {
-	boxes, err := managedLoadBoxes(ctx, q, `WHERE account=? AND state!='terminated' AND json_extract(launch,'$.lost.confirmed_at') IS NULL`, account)
+	boxes, err := managedPlacedBoxes(ctx, q, account)
 	if err != nil {
 		return nil, err
 	}

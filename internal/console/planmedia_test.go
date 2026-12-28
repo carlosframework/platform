@@ -296,7 +296,7 @@ func TestMediaCapEmails(t *testing.T) {
 		t.Run(fmt.Sprint(tc.used), func(t *testing.T) {
 			st := evaluateCap(nil, capMedia, tc.used, 600, now)
 			st.AccountID = acct.ID
-			_, body := fx.srv.planNoticeEmail(acct, []capState{st}, fx.srv.planStage(context.Background(), acct, now))
+			_, body := fx.srv.planNoticeEmail(context.Background(), acct, []capState{st}, fx.srv.planStage(context.Background(), acct, now))
 			lines := strings.Split(body, "\n")
 			if len(lines) < 3 || lines[2] != tc.line {
 				t.Fatalf("email body:\n%s\nwant line 3 %q", body, tc.line)

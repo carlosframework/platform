@@ -79,6 +79,39 @@ a box and then find they can't create it. If that happens, raise `ceiling`.
 4. In Stripe, lower the quantity on its box subscription and turn off prorating, so nothing is refunded.
 5. Put `allow_accounts` back as it was. The Billing page shows the new number within an hour.
 
+### When nobody pays for an account's boxes
+
+When an account's box subscription ends, or Stripe gives up on a payment, the console emails its owners at once and
+then every day for 7 days. After that it raises the alert "Unpaid boxes still running", with the account and its boxes,
+and emails the owners once a week. It never stops a box, and there is no safe way yet for you to stop one for the
+owner. Don't terminate the machines in the cloud account: a database with no saved copy would be lost.
+
+1. In Stripe, open the customer's box subscriptions (metadata `role` is `boxes`). If one is active, or a payment is on
+   its way, there is nothing to do. The alert closes within the hour once the console has read it.
+2. On the console's machine, check when the owners were told:
+
+   ```sh
+   sqlite3 -readonly /data/console/console.db "SELECT datetime(c.first_over, 'unixepoch'), datetime(c.notice_at, 'unixepoch') FROM plan_cap_state c JOIN accounts a ON a.id = c.account_id WHERE a.sqid = '<account>' AND c.cap = 'unpaid_boxes'"
+   ```
+
+   The first time is when the 7 days began. The second is when a notice first reached an owner. If it says 1970, none
+   has.
+3. Write to the owner yourself. They can pay again on the Billing page. If their plan has ended, they need one that
+   includes fleets first, and boxes must be on sale. Or they can move their apps and remove the boxes with
+   `carlos fleets boxes remove`, which refuses while an app has no saved copy of its database or nowhere to go. The
+   alert closes when they have done either.
+4. If they don't answer, leave the boxes running and take it to whoever runs the platform. We pay for the boxes until
+   it's settled.
+
+### An account has more boxes than it pays for
+
+The alert "More boxes than paid for" names the boxes. The console stops nothing, and it refuses new boxes of that size
+until enough are paid for. It has one of three causes:
+
+- Someone lowered the quantity in Stripe before the boxes were removed. Put it back, or ask an owner to remove boxes.
+- The account had boxes before you set box prices. Ask an owner to buy places for them.
+- The console can't recognise the subscription. `carlos billing problems` says so. Settle that first.
+
 ### Don't roll back past paid boxes
 
 Once an account has paid for a box, don't roll the console back to a release from before paid boxes. An older

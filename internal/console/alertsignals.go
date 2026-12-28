@@ -344,6 +344,9 @@ func (g *alertSignals) withGone(open []alertIncident, now time.Time) []alertSign
 			continue
 		}
 		unknown, read := g.covered[in.Rule]
+		if !read { // a source with one incident per subject covers its kind
+			unknown, read = g.covered[alertRuleKind(in.Rule)]
+		}
 		if !alertConsoleRules[alertRuleKind(in.Rule)] {
 			unknown, read = g.boxUnknown, g.boxRules
 		}
@@ -875,6 +878,8 @@ var alertRuleLevels = map[string]string{
 	consoleBackupRule:       alerting.LevelIncident,
 	"mailer_unarmed":        alerting.LevelWarning,
 	demoSandboxRule:         demoSandboxLevel,
+	unpaidBoxesRule:         alerting.LevelWarning,
+	overPlacesRule:          alerting.LevelWarning,
 	copyUnhealthyKind:       alerting.LevelWarning,
 }
 
@@ -894,6 +899,7 @@ func alertRuleKind(rule string) string {
 var alertConsoleRules = map[string]bool{
 	"box_silent": true, "service_down": true, "cert_expiring": true, "alert_delivery_broken": true, "seal_key": true,
 	consoleBackupRule: true, "mailer_unarmed": true, demoSandboxRule: true, copyUnhealthyKind: true,
+	unpaidBoxesRule: true, overPlacesRule: true,
 }
 
 // alertBoxRule is whether rule is a box rule, one a box's alert object may

@@ -864,7 +864,9 @@ type fleetMeterBox struct {
 }
 
 // fleetMeterBoxes is every box registered to every fleet, ALL statuses (see
-// fleetMeters), in fleet then label order.
+// fleetMeters), in fleet then label order. The boxes we run for a member
+// are left out, the ones since terminated too: they are paid for by the
+// month (managed box billing, rule 15), so their hours would charge twice.
 func (s *Server) fleetMeterBoxes() ([]fleetMeterBox, error) {
 	reg, err := s.openPassRegistry()
 	if err != nil {
@@ -875,6 +877,11 @@ func (s *Server) fleetMeterBoxes() ([]fleetMeterBox, error) {
 		return nil, fmt.Errorf("console: fleet meters: %w", err)
 	}
 
+	managed, err := s.store.managedBoxKeys()
+	if err != nil {
+		return nil, fmt.Errorf("console: fleet meters: managed boxes: %w", err)
+	}
+
 	type boxKey struct{ fleet, label string }
 	byKey := map[boxKey]fleetMeterBox{}
 	for _, f := range fleets {
@@ -883,6 +890,9 @@ func (s *Server) fleetMeterBoxes() ([]fleetMeterBox, error) {
 			return nil, fmt.Errorf("console: fleet meters: list boxes %s: %w", f.Name, err)
 		}
 		for _, b := range fboxes {
+			if managed[f.Name+"/"+b.Label] {
+				continue
+			}
 			byKey[boxKey{fleet: f.Name, label: b.Label}] = fleetMeterBox{fleet: f.Name, label: b.Label, acct: f.Account, device: hasDeviceTag(b.Tags)}
 		}
 	}

@@ -103,15 +103,14 @@ request. Self-service for those comes when customers ask for it.
     be created. When the subscription ends, by failure or by choice, the
     owners get 7 days and the notices a plan lapse sends.
 12. **After those 7 days** the console raises an incident naming the account
-    and its boxes. An operator reads the subscription in Stripe again, and
-    checks for databases with no saved copy, as `boxes remove` does. If there
-    are any, they settle that with the owner first. Then they terminate each
-    machine by its exact ID in the cloud account. The console already handles
-    that: it marks the box lost, and apps with nowhere to go wait. Everything
-    already saved to the fleet's bucket is kept, and nothing else is. If the
-    owner pays again and creates a box, the apps the platform can move start
-    there. A box confirmed lost no longer uses a place. The runbook says all
-    of this step by step, and which kinds of app can't be moved.
+    and its boxes, and nothing stops them. An operator reads the subscription
+    in Stripe again and writes to the owner, who pays or removes the boxes
+    with `boxes remove`, which already checks for databases with no saved
+    copy. We pay for the boxes meanwhile. Notices say we can stop the boxes
+    after that date, not that we will. If the owner pays again, every notice
+    and the incident stop at once, whatever the hourly pass last wrote.
+    Before managed fleets open to everyone, operators get a command that
+    stops an account's unpaid boxes with the same checks.
 13. **A plan that ends** while boxes are still paid: the boxes run, and renew,
     until an owner stops them. The plan's lapse notice says so. New boxes and
     more places are refused, because fleets need a plan.
@@ -155,7 +154,7 @@ open checkouts and unsettled purchases before turning either on again.
    exclusion.
 4. **Proof on dev, in Stripe test mode.** Buy, more, a declined card, stop, a
    failed renewal and an ended subscription, using Stripe's test clocks, with
-   one real small box. Then the operator's removal, and paying again.
+   one real small box. Then the owner's removal, and paying again.
 5. **Reporting,** later: box revenue in MRR and ARR, and in each account's
    margin.
 
@@ -184,6 +183,9 @@ removal of unpaid boxes; and private connections to a member's own databases.
 ## Decided by Paul, 2026-12-27
 
 1. Pay first, as above, instead of hold, charge, hand over.
-2. After an unpaid end, an operator removes the boxes instead of the console.
+2. After an unpaid end, an operator settles it instead of the console. On
+   2026-12-28: for now that means writing to the owner. Nobody terminates
+   machines by hand, and the operator command comes before opening to
+   everyone.
 3. Three sizes, each with a monthly price in dollars, euros and pounds. The
    prices live in the console's settings, not in this repository.

@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -130,7 +131,14 @@ func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now 
 		m, measured := measures[c]
 		switch {
 		case measured:
-			st := evaluateCap(byCap[c], c, m.Used, m.Limit, now)
+			before := byCap[c]
+			if before != nil && before.FirstOver.Before(m.Since) {
+				before = nil
+			}
+			if m.Since.After(now) {
+				now = m.Since // read while this pass ran
+			}
+			st := evaluateCap(before, c, m.Used, m.Limit, now)
 			st.AccountID = acct.ID
 			if err := s.store.PutCapState(st); err != nil {
 				return err
@@ -204,6 +212,9 @@ func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now 
 // is weekly instead, and goes at once when something more is turned off
 // (lastOff, the newest turned off of the cap's kind).
 func noticeDue(st capState, now time.Time, stage string, lastOff time.Time) bool {
+	if st.Cap == capUnpaidBoxes {
+		return boxNoticeDue(st, now)
+	}
 	if stage == "lapse_off" && st.Level.over() {
 		return st.RemindedAt.IsZero() || st.RemindedAt.Before(lastOff) || !now.Before(st.RemindedAt.Add(7*24*time.Hour))
 	}
@@ -217,36 +228,58 @@ func noticeDue(st capState, now time.Time, stage string, lastOff time.Time) bool
 }
 
 // notifyPlanOwners sends one email per owner listing every cap that is
-// due. Marks are set, and notice recorded, only when at least one owner's
-// delivery was accepted; otherwise the next pass tries again. A linked
-// account's owners are its platform's (planNoticeRecipients), so their
-// notice counts for afterGraceDue as an owner's does.
+// due, and one of its own about boxes nobody pays for, whose way out is
+// another. Marks are set, and notice recorded, only when at least one
+// owner's delivery was accepted; otherwise the next pass tries again. A
+// linked account's owners are its platform's (planNoticeRecipients), so
+// their notice counts for afterGraceDue as an owner's does.
 func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []capState, now time.Time) error {
 	stage := s.planStage(ctx, acct, now)
 	lastOff := s.lapseLastOff(acct)
-	var due []capState
-	for _, st := range states {
+	var due, unpaid []capState
+	for _, st := range s.withoutPaidBoxes(ctx, acct.ID, states) {
 		stg := ""
 		if stage != nil {
 			stg = stage(st)
 		}
-		if noticeDue(st, now, stg, lastOff[st.Cap]) {
+		switch {
+		case !noticeDue(st, now, stg, lastOff[st.Cap]):
+		case st.Cap == capUnpaidBoxes:
+			unpaid = append(unpaid, st)
+		default:
 			due = append(due, st)
 		}
 	}
-	if len(due) == 0 || (s.consoleMail == nil && s.sendFederated == nil) {
+	if len(due)+len(unpaid) == 0 || (s.consoleMail == nil && s.sendFederated == nil) {
 		return nil
 	}
 	owners, platform, err := s.planNoticeRecipients(ctx, acct)
 	if err != nil || len(owners) == 0 {
 		return err
 	}
+	var boxErr error
+	if len(unpaid) > 0 {
+		subject, body, err := s.unpaidBoxesEmail(ctx, acct, unpaid[0], now)
+		if err == nil {
+			err = s.sendPlanNotice(ctx, acct, owners, subject, body, unpaid, now)
+		}
+		boxErr = err
+	}
+	if len(due) == 0 {
+		return boxErr
+	}
 	var subject, body string
 	if platform != nil {
 		subject, body = s.platformPlanNoticeEmail(acct, platform, due, stage)
 	} else {
-		subject, body = s.planNoticeEmail(acct, due, stage)
+		subject, body = s.planNoticeEmail(ctx, acct, due, stage)
 	}
+	return errors.Join(boxErr, s.sendPlanNotice(ctx, acct, owners, subject, body, due, now))
+}
+
+// sendPlanNotice sends one notice to every owner and, once one delivery is
+// accepted, marks the caps it was about.
+func (s *Server) sendPlanNotice(ctx context.Context, acct *Account, owners []string, subject, body string, due []capState, now time.Time) error {
 	delivered := false
 	for _, to := range owners {
 		dctx, cancel := context.WithTimeout(ctx, planNoticeDeliveryTimeout)
@@ -276,7 +309,7 @@ func (s *Server) notifyPlanOwners(ctx context.Context, acct *Account, states []c
 	return s.store.RecordCapNotice(ctx, acct.ID, due, now)
 }
 
-func (s *Server) planNoticeEmail(acct *Account, due []capState, stage func(capState) string) (string, string) {
+func (s *Server) planNoticeEmail(ctx context.Context, acct *Account, due []capState, stage func(capState) string) (string, string) {
 	lines := []string{fmt.Sprintf(planNoticeCopy["email.intro"], acct.Sqid), ""}
 	lapsed := false
 	for _, n := range planNoticesOf(due, time.Now(), stage) {
@@ -286,6 +319,9 @@ func (s *Server) planNoticeEmail(acct *Account, due []capState, stage func(capSt
 	if names := s.lapseOffNames(acct); lapsed && len(names) > 0 {
 		keep := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/plan/keep"
 		lines = append(lines, "", fmt.Sprintf(planNoticeCopy["email.lapse_off_list"], strings.Join(names, ", "), keep))
+	}
+	if s.paidBoxesOutliveThePlan(ctx, acct) {
+		lines = append(lines, "", planNoticeCopy["email.boxes_stay"])
 	}
 	settings := s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/settings"
 	lines = append(lines, "", fmt.Sprintf(planNoticeCopy["email.ways_out"], settings))
@@ -315,6 +351,9 @@ func planNoticesOf(states []capState, now time.Time, stage func(capState) string
 				if stage != nil {
 					n.Stage = stage(st)
 				}
+				if c == capUnpaidBoxes {
+					n.Stage = boxLapseStage(st, now)
+				}
 				out = append(out, n)
 			}
 		}
@@ -325,6 +364,9 @@ func planNoticesOf(states []capState, now time.Time, stage func(capState) string
 // planNoticeText renders one notice for a surface: "banner", "cli" or
 // "email".
 func planNoticeText(n planNotice, surface string) string {
+	if n.Cap == capUnpaidBoxes {
+		return boxLapseText(n, surface)
+	}
 	use := usagePhrase(n)
 	if n.Stage == "lapse_grace" {
 		return fmt.Sprintf(planNoticeCopy[surface+".lapse_grace"], use, n.GraceEnds.UTC().Format("2 January 2006"))
@@ -377,7 +419,7 @@ func (s *Server) planBanner(ctx context.Context, acct *Account, role string, now
 	if s.cfg.PlanCatalog == nil || s.store.planExempt(acct.ID) {
 		return nil, nil
 	}
-	states, err := s.store.CapStatesContext(ctx, acct.ID)
+	states, err := s.currentCapStates(ctx, acct.ID)
 	if err != nil {
 		log.Printf("console: plan banner %s: %v", acct.Sqid, err)
 		return nil, nil
@@ -385,6 +427,9 @@ func (s *Server) planBanner(ctx context.Context, acct *Account, role string, now
 	var lines []string
 	for _, n := range planNoticesOf(states, now, s.planStage(ctx, acct, now)) {
 		lines = append(lines, planNoticeText(n, "banner"))
+	}
+	if s.paidBoxesOutliveThePlan(ctx, acct) {
+		lines = append(lines, billingCopy["boxes.state_no_plan"])
 	}
 	if role != RoleOwner || len(lines) == 0 || !s.ownerNoticeCounts(ctx, acct) {
 		return lines, nil
@@ -438,7 +483,7 @@ func (s *Server) writePlanWarnings(w http.ResponseWriter, r *http.Request, p Pri
 	if s.cfg.PlanCatalog == nil || s.store.planExempt(acct.ID) || r.Header.Get(planWarningsAccept) != "1" {
 		return
 	}
-	states, err := s.store.CapStatesContext(r.Context(), acct.ID)
+	states, err := s.currentCapStates(r.Context(), acct.ID)
 	if err != nil {
 		log.Printf("console: plan warnings %s: %v", acct.Sqid, err)
 		return

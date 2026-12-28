@@ -175,7 +175,7 @@
   {{end}}
 </table>
 </div>
-{{if .Stop}}<p class="small">{{.Stop}}</p>
+{{if .CanStop}}{{if .Stop}}<p class="small">{{.Stop}}</p>{{end}}
 <div class="settings-row"><form method="post" action="{{$.Base}}/billing/boxes/stop">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
   <button class="linkish danger" type="submit">{{billingText "boxes.stop"}}</button>

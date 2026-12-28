@@ -321,7 +321,7 @@ func (s *Server) handlePlatformCustomerList(w http.ResponseWriter, r *http.Reque
 			if row, ok := planRows[cust.ID]; ok {
 				plan = &row
 			}
-			views = append(views, platformView(cust, plan, capRows[cust.ID], now))
+			views = append(views, platformView(cust, plan, s.withoutPaidBoxes(ctx, cust.ID, capRows[cust.ID]), now))
 		}
 	}
 	count, err := s.store.LinkedCustomerCount(ctx, c.Platform.Sqid)
@@ -360,7 +360,7 @@ func (s *Server) customerView(ctx context.Context, cust LinkedCustomer, now time
 	if err != nil {
 		return platformCustomerView{}, err
 	}
-	caps, err := s.store.CapStatesContext(ctx, cust.ID)
+	caps, err := s.currentCapStates(ctx, cust.ID)
 	if err != nil {
 		return platformCustomerView{}, err
 	}

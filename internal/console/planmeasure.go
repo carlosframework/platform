@@ -15,7 +15,12 @@ import (
 )
 
 // capMeasure is one cap's usage against the account's effective limit.
-type capMeasure struct{ Used, Limit int64 }
+type capMeasure struct {
+	Used, Limit int64
+	// Since, when set, is when what is measured began: a clock that started
+	// before it was about something else.
+	Since time.Time
+}
 
 // planStorageLookback is how many days back the storage cap looks for the
 // daily sweep, the storeSize precedent (apistore.go).
@@ -69,6 +74,11 @@ func (s *Server) measureCaps(ctx context.Context, acct *Account, l *plans.Limits
 		// last day counts in the month it ended.
 		n, err := s.mediaJobs().ChargedMinutes(ctx, acct.Sqid, pdfMonthStart(now))
 		put(capMedia, n, int64(l.MediaMinutesMonth), err)
+	}
+	if unpaid, since, err := s.unpaidBoxes(ctx, acct); err != nil {
+		errs[capUnpaidBoxes] = err
+	} else if len(unpaid) > 0 {
+		got[capUnpaidBoxes] = capMeasure{Used: int64(len(unpaid)), Since: since}
 	}
 	return got, errs
 }

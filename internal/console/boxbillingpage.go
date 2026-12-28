@@ -19,7 +19,10 @@ type boxesView struct {
 	States []string // what is going on with the ones it has
 	Sizes  []boxSizeView
 	Button string
-	Stop   string // what stopping does, "" when there is nothing to stop
+	// CanStop is whether an owner can stop paying now, and Stop what that
+	// does, "" for boxes nobody pays for already.
+	CanStop bool
+	Stop    string
 }
 
 type boxSizeView struct {
@@ -72,7 +75,7 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 	}
 
 	v := &boxesView{Button: billingCopy["boxes.change"]}
-	waiting := op != nil || box.PendingUpdate || box.Collecting && box.PeriodPaid
+	waiting := op != nil || box.PendingUpdate || box.Unfinished || box.Collecting && box.PeriodPaid
 	acting := in.Owner && in.Ready && !in.Retiring
 	buying := acting && len(in.Problems) == 0 && !waiting && (!live || box.PeriodPaid && !box.CancelAtPeriodEnd)
 	if !live {
@@ -119,7 +122,8 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 		row.Form = buying && sale[size] && row.Max > paid
 		v.Sizes = append(v.Sizes, row)
 	}
-	if live && acting && !waiting && !box.CancelAtPeriodEnd {
+	v.CanStop = live && acting && !waiting && !box.CancelAtPeriodEnd
+	if v.CanStop && !box.ended() {
 		v.Stop = fmt.Sprintf(billingCopy["boxes.stop_hint"], billingDate(box.PeriodEnd))
 		names, err := s.managedBoxNames(ctx, acct.Sqid)
 		if err != nil {
@@ -137,6 +141,8 @@ func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPage
 func boxStates(box *boxBilling, in billingPageInput, waiting, onSale bool) []string {
 	var out []string
 	switch {
+	case box.ended():
+		return append(out, billingCopy["boxes.state_lapsed"])
 	case waiting:
 		out = append(out, billingCopy["boxes.state_waiting"])
 	case !box.PeriodPaid:
@@ -157,15 +163,16 @@ func boxStates(box *boxBilling, in billingPageInput, waiting, onSale bool) []str
 	return out
 }
 
-// managedBoxNames is the account's running boxes as "fleet/box-1, ...".
+// managedBoxNames is the account's boxes as "fleet/box-1, ...".
 func (s *Server) managedBoxNames(ctx context.Context, account string) (string, error) {
-	boxes, err := managedLoadBoxes(ctx, s.store.db, `WHERE account=? AND state!='terminated'`, account)
-	if err != nil {
-		return "", err
-	}
-	var names []string
+	boxes, err := managedPlacedBoxes(ctx, s.store.db, account)
+	return boxNames(boxes), err
+}
+
+func boxNames(boxes []managedBox) string {
+	names := make([]string, 0, len(boxes))
 	for _, b := range boxes {
 		names = append(names, b.Fleet+"/"+b.Label)
 	}
-	return strings.Join(names, ", "), nil
+	return strings.Join(names, ", ")
 }

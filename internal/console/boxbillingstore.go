@@ -28,7 +28,38 @@ type boxBilling struct {
 	// the billing.Subscription facts of the same names.
 	PeriodPaid, Live, Collecting     bool
 	PendingUpdate, CancelAtPeriodEnd bool
+	// Unfinished is a purchase whose first payment hasn't gone through.
+	Unfinished                       bool
 	PeriodStart, PeriodEnd, SyncedAt time.Time
+	// EndedAt is when nobody paid for the boxes any more, zero while someone
+	// does (lapseStart).
+	EndedAt time.Time
+}
+
+// ended is whether nobody pays for the boxes any more.
+func (b *boxBilling) ended() bool { return b != nil && !b.EndedAt.IsZero() }
+
+// lapsed is whether st, a capUnpaidBoxes row, is about boxes nobody pays for
+// now: not ones paid for since the grace pass wrote it, nor an earlier lapse.
+// Everything that tells someone about a lapse asks this first.
+func (b *boxBilling) lapsed(st capState) bool {
+	return b.ended() && st.Level.over() && !st.FirstOver.Before(b.EndedAt)
+}
+
+// lapseStart is the EndedAt a read of sub makes, prev being the row so far.
+// It starts when the subscription is over, or when the provider gives up
+// collecting a renewal, which leaves it Live. Only a paid month ends it: a
+// replacement whose first payment hasn't gone through leaves the 7 days
+// running.
+func lapseStart(prev *boxBilling, sub *billing.Subscription, now time.Time) time.Time {
+	over := !sub.Live || sub.State == billing.StateEnded
+	switch {
+	case prev.ended() && (over || !sub.PeriodPaid):
+		return prev.EndedAt
+	case over:
+		return now
+	}
+	return time.Time{}
 }
 
 // granted is the places that allow a box now: none unless the month is paid.
@@ -54,24 +85,27 @@ func (s *Store) migrateBoxBilling() error {
   period_start         INTEGER NOT NULL,
   period_end           INTEGER NOT NULL,
   synced_at            INTEGER NOT NULL,
-  earlier              TEXT NOT NULL DEFAULT '[]'
+  earlier              TEXT NOT NULL DEFAULT '[]',
+  ended_at             INTEGER NOT NULL DEFAULT 0,
+  unfinished           INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS billing_boxes_subscription ON billing_boxes(subscription);`)
 	return err
 }
 
 const boxBillingColumns = `b.account_id, b.subscription, b.provider_status, b.currency, b.places, b.period_paid, b.live, b.collecting,
- b.pending_update, b.cancel_at_period_end, b.period_start, b.period_end, b.synced_at, b.earlier`
+ b.pending_update, b.cancel_at_period_end, b.period_start, b.period_end, b.synced_at, b.earlier, b.ended_at, b.unfinished`
 
 func scanBoxBilling(sc interface{ Scan(...any) error }) (*boxBilling, error) {
 	var b boxBilling
 	var places, earlier string
-	var start, end, synced int64
+	var start, end, synced, ended int64
 	if err := sc.Scan(&b.AccountID, &b.Subscription, &b.ProviderStatus, &b.Currency, &places, &b.PeriodPaid, &b.Live, &b.Collecting,
-		&b.PendingUpdate, &b.CancelAtPeriodEnd, &start, &end, &synced, &earlier); err != nil {
+		&b.PendingUpdate, &b.CancelAtPeriodEnd, &start, &end, &synced, &earlier, &ended, &b.Unfinished); err != nil {
 		return nil, err
 	}
 	b.PeriodStart, b.PeriodEnd, b.SyncedAt = timeOrZero(start), timeOrZero(end), timeOrZero(synced)
+	b.EndedAt = timeOrZero(ended)
 	return &b, errors.Join(json.Unmarshal([]byte(places), &b.Places), json.Unmarshal([]byte(earlier), &b.Earlier))
 }
 
@@ -115,14 +149,35 @@ func (s *Store) PutBoxBilling(ctx context.Context, b boxBilling) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_boxes (account_id, subscription, provider_status, currency, places, period_paid, live, collecting,
- pending_update, cancel_at_period_end, period_start, period_end, synced_at, earlier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ pending_update, cancel_at_period_end, period_start, period_end, synced_at, earlier, ended_at, unfinished) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(account_id) DO UPDATE SET subscription = excluded.subscription, provider_status = excluded.provider_status,
   currency = excluded.currency, places = excluded.places, period_paid = excluded.period_paid, live = excluded.live,
   collecting = excluded.collecting, pending_update = excluded.pending_update, cancel_at_period_end = excluded.cancel_at_period_end,
-  period_start = excluded.period_start, period_end = excluded.period_end, synced_at = excluded.synced_at, earlier = excluded.earlier`,
+  period_start = excluded.period_start, period_end = excluded.period_end, synced_at = excluded.synced_at, earlier = excluded.earlier,
+  ended_at = excluded.ended_at, unfinished = excluded.unfinished`,
 		b.AccountID, b.Subscription, b.ProviderStatus, b.Currency, string(raw), boolInt(b.PeriodPaid), boolInt(b.Live), boolInt(b.Collecting),
-		boolInt(b.PendingUpdate), boolInt(b.CancelAtPeriodEnd), unixOrZero(b.PeriodStart), unixOrZero(b.PeriodEnd), unixOrZero(b.SyncedAt), string(earlier))
+		boolInt(b.PendingUpdate), boolInt(b.CancelAtPeriodEnd), unixOrZero(b.PeriodStart), unixOrZero(b.PeriodEnd), unixOrZero(b.SyncedAt), string(earlier),
+		unixOrZero(b.EndedAt), boolInt(b.Unfinished))
 	return err
+}
+
+// EndMissingBoxBilling records at now that the provider has no such
+// subscription, unless the row was read in that second or later, or records
+// another one by now. ended is whether it did, known whether the row is about
+// subscription at all. It is one statement, so it needs no billing hold.
+func (s *Store) EndMissingBoxBilling(ctx context.Context, subscription string, now time.Time) (ended, known bool, err error) {
+	at := now.Unix()
+	r, err := s.db.ExecContext(ctx, `UPDATE billing_boxes SET provider_status = 'missing', live = 0, period_paid = 0, collecting = 0,
+ pending_update = 0, unfinished = 0, synced_at = ?, ended_at = CASE WHEN ended_at = 0 THEN ? ELSE ended_at END
+ WHERE subscription = ? AND live = 1 AND synced_at < ?`, at, at, subscription, at)
+	if err != nil {
+		return false, false, err
+	}
+	if n, err := r.RowsAffected(); err != nil || n > 0 {
+		return n > 0, n > 0, err
+	}
+	b, err := s.BoxBillingBySubscription(ctx, subscription)
+	return false, b != nil, err
 }
 
 // LiveBoxBilling pages, in account order after afterAccountID, the live
@@ -150,5 +205,6 @@ func (s *Store) LiveBoxBilling(ctx context.Context, afterAccountID int64, limit 
 func boxFacts(accountID int64, sub *billing.Subscription, places map[string]int, now time.Time) boxBilling {
 	return boxBilling{AccountID: accountID, Subscription: sub.ID, ProviderStatus: sub.ProviderStatus, Currency: sub.Currency,
 		Places: places, PeriodPaid: sub.PeriodPaid, Live: sub.Live, Collecting: sub.Collecting, PendingUpdate: sub.PendingUpdate,
-		CancelAtPeriodEnd: sub.CancelAtPeriodEnd, PeriodStart: sub.PeriodStart, PeriodEnd: sub.PeriodEnd, SyncedAt: now}
+		CancelAtPeriodEnd: sub.CancelAtPeriodEnd, PeriodStart: sub.PeriodStart, PeriodEnd: sub.PeriodEnd, SyncedAt: now,
+		Unfinished: sub.State == billing.StatePending}
 }

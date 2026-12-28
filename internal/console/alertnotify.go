@@ -271,6 +271,18 @@ var alertCopy = map[string]string{
 	"rule.alert_delivery_broken.how_long":   "That box's own alerts reach nobody. If the console stops as well, nobody hears about it.",
 	"rule.alert_delivery_broken.what_to_do": "Set CARLOS_ALERT_WEBHOOK or CARLOS_ALERT_SNS_TOPIC_ARN in its host.env, then restart the agent.",
 
+	// Approved by Paul's copy review 2026-12-28 (managed box billing, slice 3).
+	"rule.managed_boxes_unpaid.title":      "Unpaid boxes still running",
+	"rule.managed_boxes_unpaid.what":       "The account stopped paying for %s and its 7 days are over.",
+	"rule.managed_boxes_unpaid.what.none":  "An account stopped paying for its managed boxes and its 7 days are over.",
+	"rule.managed_boxes_unpaid.how_long":   "Until an owner pays for them or removes them, we pay for these boxes. The console never stops them itself.",
+	"rule.managed_boxes_unpaid.what_to_do": "Follow \"When nobody pays for an account's boxes\" in the managed fleets runbook.",
+	"rule.managed_boxes_over.title":        "More boxes than paid for",
+	"rule.managed_boxes_over.what":         "The account has more boxes of this size than it pays for: %s.",
+	"rule.managed_boxes_over.what.none":    "An account has more managed boxes than it pays for.",
+	"rule.managed_boxes_over.how_long":     "The boxes keep running. The account can't create more of that size until it pays for enough of them.",
+	"rule.managed_boxes_over.what_to_do":   "Follow \"An account has more boxes than it pays for\" in the managed fleets runbook.",
+
 	// Draft, pending Paul's copy review (platform mail submission plan,
 	// Task 6 step 0): not yet in an approved record. So is
 	// rules.when.mailer_unarmed in alertpages.go.

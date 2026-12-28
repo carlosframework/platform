@@ -239,7 +239,9 @@ func TestBoxSubscriptionGoneFromTheProvider(t *testing.T) {
 	bf.fake.Lock()
 	delete(bf.fake.Subs, "sub_boxes")
 	bf.fake.Unlock()
-	bf.sync(t, "sub_boxes")
+	if err := bf.srv.syncSubscription(t.Context(), "sub_boxes", billingNow.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if b := bf.boxes(t); b.Live || len(b.granted()) != 0 {
 		t.Errorf("row %+v", b)
 	}

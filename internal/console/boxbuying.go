@@ -395,7 +395,7 @@ func (s *Server) stopBoxesLocked(h billingHold, ctx context.Context, acct *Accou
 	if err := s.finishBoxStopLocked(h, ctx, acct, now); err != nil {
 		return changeReply{}, err
 	}
-	_, sub, _, err := s.readBoxesLocked(h, ctx, acct, b, now)
+	box, sub, _, err := s.readBoxesLocked(h, ctx, acct, b, now)
 	if err != nil {
 		log.Printf("console: billing boxes %s: %v", acct.Sqid, err)
 		return changeReply{}, errBoxesUnread
@@ -403,7 +403,13 @@ func (s *Server) stopBoxesLocked(h billingHold, ctx context.Context, acct *Accou
 	if sub == nil {
 		return changeReply{}, errBoxesNone
 	}
+	if sub.State == billing.StatePending {
+		return changeReply{}, errBoxesOutstanding // the provider changes nothing before the first payment
+	}
 	stopped := changeReply{Kind: "ok", Text: fmt.Sprintf(billingCopy["boxes.stopped"], billingDate(sub.PeriodEnd))}
+	if box.ended() { // the 7 days run already
+		stopped = changeFlash("ok", "boxes.stopped_unpaid")
+	}
 	if sub.CancelAtPeriodEnd {
 		return stopped, nil
 	}

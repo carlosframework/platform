@@ -81,7 +81,9 @@ func decideBoxes(in boxInput) boxDecision {
 				fmt.Sprintf("box subscription %s is still %s", in.Prev.Subscription, in.Prev.ProviderStatus)}}
 		}
 	}
-	return boxDecision{Save: true, Next: boxFacts(in.AccountID, sub, in.Places, in.Now), Problem: problem}
+	next := boxFacts(in.AccountID, sub, in.Places, in.Now)
+	next.EndedAt = lapseStart(in.Prev, sub, in.Now)
+	return boxDecision{Save: true, Next: next, Problem: problem}
 }
 
 // planPurchase is billing.Recognise for the plan's subscription, which also
@@ -141,6 +143,7 @@ func (s *Server) applyReadLocked(h billingHold, ctx context.Context, acct *Accou
 		case err != nil:
 			return kind, fmt.Errorf("billing: reading the recorded box subscription %s before adopting %s: %w", box.Subscription, sub.ID, err)
 		default:
+			box.EndedAt = lapseStart(box, old, now)
 			box.Live, box.ProviderStatus = old.Live, old.ProviderStatus
 		}
 	}
@@ -184,16 +187,11 @@ func (s *Server) resolveUnrecognised(accountID int64, subscription string, now t
 // box was ever allowed by the row alone, so there is nothing to keep while
 // an operator looks. It reports whether the subscription was a recorded one.
 func (s *Server) endMissingBoxes(ctx context.Context, subscription string, now time.Time) (bool, error) {
-	box, err := s.store.BoxBillingBySubscription(ctx, subscription)
-	if err != nil || box == nil {
-		return false, err
+	ended, known, err := s.store.EndMissingBoxBilling(ctx, subscription, now)
+	if ended {
+		log.Printf("console: billing: box subscription %s not found at the provider; recorded as ended", subscription)
 	}
-	if !box.Live {
-		return true, nil
-	}
-	log.Printf("console: billing: box subscription %s not found at the provider; recorded as ended", subscription)
-	box.ProviderStatus, box.Live, box.PeriodPaid, box.Collecting, box.PendingUpdate, box.SyncedAt = "missing", false, false, false, false, now
-	return true, s.store.PutBoxBilling(ctx, *box)
+	return known, err
 }
 
 // boxSyncPass is the hourly sync of the box subscriptions on record. An
