@@ -86,7 +86,7 @@ func (b *ExecBackend) haReleaseBase(rt registry.Route) hafresh.Marker {
 // the database, WAL and files tree as they are now (readLocalNow); and,
 // beside it in a file of its own, files, the manifest the release
 // committed last (a keep continues from it without reading it,
-// stageKeptFiles; a failure there is logged and costs only that read). A
+// keptBaseline; a failure there is logged and costs only that read). A
 // clean release first checkpoints the WAL into the database and truncates
 // it (lease.TruncateWAL; every writer is proven stopped and the replica
 // closed by now), so the record can show it empty, as a keep needs. A

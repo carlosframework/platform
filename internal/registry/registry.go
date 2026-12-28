@@ -4291,7 +4291,7 @@ SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
        assets_off, asset_gen, pages_off, incarnation, serving_seq, image_keys,
-       host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at, signin, ha,
+       host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at, signin, ha, pool, provisioned,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -4301,7 +4301,7 @@ FROM routes ORDER BY rowid`)
 	h := sha256.New()
 	n := 0
 	for rows.Next() {
-		var rowid, hibernate, assetsOff, pagesOff, platform, forwardInert, stateless, ha int64
+		var rowid, hibernate, assetsOff, pagesOff, platform, forwardInert, stateless, ha, provisioned int64
 		var fleetBoxes, replicaIncarnation string
 		var copies int
 		var replicaRevision uint64
@@ -4309,13 +4309,13 @@ FROM routes ORDER BY rowid`)
 		var claim ClaimOwnership
 		var assetGen, imageKeys string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
-		var host, kind, account, app, fleetLabel, demoID, demoHost, demoLifetime, signin string
+		var host, kind, account, app, fleetLabel, demoID, demoHost, demoLifetime, signin, pool string
 		var demoExpiresAt int64
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
 			&assetsOff, &assetGen, &pagesOff, &pair.Incarnation, &pair.ServingSeq, &imageKeys,
-			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &signin, &ha, &forwardInert); err != nil {
+			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &signin, &ha, &pool, &provisioned, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -4346,6 +4346,15 @@ FROM routes ORDER BY rowid`)
 		// route and answers 503 (#2188). Folded only when set.
 		if ha != 0 {
 			fmt.Fprint(h, "\x1fha=1")
+		}
+		// pool and provisioned decide with it whether this box may serve the
+		// host (the activator's LocalEligible), and adoption sets provisioned
+		// alone (#2191). Folded only when set.
+		if pool != "" {
+			fmt.Fprintf(h, "\x1fpool=%q", pool)
+		}
+		if provisioned != 0 {
+			fmt.Fprint(h, "\x1fprovisioned=1")
 		}
 		// A forward row's admission reads every ForwardForbidden column
 		// (InertForward), most of which no other term hashes: one bit says

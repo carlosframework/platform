@@ -610,17 +610,24 @@ func TestEdgeRulesFailedArmReloadRecoversThroughWatch(t *testing.T) {
 	send()
 	send()
 
+	// Watch may still be on the second tick, and then makes the owed reload
+	// at once: it waits until the failed one's answer has been seen (#1996).
 	var reads atomic.Int32
+	seen503 := make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(seen503) })
+	t.Cleanup(letGo)
 	e.hooks = &reloadHooks{afterRead: func(uint64) error {
 		if reads.Add(1) == 1 {
 			return errors.New("injected registry read failure")
 		}
+		<-seen503
 		return nil
 	}}
 	e.EnableEdgeRules(nil)
 	if resp, _ := rulesDo(t, srv.URL, http.MethodGet, rulesHost, "/", nil); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("after the failed arm reload: %d, want 503", resp.StatusCode)
 	}
+	letGo()
 	// No registry change: the next tick makes the owed reload, and the one
 	// after it is taken once that is handled.
 	send()

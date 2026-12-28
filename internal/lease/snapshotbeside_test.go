@@ -461,3 +461,41 @@ func theDailySnapshotWaits(t *testing.T) {
 	}
 	s.wantWhole()
 }
+
+// The daily snapshot waits as long as a start holds it back: only a busy
+// database uses up its tries. A start whose first upload is slow would
+// otherwise put the snapshot off by an hour, and an instance that sleeps
+// before then every day would never get one (#2144). The hold here outlasts
+// the tries many times over.
+func TestAStartsHoldUsesUpNoTriesOfTheDailySnapshot(t *testing.T) {
+	t.Parallel()
+	g := newGapDB(t, "")
+	g.touch(1)
+	g.sync()
+	g.db.BusyTimeout = time.Millisecond // between two tries
+	release := g.db.HoldSnapshots()
+	defer release()
+	time.AfterFunc(time.Second, release)
+	info, err := g.db.Snapshot(t.Context())
+	if err != nil {
+		t.Fatalf("the daily snapshot gave up on a start's hold: %v", err)
+	}
+	if info.MinTXID != 1 {
+		t.Fatalf("snapshot %d-%d, want one from 1", info.MinTXID, info.MaxTXID)
+	}
+}
+
+// A hold that never ends does not outlive the snapshot's own context.
+func TestAHeldDailySnapshotEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+	g := newGapDB(t, "")
+	g.touch(1)
+	g.sync()
+	g.db.BusyTimeout = time.Millisecond
+	defer g.db.HoldSnapshots()()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := g.db.Snapshot(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("held snapshot = %v, want its context's end", err)
+	}
+}

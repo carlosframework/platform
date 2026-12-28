@@ -689,9 +689,22 @@ func (b *ExecBackend) restoreHA(ctx context.Context, rt registry.Route, v hafres
 	} else {
 		log.Printf("activator: %s: %v", host, rerr)
 	}
+	var base hostfiles.Baseline
+	if keep && b.FilesStore != nil {
+		var ok bool
+		base, ok, err = b.keptBaseline(ctx, rt, v.Lock.Release.FilesGen)
+		if err != nil {
+			return false, fmt.Errorf("%s: files: %w", host, err)
+		}
+		if !ok {
+			keep, reason = false, hafresh.KeepFilesGen
+		}
+	}
 	if keep {
 		log.Printf("activator: %s: kept local", host)
-		b.stageKeptFiles(rt, v.Lock.Release.FilesGen)
+		// The manifest the keep was decided on, never a later read: one that
+		// replaced it since does not describe the local files.
+		b.stageWakeFiles(rt, base)
 		return false, nil
 	}
 	if err := b.setAside(p, host); err != nil {
@@ -869,10 +882,14 @@ func (b *ExecBackend) restoreHAGenerations(ctx context.Context, rt registry.Rout
 			keep, reason = false, fmt.Sprintf("take-txid %d, marker %d", take.StartTXID, v.Lock.Release.TXID)
 		}
 		if keep {
-			if base, err = b.keptBaseline(ctx, rt, v.Lock.Release.FilesGen); err != nil {
+			var ok bool
+			if base, ok, err = b.keptBaseline(ctx, rt, v.Lock.Release.FilesGen); err != nil {
 				return false, fmt.Errorf("%s: files: %w", host, err)
 			}
-			break
+			if ok {
+				break
+			}
+			keep, reason = false, hafresh.KeepFilesGen
 		}
 		if err := b.setAside(p, host); err != nil {
 			return false, fmt.Errorf("%s: set aside the local copy: %w", host, err)
@@ -964,27 +981,40 @@ func (b *ExecBackend) retire(ctx context.Context, held *lease.Held, rep *lease.R
 	return held.Retire(ctx, b.FilesStore, vs, rep.Err)
 }
 
-// keptBaseline is the manifest a kept generations wake fences: the one
-// its release kept beside the local record when that is the revision the
-// marker names (gen; no request), else the manifest as it is now (one
-// GET), as the entry's open would read it for a kept wake.
-func (b *ExecBackend) keptBaseline(ctx context.Context, rt registry.Route, gen string) (hostfiles.Baseline, error) {
+// keptBaseline is the manifest a kept wake continues from, which a
+// generations wake fences: the one its release kept beside the local
+// record when that is the revision the marker names (gen; no request),
+// else the manifest as it is now (one GET), when that is. ok is false when
+// neither is: the local files are then not what the bucket's manifest
+// describes, and the wake restores (#2179).
+func (b *ExecBackend) keptBaseline(ctx context.Context, rt registry.Route, gen string) (base hostfiles.Baseline, ok bool, err error) {
 	prefix := b.filesPrefix(rt.Host)
-	base, err := readFilesBaseline(b.pathsFor(rt))
+	base, err = readFilesBaseline(b.pathsFor(rt))
 	if err == nil {
 		// Compared, never continued: the wake's own publisher opens on
-		// the fence's result (stageKeptFiles), so no publisher is opened
+		// the fence's result (stageWakeFiles), so no publisher is opened
 		// here (the publication guard's raw-secret rule).
 		var have string
 		if have, err = hostfiles.BaselineGen(prefix, base); err == nil {
 			if have == gen {
-				return base, nil
+				return base, true, nil
 			}
 			err = fmt.Errorf("revision %s, the marker names %s", have, gen)
 		}
 	}
 	log.Printf("activator: %s: files: the kept manifest is not the marker's (%v); reading it again", rt.Host, err)
-	return hostfiles.ReadBaseline(ctx, b.FilesStore, prefix)
+	if base, err = hostfiles.ReadBaseline(ctx, b.FilesStore, prefix); err != nil {
+		return hostfiles.Baseline{}, false, err
+	}
+	have, err := hostfiles.BaselineGen(prefix, base)
+	if err != nil {
+		return hostfiles.Baseline{}, false, err
+	}
+	if have != gen {
+		log.Printf("activator: %s: files: the bucket's manifest is not the marker's either (revision %s, the marker names %s); restoring", rt.Host, have, gen)
+		return hostfiles.Baseline{}, false, nil
+	}
+	return base, true, nil
 }
 
 // haLifetime is the host's lifetime ID for the keep decision: the one its

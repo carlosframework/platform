@@ -276,35 +276,6 @@ func readFilesBaseline(p instancePaths) (hostfiles.Baseline, error) {
 	return hostfiles.Baseline{Found: true, Body: f.Body, ETag: f.ETag}, nil
 }
 
-// stageKeptFiles stages a kept wake's publisher on the manifest its
-// release kept beside the local record (none: the prefix held no
-// manifest), but only when that is the revision the marker names (gen,
-// which carries the body's hash): the file is on ground the tenant can
-// write, and the marker is not. Anything else stages nothing, and the
-// entry's open reads the manifest (one GET); the keep stands either way.
-func (b *ExecBackend) stageKeptFiles(rt registry.Route, gen string) {
-	if b.FilesStore == nil {
-		return
-	}
-	base, err := readFilesBaseline(b.pathsFor(rt))
-	if err != nil {
-		log.Printf("activator: %s: files: %v; the publisher reads the manifest again", rt.Host, err)
-		return
-	}
-	pub, err := hostfiles.OpenBaseline(b.FilesStore, b.filesPrefix(rt.Host), base)
-	if err != nil || pub.Gen() != gen {
-		log.Printf("activator: %s: files: the kept manifest is not the marker's (%v); the publisher reads it again", rt.Host, err)
-		return
-	}
-	b.noteRawBaseline(rt.Host, pub)
-	f, err := b.newHostFiles(rt, pub)
-	if err != nil {
-		log.Printf("activator: %s: files: %v", rt.Host, err)
-		return
-	}
-	b.haWakes.setFiles(rt.Host, f)
-}
-
 // wakeFiles is the files publisher this wake's HA restore opened for the
 // host, if it opened one: the one the entry will own, which a launch
 // before the entry exists publishes through.

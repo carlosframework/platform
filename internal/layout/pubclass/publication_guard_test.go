@@ -900,7 +900,6 @@ func (g *publicationGuard) check(u *publicationUnit, c *ast.CallExpr, target pub
 		// inventory exact; every other continuation must refuse up front.
 		sealing := map[string][]string{
 			"stageWakeFiles":   {"OpenBaseline"},
-			"stageKeptFiles":   {"OpenBaseline"},
 			"openHostFiles":    {"Open"},
 			"haSecretsReady":   {"Open"},
 			"bucketManifest":   {"Open"},

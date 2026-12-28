@@ -3289,13 +3289,19 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 
 	// An app that writes without a pause can keep the write lock from us for
 	// longer than BusyTimeout, as can a checkpoint of its own. Nothing has been
-	// uploaded by then.
+	// uploaded by then. A start or a stop that holds the snapshot back uses up
+	// none of the tries: it ends by itself, and ctx ends the wait (#2144).
 	pos, r, snap, err := db.snapshotReader(ctx)
-	for try := 1; isSnapshotBusy(err) && try < snapshotTries; try++ {
+	for busy := 0; isSnapshotBusy(err); {
+		if !errors.Is(err, errSnapshotHeld) {
+			if busy++; busy == snapshotTries {
+				break
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
-		case <-time.After(db.BusyTimeout):
+		case <-time.After(max(db.BusyTimeout, 10*time.Millisecond)): // never a spin
 		}
 		pos, r, snap, err = db.snapshotReader(ctx)
 	}

@@ -255,10 +255,13 @@ func leaseBody(t *testing.T, owner string, expires time.Time) []byte {
 	return body
 }
 
+// noFilesGen is the files generation a release over no manifest records.
+const noFilesGen = "0:"
+
 func markerView(box, iid, lifetime string, txid uint64, clean bool) hafresh.View {
 	return hafresh.View{ETag: `"x"`, Lock: hafresh.Lock{Generation: 6, ExpiresAt: time.Unix(0, 0).UTC(),
 		Owner:   hafresh.MarkerOwner(hafresh.Marker{Box: box, IID: iid}),
-		Release: &hafresh.Marker{V: 1, Box: box, IID: iid, Lifetime: lifetime, TXID: txid, Clean: clean}}}
+		Release: &hafresh.Marker{V: 1, Box: box, IID: iid, Lifetime: lifetime, TXID: txid, Clean: clean, FilesGen: noFilesGen}}}
 }
 
 func spawns(b *ExecBackend) int {
@@ -328,6 +331,7 @@ func writeDBAndRecord(t *testing.T, b *ExecBackend, rt registry.Route, m hafresh
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.FilesGen = noFilesGen
 	if err := writeReleaseRecord(p, rt.Host, hafresh.LocalRecord{Marker: m, DB: now.DB, WALEmpty: now.WALEmpty, TreeDigest: now.TreeDigest}); err != nil {
 		t.Fatal(err)
 	}

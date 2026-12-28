@@ -306,7 +306,7 @@ func TestHALostLeaseRecoversOverEitherMarkerFormat(t *testing.T) {
 // The kept wake over the same clean release record in either format: the
 // local copy is kept. Ordinary (switch off): the wake is GET and PUT on
 // the lock and one GET of head.json (none there), and the entry's files
-// publisher continues from the marker's FilesGen (stageKeptFiles).
+// publisher continues from the marker's FilesGen (keptBaseline).
 // Generations: the take runs all the same (spec §4: the keep rule only
 // skips the download), so the wake is the lock's GET and PUT, the take's
 // head GET, one version listing of the root and its copies into g-N, the
@@ -1179,8 +1179,9 @@ func TestHAWakeRetirementWithoutStoreTime(t *testing.T) {
 }
 
 // keptBaseline returns the kept manifest when its revision is the
-// marker's, with no request, and otherwise the manifest as it is now (one
-// GET), without opening a publisher (the publication guard's raw-secret
+// marker's, with no request, and otherwise reads the manifest (one GET)
+// and returns it only when that is the marker's (#2179), without opening
+// a publisher (the publication guard's raw-secret
 // rule): what a publisher's Gen and Baseline would have answered.
 func TestKeptBaselineComparesAndRereadsWithoutAPublisher(t *testing.T) {
 	s, e := haServiceEntry(t, "shop.example.com")
@@ -1194,15 +1195,22 @@ func TestKeptBaselineComparesAndRereadsWithoutAPublisher(t *testing.T) {
 		t.Fatal("no files manifest")
 	}
 	before := len(s.fx.Requests())
-	base, err := s.b.keptBaseline(ctx, s.rt, m.FilesGen)
-	if err != nil || !base.Found || string(base.Body) != string(body) || len(s.fx.Requests()) != before {
+	base, ok, err := s.b.keptBaseline(ctx, s.rt, m.FilesGen)
+	if err != nil || !ok || !base.Found || string(base.Body) != string(body) || len(s.fx.Requests()) != before {
 		t.Fatalf("matching revision: %+v, %v, requests %v", base, err, s.fx.Requests()[before:])
 	}
 	logs := captureLog(t)
-	base, err = s.b.keptBaseline(ctx, s.rt, "9:not-the-marker")
+	base, ok, err = s.b.keptBaseline(ctx, s.rt, "9:not-the-marker")
 	reqs := s.fx.Requests()[before:]
-	if err != nil || !base.Found || string(base.Body) != string(body) || base.ETag == "" || len(reqs) != 1 || reqs[0] != "GET "+manifest {
-		t.Fatalf("other revision: %+v, %v, requests %v", base, err, reqs)
+	if err != nil || ok || base.Found || len(reqs) != 1 || reqs[0] != "GET "+manifest {
+		t.Fatalf("other revision: %+v, ok %v, %v, requests %v", base, ok, err, reqs)
+	}
+	if err := os.Remove(filesBaselinePath(s.b.pathsFor(s.rt))); err != nil {
+		t.Fatal(err)
+	}
+	base, ok, err = s.b.keptBaseline(ctx, s.rt, m.FilesGen)
+	if err != nil || !ok || string(base.Body) != string(body) || base.ETag == "" {
+		t.Fatalf("no kept copy, the marker's revision in the bucket: %+v, ok %v, %v", base, ok, err)
 	}
 	if !strings.Contains(logs.String(), "the kept manifest is not the marker's") {
 		t.Fatalf("log %q", logs.String())

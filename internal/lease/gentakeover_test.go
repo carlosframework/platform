@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/litestream"
+
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/replicagen"
@@ -148,7 +150,38 @@ func genHolderA(t *testing.T, fx *genFixture, ttl time.Duration) (*lease.Replica
 	if err := a.SyncAndWait(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return a, aPath, replicagen.Name(aHeld.LockGeneration())
+	// A's first daily snapshot, and the row it commits, are in the bucket
+	// before anything is held or compared: later they would land in the
+	// middle of the test, as writes nobody expects (#2132).
+	aGen := replicagen.Name(aHeld.LockGeneration())
+	fx.awaitSnapshot(t, aGen)
+	if err := a.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return a, aPath, aGen
+}
+
+// awaitSnapshot waits until gen, a generation that started empty, holds
+// its first daily snapshot.
+func (fx *genFixture) awaitSnapshot(t *testing.T, gen string) {
+	t.Helper()
+	dir := fmt.Sprintf("%s%04x/", replicagen.Prefix(fx.loc, gen), litestream.SnapshotLevel)
+	timeout := time.After(30 * time.Second)
+	for {
+		// Through the store, not the fake bucket: MinIO has none.
+		vs, err := fx.vs.ListVersions(ctx, fx.bucket, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(vs, func(v lease.ObjectVersion) bool { return v.IsLatest && !v.DeleteMarker }) {
+			return
+		}
+		select {
+		case <-timeout:
+			t.Fatalf("no snapshot under %s", dir)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 // acquireB is box b's HA acquire of the fixture's lock with p, whatever

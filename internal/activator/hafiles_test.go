@@ -322,8 +322,8 @@ func TestPlatformPublishesDuringASnapshot(t *testing.T) {
 
 // A kept wake continues from the manifest its release kept beside the
 // record only when that is the revision the marker names: a file whose
-// bytes are not (the tenant can write it), or none at all, stages
-// nothing, and the entry reads the manifest instead.
+// bytes are not (the tenant can write it), or none at all, is passed over,
+// and the bucket's is read and compared instead.
 func TestKeptFilesNeedTheMarkersManifest(t *testing.T) {
 	b, rt := haBackend(t, "shop.example.com")
 	p := b.pathsFor(rt)
@@ -343,15 +343,19 @@ func TestKeptFilesNeedTheMarkersManifest(t *testing.T) {
 		if err := writeFilesBaseline(p, kept); err != nil {
 			t.Fatal(err)
 		}
-		b.stageKeptFiles(rt, gen)
-		if _, ok := b.wakeFiles(rt.Host); ok {
-			t.Fatalf("%s: a kept manifest that is not the marker's staged a publisher", name)
+		got, ok, err := b.keptBaseline(context.Background(), rt, gen)
+		if err != nil || !ok || !bytes.Equal(got.Body, base.Body) {
+			t.Fatalf("%s: a kept manifest that is not the marker's: ok %v, err %v, body %q", name, ok, err, got.Body)
 		}
 	}
 	if err := writeFilesBaseline(p, base); err != nil {
 		t.Fatal(err)
 	}
-	b.stageKeptFiles(rt, gen)
+	kept, ok, err := b.keptBaseline(context.Background(), rt, gen)
+	if err != nil || !ok {
+		t.Fatalf("the marker's own manifest: ok %v, err %v", ok, err)
+	}
+	b.stageWakeFiles(rt, kept)
 	if f, ok := b.wakeFiles(rt.Host); !ok || f.pub.Gen() != gen {
 		t.Fatal("the marker's own manifest was not staged")
 	}
