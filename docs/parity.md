@@ -66,7 +66,7 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Row | Status | CLI | Console | Package | Note |
 |---|---|---|---|---|---|
-| billing | console-only |  | `GET /a/{sqid}/billing`<br>`GET /upgrade`<br>`POST /a/{sqid}/billing/confirm`<br>`POST /a/{sqid}/billing/checkout`<br>`GET /a/{sqid}/billing/continue`<br>`GET /a/{sqid}/billing/done`<br>`POST /a/{sqid}/billing/change`<br>`POST /a/{sqid}/billing/renewal`<br>`POST /a/{sqid}/billing/portal`<br>`POST /a/{sqid}/billing/card` |  | Payment goes through the Stripe pages in a browser. |
+| billing | console-only |  | `GET /a/{sqid}/billing`<br>`GET /upgrade`<br>`POST /a/{sqid}/billing/confirm`<br>`POST /a/{sqid}/billing/checkout`<br>`GET /a/{sqid}/billing/continue`<br>`GET /a/{sqid}/billing/done`<br>`POST /a/{sqid}/billing/change`<br>`POST /a/{sqid}/billing/renewal`<br>`POST /a/{sqid}/billing/portal`<br>`POST /a/{sqid}/billing/card`<br>`POST /a/{sqid}/billing/boxes`<br>`POST /a/{sqid}/billing/boxes/stop` |  | Payment goes through the Stripe pages in a browser. |
 
 ## config
 

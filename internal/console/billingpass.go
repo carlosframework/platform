@@ -54,7 +54,23 @@ func (s *Server) billingReadyCheck(ctx context.Context) error {
 		return err
 	}
 	s.billing.ready.Store(true)
+	s.boxPriceCheck(ctx)
 	return nil
+}
+
+// boxPriceCheck checks the box prices with the provider until they pass
+// once. A failure stops the sale of boxes and nothing else, and the hourly
+// round tries again.
+func (s *Server) boxPriceCheck(ctx context.Context) {
+	cfg := s.billing.cfg
+	if cfg.Boxes == nil || s.billing.boxesReady.Load() {
+		return
+	}
+	if err := cfg.Provider.CheckBoxPrices(ctx, cfg.Boxes); err != nil {
+		log.Printf("console: billing: box prices are not ready, so no box can be bought: %v", err)
+		return
+	}
+	s.billing.boxesReady.Store(true)
 }
 
 // StartBillingSyncPass is the billing worker (plans 6a). With billing off
@@ -122,6 +138,7 @@ func (s *Server) billingSyncPass(ctx context.Context, now time.Time) {
 		return
 	}
 	ctx = s.billingClock(ctx)
+	s.boxPriceCheck(ctx)
 	synced := map[string]bool{}
 	var after int64
 	for ctx.Err() == nil {
@@ -147,6 +164,7 @@ func (s *Server) billingSyncPass(ctx context.Context, now time.Time) {
 			break
 		}
 	}
+	s.boxSyncPass(ctx, now, synced)
 	s.billingOpsPass(ctx, now, synced)
 	s.billingRestorePass(ctx, now, synced)
 	s.billingIntentPass(ctx, now)
@@ -162,10 +180,16 @@ func (s *Server) billingSyncPass(ctx context.Context, now time.Time) {
 // next request, which may resend it. Reads and store writes only: 0 writes
 // to the provider.
 func (s *Server) billingIntentPass(ctx context.Context, now time.Time) {
+	for _, role := range intentRoles {
+		s.billingIntentPassFor(ctx, role, now)
+	}
+}
+
+func (s *Server) billingIntentPassFor(ctx context.Context, role string, now time.Time) {
 	var afterCreated time.Time
 	var afterAccount int64
 	for ctx.Err() == nil {
-		page, err := s.store.NonTerminalCheckoutIntentsAfter(afterCreated, afterAccount, billingSyncBatch)
+		page, err := s.store.NonTerminalCheckoutIntentsAfter(role, afterCreated, afterAccount, billingSyncBatch)
 		if err != nil {
 			log.Printf("console: billing intent pass: %v", err)
 			return
@@ -204,7 +228,7 @@ func (s *Server) observeIntent(ctx context.Context, ci checkoutIntent, now time.
 		return
 	}
 	defer release()
-	cur, err := s.store.CheckoutIntent(acct.ID)
+	cur, err := s.store.CheckoutIntentOf(acct.ID, ci.Role)
 	if err != nil || cur == nil || cur.ID != ci.ID || intentTerminal(cur) {
 		return
 	}

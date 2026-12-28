@@ -46,14 +46,11 @@ type billingDecision struct {
 
 func liveState(s billing.State) bool { return s == billing.StatePaid || s == billing.StatePending }
 
-// decideBilling is the sync's whole policy, first match wins:
+// decideBilling is the sync's whole policy for the plan's subscription
+// (applyReadLocked keeps every other one away), first match wins:
 //
 //   - the subscription is in the other mode, or names another account: a
 //     problem, nothing saved (an identity contradiction never moves a plan);
-//   - it has a role and is not the recorded subscription: it is not a plan,
-//     so it is never adopted and never compared with one. Live, it opens a
-//     problem; ended, there is nothing to do. The recorded one is known by
-//     its ID, so its own end still applies whatever its metadata says;
 //   - another subscription of this account is still live and this one is
 //     too: a second subscription, a problem, nothing saved;
 //   - another subscription is recorded and this one has ended: an old
@@ -71,17 +68,8 @@ func liveState(s billing.State) bool { return s == billing.StatePaid || s == bil
 // keeps the stored amount.
 func decideBilling(in billingInput) billingDecision {
 	sub, prev := in.Sub, in.Prev
-	if sub.LiveMode != in.LiveMode {
-		return billingDecision{Problem: &problemNote{problemModeMismatch, fmt.Sprintf("subscription live mode is %v", sub.LiveMode)}}
-	}
-	if sub.Account != in.AccountSqid {
-		return billingDecision{Problem: &problemNote{problemAccountMismatch, fmt.Sprintf("subscription metadata names account %q", sub.Account)}}
-	}
-	if sub.Role != "" && prev.Subscription != sub.ID {
-		if !sub.Live && !liveState(sub.State) {
-			return billingDecision{}
-		}
-		return billingDecision{Problem: &problemNote{problemUnrecognised, fmt.Sprintf("subscription has the role %q, which is not a plan's", sub.Role)}}
+	if p := identityProblem(sub, in.AccountSqid, in.LiveMode); p != nil {
+		return billingDecision{Problem: p}
 	}
 	other := prev.Subscription != "" && prev.Subscription != sub.ID
 	if other && liveState(prev.State) && liveState(sub.State) {
@@ -190,7 +178,7 @@ func (s *Server) syncSubscription(ctx context.Context, subscriptionID string, no
 		if err := s.restoreStallsForMissing(ctx, subscriptionID, now); err != nil {
 			return err
 		}
-		return s.subscriptionMissing(subscriptionID, now)
+		return s.subscriptionMissing(ctx, subscriptionID, now)
 	}
 	if err != nil {
 		return fmt.Errorf("billing: reading subscription %s: %w", subscriptionID, err)
@@ -235,60 +223,70 @@ func (s *Server) syncSubscription(ctx context.Context, subscriptionID string, no
 // provider-time recorder (billingClock) so those decisions have provider
 // time without a probe.
 func (s *Server) syncSubscriptionLocked(h billingHold, ctx context.Context, acct *Account, subscriptionID string, now time.Time) error {
-	_, err := s.syncSubscriptionReadLocked(h, ctx, acct, subscriptionID, now)
+	_, _, err := s.syncSubscriptionReadLocked(h, ctx, acct, subscriptionID, now)
 	return err
 }
 
 // syncSubscriptionReadLocked is syncSubscriptionLocked answering the
 // deciding read too: nil when the provider has no such subscription. The
-// retirement gate judges what it shows.
-func (s *Server) syncSubscriptionReadLocked(h billingHold, ctx context.Context, acct *Account, subscriptionID string, now time.Time) (*billing.Subscription, error) {
+// retirement gate judges what it shows, and which subscription it was.
+func (s *Server) syncSubscriptionReadLocked(h billingHold, ctx context.Context, acct *Account, subscriptionID string, now time.Time) (*billing.Subscription, billing.SubscriptionKind, error) {
 	cfg := s.billing.cfg
 	ctx = s.billingClock(ctx)
 	sub, err := cfg.Provider.Subscription(ctx, subscriptionID)
 	if errors.Is(err, billing.ErrNotFound) {
 		if err := s.restoreStallsForMissingLocked(h, ctx, subscriptionID, now); err != nil {
-			return nil, err
+			return nil, billing.SubUnknown, err
 		}
-		return nil, s.subscriptionMissing(subscriptionID, now)
+		return nil, billing.SubUnknown, s.subscriptionMissing(ctx, subscriptionID, now)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("billing: reading subscription %s: %w", subscriptionID, err)
+		return nil, billing.SubUnknown, fmt.Errorf("billing: reading subscription %s: %w", subscriptionID, err)
 	}
 	// The provider has the subscription: a missing-subscription problem
 	// for it is resolved (Astra round 2 finding 3), so a close racing this
 	// sync finds it closed rather than ending a live purchase.
 	if err := s.store.ResolveBillingProblem(acct.ID, sub.ID, problemSubscriptionMissing,
 		"the provider has the subscription again", now); err != nil {
-		return nil, err
+		return nil, billing.SubUnknown, err
 	}
 	prev, err := s.store.BillingAccount(acct.ID)
 	if err != nil {
-		return nil, err
+		return nil, billing.SubUnknown, err
 	}
 	if prev == nil || prev.Customer != sub.Customer {
 		// The customer changed between the two reads: settle it next time.
-		return nil, fmt.Errorf("billing: subscription %s changed customer during the sync", subscriptionID)
+		return nil, billing.SubUnknown, fmt.Errorf("billing: subscription %s changed customer during the sync", subscriptionID)
 	}
-	if sub.Role == "" && prev.Subscription != "" && prev.Subscription != sub.ID && liveState(prev.State) && liveState(sub.State) {
-		old, err := cfg.Provider.Subscription(ctx, prev.Subscription)
-		switch {
-		case errors.Is(err, billing.ErrNotFound):
-			// The recorded one is unknown to the provider: it is not shown
-			// to have ended, so this one is still a second subscription.
-		case err != nil:
-			return nil, fmt.Errorf("billing: reading the recorded subscription %s before adopting %s: %w", prev.Subscription, subscriptionID, err)
-		default:
-			prev.State, prev.ProviderStatus = old.State, old.ProviderStatus
-		}
-	}
-	if err := s.applyBillingRead(ctx, acct, prev, sub, now); err != nil {
-		return nil, err
+	kind, err := s.applyReadLocked(h, ctx, acct, prev, sub, now)
+	if err != nil {
+		return nil, kind, err
 	}
 	if err := s.settleOpsLocked(h, acct, sub, now); err != nil {
-		return nil, err
+		return nil, kind, err
 	}
-	return sub, s.restoreCheckLocked(h, ctx, acct, sub, now)
+	return sub, kind, s.restoreCheckLocked(h, ctx, acct, sub, now)
+}
+
+// refreshPrevLocked reads the recorded plan's subscription again before sub
+// is compared with it, when both look live: events arrive out of order, and
+// the stored state may be older than the provider's (Astra finding 1).
+func (s *Server) refreshPrevLocked(h billingHold, ctx context.Context, prev *billingAccount, sub *billing.Subscription) error {
+	_ = h
+	if prev.Subscription == "" || prev.Subscription == sub.ID || !liveState(prev.State) || !liveState(sub.State) {
+		return nil
+	}
+	old, err := s.billing.cfg.Provider.Subscription(ctx, prev.Subscription)
+	switch {
+	case errors.Is(err, billing.ErrNotFound):
+		// The recorded one is unknown to the provider: it is not shown to
+		// have ended, so sub is still a second subscription.
+		return nil
+	case err != nil:
+		return fmt.Errorf("billing: reading the recorded subscription %s before adopting %s: %w", prev.Subscription, sub.ID, err)
+	}
+	prev.State, prev.ProviderStatus = old.State, old.ProviderStatus
+	return nil
 }
 
 // refreshLocked is the plain sync of the account's recorded subscription
@@ -308,7 +306,7 @@ func (s *Server) refreshLocked(h billingHold, ctx context.Context, acct *Account
 		if err := s.restoreStallsForMissingLocked(h, ctx, prev.Subscription, now); err != nil {
 			return nil, nil, err
 		}
-		return prev, nil, s.subscriptionMissing(prev.Subscription, now)
+		return prev, nil, s.subscriptionMissing(ctx, prev.Subscription, now)
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("billing: reading subscription %s: %w", prev.Subscription, err)
@@ -352,7 +350,7 @@ func (s *Server) allowanceLocked(h billingHold, ctx context.Context, acct *Accou
 	if sub == nil || !sub.Live || sub.State != billing.StatePaid {
 		return nil, nil, billing.Purchase{}, errAllowanceEnded
 	}
-	purchase, unrecognised := billing.Recognise(sub, s.billing.cfg.Prices, s.cfg.PlanCatalog, s.billing.cfg.Book.Version)
+	purchase, unrecognised := s.planPurchase(sub)
 	if unrecognised != nil || b == nil || b.Subscription != sub.ID || !b.PaidPeriodEnd.Equal(sub.PeriodEnd) {
 		return nil, nil, billing.Purchase{}, errAllowanceMismatch
 	}
@@ -364,7 +362,7 @@ func (s *Server) allowanceLocked(h billingHold, ctx context.Context, acct *Accou
 // transition). The caller holds the billing account lock.
 func (s *Server) applyBillingRead(ctx context.Context, acct *Account, prev *billingAccount, sub *billing.Subscription, now time.Time) error {
 	cfg := s.billing.cfg
-	purchase, unrecognised := billing.Recognise(sub, cfg.Prices, s.cfg.PlanCatalog, cfg.Book.Version)
+	purchase, unrecognised := s.planPurchase(sub)
 	d := decideBilling(billingInput{
 		Prev: prev, Sub: sub, Purchase: purchase, Unrecognised: unrecognised,
 		AccountSqid: acct.Sqid, LiveMode: cfg.LiveMode, DefaultPlan: s.cfg.PlanCatalog.DefaultPlan,
@@ -390,6 +388,9 @@ func (s *Server) applyBillingRead(ctx context.Context, acct *Account, prev *bill
 	if d.Problem != nil {
 		return s.openBillingProblem(acct.ID, acct.Sqid, sub.ID, d.Problem.Reason, d.Problem.Detail, now)
 	}
+	if d.Save && sub.State == billing.StatePaid {
+		return s.resolveUnrecognised(acct.ID, sub.ID, now)
+	}
 	return nil
 }
 
@@ -399,10 +400,15 @@ func (s *Server) applyBillingRead(ctx context.Context, acct *Account, prev *bill
 // deduplicated subscription_missing problem and keeps the paid limits
 // while an operator looks; closing that problem, with the provider still
 // answering not found, ends the subscription (endMissingSubscription).
-func (s *Server) subscriptionMissing(subscriptionID string, now time.Time) error {
+func (s *Server) subscriptionMissing(ctx context.Context, subscriptionID string, now time.Time) error {
 	b, err := s.store.BillingAccountBySubscription(subscriptionID)
 	if err != nil {
 		return err
+	}
+	if b == nil {
+		if boxes, err := s.endMissingBoxes(ctx, subscriptionID, now); err != nil || boxes {
+			return err
+		}
 	}
 	if b == nil || !liveState(b.State) {
 		log.Printf("console: billing: subscription %s not found at the provider; nothing changed", subscriptionID)

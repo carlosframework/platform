@@ -26,6 +26,13 @@ type BillingConfig struct {
 	// Rates is where the daily euro reference rates come from
 	// (billingRatesPass); nil fetches none.
 	Rates fxrate.Source
+	// Boxes is the monthly prices of managed boxes
+	// (CARLOS_BILLING_BOX_PRICES). nil was never configured: nobody pays for
+	// boxes and none needs a place. BoxesBroken is configured but unreadable:
+	// no box is sold or created until it is corrected, and yearly billing
+	// carries on.
+	Boxes       *billing.BoxPrices
+	BoxesBroken bool
 }
 
 // billingRuntime is a server's billing state. ready is set once the
@@ -35,7 +42,10 @@ type BillingConfig struct {
 type billingRuntime struct {
 	cfg   *BillingConfig
 	ready atomic.Bool
-	locks keyedLocks
+	// boxesReady is set once the provider agrees with the box prices.
+	// Selling needs it. Recognising a place already paid for doesn't.
+	boxesReady atomic.Bool
+	locks      keyedLocks
 	// monotonic is the monotonic source every request's ClockRecorder reads
 	// (plans 6b, Invariant 9): nil is the process's own clock; tests inject
 	// the Fake's so provider time can be aged without waiting.

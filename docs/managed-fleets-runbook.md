@@ -40,6 +40,50 @@ Before rolling back, set `enabled` to `false` in the complete settings file and 
 Wait for open operations to finish. Then clear the list, check that `show` still reports `"enabled": false`
 and roll back. Leave managed fleets disabled until the console can enforce the list again.
 
+## Charge for managed boxes
+
+Once you set box prices, an account can only create the boxes it pays for. Owners buy them by the month on the
+Billing page. The deployment's own account doesn't pay.
+
+### Set the prices
+
+1. In Stripe, make a monthly price for every size in every currency your plans are sold in. Give each price the
+   metadata `price_key`, such as `boxes/small/eur`.
+2. Put them in `CARLOS_BILLING_BOX_PRICES` in the console's environment file, on one line, and restart the console:
+
+   ```
+   {"sell": true, "sizes": {"small": {"usd": {"price": "price_...", "amount": 1000, "earlier": []}, "eur": {...}, "gbp": {...}}}, "about": {"small": "2 GB of memory"}}
+   ```
+
+`amount` is in cents or pence, before tax, and must match the price in Stripe. `about` is the line owners see under
+the size. To change a price, put the new one in `price` and add the old ID to the list in `earlier`. Accounts that
+already pay keep the old price.
+
+If the console can't use the prices, nobody can buy or create a box until you fix them. Yearly plans carry on as
+usual. The console's log says what is wrong.
+
+To stop selling boxes, change `"sell"` to `false`. Leave the rest of the setting in place. If you remove it, the
+console forgets what accounts have paid for and stops checking.
+
+### Leave room for every account
+
+An account can't buy more boxes than `account_limit` in the managed fleet settings. The console doesn't add up what
+all accounts have bought, so keep `ceiling` high enough for every account you let in. Otherwise someone can pay for
+a box and then find they can't create it. If that happens, raise `ceiling`.
+
+### Give an account fewer boxes
+
+1. Remove the account from `allow_accounts`. If every account is allowed, list all the others instead.
+2. Run `carlos fleets show` for each of its managed fleets and wait for any open work to finish.
+3. Check that it has no more boxes of that size than it will pay for. If it has, ask an owner to remove some first.
+4. In Stripe, lower the quantity on its box subscription and turn off prorating, so nothing is refunded.
+5. Put `allow_accounts` back as it was. The Billing page shows the new number within an hour.
+
+### Don't roll back past paid boxes
+
+Once an account has paid for a box, don't roll the console back to a release from before paid boxes. An older
+console doesn't check what an account pays for, and it can mistake a box subscription for a yearly plan.
+
 ## A machine was terminated in the cloud account
 
 `carlos fleets show <fleet>` first says the box is not reporting and the console is checking its machine. Once the
@@ -270,28 +314,49 @@ would take it for a box that never came up, and terminate its machine. If it lis
 `CARLOS_MANAGED_FLEETS_BACKEND`, so that it cannot touch a machine, and escalate on #457. Do not set it again until
 that is settled.
 
-If it prints nothing, start the console as usual. Then:
+If it prints nothing, take `CARLOS_MANAGED_FLEETS_BACKEND` out of the console's environment file, then start the
+console. Without it, the console can't touch a machine, and nobody can buy or create a box.
 
-1. Set `enabled` to `false` in the managed fleet settings. That stops new requests while you check.
-2. Wait until any open work has finished. On the console's machine, this must print nothing. It can take an hour or
+1. Set `enabled` to `false` in the managed fleet settings. That keeps new requests stopped once the setting is back.
+2. If accounts pay for boxes, work through "Check who paid for boxes" below.
+3. Put `CARLOS_MANAGED_FLEETS_BACKEND` back and restart the console. Accounts still can't create boxes, because
+   `enabled` is `false`.
+4. Wait until any open work has finished. On the console's machine, this must print nothing. It can take an hour or
    more:
 
    ```sh
    sqlite3 -readonly /data/console/console.db "SELECT fleet, id FROM managed_ops WHERE state = 'open'"
    ```
 
-3. Wait for the next orphan sweep that starts after that. Sweeps run once an hour, and an earlier one can miss a
+5. Wait for the next orphan sweep that starts after that. Sweeps run once an hour, and an earlier one can miss a
    machine.
-4. Settle each finding as described in "Orphan sweep findings" below. A machine with no box record is probably a box
+6. Settle each finding as described in "Orphan sweep findings" below. A machine with no box record is probably a box
    launched after the backup. Ask the member before you terminate it.
-5. Run `carlos fleets show` for each managed fleet, or ask a member to. If it reports `unrecorded_fleet_access_key`,
+7. Run `carlos fleets show` for each managed fleet, or ask a member to. If it reports `unrecorded_fleet_access_key`,
    follow the section above.
-6. Let accounts back in as you finish them. Put the ones you have checked in `allow_accounts` and set `enabled` to
+8. Let accounts back in as you finish them. Put the ones you have checked in `allow_accounts` and set `enabled` to
    `true`. An account whose only finding is a missing machine can go in too, because its member may have to add a box
    to settle it. When every account is done, set both back to what they were.
 
 Until you finish, an account can look empty while one of its machines is still running. Do not delete an account that
 has had managed fleets. If a member deletes theirs, the sweep still reports the machine.
+
+### Check who paid for boxes
+
+The restored database has forgotten any purchase made after the backup. Stripe still has them.
+
+1. Wait until an hour after the old console stopped. By then every payment page it opened has expired.
+2. Run `carlos billing problems` and settle each one that is about a box subscription or an unfinished change.
+3. In Stripe, list the subscriptions with the metadata `role` set to `boxes`. Check that the console has the same
+   Stripe customer for each account:
+
+   ```sh
+   sqlite3 -readonly /data/console/console.db "SELECT a.sqid, b.customer FROM billing_accounts b JOIN accounts a ON a.id = b.account_id WHERE b.customer != ''"
+   ```
+
+4. If a customer is missing or different, keep that account out of `allow_accounts` and escalate on #457. Otherwise
+   there is nothing to correct: the console asks Stripe what an account pays for each time it sells or creates a
+   box.
 
 ## Delete a removed fleet's storage
 

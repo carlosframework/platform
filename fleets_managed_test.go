@@ -87,7 +87,7 @@ func TestManagedCLIPreviewAndRetry(t *testing.T) {
 		}
 		if strings.HasSuffix(r.URL.Path, "managed-plan") {
 			previews++
-			fmt.Fprint(w, `{"region":"eu-west-1","size":"large","instance_type":"m7g.large","boxes":2}`)
+			fmt.Fprint(w, `{"region":"eu-west-1","size":"large","instance_type":"m7g.large","boxes":2,"places":{"size":"large","paid":3,"used":1}}`)
 			return
 		}
 		posts++
@@ -113,6 +113,9 @@ func TestManagedCLIPreviewAndRetry(t *testing.T) {
 	err := s.runManagedFleet(context.Background(), apiAcct{Seg: "chosen", Exact: true}, "production", "create", "eu-west-1", "large", "aaaaaaaaaaaaaaaaaaaaaa", 2, &buf)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), fmt.Sprintf(msgFleetPlaces, 3, "large boxes", 1)) {
+		t.Errorf("the preview doesn't show what is paid for: %s", &buf)
 	}
 	if posts != 2 || previews != 1 || !strings.Contains(buf.String(), "m8g.large") {
 		t.Fatalf("posts %d previews %d output %s", posts, previews, &buf)

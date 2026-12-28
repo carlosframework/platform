@@ -153,6 +153,24 @@ func (s *Server) reserveManagedFleetChecked(ctx context.Context, r managedReques
 	// boxes to its last write, so a reservation is either seen by that check
 	// or finds the account retired below.
 	defer s.lockPlatformLifecycle(r.Account)()
+	// A replay is answered before the account's places are read.
+	if op, bs, found, e := s.store.lookupManagedRequest(ctx, r); found || e != nil {
+		return op, bs, found, e
+	}
+	acct, e := s.store.AccountBySqidContext(ctx, r.Account)
+	if e != nil {
+		return managedOp{}, nil, false, managedRefusal(503, msgManagedAccountUnreadable, "")
+	}
+	if acct != nil {
+		places, release, e := s.holdBoxPlaces(ctx, acct, time.Now())
+		if e != nil {
+			return managedOp{}, nil, false, e
+		}
+		defer release()
+		r.Places = places
+	} else if s.boxPlacesNeeded() {
+		r.Places = &boxPlaces{} // an account that isn't there paid for nothing
+	}
 	defer s.lockFleet(r.Fleet)()
 	if op, bs, found, e := s.store.lookupManagedRequest(ctx, r); found || e != nil {
 		return op, bs, found, e

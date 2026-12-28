@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -167,6 +169,26 @@ func collectingOf(status, latestInvoiceStatus string, pendingUpdate bool) bool {
 	}
 }
 
+// periodPaidOf is whether the running period has been paid for. Stripe drafts
+// a renewal's invoice for about an hour before it charges, and that hour
+// counts as paid. A change made with pending_if_incomplete applies only once
+// its own invoice is paid, so an unpaid one says nothing about the period.
+// Anything not named here isn't paid.
+func periodPaidOf(status, reason, invoice string) bool {
+	if status != "active" {
+		return false
+	}
+	switch reason {
+	case "subscription_create":
+		return invoice == "paid"
+	case "subscription_cycle":
+		return invoice == "paid" || invoice == "draft"
+	case "subscription_update":
+		return true
+	}
+	return false
+}
+
 // ParseEvent verifies a delivery's signature and reduces it to what to
 // read. Nothing else from the body is used.
 func (p *Provider) ParseEvent(raw []byte, header http.Header, now time.Time) (billing.Event, error) {
@@ -271,7 +293,9 @@ func subscriptionOf(s *Subscription, date time.Time) *billing.Subscription {
 		RenewalFailing:    s.Status == "past_due",
 		Currency:          s.Currency,
 		LiveMode:          s.LiveMode,
+		PeriodStart:       s.CurrentPeriodStart,
 		PeriodEnd:         s.CurrentPeriodEnd,
+		PeriodPaid:        periodPaidOf(s.Status, s.LatestInvoiceReason, s.LatestInvoiceStatus),
 		CancelAtPeriodEnd: s.CancelAtPeriodEnd,
 		ItemsComplete:     !s.ItemsHasMore,
 		PendingUpdate:     s.PendingUpdate,
@@ -327,12 +351,8 @@ func (p *Provider) Check(ctx context.Context, book *plans.PriceBook, prices bill
 		if products[price.ProductID] {
 			continue
 		}
-		product, err := p.client.GetProduct(ctx, price.ProductID)
-		if err != nil {
-			return fmt.Errorf("billing check: price %s: reading its product: %w", key, err)
-		}
-		if !product.Active || product.LiveMode != p.liveMode {
-			return fmt.Errorf("billing check: price %s: its product is archived or in the other mode", key)
+		if err := p.checkProduct(ctx, price.ProductID, key); err != nil {
+			return err
 		}
 		products[price.ProductID] = true
 	}
@@ -343,6 +363,44 @@ func (p *Provider) Check(ctx context.Context, book *plans.PriceBook, prices bill
 		if err := p.checkHouseCoupon(ctx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// CheckBoxPrices is Check's price half for the monthly box prices: each one
+// on sale has the shape priceShapeProblem asks for, on an active product.
+func (p *Provider) CheckBoxPrices(ctx context.Context, bp *billing.BoxPrices) error {
+	products := map[string]bool{}
+	for _, size := range slices.Sorted(maps.Keys(bp.Sizes)) {
+		for _, currency := range slices.Sorted(maps.Keys(bp.Sizes[size])) {
+			want, key := bp.Sizes[size][currency], billing.BoxPriceRef{Size: size, Currency: currency}.Key()
+			price, err := p.client.GetPrice(ctx, want.Price)
+			if err != nil {
+				return fmt.Errorf("billing check: price %s: %w", key, err)
+			}
+			if why := p.priceShapeProblem(price, key, currency, want.Amount, "month"); why != "" {
+				return fmt.Errorf("billing check: price %s: %s", key, why)
+			}
+			if products[price.ProductID] {
+				continue
+			}
+			if err := p.checkProduct(ctx, price.ProductID, key); err != nil {
+				return err
+			}
+			products[price.ProductID] = true
+		}
+	}
+	return nil
+}
+
+// checkProduct is a price's product: active and in this mode.
+func (p *Provider) checkProduct(ctx context.Context, id, key string) error {
+	product, err := p.client.GetProduct(ctx, id)
+	if err != nil {
+		return fmt.Errorf("billing check: price %s: reading its product: %w", key, err)
+	}
+	if !product.Active || product.LiveMode != p.liveMode {
+		return fmt.Errorf("billing check: price %s: its product is archived or in the other mode", key)
 	}
 	return nil
 }
@@ -432,19 +490,27 @@ func (p *Provider) priceProblem(price *Price, ref billing.PriceRef, book *plans.
 	} else {
 		want, ok = book.PlanPrice(ref.Name, ref.Currency)
 	}
-	switch {
-	case !ok:
+	if !ok {
 		return "the book does not price it"
+	}
+	return p.priceShapeProblem(price, ref.Key(), ref.Currency, want, "year")
+}
+
+// priceShapeProblem is what every price sold here must be: active, in this
+// mode and currency, at the amount wanted, once every interval, licensed,
+// per unit, tax exclusive, and carrying its own key. "" is no problem.
+func (p *Provider) priceShapeProblem(price *Price, key, currency string, amount int64, interval string) string {
+	switch {
 	case !price.Active:
 		return "not active"
 	case price.LiveMode != p.liveMode:
 		return "in the other mode"
-	case price.Currency != ref.Currency:
+	case price.Currency != currency:
 		return "in another currency"
-	case price.UnitAmount != want:
-		return "its amount is not the book's"
-	case price.Recurring.Interval != "year" || price.Recurring.IntervalCount != 1:
-		return "not billed once a year"
+	case price.UnitAmount != amount:
+		return "its amount is not the one configured"
+	case price.Recurring.Interval != interval || price.Recurring.IntervalCount != 1:
+		return "not billed once a " + interval
 	case price.Recurring.UsageType != "licensed":
 		return "not licensed"
 	case price.BillingScheme != "per_unit":
@@ -455,7 +521,7 @@ func (p *Provider) priceProblem(price *Price, ref billing.PriceRef, book *plans.
 		return "has a quantity transform"
 	case !priceCurrencyOptionsAreOwn(price):
 		return "has another currency option"
-	case price.Metadata["price_key"] != ref.Key():
+	case price.Metadata["price_key"] != key:
 		return "its metadata price_key is not its key"
 	}
 	return ""

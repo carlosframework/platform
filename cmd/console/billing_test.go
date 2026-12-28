@@ -241,3 +241,40 @@ func TestBillingConfigPortalAndCoupon(t *testing.T) {
 		t.Fatalf("coupon: %+v, %v", cfg, err)
 	}
 }
+
+func TestBillingConfigBoxPrices(t *testing.T) {
+	const good = `{"sell":true,"sizes":{"small":{"usd":{"price":"price_bu","amount":1},"eur":{"price":"price_be","amount":1},"gbp":{"price":"price_bg","amount":1}}}}`
+	for name, tc := range map[string]struct {
+		raw           string
+		boxes, broken bool
+	}{
+		"unset":     {"", false, false},
+		"good":      {good, true, false},
+		"malformed": {`{"sell":`, false, true},
+		"null":      {`null`, false, true},
+	} {
+		env := billingEnv(t)
+		env["CARLOS_BILLING_BOX_PRICES"] = tc.raw
+		cfg, err := billingConfig(getenvFrom(env), billingCatalog(t))
+		if err != nil {
+			t.Fatalf("%s: yearly billing stopped: %v", name, err)
+		}
+		if (cfg.Boxes != nil) != tc.boxes || cfg.BoxesBroken != tc.broken {
+			t.Errorf("%s: boxes %v, broken %v", name, cfg.Boxes, cfg.BoxesBroken)
+		}
+	}
+	// A box price that is also a yearly one could make either subscription
+	// look like the other.
+	env := billingEnv(t)
+	var yearly map[string]string
+	if err := json.Unmarshal([]byte(env["CARLOS_BILLING_PRICES"]), &yearly); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range yearly {
+		env["CARLOS_BILLING_BOX_PRICES"] = strings.Replace(good, "price_bu", id, 1)
+		break
+	}
+	if cfg, err := billingConfig(getenvFrom(env), billingCatalog(t)); err != nil || cfg.Boxes != nil || !cfg.BoxesBroken {
+		t.Errorf("a yearly price as a box price: %+v, %v", cfg, err)
+	}
+}

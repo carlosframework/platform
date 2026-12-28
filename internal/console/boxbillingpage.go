@@ -1,0 +1,171 @@
+package console
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/billing"
+	"github.com/carlosframework/platform/internal/plans"
+)
+
+// boxesView is the Billing page's Boxes section. It is built from what the
+// console stored: a page view makes no provider request.
+type boxesView struct {
+	Lede   string   // what a box is, for an account that has none
+	States []string // what is going on with the ones it has
+	Sizes  []boxSizeView
+	Button string
+	Stop   string // what stopping does, "" when there is nothing to stop
+}
+
+type boxSizeView struct {
+	Name, Label, About, Price, Use string
+	Form                           bool // an owner can buy this size now
+	Value, Min, Max                int
+}
+
+// boxesViewFor is the section, nil for an account that neither has boxes nor
+// can buy any.
+func (s *Server) boxesViewFor(ctx context.Context, acct *Account, in billingPageInput) (*boxesView, error) {
+	prices := s.billing.cfg.Boxes
+	if prices == nil || in.Exempt {
+		return nil, nil
+	}
+	box, err := s.store.BoxBilling(ctx, acct.ID)
+	if err != nil {
+		return nil, err
+	}
+	live := box != nil && box.Live
+	if !live {
+		box = &boxBilling{}
+	}
+	snap, err := s.managedSnapshot(ctx)
+	if err != nil {
+		log.Printf("console: billing page %s: managed fleet settings: %v", acct.Sqid, err)
+		snap = managedConfigSnapshot{} // nothing on sale
+	}
+	sale := map[string]bool{}
+	for size := range prices.Sizes {
+		sale[size] = s.boxSaleRefusal(acct, in.Billing, snap, size) == nil
+	}
+	onSale := slices.Contains(slices.Collect(maps.Values(sale)), true)
+	if !live && (!onSale || !in.Owner) {
+		return nil, nil
+	}
+	used, err := managedPlacesUsed(ctx, s.store.db, acct.Sqid)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := s.store.CheckoutIntentOf(acct.ID, billing.RoleBoxes)
+	if err != nil {
+		return nil, err
+	}
+	var op *billingOp
+	if live {
+		if op, err = s.store.OutstandingOp(box.Subscription); err != nil {
+			return nil, err
+		}
+	}
+
+	v := &boxesView{Button: billingCopy["boxes.change"]}
+	waiting := op != nil || box.PendingUpdate || box.Collecting && box.PeriodPaid
+	acting := in.Owner && in.Ready && !in.Retiring
+	buying := acting && len(in.Problems) == 0 && !waiting && (!live || box.PeriodPaid && !box.CancelAtPeriodEnd)
+	if !live {
+		v.Lede, v.Button = billingCopy["boxes.lede"], billingCopy["boxes.buy"]
+		if intent != nil && !intentTerminal(intent) {
+			for _, size := range heldPacks(intent.Packs) {
+				v.States = append(v.States, fmt.Sprintf(billingCopy["boxes.state_open"], intent.Packs[size], boxCount(intent.Packs[size], size)))
+			}
+		}
+	} else {
+		v.States = boxStates(box, in, waiting, onSale)
+	}
+	total := 0
+	for _, n := range box.Places {
+		total += n
+	}
+	currency := box.Currency
+	if currency == "" && in.Billing != nil {
+		currency = in.Billing.Currency
+	}
+	// Cheapest first, as the plans are.
+	sizes := slices.SortedFunc(maps.Keys(prices.Sizes), func(a, b string) int {
+		if d := prices.Sizes[a][currency].Amount - prices.Sizes[b][currency].Amount; d != 0 {
+			return int(d)
+		}
+		return strings.Compare(a, b)
+	})
+	for _, size := range sizes {
+		paid := box.Places[size]
+		if !sale[size] && paid == 0 && used[size] == 0 {
+			continue
+		}
+		row := boxSizeView{Name: size, Label: plans.Capitalise(size), About: prices.About[size], Use: billingCopy["boxes.use_none"],
+			Price: fmt.Sprintf(billingCopy["boxes.price"], plans.FormatMinor(currency, prices.Sizes[size][currency].Amount)),
+			Value: max(paid, 0), Min: paid, Max: snap.accountLimit() - (total - paid)}
+		if paid > 0 || used[size] > 0 {
+			row.Use = fmt.Sprintf(billingCopy["boxes.use"], used[size], paid)
+		}
+		if !live {
+			row.Value, row.Min = 1, 1
+		} else if slices.Contains(box.Earlier, size) {
+			row.Price = "" // what it was sold at, which isn't today's price
+		}
+		row.Form = buying && sale[size] && row.Max > paid
+		v.Sizes = append(v.Sizes, row)
+	}
+	if live && acting && !waiting && !box.CancelAtPeriodEnd {
+		v.Stop = fmt.Sprintf(billingCopy["boxes.stop_hint"], billingDate(box.PeriodEnd))
+		names, err := s.managedBoxNames(ctx, acct.Sqid)
+		if err != nil {
+			return nil, err
+		}
+		if names != "" {
+			v.Stop += " " + fmt.Sprintf(billingCopy["boxes.stop_names"], names)
+		}
+	}
+	return v, nil
+}
+
+// boxStates is what an owner or member should know about the boxes the
+// account pays for, the most pressing first.
+func boxStates(box *boxBilling, in billingPageInput, waiting, onSale bool) []string {
+	var out []string
+	switch {
+	case waiting:
+		out = append(out, billingCopy["boxes.state_waiting"])
+	case !box.PeriodPaid:
+		out = append(out, billingCopy["boxes.state_unpaid"])
+	}
+	noPlan := in.Billing == nil || in.Billing.State != billing.StatePaid
+	switch {
+	case box.CancelAtPeriodEnd:
+		return append(out, fmt.Sprintf(billingCopy["boxes.state_ending"], billingDate(box.PeriodEnd)))
+	case noPlan:
+		out = append(out, billingCopy["boxes.state_no_plan"])
+	case !onSale:
+		out = append(out, billingCopy["boxes.state_off"])
+	}
+	if box.PeriodPaid {
+		out = append(out, fmt.Sprintf(billingCopy["boxes.renews"], billingDate(box.PeriodEnd)))
+	}
+	return out
+}
+
+// managedBoxNames is the account's running boxes as "fleet/box-1, ...".
+func (s *Server) managedBoxNames(ctx context.Context, account string) (string, error) {
+	boxes, err := managedLoadBoxes(ctx, s.store.db, `WHERE account=? AND state!='terminated'`, account)
+	if err != nil {
+		return "", err
+	}
+	var names []string
+	for _, b := range boxes {
+		names = append(names, b.Fleet+"/"+b.Label)
+	}
+	return strings.Join(names, ", "), nil
+}

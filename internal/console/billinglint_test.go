@@ -23,7 +23,7 @@ func billingSourceFile(name string) bool {
 	if strings.HasSuffix(name, "_test.go") {
 		return false
 	}
-	return strings.HasPrefix(name, "billing") || strings.HasPrefix(name, "apibilling")
+	return strings.HasPrefix(name, "billing") || strings.HasPrefix(name, "apibilling") || strings.HasPrefix(name, "boxb") || strings.HasPrefix(name, "boxplaces")
 }
 
 // parsePackageSources parses every non-test .go file of this package.

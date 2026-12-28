@@ -224,6 +224,7 @@ type billingView struct {
 	Success   *billingSuccess
 	Buy       *billingBuyView
 	Change    *billingChangeView
+	Boxes     *boxesView     // the managed boxes, nil where there are none to show
 	StartOver []billingField // the open intent's own request, for Start over
 }
 
@@ -370,6 +371,11 @@ func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 	view := s.billingViewFor(r, in, st)
 	if view.Success = billingSuccessFor(r.URL.Query().Get("done"), acct, in, st, view); view.Success != nil {
 		s.renderBillingSuccess(w, r, view)
+		return
+	}
+	if view.Boxes, err = s.boxesViewFor(r.Context(), acct, in); err != nil {
+		log.Printf("console: billing page %s: boxes: %v", acct.Sqid, err)
+		s.renderMessage(w, r, http.StatusInternalServerError, billingCopy["error.title"], billingCopy["page.read_failed"])
 		return
 	}
 	view.Eyebrow = fmt.Sprintf(billingCopy["page.eyebrow"], acct.Name)

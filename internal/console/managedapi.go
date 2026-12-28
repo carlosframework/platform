@@ -78,7 +78,8 @@ func (s *Server) managedAPIError(w http.ResponseWriter, err error) {
 		writeJSON(w, refusal.Status, struct {
 			Error     string `json:"error"`
 			Operation string `json:"operation,omitempty"`
-		}{refusal.Reason, refusal.OpID})
+			Code      string `json:"code,omitempty"`
+		}{refusal.Reason, refusal.OpID, refusal.Code})
 		return
 	}
 	log.Printf("console: managed fleet: %v", err)
@@ -325,7 +326,22 @@ func (s *Server) handleAPIManagedFleetPlan(w http.ResponseWriter, r *http.Reques
 		jsonError(w, 409, err.Error())
 		return
 	}
-	writeJSON(w, 200, fleetShowPlan{Region: req.Region, Size: req.Size, InstanceType: resolved.Launch.InstanceType, Boxes: req.Boxes})
+	places, release, err := s.holdBoxPlaces(r.Context(), acct, time.Now())
+	if err != nil {
+		s.managedAPIError(w, err)
+		return
+	}
+	defer release()
+	if err := places.refuse(r.Context(), s.store.db, req.Account, req.Size, req.Boxes); err != nil {
+		s.managedAPIError(w, err)
+		return
+	}
+	out := fleetShowPlan{Region: req.Region, Size: req.Size, InstanceType: resolved.Launch.InstanceType, Boxes: req.Boxes}
+	if out.Places, err = s.showPlaces(r.Context(), req.Account, req.Size); err != nil {
+		s.managedAPIError(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
 }
 
 // Preview does not insert a request alias. Only the mutating POST joins an operation.

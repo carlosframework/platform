@@ -129,7 +129,8 @@ type Fake struct {
 	// Reads return it as it is; Send wraps it in billing.ErrNoResponse.
 	Err error
 	// CheckErr fails only the readiness check.
-	CheckErr error
+	CheckErr    error
+	BoxCheckErr error // what CheckBoxPrices answers
 	// Calls counts every request but ParseEvent. It equals the sum of
 	// CallsBy.
 	Calls int
@@ -676,6 +677,22 @@ func (f *Fake) Check(ctx context.Context, _ *plans.PriceBook, _ billing.PriceMap
 	return f.CheckErr
 }
 
+// CheckBoxPrices answers BoxCheckErr.
+func (f *Fake) CheckBoxPrices(ctx context.Context, _ *billing.BoxPrices) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.begin("CheckBoxPrices")
+	defer f.end()
+	if f.Err != nil {
+		return f.Err
+	}
+	if f.timedOut() {
+		return fmt.Errorf("%w: timed out before headers", billing.ErrNoResponse)
+	}
+	f.respond(ctx)
+	return f.BoxCheckErr
+}
+
 // ---- 6b's reads ----
 
 // LiveSubscriptions pages through every subscription of customer, in id
@@ -853,6 +870,7 @@ type checkoutBody struct {
 	CancelURL   string                 `json:"cancel_url"`
 	Coupon      string                 `json:"coupon"`
 	ExpiresAt   int64                  `json:"expires_at"`
+	Role        string                 `json:"role,omitempty"`
 }
 
 type expireBody struct {
@@ -945,7 +963,7 @@ func (f *Fake) PrepareCheckout(req billing.CheckoutRequest) (billing.Prepared, e
 	return prepare(billing.PreparedCheckout, req.IdempotencyKey, &checkoutBody{
 		Customer: req.Customer, AccountSqid: req.AccountSqid, IntentID: req.IntentID, Book: req.Book, Currency: req.Currency,
 		Items: slices.Clone(req.Items), SuccessURL: req.SuccessURL, CancelURL: req.CancelURL, Coupon: req.Coupon,
-		ExpiresAt: unix(req.ExpiresAt),
+		ExpiresAt: unix(req.ExpiresAt), Role: req.Role,
 	})
 }
 
@@ -1203,11 +1221,11 @@ func (f *Fake) execute(body any) (billing.Result, error) {
 		id := f.nextID("cs")
 		s := &Session{
 			CheckoutInfo: billing.CheckoutInfo{ID: id, URL: "https://checkout.example.test/c/" + id, Customer: b.Customer,
-				IntentID: b.IntentID, State: billing.CheckoutOpen, ExpiresAt: fromUnix(b.ExpiresAt)},
+				IntentID: b.IntentID, Role: b.Role, State: billing.CheckoutOpen, ExpiresAt: fromUnix(b.ExpiresAt)},
 			Created: f.ProviderClock,
 			Request: billing.CheckoutRequest{Customer: b.Customer, AccountSqid: b.AccountSqid, IntentID: b.IntentID, Book: b.Book,
 				Currency: b.Currency, Items: slices.Clone(b.Items), SuccessURL: b.SuccessURL, CancelURL: b.CancelURL,
-				Coupon: b.Coupon, ExpiresAt: fromUnix(b.ExpiresAt)},
+				Coupon: b.Coupon, ExpiresAt: fromUnix(b.ExpiresAt), Role: b.Role},
 		}
 		f.Sessions[id] = s
 		info := s.CheckoutInfo
@@ -1384,7 +1402,7 @@ func (f *Fake) InvoiceReadFails(n int) {
 
 // Renew is the subscription reaching its period end: ProviderClock moves up
 // to the old period end if it is behind (never back). A renewing
-// subscription moves its period a year on, keeps its items, drops any
+// subscription moves its period a year on (a month for boxes), keeps its items, drops any
 // pending update, and gets a renewal invoice (ReasonCycle, PeriodStart the
 // old period end) of its items' quantities. One set to cancel at period
 // end ends instead. Then every request held by ApplyAfterRenewal applies.
@@ -1404,10 +1422,10 @@ func (f *Fake) Renew(subscription string) error {
 	}
 	if s.CancelAtPeriodEnd {
 		s.Live, s.State, s.ProviderStatus = false, billing.StateEnded, "canceled"
-		s.Billable, s.RenewalFailing = false, false
+		s.Billable, s.RenewalFailing, s.PeriodPaid = false, false, false
 	} else {
 		old := s.PeriodEnd
-		s.PeriodEnd = old.AddDate(1, 0, 0)
+		s.PeriodStart, s.PeriodEnd, s.PeriodPaid = old, periodAfter(s.Role, old), true
 		f.writeInvoice(s, ReasonCycle, old)
 	}
 	var keep []*lateSend
@@ -1420,6 +1438,15 @@ func (f *Fake) Renew(subscription string) error {
 	}
 	f.late = keep
 	return nil
+}
+
+// periodAfter is when a period that starts at from ends: boxes are paid for
+// by the month, and everything else by the year.
+func periodAfter(role string, from time.Time) time.Time {
+	if role == billing.RoleBoxes {
+		return from.AddDate(0, 1, 0)
+	}
+	return from.AddDate(1, 0, 0)
 }
 
 // PayPending is the buyer paying a pending update later: its items apply
@@ -1457,7 +1484,7 @@ func (f *Fake) ExpirePending(subscription string) error {
 
 // CompleteCheckout is the buyer paying an open session: it makes a live,
 // paid subscription of the session's items (period ending a year from the
-// provider clock, metadata naming the account), marks the session
+// provider clock, or a month for boxes, metadata naming the account), marks the session
 // complete, and returns the subscription's id. A session that is not open
 // (expired, completed, or past its expires_at) refuses.
 func (f *Fake) CompleteCheckout(sessionID string) (string, error) {
@@ -1471,8 +1498,8 @@ func (f *Fake) CompleteCheckout(sessionID string) (string, error) {
 	}
 	sub := &billing.Subscription{
 		ID: f.nextID("sub"), Customer: s.Customer, Account: s.Request.AccountSqid, ProviderStatus: "active",
-		State: billing.StatePaid, Live: true, Billable: true, Currency: s.Request.Currency, PeriodEnd: f.ProviderClock.AddDate(1, 0, 0),
-		ItemsComplete: true,
+		State: billing.StatePaid, Live: true, Billable: true, Currency: s.Request.Currency, Role: s.Request.Role,
+		PeriodStart: f.ProviderClock, PeriodEnd: periodAfter(s.Request.Role, f.ProviderClock), PeriodPaid: true, ItemsComplete: true,
 	}
 	for _, it := range s.Request.Items {
 		sub.Items = append(sub.Items, billing.Item{ItemID: f.nextID("si"), PriceID: it.PriceID, Quantity: it.Quantity, Currency: s.Request.Currency})

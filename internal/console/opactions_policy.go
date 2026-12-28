@@ -208,7 +208,7 @@ func (s *Server) moderatorMayTouch(ctx context.Context, policy *ModeratorPolicy,
 			}
 		}
 	}
-	live, err := s.accountSubscribed(acct.ID)
+	live, err := s.accountSubscribed(ctx, acct.ID)
 	if err != nil {
 		return err
 	}
@@ -238,14 +238,23 @@ func (s *Server) moderatorMayTouch(ctx context.Context, policy *ModeratorPolicy,
 	return nil
 }
 
-// accountSubscribed is whether the account has a subscription that is live
-// as the console last read it.
-func (s *Server) accountSubscribed(accountID int64) (bool, error) {
+// accountSubscribed is whether the account pays for something: its plan or
+// its boxes are live as the console last read them, or an open billing
+// problem names a subscription, which may be one it pays for and the console
+// didn't recognise.
+func (s *Server) accountSubscribed(ctx context.Context, accountID int64) (bool, error) {
 	b, err := s.store.BillingAccount(accountID)
-	if err != nil || b == nil {
+	if err != nil {
 		return false, err
 	}
-	return b.Subscription != "" && (b.Live || b.Collecting || liveState(b.State)), nil
+	if b != nil && b.Subscription != "" && (b.Live || b.Collecting || liveState(b.State)) {
+		return true, nil
+	}
+	box, err := s.store.BoxBilling(ctx, accountID)
+	if err != nil || (box != nil && box.Live) {
+		return err == nil, err
+	}
+	return s.store.OpenSubscriptionProblem(ctx, accountID)
 }
 
 // moderatorCredential is the credential a service principal acts with.

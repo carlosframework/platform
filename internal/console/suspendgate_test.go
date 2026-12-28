@@ -49,8 +49,9 @@ var offAllowed = map[string]string{
 	"POST /api/cli/apps/{account}/{app}/email/pause":   "an operator's door",
 	"POST /api/cli/apps/{account}/{app}/push/pause":    "an operator's door",
 
-	"POST /a/{sqid}/billing/portal":  "paying what is owed, and invoices",
-	"POST /a/{sqid}/billing/renewal": "cancelling",
+	"POST /a/{sqid}/billing/portal":     "paying what is owed, and invoices",
+	"POST /a/{sqid}/billing/renewal":    "cancelling",
+	"POST /a/{sqid}/billing/boxes/stop": "cancelling",
 
 	"POST /a/{sqid}/invite/revoke":                                    "takes access away",
 	"POST /a/{sqid}/services/revoke":                                  "takes a credential away",

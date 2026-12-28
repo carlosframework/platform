@@ -271,6 +271,9 @@ var routeDecls = []routeDecl{
 	// resuming renewal (billingchange.go). 404 with billing off.
 	{Pattern: "POST /a/{sqid}/billing/change", Handler: (*Server).handleBillingChange},
 	{Pattern: "POST /a/{sqid}/billing/renewal", Off: offAllow, Handler: (*Server).handleBillingRenewal},
+	// Managed boxes: an owner buys places, and stops them (boxbuying.go).
+	{Pattern: "POST /a/{sqid}/billing/boxes", Gate: gateNoHostClaim, Handler: (*Server).handleBillingBoxes},
+	{Pattern: "POST /a/{sqid}/billing/boxes/stop", Gate: gateNoHostClaim, Off: offAllow, Handler: (*Server).handleBillingBoxesStop},
 	// Plans 6b: an owner's way to the provider's locked portal for cards
 	// and invoices (billingportal.go). 404 with billing off.
 	{Pattern: "POST /a/{sqid}/billing/portal", Off: offAllow, Handler: (*Server).handleBillingPortal},

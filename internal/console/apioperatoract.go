@@ -370,7 +370,7 @@ func (s *Server) handleAPIOperatorAction(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	} else {
-		if v.Subscription, err = s.accountSubscribed(a.AccountID); err != nil {
+		if v.Subscription, err = s.accountSubscribed(r.Context(), a.AccountID); err != nil {
 			operatorReadFailed(w, "subscription", err)
 			return
 		}

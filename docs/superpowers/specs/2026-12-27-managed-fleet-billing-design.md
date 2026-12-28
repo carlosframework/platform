@@ -50,6 +50,8 @@ request. Self-service for those comes when customers ask for it.
    through the yearly plan's rules exactly as today. That includes a plan
    whose price is missing from the price map: it is still recorded with a
    problem, so correcting the map recovers it.
+   A plan already on record that someone edits into something else keeps what
+   it had, gains nothing more, and still ends when Stripe says it has.
 3. **What counts as paid.** Places are the quantities on the box subscription
    while Stripe calls it `active`. If its latest invoice is the first one or a
    renewal, that invoice must be paid, or be a renewal Stripe is still
@@ -71,8 +73,13 @@ request. Self-service for those comes when customers ask for it.
    allows fleets.
 6. **Before buying,** the console checks that managed fleets are on, that the
    account is allowed, that the size is on offer, and that the total stays
-   within the account's box limits. We don't sell a place that can't be used.
-   If we still can't deliver, an operator refunds the month in Stripe.
+   within the account's own box limit. It doesn't add up what every account
+   has bought (Paul, 2026-12-28): the operator lets accounts in one by one,
+   and sets the deployment's total to cover them. That total still applies
+   when a box is created. If we can't deliver, an operator raises it or
+   refunds the month in Stripe. An earlier checkout is never handed back
+   (Paul, 2026-12-28): it is closed, the plan is read again, and a new one is
+   made. Buying a place and creating a box ask the same plan check.
 7. **Buying.** The first purchase goes through Stripe Checkout. More places
    are charged at once for the rest of the month, using Stripe's
    `pending_if_incomplete`, so the quantity changes only when the payment

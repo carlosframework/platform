@@ -52,6 +52,7 @@ const (
 	opSeat    = "seat"    // a charged seat for one join; none since #1033, but an earlier one may still settle
 	opRestore = "restore" // a free raise back to the period's paid quantity
 	opRenewal = "renewal" // stop or resume renewal
+	opBoxes   = "boxes"   // a charged raise of paid box places
 )
 
 // opTarget is what a read must show for the operation to have applied:
@@ -613,7 +614,7 @@ func (s *Server) finishOpLocked(h billingHold, ctx context.Context, acct *Accoun
 		if err := s.restoreStallsForMissingLocked(h, ctx, op.Subscription, now); err != nil {
 			return opOutcome{}, err
 		}
-		return opOutcome{State: opUnresolved, Indeterminate: op.Indeterminate}, s.subscriptionMissing(op.Subscription, now)
+		return opOutcome{State: opUnresolved, Indeterminate: op.Indeterminate}, s.subscriptionMissing(ctx, op.Subscription, now)
 	}
 	if err != nil {
 		return opOutcome{}, fmt.Errorf("billing: reading subscription %s: %w", op.Subscription, err)
@@ -622,8 +623,12 @@ func (s *Server) finishOpLocked(h billingHold, ctx context.Context, acct *Accoun
 	if err != nil {
 		return opOutcome{}, err
 	}
-	if prev != nil && prev.Subscription == sub.ID && prev.Customer == sub.Customer {
-		if err := s.applyBillingRead(ctx, acct, prev, sub, now); err != nil {
+	box, err := s.store.BoxBilling(ctx, acct.ID)
+	if err != nil {
+		return opOutcome{}, err
+	}
+	if prev != nil && prev.Customer == sub.Customer && (prev.Subscription == sub.ID || (box != nil && box.Subscription == sub.ID)) {
+		if _, err := s.applyReadLocked(h, ctx, acct, prev, sub, now); err != nil {
 			return opOutcome{}, err
 		}
 	}
@@ -638,7 +643,9 @@ func (s *Server) finishOpLocked(h billingHold, ctx context.Context, acct *Accoun
 		return opOutcome{}, fmt.Errorf("billing: operation %s vanished: %w", op.ID, err)
 	}
 	*op = *cur
-	if op.State != opUnresolved {
+	// A charge for boxes is never sent again after the request that made it:
+	// only the owner's own confirmation charges, so it settles by reads.
+	if op.State != opUnresolved || op.Kind == opBoxes {
 		return opOutcome{State: op.State, Indeterminate: op.Indeterminate}, nil
 	}
 	pnow, err := s.providerNow(ctx)

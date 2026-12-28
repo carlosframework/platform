@@ -1106,7 +1106,7 @@ func TestPutCheckoutIntentGuards(t *testing.T) {
 // ---- fix round 1: indeterminate requests and the return -------------------------
 
 // flakyReads wraps the Fake so chosen session reads get no answer: fail is
-// asked before each CustomerCheckouts or Checkout read, and a failed read
+// asked before each CustomerCheckouts, LiveSubscriptions or Checkout read, and a failed read
 // never reaches the Fake (it is not counted).
 type flakyReads struct {
 	billing.Provider
@@ -1118,6 +1118,13 @@ func (p flakyReads) CustomerCheckouts(ctx context.Context, customer string, afte
 		return nil, fmt.Errorf("%w: test read lost", billing.ErrNoResponse)
 	}
 	return p.Provider.CustomerCheckouts(ctx, customer, after)
+}
+
+func (p flakyReads) LiveSubscriptions(ctx context.Context, customer string) ([]string, error) {
+	if p.fail("LiveSubscriptions") {
+		return nil, fmt.Errorf("%w: test read lost", billing.ErrNoResponse)
+	}
+	return p.Provider.LiveSubscriptions(ctx, customer)
 }
 
 func (p flakyReads) Checkout(ctx context.Context, id string) (billing.CheckoutInfo, error) {

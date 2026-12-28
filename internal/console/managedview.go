@@ -44,6 +44,8 @@ type fleetShowPlan struct {
 	Size         string `json:"size"`
 	InstanceType string `json:"instance_type,omitempty"`
 	Boxes        int    `json:"boxes"`
+	// Places is only there where a box needs one.
+	Places *fleetShowPlaces `json:"places,omitempty"`
 }
 
 type fleetShowOperation struct {
@@ -72,6 +74,8 @@ type fleetShowReply struct {
 	// Note is the fleet's own sentence: a managed fleet with no live box
 	// (none, or every one terminated) says how to add one (C33).
 	Note string `json:"note,omitempty"`
+	// Places is the account's, of this fleet's size, where a box needs one.
+	Places *fleetShowPlaces `json:"places,omitempty"`
 }
 
 func (s *Server) handleAPIFleetShow(w http.ResponseWriter, r *http.Request) {
@@ -389,6 +393,18 @@ func (s *Server) managedFleetView(ctx context.Context, account, name string, sel
 	}
 	if !slices.ContainsFunc(boxes, func(b managedBox) bool { return b.State != "terminated" }) {
 		out.Note = fmt.Sprintf(managedNoteNoBoxes, name)
+	}
+	// Every operation and box of a fleet has the one size.
+	size := ""
+	if len(ops) > 0 {
+		size = ops[0].Size
+	} else if len(boxes) > 0 {
+		size = boxes[0].Size
+	}
+	if size != "" {
+		if out.Places, err = s.showPlaces(ctx, account, size); err != nil {
+			return out, err
+		}
 	}
 	return out, nil
 }

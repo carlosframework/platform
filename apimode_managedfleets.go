@@ -44,6 +44,16 @@ type apiFleetShowPlan struct {
 	Size         string `json:"size"`
 	InstanceType string `json:"instance_type,omitempty"`
 	Boxes        int    `json:"boxes"`
+	// Places is only there where boxes are paid for.
+	Places *apiFleetShowPlaces `json:"places,omitempty"`
+}
+
+// apiFleetShowPlaces is how many boxes of a size the account pays for and
+// how many of those it uses.
+type apiFleetShowPlaces struct {
+	Size string `json:"size"`
+	Paid int    `json:"paid"`
+	Used int    `json:"used"`
 }
 type apiFleetShowOperation struct {
 	Plan      *apiFleetShowPlan `json:"plan,omitempty"`
@@ -67,6 +77,8 @@ type apiFleetShowReply struct {
 	// never a key or secret. Absent on a fleet that needs nothing.
 	CredentialState  string `json:"credential_state,omitempty"`
 	CredentialReason string `json:"credential_reason,omitempty"`
+	// Places is the account's, of this fleet's size, where boxes are paid for.
+	Places *apiFleetShowPlaces `json:"places,omitempty"`
 	// Note is the fleet's own sentence, such as how to add a box to a
 	// managed fleet with none live. Absent otherwise.
 	Note string `json:"note,omitempty"`
@@ -258,6 +270,21 @@ func printManagedPlan(w io.Writer, p *apiFleetShowPlan) {
 		typ = "pending allocation"
 	}
 	fmt.Fprintf(w, "Plan: %d boxes, region %s, size %s, instance type %s\n", p.Boxes, p.Region, p.Size, typ)
+	printManagedPlaces(w, p.Places)
+}
+
+// Approved with the Billing page's Boxes section (2026-12-28).
+const msgFleetPlaces = "Paid for: %d %s, %d in use"
+
+func printManagedPlaces(w io.Writer, p *apiFleetShowPlaces) {
+	if p == nil {
+		return
+	}
+	boxes := p.Size + " boxes"
+	if p.Paid == 1 {
+		boxes = p.Size + " box"
+	}
+	fmt.Fprintf(w, msgFleetPlaces+"\n", p.Paid, boxes, p.Used)
 }
 func (s *apiSession) runManagedFleet(ctx context.Context, a apiAcct, name, kind, region, size, requestID string, boxes int, w io.Writer) error {
 	req := map[string]any{"name": name, "kind": kind, "boxes": boxes, "request_id": requestID}
@@ -291,6 +318,7 @@ func (s *apiSession) runManagedFleet(ctx context.Context, a apiAcct, name, kind,
 		}
 		return err
 	}
+	plan.Places = nil // the preview's alone
 	if *out.Operation.Plan != plan {
 		fmt.Fprintln(w, "Accepted plan:")
 		printManagedPlan(w, out.Operation.Plan)

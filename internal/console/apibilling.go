@@ -133,7 +133,7 @@ func (s *Server) handleAPIBillingProblemClose(w http.ResponseWriter, r *http.Req
 	// the reasons closed only once it has ended. The deciding read is made
 	// again under the account's billing hold, with the problem re-checked
 	// there (Astra round 2 finding 3).
-	if p.Subscription != "" && !problemClosableWhileLive(p.Reason) {
+	if p.Subscription != "" && !problemClosableWhileLive(p.Reason) && p.Reason != problemUnrecognised {
 		sub, err := s.billing.cfg.Provider.Subscription(r.Context(), p.Subscription)
 		switch {
 		case errors.Is(err, billing.ErrNotFound):
@@ -258,6 +258,21 @@ func (s *Server) closeBillingProblemLocked(h billingHold, ctx context.Context, p
 	}
 	if !cur.ClosedAt.IsZero() {
 		return http.StatusConflict, billingCopyClosed
+	}
+	if cur.Reason == problemUnrecognised && cur.Subscription != "" && acct != nil {
+		// The prices may have been corrected since. A sync then records what
+		// was bought and resolves the problem itself.
+		if err := s.syncSubscriptionLocked(h, ctx, acct, cur.Subscription, now); err != nil {
+			log.Printf("console: api billing close %d: syncing: %v", p.ID, err)
+			return http.StatusServiceUnavailable, billingCopyProviderDown
+		}
+		if cur, err = s.store.BillingProblem(p.ID); err != nil || cur == nil {
+			log.Printf("console: api billing close %d: reread: %v", p.ID, err)
+			return http.StatusInternalServerError, billingCopyFailed
+		}
+		if !cur.ClosedAt.IsZero() {
+			return http.StatusOK, ""
+		}
 	}
 	if cur.Subscription != "" {
 		ctx = s.billingClock(ctx)

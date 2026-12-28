@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/billing"
@@ -77,6 +79,7 @@ func billingConfig(getenv func(string) string, cat *plans.Catalog) (*console.Bil
 	if err != nil {
 		return nil, billingConfigError("CARLOS_BILLING_PRICES")
 	}
+	boxes, boxesBroken := boxPrices(getenv("CARLOS_BILLING_BOX_PRICES"), prices)
 	portal := strings.TrimSpace(getenv("CARLOS_STRIPE_PORTAL_CONFIGURATION"))
 	if !billingstripe.ValidPortalConfiguration(portal) {
 		return nil, billingConfigError("CARLOS_STRIPE_PORTAL_CONFIGURATION")
@@ -101,5 +104,25 @@ func billingConfig(getenv func(string) string, cat *plans.Catalog) (*console.Bil
 	}
 	return &console.BillingConfig{LiveMode: live, Book: book, Prices: prices, Provider: provider, HouseCoupon: coupon,
 		Rates: fxrate.ECB{URL: fxrate.ECBDailyURL},
+		Boxes: boxes, BoxesBroken: boxesBroken,
 	}, nil
+}
+
+// boxPrices reads the monthly prices of managed boxes. Unset is nil: nobody
+// pays for boxes. A value that can't be used never stops the console, as
+// yearly billing doesn't need it, but it is reported as broken so that no
+// box is sold or created free of charge meanwhile.
+func boxPrices(raw string, prices billing.PriceMap) (*billing.BoxPrices, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	p, err := billing.ParseBoxPrices(raw)
+	if err == nil && p.Overlaps(prices) {
+		err = errors.New("a box price is also a yearly price")
+	}
+	if err != nil {
+		log.Printf("console: CARLOS_BILLING_BOX_PRICES can't be used, so no managed box can be bought or created: %v", err)
+		return nil, true
+	}
+	return p, false
 }

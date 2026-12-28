@@ -652,6 +652,8 @@ type Subscription struct {
 	// LatestInvoiceStatus is the latest invoice's status ("open", "paid",
 	// ...), "" unless the read expanded latest_invoice.
 	LatestInvoiceStatus string
+	// LatestInvoiceReason is its billing_reason, read with the status.
+	LatestInvoiceReason string
 	// Discounts are the subscription's own discounts, in the order Stripe
 	// lists them. Each carries its coupon only when the read expanded
 	// discounts.
@@ -716,11 +718,12 @@ func (s *Subscription) UnmarshalJSON(b []byte) error {
 	if raw.LatestInvoice.Object != nil {
 		var inv struct {
 			Status string `json:"status"`
+			Reason string `json:"billing_reason"`
 		}
 		if err := json.Unmarshal(raw.LatestInvoice.Object, &inv); err != nil {
 			return err
 		}
-		s.LatestInvoiceStatus = inv.Status
+		s.LatestInvoiceStatus, s.LatestInvoiceReason = inv.Status, inv.Reason
 	}
 	return nil
 }
@@ -741,6 +744,7 @@ type CheckoutMetadata struct {
 	IntentID    string
 	PriceBook   string
 	Currency    string
+	Role        string // left out of the request when empty, as for a plan
 }
 
 func (m CheckoutMetadata) valid() bool {
@@ -767,6 +771,9 @@ func (m CheckoutMetadata) set(form url.Values, prefix string) {
 	form.Set(prefix+"[checkout_intent]", m.IntentID)
 	form.Set(prefix+"[price_book]", m.PriceBook)
 	form.Set(prefix+"[currency]", m.Currency)
+	if m.Role != "" {
+		form.Set(prefix+"[role]", m.Role)
+	}
 }
 
 // LineItem is one price on a checkout, with its quantity.
@@ -868,7 +875,7 @@ func checkoutForm(p CreateCheckoutParams) (url.Values, error) {
 			return nil, &Error{Code: CodeInvalidID}
 		}
 		form.Set("discounts[0][coupon]", p.HouseCoupon)
-	} else {
+	} else if p.Metadata.Role == "" {
 		form.Set("allow_promotion_codes", "true")
 	}
 	p.Metadata.set(form, "metadata")

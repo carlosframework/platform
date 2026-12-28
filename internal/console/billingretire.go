@@ -7,6 +7,8 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/carlosframework/platform/internal/billing"
 )
 
 // The retirement gate (plans 6b, Task 13): what account deletion asks of
@@ -28,6 +30,7 @@ var (
 	errDeleteUnverified = billingRefusal{Key: "delete.unverified"}
 	errDeleteCollecting = billingRefusal{Key: "delete.collecting"}
 	errDeleteRetry      = billingRefusal{Key: "delete.retry"}
+	errDeleteBoxes      = billingRefusal{Key: "delete.boxes"}
 )
 
 // retireRenewingRefusal is delete.renewing: a live subscription renews at
@@ -72,12 +75,14 @@ func (s *Store) OutstandingOpsForAccount(accountID int64) ([]billingOp, error) {
 //  2. A Checkout that is not history is resolved: a creating one has its
 //     create finished, an open one is read and then expired
 //     (replaceIntentLocked). Still not history refuses (delete.checkout).
+//     The plan's and the boxes' are both resolved.
 //     A buyer who paid first leaves a completed intent, whose subscription
 //     step 3 judges.
 //  3. Every live subscription of the customer, from an exhaustive list
 //     (delete.unverified when it cannot be had), is synced, then must be set
 //     to end at its period end (delete.renewing) with nothing being
-//     collected and no change waiting for payment (delete.collecting).
+//     collected and no change waiting for payment (delete.collecting). A box
+//     subscription must have ended (delete.boxes).
 func (s *Server) retireGateLocked(h billingHold, ctx context.Context, acct *Account, now time.Time) error {
 	// Not ready: the gate can neither finish work at the provider nor trust
 	// what it would judge. An account with billing state to act on or judge
@@ -116,24 +121,26 @@ func (s *Server) retireGateLocked(h billingHold, ctx context.Context, acct *Acco
 	}
 
 	// 2. A Checkout that is not history.
-	ci, err := s.store.CheckoutIntent(acct.ID)
-	if err != nil {
-		return err
-	}
-	if ci != nil && !intentTerminal(ci) {
-		if ci.State == intentOpen {
-			// One session read first: it may already be over, and its Date
-			// is the expiry's provider time.
-			err = s.observeIntentLocked(h, ctx, acct, ci, now)
-		}
-		if err == nil && !intentTerminal(ci) {
-			err = s.replaceIntentLocked(h, ctx, acct, ci, now)
-		}
+	for _, role := range intentRoles {
+		ci, err := s.store.CheckoutIntentOf(acct.ID, role)
 		if err != nil {
-			log.Printf("console: billing retire %s: resolving intent %s: %v", acct.Sqid, ci.ID, err)
+			return err
 		}
-		if !intentTerminal(ci) {
-			return errDeleteCheckout
+		if ci != nil && !intentTerminal(ci) {
+			if ci.State == intentOpen {
+				// One session read first: it may already be over, and its Date
+				// is the expiry's provider time.
+				err = s.observeIntentLocked(h, ctx, acct, ci, now)
+			}
+			if err == nil && !intentTerminal(ci) {
+				err = s.replaceIntentLocked(h, ctx, acct, ci, now)
+			}
+			if err != nil {
+				log.Printf("console: billing retire %s: resolving intent %s: %v", acct.Sqid, ci.ID, err)
+			}
+			if !intentTerminal(ci) {
+				return errDeleteCheckout
+			}
 		}
 	}
 
@@ -145,19 +152,32 @@ func (s *Server) retireGateLocked(h billingHold, ctx context.Context, acct *Acco
 	if b == nil || b.Customer == "" {
 		return nil // no customer: nothing at the provider can renew
 	}
+	if s.boxPlacesNeeded() {
+		// A box checkout a restored database has forgotten can still be
+		// paid. Listed before the subscriptions, so one paid in between is
+		// seen as a subscription.
+		if err := s.refuseOpenBoxSessionLocked(h, ctx, b.Customer); errors.Is(err, errBoxesOpen) {
+			return errDeleteCheckout
+		} else if err != nil {
+			return errDeleteUnverified
+		}
+	}
 	ids, err := s.billing.cfg.Provider.LiveSubscriptions(ctx, b.Customer)
 	if err != nil {
 		log.Printf("console: billing retire %s: listing subscriptions: %v", acct.Sqid, err)
 		return errDeleteUnverified
 	}
 	for _, id := range ids {
-		sub, err := s.syncSubscriptionReadLocked(h, ctx, acct, id, now)
+		sub, kind, err := s.syncSubscriptionReadLocked(h, ctx, acct, id, now)
 		if err != nil || sub == nil {
 			log.Printf("console: billing retire %s: syncing %s: %v", acct.Sqid, id, err)
 			return errDeleteUnverified
 		}
 		if !sub.Live {
 			continue
+		}
+		if kind == billing.SubBoxes || sub.Role == billing.RoleBoxes {
+			return errDeleteBoxes
 		}
 		if !sub.CancelAtPeriodEnd {
 			return retireRenewingRefusal{PeriodEnd: sub.PeriodEnd}
@@ -181,12 +201,14 @@ func (s *Server) hasBillingState(acct *Account) (bool, error) {
 	if b != nil && (b.Customer != "" || b.CustomerPrepared != nil || b.Subscription != "") {
 		return true, nil
 	}
-	ci, err := s.store.CheckoutIntent(acct.ID)
-	if err != nil {
-		return false, err
-	}
-	if ci != nil && !intentTerminal(ci) {
-		return true, nil
+	for _, role := range intentRoles {
+		ci, err := s.store.CheckoutIntentOf(acct.ID, role)
+		if err != nil {
+			return false, err
+		}
+		if ci != nil && !intentTerminal(ci) {
+			return true, nil
+		}
 	}
 	ops, err := s.store.OutstandingOpsForAccount(acct.ID)
 	if err != nil {

@@ -2,6 +2,7 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -121,6 +122,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS billing_problems_open ON billing_problems(acco
 	if err != nil {
 		return err
 	}
+	if err := s.migrateBoxBilling(); err != nil {
+		return err
+	}
 	return s.migrateBilling6b()
 }
 
@@ -215,6 +219,31 @@ CREATE TABLE IF NOT EXISTS billing_restore_checks (
 		if _, err := s.db.Exec(`ALTER TABLE billing_checkout_intents ADD COLUMN ` + col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
+	}
+	// Box checkouts have the same columns in a table of their own.
+	if _, err := s.db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS billing_box_checkout_intents (
+  account_id           INTEGER PRIMARY KEY,
+  intent_id            TEXT NOT NULL UNIQUE,
+  session              TEXT NOT NULL DEFAULT '',
+  url                  TEXT NOT NULL DEFAULT '',
+  book                 TEXT NOT NULL,
+  plan                 TEXT NOT NULL,
+  currency             TEXT NOT NULL,
+  packs                TEXT NOT NULL DEFAULT '{}',
+  prepared             BLOB NOT NULL,
+  expire_prepared      BLOB,
+  state                TEXT NOT NULL,
+  created_at           INTEGER NOT NULL,
+  expires_at           INTEGER NOT NULL,
+  first_sent_at        INTEGER NOT NULL DEFAULT 0,
+  returned_at          INTEGER NOT NULL DEFAULT 0,
+  resolved_at          INTEGER NOT NULL DEFAULT 0,
+  expire_first_sent_at INTEGER NOT NULL DEFAULT 0,
+  create_indeterminate INTEGER NOT NULL DEFAULT 0,
+  expire_indeterminate INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS billing_box_checkout_intents_session ON billing_box_checkout_intents(session) WHERE session != '';`); err != nil {
+		return err
 	}
 	return s.migrateBillingOperations()
 }
@@ -572,6 +601,14 @@ func (s *Store) BillingProblems(includeClosed bool) ([]billingProblem, error) {
 	return out, rows.Err()
 }
 
+// OpenSubscriptionProblem is whether the account has an open problem that
+// names a subscription.
+func (s *Store) OpenSubscriptionProblem(ctx context.Context, accountID int64) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM billing_problems WHERE account_id = ? AND subscription != '' AND closed_at = 0`, accountID).Scan(&n)
+	return n > 0, err
+}
+
 // BillingProblem is one problem, nil when there is none with that id.
 func (s *Store) BillingProblem(id int64) (*billingProblem, error) {
 	p, err := scanBillingProblem(s.db.QueryRow(`SELECT `+billingProblemColumns+` FROM billing_problems WHERE id = ?`, id))
@@ -755,6 +792,10 @@ const (
 // are provider times (Invariant 9). An account has at most one intent; a
 // terminal one is replaced by the next.
 type checkoutIntent struct {
+	// Role is what it buys, "" for a plan. An account has at most one intent
+	// for each role, in the role's own table (intentTable), and a box one
+	// holds its places by size in Packs.
+	Role                                                      string
 	AccountID                                                 int64
 	ID, Session, URL                                          string
 	Book, Plan, Currency                                      string
@@ -790,8 +831,21 @@ const checkoutIntentColumns = `account_id, intent_id, session, url, book, plan, 
  state, created_at, expires_at, first_sent_at, returned_at, resolved_at, expire_first_sent_at,
  create_indeterminate, expire_indeterminate`
 
-func scanCheckoutIntent(sc interface{ Scan(...any) error }) (*checkoutIntent, error) {
-	var ci checkoutIntent
+// intentTable is the table of a role's intents. They are apart so that a plan
+// and boxes can each have a payment page open, and so that a console from
+// before boxes were sold never takes a box purchase for a plan's.
+func intentTable(role string) string {
+	if role == billing.RoleBoxes {
+		return "billing_box_checkout_intents"
+	}
+	return "billing_checkout_intents"
+}
+
+// intentRoles is every role intents are kept for.
+var intentRoles = []string{"", billing.RoleBoxes}
+
+func scanCheckoutIntent(role string, sc interface{ Scan(...any) error }) (*checkoutIntent, error) {
+	ci := checkoutIntent{Role: role}
 	var packs string
 	var prepared, expire []byte
 	var created, expires, firstSent, returned, resolved, expireSent int64
@@ -851,7 +905,7 @@ func (s *Store) PutCheckoutIntent(ci checkoutIntent) error {
 		return err
 	}
 	defer tx.Rollback()
-	cur, err := scanCheckoutIntent(tx.QueryRow(`SELECT `+checkoutIntentColumns+` FROM billing_checkout_intents WHERE account_id = ?`, ci.AccountID))
+	cur, err := scanCheckoutIntent(ci.Role, tx.QueryRow(`SELECT `+checkoutIntentColumns+` FROM `+intentTable(ci.Role)+` WHERE account_id = ?`, ci.AccountID))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -884,7 +938,7 @@ func (s *Store) PutCheckoutIntent(ci checkoutIntent) error {
 			return fmt.Errorf("billing: checkout intent %s is %s, which is final", ci.ID, cur.State)
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO billing_checkout_intents (`+checkoutIntentColumns+`)
+	if _, err := tx.Exec(`INSERT INTO `+intentTable(ci.Role)+` (`+checkoutIntentColumns+`)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(account_id) DO UPDATE SET intent_id = excluded.intent_id, session = excluded.session, url = excluded.url,
   book = excluded.book, plan = excluded.plan, currency = excluded.currency, packs = excluded.packs,
@@ -915,39 +969,49 @@ func samePrepared(a, b *billing.Prepared) bool {
 	return a.Kind == b.Kind && a.Method == b.Method && a.Path == b.Path && a.Key == b.Key && bytes.Equal(a.Body, b.Body)
 }
 
-func (s *Store) checkoutIntentWhere(where string, arg any) (*checkoutIntent, error) {
-	ci, err := scanCheckoutIntent(s.db.QueryRow(`SELECT `+checkoutIntentColumns+` FROM billing_checkout_intents WHERE `+where, arg))
+func (s *Store) checkoutIntentWhere(role, where string, arg any) (*checkoutIntent, error) {
+	ci, err := scanCheckoutIntent(role, s.db.QueryRow(`SELECT `+checkoutIntentColumns+` FROM `+intentTable(role)+` WHERE `+where, arg))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return ci, err
 }
 
-// CheckoutIntent is the account's intent, nil when it has none.
+// CheckoutIntent is the account's intent for a plan, nil when it has none.
 func (s *Store) CheckoutIntent(accountID int64) (*checkoutIntent, error) {
-	return s.checkoutIntentWhere(`account_id = ?`, accountID)
+	return s.CheckoutIntentOf(accountID, "")
 }
 
-// CheckoutIntentBySession is the intent whose session is session, nil
+// CheckoutIntentOf is the account's intent for role, nil when it has none.
+func (s *Store) CheckoutIntentOf(accountID int64, role string) (*checkoutIntent, error) {
+	return s.checkoutIntentWhere(role, `account_id = ?`, accountID)
+}
+
+// CheckoutIntentBySession is the intent, of any role, whose session is session, nil
 // when none is.
 func (s *Store) CheckoutIntentBySession(session string) (*checkoutIntent, error) {
 	if session == "" {
 		return nil, nil
 	}
-	return s.checkoutIntentWhere(`session = ?`, session)
+	for _, role := range intentRoles {
+		if ci, err := s.checkoutIntentWhere(role, `session = ?`, session); err != nil || ci != nil {
+			return ci, err
+		}
+	}
+	return nil, nil
 }
 
-// NonTerminalCheckoutIntents is up to limit intents still creating or
+// NonTerminalCheckoutIntents is up to limit plan intents still creating or
 // open, oldest first: the pass's observation list.
 func (s *Store) NonTerminalCheckoutIntents(limit int) ([]checkoutIntent, error) {
-	return s.NonTerminalCheckoutIntentsAfter(time.Time{}, 0, limit)
+	return s.NonTerminalCheckoutIntentsAfter("", time.Time{}, 0, limit)
 }
 
 // NonTerminalCheckoutIntentsAfter pages NonTerminalCheckoutIntents by
-// (created_at, account_id): up to limit intents after the given position.
-func (s *Store) NonTerminalCheckoutIntentsAfter(afterCreated time.Time, afterAccount int64, limit int) ([]checkoutIntent, error) {
+// (created_at, account_id), for one role: up to limit intents after the given position.
+func (s *Store) NonTerminalCheckoutIntentsAfter(role string, afterCreated time.Time, afterAccount int64, limit int) ([]checkoutIntent, error) {
 	at := unixOrZero(afterCreated)
-	rows, err := s.db.Query(`SELECT `+checkoutIntentColumns+` FROM billing_checkout_intents
+	rows, err := s.db.Query(`SELECT `+checkoutIntentColumns+` FROM `+intentTable(role)+`
  WHERE state IN (?, ?) AND (created_at > ? OR (created_at = ? AND account_id > ?))
  ORDER BY created_at, account_id LIMIT ?`, intentCreating, intentOpen, at, at, afterAccount, limit)
 	if err != nil {
@@ -956,7 +1020,7 @@ func (s *Store) NonTerminalCheckoutIntentsAfter(afterCreated time.Time, afterAcc
 	defer rows.Close()
 	var out []checkoutIntent
 	for rows.Next() {
-		ci, err := scanCheckoutIntent(rows)
+		ci, err := scanCheckoutIntent(role, rows)
 		if err != nil {
 			return nil, err
 		}

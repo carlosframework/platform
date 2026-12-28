@@ -168,6 +168,7 @@ Every billing setting lives in the console's EnvironmentFile. None of them is a 
 | `CARLOS_STRIPE_PREVIOUS_WEBHOOK_SECRETS` | Optional. Up to two older signing secrets, comma separated, while you rotate. |
 | `CARLOS_STRIPE_PORTAL_CONFIGURATION` | Required with billing on. The id (`bpc_`) of a Stripe customer portal configuration that allows cards and invoice history and nothing else. |
 | `CARLOS_STRIPE_HOUSE_COUPON` | Optional. The id of the coupon that makes a house account's checkout free. |
+| `CARLOS_BILLING_BOX_PRICES` | Optional. The monthly prices for managed boxes, as JSON. Leave it out and accounts don't pay for managed boxes. |
 
 If any of them is wrong, the console refuses to start and names the variable, never its value.
 

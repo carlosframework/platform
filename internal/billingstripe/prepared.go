@@ -72,7 +72,7 @@ func (p *Provider) PrepareCheckout(req billing.CheckoutRequest) (billing.Prepare
 		CancelURL:  req.CancelURL,
 		CustomerID: req.Customer,
 		Metadata: CheckoutMetadata{
-			AccountSqid: req.AccountSqid, IntentID: req.IntentID, PriceBook: req.Book, Currency: req.Currency,
+			AccountSqid: req.AccountSqid, IntentID: req.IntentID, PriceBook: req.Book, Currency: req.Currency, Role: req.Role,
 		},
 		HouseCoupon: req.Coupon,
 		Currency:    req.Currency,
@@ -340,6 +340,7 @@ func classify(err error) error {
 func sessionInfo(s *Session) (billing.CheckoutInfo, error) {
 	info := billing.CheckoutInfo{
 		ID: s.ID, Subscription: s.SubscriptionID, Customer: s.CustomerID, IntentID: s.Metadata["checkout_intent"], Reference: s.Metadata["purchase"],
+		Role: s.Metadata["role"],
 	}
 	switch s.Status {
 	case "open":

@@ -253,12 +253,17 @@ func (s *Server) checkoutLocked(h billingHold, ctx context.Context, acct *Accoun
 			log.Printf("console: billing checkout %s: listing subscriptions: %v", acct.Sqid, err)
 			return "", errCheckoutFailed
 		}
+		already := false
 		for _, id := range ids {
-			if err := s.syncSubscriptionLocked(h, ctx, acct, id, now); err != nil {
+			_, kind, err := s.syncSubscriptionReadLocked(h, ctx, acct, id, now)
+			if err != nil {
 				log.Printf("console: billing checkout %s: syncing %s: %v", acct.Sqid, id, err)
 			}
+			// Boxes are paid for beside the plan. One that couldn't be read
+			// may be a plan.
+			already = already || err != nil || kind != billing.SubBoxes
 		}
-		if len(ids) > 0 {
+		if already {
 			return "", errCheckoutAlready
 		}
 	}
@@ -361,6 +366,9 @@ func (s *Server) houseCoupon(acct *Account) (string, error) {
 // plan at 1 (every plan is flat, #1033), then each held pack by name.
 // Anything the book or the price map does not price is refused.
 func (s *Server) checkoutItems(ci *checkoutIntent) ([]billing.CheckoutItem, error) {
+	if ci.Role == billing.RoleBoxes {
+		return s.boxCheckoutItems(ci)
+	}
 	cfg, cat := s.billing.cfg, s.cfg.PlanCatalog
 	plan, ok := cat.Plans[ci.Plan]
 	if !ok || !plan.Paid {
@@ -632,7 +640,7 @@ func (s *Server) createSessionLocked(h billingHold, ctx context.Context, acct *A
 	p, err := cfg.Provider.PrepareCheckout(billing.CheckoutRequest{
 		Customer: b.Customer, AccountSqid: acct.Sqid, IntentID: ci.ID, Book: ci.Book, Currency: ci.Currency, Items: items,
 		SuccessURL: base + "/done?session={CHECKOUT_SESSION_ID}", CancelURL: base, Coupon: coupon,
-		ExpiresAt: stamp.Add(checkoutLifetime), IdempotencyKey: "checkout:" + ci.ID,
+		ExpiresAt: stamp.Add(checkoutLifetime), IdempotencyKey: "checkout:" + ci.ID, Role: ci.Role,
 	})
 	if err != nil {
 		return err
@@ -1089,38 +1097,38 @@ func (s *Server) handleBillingDone(w http.ResponseWriter, r *http.Request) {
 		s.holdRefused(w, r, acct, err)
 		return
 	}
-	kind, text, err := s.doneLocked(h, ctx, acct, r.URL.Query().Get("session"), now)
+	done, err := s.doneLocked(h, ctx, acct, r.URL.Query().Get("session"), now)
 	release()
 	if err != nil {
 		log.Printf("console: billing return %s: %v", acct.Sqid, err)
 	}
-	if text != "" {
-		s.setFlash(w, kind, text)
+	if done.Text != "" {
+		s.setFlash(w, done.Kind, done.Text)
 	}
-	if kind == "ok" {
-		back += "?done=" + doneCheckout
+	if done.Done != "" {
+		back += "?done=" + done.Done
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
-func (s *Server) doneLocked(h billingHold, ctx context.Context, acct *Account, session string, now time.Time) (kind, text string, err error) {
+func (s *Server) doneLocked(h billingHold, ctx context.Context, acct *Account, session string, now time.Time) (changeReply, error) {
 	if session == "" {
-		return "", "", nil
+		return changeReply{}, nil
 	}
 	ci, err := s.store.CheckoutIntentBySession(session)
 	if err != nil || ci == nil || ci.AccountID != acct.ID {
-		return "", "", err
+		return changeReply{}, err
 	}
 	if ci.ReturnedAt.IsZero() {
 		ci.ReturnedAt = now
 		if err := s.store.PutCheckoutIntent(*ci); err != nil {
-			return "", "", err
+			return changeReply{}, err
 		}
 	}
 	switch {
 	case !intentTerminal(ci):
 		if err := s.observeIntentLocked(h, ctx, acct, ci, now); err != nil {
-			return "", "", err
+			return changeReply{}, err
 		}
 	case ci.State == intentCompleted:
 		// Completed earlier (a webhook, the pass, Continue): the sync that
@@ -1128,21 +1136,28 @@ func (s *Server) doneLocked(h billingHold, ctx context.Context, acct *Account, s
 		// pending one paid). The return reads the session again and syncs
 		// its subscription; the intent stays completed.
 		if err := s.resyncCompletedLocked(h, ctx, acct, ci, now); err != nil {
-			return "", "", err
+			return changeReply{}, err
 		}
 	}
 	if ci.State != intentCompleted {
-		return "", "", nil
+		return changeReply{}, nil
+	}
+	if ci.Role == billing.RoleBoxes {
+		// The plan's success screen isn't this purchase's.
+		if box, err := s.store.BoxBilling(ctx, acct.ID); err != nil || len(box.granted()) == 0 {
+			return changeReply{}, err
+		}
+		return changeFlash("ok", "boxes.done"), nil
 	}
 	b, err := s.store.BillingAccount(acct.ID)
 	if err != nil || b == nil || b.State != billing.StatePaid {
-		return "", "", err
+		return changeReply{}, err
 	}
 	row, err := s.store.AccountPlan(acct.ID)
 	if err != nil || row == nil || row.Source != PlanSourceBilling {
-		return "", "", err
+		return changeReply{}, err
 	}
-	return "ok", fmt.Sprintf(billingCopy["checkout.done"], s.planLabel(row.Plan)), nil
+	return changeReply{Kind: "ok", Text: fmt.Sprintf(billingCopy["checkout.done"], s.planLabel(row.Plan)), Done: doneCheckout}, nil
 }
 
 // resyncCompletedLocked reads a completed intent's session and syncs the
@@ -1179,7 +1194,7 @@ func (s *Server) observeCheckoutEvent(ctx context.Context, session string, now t
 		return true, nil // the exempt account: billing ignores it
 	}
 	defer release()
-	cur, err := s.store.CheckoutIntent(acct.ID)
+	cur, err := s.store.CheckoutIntentOf(acct.ID, ci.Role)
 	if err != nil || cur == nil || cur.ID != ci.ID || intentTerminal(cur) {
 		return false, err
 	}

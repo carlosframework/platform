@@ -83,3 +83,31 @@ func TestManagedConfigWriteVisibility(t *testing.T) {
 		t.Fatal("enabled without usable index", out.Code)
 	}
 }
+
+// After a database restore the console starts with no managed fleet backend,
+// and an operator turns managed fleets off before anything else
+// (docs/managed-fleets-runbook.md). That write needs neither the backend nor
+// the change index.
+func TestManagedConfigTurnsOffWithoutABackend(t *testing.T) {
+	s, _, watch := managedFixture(t)
+	if s.cfg.ManagedCompute != nil || s.cfg.ManagedStorage != nil {
+		t.Fatal("the fixture has a backend")
+	}
+	on, _ := json.Marshal(validManagedConfig())
+	w := managedCall(s, "PUT", "operator@example.com", string(on), "")
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	watch.ok = false
+	c := validManagedConfig()
+	c.Enabled = false
+	off, _ := json.Marshal(c)
+	if w = managedCall(s, "PUT", "operator@example.com", string(off), w.Header().Get("ETag")); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	w = managedCall(s, "GET", "operator@example.com", "", "")
+	var got managedConfig
+	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != 200 || err != nil || got.Enabled || len(got.Regions) != len(c.Regions) {
+		t.Fatalf("%d %v %s", w.Code, err, w.Body)
+	}
+}

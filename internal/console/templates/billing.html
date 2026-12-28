@@ -148,5 +148,38 @@
   <button type="submit">{{billingText "button.portal"}}</button>
 </form></div>{{end}}
 {{end}}
+{{with .Boxes}}<style>
+.billing-boxes .tablewrap + .small { margin-top: 1rem; }
+/* Its button can be a whole phrase, so the price has its own line. */
+@media (max-width: 40rem) { .billing-boxes .packs td { grid-column: 1 / -1; } }
+</style>
+<section class="billing-boxes" id="boxes" aria-labelledby="boxes-title">
+<div class="sectionhead packs-head">
+  <h2 id="boxes-title">{{billingText "boxes.title"}}</h2>
+</div>
+{{if .Lede}}<p class="small">{{.Lede}}</p>{{end}}
+{{range .States}}<p>{{.}}</p>
+{{end}}
+<div class="tablewrap">
+<table class="packs packs-change" aria-labelledby="boxes-title">
+  {{range .Sizes}}<tr data-size="{{.Name}}">
+    <td>{{if .Form}}<label for="boxes-{{.Name}}">{{.Label}}</label>{{else}}{{.Label}}{{end}}{{if .About}}<span class="small" id="boxes-{{.Name}}-about">{{.About}}</span>{{end}}<span class="small use">{{.Use}}</span></td>
+    <td class="small">{{.Price}}</td>
+    <td>{{if .Form}}<form method="post" action="{{$.Base}}/billing/boxes">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="size" value="{{.Name}}">
+      <input type="number" id="boxes-{{.Name}}" name="places" value="{{.Value}}" min="{{.Min}}" max="{{.Max}}" step="1" inputmode="numeric" data-select{{if .About}} aria-describedby="boxes-{{.Name}}-about"{{end}}>
+      <button class="btn-sm btn-secondary" type="submit" data-busy>{{$.Billing.Boxes.Button}}</button>
+    </form>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{if .Stop}}<p class="small">{{.Stop}}</p>
+<div class="settings-row"><form method="post" action="{{$.Base}}/billing/boxes/stop">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <button class="linkish danger" type="submit">{{billingText "boxes.stop"}}</button>
+</form></div>{{end}}
+</section>{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}

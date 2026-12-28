@@ -60,10 +60,15 @@ type Subscription struct {
 	Billable, RenewalFailing bool
 	Currency                 string
 	LiveMode                 bool
-	PeriodEnd                time.Time
+	PeriodStart, PeriodEnd   time.Time
 	CancelAtPeriodEnd        bool
-	Items                    []Item
-	ItemsComplete            bool // false when the provider said there are more items than it sent
+	// PeriodPaid is stricter than State: the subscription is running, and
+	// the invoice that opened this period (the first, or a renewal) is paid,
+	// or is a renewal the provider is still drafting. An unpaid charge for a
+	// change made since doesn't count against it.
+	PeriodPaid    bool
+	Items         []Item
+	ItemsComplete bool // false when the provider said there are more items than it sent
 	// PendingUpdate is a charged change waiting for its payment (provider
 	// fact 8): its items are not applied, and it is dropped at
 	// PendingExpires unless paid first.
@@ -159,6 +164,9 @@ type CheckoutRequest struct {
 	Coupon                                          string // the resolved coupon id, "" for none; never a flag
 	ExpiresAt                                       time.Time
 	IdempotencyKey                                  string
+	// Role is what the subscription pays for, "" for a plan. One with a role
+	// takes no promotion codes.
+	Role string
 }
 
 // CustomerDetails supplies an owner's email and optional tax location at creation.
@@ -253,6 +261,7 @@ const (
 type CheckoutInfo struct {
 	ID, URL, Subscription, Customer, IntentID string
 	Reference                                 string
+	Role                                      string // what the request was for, "" for a plan or a card
 	State                                     CheckoutState
 	ExpiresAt                                 time.Time
 }
@@ -360,6 +369,9 @@ type Provider interface {
 	// Check is the readiness check: the provider account and every price
 	// of the book agree with the configuration.
 	Check(ctx context.Context, book *plans.PriceBook, prices PriceMap) error
+	// CheckBoxPrices is Check for the monthly box prices on sale. It never
+	// looks at a size's earlier prices.
+	CheckBoxPrices(ctx context.Context, p *BoxPrices) error
 
 	// The Prepare methods encode a write exactly as Send will send it, with
 	// the given idempotency key. They make no request.

@@ -78,6 +78,10 @@ type managedBox struct {
 type managedRequest struct {
 	RequestID, Account, Fleet, Kind, Region, Size, CreatedBy string
 	Boxes                                                    int
+	// Places is what the account paid for, read for this request (nil where
+	// a box needs no place). It is no part of the payload: a replay with
+	// other places is still the same request.
+	Places *boxPlaces `json:"-"`
 }
 
 // COPY: store refusal messages await controller copy review.
@@ -88,11 +92,13 @@ const msgManagedAliasLimit = "this operation has too many request IDs. retry wit
 type managedStoreError struct {
 	Status       int
 	OpID, Reason string
+	// Code names a refusal a client can act on.
+	Code string
 }
 
 func (e *managedStoreError) Error() string { return e.Reason }
 func managedRefusal(status int, reason, op string) error {
-	return &managedStoreError{status, op, reason}
+	return &managedStoreError{Status: status, OpID: op, Reason: reason}
 }
 
 // managedAliasLimit bounds the request IDs one operation accepts, including
@@ -326,6 +332,11 @@ func (s *Store) ReserveManaged(ctx context.Context, r managedRequest, snap manag
 		}
 		if deployment == "" || enrolHash == nil {
 			return errors.New("managed reservation needs deployment and enrolment key")
+		}
+		// Asked once: from here the operation holds its places, and
+		// allocating its boxes later doesn't ask again.
+		if e = r.Places.refuse(ctx, c, r.Account, r.Size, r.Boxes); e != nil {
+			return e
 		}
 		id := make([]byte, 16)
 		if _, e = rand.Read(id); e != nil {

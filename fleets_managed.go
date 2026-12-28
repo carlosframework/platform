@@ -59,6 +59,7 @@ func printFleetShow(w io.Writer, out apiFleetShowReply) {
 	case out.CredentialState != "":
 		fmt.Fprintf(w, "Credentials: %s %s\n", out.CredentialState, out.CredentialReason) // COPY
 	}
+	printManagedPlaces(w, out.Places)
 	if op := out.Operation; op != nil {
 		detail := op.Error
 		if op.Summary != "" {
