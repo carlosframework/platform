@@ -71,6 +71,8 @@ type stopObservation struct {
 	// It is evidence for a host with no stop history, and leaves any
 	// history the host has exactly as it was (rememberStopLocked).
 	noStart bool
+	// seeded: this wake's seed ran (seedRan).
+	seeded bool
 }
 
 func (o *stopObservation) complete() bool {
@@ -92,6 +94,32 @@ func (o *stopObservation) notStarted() {
 	o.replicaClosed = true
 	o.uncertain = false
 	o.noStart = true
+}
+
+// seedRan records that this wake's seed ran and succeeded.
+func (o *stopObservation) seedRan() { o.uncertain, o.seeded = false, true }
+
+// startRefused records a start refused at its pre-exec gate, by a wake that
+// holds nothing: notStarted, unless this wake's seed ran off the nested
+// layout. There a helper that outlived the seed may be left in the host
+// cgroup, for a terminal stop to prove (seedChild), and this wake has no
+// such stop, so its own stop stays uncertain. A nested seed's unit is
+// proven empty by the seed itself.
+func (o *stopObservation) startRefused(layout Layout) {
+	if !o.seeded || layout == LayoutNested {
+		o.notStarted()
+	}
+}
+
+// afterSeededAttempt carries a first attempt's seed into the wake that ran
+// in its place (doWakeChangingMode). Where that seed's helper may be left
+// and the first attempt proved no stop, a second attempt that started
+// nothing says nothing about it.
+func (o *stopObservation) afterSeededAttempt(first *stopObservation, layout Layout) {
+	if o == nil || first == nil || !o.noStart || !first.seeded || layout == LayoutNested || first.complete() {
+		return
+	}
+	*o = stopObservation{leaseReleased: o.leaseReleased, uncertain: true, seeded: true}
 }
 
 // FenceAndStop installs a local fence before collecting stop evidence. Once this

@@ -352,6 +352,7 @@ func (a *Service) doWakeChangingMode(ctx context.Context, e *actEntry) (*wokenIn
 	}
 	a.mu.Unlock()
 	if result != nil {
+		result.stopOutcome.afterSeededAttempt(w.stopOutcome, w.launchLayout)
 		result.failed, result.failReason, result.bootRan = w.failed, w.failReason, w.bootRan
 		result.fellBack = nextErr == nil && w.failed != nil
 		result.untried = nextErr == nil && w.failed == nil

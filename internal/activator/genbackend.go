@@ -154,10 +154,28 @@ func (b *ExecBackend) launchGate(ctx context.Context, host string) func() error 
 // nil live is launchGate
 // exactly, so a spawn on a box with no LiveExecGate hands the manager the
 // hook it always did.
+//
+// Every refusal is marked launchRefused, as runExecGate's are: the cgroup
+// manager asks the hook immediately before each start and starts nothing
+// once it has answered no, and its one second attempt (the PID-move
+// fallback) follows a placement that failed before the exec. Unmarked, a
+// flat launch refused here left its host's stop uncertain for as long as
+// the agent ran (amadan #2198).
 func (b *ExecBackend) launchGateWith(ctx context.Context, host string, live func() error) func() error {
 	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && ctx.Value(tenantAdmissionKey{}) == nil && b.launchHook == nil && live == nil && pendingRecordFrom(ctx) == nil {
 		return nil
 	}
+	ask := b.askLaunchGate(ctx, host, live)
+	return func() error {
+		if err := ask(); err != nil {
+			return launchRefused{err}
+		}
+		return nil
+	}
+}
+
+// askLaunchGate is launchGateWith's hook, before its refusals are marked.
+func (b *ExecBackend) askLaunchGate(ctx context.Context, host string, live func() error) func() error {
 	return func() error {
 		if b.launchHook != nil {
 			b.launchHook(host)

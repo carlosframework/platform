@@ -3231,7 +3231,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 			}
 			return w, fmt.Errorf("seed %s: %w", host, err)
 		}
-		w.stopOutcome.uncertain = false
+		w.stopOutcome.seedRan()
 		w.steps.mark(a.now(), "seed")
 	}
 
@@ -3413,8 +3413,9 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 			// has started nothing else: its seed (step 3) has finished, and
 			// its replica (step 5) and sidecar (step 6) come after this
 			// spawn. Its stop is known, not uncertain (seeded pre-land
-			// review, P2; census ruling 292fix).
-			w.stopOutcome.notStarted()
+			// review, P2; census ruling 292fix), unless the seed's helper
+			// may be left (startRefused).
+			w.stopOutcome.startRefused(w.launchLayout)
 			a.giveBackAfterStart(ctx, rt, w, lease)
 		case launchNotStarted(err):
 			// Something of this wake is running after all: it goes through

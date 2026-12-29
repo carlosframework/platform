@@ -476,3 +476,4 @@ plan14-root-reads-ha-start-snapshot.tsv	c336983c20ac1b2a1450e51ff304bd6cc00e05d2
 plan14-root-reads-ha-crash-incident.tsv	ea03cad1fcc65171668ab6a84084425649f026850a64b40854d4217af601f68e
 plan14-root-reads-restore-test-gap.tsv	eb98361b27043508edc4b6ffbb8cd182a93a21b55025a689d2858c0fe86afff9
 plan14-root-reads-snapshot-age-alert.tsv	ebaf9d75d7aeff3504b9e8ff0ceedf1e2b29f420c75450a6a1e6e8e21b594b95
+plan14-root-reads-layout-first-start.tsv	bc696cc2a4be87447079f2b33dee01a65b9f256f93b8647829f2045191befeaf
