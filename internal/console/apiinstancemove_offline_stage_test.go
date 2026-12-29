@@ -232,7 +232,13 @@ func (s *reportRaceStore) Get(ctx context.Context, key string) ([]byte, string, 
 // end, is refused before anything is written: its release stages and lands
 // another way.
 func TestOldAndNewBoxesDoNotMoveTogether(t *testing.T) {
-	old := func(b offlineBox) offlineBox { b.OldRelease = true; return b }
+	for _, n := range []string{"1", "2"} {
+		t.Run("release "+n, func(t *testing.T) { oldAndNewBoxes(t, n) })
+	}
+}
+
+func oldAndNewBoxes(t *testing.T, n string) {
+	old := func(b offlineBox) offlineBox { b.OldRelease = n; return b }
 	for _, c := range []struct {
 		name string
 		at   []offlineBox
@@ -264,7 +270,7 @@ func TestOldAndNewBoxesDoNotMoveTogether(t *testing.T) {
 }
 
 // The stage door's own rule: every box in both regions can stage. A box
-// that does not publish offline-stage-2 would leave a staging record to
+// that does not publish offline-stage-3 would leave a staging record to
 // nobody, so the door refuses before anything is written.
 func TestOfflineStageRefusesABoxThatCannotStage(t *testing.T) {
 	for _, c := range []struct {

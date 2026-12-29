@@ -1114,11 +1114,11 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 	if !armedOfflineCapable() {
 		t.Fatal("a capable armed worker does not publish")
 	}
-	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, "refuses-generations-lock-1", "names-2", "offline-move-2", "offline-stage-2"}) {
+	if got := withOfflineCapability(edgesFileCapabilities(env()), armedOfflineCapable()); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, "refuses-generations-lock-1", "names-2", "offline-move-3", "offline-stage-3"}) {
 		t.Fatalf("capable box: %v", got)
 	}
 	base := edgesFileCapabilities(env("CARLOS_REGION_HA", "1"))
-	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2", capOfflineMove2, capOfflineStage2}) || !slices.Equal(base, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2"}) {
+	if got := withOfflineCapability(base, true); !slices.Equal(got, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2", capOfflineMove3, capOfflineStage3}) || !slices.Equal(base, []string{capLifetimes1, capReplicaGenerations1, capRegionHA1, "refuses-generations-lock-1", "names-2"}) {
 		t.Fatalf("region HA too: %v (base %v)", got, base)
 	}
 	for _, kv := range [][]string{
@@ -1133,7 +1133,7 @@ func TestOfflineCapabilityAndAnIncapableBox(t *testing.T) {
 		}
 		incapable := wdCap.box("incapable", "", map[string]string{kv[0]: kv[1]})
 		armedMovesWorker.Store(incapable.w)
-		if got := withOfflineCapability(edgesFileCapabilities(env(kv...)), armedOfflineCapable()); slices.Contains(got, capOfflineMove2) || slices.Contains(got, capOfflineStage2) {
+		if got := withOfflineCapability(edgesFileCapabilities(env(kv...)), armedOfflineCapable()); slices.Contains(got, capOfflineMove3) || slices.Contains(got, capOfflineStage3) {
 			t.Fatalf("%s=%q publishes: %v", kv[0], kv[1], got)
 		}
 	}
@@ -1294,7 +1294,7 @@ func TestOfflineDormantIsMain(t *testing.T) {
 	plainFile := edgesFile{Box: "plain", Placement: "", Capabilities: withOfflineCapability(edgesFileCapabilities(none), false)}
 	capable := edgesFile{Box: "plain", Placement: "", Capabilities: withOfflineCapability(edgesFileCapabilities(none), true)}
 	if headroomCapabilities(capable.Capabilities) != nil {
-		t.Fatal("offline-move-2 asks for headroom")
+		t.Fatal("offline-move-3 asks for headroom")
 	}
 	s1, s2 := release.NewDirStore(t.TempDir()), release.NewDirStore(t.TempDir())
 	if err := edgesFileWrite(ctx, s1, plain.reg, plainFile, "1.2.3.4", &last1, false); err != nil {
@@ -1309,7 +1309,7 @@ func TestOfflineDormantIsMain(t *testing.T) {
 	if json.Unmarshal(b1, &m1) != nil || json.Unmarshal(b2, &m2) != nil {
 		t.Fatal("edges files do not parse")
 	}
-	if caps, _ := m2["capabilities"].([]any); len(caps) != 6 || caps[0] != capLifetimes1 || caps[1] != capReplicaGenerations1 || caps[2] != "refuses-generations-lock-1" || caps[3] != "names-2" || caps[4] != capOfflineMove2 || caps[5] != capOfflineStage2 {
+	if caps, _ := m2["capabilities"].([]any); len(caps) != 6 || caps[0] != capLifetimes1 || caps[1] != capReplicaGenerations1 || caps[2] != "refuses-generations-lock-1" || caps[3] != "names-2" || caps[4] != capOfflineMove3 || caps[5] != capOfflineStage3 {
 		t.Fatalf("capabilities: %v", m2["capabilities"])
 	}
 	// The plain file carries the lifetimes and generations floors and the
@@ -1451,7 +1451,7 @@ func TestOfflineKeep(t *testing.T) {
 	rec := func(region, state string) provision.Record {
 		return provision.Record{Host: offHost, Region: region, Move: &provision.MoveState{Kind: provision.MoveKindOffline, ID: offID, From: "", To: "uk", State: state}}
 	}
-	states := []string{provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding,
+	states := []string{provision.OfflineStaging, provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed, provision.OfflineLanding,
 		provision.OfflineLanded, provision.OfflineOpen, provision.OfflineFinishing, provision.OfflineReverting}
 	for _, st := range states {
 		recs := []provision.Record{rec("uk", st)}
@@ -1462,8 +1462,10 @@ func TestOfflineKeep(t *testing.T) {
 		}
 		tgt := newOfflineView(moveCfg{Region: "uk"}, nil)
 		tgt.refresh(recs, nil)
-		if !tgt.keep(offHost) {
-			t.Fatalf("target at %s: not kept", st)
+		// Before the flip a row there is an earlier move's, never this one's.
+		landing := st != provision.OfflineStaging && st != provision.OfflineStopping && st != provision.OfflineSealing && st != provision.OfflineSealed
+		if got := tgt.keep(offHost); got != landing {
+			t.Fatalf("target at %s: keep %v", st, got)
 		}
 		other := newOfflineView(moveCfg{Region: "fr"}, nil)
 		other.refresh(recs, nil)

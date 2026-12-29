@@ -58,13 +58,13 @@ import (
 // offlineMoveCapability is the edges-file capability a box publishes only
 // when hibernation is configured and host claims, Phase 1 and an armed or
 // enforced guard are all off (internal/host, Task 3).
-const offlineMoveCapability = "offline-move-2"
+const offlineMoveCapability = "offline-move-3"
 
 // offlineStageCapability is the one a box publishes beside it when it can
 // stage (internal/host movesoffline_stage.go): run the pre-copy as the
 // stager and remove it on abort. A box without it treats a staging record
 // as nothing to do, so the stage door refuses a region holding one.
-const offlineStageCapability = "offline-stage-2"
+const offlineStageCapability = "offline-stage-3"
 
 // offlineReportFresh is how recently a box's report must be written for a
 // door to believe it. Boxes rewrite their reports on every moves pass, and a
@@ -289,6 +289,14 @@ type offlineEvidence struct {
 	// say which of them count could not be read (offlineMoveEvidence), so
 	// none was kept and no door may decide from the target's side.
 	targetsUnread bool
+	// damaged are the target boxes whose report is there and is not one: what
+	// it said is unknown, so it is never taken for a box that said nothing.
+	damaged []string
+	// targetsAwaited: the move is going back, and these target boxes are up
+	// and have not said they have gone back. left is what the ones that are
+	// not up may still hold (offlineTargetsBack).
+	targetsAwaited []string
+	left           []provision.MoveLeft
 	// admitted is each target box's admission record for the move, as read
 	// (moves.OfflineAdmissionKey), by box. A record that could not be read
 	// is not here, which can only make the open door refuse.
@@ -317,6 +325,16 @@ func (e offlineEvidence) get(role, box string) (offlineReport, bool) {
 	return offlineReport{}, false
 }
 
+// targetsAllBack: every target box that reported has gone back.
+func (e offlineEvidence) targetsAllBack() bool {
+	for _, r := range e.byRole(moves.OfflineRoleTarget) {
+		if r.Phase != moves.OfflinePhaseReverted {
+			return false
+		}
+	}
+	return len(e.damaged) == 0
+}
+
 func (e offlineEvidence) byRole(role string) []offlineReport {
 	var out []offlineReport
 	for _, r := range e.reports {
@@ -330,7 +348,8 @@ func (e offlineEvidence) byRole(role string) []offlineReport {
 // readOfflineEvidence lists and reads every report of the move. A report
 // that does not parse, fails moves.ValidateOfflineReport, or does not sit at
 // the key its own fields name is not evidence and is skipped, which can only
-// make a door refuse. A listing or a read that fails is the error.
+// make a door refuse; a target box's is kept as damaged, because the finish of
+// an abort goes by there being one. A listing or a read that fails is the error.
 func (s *Server) readOfflineEvidence(ctx context.Context, host, id string) (offlineEvidence, error) {
 	prefix := moves.OfflineReportPrefix(host, id)
 	if prefix == "" {
@@ -380,6 +399,9 @@ func (s *Server) readOfflineEvidence(ctx context.Context, host, id string) (offl
 		if err := json.Unmarshal(raw, &rep); err != nil || moves.ValidateOfflineReport(rep) != nil ||
 			rep.Host != host || rep.Op != id || moves.OfflineReportKey(rep.Host, rep.Op, rep.Role, rep.Box) != key {
 			log.Printf("console: offline move %s: ignoring %s: not a report of this move", host, key)
+			if box := strings.TrimSuffix(path.Base(key), ".json"); moves.OfflineReportKey(host, id, moves.OfflineRoleTarget, box) == key {
+				ev.damaged = append(ev.damaged, box)
+			}
 			continue
 		}
 		ev.reports = append(ev.reports, offlineReport{OfflineReport: rep, raw: raw})
@@ -421,14 +443,68 @@ func (s *Server) readOfflineEvidence(ctx context.Context, host, id string) (offl
 // older writer decides the same way.
 func (s *Server) offlineMoveEvidence(ctx context.Context, host string, mv *provision.MoveState) (offlineEvidence, error) {
 	ev, err := s.readOfflineEvidence(ctx, host, mv.ID)
-	if err != nil || len(ev.byRole(moves.OfflineRoleTarget)) == 0 {
+	if err != nil || len(ev.byRole(moves.OfflineRoleTarget)) == 0 && len(ev.damaged) == 0 {
 		return ev, err
+	}
+	if mv.State == provision.OfflineReverting && ev.targetsAllBack() {
+		return ev, nil // no target is left to judge, so the fleet has no say
 	}
 	fleet, ok := s.readOfflineFleet(ctx)
 	if !ok {
 		return offlineEligibleTargets(ev, nil, false), nil
 	}
-	return offlineEligibleTargets(ev, fleet.boxesAt(mv.To), true), nil
+	eligible := fleet.boxesAt(mv.To)
+	out := offlineEligibleTargets(ev, eligible, true)
+	if mv.State == provision.OfflineReverting {
+		counts := func(box string) bool { return countsAsTarget(eligible, box) }
+		offlineTargetsBack(&out, ev, host, counts, fleet.up, s.offlineNow())
+	}
+	return out, nil
+}
+
+// offlineNotBack is why a path is on the list of what an aborted move may
+// have left on a target box.
+const offlineNotBack = "the box did not confirm the abort, so check it by hand"
+
+// offlineTargetsBack judges the target side of a move that is going back
+// (amadan #2197). The target box undoes its landing itself, and only while the
+// record still carries the move, so the move does not end while a target that
+// counts is up and has not reported reverted. Up is the fleet's own
+// word (the box's status report is current), or a report of this move the
+// box has just written. A target that is not up never holds the abort: what
+// it said it would land is what it may still hold, for the operator. all is
+// every report there is, so a box that is gone from the fleet is named too.
+func offlineTargetsBack(out *offlineEvidence, all offlineEvidence, host string, counts func(box string) bool, isUp map[string]bool, now time.Time) {
+	for _, box := range all.damaged {
+		// It wrote something and what it said is lost: a box that is up is
+		// waited for (going back replaces the report), and any other may
+		// hold what a landing writes, which the host's name stands for.
+		if counts(box) && isUp[box] {
+			out.targetsAwaited = append(out.targetsAwaited, box)
+			continue
+		}
+		out.left = append(out.left, provision.MoveLeft{Box: box, Path: host, Reason: offlineNotBack})
+	}
+	for _, r := range all.byRole(moves.OfflineRoleTarget) {
+		if r.Phase == moves.OfflinePhaseReverted {
+			continue
+		}
+		if counts(r.Box) && (isUp[r.Box] || offlineFresh(r.OfflineReport, now)) {
+			out.targetsAwaited = append(out.targetsAwaited, r.Box)
+			continue
+		}
+		paths := r.Lands
+		if len(paths) == 0 && r.Held {
+			paths = []string{r.Host} // an agent that did not name them
+		}
+		for _, p := range paths {
+			out.left = append(out.left, provision.MoveLeft{Box: r.Box, Path: p, Reason: offlineNotBack})
+		}
+	}
+}
+
+func countsAsTarget(eligible []edgesFilePlacementView, box string) bool {
+	return slices.ContainsFunc(eligible, func(b edgesFilePlacementView) bool { return b.Box == box })
 }
 
 // offlineEligibleTargets keeps, of ev, the target reports of the boxes in
@@ -437,7 +513,7 @@ func (s *Server) offlineMoveEvidence(ctx context.Context, host string, mv *provi
 func offlineEligibleTargets(ev offlineEvidence, eligible []edgesFilePlacementView, read bool) offlineEvidence {
 	out := offlineEvidence{seal: ev.seal, targetsUnread: !read, admitted: ev.admitted}
 	for _, r := range ev.reports {
-		if r.Role == moves.OfflineRoleTarget && !slices.ContainsFunc(eligible, func(b edgesFilePlacementView) bool { return b.Box == r.Box }) {
+		if r.Role == moves.OfflineRoleTarget && !countsAsTarget(eligible, r.Box) {
 			continue
 		}
 		out.reports = append(out.reports, r)
@@ -506,6 +582,9 @@ func offlineEvidenceMatches(evidence, key string, raw []byte) bool {
 type offlineFleet struct {
 	snap    edgesSnapshot
 	metrics map[string]*status.BoxMetrics
+	// up are the boxes whose status report is current (status.BoxStale, the
+	// fleet's one staleness rule).
+	up map[string]bool
 }
 
 func (s *Server) readOfflineFleet(ctx context.Context) (offlineFleet, bool) {
@@ -519,9 +598,11 @@ func (s *Server) readOfflineFleet(ctx context.Context) (offlineFleet, bool) {
 		log.Printf("console: offline move: the boxes' status reports are not complete evidence (complete %v, error %v)", complete, err)
 		return offlineFleet{}, false
 	}
-	f := offlineFleet{snap: snap, metrics: map[string]*status.BoxMetrics{}}
+	f := offlineFleet{snap: snap, metrics: map[string]*status.BoxMetrics{}, up: map[string]bool{}}
+	now := s.offlineNow()
 	for _, b := range boxes {
 		f.metrics[b.Label] = b.Metrics
+		f.up[b.Label] = f.up[b.Label] || !status.BoxStale(b, now, status.SnapshotPeriod)
 	}
 	sort.Slice(f.snap.Files, func(i, j int) bool { return f.snap.Files[i].Box < f.snap.Files[j].Box })
 	return f, true
@@ -1347,6 +1428,12 @@ func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provisio
 		if ref := offlineFinishCheck(ev, mv, host, "", sealerPhase, moves.OfflinePhaseReverted, boxes); ref != nil {
 			return offlineStep{}, ref
 		}
+		if ev.targetsUnread {
+			return offlineStep{}, offlineFleetUnread
+		}
+		if len(ev.targetsAwaited) > 0 {
+			return offlineStep{}, offlineStateRefusal(mv.State, host)
+		}
 		// A staged move also waits for its pinned stager to say the staged
 		// copy is gone, whatever its last round reported (Astra round 1,
 		// findings 1 and 2).
@@ -1355,7 +1442,7 @@ func (s *Server) offlineStepFor(ctx context.Context, d offlineDoor, mv *provisio
 				return offlineStep{}, offlineStateRefusal(mv.State, host)
 			}
 		}
-		return offlineStep{mut: provision.OfflineFinish(mv.ID, now)}, nil
+		return offlineStep{mut: provision.OfflineFinish(mv.ID, now, ev.left...)}, nil
 	}
 	return offlineStep{}, offlineStateRefusal(mv.State, host)
 }
@@ -1512,8 +1599,8 @@ func (s *Server) offlineOpenCheck(ev offlineEvidence, mv *provision.MoveState, h
 // each as the box's own report says. Otherwise MV-O25. Open to finishing
 // wants the target opened and every source parked; finishing to cleared the
 // sealer lifted and every source gone; reverting to cleared the sealer and
-// every source reverted (the target is not asked: a target box that died
-// after the flip must not hold the abort).
+// every source reverted (the target side is offlineTargetsBack's: a target
+// box that died after the flip must not hold the abort).
 func offlineFinishCheck(ev offlineEvidence, mv *provision.MoveState, host, targetPhase, sealerPhase, sourcePhase string, boxes []string) *offlineRefusal {
 	refuse := offlineStateRefusal(mv.State, host)
 	if targetPhase != "" {
@@ -1601,7 +1688,9 @@ func (s *Server) offlineVerbDoor(verb string) http.HandlerFunc {
 			writeRefusal(w, ref)
 			return
 		}
-		s.offlineAdvance(w, r, d, step.mut)
+		if rec, ok := s.offlineWrite(w, r, d, step.mut); ok {
+			writeJSON(w, http.StatusAccepted, s.offlineViewOf(ctx, rec))
+		}
 	}
 }
 
@@ -1653,11 +1742,22 @@ type offlineReportView struct {
 }
 
 // offlineLeftView is a path a source box could not park and left in place,
-// with the reason it gave (the parked report's inventory).
+// with the reason it gave (the parked report's inventory), or one a target
+// box that never confirmed an abort may still hold.
 type offlineLeftView struct {
 	Box    string `json:"box"`
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
+	// Maybe: the box may hold the path. It said it would write it and never
+	// said it went back.
+	Maybe bool `json:"maybe,omitempty"`
+}
+
+func mayHold(left []provision.MoveLeft) (out []offlineLeftView) {
+	for _, l := range left {
+		out = append(out, offlineLeftView{Box: l.Box, Path: l.Path, Reason: l.Reason, Maybe: true})
+	}
+	return out
 }
 
 // offlineItemView is one row of the manifest with the latest check of it.
@@ -1706,13 +1806,15 @@ type offlineView struct {
 	// StagedAt is the record's staged_at in Unix nanoseconds: the latest
 	// stage request. Stage.Request equals it once the stager has answered
 	// that request.
-	StagedAt int64                  `json:"staged_at,omitempty"`
-	Failed   bool                   `json:"failed,omitempty"`
-	Left     []offlineLeftView      `json:"left,omitempty"`
-	Stage    *offlineStageView      `json:"stage,omitempty"`
-	Reports  []offlineReportView    `json:"reports,omitempty"`
-	Items    []offlineItemView      `json:"items,omitempty"`
-	Last     *provision.MoveOutcome `json:"last,omitempty"`
+	StagedAt int64             `json:"staged_at,omitempty"`
+	Failed   bool              `json:"failed,omitempty"`
+	Left     []offlineLeftView `json:"left,omitempty"`
+	// Awaited are the target boxes a move that is going back waits for.
+	Awaited []string               `json:"awaited,omitempty"`
+	Stage   *offlineStageView      `json:"stage,omitempty"`
+	Reports []offlineReportView    `json:"reports,omitempty"`
+	Items   []offlineItemView      `json:"items,omitempty"`
+	Last    *provision.MoveOutcome `json:"last,omitempty"`
 	// New is set only on the reply to a create-only stage or start
 	// ("new": true in the request): this request created the move.
 	New bool `json:"new,omitempty"`
@@ -1811,6 +1913,8 @@ func (s *Server) offlineViewOf(ctx context.Context, rec *provision.Record) offli
 			}
 		}
 	}
+	v.Left = append(v.Left, mayHold(ev.left)...)
+	v.Awaited = ev.targetsAwaited
 	if verb := offlineVerbOf(mv.State); verb != "" {
 		d := offlineDoor{host: rec.Host}
 		if _, ref := s.offlineStepFor(ctx, d, mv, ev, nil, now); ref != nil {

@@ -211,7 +211,7 @@ func (lw *landWorld) landedBeforeRecords() {
 		t.Fatal(err)
 	}
 	r := lw.report()
-	r.Admission = "" // a pre-record agent names no admission
+	r.Admission, r.Lands = "", nil // a pre-record agent names neither an admission nor its paths
 	if err := moves.PutReplace(context.Background(), lw.wd.s, moves.OfflineReportKey(offHost, offID, moves.OfflineRoleTarget, lw.uk.name), mustJSON(t, r)); err != nil {
 		t.Fatal(err)
 	}

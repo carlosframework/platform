@@ -7,9 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -277,7 +280,7 @@ func (e *offlineE2E) stage(after time.Time) (string, offlineResult) {
 // the JSON the console writes (next, waiting, failed, items, reports, left).
 // The boxes are played by reports written where the real boxes write them.
 func TestMoveOfflineAgainstTheRealDoors(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-3", "offline-stage-3"})
 	host, run, put := e.host, e.run, e.put
 	ctx := context.Background()
 
@@ -359,7 +362,7 @@ func TestMoveOfflineAgainstTheRealDoors(t *testing.T) {
 // tying the CLI's stage view to the JSON the console writes. The stager is
 // played by its report, written for the stage request the record carries.
 func TestMoveOfflineStageAgainstTheRealDoors(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-3", "offline-stage-3"})
 	host, ctx := e.host, context.Background()
 	record := e.record
 	stage := e.stage
@@ -421,7 +424,7 @@ func TestMoveOfflineStageAgainstTheRealDoors(t *testing.T) {
 // own sentence and the console's waiting sentence, which the CLI prints as
 // the console wrote it, both name the regions by label.
 func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-3", "offline-stage-3"})
 	ctx := context.Background()
 	if !e.srv.LoadRegionNames(ctx) {
 		t.Fatal("the console did not read its region names")
@@ -467,7 +470,7 @@ func TestMoveOfflineNamesRegionsThroughTheRealDoors(t *testing.T) {
 // the target are played by their reports, and the target's landed
 // transition is written while flip polls.
 func TestMoveOfflineFlipStepsOverAPoolBox(t *testing.T) {
-	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
+	e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-3", "offline-stage-3"})
 	e.publish("uk-a-pool", "uk", "eu-west-2", "data-uk", false)
 	host, rel, ctx := e.host, e.rel, context.Background()
 	const id = "mv_abcdefghijklmnopqrstuvwxyz"
@@ -562,7 +565,10 @@ type offlineBoxScript struct {
 	e      *offlineE2E
 	failIn string // the state whose box work reports failed
 	serial int64  // the serial the boxes last acted on
-	wakes  int
+	// targetDies: uk-box is lost once the move goes back. It never undoes its
+	// landing, and its last reports are an hour old.
+	targetDies bool
+	wakes      int
 }
 
 func (b *offlineBoxScript) record() *provision.Record {
@@ -671,6 +677,17 @@ func (b *offlineBoxScript) work() {
 		b.e.put(id, "ie-box", moves.OfflineRoleSource, moves.OfflinePhaseGone, notHeld)
 	case provision.OfflineReverting:
 		b.e.put(id, "ie-box", moves.OfflineRoleSource, moves.OfflinePhaseReverted, notHeld)
+		// A target that reported undoes its landing too, and the finish
+		// waits for it (amadan #2197).
+		if b.targetDies {
+			long := time.Now().Add(-time.Hour)
+			b.e.put(id, "uk-box", moves.OfflineRoleTarget, moves.OfflinePhaseLanded, func(r *moves.OfflineReport) { r.At, r.Lands = long, []string{"/data/" + host} })
+			if err := status.WriteBox(ctx, b.e.rel, status.Box{Label: "uk-box", GeneratedAt: long, Metrics: &status.BoxMetrics{}}); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, _, err := b.e.rel.Get(ctx, moves.OfflineReportKey(host, id, moves.OfflineRoleTarget, "uk-box")); err == nil {
+			b.e.put(id, "uk-box", moves.OfflineRoleTarget, moves.OfflinePhaseReverted, notHeld)
+		}
 		if mv.Sealer != "" {
 			b.e.put(id, "ie-box", moves.OfflineRoleSealer, moves.OfflinePhaseReverted, notHeld)
 		}
@@ -747,7 +764,7 @@ func offlineRunPosts(e *offlineE2E) *[]string {
 func TestMoveOfflineRunAgainstTheRealDoors(t *testing.T) {
 	ctx := context.Background()
 	t.Run("done", func(t *testing.T) {
-		e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
+		e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-3", "offline-stage-3"})
 		posts := offlineRunPosts(e)
 		boxes := &offlineBoxScript{t: t, e: e}
 		code, out := e.runOffline(t, boxes)
@@ -790,7 +807,7 @@ func TestMoveOfflineRunAgainstTheRealDoors(t *testing.T) {
 		{provision.OfflineLanding, "  abort    uk could not start " + "acme.shop.example.com" + ": the app settings differ. Moving it back to ie.", []string{"stage", "start", "seal", "flip", "abort", "finish"}},
 	} {
 		t.Run("a box fails in "+c.state, func(t *testing.T) {
-			e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-2", "offline-stage-2"})
+			e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-3", "offline-stage-3"})
 			posts := offlineRunPosts(e)
 			boxes := &offlineBoxScript{t: t, e: e, failIn: c.state}
 			code, out := e.runOffline(t, boxes)
@@ -821,6 +838,46 @@ func TestMoveOfflineRunAgainstTheRealDoors(t *testing.T) {
 			}
 			if c.said != "" && !strings.Contains(out, c.said) {
 				t.Fatalf("the box's reason is not said:\n%s", out)
+			}
+		})
+	}
+}
+
+// amadan #2197: the target dies during its landing and `run` brings the move
+// back by itself. It ends saying what the box may still hold, whether the
+// answer to its finish reached it or not, and status says it afterwards.
+func TestMoveOfflineRunNamesWhatADeadTargetMayHold(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finish reply lost %v", lost), func(t *testing.T) {
+			e := newOfflineE2E(t, []string{"region-ha-1", "offline-move-3", "offline-stage-3"})
+			dropped := 0
+			if lost {
+				real, err := url.Parse(e.url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				proxy := httputil.NewSingleHostReverseProxy(real)
+				proxy.ModifyResponse = func(r *http.Response) error {
+					if strings.HasSuffix(r.Request.URL.Path, "/finish") && r.StatusCode == http.StatusAccepted {
+						dropped++
+						return errors.New("lost")
+					}
+					return nil
+				}
+				proxy.ErrorHandler = func(http.ResponseWriter, *http.Request, error) { panic(http.ErrAbortHandler) }
+				srv := httptest.NewServer(proxy)
+				t.Cleanup(srv.Close)
+				e.url = srv.URL
+			}
+			code, out := e.runOffline(t, &offlineBoxScript{t: t, e: e, failIn: provision.OfflineLanding, targetDies: true})
+			_, id, _ := strings.Cut(out, "Move mv_")
+			id, _, _ = strings.Cut(id, ".")
+			want := "uk-box may still hold /data/" + e.host + " from move mv_" + id + ": the box did not confirm the abort, so check it by hand."
+			if code != moveExitRolled || id == "" || strings.Count(out, want) != 1 || (dropped != 0) != lost {
+				t.Fatalf("exit %d, %d replies dropped:\n%s", code, dropped, out)
+			}
+			if _, out := e.run(context.Background(), "status"); !strings.Contains(out, want) {
+				t.Fatalf("status afterwards:\n%s", out)
 			}
 		})
 	}

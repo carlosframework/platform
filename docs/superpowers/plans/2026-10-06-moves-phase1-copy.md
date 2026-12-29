@@ -908,3 +908,15 @@ second. Paul approved both as written on 2026-12-23.
 | id | file | text | status |
 |---|---|---|---|
 | MV-O222 | docs/site/cli.md | `stage` fails if the instance's backup cannot be restored, or if either region still holds a copy from another move. The instance keeps serving, and `status` says what was found. | approved |
+
+An aborted offline move ends after its target goes back (#2197). When a target
+box never confirms, the end names what the box may still hold: MV-O223, once for
+each path, where `<reason>` is the console's own "the box did not confirm the
+abort, so check it by hand". MV-O224 follows it when the move is ready to end. It
+is the second half of the approved MV-O52, whose first half can't be said then.
+Paul approved all three as written on 2026-12-29.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O223 | move.go | <box> may still hold <path> from move <id>: <reason>. | approved |
+| MV-O224 | move.go | Run carlos move offline finish --host <host> to end the move. | approved |

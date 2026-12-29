@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -88,9 +89,9 @@ func (w *movesWorker) offlineLand(ctx context.Context, s release.Store, rec prov
 	if rec.Region != m.To {
 		return nil // the flip has not reached this record yet
 	}
-	_, r, ok, err := w.landReport(ctx, s, rec)
-	if err != nil {
-		return err
+	run, r, ok, err := w.landReport(ctx, s, rec)
+	if err != nil || run == nil {
+		return err // nil: the move went back before anything landed
 	}
 	if err := writeOfflineReport(ctx, s, r); err != nil {
 		return err
@@ -223,7 +224,7 @@ func (w *movesWorker) offlineTargetOpen(ctx context.Context, s release.Store, re
 // nothing has served from it.
 func (w *movesWorker) openLanded(ctx context.Context, s release.Store, rec provision.Record) error {
 	run, r, ok, err := w.landReport(ctx, s, rec)
-	if err != nil {
+	if err != nil || run == nil {
 		return err
 	}
 	// The verified report goes first, so a crash after the release leaves
@@ -243,8 +244,8 @@ func (w *movesWorker) openLanded(ctx context.Context, s release.Store, rec provi
 // renames what the landing may have extracted and rendered (the files
 // directory, <host>.env and <host>.config.env) into the move's target park
 // directory, with any staging name an interrupted extraction left
-// (parkStagingLeftovers, best effort), and only then deletes the held row (DeleteIfHold, which takes
-// its timers with it) under reconcileMu and the hold lock, so a reconcile
+// (parkStagingLeftovers), and only then deletes the held row (DeleteIfHold,
+// which takes its timers with it) under reconcileMu and the hold lock, so a reconcile
 // pass that listed the record at landing cannot mint it held again after
 // the delete. Parking first means a crash anywhere leaves nothing of the
 // move's in the data directory without a row to say why; a first pass that
@@ -252,7 +253,8 @@ func (w *movesWorker) openLanded(ctx context.Context, s release.Store, rec provi
 // since its row is still held. The restored database in the verify directory
 // is deleted: the source still has everything in it. Then it reports
 // reverted. The source is untouched, so the revert loses nothing. A box that
-// never had the row held for the move and never reported does nothing.
+// never had the row held for the move and never reported does nothing, and
+// one that reported but never held it only says so.
 func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, rec provision.Record) error {
 	cfg := w.cfg
 	m, host := rec.Move, rec.Host
@@ -265,6 +267,15 @@ func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, 
 		return err
 	}
 	held := rt != nil && rt.HoldOp == m.ID && registry.IsHold(rt.Status)
+	if rt != nil && !held && prev != nil && !prev.Held && len(prev.Lands) == 0 {
+		// The move never held the row here, so it landed nothing (the
+		// landing reports the row held before it writes): the row is an
+		// earlier move's or the box's own, and there is nothing to undo.
+		log.Printf("moves: %s: offline move %s: the row is %q held by %q, and the move landed nothing here", host, m.ID, rt.Status, rt.HoldOp)
+		return writeOfflineReport(ctx, s, moves.OfflineReport{
+			Op: m.ID, Host: host, Box: cfg.Box, Role: moves.OfflineRoleTarget, Phase: moves.OfflinePhaseReverted, At: cfg.now().UTC(), RowPresent: true,
+		})
+	}
 	if rt != nil && !held {
 		// Not this move's row (the move holds its row until open, and an
 		// open move is never aborted): leave it and what it serves.
@@ -277,12 +288,15 @@ func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, 
 	if parkDir == "" {
 		return fmt.Errorf("offline move %s: no park directory for %s under %q", m.ID, host, cfg.DataDir)
 	}
-	for _, p := range []string{filepath.Join(cfg.DataDir, host), filepath.Join(cfg.DataDir, host+".env"), filepath.Join(cfg.DataDir, host+".config.env")} {
+	for _, n := range []string{host, host + ".env", host + ".config.env", host + ".config.env" + renderTmpSuffix} {
+		p := filepath.Join(cfg.DataDir, n)
 		if err := parkHeld(w.notice, p, parkDir); err != nil {
 			return fmt.Errorf("offline move %s: park %s: %w", m.ID, p, err)
 		}
 	}
-	parkStagingLeftovers(w.notice, cfg.DataDir, host, parkDir)
+	if err := parkStagingLeftovers(w.notice, cfg.DataDir, host, parkDir); err != nil {
+		return fmt.Errorf("offline move %s: %w", m.ID, err)
+	}
 	if err := os.RemoveAll(moves.OfflineParkDir(cfg.DataDir, host, m.ID, moves.OfflineParkVerify)); err != nil {
 		return fmt.Errorf("offline move %s: delete the restored database: %w", m.ID, err)
 	}
@@ -313,30 +327,34 @@ func (w *movesWorker) offlineTargetRevert(ctx context.Context, s release.Store, 
 	})
 }
 
-// parkStagingLeftovers parks, best effort, what an extraction for host
-// may have left in dataDir when it was interrupted: env staging names
-// (archive.EnvStagingPrefix) and files staging directories
-// (archive.FilesStagingPrefix), each only by the exact name
-// archive.IsStagingName allows, with parkHeld. A failure is logged and
-// never stops the revert, which loses nothing by leaving one; nothing is
-// unlinked or replaced.
-func parkStagingLeftovers(note noticeFunc, dataDir, host, parkDir string) {
+// renderTmpSuffix is what a config render cut off part way leaves beside the
+// file it was writing (appconfig.RenderHeld).
+const renderTmpSuffix = ".tmp"
+
+// parkStagingLeftovers parks what an extraction for host may have left in
+// dataDir when it was interrupted: env staging names (archive.EnvStagingPrefix)
+// and files staging directories (archive.FilesStagingPrefix), each only by the
+// exact name archive.IsStagingName allows, with parkHeld. A failure is the
+// error, with the rest still parked: the box has not gone back while one is
+// left, and the next pass tries again. Nothing is unlinked or replaced.
+func parkStagingLeftovers(note noticeFunc, dataDir, host, parkDir string) error {
 	ents, err := os.ReadDir(dataDir)
 	if err != nil {
-		log.Printf("moves: %s: the staging names in %s could not be listed: %v", host, dataDir, err)
-		return
+		return fmt.Errorf("list the staging names in %s: %w", dataDir, err)
 	}
 	envPrefix := archive.EnvStagingPrefix(filepath.Join(dataDir, host+".env"))
 	filesPrefix := archive.FilesStagingPrefix(filepath.Join(dataDir, host))
+	var failed []error
 	for _, e := range ents {
 		if !archive.IsStagingName(e.Name(), envPrefix) && !archive.IsStagingName(e.Name(), filesPrefix) {
 			continue
 		}
 		p := filepath.Join(dataDir, e.Name())
 		if err := parkHeld(note, p, parkDir); err != nil {
-			log.Printf("moves: %s: the staging name %s could not be parked: %v", host, p, err)
+			failed = append(failed, fmt.Errorf("park %s: %w", p, err))
 		}
 	}
+	return errors.Join(failed...)
 }
 
 // parkInto renames p into dir under its own name (parkName numbers it when
@@ -683,12 +701,12 @@ func landingItemsOnly(in map[string]moves.Check) map[string]moves.Check {
 }
 
 // prevTargetReport is this box's last target report for the move: nil when
-// there is none or it cannot be trusted (it does not parse or validate, or
-// its host, move, role and box are not the key it was read from). A read
-// that fails for any other reason than the report being absent is the
-// error, never "no report": the report may be the only evidence that the
-// move was admitted (admitLegacy), so a caller must not go on to write over
-// it.
+// there is none, and one that names everything a landing writes when what is
+// there cannot be trusted (it does not parse or validate, or its host, move,
+// role and box are not the key it was read from). A read that fails for any
+// other reason than the report being absent is the error, never "no report":
+// the report may be the only evidence that the move was admitted
+// (admitLegacy), so a caller must not go on to write over it.
 func (w *movesWorker) prevTargetReport(ctx context.Context, s release.Store, host, op string) (*moves.OfflineReport, error) {
 	key := moves.OfflineReportKey(host, op, moves.OfflineRoleTarget, w.cfg.Box)
 	if key == "" {
@@ -704,7 +722,11 @@ func (w *movesWorker) prevTargetReport(ctx context.Context, s release.Store, hos
 	var r moves.OfflineReport
 	if json.Unmarshal(body, &r) != nil || moves.ValidateOfflineReport(r) != nil ||
 		r.Host != host || r.Op != op || r.Role != moves.OfflineRoleTarget || moves.OfflineReportKey(r.Host, r.Op, r.Role, r.Box) != key {
-		return nil, nil
+		// This box wrote something and what it said is lost, so it stands
+		// for a landing that wrote all it writes: the revert undoes that,
+		// and replaces the report the finish door cannot read.
+		return &moves.OfflineReport{Op: op, Host: host, Box: w.cfg.Box, Role: moves.OfflineRoleTarget, Phase: moves.OfflinePhaseLanded,
+			Held: true, Lands: landingPaths(w.cfg.DataDir, host, op)}, nil
 	}
 	return &r, nil
 }
@@ -729,6 +751,8 @@ type landRun struct {
 	seal moves.OfflineReport
 	rt   *registry.Route
 	prev *moves.OfflineReport
+	// announced is what this pass told the finish door it lands (announce).
+	announced []string
 
 	items map[string]moves.Check
 	hard  bool // an item failed in a way the next pass will not clear by itself
@@ -823,6 +847,11 @@ func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provi
 	}
 	r.rt = rt
 	r.row()
+	if r.isOK("row") && (prev == nil || len(prev.Lands) == 0) {
+		if stays, err := r.announce(ctx); err != nil || !stays {
+			return nil, moves.OfflineReport{}, false, err
+		}
+	}
 	// admitted: this pass admitted the move from its admission record
 	// (confirmed this pass, or by this agent on an earlier one and kept in
 	// memory) and then ran every landing item, so its report names that
@@ -876,11 +905,63 @@ func (w *movesWorker) landReport(ctx context.Context, s release.Store, rec provi
 	if r.rt != nil {
 		out.NextDue, out.Replication = r.rt.NextDue, r.rt.Replication
 	}
+	switch {
+	case out.Held:
+		out.Lands = r.lands()
+	case r.announced != nil:
+		// The row went to another operation after this pass said what it
+		// lands, and it may have landed some of it.
+		out.Lands = r.announced
+	case prev != nil && prev.Held && len(prev.Lands) == 0:
+		// A move an older agent landed: its report names no paths.
+		out.Lands = r.lands()
+	case prev != nil:
+		// What an earlier pass may have written is still this box's to
+		// undo, whatever became of the row.
+		out.Lands = prev.Lands
+	}
 	if admitted {
 		out.Admission = r.admission().Seal
 	}
 	ok, _ := out.ItemsOK(moves.OfflineOwnerLanding)
 	return r, out, ok, nil
+}
+
+// landingPaths is what the landing of host by move op may write on a box with
+// this data directory: the files directory, the env and config files, the
+// names an interrupted extraction or render leaves beside them
+// (parkStagingLeftovers, renderTmpSuffix), and the move's own work directory.
+func landingPaths(dataDir, host, op string) []string {
+	files := filepath.Join(dataDir, host)
+	env, config := files+".env", files+".config.env"
+	return []string{files, env, config, config + renderTmpSuffix,
+		filepath.Join(dataDir, archive.FilesStagingPrefix(files)+"*"), filepath.Join(dataDir, archive.EnvStagingPrefix(env)+"*"),
+		filepath.Dir(moves.OfflineParkDir(dataDir, host, op, moves.OfflineParkTargetBefore))}
+}
+
+func (r *landRun) lands() []string { return landingPaths(r.cfg().DataDir, r.host, r.m.ID) }
+
+// announce writes this box's report of what it is about to land before any of
+// it is written, and only then reads the record again: false means the move
+// went back meanwhile, and nothing is landed. So a landing that wrote anything
+// has a report the finish door sees, whenever the abort came: an abort after
+// the read finds the report there, and one before it stops the landing here
+// (amadan #2197). An error (the report or the record) also lands nothing, and
+// the next pass tries again. A later pass needs neither: its report is there,
+// and an aborted move does not end while this box is up and has not gone back.
+func (r *landRun) announce(ctx context.Context) (stays bool, err error) {
+	r.announced = r.lands()
+	if err := writeOfflineReport(ctx, r.s, moves.OfflineReport{
+		Op: r.m.ID, Host: r.host, Box: r.cfg().Box, Role: moves.OfflineRoleTarget, Phase: moves.OfflinePhaseLanded, At: r.cfg().now().UTC(),
+		Items: maps.Clone(r.items), Held: true, RowPresent: true, Lands: r.announced,
+	}); err != nil {
+		return false, err
+	}
+	rec, err := judgedRecord(ctx, r.s, r.cfg().Judge, r.rec.Account, r.rec.App, r.host)
+	if err != nil {
+		return false, fmt.Errorf("offline move %s: %s: read the record before landing: %w", r.m.ID, r.host, err)
+	}
+	return rec.Move != nil && rec.Move.ID == r.m.ID && rec.Move.State == r.m.State && rec.Region == r.rec.Region, nil
 }
 
 // row: the reconciled row exists, held "landing" by this move, at flat paths.

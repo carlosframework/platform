@@ -1799,8 +1799,18 @@ func TestMoveViewCarriesTheIDAndTheOutcome(t *testing.T) {
 		provision.MoveGuardedAbortComplete(provision.MoveGuard{ID: id, Incarnation: recordMove(t, fx).Incarnation}, at)); err != nil {
 		t.Fatal(err)
 	}
+	// What an operator's move left on a box is not the account's to read.
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", func(rec *provision.Record) error {
+		rec.LastMove.Left = []provision.MoveLeft{{Box: "uk-box", Path: "/data/x", Reason: "r"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, who := range []string{token, router} {
 		a, out := readMoveAnswer(t, http.MethodGet, moveURL, who, "", http.StatusOK)
+		if strings.Contains(out, "uk-box") {
+			t.Fatalf("the account's view names a box: %s", out)
+		}
 		if a.State != "none" || a.ID != "" || a.Last == nil || a.Last.ID != id || a.Last.Outcome != "aborted" || !a.Last.At.Equal(at) || a.Protocol != "phase1" {
 			t.Fatalf("status after the close = %s", out)
 		}

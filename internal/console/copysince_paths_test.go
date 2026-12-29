@@ -405,6 +405,9 @@ var copyInventory = map[string]map[string]int{
 		// stamps RegionChangedAt, only when the region differs (2).
 		"internal/provision.SetRecordRegion": 2,
 		"internal/hostops.PrepareInstance":   1, // create: the claim path stamps CreatedAt on a new record
+		// none: a reply's own copy of the record, whose LastMove loses what is
+		// an operator's to read. At stays, and nothing is written.
+		"internal/console.recordForAccount": 1,
 		// create: buildClaim clears CreatedAt for PrepareInstance and copies
 		// back the CreatedAt it stamped.
 		"(*internal/console.Server).handleAPIInstanceCreate": 2,

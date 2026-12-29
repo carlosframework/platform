@@ -124,6 +124,8 @@ var movesCopyIDs = []string{
 	"MV-O214", "MV-O215", "MV-O216", "MV-O217", "MV-O218", "MV-O219",
 	// The page of an abort that kept the archive (the same plan: QM-4, QM-5).
 	"MV-O220", "MV-O221", "MV-O222",
+	// An aborted move that ends without its target (#2197).
+	"MV-O223", "MV-O224",
 	// carlos move offline run (plans/2026-11-15-offline-move-run.md, Task 5;
 	// deck docs/drafts/offline-move-run/copy-review/strings.json).
 	"OR01", "OR02", "OR03", "OR04", "OR05", "OR06", "OR07",

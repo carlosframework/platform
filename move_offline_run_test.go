@@ -1728,3 +1728,52 @@ func TestRunWireHandsOnTheRawStatusBody(t *testing.T) {
 type runRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f runRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+const (
+	orHeld    = "uk-box may still hold /data/x from move " + tMoveID + ": r.\n"
+	orAwaited = "Waiting for uk-box to clean up acme.shop.example.com.\n"
+)
+
+func abortedLast() frame {
+	return frame{"id": tMoveID, "outcome": "aborted", "at": "2026-11-15T06:40:00Z", "left": []frame{{"box": "uk-box", "path": "/data/x", "reason": "r"}}}
+}
+
+// A run that is going back names the target box it waits for, once, as finish
+// does; status does too.
+func TestMoveOfflineRunNamesTheBoxAnAbortWaitsFor(t *testing.T) {
+	sim := &offlineSim{failIn: "offline-landing"}
+	awaited := 0
+	sim.getFault = func(s *offlineSim) (int, frame, bool) {
+		if s.state != "offline-reverting" || awaited == 3 {
+			return 0, nil, false
+		}
+		awaited++
+		return http.StatusOK, offView("offline-reverting", frame{"awaited": []string{"uk-box"}}), true
+	}
+	code, out := runOfflineRun(t, &fakeOfflineConsole{sim: sim}, runSeams{}, "--to", "uk")
+	if code != 3 || awaited != 3 || strings.Count(out, orAwaited) != 1 {
+		t.Fatalf("exit %d after %d waits:\n%s", code, awaited, out)
+	}
+	c := &fakeOfflineConsole{gets: []frame{offView("offline-reverting", frame{"awaited": []string{"uk-box"}})}}
+	if _, out := runOfflineAgainst(t, c, "status"); strings.Count(out, orAwaited) != 1 {
+		t.Fatalf("status:\n%s", out)
+	}
+}
+
+// A run resumed by a fresh process after its move ended says how it ended, and
+// so does one whose host has another move by then.
+func TestMoveOfflineRunResumeAfterTheEnd(t *testing.T) {
+	c := &fakeOfflineConsole{sim: &offlineSim{state: "none", last: abortedLast()}}
+	code, out := runOfflineRun(t, c, runSeams{}, "--resume", tMoveID)
+	if code != 3 || out != "Move "+tMoveID+" of acme.shop.example.com is aborted.\n"+orHeld {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	c = &fakeOfflineConsole{gets: []frame{offView("offline-staging", frame{"id": "mv_next", "last": abortedLast()})}}
+	code, out = runOfflineRun(t, c, runSeams{}, "--resume", tMoveID)
+	if code != 4 || strings.Count(out, orHeld) != 1 || !strings.Contains(out, "'s move is mv_next, not "+tMoveID) {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if posts := c.postsSent(); len(posts) != 0 {
+		t.Fatalf("posted %q", posts)
+	}
+}

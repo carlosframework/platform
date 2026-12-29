@@ -225,6 +225,11 @@ type OfflineReport struct {
 	// move by itself.
 	Admission string `json:"admission,omitempty"`
 
+	// Lands is a target report's: the paths on its box this move's landing
+	// writes, in the report from before the first of them is written
+	// (amadan #2197).
+	Lands []string `json:"lands,omitempty"`
+
 	TombstoneOwner string    `json:"tombstone_owner,omitempty"`
 	TombstoneUntil time.Time `json:"tombstone_until,omitzero"`
 

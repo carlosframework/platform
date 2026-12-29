@@ -455,7 +455,9 @@ func OfflineAbort(id string) func(*Record) error {
 // good answer for a done move (to the open when served_at is not set) and to
 // now for an aborted one; a move aborted while it was still staging was never
 // offline, and records none.
-func OfflineFinish(id string, now time.Time) func(*Record) error {
+//
+// left is what a target box may still hold after an abort, kept in the outcome.
+func OfflineFinish(id string, now time.Time, left ...MoveLeft) func(*Record) error {
 	return func(rec *Record) error {
 		if err := offlineIs(rec, id); err != nil {
 			return err
@@ -478,7 +480,7 @@ func OfflineFinish(id string, now time.Time) func(*Record) error {
 			if rec.Region != m.From {
 				return fmt.Errorf("%w: %s", ErrMoveConflict, offlineRegionMoved(rec.Region))
 			}
-			out.Outcome = OfflineOutcomeAborted
+			out.Outcome, out.Left = OfflineOutcomeAborted, left
 		default:
 			return fmt.Errorf("%w: %s", ErrMoveConflict, offlineFinishState(m.State))
 		}

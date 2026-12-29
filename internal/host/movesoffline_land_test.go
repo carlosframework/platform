@@ -970,7 +970,7 @@ func TestOfflineLandTargetRevert(t *testing.T) {
 	}
 }
 
-// The revert also parks, best effort, what an interrupted extraction left
+// The revert also parks what an interrupted extraction left
 // in the data directory under the exact staging names (an env staging
 // file, a files staging directory), and leaves any other name alone.
 func TestOfflineLandTargetRevertParksStagingLeftovers(t *testing.T) {
@@ -1034,13 +1034,23 @@ func TestOfflineLandTargetRevertNeverReplacesAParkedEntry(t *testing.T) {
 	}
 }
 
+// requireOnlyAnnounced: the target's one report is the one it writes before it
+// lands anything: what it will land, and no landing item but the row.
+func (lw *landWorld) requireOnlyAnnounced() {
+	lw.t.Helper()
+	r := lw.report()
+	if len(r.Lands) == 0 || !r.Held || len(r.Items) != 1 || !r.Items["row"].OK {
+		lw.t.Fatalf("report %+v, want the one before the landing", r)
+	}
+}
+
 // An abort after the flip on a target that never landed: the held row
 // reconcile minted is deleted, nothing is parked, and a target that never
 // had a row does nothing at all.
 func TestOfflineLandTargetRevertBeforeTheLanding(t *testing.T) {
 	lw := newLandWorld(t)
-	// The target mints its row held and runs its moves pass, which crashes
-	// before anything is landed or reported.
+	// The target mints its row held and runs its moves pass, which says what
+	// it will land (amadan #2197) and crashes before anything is.
 	lw.uk.w.cfg.landFault = func(p string) error {
 		if p == "offline-warm-cache" {
 			return errors.New("crash")
@@ -1051,9 +1061,7 @@ func TestOfflineLandTargetRevertBeforeTheLanding(t *testing.T) {
 	if rt := lw.uk.row(offHost); rt == nil || rt.HoldOp != offID {
 		t.Fatalf("row %+v", rt)
 	}
-	if _, ok := lw.wd.reportIf(moves.OfflineRoleTarget, "uk-box"); ok {
-		t.Fatal("reported before the crash point")
-	}
+	lw.requireOnlyAnnounced()
 	lw.wd.abort()
 	lw.restart()
 	lw.uk.tick()
@@ -1112,16 +1120,14 @@ func TestOfflineLandConfiguredInstanceKey(t *testing.T) {
 }
 
 // Review I1: a first landing pass that extracted the files and env and
-// rendered the config, then crashed before it could report, followed by an
+// rendered the config, then crashed before it could report them, followed by an
 // abort: the revert parks all three while the row is still held, before it
 // deletes the row, so nothing of the move's is left in the data directory.
 func TestOfflineLandRevertParksAfterACrashBeforeTheReport(t *testing.T) {
 	lw := newLandWorld(t)
 	lw.crashAt("offline-release")
 	lw.flipAndLand(1)
-	if _, ok := lw.wd.reportIf(moves.OfflineRoleTarget, "uk-box"); ok {
-		t.Fatal("reported before the crash point")
-	}
+	lw.requireOnlyAnnounced()
 	names := []string{offHost, offHost + ".env", offHost + ".config.env"}
 	for _, name := range names {
 		if !lexists(filepath.Join(lw.uk.dd, name)) {

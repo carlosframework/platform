@@ -71,9 +71,9 @@ func offlineClaimFor(t *testing.T, fx *consoleFixture, host, box, region string)
 // snapshot.
 type offlineBox struct {
 	Box, Placement, Bucket string
-	NoCap                  bool     // no offline-move-2 (nor offline-stage-2)
-	NoStageCap             bool     // no offline-stage-2
-	OldRelease             bool     // offline-move-1 and offline-stage-1 only
+	NoCap                  bool     // no offline-move-3 (nor offline-stage-3)
+	NoStageCap             bool     // no offline-stage-3
+	OldRelease             string   // "1" or "2": offline-move-N and offline-stage-N only
 	ClaimsOn               bool     // its status report says claims are on
 	NoMetrics              bool     // its status report carries no metrics
 	NotSharedPool          bool     // serves_shared_pool false
@@ -152,8 +152,8 @@ func (w *offlineWorld) fleet(boxes ...offlineBox) {
 			aws = "eu-west-2"
 		}
 		caps := []string{"region-ha-1"}
-		if b.OldRelease {
-			caps = append(caps, "offline-move-1", "offline-stage-1")
+		if b.OldRelease != "" {
+			caps = append(caps, "offline-move-"+b.OldRelease, "offline-stage-"+b.OldRelease)
 		} else if !b.NoCap {
 			caps = append(caps, offlineMoveCapability)
 			if !b.NoStageCap {
@@ -1342,8 +1342,8 @@ func TestOfflineAbortDoor(t *testing.T) {
 	if rec := w2.record(); rec.Region != "ie" {
 		t.Fatalf("region after abort = %q", rec.Region)
 	}
-	// Sealed and then aborted: the sealer's reverted is asked for too, and
-	// the target's, which may be a box that died, is not.
+	// Sealed and then aborted: the sealer's reverted is asked for too. No
+	// target ever reported, so there is none to wait for.
 	w2.reverted("ie-box")
 	w2.refused(http.MethodPost, "/finish", "", http.StatusConflict, msgO25(provision.OfflineReverting))
 	w2.report(moves.OfflineRoleSealer, "ie-box", moves.OfflinePhaseReverted, nil)

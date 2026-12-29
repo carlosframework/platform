@@ -1459,7 +1459,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		}
 		ro := join.rollout(rec.Host, acct.Sqid, app)
 		refusal, refusalsCapped := join.refusalFor(rec, ro)
-		matched = append(matched, instanceListRecord{Record: rec, PublicHost: public,
+		matched = append(matched, instanceListRecord{Record: recordForAccount(rec), PublicHost: public,
 			ConfigRefusal: refusal, RefusalsCapped: refusalsCapped,
 			StartRefusal:  s.startRefusalFor(ctx, join.starts, rec, ro, policy, recs),
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
@@ -1561,7 +1561,7 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	home, names := s.regionHome(), s.regionNames()
-	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec, PublicHost: recordPublicHost(s.canon(ctx), *rec),
+	writeJSON(w, http.StatusOK, instanceGetRecord{Record: recordForAccount(*rec), PublicHost: recordPublicHost(s.canon(ctx), *rec),
 		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: recordGated(*rec), GateKind: recordGateKind(*rec), SigninState: signinState,
 		RegionName: regionlabel.ForRecord(*rec, home, names).Text, MovePhrase: regionlabel.MovePhrase(*rec, home, names)})
 }
@@ -1629,8 +1629,25 @@ type apiRecordView struct {
 	Restore bool `json:"restore,omitempty"`
 }
 
+// recordForAccount is rec without what is for an operator alone: what a box
+// may still hold after a move, by its label and path (MoveOutcome.Left). Every
+// view an account's member can read carries a record through it.
+func recordForAccount(rec provision.Record) provision.Record {
+	rec.LastMove = outcomeForAccount(rec.LastMove)
+	return rec
+}
+
+func outcomeForAccount(o *provision.MoveOutcome) *provision.MoveOutcome {
+	if o == nil || o.Left == nil {
+		return o
+	}
+	out := *o
+	out.Left = nil
+	return &out
+}
+
 func recordView(rec provision.Record) apiRecordView {
-	return apiRecordView{Record: rec, Gated: recordGated(rec), GateKind: recordGateKind(rec)}
+	return apiRecordView{Record: recordForAccount(rec), Gated: recordGated(rec), GateKind: recordGateKind(rec)}
 }
 
 // publicRecordView is recordView with PublicHost, the record's host as the

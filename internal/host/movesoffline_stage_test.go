@@ -23,7 +23,7 @@ import (
 
 // stagerEdges publishes b's edges file as an agent with an armed, capable
 // moves worker does: the hibernate coordinates and the offline capabilities
-// (offline-move-2, offline-stage-2). The stager is chosen from these.
+// (offline-move-3, offline-stage-3). The stager is chosen from these.
 func (sw *sealWorld) stagerEdges(b *offBox) {
 	sw.t.Helper()
 	ident := edgesFile{Box: b.name, Placement: b.region, DataBucket: sealIE, DataBucketRegion: sealIERegion,

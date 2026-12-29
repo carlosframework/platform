@@ -1260,8 +1260,8 @@ func TestOfflineMoveE2E(t *testing.T) {
 // before anything, so its all-OK landed report stands, and the open door
 // refuses, from the status view and from a post, with the step's own
 // wording, because the record is not there. Once the record can be written,
-// a pass that writes it and crashes before its report still leaves open
-// refused (the old report names no admission); the next pass reports the
+// a pass that writes it, says what it lands and crashes before its report
+// still leaves open refused (what it said names no admission); the next pass reports the
 // release item, and once the channel is back the move is ready to open,
 // with no step from anyone.
 func offlineOpenWaitsForTheAdmissionRecord(t *testing.T) {
@@ -1278,9 +1278,9 @@ func offlineOpenWaitsForTheAdmissionRecord(t *testing.T) {
 		w.s3.f.BareDelete(sealUK, key)
 	}
 	w.uk.w.landAdmitted.Delete(offHost)
-	// The report as a pre-record agent wrote it: no admission named.
+	// The report as a pre-record agent wrote it: no admission and no paths named.
 	old := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name)
-	old.Admission = ""
+	old.Admission, old.Lands = "", nil
 	if err := moves.PutReplace(ctx, w.rs, moves.OfflineReportKey(offHost, w.id, moves.OfflineRoleTarget, w.uk.name), mustJSON(t, old)); err != nil {
 		t.Fatal(err)
 	}
@@ -1298,9 +1298,9 @@ func offlineOpenWaitsForTheAdmissionRecord(t *testing.T) {
 	w.requireRefused("open", waiting)
 	fs.putFails = nil
 	// Astra round 10: the pass that can write the record writes it before
-	// any item runs, sees the channel moved, and crashes before its report
-	// replaces the old all-OK one. The record is there beside that report,
-	// which names no admission, so open is still refused.
+	// any item runs, sees the channel moved, and crashes before its own
+	// report. What replaced the old all-OK one is only its word on what it
+	// lands (#2197), which names no admission, so open is still refused.
 	crashed := w.crashAt("offline-release")
 	w.tickAll()
 	if *crashed != 1 {
@@ -1309,8 +1309,8 @@ func offlineOpenWaitsForTheAdmissionRecord(t *testing.T) {
 	if _, _, err := w.rs.Get(ctx, admitted); err != nil {
 		t.Fatalf("no admission record after the crashed pass: %v", err)
 	}
-	if r := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name); !r.Items["release"].OK || r.Admission != "" {
-		t.Fatalf("fixture: not the old all-OK report: release %+v, admission %q", r.Items["release"], r.Admission)
+	if r := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name); r.Items["release"].OK || r.Admission != "" || len(r.Lands) == 0 {
+		t.Fatalf("fixture: not the pass's word on what it lands: release %+v, admission %q, lands %v", r.Items["release"], r.Admission, r.Lands)
 	}
 	if v := w.status(); v.Next == "open" || v.Waiting != waiting {
 		t.Fatalf("after the crash: status next %q, waiting %q", v.Next, v.Waiting)

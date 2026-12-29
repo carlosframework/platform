@@ -50,11 +50,11 @@ import (
 // worker's pass lock, so this box's stopped report, which the seal door
 // waits for, is written only after the last round it ran has ended.
 
-// capOfflineStage2 is the edges-file capability a box publishes beside
-// offline-move-2 when it can stage: run the pre-copy as the stager, and
+// capOfflineStage3 is the edges-file capability a box publishes beside
+// offline-move-3 when it can stage: run the pre-copy as the stager, and
 // clean it up on abort. The console's stage door refuses a region holding a
-// box that does not publish it. Its number goes up with capOfflineMove2's.
-const capOfflineStage2 = "offline-stage-2"
+// box that does not publish it. Its number goes up with capOfflineMove3's.
+const capOfflineStage3 = "offline-stage-3"
 
 // offlineStageStep is the stager's step in offline-staging: one round, then
 // the stager report. The stager is the box the stage door pinned on the

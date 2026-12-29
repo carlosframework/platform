@@ -1446,6 +1446,17 @@ type MoveOutcome struct {
 	Outcome  string    `json:"outcome"` // done | rolled_back | aborted
 	At       time.Time `json:"at"`
 	OfflineS float64   `json:"offline_s,omitempty"`
+	// Left is what an aborted offline move's target may still hold: it did
+	// not confirm that it went back, and was not up to be waited for
+	// (amadan #2197). It stays until another move ends.
+	Left []MoveLeft `json:"left,omitempty"`
+}
+
+// MoveLeft is one path a box may still hold after a move.
+type MoveLeft struct {
+	Box    string `json:"box"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // MoveRollback is §7.8's journal.

@@ -1744,6 +1744,94 @@ func TestMoveOfflineFinishAfterAbort(t *testing.T) {
 	}
 }
 
+// amadan #2197: a finish waits for a target that is going back, and says so.
+func TestMoveOfflineFinishAfterAbortWaitsForTheTarget(t *testing.T) {
+	back := func(target string) []frame {
+		return []frame{offReport("ie-box", "source", "reverted", true), offReport("ie-box", "sealer", "reverted", true), offReport("uk-box", "target", target, true)}
+	}
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {{202, offDone("aborted", 0)}}},
+		gets: []frame{
+			offView("offline-reverting", frame{"reports": back("landed"), "awaited": []string{"uk-box"}}),
+			offView("offline-reverting", frame{"next": "finish", "reports": back("reverted")}),
+		},
+	}
+	code, out := runOfflineAgainst(t, c, "finish")
+	want := "Waiting for uk-box to clean up acme.shop.example.com.\nacme.shop.example.com is back in ie and serving. Nothing was lost.\n"
+	if code != 3 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 3:\n%s", code, out, want)
+	}
+}
+
+// It waits for the boxes the console names, not for one it has given up on.
+func TestMoveOfflineFinishNamesTheBoxItWaitsFor(t *testing.T) {
+	reports := []frame{offReport("ie-box", "source", "reverted", true), offReport("ie-box", "sealer", "reverted", true),
+		offReport("uk-old", "target", "landed", false), offReport("uk-box", "target", "landed", true)}
+	left := []frame{{"box": "uk-old", "path": "/data/x", "reason": "r", "maybe": true}}
+	done := offDone("aborted", 0)
+	done["last"].(frame)["left"] = left
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {{202, done}}},
+		gets: []frame{
+			offView("offline-reverting", frame{"reports": reports, "left": left, "awaited": []string{"uk-box"}}),
+			offView("offline-reverting", frame{"next": "finish", "reports": reports, "left": left}),
+		},
+	}
+	if code, out := runOfflineAgainst(t, c, "finish"); code != 3 || !strings.Contains(out, "Waiting for uk-box to clean up") || strings.Contains(out, "Waiting for uk-old") || strings.Count(out, "uk-old may still hold /data/x from move "+tMoveID+": r.") != 1 {
+		t.Fatalf("exit %d, output:\n%s", code, out)
+	}
+}
+
+// A run hears of the same paths on several replies, and says each one once.
+func TestOfflineLeftPathsAreSaidOnce(t *testing.T) {
+	var out bytes.Buffer
+	w := &offlineRun{m: &mover{out: &out, host: oHost}, said: map[string]bool{}}
+	v := offlineView{ID: "mv_1", Left: []offlineLeftView{{Holder: "uk-box", Where: "/a", Because: "r", Maybe: true}, {Holder: "uk-box", Where: "/b", Because: "r"}}}
+	w.sayLeft(v)
+	w.sayLeft(v)
+	w.sayMayHold(&moveOutcome{ID: "mv_1", Left: v.Left[:1]})
+	// The same path, left by the move before: said, with that move's name.
+	w.sayMayHold(&moveOutcome{ID: "mv_0", Left: v.Left[:1]})
+	if want := "uk-box may still hold /a from move mv_1: r.\nuk-box left /b in place: r.\nuk-box may still hold /a from move mv_0: r.\n"; out.String() != want {
+		t.Fatalf("said:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
+
+// An abort that is ready to end with a target unaccounted for never says that
+// every box went back, and each path is said once.
+func TestMoveOfflineAbortDoesNotVouchForATargetItCouldNotAsk(t *testing.T) {
+	left := []frame{{"box": "uk-box", "path": "/data/acme.shop.example.com", "reason": "the box did not confirm the abort, so check it by hand", "maybe": true}}
+	ready := offView("offline-reverting", frame{"next": "finish", "left": left})
+	line := "uk-box may still hold /data/acme.shop.example.com from move " + tMoveID + ": the box did not confirm the abort, so check it by hand."
+	next := "Run carlos move offline finish --host acme.shop.example.com to end the move."
+	for verb, c := range map[string]*fakeOfflineConsole{
+		"abort":  {posts: map[string][]offPost{"/abort": {{202, ready}}}, gets: []frame{ready}},
+		"status": {gets: []frame{ready}},
+	} {
+		_, out := runOfflineAgainst(t, c, verb)
+		if strings.Contains(out, "Every box") || strings.Count(out, line) != 1 || verb == "abort" && strings.Count(out, next) != 1 {
+			t.Errorf("%s:\n%s", verb, out)
+		}
+	}
+}
+
+// amadan #2197: a target that did not confirm the abort is named at the end,
+// with where it may still hold something.
+func TestMoveOfflineFinishAfterAbortNamesWhatATargetMayHold(t *testing.T) {
+	done := offDone("aborted", 0)
+	done["last"].(frame)["left"] = []frame{{"box": "uk-box", "path": "/data/acme.shop.example.com", "reason": "the box did not confirm the abort, so check it by hand", "maybe": true}}
+	c := &fakeOfflineConsole{
+		posts: map[string][]offPost{"/finish": {{202, done}}},
+		gets:  []frame{offView("offline-reverting", frame{"next": "finish"})},
+	}
+	code, out := runOfflineAgainst(t, c, "finish")
+	want := "acme.shop.example.com is back in ie and serving. Nothing was lost.\n" +
+		"uk-box may still hold /data/acme.shop.example.com from move " + tMoveID + ": the box did not confirm the abort, so check it by hand.\n"
+	if code != 3 || out != want {
+		t.Fatalf("exit %d, output:\n%s\nwant 3:\n%s", code, out, want)
+	}
+}
+
 func TestMoveOfflineFinishRefusedAndOutcomeNotRecorded(t *testing.T) {
 	// Nothing in flight: the door's own sentence, exit 5.
 	c := &fakeOfflineConsole{
@@ -2244,5 +2332,21 @@ func TestMoveOfflineLinesNameRegionsByLabel(t *testing.T) {
 	c = &fakeOfflineConsole{gets: []frame{offView("offline-sealed", frame{"next": "flip"})}}
 	if _, out := runOfflineAgainst(t, c, "status"); !strings.HasPrefix(out, "Copied\n"+oMoveRow+"\n") {
 		t.Fatalf("older console:\n%s", out)
+	}
+}
+
+// What an aborted move may have left is said from its outcome: by a status
+// after it, and by one that finds the next move already in flight, since the
+// answer to the finish can be lost.
+func TestMoveOfflineStatusSaysWhatTheLastMoveMayHaveLeft(t *testing.T) {
+	last := offDone("aborted", 0)["last"].(frame)
+	last["left"] = []frame{{"box": "uk-box", "path": "/data/x", "reason": "r"}}
+	for name, v := range map[string]frame{
+		"none":    {"host": oHost, "state": "none", "last": last},
+		"another": offView("offline-staging", frame{"id": "mv_next", "last": last}),
+	} {
+		if _, out := runOfflineAgainst(t, &fakeOfflineConsole{gets: []frame{v}}, "status"); strings.Count(out, "uk-box may still hold /data/x from move "+tMoveID+": r.\n") != 1 {
+			t.Errorf("%s:\n%s", name, out)
+		}
 	}
 }

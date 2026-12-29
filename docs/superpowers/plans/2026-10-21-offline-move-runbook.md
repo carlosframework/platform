@@ -54,7 +54,7 @@ A hostname over 40 characters doesn't give its name to its nested directory, `/d
 
 **What has to be true.**
 
-- Every box in both regions runs the same release, the release that carries quick moves slice 1 or a later one, and so does the console. That release's boxes publish `offline-move-2` and `offline-stage-2` where older ones publish `offline-move-1` and `offline-stage-1`. The console refuses `stage` and `start` while any box in either region lacks the new names, so an old box and a new one never share a move.
+- Every box in both regions runs the same release, the release that carries quick moves slice 1 or a later one, and so does the console. Boxes publish `offline-move-3` and `offline-stage-3` from the release whose targets report before they land (#2197); older ones publish the names ending `-2` or `-1`. The console refuses `stage` and `start` while any box in either region lacks the new names, so an old box and a new one never share a move.
 - No offline move is in flight while you roll that release. Finish or abort any move first, `finish` included, then roll both regions. An older box keeps its staged copy in another place and writes no record of having filled the target's location, so a move that starts on one release can't be carried on by the other. A move that is already `open` counts: until its `finish` is accepted, a box on the new release holds the target's row unless it finds that record or its own mark on the disk, and an older box wrote neither. The instance would go down and stay down, because the landing that follows looks for the staged copy in the new place.
 - Your login is a system operator on the console and a member of the instance's account. The doors check both and answer a byte-identical 404 otherwise.
 - Paul has given his go for this instance, and the customer has been told the window (section 14).
@@ -73,7 +73,7 @@ A hostname over 40 characters doesn't give its name to its nested directory, `/d
 - Roll dev first, then flagship. Boxes before their console.
 - From v0.28.5 on, every box takes the next release through its ordinary `carlos system update`, armed or not. The hand re-arm of the v0.28.5 roll is history.
 - A guard-armed console box (dev's) upgrades its console with `carlos system claims install-console --upgrade --from <sha256 of the running console>` as root, after the box's router is on the new release (the v0.28.6 notes). The flagship console is unguarded and rolls by ship and promote.
-- After the roll, check that every box's edges file lists both `offline-move-2` and `offline-stage-2` (2.2).
+- After the roll, check that every box's edges file lists both `offline-move-3` and `offline-stage-3` (2.2).
 - Then list the old staged copies in every data bucket once (2.6), before anyone needs a move.
 
 **Set up** the scratch directory, `env.sh` and the helpers in Appendix A before anything else.
@@ -121,7 +121,7 @@ done
 Pass:
 
 - one file per live box, and no file for a box that no longer exists (a stale file naming the home placement blocks `seal`; removing it needs Paul);
-- every box in both regions lists `offline-move-2` **and** `offline-stage-2`. A box that lists only the `-1` names runs an older release, and `stage` and `start` refuse while it does;
+- every box in both regions lists `offline-move-3` **and** `offline-stage-3`. A box that lists only the `-1` or `-2` names runs an older release, and `stage` and `start` refuse while it does;
 - the target's `placement` is the region you move to, and it has a `data_bucket` (that is `$TGTDATA`);
 - exactly one box in the target region has `hibernation_configured` true and `serves_shared_pool` true. That box is the target, and the doors count only its target report. A box beside it that serves only a named pool (`CARLOS_POOLS=cohort1`, like leo-climbing on dev) or a fleet is not a target and takes no part (amadan #413). A region with no such box is refused at `stage` and `start`. Do not change the target box's `CARLOS_POOLS` while a move holds it: a target that stops serving the shared pool skips its own revert, so an abort would leave its landed files unparked. If it has changed, set it back and restart the edge before you abort (amadan #413);
 - `hibernation_configured` true;
@@ -243,7 +243,7 @@ Pass, every item:
 - **The source bucket:** 0 current objects under `moves/<host>/` in the source data bucket too. If the source box ever has to restore the instance, after an abort and a lost local database for example, it copies whatever is there over the instance's own backup. Anything there is a STOP (2.6).
 - **Region HA data:** no `head.json` under `instances/<host>/` in the target data bucket (15.6).
 - **Disk:** at least twice the replica's total size free on the target. It holds the staged copy and then the live replica.
-- **Capabilities and switches, again for this move:** run 2.2 and 2.3 for the source and the target before each instance, not only once per session. Both boxes list `offline-move-2` and `offline-stage-2`, and neither has a claim or Phase 1 switch (`claim lines: 0`, `phase1 lines: 0`, `edge env claim/phase1 vars: 0`).
+- **Capabilities and switches, again for this move:** run 2.2 and 2.3 for the source and the target before each instance, not only once per session. Both boxes list `offline-move-3` and `offline-stage-3`, and neither has a claim or Phase 1 switch (`claim lines: 0`, `phase1 lines: 0`, `edge env claim/phase1 vars: 0`).
 
 **Go (Paul, root on the target box): clearing a stale live link.** Only when the link names a build the instance does not run. Confirm that no other link names the same version directory and no process runs from it, then remove the link and that version directory by exact path, never a glob:
 
@@ -595,7 +595,9 @@ echo "ABOUT TO RUN abort $H $(date -u +%FT%T.%3NZ)"; MV abort; echo "abort exit 
 echo "ABOUT TO RUN finish $H $(date -u +%FT%T.%3NZ)"; MV finish; echo "finish exit $?"
 ```
 
-Both exit 3. `abort` prints "Moving shop.example.com back to ie." then "Every box has put shop.example.com back in ie."; `finish` prints "shop.example.com is back in ie and serving. Nothing was lost." The source's database was never removed, so nothing is lost while the source box still has its disk. If it doesn't, see 15.5. It took 25 seconds for the abort and under a second for the finish on the flagship, and the instance answered 2xx on the source 2 seconds later.
+Both exit 3. `abort` prints "Moving shop.example.com back to ie." then "Every box has put shop.example.com back in ie."; `finish` prints "shop.example.com is back in ie and serving. Nothing was lost." `finish` waits while a target box that is up is still cleaning up, and prints "Waiting for uk-box to clean up shop.example.com." The source's database was never removed, so nothing is lost while the source box still has its disk. If it doesn't, see 15.5. It took 25 seconds for the abort and under a second for the finish on the flagship, and the instance answered 2xx on the source 2 seconds later.
+
+If the target box was down, or no longer in the fleet, `finish` does not wait for it. It prints one line for each path the box may still hold: "uk-box may still hold /data/shop.example.com from move mv_...: the box did not confirm the abort, so check it by hand." `carlos move offline status` prints the same lines until the next move of the instance ends. When the box is back, look at each path. If the instance was moved again since, compare the move id first. The instance is not served from that box, so what is there is a copy of the source's. If the box's disk was destroyed there is nothing to do.
 
 Check after an abort:
 

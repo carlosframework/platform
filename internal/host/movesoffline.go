@@ -45,13 +45,14 @@ import (
 // listing is read, the dispatch matches no record, and the edges file
 // carries one more capability string.
 
-// capOfflineMove2 is the edges-file capability a box publishes when it can
+// capOfflineMove3 is the edges-file capability a box publishes when it can
 // take part in an offline move (offlineCapable). The console's start door
 // refuses a region holding a box that does not publish it. Its number goes up
 // when a box of the release before could not finish a move with this one: 1
 // staged at moves/<host>/ and filled the target's location at the first wake,
-// 2 stages under the move's own prefix and fills it at open.
-const capOfflineMove2 = "offline-move-2"
+// 2 stages under the move's own prefix and fills it at open but lands before
+// it reports, 3 reports what it will land first (amadan #2197).
+const capOfflineMove3 = "offline-move-3"
 
 // offlineCapable is the box's own witness that it can take part in an
 // offline move: hibernation is configured and neither CARLOS_HOST_CLAIM nor
@@ -293,8 +294,12 @@ func (v *offlineView) failed() bool {
 // keep is reconcile's KeepParticipant: the row of a host whose offline move
 // names this box's region stays, whatever the record's region says. The
 // source keeps it until offline-finishing (when it is removed, as the plan's
-// finishing step relies on); the target keeps it until the move is cleared
-// (the target's revert deletes it itself). An unknown state keeps.
+// finishing step relies on); the target keeps it from the flip until the move
+// is cleared (the target's revert deletes it itself). Before the flip this
+// move has no row on the target: one there is an earlier move's, which its
+// target did not live to undo (amadan #2197), and reconcile removes it as it
+// would with no move at all, so the landing does not meet a row it may not
+// hold. An unknown state keeps.
 func (v *offlineView) keep(host string) bool {
 	snap := v.snap.Load()
 	if snap == nil || snap.failed || snap.unreadable[host] {
@@ -305,6 +310,10 @@ func (v *offlineView) keep(host string) bool {
 		return false
 	}
 	if regionname.PlacementMatches(v.home, m.To, v.region) {
+		switch m.State {
+		case provision.OfflineStaging, provision.OfflineStopping, provision.OfflineSealing, provision.OfflineSealed:
+			return false
+		}
 		return true
 	}
 	if regionname.PlacementMatches(v.home, m.From, v.region) {
@@ -369,7 +378,7 @@ func armedOfflineView() *offlineView {
 	return w.cfg.Offline
 }
 
-// armedOfflineCapable is whether this box publishes offline-move-2: the
+// armedOfflineCapable is whether this box publishes offline-move-3: the
 // armed worker is capable and has its keep view, exactly the condition
 // under which reconcileSerializedWith installs the offline hooks.
 func armedOfflineCapable() bool { return armedOfflineView() != nil }

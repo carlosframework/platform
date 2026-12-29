@@ -524,20 +524,35 @@ func TestAStageRoundAddsOnlyTheTwoLeftoverListings(t *testing.T) {
 // The target box goes down once it has landed, and the move is aborted
 // without it. When it is back, the same instance moves again and lands whole:
 // nothing the first move left refuses the second, whose finish leaves the
-// first one's archive.
+// first one's archive. Straight away is with the first move's row still held on
+// the target when the second one starts (amadan #2197).
 func TestAMoveCanBeRetriedAfterALateAbort(t *testing.T) {
+	t.Run("once the target has passed", func(t *testing.T) { retryAfterALateAbort(t, 2) })
+	t.Run("straight away", func(t *testing.T) { retryAfterALateAbort(t, 0) })
+}
+
+func retryAfterALateAbort(t *testing.T, passes int) {
 	w := newE2EWorld(t, landOpts{})
 	w.begin()
 	w.seal()
 	w.flipAndLand()
-	w.accept("abort", "", provision.OfflineReverting)
-	for range 6 {
-		w.tick(w.ie)
-		if w.status().Next == "finish" {
-			break
+	w.sourceBack()
+	if next := w.status().Next; next != "" {
+		t.Fatalf("next %q while the target is up and has not gone back (amadan #2197)", next)
+	}
+	// It is down: its last report and its last status report are old.
+	dead := w.wd.reportFor(w.id, moves.OfflineRoleTarget, w.uk.name)
+	dead.At = time.Now().Add(-time.Hour)
+	if err := writeOfflineReport(t.Context(), w.wd.s, dead); err != nil {
+		t.Fatal(err)
+	}
+	w.heartbeat(w.uk, dead.At)
+	w.finish("aborted")
+	for _, p := range landedPaths(w.uk) {
+		if !lexists(p) || !slices.Contains(dead.Lands, p) {
+			t.Fatalf("%s: there %v, named in %v", p, lexists(p), dead.Lands)
 		}
 	}
-	w.finish("aborted")
 	first := w.id
 	archived := func() []string {
 		return slices.Sorted(slices.Values(keysOf(w.s3.current(t, sealUK, moves.OfflineHostPrefix(offHost)))))
@@ -547,12 +562,17 @@ func TestAMoveCanBeRetriedAfterALateAbort(t *testing.T) {
 		t.Fatalf("the first move left %v", left)
 	}
 
-	w.tickAll()
-	w.tickAll()
-	if rt := w.uk.row(offHost); rt != nil {
-		t.Fatalf("the target is back and keeps a row: %+v", rt)
+	w.reportStatus()
+	for range passes {
+		w.tickAll()
+	}
+	if rt := w.uk.row(offHost); (rt != nil) != (passes == 0) {
+		t.Fatalf("after %d passes the target's row is %+v", passes, rt)
 	}
 	w.begin()
+	if rt := w.uk.row(offHost); rt != nil {
+		t.Fatalf("the target keeps the first move's row while the second is prepared: %+v", rt)
+	}
 	if w.id == first {
 		t.Fatal("fixture: the second move has the first one's id")
 	}

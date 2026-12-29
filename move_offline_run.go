@@ -161,7 +161,7 @@ func (m *mover) offlineRun(ctx context.Context, a moveArgs, d moveDeps) int {
 	}
 
 	ints := offlinerun.NewInterrupts()
-	w := &offlineRun{m: m, said: map[string]bool{}}
+	w := &offlineRun{m: m, id: a.resume, said: map[string]bool{}}
 	m.sendOnce = true
 	wire := &runWire{m: m}
 	start := now()
@@ -405,6 +405,7 @@ func (rw *runWatcher) Saw(offlinerun.View) {
 		saySpoken(rw.out(), r.waiting)
 		rw.w.lastWaiting = r.waiting
 	}
+	rw.w.sayAwaited(v)
 	if c := v.Copying; v.State == provision.OfflineStaging && c != nil && c.Answered != 0 && c.Answered == v.StagedAt &&
 		c.Answered != rw.stageSaid && c.Phase != moves.OfflinePhaseFailed {
 		rw.stageSaid = c.Answered
@@ -634,6 +635,9 @@ func (rw *runWatcher) end(d offlinerun.Done) int {
 			moveSay(rw.out(), fmt.Sprintf("%s's move is %s, not %s. Nothing was sent.", host, v.ID, rw.resume))
 		} else {
 			moveSay(rw.out(), fmt.Sprintf("%s now has a different move (%s). This run sent nothing for that move and stopped.", host, v.ID))
+		}
+		if l := v.Last; l != nil && l.ID == rw.w.id {
+			rw.w.sayMayHold(l) // how this run's own move ended
 		}
 	case offlinerun.ReasonHostHasMove, offlinerun.ReasonStageUncertain:
 		// A move this run did not stage, or one it cannot tell is its own

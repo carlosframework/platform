@@ -224,7 +224,7 @@ func (s *Server) moveViewOf(rec *provision.Record) moveView {
 			if rec.Move != nil {
 				v.ID, v.Phase = rec.Move.ID, movePhase(rec.Move)
 			}
-			v.Last = rec.LastMove
+			v.Last = outcomeForAccount(rec.LastMove)
 		}
 	}
 	return v

@@ -391,6 +391,8 @@ type moveOutcome struct {
 	At       time.Time `json:"at"`
 	OfflineS float64   `json:"offline_s"`
 	Reason   string    `json:"reason"`
+	// Left is what a box may still hold after an aborted offline move.
+	Left []offlineLeftView `json:"left"`
 }
 
 type moveAnswer struct {
@@ -1165,6 +1167,7 @@ type offlineView struct {
 	// own flag; the CLI says MV-O6 or MV-O9 for it).
 	Failed  bool                `json:"failed"`
 	Left    []offlineLeftView   `json:"left"`
+	Awaited []string            `json:"awaited"`
 	Reports []offlineReportView `json:"reports"`
 	Items   []offlineItemView   `json:"items"`
 	Last    *moveOutcome        `json:"last"`
@@ -1223,11 +1226,13 @@ type offlineReportView struct {
 }
 
 // offlineLeftView is a path a source box could not park and left in place,
-// with the reason it gave (a box diagnostic, not copy).
+// with the reason it gave (a box diagnostic, not copy), or one a target box
+// that never confirmed an abort may still hold.
 type offlineLeftView struct {
 	Holder  string `json:"box"`
 	Where   string `json:"path"`
 	Because string `json:"reason"`
+	Maybe   bool   `json:"maybe"`
 }
 
 // offlineVerdict is one check of a report; its names are apart from the
@@ -1499,6 +1504,15 @@ func (w *offlineRun) sayCleaning(v offlineView) {
 			boxes = append(boxes, v.Sealer)
 		}
 	}
+	w.sayWaitsFor(v, boxes)
+	w.sayAwaited(v)
+}
+
+// sayAwaited names, once each, the target boxes a move that is going back
+// waits for.
+func (w *offlineRun) sayAwaited(v offlineView) { w.sayWaitsFor(v, v.Awaited) }
+
+func (w *offlineRun) sayWaitsFor(v offlineView, boxes []string) {
 	for _, b := range boxes {
 		if w.once("clean:" + v.State + ":" + b) {
 			moveSay(w.m.out, fmt.Sprintf("Waiting for %s to clean up %s.", b, w.m.host))
@@ -1526,9 +1540,10 @@ func (w *offlineRun) ended(v offlineView) int {
 	case "aborted":
 		if w.from == "" {
 			offlineOutcomeLine(w.m, l)
-			return moveExitRolled
+		} else {
+			moveSay(w.m.out, moves.MovedBackLine(host, w.from))
 		}
-		moveSay(w.m.out, moves.MovedBackLine(host, w.from))
+		w.sayMayHold(l)
 		return moveExitRolled
 	}
 	moveSay(w.m.out, moveNotRecorded)
@@ -1629,7 +1644,7 @@ func (w *offlineRun) headline(r offlineReply) {
 		moveSay(w.m.out, fmt.Sprintf("Moving %s back to %s.", host, v.fromPlace()))
 		w.sayCleaning(v)
 		if v.Next == "finish" {
-			moveSay(w.m.out, fmt.Sprintf("Every box has put %s back in %s. Run carlos move offline finish --host %s to end the move.", host, v.fromPlace(), host))
+			w.sayPutBack(v)
 		}
 	}
 }
@@ -1677,6 +1692,7 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 	if v.State == "none" {
 		if v.Last != nil {
 			offlineOutcomeLine(w.m, v.Last)
+			w.sayMayHold(v.Last)
 		} else {
 			moveSay(w.m.out, fmt.Sprintf("No move is in flight for %s.", host))
 		}
@@ -1686,6 +1702,9 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 	// Task 6), then what the boxes say.
 	w.sayStateName(v)
 	w.statusBlock(r)
+	if v.Last != nil {
+		w.sayMayHold(v.Last) // the move before this one, whose end may not have been seen
+	}
 	if v.State == provision.OfflineStaging {
 		// Nothing of the manifest is checked before the start, so the
 		// items would all say waiting. The stage's own line says it.
@@ -1722,13 +1741,49 @@ func (w *offlineRun) runStatus(ctx context.Context) int {
 			moveSay(w.m.out, fmt.Sprintf("%s is %s as the %s. Its report is not current.", rep.Box, rep.Phase, rep.Role))
 		}
 	}
-	for _, l := range v.Left {
-		moveSay(w.m.out, fmt.Sprintf("%s left %s in place: %s.", l.Holder, l.Where, l.Because))
-	}
+	w.sayAwaited(v)
+	w.sayLeft(v)
 	if _, _, stepFailed := v.failure(); failed || v.Failed || stepFailed {
 		return moveExitWaiting
 	}
 	return moveExitDone
+}
+
+// sayPutBack says an aborted move is ready to end. A target that never
+// confirmed the abort may still hold what it landed, so that is said and not
+// that every box went back.
+func (w *offlineRun) sayPutBack(v offlineView) {
+	host := w.m.host
+	if len(v.Left) == 0 {
+		moveSay(w.m.out, fmt.Sprintf("Every box has put %s back in %s. Run carlos move offline finish --host %s to end the move.", host, v.fromPlace(), host))
+		return
+	}
+	w.sayLeft(v)
+	moveSay(w.m.out, fmt.Sprintf("Run carlos move offline finish --host %s to end the move.", host))
+}
+
+// sayMayHold names what a box may still hold after the aborted move l.
+func (w *offlineRun) sayMayHold(l *moveOutcome) {
+	v := offlineView{ID: l.ID, Left: slices.Clone(l.Left)}
+	for i := range v.Left {
+		v.Left[i].Maybe = true
+	}
+	w.sayLeft(v)
+}
+
+// sayLeft names each path a box left, or may have left, in place, once for
+// the move v.ID that left it: two moves can leave the same path.
+func (w *offlineRun) sayLeft(v offlineView) {
+	for _, l := range v.Left {
+		if !w.once("left:" + v.ID + ":" + l.Holder + ":" + l.Where) {
+			continue
+		}
+		if l.Maybe {
+			moveSay(w.m.out, fmt.Sprintf("%s may still hold %s from move %s: %s.", l.Holder, l.Where, v.ID, l.Because))
+			continue
+		}
+		moveSay(w.m.out, fmt.Sprintf("%s left %s in place: %s.", l.Holder, l.Where, l.Because))
+	}
 }
 
 // sayStateName is status's first line: the state, in a word or two
@@ -2052,7 +2107,7 @@ func (w *offlineRun) runAbort(ctx context.Context) int {
 	return w.follow(ctx, r, func(r offlineReply) (int, bool) {
 		if r.v.State == provision.OfflineReverting {
 			if r.v.Next == "finish" {
-				moveSay(w.m.out, fmt.Sprintf("Every box has put %s back in %s. Run carlos move offline finish --host %s to end the move.", host, r.v.fromPlace(), host))
+				w.sayPutBack(r.v)
 				return moveExitRolled, true
 			}
 			w.sayCleaning(r.v)
