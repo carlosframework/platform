@@ -50,7 +50,11 @@ type Route struct {
 
 	// WakeIncarnation is transient request state and is never persisted.
 	WakeIncarnation string `json:"-"`
-	Host            string
+	// NoDatabase is transient launch state and is never persisted: this
+	// launch is of a stateless build on an HA instance, whose database the
+	// box keeps while the build is started without it (#2202).
+	NoDatabase bool `json:"-"`
+	Host       string
 	// Slug is the app-account short name usable on a root domain. Empty =
 	// subdomain-only.
 	Slug   string

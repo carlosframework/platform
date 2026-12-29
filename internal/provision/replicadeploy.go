@@ -61,6 +61,12 @@ func SetRecordReplicaRelease(ctx context.Context, s release.Store, id replicas.I
 				if next.Phase != "pending" {
 					return replicas.ErrInvalid
 				}
+				if rec.HA {
+					// Every build of an HA instance runs under its lease,
+					// its release command included (#2202). A box that asks
+					// for one beside it has a row from before the record.
+					return replicas.ErrFenced
+				}
 				if err := replicas.NewAttemptAllowed(old, next); err != nil {
 					return err
 				}

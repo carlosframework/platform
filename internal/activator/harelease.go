@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -99,7 +101,8 @@ func (b *ExecBackend) writeHARecord(rt registry.Route, m hafresh.Marker, files h
 			b.noteOver(rt.Host, w.held.GenName())
 		}
 	}
-	if m.Clean {
+	// No database, nothing to checkpoint; opening it would create one.
+	if _, err := os.Lstat(p.dbPath); m.Clean && !errors.Is(err, fs.ErrNotExist) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err := lease.TruncateWAL(ctx, p.dbPath)
 		cancel()

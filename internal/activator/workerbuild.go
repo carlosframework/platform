@@ -72,6 +72,27 @@ func withBeforeExec(ctx context.Context, f func(release.StagedIdentity) error) c
 	return context.WithValue(ctx, beforeExecKey{}, f)
 }
 
+type workerStorageKey struct{}
+
+// withWorkerStorage carries how the build a worker's start resolves runs
+// on its instance: the route a restart, a fallback or a move onto another
+// build starts from can say what an earlier build did (#2202).
+func withWorkerStorage(ctx context.Context, f func(release.StagedIdentity) (storage, error)) context.Context {
+	return context.WithValue(ctx, workerStorageKey{}, f)
+}
+
+// workerStorage is rt as build id is launched on it. Without
+// withWorkerStorage's answer it is rt.
+func workerStorage(ctx context.Context, rt registry.Route, id release.StagedIdentity) (registry.Route, error) {
+	f, ok := ctx.Value(workerStorageKey{}).(func(release.StagedIdentity) (storage, error))
+	if !ok {
+		return rt, nil
+	}
+	mode, err := f(id)
+	rt.NoDatabase = mode.noDatabase
+	return rt, err
+}
+
 // runBeforeExec runs ctx's before-exec hook, if any, with the identity about
 // to be exec'd. A backend that implements stagedWorkerStarter calls it after
 // resolving that identity and before its spawn's preparation, and does not
@@ -160,7 +181,10 @@ func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[st
 		}
 		return a.recordBuild(ctx, rt.Host, id.Version)
 	}
-	p, id, err := s.StartWorkerStaged(withBeforeExec(withExecGate(ctx, gate), hook), rt, env, onto)
+	sctx := withWorkerStorage(withBeforeExec(withExecGate(ctx, gate), hook), func(id release.StagedIdentity) (storage, error) {
+		return a.storageMode(ctx, rt, id)
+	})
+	p, id, err := s.StartWorkerStaged(sctx, rt, env, onto)
 	if err != nil && pend != 0 {
 		a.mu.Lock()
 		a.dropPendingGenerationLocked(pend)

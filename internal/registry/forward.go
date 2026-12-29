@@ -99,7 +99,7 @@ var ErrHostHeld = errors.New("registry: another row holds the host")
 //     read by no dispatch, publication or eligibility decision;
 //   - forbidden: zero on every forward row (ForwardForbidden, InertForward).
 //
-// WakeIncarnation is not persisted and is not listed. A field added to Route
+// WakeIncarnation and NoDatabase are not persisted and are not listed. A field added to Route
 // fails TestForwardShapeClassesEveryField until it is classed here.
 var forwardShape = map[string]string{
 	"DemoID": "declared", "DemoHost": "declared", "DemoLifetime": "declared", "DemoExpiresAt": "declared",

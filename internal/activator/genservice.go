@@ -47,6 +47,7 @@ func (a *Service) startGenExe(ctx context.Context, ib identityBackend, rt regist
 		return nil, Gen{}, err
 	}
 	proc, g, err := ib.StartGenExe(ctx, rt, nextGen(), a.gens, id)
+	g.NoDatabase = rt.NoDatabase
 	if err != nil && g.N != 0 {
 		g.Build, g.StagedPath, g.Digest, g.Demand = id.Version, id.StagedPath, id.Digest, id.Demand
 	}

@@ -53,7 +53,12 @@ func nextGen() uint64 { return genCounter.Add(1) }
 // staged path.
 type Gen struct {
 	// Stateless is the storage mode of this generation's verified release.
-	Stateless  bool   `json:"stateless,omitempty"`
+	Stateless bool `json:"stateless,omitempty"`
+	// NoDatabase marks a stateless build run as an HA instance runs every
+	// build: under its lease, with its database restored and replicated, and
+	// only launched without it (#2202). Never set beside Stateless, which is
+	// a generation with no lease at all.
+	NoDatabase bool   `json:"-"`
 	N          uint64 // process-wide, never reused (spec §7.1)
 	Socket     string // generation app socket (spec §7.1, rev 19: the flag-off file name in a directory of its own)
 	Control    string // Socket + ".control"
@@ -71,6 +76,10 @@ type Gen struct {
 	// sets it.
 	Worker bool
 }
+
+// declaredStateless reports whether g's build declares that it keeps no
+// database, however it runs.
+func (g Gen) declaredStateless() bool { return g.Stateless || g.NoDatabase }
 
 // GenSocketDir is the root of the flat generation directories:
 // /run/carlos/g. Generation n's directory is /run/carlos/g/<n>.

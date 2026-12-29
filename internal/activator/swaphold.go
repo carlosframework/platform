@@ -101,6 +101,9 @@ func (a *Service) swapHold(ctx context.Context, at Attempt, newest func(string) 
 		newest: newest,
 		woke:   make(chan holdWoke, 1),
 	}
+	if mode, ok := ctx.Value(storageModeKey{}).(storageModeObservation); ok {
+		h.gen.Stateless, h.gen.NoDatabase = mode.stateless, mode.noDatabase
+	}
 	h.statelessPrepared, _ = ctx.Value(statelessPreparedKey{}).(*statelessPreparation)
 	if at.Canary {
 		h.settleCancel = scancel
@@ -525,16 +528,16 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 		return nil, "", pin, idErr
 	}
 	declarationRoute := rt
-	declarationRoute.Stateless = rt.Stateless || pin.Stateless
-	mode, digest, modeErr := a.storageMode(ctx, declarationRoute, id)
+	declarationRoute.Stateless = rt.Stateless || pin.declaredStateless()
+	mode, modeErr := a.storageMode(ctx, declarationRoute, id)
 	if modeErr != nil {
 		return nil, "", pin, modeErr
 	}
-	if mode != rt.Stateless {
-		return nil, "", pin, &wakeModeChange{id: id, selection: &release.RuntimeSelection{Identity: id, Stateless: mode, ManifestDigest: digest}}
+	if mode.stateless != rt.Stateless || needsWholeWake(rt, mode) {
+		return nil, "", pin, &wakeModeChange{id: id, selection: &release.RuntimeSelection{Identity: id, Stateless: mode.declared(), ManifestDigest: mode.digest}}
 	}
-	pin.Stateless = mode
-	ctx = withStorageMode(ctx, rt, id, mode, digest)
+	pin.Stateless, pin.NoDatabase = mode.stateless, mode.noDatabase
+	ctx = withStorageMode(ctx, rt, id, mode)
 	pin.N = nextGen()
 	if pin.Tier == (cgroup.Limit{}) {
 		pin.Tier = gb.GenTier(rt, pin.Build) // the pinned artifact's own tier (spec §7.3)
@@ -557,7 +560,7 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 		return nil, "", pin, err
 	}
 	recorded := time.Now()
-	if mode {
+	if mode.stateless {
 		ctx = a.withStatelessFinalCheck(ctx, rt)
 	}
 	g, proc, err := gb.StartStaged(withExecGate(ctx, gate), rt, pin)

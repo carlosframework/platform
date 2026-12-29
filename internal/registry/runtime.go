@@ -31,6 +31,10 @@ func (t Route) ActivatorOwned() bool {
 	return t.Kind == "instance" && (t.Hibernate || t.Runtime != "" || t.Stateless)
 }
 
+// LaunchedWithoutDatabase reports whether t's process is started with no
+// database named in its arguments or its environment.
+func (t Route) LaunchedWithoutDatabase() bool { return t.Stateless || t.NoDatabase }
+
 // Resident reports whether t is an always-awake rootfs instance: the
 // activator owns it and keeps it running without waiting for a request.
 func (t Route) Resident() bool {

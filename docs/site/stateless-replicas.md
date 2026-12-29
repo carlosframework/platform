@@ -4,7 +4,7 @@ A stateless app can run more than one copy of each instance on different boxes i
 
 ## Before you set copies
 
-Ship with --stateless when your app keeps its data outside its box. The release gets no local database, CARLOS_DB or Litestream. You provide and operate its database and other data services.
+Ship with --stateless when your app keeps its data outside its box. The release gets no local database, CARLOS_DB or Litestream. You provide and operate its database and other data services. If an HA instance already has a database, the platform keeps it replicated while the stateless release runs. The release can't open it, but the next release that uses a database can.
 
 More than one copy needs every box of the fleet and the console on platform v0.35.0 or later. While a box's platform update is still finishing, its previous platform build must be v0.35.0 or later too, because a failed update puts that build back. Every platform release channel must also be on v0.35.0 or later.
 

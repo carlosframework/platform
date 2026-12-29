@@ -449,14 +449,14 @@ func (a *Service) ReplicaRelease(ctx context.Context, at Attempt) error {
 	if at.Declaration != nil {
 		ctx = withDeclarations(ctx, *rt, []release.RuntimeSelection{*at.Declaration})
 	}
-	mode, digest, err := a.storageMode(ctx, *rt, id)
+	mode, err := a.storageMode(ctx, *rt, id)
 	if err != nil {
 		return err
 	}
-	if !mode || digest == "" {
+	if !mode.stateless || mode.digest == "" {
 		return replicas.ErrFenced
 	}
-	observed, err := a.statelessObservation(ctx, *rt, id, digest)
+	observed, err := a.statelessObservation(ctx, *rt, id, mode.digest)
 	if err != nil {
 		return err
 	}

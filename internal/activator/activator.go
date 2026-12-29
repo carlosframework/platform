@@ -2900,7 +2900,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 	var id release.StagedIdentity
 	ctx = withDeclarations(ctx, rt, plan.Declarations)
 	declarationRoute := rt
-	if e.gen.Stateless || (e.pin != nil && e.pin.Stateless) {
+	if e.gen.declaredStateless() || (e.pin != nil && e.pin.declaredStateless()) {
 		declarationRoute.Stateless = true
 	}
 	ctx = context.WithValue(ctx, storageProjectionKey{}, declarationRoute.Stateless)
@@ -2923,17 +2923,17 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 		capturedID = &modeID
 	}
 	if modeID.StagedPath != "" {
-		mode, digest, modeErr := a.storageMode(ctx, declarationRoute, modeID)
+		mode, modeErr := a.storageMode(ctx, declarationRoute, modeID)
 		if modeErr != nil {
 			if !declarationRoute.Stateless && errors.Is(modeErr, release.ErrStagedCopyChanged) {
 				// Keep a changed stateful copy on the existing failed-start
 				// path, after Acquire and Restore.
-				mode, digest = false, ""
+				mode = storage{}
 			} else {
 				return w, modeErr
 			}
 		}
-		if mode && plan.planned() {
+		if mode.stateless && plan.planned() {
 			next, err := a.checkPlan(ctx, e, rt, plan)
 			if err != nil {
 				return w, err
@@ -2941,15 +2941,15 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 			plan = next
 			ctx = withDeclarations(ctx, rt, plan.Declarations)
 			modeID = plan.Boot
-			mode, digest, modeErr = a.storageMode(ctx, declarationRoute, modeID)
+			mode, modeErr = a.storageMode(ctx, declarationRoute, modeID)
 			if modeErr != nil {
 				return w, modeErr
 			}
 		}
 		if modeErr == nil {
-			ctx = withStorageMode(ctx, rt, modeID, mode, digest)
+			ctx = withStorageMode(ctx, rt, modeID, mode)
 		}
-		if mode {
+		if mode.stateless {
 			if g, ok := a.backend.(configAdmitter); ok {
 				if err := g.AdmitConfig(ctx, rt); err != nil {
 					return w, markOwnershipRefusal(rt, err)
@@ -2968,7 +2968,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 				}
 			}
 			w.steps.mark(a.now(), "identity")
-			ctx = context.WithValue(ctx, statelessWakeKey{}, statelessWakeInput{rt: rt, plan: plan, w: w, digest: digest})
+			ctx = context.WithValue(ctx, statelessWakeKey{}, statelessWakeInput{rt: rt, plan: plan, w: w, digest: mode.digest})
 			return a.doStatelessWake(ctx, e, modeID)
 		}
 	} else if rt.Stateless {
@@ -3183,16 +3183,16 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 				return w, fmt.Errorf("start %s: %w", host, err)
 			}
 		}
-		mode, digest, modeErr := a.storageMode(ctx, declarationRoute, id)
+		mode, modeErr := a.storageMode(ctx, declarationRoute, id)
 		if modeErr != nil {
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, modeErr
 		}
-		if mode {
+		if mode.stateless {
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, &wakeModeChange{id: id}
 		}
-		ctx = withStorageMode(ctx, rt, id, false, digest)
+		ctx, rt.NoDatabase = withStorageMode(ctx, rt, id, mode), mode.noDatabase
 	}
 
 	// 2c. Replicate before start (#1290): nothing that can write the
@@ -3212,7 +3212,9 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (_ *wokenInstance
 	//
 	// The seed runs the wake's recorded identity (SeedExe) on every wake
 	// kind, planned and pinned included.
-	if fresh && rt.Seed != "" {
+	// A build started without the database (NoDatabase) has none to seed: the
+	// first build that uses one is the instance's first boot, and runs it.
+	if fresh && rt.Seed != "" && !rt.NoDatabase {
 		w.stopOutcome.uncertain = true
 		seed := func() error { return a.backend.Seed(ctx, rt) }
 		if ib != nil {
@@ -3797,7 +3799,7 @@ func (a *Service) startSidecar(ctx context.Context, e *actEntry, rt registry.Rou
 	if err := a.tenantStartRefusal(rt); err != nil {
 		return nil, err
 	}
-	rt.Stateless = g.Stateless
+	rt.Stateless, rt.NoDatabase = g.Stateless, g.NoDatabase
 	owned := func() error {
 		a.mu.Lock()
 		defer a.mu.Unlock()

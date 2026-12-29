@@ -72,7 +72,7 @@ func (b *ExecBackend) rootfsReleaseVars(rt registry.Route, fileEnv map[string]st
 // tier, the limit LaunchRootfsWorker asks root for; a worker with a slice
 // of its own gets its own limit instead (rootfsCappedWorkerVars).
 func (b *ExecBackend) rootfsWorkerVars(rt registry.Route, g Gen, dbPath string, genEnv map[string]string, haveControl bool) map[string]string {
-	rt.Stateless = g.Stateless
+	rt.Stateless, rt.NoDatabase = g.Stateless, g.NoDatabase
 	return withMemoryVar(storageVars(rt, rootfsVars(b.agentOwnedVars(rt, g.Control, genEnv, haveControl), rt.Socket, dbPath)), g.Tier.MemoryMax)
 }
 

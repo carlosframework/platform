@@ -407,6 +407,25 @@ func TestAForeignLayoutHoldCrashReopensHeldDown(t *testing.T) {
 	}
 }
 
+// The activator is asked for the mode the intent names, whatever the attempt
+// is for: only then does a crash find in the book what ran.
+func TestSwapIsAskedForTheEffectiveMode(t *testing.T) {
+	h := newHarness(t, "a")
+	h.stage("v2")
+	h.act.mode = activator.ModeHold
+	h.install("v2", "a")
+	h.pass()
+	calls := func() []swapCall {
+		h.act.mu.Lock()
+		defer h.act.mu.Unlock()
+		return append([]swapCall(nil), h.act.calls...)
+	}
+	waitFor(t, "the swap", func() bool { return len(calls()) == 1 })
+	if a := calls()[0].a; a.Mode != activator.ModeHold {
+		t.Fatalf("Swap was asked for %s, want hold", a.Mode)
+	}
+}
+
 // Manager (b): a first wake whose intent cannot be written is refused with
 // the approved text, and nothing of it is registered.
 func TestAFirstWakeWhoseIntentCannotBeWrittenIsRefused(t *testing.T) {

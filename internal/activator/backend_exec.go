@@ -2834,7 +2834,7 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// the same point.
 	cmd, settle, err := b.spawnInCgroupAtTier(rt, child, ownTier, tier, func() *exec.Cmd {
 		argv := []string{bin, "--socket", sock, "--db", dbPath}
-		if rt.Stateless {
+		if rt.LaunchedWithoutDatabase() {
 			argv = b.statelessArgv(rt, bin, sock)
 		}
 		cmd := exec.Command(argv[0], argv[1:]...)
@@ -3148,7 +3148,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		childVars = withGoMemLimit(childVars, fileEnv, tier)
 	}
 	argv := []string{b.liveLink(rt.Host), "--socket", sock, "--db", p.dbPath}
-	if rt.Stateless {
+	if rt.LaunchedWithoutDatabase() {
 		argv = b.statelessArgv(rt, b.liveLink(rt.Host), sock)
 	}
 	steps.mark(time.Now(), "prepare ("+prep.String()+")")
@@ -3994,6 +3994,10 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 	}
 
 	if _, ha := b.haAcquired(rt.Host); ha && rt.IsSidecar() {
+		rt, err := workerStorage(ctx, rt, id)
+		if err != nil {
+			return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: %w", rt.Host, err)
+		}
 		proc, err := b.startHAWorker(ctx, rt, extra, id, argv)
 		return proc, id, err
 	}

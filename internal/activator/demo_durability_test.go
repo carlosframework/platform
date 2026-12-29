@@ -494,11 +494,11 @@ func TestDemoDatabaseStatelessDeclarationRefused(t *testing.T) {
 	a.StorageDeclaration = func(context.Context, registry.Route, release.StagedIdentity) (bool, string, error) {
 		return true, "manifest-digest", nil
 	}
-	if mode, _, err := a.storageMode(context.Background(), rt, id); mode || !errors.Is(err, errDemoData) {
+	if mode, err := a.storageMode(context.Background(), rt, id); mode.stateless || !errors.Is(err, errDemoData) {
 		t.Fatalf("demo stateless mode=%v err=%v", mode, err)
 	}
 	rt.DemoID, rt.DemoHost, rt.DemoLifetime, rt.DemoExpiresAt = "", "", "", 0
-	if mode, _, err := a.storageMode(context.Background(), rt, id); !mode || err != nil {
+	if mode, err := a.storageMode(context.Background(), rt, id); !mode.stateless || err != nil {
 		t.Fatalf("ordinary stateless mode=%v err=%v", mode, err)
 	}
 }

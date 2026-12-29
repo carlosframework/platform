@@ -373,10 +373,10 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 	a.mu.Lock()
 	current := a.entries[at.Host]
 	var route registry.Route
-	var oldStateless bool
+	var oldStateless, oldDeclared bool
 	if current != nil {
 		route = current.route
-		oldStateless = current.gen.Stateless
+		oldStateless, oldDeclared = current.gen.Stateless, current.gen.declaredStateless()
 	}
 	a.mu.Unlock()
 	rowMissing := false
@@ -396,20 +396,20 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 		ctx = withDeclarations(ctx, route, []release.RuntimeSelection{*at.Declaration})
 	}
 	declarationRoute := route
-	declarationRoute.Stateless = route.Stateless || oldStateless
-	mode, digest, modeErr := a.storageMode(ctx, declarationRoute, id)
+	declarationRoute.Stateless = route.Stateless || oldDeclared
+	mode, modeErr := a.storageMode(ctx, declarationRoute, id)
 	if modeErr != nil {
 		return abandon(modeErr)
 	}
-	if rowMissing && (mode || oldStateless || !route.Rootfs() || at.Mode != ModeOverlap || a.foreignRow(at.Host)) {
+	if rowMissing && (mode.stateless || oldStateless || !route.Rootfs() || at.Mode != ModeOverlap || a.foreignRow(at.Host)) {
 		return abandon(ErrFenced)
 	}
-	ctx = withStorageMode(ctx, route, id, mode, digest)
+	ctx = withStorageMode(ctx, route, id, mode)
 	set := route.FleetBoxes != ""
 	if set {
 		// A copy of an assigned instance: overlap only, refused before any
 		// release preparation (replicadeploy.go).
-		if err := a.replicaSwapRefusal(at, mode); err != nil {
+		if err := a.replicaSwapRefusal(at, mode.stateless); err != nil {
 			return abandon(err)
 		}
 		// Nor may a mode change below turn it into a hold: a copy's
@@ -419,8 +419,8 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 			return abandon(errReplicaHold)
 		}
 	}
-	if mode {
-		prepared, err := a.prepareStateless(ctx, route, id, digest)
+	if mode.stateless {
+		prepared, err := a.prepareStateless(ctx, route, id, mode.digest)
 		if err != nil {
 			res := releaseSwapResult(err, false, a.releaseOpen(at.Host))
 			if errors.Is(err, errReplicaReleaseFailed) || errors.Is(err, errReplicaReleaseUnknown) || errors.Is(err, errReplicaReleaseNotStartedHeld) {
@@ -434,17 +434,17 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 		}
 		ctx = prepared
 	}
-	if set && !a.replicaPolicyAllows(route, digest) {
+	if set && !a.replicaPolicyAllows(route, mode.digest) {
 		// The release passed (or ran here) and this copy is not allowed the
 		// build yet: it waits for its permitted step. The exec gate would
 		// refuse it anyway; refusing here raises and spawns nothing.
 		return abandon(errReplicaTurn)
 	}
-	if mode != oldStateless {
+	if mode.stateless != oldStateless {
 		at.Mode = ModeHold
 	}
-	if mode && at.Mode == ModeOverlap && !a.foreignRow(at.Host) {
-		observed, err := a.statelessObservation(ctx, route, id, digest)
+	if mode.stateless && at.Mode == ModeOverlap && !a.foreignRow(at.Host) {
+		observed, err := a.statelessObservation(ctx, route, id, mode.digest)
 		if err != nil {
 			return abandon(err)
 		}
@@ -486,16 +486,34 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 
 // EffectiveMode is the mode Swap runs an attempt of mode m on host in: an
 // overlap on a foreign-layout row runs as a hold (foreignRow, spec §2.9),
-// anything else as given. The scheduler writes it into the attempt's
-// write-ahead intent before calling Swap (rollout Task 5, plan review
-// finding 2), so an agent that crashes mid-swap reopens its failure book
-// with the hold it was running. Called without a.mu held.
+// and so does one over a build started without the instance's database
+// (overlapsLocked); anything else as given. The scheduler writes it into the
+// attempt's write-ahead intent and asks Swap for it (rollout Task 5, plan
+// review finding 2), so an agent that crashes mid-swap reopens its failure
+// book with the hold it was running. Called without a.mu held.
 func (a *Service) EffectiveMode(host string, m SwapMode) SwapMode {
-	if m == ModeOverlap && a.foreignRow(host) {
+	if m != ModeOverlap {
+		return m
+	}
+	if a.foreignRow(host) {
+		return ModeHold
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e := a.entries[host]; e != nil && !overlapsLocked(e) {
 		return ModeHold
 	}
 	return m
 }
+
+// overlapsLocked reports whether e's current generation may be replaced by an
+// overlap. One an HA instance started without its database may not (#2202):
+// the next build may be the first to use the database, and only a whole wake
+// restores, protects and seeds one before the build runs. It asks nothing of
+// the next build or of the row, whose seed can arrive after the wake, so
+// EffectiveMode and the admission can't differ over the same generation. The
+// caller holds a.mu.
+func overlapsLocked(e *actEntry) bool { return !e.gen.NoDatabase }
 
 // attemptCtx is the attempt's own lifetime. It ends with the caller's ctx,
 // with the agent (Shutdown cancels lifeCtx), or with the barrier, which
@@ -544,8 +562,8 @@ func (a *Service) genHealthy(ctx context.Context, rt registry.Route, g Gen) erro
 // claims-on spawn is never sent down the claims-off StartStaged.
 func (a *Service) spawnSuccessor(ctx context.Context, gb SwapBackend, e *actEntry, rt registry.Route, work hostwrite.Work, g Gen, gate func() error) (Gen, Proc, error) {
 	if mode, ok := ctx.Value(storageModeKey{}).(storageModeObservation); ok {
-		g.Stateless = mode.mode
-		if mode.mode {
+		g.Stateless, g.NoDatabase = mode.stateless, mode.noDatabase
+		if mode.stateless {
 			ctx = a.withStatelessFinalCheck(ctx, rt)
 			previous := gate
 			gate = func() error {
@@ -644,6 +662,12 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		}
 		if e.worker || e.route.Kind != "instance" {
 			return errSwapKind
+		}
+		// Asked of the generation being replaced, under the lock that admits
+		// its successor: a wake may have put it there since the attempt's
+		// mode was chosen. The scheduler's next attempt is a hold.
+		if !overlapsLocked(e) {
+			return errSwapBusy
 		}
 		// A foreign row keeps its canonical socket (plan 1), so two
 		// generations of it cannot coexist. It may still hold-swap. So

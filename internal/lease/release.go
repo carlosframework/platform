@@ -302,7 +302,14 @@ func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64,
 	syncErr := errAbandoned
 	if sync {
 		finalSyncHook()
-		syncErr = r.db.SyncAndWait(ctx)
+		if syncErr = r.db.SyncAndWait(ctx); syncErr != nil {
+			// An instance that never made a database has nothing to sync,
+			// and an unfinished release would hold its next wake back for a
+			// lease term (#2202).
+			if empty, err := r.provenEmpty(ctx); err == nil && empty {
+				syncErr = nil
+			}
+		}
 	}
 	// The drain's snapshot (FinishSnapshot): only over a final sync that
 	// succeeded, and before the store's close, which closes the database

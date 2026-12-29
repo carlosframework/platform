@@ -192,22 +192,23 @@ func (s *scheduler) execute(ctx context.Context, d dispatch) {
 	d.Started = m.d.Now()
 	d.BookSeq = m.d.Book.Snapshot()
 	d.ExecID = m.nextExecID()
+	if !rt.IsSidecar() && !d.Replica {
+		// The mode the activator can run it in, asked once: the intent below
+		// and Swap both take this answer.
+		a.Mode = m.d.Act.EffectiveMode(rt.Host, a.Mode)
+	}
 	if d.Class == classAdopt {
 		// Write-ahead (Task 5, Astra R1 #5): the adoption's intent is on disk
 		// before the activator stops or starts anything, so a failure whose
 		// own save fails is still found by an agent that restarts before a
 		// save lands (OpenFailureBook). Its mode is the one the activator
-		// will run (plan review finding 2): Swap runs an overlap on a
-		// foreign-layout row as a hold, and a reconciled hold holds the
-		// instance down. A worker's replacement runs its attempt's mode as
-		// given. No intent, no execution: an attempt whose intent could not
-		// be written is abandoned unexecuted, and done() defers and retries
-		// it as any refusal before the exec. Not under scheduler.mu.
-		mode := a.Mode
-		if !rt.IsSidecar() {
-			mode = m.d.Act.EffectiveMode(rt.Host, a.Mode)
-		}
-		in := Intent{Account: s.key.acct, App: s.key.app, Build: d.ID.Build, Mode: string(mode), ID: d.ExecID, Start: d.Started}
+		// will run (plan review finding 2, EffectiveMode above): a reconciled
+		// hold holds the instance down. A worker's replacement runs its
+		// attempt's mode as given. No intent, no execution: an attempt whose
+		// intent could not be written is abandoned unexecuted, and done()
+		// defers and retries it as any refusal before the exec. Not under
+		// scheduler.mu.
+		in := Intent{Account: s.key.acct, App: s.key.app, Build: d.ID.Build, Mode: string(a.Mode), ID: d.ExecID, Start: d.Started}
 		if err := m.d.Book.Begin(d.ID.Host, in); err != nil { // rolloutsim:M10
 			m.d.Logf("rollout: %s: write the intent of its %s attempt onto %s: %v; not running it", d.ID.Host, d.ID.Cause, d.ID.Build, err)
 			reason := "failure records could not be written"

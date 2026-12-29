@@ -92,7 +92,9 @@ func HibernatingHosts(reg *registry.Registry) ([]HibernatingRoute, error) {
 		}
 		// FleetDBsWithSkipped's exclusion, the same expression: a resident
 		// rootfs row is drilled here, never by box-wide litestream.
-		if !r.Stateless && r.ActivatorLeased() && r.DBPath != "" {
+		// An HA instance is drilled whatever its build says: every build
+		// runs under its lease, and its database stays replicated.
+		if (!r.Stateless || r.HA) && r.ActivatorLeased() && r.DBPath != "" {
 			hosts = append(hosts, HibernatingRoute{Host: r.Host, DBPath: r.DBPath,
 				Account: registry.EffectiveAccount(r.Account), App: r.App, Sidecar: r.IsSidecar(), HA: r.HA,
 				Hibernate: r.Hibernate, Gated: r.ImportGate != "", image: localImageRoute(r)})

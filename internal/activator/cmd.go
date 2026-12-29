@@ -928,7 +928,7 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 	// (cmdStartInFlightLocked).
 	h.starting = true
 	h.gen = e.gen
-	rt.Stateless = h.gen.Stateless
+	rt.Stateless, rt.NoDatabase = h.gen.Stateless, h.gen.NoDatabase
 	h.onProven = func() {
 		// The pin for h.gen is this run's alone once that generation is
 		// no longer the entry's current one.

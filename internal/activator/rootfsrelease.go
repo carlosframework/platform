@@ -923,6 +923,9 @@ func (a *Service) releaseBeforeSwap(ctx context.Context, at Attempt, newest func
 		if err := a.swapChecksLocked(e, at, newest); err != nil {
 			return err
 		}
+		if !overlapsLocked(e) {
+			return errSwapBusy // as swapOverlap's admission: no release for it either
+		}
 		if a.disabled(e.route) {
 			return errReleaseTurnedOff
 		}
@@ -940,6 +943,9 @@ func (a *Service) releaseBeforeSwap(ctx context.Context, at Attempt, newest func
 		return nil, false, abandon(err), false
 	}
 	rt.GoodVersion, rt.GoodDigest, rt.GoodDemand = good.Version, good.Digest, good.Demand
+	if mode, ok := ctx.Value(storageModeKey{}).(storageModeObservation); ok {
+		rt.Stateless, rt.NoDatabase = mode.stateless, mode.noDatabase
+	}
 	id := release.StagedIdentity{Version: at.Build, StagedPath: at.StagedPath, Digest: at.Digest, Demand: at.Demand}
 	// The bytes first, as swapOverlap checks them again [pf R2.5].
 	if err := release.VerifyStaged(id); err != nil {

@@ -578,6 +578,47 @@ func TestCloseProvenReleasesANeverCreatedDatabase(t *testing.T) {
 	}
 }
 
+// The same for an HA replicator: its release is finished, so the next wake
+// takes the lock at once. A database that went missing with rows in the
+// replica is not that case, and its release stays unfinished.
+func TestFinishWithADatabaseNeverCreated(t *testing.T) {
+	haBox(t)
+	for _, stored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rows stored %v", stored), func(t *testing.T) {
+			fx := leasetest.NewLockFixture(t)
+			prefix := "instances/empty.example.com"
+			if stored {
+				h := haHeld(t, fx, prefix)
+				r, err := h.Replicate(ctx, tempDB(t), 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Finish(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.ReleaseMarker(ctx, hafresh.Marker{Clean: true, Finalized: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r, err := haHeld(t, fx, prefix).Replicate(ctx, filepath.Join(t.TempDir(), "app.db"), 0) // never created
+			if err != nil {
+				t.Fatal(err)
+			}
+			txid, err := r.Finish(ctx)
+			if (err == nil) == stored || txid != 0 {
+				t.Fatalf("Finish = %d, %v", txid, err)
+			}
+			if err := r.ReleaseMarker(ctx, hafresh.Marker{Clean: true, Finalized: true}); err != nil {
+				t.Fatal(err)
+			}
+			v, err := hafresh.DecodeLock(fx.LockBody(prefix), `"etag"`)
+			if err != nil || v.Lock.Release == nil || v.Lock.Release.Finalized == stored {
+				t.Fatalf("lock %+v, %v", v, err)
+			}
+		})
+	}
+}
+
 // The proven-empty answer needs both halves. A database that exists but
 // cannot sync stays unproven over an empty bucket; a missing database
 // stays unproven over a prefix that holds a backup.

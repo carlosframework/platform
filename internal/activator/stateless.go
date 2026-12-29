@@ -2,11 +2,15 @@ package activator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // statelessArgv keeps the binary socket contract without naming a database.
@@ -89,7 +94,119 @@ var errStorageDeclaration = errors.New("could not verify this build's storage de
 type storageProjectionKey struct{}
 type unplannedStorageKey struct{}
 
-func (a *Service) storageMode(ctx context.Context, rt registry.Route, id release.StagedIdentity) (mode bool, digest string, err error) {
+// storage is how one build runs on one instance: by default with its
+// database, under the instance's lease.
+type storage struct {
+	// stateless is a build that declares it keeps no database, run beside
+	// the lease: nothing is locked, restored or replicated.
+	stateless bool
+	// noDatabase is the same build on an HA instance. An HA instance runs
+	// every build under its lease, so nothing written to its database can
+	// be missed by the build after it; this one is only launched without
+	// the database (#2202).
+	noDatabase bool
+	ha         bool   // what the instance was when this was read
+	digest     string // the declaring manifest's
+}
+
+func (s storage) declared() bool { return s.stateless || s.noDatabase }
+
+// storageMode is how build id runs on rt: its verified declaration, and
+// for one that keeps no database whether rt is an HA instance. An answer
+// already carried on ctx holds only while that classification does: the
+// acquire can be what learns that the instance is HA.
+func (a *Service) storageMode(ctx context.Context, rt registry.Route, id release.StagedIdentity) (storage, error) {
+	ha := false
+	if rt.FleetBoxes == "" && !rt.IsDemo() {
+		var err error
+		if ha, err = a.IsHA(ctx, rt); err != nil {
+			return storage{}, err
+		}
+	}
+	if observed, ok := ctx.Value(storageModeKey{}).(storageModeObservation); ok && observed.id == id && observed.account == rt.Account && observed.app == rt.App && observed.ha == ha {
+		if rt.IsDemo() && (observed.stateless || rt.Stateless) {
+			return storage{}, errDemoData
+		}
+		if err := release.VerifyStaged(id); err != nil {
+			return storage{}, fmt.Errorf("%w: %w", errStorageDeclaration, err)
+		}
+		if projected, _ := ctx.Value(storageProjectionKey{}).(bool); !ha && (rt.Stateless || projected) && observed.digest == "" {
+			return storage{}, errStorageDeclaration
+		}
+		return observed.storage, nil
+	}
+	if ha {
+		return a.declaredOnHA(ctx, rt, id)
+	}
+	declared, digest, err := a.declaredStateless(ctx, rt, id)
+	return storage{stateless: declared, digest: digest}, err
+}
+
+// declaredOnHA is declaredStateless for an HA instance. Its row never says
+// that its build keeps no database, since every build runs under the
+// lease. So nothing is inferred from the row or its good build: the answer
+// is a planner's selection, then the manifest staged beside the build when
+// it names these bytes, then the published one, and evidence that can't be
+// read refuses the start. A build with no manifest anywhere is started
+// with a database, as before manifests existed. Wrong, that is a build
+// that refuses its arguments or keeps its data under the lease: never a
+// write another box could miss.
+func (a *Service) declaredOnHA(ctx context.Context, rt registry.Route, id release.StagedIdentity) (storage, error) {
+	if err := release.VerifyStaged(id); err != nil {
+		return storage{}, fmt.Errorf("%w: %w", errStorageDeclaration, err)
+	}
+	if s, ok := plannedDeclaration(ctx, rt, id); ok && s.ManifestDigest != "" {
+		return storage{ha: true, noDatabase: s.Stateless, digest: s.ManifestDigest}, nil
+	}
+	m, digest, stagedErr := stagedDeclaration(rt, id)
+	if stagedErr == nil && namesBuild(m, id) {
+		return storage{ha: true, noDatabase: m.Stateless, digest: digest}, nil
+	}
+	neverStaged := errors.Is(stagedErr, os.ErrNotExist)
+	if a.StorageDeclaration == nil {
+		if !neverStaged {
+			return storage{}, errStorageDeclaration
+		}
+		return storage{ha: true}, nil
+	}
+	rt.Stateless = true // the read's errors are returned, not taken for a database
+	noDatabase, digest, err := a.StorageDeclaration(ctx, rt, id)
+	switch {
+	case neverStaged && errors.Is(err, os.ErrNotExist):
+		return storage{ha: true}, nil
+	case err != nil:
+		return storage{}, fmt.Errorf("%w: %w", errStorageDeclaration, err)
+	case digest == "":
+		return storage{}, errStorageDeclaration
+	}
+	return storage{ha: true, noDatabase: noDatabase, digest: digest}, nil
+}
+
+// namesBuild reports whether m is the manifest of id's own bytes, which
+// the caller has verified: a build staged again under a version it had
+// before can keep the earlier one's manifest beside it.
+func namesBuild(m release.Manifest, id release.StagedIdentity) bool {
+	art, ok := m.BoxArtifact(runtime.GOOS + "-" + runtime.GOARCH)
+	return ok && id.Digest != "" && strings.EqualFold(art.SHA256, id.Digest)
+}
+
+// plannedDeclaration is what the wake's or swap's planner read of build id.
+func plannedDeclaration(ctx context.Context, rt registry.Route, id release.StagedIdentity) (release.RuntimeSelection, bool) {
+	planned, ok := ctx.Value(storageDeclarationsKey{}).(storageDeclarations)
+	if !ok || planned.account != rt.Account || planned.app != rt.App {
+		return release.RuntimeSelection{}, false
+	}
+	for _, s := range planned.values {
+		if s.Identity == id {
+			return s, true
+		}
+	}
+	return release.RuntimeSelection{}, false
+}
+
+// declaredStateless is whether build id declares that it keeps no
+// database, and the digest of the manifest that says so.
+func (a *Service) declaredStateless(ctx context.Context, rt registry.Route, id release.StagedIdentity) (mode bool, digest string, err error) {
 	defer func() {
 		if rt.IsDemo() && (mode || rt.Stateless) {
 			mode, digest, err = false, "", errDemoData
@@ -98,35 +215,20 @@ func (a *Service) storageMode(ctx context.Context, rt registry.Route, id release
 	if projected, _ := ctx.Value(storageProjectionKey{}).(bool); projected {
 		rt.Stateless = true
 	}
-	if observed, ok := ctx.Value(storageModeKey{}).(storageModeObservation); ok && observed.id == id && observed.account == rt.Account && observed.app == rt.App {
+	if selection, ok := plannedDeclaration(ctx, rt, id); ok {
 		if err := release.VerifyStaged(id); err != nil {
 			return false, "", fmt.Errorf("%w: %w", errStorageDeclaration, err)
 		}
-		if rt.Stateless && observed.digest == "" {
+		if rt.Stateless && selection.ManifestDigest == "" {
 			return false, "", errStorageDeclaration
 		}
-		return observed.mode, observed.digest, nil
-	}
-	if selections, ok := ctx.Value(storageDeclarationsKey{}).(storageDeclarations); ok && selections.account == rt.Account && selections.app == rt.App {
-		for _, selection := range selections.values {
-			if selection.Identity == id {
-				if err := release.VerifyStaged(id); err != nil {
-					return false, "", fmt.Errorf("%w: %w", errStorageDeclaration, err)
-				}
-				if rt.Stateless && selection.ManifestDigest == "" {
-					return false, "", errStorageDeclaration
-				}
-				return selection.Stateless, selection.ManifestDigest, nil
-			}
-		}
+		return selection.Stateless, selection.ManifestDigest, nil
 	}
 	// Swap-off wakes discover stateless builds from the staged sibling.
 	// It is only a hint: canonical verification still decides the mode.
 	// Missing local evidence keeps the legacy stateful path (R18, R26).
 	if unplanned, _ := ctx.Value(unplannedStorageKey{}).(bool); unplanned && !rt.Stateless {
-		raw, err := os.ReadFile(id.StagedPath + ".manifest.json")
-		var hint release.Manifest
-		if err != nil || json.Unmarshal(raw, &hint) != nil || !hint.Stateless || hint.App != rt.App || hint.Version != id.Version {
+		if m, _, _ := stagedDeclaration(rt, id); !m.Stateless {
 			return false, "", nil
 		}
 		rt.Stateless = true
@@ -156,6 +258,31 @@ func (a *Service) storageMode(ctx context.Context, rt registry.Route, id release
 		return false, "", errStorageDeclaration
 	}
 	return mode, digest, nil
+}
+
+// stagedDeclaration is the manifest staged beside id, and its digest. The
+// error is os.ErrNotExist only when there is no such file: one that can't
+// be read, a link, or one of another app or version is not a missing one.
+func stagedDeclaration(rt registry.Route, id release.StagedIdentity) (m release.Manifest, digest string, err error) {
+	raw, err := safefile.ReadFile(id.StagedPath + ".manifest.json")
+	if err != nil {
+		return release.Manifest{}, "", err
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return release.Manifest{}, "", err
+	}
+	if m.App != rt.App || m.Version != id.Version {
+		return release.Manifest{}, "", errStorageDeclaration
+	}
+	sum := sha256.Sum256(raw)
+	return m, hex.EncodeToString(sum[:]), nil
+}
+
+// needsWholeWake reports whether a build in mode may not run in a wake that
+// prepared for one without a database: only a wake of its own restores,
+// protects and seeds the database first (overlapsLocked is a swap's rule).
+func needsWholeWake(rt registry.Route, mode storage) bool {
+	return rt.NoDatabase && !mode.declared()
 }
 
 type statelessWakeKey struct{}
@@ -289,7 +416,7 @@ func (b *ExecBackend) statelessLaunchEnv(ctx context.Context, rt registry.Route,
 }
 
 func storageVars(rt registry.Route, env map[string]string) map[string]string {
-	if rt.Stateless {
+	if rt.LaunchedWithoutDatabase() {
 		return withoutVars(env, "CARLOS_DB")
 	}
 	return env
@@ -299,12 +426,11 @@ type storageModeKey struct{}
 type storageModeObservation struct {
 	id           release.StagedIdentity
 	account, app string
-	mode         bool
-	digest       string
+	storage
 }
 
-func withStorageMode(ctx context.Context, rt registry.Route, id release.StagedIdentity, mode bool, digest string) context.Context {
-	return context.WithValue(ctx, storageModeKey{}, storageModeObservation{id, rt.Account, rt.App, mode, digest})
+func withStorageMode(ctx context.Context, rt registry.Route, id release.StagedIdentity, mode storage) context.Context {
+	return context.WithValue(ctx, storageModeKey{}, storageModeObservation{id, rt.Account, rt.App, mode})
 }
 
 type wakeFallbackKey struct{}
@@ -409,19 +535,19 @@ func (a *Service) refusedStartRescue(ctx context.Context, ib identityBackend, rt
 	if id.StagedPath == "" || id.Version == "" || a.keptOnAnother(rt.Host, rec, id.Version) {
 		return refusal
 	}
-	stateless, digest, err := a.storageMode(ctx, rt, id)
+	mode, err := a.storageMode(ctx, rt, id)
 	if err != nil {
 		log.Printf("activator: %s: start refused, and the storage declaration of its live build %s cannot be verified: %v", rt.Host, id.Version, err)
 		return refusal
 	}
-	if !stateless {
+	if !mode.stateless {
 		return refusal
 	}
 	if err := a.askLiveExecGate(rt, id.Version); err != nil {
 		return fmt.Errorf("%w; its stateless build %s may not run on this box: %w", refusal, id.Version, err)
 	}
 	log.Printf("activator: %s: nothing to restore, and its live build %s keeps no database: starting it stateless", rt.Host, id.Version)
-	return &wakeModeChange{id: id, selection: &release.RuntimeSelection{Identity: id, Stateless: true, ManifestDigest: digest}, rescued: true}
+	return &wakeModeChange{id: id, selection: &release.RuntimeSelection{Identity: id, Stateless: true, ManifestDigest: mode.digest}, rescued: true}
 }
 
 // keptOnAnother reports whether host may be kept on a build other than
@@ -449,6 +575,9 @@ func (a *Service) statelessObservation(ctx context.Context, rt registry.Route, i
 		return ctx, ErrFenced
 	}
 	facts, err := a.cfg.ReplicaRecord(ctx, rt)
+	if err == nil {
+		err = a.refuseBesideHALock(rt, facts)
+	}
 	if err != nil {
 		return ctx, err
 	}
@@ -489,6 +618,9 @@ func (a *Service) statelessFinalRecord(ctx context.Context, rt registry.Route) e
 	if facts.Identity != identity || facts.ID != identity.Incarnation {
 		return ErrFenced
 	}
+	if err := a.refuseBesideHALock(rt, facts); err != nil {
+		return err
+	}
 	prepared, ok := ctx.Value(statelessPreparedKey{}).(*statelessPreparation)
 	if rt.FleetBoxes != "" {
 		// A copy of an assigned instance: the record read now decides every
@@ -514,6 +646,34 @@ func (a *Service) statelessFinalRecord(ctx context.Context, rt registry.Route) e
 		}
 	}
 	return a.statelessCurrent(ctx, rt)
+}
+
+// refuseBesideHALock refuses a start beside the lock (storage.stateless)
+// when the record says the instance is HA: this box's row was behind it.
+// The host is marked, so the next wake takes the lock.
+func (a *Service) refuseBesideHALock(rt registry.Route, facts RecordFacts) error {
+	if !facts.HA {
+		return nil
+	}
+	if m, ok := a.backend.(haMarker); ok {
+		m.MarkHA(rt.Host)
+	}
+	return fmt.Errorf("%w: %s is an HA instance, and this start had no lease", ErrFenced, rt.Host)
+}
+
+// haMarker marks a host HA on this box from now on, ahead of its row.
+type haMarker interface{ MarkHA(host string) }
+
+func (b *ExecBackend) MarkHA(host string) {
+	if b.Lifetimes != nil {
+		b.Lifetimes.MarkHA(host)
+	}
+}
+
+func (b *SplitBackend) MarkHA(host string) {
+	if m, ok := b.Exec.(haMarker); ok {
+		m.MarkHA(host)
+	}
 }
 
 type statelessFinalCheckKey struct{}
@@ -680,6 +840,6 @@ func carryStatelessPreparation(ctx context.Context, p *statelessPreparation) con
 	if p == nil {
 		return ctx
 	}
-	ctx = withStorageMode(ctx, p.route, p.id, true, p.digest)
+	ctx = withStorageMode(ctx, p.route, p.id, storage{stateless: true, digest: p.digest})
 	return context.WithValue(ctx, statelessPreparedKey{}, p)
 }

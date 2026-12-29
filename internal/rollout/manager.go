@@ -25,9 +25,10 @@ import (
 // stop-then-start for workers and native sidecar members (spec §7.9), and
 // PublishHeldServing releases a worker fallback's serving identity once
 // done() has recorded the failure it falls back from (spec §8.1).
-// EffectiveMode is the mode Swap will run an attempt of mode m on host in
-// (an overlap on a foreign-layout row runs as a hold, spec §2.9), which the
-// attempt's intent records before Swap runs (plan review finding 2).
+// EffectiveMode is the mode Swap can run an attempt of mode m on host in (an
+// overlap on a foreign-layout row is a hold, spec §2.9): the attempt's intent
+// records it before Swap runs (plan review finding 2), and Swap is asked for
+// it.
 type Activator interface {
 	Current(host string) (activator.Gen, bool)
 	Owns(host string) bool

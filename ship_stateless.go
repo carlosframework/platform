@@ -6,7 +6,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const shipStatelessNote = "this release keeps no local database. CARLOS_DB, SQLite, restore and Litestream are off"
+const shipStatelessNote = "this release gets no local database or CARLOS_DB. an HA instance's database is still kept and replicated, but this release can't open it"
 const shipStatelessNoEcho = "the console did not confirm the stateless declaration, so the ship could not be verified"
 
 func shipStatelessRefusal(kind string, stateless bool) error {

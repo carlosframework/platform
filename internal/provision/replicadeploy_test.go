@@ -13,6 +13,49 @@ import (
 	"github.com/carlosframework/platform/internal/replicas"
 )
 
+// An HA instance's builds all run under its lease, so no release command
+// is begun beside it, whatever row the box that asks has (#2202).
+func TestNoReplicaReleaseOnAnHARecord(t *testing.T) {
+	ctx, id := replicaFixture(t)
+	s, rec := fleetBoxFixture(t)
+	id.Incarnation, _ = Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err := SetRecordFleetBox(ctx, s, id.Account, id.App, id.Host, FleetBoxExpect{Region: rec.Region, CreatedAt: rec.CreatedAt}, "local", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := SetRecordCoordinator(ctx, s, id, replicas.CoordinatorChange{Op: "acquire", Box: "local", BootID: "boot"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := RecordKey(id.Account, id.App, id.Host)
+	setHA := func(ha bool) {
+		t.Helper()
+		raw, etag, err := s.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var now Record
+		if err := json.Unmarshal(raw, &now); err != nil {
+			t.Fatal(err)
+		}
+		now.HA = ha
+		if raw, err = json.Marshal(now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Put(ctx, key, raw, etag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := replicas.Deploy{ID: "deploy-1", Incarnation: id.Incarnation, Target: replicas.Build{Version: "v1", Digest: "digest"}, Term: r.Coordinator.Term, Phase: "pending"}
+	setHA(true)
+	if _, err := SetRecordReplicaRelease(ctx, s, id, 0, d); !errors.Is(err, replicas.ErrFenced) {
+		t.Fatalf("begin on an HA record: %v, want ErrFenced", err)
+	}
+	setHA(false)
+	if _, err := SetRecordReplicaRelease(ctx, s, id, 0, d); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReplicaReleaseTermFencesLateResults(t *testing.T) {
 	ctx, id := replicaFixture(t)
 	s, rec := fleetBoxFixture(t)

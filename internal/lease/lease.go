@@ -910,7 +910,7 @@ func (r *Replicator) CloseProven(ctx context.Context) error {
 	return fmt.Errorf("%w: %w", ErrCheckpointUnproven, err)
 }
 
-// provenEmpty reports whether a non-HA replicator positively has nothing
+// provenEmpty reports whether a replicator positively has nothing
 // to checkpoint (M1 review Astra P1-2, controller ruling): a fleet binary
 // that never creates its database leaves litestream's DB uninitialized,
 // and its replica sync can never succeed (no position, waiting for data),

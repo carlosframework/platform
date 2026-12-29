@@ -272,7 +272,7 @@ func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen)
 	if b.SandboxEffective == execsandbox.EffectiveGVisor {
 		return g, nil, execsandbox.ErrRole
 	}
-	rt.Stateless = g.Stateless
+	rt.Stateless, rt.NoDatabase = g.Stateless, g.NoDatabase
 	if err := refuseUnknownRuntime(rt); err != nil {
 		return g, nil, err
 	}
