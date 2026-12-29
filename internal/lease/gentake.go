@@ -60,7 +60,7 @@ type TakeOptions struct {
 	// g-N, create-only, and copies nothing.
 	First bool
 	// CleanTXID is the TXID the predecessor's clean release marker records
-	// (0: none). PlanStart refuses a G whose newest L0 is below it.
+	// (0: none). PlanStart refuses a G that ends below it.
 	CleanTXID uint64
 	// Self is the box head.json's created_by names; zero is CurrentSelf.
 	Self hafresh.Self
@@ -106,6 +106,11 @@ type Take struct {
 	// lower bound): until it switches, the handle's releases carry it
 	// forward as the marker's MinTXID.
 	Bound uint64
+	// LeftOut is StartPlan.LeftOut: 0 when the start has everything the
+	// predecessor held.
+	LeftOut uint64
+
+	startSnapshot bool // Head.StartSnapshot
 
 	h       *Held
 	st      release.Store
@@ -134,7 +139,7 @@ type Take struct {
 // StartGeneration runs a take's steps 0-4 on h: on a first wake it creates
 // head.json for an empty g-N (create-only) and the take is already
 // switched; otherwise it reads head.json (unless opt carries it), plans
-// the start at G's newest L0 and copies it into g-N. st is the bucket as
+// the start at G's end (generationEnd) and copies it into g-N. st is the bucket as
 // a release.Store (head.json, NewFilesStore); vs the same bucket by
 // exact version (NewVersionedS3). h must be an HA handle on a generations
 // lock, healthy, that has not built a store; it takes once. Whatever
@@ -167,7 +172,7 @@ func (h *Held) StartGeneration(ctx context.Context, st release.Store, vs Version
 		opt.CleanTXID = b
 	}
 	t := &Take{Generation: gen, Bound: opt.CleanTXID, h: h, st: st, loc: loc, reader: reader,
-		created: HeadCreator{LockGeneration: h.lockGen, Box: self.Ref, IID: self.IID, Lifetime: opt.Lifetime}}
+		created: HeadCreator{LockGeneration: h.lockGen, Box: self.Ref, IID: self.IID, Lifetime: opt.Lifetime, Writer: WriterOneMoment}}
 
 	h.mu.Lock()
 	switch {
@@ -230,7 +235,7 @@ func (t *Take) startFirst(ctx context.Context) error {
 }
 
 // start is §4 steps 1-4: read head.json (or take the caller's), plan at
-// G's newest L0 and copy the plan into g-N.
+// G's end (generationEnd) and copy the plan into g-N.
 func (t *Take) start(ctx context.Context, vs VersionedStore, bucket string, opt TakeOptions) (err error) {
 	defer func() {
 		if err != nil {
@@ -263,7 +268,7 @@ func (t *Take) start(ctx context.Context, vs VersionedStore, bucket string, opt 
 		t.etag = etag
 	}
 	t.mu.Unlock()
-	t.StartTXID, t.Empty = plan.T, plan.Empty
+	t.StartTXID, t.LeftOut, t.Empty, t.startSnapshot = plan.T, plan.LeftOut, plan.Empty, plan.fromSnapshot()
 	if !plan.Empty {
 		// An empty start copied nothing: it records no predecessor, so the
 		// next take over it starts afresh too (§4 step 0).
@@ -377,13 +382,14 @@ func (t *Take) Switch(ctx context.Context) error {
 	created.At = now
 	var history []HeadHistory
 	if t.prevFound {
-		history = append(history, HeadHistory{Generation: t.prev.Generation, StartTXID: t.prev.StartTXID, CreatedAt: t.prev.CreatedBy.At, EndedAt: now})
+		history = append(history, t.prev.ended(now))
 		history = append(history, t.prev.History...)
 	} else {
 		// The migration: the root layout was current until now.
 		history = append(history, HeadHistory{Generation: replicagen.Root, EndedAt: now})
 	}
-	head := Head{V: HeadVersion, Generation: t.Generation, CreatedBy: created, StartTXID: t.StartTXID,
+	history[0].LeftOut = t.LeftOut
+	head := Head{V: HeadVersion, Generation: t.Generation, CreatedBy: created, StartTXID: t.StartTXID, StartSnapshot: t.startSnapshot,
 		Predecessor: t.Predecessor, History: TrimHistory(history, now, SnapshotRetention+RetireGrace)}
 	_, at, err := PutHeadAt(ctx, t.st, t.loc, head, t.etag)
 	switch {

@@ -646,9 +646,11 @@ type dbReplicaFlight struct {
 // cachedReadReplica is the production dbReplica, on the configured
 // bucket:
 //
-//   - gen set: lease.BindReplica, which reads no head.json, so a bound
-//     read (the CLI's every request after its first listing) costs no
-//     request beyond its own.
+//   - gen set: the generation's cached client, so a bound read (the CLI's
+//     every request after its first listing) costs no request beyond its
+//     own. With none cached, lease.BindReplicaAt reads head.json once, for
+//     when the generation became current; the root needs nothing from it
+//     (lease.BindReplica).
 //   - gen unset: lease.ResolveReplicaAt (at zero: the current generation),
 //     one head.json GET per call. The head is read every time, never
 //     cached, because it is how a read learns where the replica is now.
@@ -671,7 +673,10 @@ func (s *Server) cachedReadReplica(ctx context.Context, prefix, gen string, at t
 			return lease.Resolved{Generation: gen, Client: rc}, nil
 		}
 		return s.dbReplicaFlight(ctx, "bind\x00"+prefix+"\x00"+gen, func(ctx context.Context) (lease.Resolved, error) {
-			return lease.BindReplica(ctx, s.cfg.HibernateBucket, prefix, s.cfg.HibernateRegion, gen)
+			if gen == replicagen.Root {
+				return lease.BindReplica(ctx, s.cfg.HibernateBucket, prefix, s.cfg.HibernateRegion, gen)
+			}
+			return lease.BindReplicaAt(ctx, s.cfg.HibernateBucket, prefix, s.cfg.HibernateRegion, gen)
 		}, prefix)
 	}
 	stamp := ""
@@ -709,7 +714,8 @@ func (s *Server) dbReplicaFlight(ctx context.Context, key string, resolve func(c
 // runReplicaFlight runs f's resolution and publishes it to every waiter.
 // On success the generation's cached client, when there is one, replaces
 // the one just built, so a generation keeps one client (and transport);
-// otherwise the new one is cached.
+// otherwise the new one is cached. A generation head.json doesn't name (yet,
+// or any more) is not: its client has none of the generation's times.
 func (s *Server) runReplicaFlight(ctx context.Context, key, prefix string, resolve func(context.Context) (lease.Resolved, error), f *dbReplicaFlight) {
 	ctx, cancel := context.WithTimeout(ctx, dbReplicaResolveLimit)
 	defer cancel()
@@ -721,7 +727,7 @@ func (s *Server) runReplicaFlight(ctx context.Context, key, prefix string, resol
 		gkey := prefix + "\x00" + res.Generation
 		if rc, ok := c.clients[gkey]; ok {
 			res.Client = rc
-		} else {
+		} else if res.HeadFound || res.Generation == replicagen.Root {
 			if c.clients == nil || len(c.clients) >= dbReplicaCacheMax {
 				c.clients = make(map[string]litestream.ReplicaClient, 8)
 			}

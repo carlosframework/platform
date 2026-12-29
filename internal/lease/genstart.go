@@ -21,7 +21,7 @@ import (
 
 // The start of a new generation (spec 2026-11-12 region HA storage
 // generations, §4 steps 3-4, invariant G3): list the predecessor G, plan
-// a restore ending exactly at G's newest L0 TXID T, and copy those exact
+// a restore ending exactly where G ends (generationEnd), T, and copy those exact
 // object versions under the new generation's prefix. A write into G after
 // the listing never reaches the copy.
 
@@ -34,7 +34,7 @@ const copyParallel = 8
 
 // Refusal reasons: each refuses the wake and raises the suspect-holder page.
 const (
-	RefuseNoL0               = "no_l0"                 // G holds no L0 file and is not an empty first generation
+	RefuseNoL0               = "no_l0"                 // G has no end (no L0 file or trusted snapshot) and is not an empty first generation
 	RefuseNoPlanToL0         = "no_plan_to_l0"         // no plan over files at most T reaches T
 	RefuseCleanMarkerAboveL0 = "clean_marker_above_l0" // G's clean marker records a TXID above T
 	RefuseEmptyPlanWithData  = "empty_plan_with_data"  // no plan files while G holds LTX files
@@ -64,19 +64,66 @@ type PlannedFile struct {
 }
 
 // StartPlan is what a new generation starts from: G (From), the TXID the
-// copy ends at (T), and the files to copy in restore order. Empty is a
+// copy ends at (T), and the files to copy in restore order. LeftOut is the
+// highest TXID of any file of G when that is above T: something in G reached
+// further and cannot be trusted, so the start leaves it. Empty is a
 // start with nothing to copy, T 0: an empty first generation, or (no
 // head.json) a root that never uploaded and holds no g-* subtree.
 type StartPlan struct {
-	From  string
-	T     uint64
-	Files []PlannedFile
-	Empty bool
+	From    string
+	T       uint64
+	LeftOut uint64
+	Files   []PlannedFile
+	Empty   bool
+}
+
+// fromSnapshot reports whether the start is at a snapshot, with no upload
+// that ends there: PlanStart puts such an upload last when there is one.
+func (p StartPlan) fromSnapshot() bool {
+	return len(p.Files) > 0 && p.Files[len(p.Files)-1].Level == litestream.SnapshotLevel
+}
+
+// generationEnd is where a generation that holds files (its current LTX
+// files) ends: the TXID a start from it, its verify and an operator's point
+// all use. rec is head.json's record of it. The end is the newest L0 TXID, or
+// the newest snapshot's when that is higher and rec.Writer says its snapshots
+// are of one moment (#2176): litestream goes on from a snapshot alone.
+//
+// rec.Writer speaks for the generation's own files, which begin after
+// rec.StartTXID. Files up to there were copied, maybe from a release it says
+// nothing about. So the end is never below rec.StartTXID, and a snapshot that
+// ends exactly there counts only if the take itself trusted it
+// (rec.StartSnapshot). 0 is a generation with no end. leftOut is the highest TXID of any file when that is above
+// end.
+//
+// An operator's point needs no rule of its own: nothing writes to its copy,
+// which ends at the TXID the operator accepted by the same rule.
+func generationEnd[V any](files map[ltxPos]V, rec HeadHistory) (end, leftOut uint64) {
+	var snapshot uint64
+	for pos := range files {
+		leftOut = max(leftOut, pos.max)
+		switch {
+		case pos.level == 0:
+			end = max(end, pos.max)
+		case pos.level == litestream.SnapshotLevel && pos.min == 1:
+			snapshot = max(snapshot, pos.max)
+		}
+	}
+	if rec.Writer >= WriterOneMoment && (snapshot > rec.StartTXID || rec.StartSnapshot) {
+		end = max(end, snapshot)
+	}
+	if end < rec.StartTXID {
+		end = 0
+	}
+	if leftOut <= end {
+		leftOut = 0
+	}
+	return end, leftOut
 }
 
 // PlanStart lists the current generation G (head.Generation, or the root
 // generation when no head was found) and plans its successor's start at
-// G's newest L0 TXID. cleanTXID is the TXID G's clean release marker
+// G's end (generationEnd). cleanTXID is the TXID G's clean release marker
 // records, 0 when there is none. It makes exactly one ListVersions call
 // and no other request. A failed listing is an error; a state the start
 // rule cannot copy is a *StartRefusal.
@@ -122,12 +169,11 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 		}
 	}
 
-	var T uint64
-	for pos := range files {
-		if pos.level == 0 && pos.max > T {
-			T = pos.max
-		}
+	var rec HeadHistory // nothing says who wrote the root layout
+	if headFound {
+		rec = head.record(from)
 	}
+	T, leftOut := generationEnd(files, rec)
 	if T == 0 {
 		if len(files) == 0 && !headFound {
 			// No head.json and no root LTX file. Without g-* subtrees this
@@ -153,14 +199,17 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 			}
 			return StartPlan{From: from, Empty: true}, nil
 		}
-		return StartPlan{}, refuse(RefuseNoL0, "%s holds %d LTX files and no L0", from, len(files))
+		return StartPlan{}, refuse(RefuseNoL0, "%s holds %d LTX files and no usable end at or above its start, %d", from, len(files), rec.StartTXID)
 	}
 	if cleanTXID > T {
-		return StartPlan{}, refuse(RefuseCleanMarkerAboveL0, "%s: clean marker TXID %d, newest L0 %d", from, cleanTXID, T)
+		return StartPlan{}, refuse(RefuseCleanMarkerAboveL0, "%s: clean marker TXID %d, it ends at %d", from, cleanTXID, T)
 	}
 
 	client := &pinnedLTX{}
 	for pos, v := range files {
+		if pos.level == litestream.SnapshotLevel && pos.min != 1 {
+			continue // no start can begin with it, and the planner would
+		}
 		if pos.max <= T {
 			client.infos = append(client.infos, ltx.FileInfo{Level: pos.level, MinTXID: ltx.TXID(pos.min),
 				MaxTXID: ltx.TXID(pos.max), Size: v.Size, CreatedAt: v.LastModified})
@@ -169,16 +218,16 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 	infos, err := litestream.CalcRestorePlan(ctx, client, ltx.TXID(T), time.Time{}, slog.Default())
 	switch {
 	case errors.Is(err, litestream.ErrTxNotAvailable):
-		return StartPlan{}, refuse(RefuseNoPlanToL0, "%s: no plan reaches its newest L0 %d", from, T)
+		return StartPlan{}, refuse(RefuseNoPlanToL0, "%s: no plan reaches its end, %d", from, T)
 	case err != nil:
 		return StartPlan{}, fmt.Errorf("lease: plan start: plan %s to %d: %w", from, T, err)
 	case len(infos) == 0:
 		return StartPlan{}, refuse(RefuseEmptyPlanWithData, "%s: an empty plan over %d LTX files", from, len(files))
 	case uint64(infos[len(infos)-1].MaxTXID) != T:
-		return StartPlan{}, refuse(RefuseNoPlanToL0, "%s: the plan ends at %d, its newest L0 at %d", from, infos[len(infos)-1].MaxTXID, T)
+		return StartPlan{}, refuse(RefuseNoPlanToL0, "%s: the plan ends at %d, the generation at %d", from, infos[len(infos)-1].MaxTXID, T)
 	}
 
-	plan := StartPlan{From: from, T: T}
+	plan := StartPlan{From: from, T: T, LeftOut: leftOut}
 	add := func(pos ltxPos) {
 		v := files[pos]
 		plan.Files = append(plan.Files, PlannedFile{Level: pos.level, Min: pos.min, Max: pos.max, Key: v.Key, VersionID: v.VersionID, Size: v.Size})
@@ -187,9 +236,9 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 		add(ltxPos{level: info.Level, min: uint64(info.MinTXID), max: uint64(info.MaxTXID)})
 	}
 	if last := plan.Files[len(plan.Files)-1]; last.Level != 0 {
-		// The L0 file ending at T: Litestream reads its replica position
-		// from L0, so the new generation must hold it. Of several, the
-		// shortest.
+		// The L0 file ending at T, when there is one: Litestream then goes
+		// on from it as if nothing had happened, where a snapshot alone costs
+		// the next upload a full image. Of several, the shortest.
 		var l0 *ltxPos
 		for pos := range files {
 			if pos.level == 0 && pos.max == T && (l0 == nil || pos.min > l0.min) {
@@ -197,7 +246,9 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 				l0 = &p
 			}
 		}
-		add(*l0)
+		if l0 != nil {
+			add(*l0)
+		}
 	}
 	for _, f := range plan.Files {
 		if f.Size > maxCopyBytes {

@@ -255,7 +255,8 @@ func genBody(t *testing.T, out string) dbdoor.GenerationBody {
 func q(gen string) string { return "?" + dbdoor.GenParam + "=" + url.QueryEscape(gen) }
 
 // The point of binding: a GET carrying g-1 reads g-1 after head has moved
-// to g-2, whose same-named L0 file holds other bytes, and reads no head.
+// to g-2, whose same-named L0 file holds other bytes, and reads no head. Only
+// the first read of a generation the console has no client for reads it, once.
 func TestDoorGetStaysOnTheBoundGeneration(t *testing.T) {
 	fx, b := genDoor(t)
 	one := b.replica(t, dbTestHost, genA, 2)
@@ -276,11 +277,16 @@ func TestDoorGetStaysOnTheBoundGeneration(t *testing.T) {
 	if status, got := fx.get(t, 0, f.MinTXID, f.MaxTXID, q(genA)); status != http.StatusPartialContent || got != string(want) {
 		t.Fatalf("GET bound to g-1 after the switch = %d, %d bytes; want 206 and g-1's %d bytes", status, len(got), len(want))
 	}
-	if status, got := fx.get(t, 0, f.MinTXID, f.MaxTXID, q(genB)); status != http.StatusPartialContent || got != "g-2's other bytes" {
-		t.Fatalf("GET bound to g-2 = %d %q, want g-2's bytes", status, got)
-	}
 	if n := b.count(isHeadRead) - heads; n != 0 {
-		t.Fatalf("bound GETs read head.json %d times, want none", n)
+		t.Fatalf("a GET bound to the generation listed read head.json %d times, want none", n)
+	}
+	for range 2 {
+		if status, got := fx.get(t, 0, f.MinTXID, f.MaxTXID, q(genB)); status != http.StatusPartialContent || got != "g-2's other bytes" {
+			t.Fatalf("GET bound to g-2 = %d %q, want g-2's bytes", status, got)
+		}
+	}
+	if n := b.count(isHeadRead) - heads; n != 1 {
+		t.Fatalf("two GETs bound to a generation not read before read head.json %d times, want once", n)
 	}
 }
 
@@ -621,6 +627,60 @@ func TestCachedReadReplicaKeysByGeneration(t *testing.T) {
 	}
 	if _, err := s.cachedReadReplica(ctx, prefix, "../x", time.Time{}); err == nil {
 		t.Fatal("bound to ../x: want a refusal")
+	}
+}
+
+// A bound listing on a console that has no client for the generation, one that
+// just started or dropped its cache, still knows when the generation became
+// current: its copy is dated before that, not by the second it was copied in.
+func TestABoundReadKnowsItsGenerationWithoutTheCache(t *testing.T) {
+	s := &Server{}
+	b := useGenBucket(t, s)
+	const host = "a.example.com"
+	prefix := "instances/" + host
+	b.replica(t, host, genA, 2)
+	began := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC) // before the bucket's clock
+	body, err := json.Marshal(lease.Head{V: lease.HeadVersion, Generation: genA, StartTXID: 1,
+		CreatedBy: lease.HeadCreator{LockGeneration: 1, At: began}, History: []lease.HeadHistory{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.m.Put("data-test", prefix+"/head.json", body)
+	ctx := context.Background()
+	bound, err := s.cachedReadReplica(ctx, prefix, genA, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies := 0
+	for level := 0; level <= dbdoor.MaxLevel; level++ {
+		itr, err := bound.Client.LTXFiles(ctx, level, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for itr.Next() {
+			if f := itr.Item(); f.MaxTXID == 1 {
+				copies++
+				if !f.CreatedAt.Before(began) {
+					t.Errorf("the copied file at level %d is dated %s, not before the generation, %s", level, f.CreatedAt, began)
+				}
+			}
+		}
+		if err := itr.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if copies == 0 {
+		t.Fatal("fixture: no copied file")
+	}
+	// A generation head.json doesn't name still binds, but its client, which
+	// knows none of its times, is not kept for when head.json does.
+	early, err := s.cachedReadReplica(ctx, prefix, genB, time.Time{})
+	if err != nil || early.Generation != genB {
+		t.Fatalf("a generation head.json doesn't name: %+v, %v", early, err)
+	}
+	b.head(t, host, genB, genT1, lease.HeadHistory{Generation: genA, CreatedAt: began, EndedAt: genT1})
+	if r, err := s.cachedReadReplica(ctx, prefix, "", time.Time{}); err != nil || r.Generation != genB || r.Client == early.Client {
+		t.Fatalf("resolved %+v, %v; want genB on a client of its own", r, err)
 	}
 }
 

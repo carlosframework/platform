@@ -55,6 +55,12 @@ import (
 //   - I2g, the bound: a switch never starts its generation below the TXID
 //     a clean release recorded (min_txid carries it across the releases
 //     of takes that never switched).
+//   - E1g, the end (#2176): a take, or an operator's point, starts at the
+//     newest file a generation holds when head.json vouches for its writer,
+//     never at a snapshot of a writer that cannot be trusted past that
+//     writer's uploads, whoever copied it since, never below the TXID the
+//     generation itself started at, and after a point exactly at the TXID the
+//     operator accepted.
 //   - R8, retirement: no pass deletes a generation head.json names or a
 //     take builds or serves.
 //

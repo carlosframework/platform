@@ -134,7 +134,7 @@ func TestPointThenTakeSucceedsFromThePointedGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.HeadWritten || !res.LockWritten || res.NewestL0 != t1 || res.OldReached != t2 || res.OldBound != t2+50 {
+	if !res.HeadWritten || !res.LockWritten || res.End != t1 || res.OldReached != t2 || res.OldBound != t2+50 {
 		t.Fatalf("point %+v", res)
 	}
 	var puts []string
@@ -271,7 +271,8 @@ func TestPointAtTheCurrentGenerationCopiesIt(t *testing.T) {
 // as lowered (Task 14 R1): over an unclean marker with no bound, a point
 // at the newest L0 still binds the next take to it, so if that L0 later
 // goes (a delete an earlier holder sent lands late), the next take refuses
-// a plan that ends below it instead of silently losing the rest.
+// a plan that ends below it instead of silently losing the rest. The copy's
+// own start in head.json is the same TXID, and it is what refuses first.
 func TestPointSetsAnExactBound(t *testing.T) {
 	haBox(t)
 	fx := newGenFixture(t)
@@ -308,8 +309,8 @@ func TestPointSetsAnExactBound(t *testing.T) {
 	h := fx.acquire(t, time.Minute)
 	_, err = h.StartGeneration(ctx, fx.st, fx.vs, lease.TakeOptions{Self: selfA, Lifetime: "L1"})
 	var sr *lease.StartRefusal
-	if !errors.As(err, &sr) || sr.Reason != lease.RefuseCleanMarkerAboveL0 {
-		t.Fatalf("the take after the L0 went: %v, want clean_marker_above_l0", err)
+	if !errors.As(err, &sr) || sr.Reason != lease.RefuseNoL0 {
+		t.Fatalf("the take after the L0 went: %v, want no_l0", err)
 	}
 	if err := h.Release(ctx); err != nil {
 		t.Fatal(err)
@@ -413,12 +414,12 @@ func TestPointRefusalsWriteNothing(t *testing.T) {
 		return pr
 	}
 	t.Run("above", func(t *testing.T) {
-		if pr := refused(t, lease.PointTXIDAbove, g1, t1+1, nil); pr.NewestL0 != t1 {
+		if pr := refused(t, lease.PointTXIDAbove, g1, t1+1, nil); pr.End != t1 {
 			t.Fatalf("refusal %+v", pr)
 		}
 	})
 	t.Run("below", func(t *testing.T) {
-		if pr := refused(t, lease.PointTXIDMismatch, g1, t1-1, nil); pr.NewestL0 != t1 {
+		if pr := refused(t, lease.PointTXIDMismatch, g1, t1-1, nil); pr.End != t1 {
 			t.Fatalf("refusal %+v", pr)
 		}
 	})
@@ -572,7 +573,7 @@ func TestListGenerations(t *testing.T) {
 		t.Fatalf("list %+v", got)
 	}
 	// The refused take's g-3 is empty: it never copied (the plan refused).
-	want := []lease.GenerationInfo{{Name: g1, NewestL0: t1}, {Name: g2, NewestL0: t2}}
+	want := []lease.GenerationInfo{{Name: g1, End: t1}, {Name: g2, End: t2}}
 	if !slices.Equal(got.Generations, want) {
 		t.Fatalf("generations %+v, want %+v", got.Generations, want)
 	}

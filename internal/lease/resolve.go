@@ -91,13 +91,18 @@ func ResolveReplicaAt(ctx context.Context, bucket, loc, region string, at time.T
 	if err != nil {
 		return Resolved{}, err
 	}
+	if found {
+		client = recorded(client, h.record(gen))
+	}
 	return Resolved{Generation: gen, Client: client, Head: h, HeadFound: found}, nil
 }
 
 // BindReplica binds generation of s3://bucket/loc without reading
 // head.json: a reader whose flow spans requests carries the generation
 // it resolved and binds it again for each one. generation must be
-// replicagen.Valid (the root or a head.json name).
+// replicagen.Valid (the root or a head.json name). Its client does not know
+// when the generation became current, so a read at a time needs
+// BindReplicaAt's.
 func BindReplica(ctx context.Context, bucket, loc, region, generation string) (Resolved, error) {
 	if !replicagen.Valid(generation) {
 		return Resolved{}, fmt.Errorf("lease: bind %s: %q is not a generation name", loc, generation)
@@ -111,6 +116,48 @@ func BindReplica(ctx context.Context, bucket, loc, region, generation string) (R
 		return Resolved{}, err
 	}
 	return Resolved{Generation: generation, Client: client}, nil
+}
+
+// BindReplicaAt is BindReplica for a reader that goes by the files' times: one
+// GET of head.json, for when generation became current. The binding stays
+// generation, whatever head.json names now. HeadFound says that head.json
+// names it or keeps it in its history; without that the client is BindReplica's.
+func BindReplicaAt(ctx context.Context, bucket, loc, region, generation string) (Resolved, error) {
+	res, err := BindReplica(ctx, bucket, loc, region, generation)
+	if err != nil {
+		return Resolved{}, err
+	}
+	region, err = resolveRegion(ctx, region)
+	if err != nil {
+		return Resolved{}, err
+	}
+	st, err := NewFilesStore(ctx, bucket, region)
+	if err != nil {
+		return Resolved{}, err
+	}
+	h, _, found, err := ReadHead(ctx, st, loc)
+	if err != nil {
+		return Resolved{}, err
+	}
+	if found && retained(h, generation) {
+		res.Client, res.Head, res.HeadFound = recorded(res.Client, h.record(generation)), h, true
+	}
+	return res, nil
+}
+
+// recorded is c, a client readReplicaClient built, reading its generation as
+// rec, head.json's record of it, says. A root that head.json has replaced
+// goes by the store's times like any generation.
+func recorded(c litestream.ReplicaClient, rec HeadHistory) litestream.ReplicaClient {
+	switch ro := c.(type) {
+	case readOnlyReplica:
+		ro.rec, ro.storeTimes = rec, true
+		return ro
+	case readOnlyReplicaV3:
+		ro.rec, ro.storeTimes = rec, true
+		return ro
+	}
+	return c
 }
 
 // generationAt is §6.2's choice of generation for a read at at.
@@ -152,20 +199,63 @@ func readReplicaClient(bucket, loc, region, generation string) (litestream.Repli
 	if generation == replicagen.Root {
 		return readOnlyReplicaV3{readOnlyReplica: ro, v3: c}, nil
 	}
+	ro.storeTimes = true
 	return ro, nil
 }
 
 // readOnlyReplica forwards a replica client's reads and refuses its
 // writes. It does not implement litestream.ReplicaClientV3.
-type readOnlyReplica struct{ c litestream.ReplicaClient }
+type readOnlyReplica struct {
+	c litestream.ReplicaClient
+	// storeTimes dates every listed file by when the store received it,
+	// whatever a planner asks for: by the time inside it, a late upload would
+	// be part of a moment before it arrived (spec §6.2).
+	storeTimes bool
+	// rec is head.json's record of the generation, when the resolution read
+	// one.
+	rec HeadHistory
+}
 
 func (r readOnlyReplica) Type() string                   { return r.c.Type() }
 func (r readOnlyReplica) Init(ctx context.Context) error { return r.c.Init(ctx) }
 func (r readOnlyReplica) SetLogger(l *slog.Logger)       { r.c.SetLogger(l) }
 
 func (r readOnlyReplica) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
-	return r.c.LTXFiles(ctx, level, seek, useMetadata)
+	itr, err := r.c.LTXFiles(ctx, level, seek, useMetadata && !r.storeTimes)
+	if err != nil || !r.storeTimes {
+		return itr, err
+	}
+	return &generationFiles{FileIterator: itr, rec: r.rec}, nil
 }
+
+// generationFiles is a listing of one generation as a restore may use it.
+//
+// The take's copy, up to rec.StartTXID, is there from the moment the
+// generation is current: the store dates the copied files up to the second
+// of the switch, and a restore to a time takes only what is older than it,
+// so they are dated a second before.
+type generationFiles struct {
+	ltx.FileIterator
+	rec  HeadHistory
+	item *ltx.FileInfo
+}
+
+func (g *generationFiles) Next() bool {
+	if !g.FileIterator.Next() {
+		g.item = nil
+		return false
+	}
+	f := *g.FileIterator.Item()
+	if !g.rec.CreatedAt.IsZero() && uint64(f.MaxTXID) <= g.rec.StartTXID {
+		if copied := g.rec.CreatedAt.Truncate(time.Second).Add(-time.Second); f.CreatedAt.After(copied) {
+			f.CreatedAt = copied
+		}
+	}
+	g.item = &f
+	return true
+}
+
+func (g *generationFiles) Item() *ltx.FileInfo { return g.item }
 
 func (r readOnlyReplica) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
 	return r.c.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)

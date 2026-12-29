@@ -15,7 +15,6 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
-	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/release"
@@ -28,8 +27,8 @@ import (
 // one operator path that accepts data loss, and the only code outside a
 // take or a release that writes head.json or lock.json: it copies a
 // complete generation g-N, as it is now, into a new generation, points
-// head.json at the copy and sets the lock's take bound to g-N's newest L0
-// TXID, so the next take starts from the copy and keeps exactly the
+// head.json at the copy and sets the lock's take bound to where g-N
+// ends, so the next take starts from the copy and keeps exactly the
 // transactions up to that TXID. An upload a dead holder already sent can
 // still land in g-N; nothing reads it from there any more (#2192).
 //
@@ -39,12 +38,12 @@ import (
 // created_by: an operator's point, not a take.
 const PointCreator = "carlos-ops-point"
 
-// GenerationInfo is one generation under a location: its name and the
-// highest MaxTXID among its current L0 files (0: none), the position a
-// take would start its successor at.
+// GenerationInfo is one generation under a location: its name and where it
+// ends (generationEnd; 0: it holds no upload or snapshot to end at), the
+// position a take would start its successor at.
 type GenerationInfo struct {
-	Name     string
-	NewestL0 uint64
+	Name string
+	End  uint64
 }
 
 // HostGenerations is one read of a host's storage-generations state: its
@@ -91,8 +90,8 @@ func openPointStores(ctx context.Context, bucket, region string) (pointStores, e
 
 // ListGenerations reads s3://bucket/loc's head.json and lock.json, lists
 // the location's directories once, and lists each generation's L0
-// directory once (the root's too, when the root layout holds LTX files).
-// It writes nothing.
+// directory once (the root's too, when the root layout holds LTX files), and
+// its snapshots' when they can be its end. It writes nothing.
 func ListGenerations(ctx context.Context, bucket, loc, region string) (HostGenerations, error) {
 	key, err := lockKey(bucket, loc)
 	if err != nil {
@@ -133,95 +132,104 @@ func ListGenerations(ctx context.Context, bucket, loc, region string) (HostGener
 	}
 	sort.Strings(gens)
 	if rootLevels {
-		// The root layout holds LTX files: only its L0 directory says
-		// where it reached.
-		n, err := newestL0(ctx, s.vs, bucket, base, base+"0000/")
+		// The root layout holds LTX files.
+		n, err := endOf(ctx, s.vs, bucket, loc, replicagen.Root, HeadHistory{})
 		if err != nil {
 			return HostGenerations{}, err
 		}
-		out.Generations = append(out.Generations, GenerationInfo{Name: replicagen.Root, NewestL0: n})
+		out.Generations = append(out.Generations, GenerationInfo{Name: replicagen.Root, End: n})
 	}
 	for _, g := range gens {
-		p := replicagen.Prefix(loc, g)
-		n, err := newestL0(ctx, s.vs, bucket, p, p+"0000/")
+		n, err := endOf(ctx, s.vs, bucket, loc, g, out.Head.record(g))
 		if err != nil {
 			return HostGenerations{}, err
 		}
-		out.Generations = append(out.Generations, GenerationInfo{Name: g, NewestL0: n})
+		out.Generations = append(out.Generations, GenerationInfo{Name: g, End: n})
 	}
 	return out, nil
 }
 
-// newestL0 lists prefix (one ListVersions, the L0 directory of the
-// generation whose prefix is gen) and returns the highest MaxTXID among
-// its current L0 files, 0 when there is none.
-func newestL0(ctx context.Context, vs VersionedStore, bucket, gen, prefix string) (uint64, error) {
-	listed, err := vs.ListVersions(ctx, bucket, prefix)
-	if err != nil {
-		return 0, fmt.Errorf("lease: list %s: %w", prefix, err)
+// endOf lists generation gen of loc and returns its end (generationEnd), 0
+// when it has none: its L0 directory, and its snapshots' when rec, head.json's
+// record of it, says they can count.
+func endOf(ctx context.Context, vs VersionedStore, bucket, loc, gen string, rec HeadHistory) (uint64, error) {
+	levels := []int{0}
+	if rec.Writer >= WriterOneMoment {
+		levels = append(levels, litestream.SnapshotLevel)
 	}
-	var newest uint64
-	for _, v := range listed {
-		if !v.IsLatest || v.DeleteMarker {
-			continue
+	prefix := replicagen.Prefix(loc, gen)
+	files := map[ltxPos]struct{}{}
+	for _, level := range levels {
+		dir := fmt.Sprintf("%s%04x/", prefix, level)
+		listed, err := vs.ListVersions(ctx, bucket, dir)
+		if err != nil {
+			return 0, fmt.Errorf("lease: list %s: %w", dir, err)
 		}
-		if pos, ok := parseLTXKey(gen, v.Key); ok && pos.level == 0 {
-			newest = max(newest, pos.max)
+		for _, v := range listed {
+			if !v.IsLatest || v.DeleteMarker {
+				continue
+			}
+			if pos, ok := parseLTXKey(prefix, v.Key); ok {
+				files[pos] = struct{}{}
+			}
 		}
 	}
-	return newest, nil
+	end, _ := generationEnd(files, rec)
+	return end, nil
 }
 
-// ErrGenerationNoL0 is verify's answer for a generation that holds no L0
-// file: damage to the folder itself, as a failed check or an unreachable
-// transaction is (GenerationDamaged).
-var ErrGenerationNoL0 = errors.New("it holds no L0 file")
+// ErrGenerationNoL0 is verify's answer for a generation with no end
+// (generationEnd): damage to the folder itself, as a failed check or an
+// unreachable transaction is (GenerationDamaged).
+var ErrGenerationNoL0 = errors.New("it holds no upload or snapshot a start could use")
 
 // GenerationDamaged reports whether VerifyGeneration's err says the
-// folder itself cannot be restored (no L0, no plan reaching its newest
-// L0, or a restored copy that fails its check), as opposed to a storage,
+// folder itself cannot be restored (no end, no plan reaching
+// it, or a restored copy that fails its check), as opposed to a storage,
 // local or cancelled failure that says nothing about the folder (#1764).
 func GenerationDamaged(err error) bool {
 	return errors.Is(err, ErrGenerationNoL0) || errors.Is(err, litestream.ErrTxNotAvailable) || errors.Is(err, ErrCheckFailed)
 }
 
 // VerifyGeneration restores generation gen of s3://bucket/loc through its
-// read-only client (BindReplica), pinned at its newest L0 TXID (the
-// position a take would start from), into a throwaway file under dir,
-// runs the integrity check (VerifyClientAt: CheckDB) and removes the
-// file. It returns the TXID it restored to. A generation with no current
-// L0 file is an error: there is nothing a take could start from.
+// read-only client (BindReplica), pinned where it ends (generationEnd, the
+// position a take would start from; head.json says who wrote it), into a
+// throwaway file under dir, runs the integrity check (VerifyClientAt:
+// CheckDB) and removes the file. It returns the TXID it restored to. A
+// generation with no end is an error: there is nothing a take could start
+// from.
 func VerifyGeneration(ctx context.Context, bucket, loc, region, gen, dir string) (uint64, error) {
 	if gen == replicagen.Root || !replicagen.Valid(gen) {
 		return 0, fmt.Errorf("lease: verify: %q is not a generation name", gen)
 	}
-	r, err := BindReplica(ctx, bucket, loc, region, gen)
+	s, err := openPointStores(ctx, bucket, region)
 	if err != nil {
 		return 0, err
 	}
-	itr, err := r.Client.LTXFiles(ctx, 0, 0, false)
+	head, _, _, err := ReadHead(ctx, s.st, loc) // absent: no writer is known
 	if err != nil {
-		return 0, fmt.Errorf("lease: verify %s: list L0: %w", gen, err)
+		return 0, err
 	}
-	var T ltx.TXID
-	for itr.Next() {
-		T = max(T, itr.Item().MaxTXID)
+	end, err := endOf(ctx, s.vs, bucket, loc, gen, head.record(gen))
+	if err != nil {
+		return 0, fmt.Errorf("lease: verify %s: %w", gen, err)
 	}
-	if err := errors.Join(itr.Err(), itr.Close()); err != nil {
-		return 0, fmt.Errorf("lease: verify %s: list L0: %w", gen, err)
-	}
-	if T == 0 {
+	if end == 0 {
 		return 0, fmt.Errorf("lease: verify %s: %w", gen, ErrGenerationNoL0)
 	}
-	if _, err := VerifyClientAt(ctx, r.Client, replicagen.ClientPath(loc, gen), dir, uint64(T)); err != nil {
+	r, err := BindReplica(ctx, bucket, loc, s.region, gen)
+	if err != nil {
 		return 0, err
 	}
-	return uint64(T), nil
+	if _, err := VerifyClientAt(ctx, r.Client, replicagen.ClientPath(loc, gen), dir, end); err != nil {
+		return 0, err
+	}
+	return end, nil
 }
 
 // PointRequest is one point: restart s3://Bucket/Loc from Generation,
 // accepting the loss of every transaction after TXID, which must be
-// exactly Generation's newest L0 TXID. Without Write it reads, checks
+// exactly where Generation ends. Without Write it reads, checks
 // and verifies, and returns the documents it would write. Verify is the
 // integrity check (VerifyGeneration, into a throwaway directory): it
 // returns the TXID it restored to.
@@ -248,11 +256,11 @@ type PointResult struct {
 	// CopyFiles and CopyBytes are what the copy holds.
 	CopyFiles int
 	CopyBytes int64
-	NewestL0  uint64
+	End       uint64 // where Generation ends (generationEnd)
 	// OldHead is head.json as the point read it; Generation is its
 	// generation or one of its history entries.
 	OldHead Head
-	// OldReached is the newest L0 TXID of the generation OldHead named.
+	// OldReached is where the generation OldHead named ends.
 	OldReached uint64
 	// OldBound is the lock's take bound before the point
 	// (hafresh.View.TakeBound); after it, the bound is exactly the
@@ -281,8 +289,8 @@ const (
 	PointNotRetained   = "not_retained"        // Generation is neither head.json's generation nor a history entry
 	PointNoGeneration  = "no_generation"       // Generation holds no current object
 	PointNotPlannable  = "not_plannable"       // a take could not start from Generation (Err: its *StartRefusal)
-	PointTXIDAbove     = "txid_above_l0"       // TXID is above Generation's newest L0
-	PointTXIDMismatch  = "txid_not_l0"         // TXID is below Generation's newest L0
+	PointTXIDAbove     = "txid_above_l0"       // TXID is above Generation's end
+	PointTXIDMismatch  = "txid_not_l0"         // TXID is below Generation's end
 	PointVerifyFailed  = "verify_failed"       // the restore or the integrity check failed
 	PointLockChanged   = "lock_changed"        // lock.json changed while the point verified
 	PointHeadChanged   = "head_changed"        // head.json changed while the point verified
@@ -291,15 +299,15 @@ const (
 )
 
 // PointRefusal is a point refused before any write: Reason, with what the
-// operator needs to see (the holder and its expiry, the newest L0, the
+// operator needs to see (the holder and its expiry, the generation's end, the
 // unknown fields) and the cause in Err.
 type PointRefusal struct {
-	Reason   string
-	Owner    string
-	Until    time.Time
-	NewestL0 uint64
-	Fields   []string
-	Err      error
+	Reason string
+	Owner  string
+	Until  time.Time
+	End    uint64
+	Fields []string
+	Err    error
 }
 
 func (r *PointRefusal) Error() string {
@@ -369,7 +377,7 @@ func (e *PointWriteError) Unwrap() error { return e.Err }
 //     flight (Task 14 R1, cut for this slice).
 //  2. Refuse a Generation that holds no current object, one a take could
 //     not start from (PlanStart's own refusals), and a TXID that is not
-//     exactly its newest L0. Verify it (Verify), which must restore to
+//     exactly its end. Verify it (Verify), which must restore to
 //     that same TXID.
 //  3. Plan Generation again: the same files at the same versions, so what
 //     Verify read is what the copy copies (generation_changed). Then read
@@ -466,7 +474,7 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 	}
 
 	// 2. The generation: it exists, a take can start from it, TXID is its
-	// newest L0, and it verifies.
+	// end, and it verifies.
 	prefix := replicagen.Prefix(loc, gen)
 	listed, err := s.vs.ListVersions(ctx, req.Bucket, prefix)
 	if err != nil {
@@ -476,7 +484,8 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 		return res, &PointRefusal{Reason: PointNoGeneration, Err: fmt.Errorf("%s holds no object", prefix)}
 	}
 	// The head a take from gen would read, as far as PlanStart looks at it.
-	from := Head{V: HeadVersion, Generation: gen, Predecessor: replicagen.Root}
+	rec := oldHead.record(gen)
+	from := Head{V: HeadVersion, Generation: gen, StartTXID: rec.StartTXID, StartSnapshot: rec.StartSnapshot, Predecessor: replicagen.Root, CreatedBy: HeadCreator{Writer: rec.Writer}}
 	plan, err := PlanStart(ctx, s.vs, req.Bucket, loc, from, true, 0)
 	if err != nil {
 		var sr *StartRefusal
@@ -485,26 +494,25 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 		}
 		return res, err
 	}
-	res.NewestL0 = plan.T
+	res.End = plan.T
 	switch {
 	case plan.Empty || plan.T == 0:
-		return res, &PointRefusal{Reason: PointNotPlannable, Err: fmt.Errorf("%s holds no L0 file", gen)}
+		return res, &PointRefusal{Reason: PointNotPlannable, Err: fmt.Errorf("%s: %w", gen, ErrGenerationNoL0)}
 	case req.TXID > plan.T:
-		return res, &PointRefusal{Reason: PointTXIDAbove, NewestL0: plan.T}
+		return res, &PointRefusal{Reason: PointTXIDAbove, End: plan.T}
 	case req.TXID < plan.T:
-		return res, &PointRefusal{Reason: PointTXIDMismatch, NewestL0: plan.T}
+		return res, &PointRefusal{Reason: PointTXIDMismatch, End: plan.T}
 	}
-	oldPrefix := replicagen.Prefix(loc, oldHead.Generation)
-	if res.OldReached, err = newestL0(ctx, s.vs, req.Bucket, oldPrefix, oldPrefix+"0000/"); err != nil {
+	if res.OldReached, err = endOf(ctx, s.vs, req.Bucket, loc, oldHead.Generation, oldHead.record(oldHead.Generation)); err != nil {
 		return res, err
 	}
 	restored, err := req.Verify(ctx, gen)
 	if err != nil {
-		return res, &PointRefusal{Reason: PointVerifyFailed, NewestL0: plan.T, Err: err}
+		return res, &PointRefusal{Reason: PointVerifyFailed, End: plan.T, Err: err}
 	}
 	if restored != plan.T {
-		return res, &PointRefusal{Reason: PointVerifyFailed, NewestL0: plan.T,
-			Err: fmt.Errorf("verify restored %s to transaction %d, its newest L0 is %d", gen, restored, plan.T)}
+		return res, &PointRefusal{Reason: PointVerifyFailed, End: plan.T,
+			Err: fmt.Errorf("verify restored %s to transaction %d, it ends at %d", gen, restored, plan.T)}
 	}
 
 	// 3. The generation's plan, the lock and head.json again: unchanged,
@@ -516,7 +524,7 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 		}
 		return res, err
 	} else if same.T != plan.T || !slices.Equal(same.Files, plan.Files) {
-		return res, &PointRefusal{Reason: PointGenChanged, NewestL0: same.T}
+		return res, &PointRefusal{Reason: PointGenChanged, End: same.T}
 	}
 	var second storeClock
 	again, err := readViewClock(ctx, s.client, req.Bucket, key, &second)
@@ -552,9 +560,9 @@ func PointGeneration(ctx context.Context, req PointRequest) (PointResult, error)
 		if at.Before(oldHead.CreatedBy.At) {
 			at = oldHead.CreatedBy.At
 		}
-		history := append([]HeadHistory{{Generation: oldHead.Generation, StartTXID: oldHead.StartTXID, CreatedAt: oldHead.CreatedBy.At, EndedAt: at}}, oldHead.History...)
-		return headBody(Head{V: HeadVersion, Generation: res.NewGeneration, CreatedBy: HeadCreator{LockGeneration: fence.Generation, Box: PointCreator, At: at},
-			StartTXID: req.TXID, Predecessor: gen,
+		history := append([]HeadHistory{oldHead.ended(at)}, oldHead.History...)
+		return headBody(Head{V: HeadVersion, Generation: res.NewGeneration, CreatedBy: HeadCreator{LockGeneration: fence.Generation, Box: PointCreator, At: at, Writer: WriterOneMoment},
+			StartTXID: req.TXID, StartSnapshot: plan.fromSnapshot(), Predecessor: gen,
 			History: TrimHistory(history, at, SnapshotRetention+RetireGrace)})
 	}
 	if res.HeadBody, err = headAt(now); err != nil {

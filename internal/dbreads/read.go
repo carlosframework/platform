@@ -180,7 +180,7 @@ func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, a
 	// A above still runs on every attempt.
 	prefix := activator.HibernatePrefix(a.cfg.HibernatePrefix, rec.Host)
 	if !bound.ok || bound.prefix != prefix {
-		res, err := a.cfg.OpenReplica(pctx, prefix, at)
+		res, err := a.cfg.OpenReplica(pctx, prefix, at.Truncate(time.Second)) // the second PlanFrom reads to
 		var gone *lease.BeforeHistoryError
 		switch {
 		case errors.As(err, &gone):

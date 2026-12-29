@@ -248,6 +248,7 @@ type box struct {
 	Pending      map[string]*pending
 	Strays       []*publisher
 	Retire       []*retirePass
+	Old          bool // a release from before HeadCreator.Writer (gensnapshots_test.go)
 }
 
 type world struct {
@@ -353,6 +354,9 @@ func newWorld(seed int64, verbose bool) *world {
 			w.genFlip[h] = 50 + w.rng.Intn(chaosSteps-50)
 			gens = append(gens, fmt.Sprintf("%s@%d", h, w.genFlip[h]))
 		}
+	}
+	for _, b := range w.boxes {
+		b.Old = w.rng.Intn(2) == 0
 	}
 	w.logf("world seed %d: %d boxes, hosts %v, stale negative entries %s, terminations %v, generations %v", seed, n, w.hosts, w.staleString(), w.terminations, gens)
 	return w
@@ -657,6 +661,7 @@ func (w *world) tick() {
 // invariants.
 func (w *world) doStep() {
 	w.step++
+	w.upgrade()
 	for _, h := range w.hosts {
 		if at, ok := w.genFlip[h]; ok && at == w.step {
 			w.genOn(h)

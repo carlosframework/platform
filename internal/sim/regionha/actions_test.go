@@ -863,10 +863,12 @@ type lateWrite struct {
 	Gen    string
 	Min    uint64
 	Switch *genTake
+	Snap   bool // a snapshot of the position, not the upload
 }
 
 // inFlight is what b's dying agent process had sent and not seen settle:
-// for each host it holds, a seeded coin each for a replica upload and for
+// for each host it holds, a seeded coin each for a replica upload, for a
+// generation's snapshot (lastSnapshot) and for
 // the commit of an in-flight files snapshot. The replica upload is of the
 // position not yet uploaded; with none, of the tenant's last transaction,
 // committed just before the death (not once the release has stopped the
@@ -895,6 +897,9 @@ func (w *world) inFlight(b *box) {
 				w.tenantWrite(b, h, false)
 			}
 			w.lateUpload(b, h, true, w.landing(e))
+		}
+		if l != nil && (l.TXID > e.Uploaded || e.Releasing == nil) {
+			w.lastSnapshot(b, h, w.landing(e))
 		}
 		if pub := e.Pub; pub != nil && pub.Inflight != nil && !pub.Broken && w.pct(50) {
 			w.lateUpload(b, h, false, w.landing(e))
@@ -954,6 +959,8 @@ func (w *world) landLate() {
 			w.landSwitch(lw)
 		case lw.Pub != nil:
 			w.manifestWrite(lw.Box, lw.Pub, lw.Files)
+		case lw.Snap:
+			w.genSnapshot(lw.Box, lw.PID, lw.Host, lw.Gen, lw.TXID, lw.Ver)
 		case lw.Gen != "":
 			w.genWrite(lw.Box, lw.PID, lw.Host, lw.Gen, lw.Min, lw.TXID, lw.Ver, fmt.Sprintf("replica upload txid %d", lw.TXID))
 		default:

@@ -41,8 +41,8 @@ func resolvedRoot(rd dbdoor.ReplicaReader) lease.Resolved {
 	return lease.Resolved{Generation: replicagen.Root, Client: readerClient{rd}}
 }
 
-// Spec §6.2: the read resolves the generation at the request's own time,
-// and a time before every generation the replica keeps is the reader's
+// Spec §6.2: the read resolves the generation at the request's own time, at
+// the whole second it reads the files to, as a direct read does (dbdoor), and a time before every generation the replica keeps is the reader's
 // history-gone ending, naming the oldest point.
 func TestDBReadsAtResolvesHistory(t *testing.T) {
 	t.Parallel()
@@ -58,13 +58,13 @@ func TestDBReadsAtResolvesHistory(t *testing.T) {
 			return resolvedRoot(lsfile.NewReplicaClient(fx.replica)), nil
 		}
 	})
-	_, _, r := serveOne(t, a, fx, fx.request("SELECT count(*) AS n FROM t", at.Format(time.RFC3339)))
+	_, _, r := serveOne(t, a, fx, fx.request("SELECT count(*) AS n FROM t", at.Add(800*time.Millisecond).Format(time.RFC3339Nano)))
 	if r.State != StateDone {
 		t.Fatalf("result %+v", r)
 	}
 	mu.Lock()
 	if len(asked) != 1 || !asked[0].Equal(at) {
-		t.Fatalf("the opener was asked for %v, want the request's time %s once", asked, at)
+		t.Fatalf("the opener was asked for %v, want the request's second, %s, once", asked, at)
 	}
 	mu.Unlock()
 

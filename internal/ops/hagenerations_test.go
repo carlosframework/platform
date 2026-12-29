@@ -194,9 +194,9 @@ func TestHAGenerationsList(t *testing.T) {
 head.json: %[1]s, start_txid %[3]d, created by box-b (iid i-b, lifetime L2, lock generation 7) at 2026-11-18T10:00:00Z
   history: %[2]s, start_txid 0, created 2026-11-17T09:00:00Z, ended 2026-11-18T10:00:00Z
 generations:
-  %[2]s: newest L0 transaction %[3]d (in history)
-  %[1]s: newest L0 transaction %[4]d (head.json names it)
-  %[6]s: newest L0 transaction 3 (never current)
+  %[2]s: last usable transaction %[3]d (in history)
+  %[1]s: last usable transaction %[4]d (head.json names it)
+  %[6]s: last usable transaction 3 (never current)
 lock.json: released by box-b at lock generation 7 (generations marker): clean, txid %[5]d, the transaction the next wake must reach (bound %[5]d)
 `, fx.g7, fx.g5, fx.t5, fx.t7, fx.t7+50, replicagen.Name(9))
 	if code != 0 || out != want {
@@ -204,6 +204,16 @@ lock.json: released by box-b at lock generation 7 (generations marker): clean, t
 	}
 	if _, w := fx.counts(); len(w) != 0 {
 		t.Fatalf("list wrote %v", w)
+	}
+
+	var h lease.Head
+	if err := json.Unmarshal(fx.current(t, "head.json"), &h); err != nil {
+		t.Fatal(err)
+	}
+	h.History[0].LeftOut = fx.t5 + 9
+	fx.put(t, "head.json", h)
+	if _, out = fx.run(t, "list", hgHost); !strings.Contains(out, fmt.Sprintf("ended 2026-11-18T10:00:00Z, the next start left out what it held up to transaction %d\n", fx.t5+9)) {
+		t.Fatalf("list does not say what a start left out:\n%s", out)
 	}
 }
 
@@ -252,7 +262,7 @@ var g8 = replicagen.Name(8)
 func (fx *hgFixture) expectedDocs(t *testing.T) (fence, head, lock []byte, size string) {
 	t.Helper()
 	h := lease.Head{V: 1, Generation: g8, StartTXID: fx.t5, Predecessor: fx.g5,
-		CreatedBy: lease.HeadCreator{LockGeneration: 8, Box: lease.PointCreator, At: hgNow},
+		CreatedBy: lease.HeadCreator{LockGeneration: 8, Box: lease.PointCreator, At: hgNow, Writer: lease.WriterOneMoment},
 		History:   []lease.HeadHistory{{Generation: fx.g7, StartTXID: fx.t5, CreatedAt: fx.head.CreatedBy.At, EndedAt: hgNow}, fx.head.History[0]}}
 	head, err := json.Marshal(h)
 	if err != nil {
@@ -397,12 +407,12 @@ func TestHAGenerationsPointRefusals(t *testing.T) {
 	})
 	t.Run("below", func(t *testing.T) {
 		fx := newHGFixture(t)
-		refused(t, fx, fmt.Sprintf("ha-generations point: refused: --accept-loss-after %d is not %s's newest L0 transaction, %d. A point keeps everything up to the newest L0, so pass --accept-loss-after %d.\n", fx.t5-1, fx.g5, fx.t5, fx.t5),
+		refused(t, fx, fmt.Sprintf("ha-generations point: refused: --accept-loss-after %d is not %s's last usable transaction, %d. A point keeps everything up to it, so pass --accept-loss-after %d.\n", fx.t5-1, fx.g5, fx.t5, fx.t5),
 			"--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5-1), "--yes")
 	})
 	t.Run("above", func(t *testing.T) {
 		fx := newHGFixture(t)
-		refused(t, fx, fmt.Sprintf("ha-generations point: refused: --accept-loss-after %d is above %s's newest L0 transaction, %d. The generation holds nothing after %d.\n", fx.t5+1, fx.g5, fx.t5, fx.t5),
+		refused(t, fx, fmt.Sprintf("ha-generations point: refused: --accept-loss-after %d is above %s's last usable transaction, %d.\n", fx.t5+1, fx.g5, fx.t5),
 			"--gen", fx.g5, "--accept-loss-after", fmt.Sprint(fx.t5+1), "--yes")
 	})
 	t.Run("absent", func(t *testing.T) {

@@ -130,6 +130,10 @@ var allRules = []string{
 	"gen-files-fence",          // §7: the take fences the files manifest before its switch; a lost fence fails the wake
 	"gen-min-txid",             // release: a release before the switch carries the take's bound as min_txid
 	"gen-held-bound",           // Task 11b: a held generations lock carries its take's bound (carlos_min_txid) until the switch
+	"gen-snapshot-end",         // #2176: a trusted writer's snapshot past its uploads is where its generation ends
+	"gen-untrusted-snapshot",   // #2176: a snapshot past the uploads of a writer head.json does not vouch for never is
+	"gen-start-floor",          // #2176: a generation never ends below the txid its take started at
+	"gen-start-evidence",       // #2176: a snapshot at a generation's start ends it only if its take started from one
 	"gen-retire-keeps-history", // §8: retirement keeps head's generation, predecessor and every history entry
 	"gen-retire-below-mine",    // §8: only generations below the holder's lock generation are retired
 	"gen-retire-abandoned-age", // §8: an abandoned generation is retired only when every object is over a day old

@@ -33,6 +33,9 @@ type Head struct {
 	// StartTXID is the TXID the take's copy ended at; the generation's own
 	// writes begin after it. 0 on a first wake.
 	StartTXID uint64 `json:"start_txid"`
+	// StartSnapshot says the copy ends at StartTXID in a snapshot the take
+	// trusted, with no upload that ends there (StartPlan.fromSnapshot).
+	StartSnapshot bool `json:"start_snapshot,omitempty"`
 	// Predecessor is the generation the take copied from: a Name, Root
 	// (the migration) or "" (a first wake).
 	Predecessor string `json:"predecessor"`
@@ -48,6 +51,41 @@ type HeadCreator struct {
 	IID            string    `json:"iid"`
 	Lifetime       string    `json:"lifetime"`
 	At             time.Time `json:"at"`
+	// Writer is what the generation's snapshots can be trusted for
+	// (WriterOneMoment). Absent, 0, is a release from before the number.
+	Writer int `json:"writer,omitempty"`
+}
+
+// WriterOneMoment is HeadCreator.Writer of a take whose release stores only
+// snapshots of one moment, the daily ones and a start's own (#2144): such a
+// snapshot is a place its generation can end (generationEnd), uploads or
+// not. A take, and only a take's own process, writes its generation, so the
+// number stands for every file it holds past the take's copy, which ends at
+// StartTXID. The copy may hold an older release's snapshots (generationEnd).
+const WriterOneMoment = 1
+
+// record is what h says of gen, its own generation or one in its history;
+// the zero entry, whose writer nothing is known of, for any other.
+func (h Head) record(gen string) HeadHistory {
+	if gen == h.Generation {
+		return h.ended(time.Time{})
+	}
+	for _, e := range h.History {
+		if e.Generation == gen {
+			return e
+		}
+	}
+	return HeadHistory{}
+}
+
+// WriterOf is the Writer of gen, h's generation or one in its history, and 0
+// for any other.
+func (h Head) WriterOf(gen string) int { return h.record(gen).Writer }
+
+// ended is h's own generation as a history entry, ended at at.
+func (h Head) ended(at time.Time) HeadHistory {
+	return HeadHistory{Generation: h.Generation, StartTXID: h.StartTXID, StartSnapshot: h.StartSnapshot,
+		CreatedAt: h.CreatedBy.At, EndedAt: at, Writer: h.CreatedBy.Writer}
 }
 
 // HeadHistory is an earlier generation and the time it stopped being
@@ -57,6 +95,13 @@ type HeadHistory struct {
 	StartTXID  uint64    `json:"start_txid"`
 	CreatedAt  time.Time `json:"created_at"`
 	EndedAt    time.Time `json:"ended_at"`
+	Writer     int       `json:"writer,omitempty"` // HeadCreator.Writer
+	// StartSnapshot is Head.StartSnapshot.
+	StartSnapshot bool `json:"start_snapshot,omitempty"`
+	// LeftOut is the highest TXID the generation held when the next start
+	// took over, if that start could not use everything up to it
+	// (StartPlan.LeftOut); 0 otherwise.
+	LeftOut uint64 `json:"left_out,omitempty"`
 }
 
 // validate refuses a head that is not version 1 or names a generation that

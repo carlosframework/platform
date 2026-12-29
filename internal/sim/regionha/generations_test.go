@@ -60,6 +60,8 @@ const (
 type genObj struct {
 	Min, Max uint64
 	Ver      int
+	Snap     bool // a snapshot, 1..Max: maybe past every upload (gensnapshots_test.go)
+	Mixed    bool // a snapshot by a release that can mix two moments, wherever it was copied since
 	Box, PID int
 	At       int
 	ListedAt int
@@ -78,6 +80,9 @@ type generation struct {
 	Base      string
 	CreatedAt int
 	Deleted   bool
+	Trusted   bool // written by a release whose snapshots are of one moment
+	Point     bool // an operator's copy: nobody writes to it
+	StartSnap bool // its copy ends in a snapshot the take trusted, with no upload there
 }
 
 func (g *generation) newest() (uint64, int) {
@@ -96,6 +101,7 @@ func (g *generation) newest() (uint64, int) {
 type histEntry struct {
 	Gen     string
 	EndedAt int
+	Trusted bool
 }
 
 // headObj is head.json (lease.Head) with its ETag.
@@ -107,6 +113,8 @@ type headObj struct {
 	Start     uint64
 	CreatedAt int
 	History   []histEntry
+	Trusted   bool // created_by.writer: what the taker recorded of itself
+	StartSnap bool // start_snapshot
 }
 
 // names is every generation the head names: current, predecessor, history.
@@ -322,17 +330,13 @@ func (w *world) readGen(h, name, what string) (uint64, int) {
 // generation G (head.json's, or @root), T its newest L0, and a plan from
 // TXID 1 to exactly T, or a refusal. bound is the take's lower bound (a
 // clean marker's TXID, or the min_txid a failed take carried forward).
-func (w *world) planStart(h string, found bool, head headObj, bound uint64) (from string, T uint64, plan []genObj, empty bool, refusal string) {
+func (w *world) planStart(h string, found bool, head headObj, bound uint64, old bool) (from string, T uint64, plan []genObj, empty bool, refusal string) {
 	from = rootGen
 	if found {
 		from = head.Gen
 	}
 	listed := w.listGen(h, from)
-	for _, o := range listed {
-		if o.Max > T {
-			T = o.Max
-		}
-	}
+	T = w.genEnd(listed, found && head.Trusted, old, head)
 	if T == 0 {
 		if len(listed) == 0 && (!found || head.Start == 0 && head.Pred == "") {
 			if bound > 0 {
@@ -358,6 +362,15 @@ func (w *world) planStart(h string, found bool, head headObj, bound uint64) (fro
 		}
 		plan = append(plan, listed[best])
 		pos = listed[best].Max
+	}
+	if last := plan[len(plan)-1]; last.Snap {
+		// The upload ending at T, when there is one, goes along.
+		for _, o := range listed {
+			if !o.Snap && o.Max == T {
+				plan = append(plan, o)
+				break
+			}
+		}
 	}
 	return from, T, plan, false, ""
 }
@@ -404,7 +417,7 @@ func (w *world) genWrite(b *box, pid int, h, gen string, min, max uint64, ver in
 		w.fail("G1", "%s: %s by box%d (pid %d) lands in %s, which the take of box%d (pid %d) created",
 			h, what, b.ID, pid, gen, g.Box, g.PID)
 	}
-	if top, _ := g.newest(); max <= top {
+	if top := g.uploaded(); max <= top {
 		w.fail("I1", "box%d (pid %d) uploaded txid %d into %s of %s, which already holds %d", b.ID, pid, max, gen, h, top)
 	}
 	g.Objs = append(g.Objs, genObj{Min: min, Max: max, Ver: ver, Box: b.ID, PID: pid, At: w.step, ListedAt: w.step})
@@ -438,7 +451,7 @@ func (w *world) wakeGen(b *box, h string, e *entry, o wakeOpts) string {
 	if e.View.Absent {
 		// Step 0, a first wake over a proven-empty prefix: head.json for an
 		// empty g-N, create-only; boot fresh.
-		p.Gens[t.Gen] = &generation{Name: t.Gen, LockGen: e.Gen, Box: b.ID, PID: b.PID, CreatedAt: w.step}
+		p.Gens[t.Gen] = &generation{Name: t.Gen, LockGen: e.Gen, Box: b.ID, PID: b.PID, CreatedAt: w.step, Trusted: !b.Old}
 		t.Empty, t.FilesBase = true, p.Gen
 		w.setAside(l)
 		w.fresh(l)
@@ -454,7 +467,7 @@ func (w *world) wakeGen(b *box, h string, e *entry, o wakeOpts) string {
 	if p.Head != nil {
 		t.Found, t.ETag, t.Prev = true, p.Head.ETag, p.Head.clone()
 	}
-	from, T, plan, empty, refusal := w.planStart(h, t.Found, t.Prev, t.Bound)
+	from, T, plan, empty, refusal := w.planStart(h, t.Found, t.Prev, t.Bound, b.Old)
 	if refusal != "" {
 		w.event("gen-refused")
 		w.event("gen-refused-" + refusal)
@@ -469,7 +482,8 @@ func (w *world) wakeGen(b *box, h string, e *entry, o wakeOpts) string {
 		return w.keepOrRestore(b, h, e, o, l, true)
 	}
 	t.From, t.T, t.Empty = from, T, empty
-	g := &generation{Name: t.Gen, LockGen: e.Gen, Box: b.ID, PID: b.PID, Start: T, CreatedAt: w.step}
+	g := &generation{Name: t.Gen, LockGen: e.Gen, Box: b.ID, PID: b.PID, Start: T, CreatedAt: w.step, Trusted: !b.Old, StartSnap: !b.Old && endsInSnapshot(plan)}
+	w.checkGenEnd(fmt.Sprintf("box%d", b.ID), b.Old, h, from, T, t.Prev)
 	if on("gen-copy") {
 		for _, x := range plan {
 			x.At, x.ListedAt = w.step, w.step
@@ -614,7 +628,7 @@ func (t *genTake) history(now int) []histEntry {
 	if t.Found {
 		prev = t.Prev.Gen
 	}
-	return append([]histEntry{{Gen: prev, EndedAt: now}}, t.Prev.History...)
+	return append([]histEntry{{Gen: prev, EndedAt: now, Trusted: t.Found && t.Prev.Trusted}}, t.Prev.History...)
 }
 
 // fence is the files fence's write: the manifest rewritten unchanged with
@@ -638,13 +652,14 @@ func (w *world) switchHead(h string, t *genTake) bool {
 	if !ok && on("gen-switch-if-match") {
 		return false
 	}
-	nh := &headObj{Gen: t.Gen, ETag: w.newETag(), LockGen: t.LockGen, Start: t.T, CreatedAt: w.step}
+	nh := &headObj{Gen: t.Gen, ETag: w.newETag(), LockGen: t.LockGen, Start: t.T, CreatedAt: w.step, Trusted: p.Gens[t.Gen].Trusted, StartSnap: p.Gens[t.Gen].StartSnap}
 	if t.From != "" {
 		if !t.Empty {
 			nh.Pred = t.From
 		}
 		for _, e := range t.history(w.step) {
 			if e.EndedAt > w.step-historyTicks {
+				e.Trusted = e.Trusted && nh.Trusted // an older release drops what it does not know
 				nh.History = append(nh.History, e)
 			}
 		}

@@ -923,6 +923,7 @@ func (b *ExecBackend) restoreHAGenerations(ctx context.Context, rt registry.Rout
 		return false, fmt.Errorf("%s: switch head.json to %s: %w", host, take.Generation, err)
 	}
 	b.stageWakeFiles(rt, fenced)
+	b.noteLeftOut(host, take)
 	switch {
 	case first:
 		log.Printf("activator: %s: restored (%s): first wake, the prefix proven empty, booting fresh in %s", host, hafresh.KeepNoMarker, take.Generation)

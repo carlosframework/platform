@@ -532,6 +532,9 @@ type ExecBackend struct {
 	// retiring counts the generation retirements running in the
 	// background (startRetirement, hawake.go); tests wait on it.
 	retiring sync.WaitGroup
+	// paging counts the pages a wake sends in the background (noteLeftOut);
+	// tests wait on it.
+	paging sync.WaitGroup
 	// entryFiles is the Service's lookup of an awake entry's files
 	// publisher (hasecrets.go), installed by New. Nil: none.
 	entryFiles func(host string) *hostFiles

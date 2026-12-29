@@ -39,7 +39,7 @@ For a region HA host whose wake was refused (ha_generation_refused): list
 and verify only read data. point is a dry run unless --yes: it copies a
 complete generation into a new one, points the host at the copy and
 permanently gives up every transaction after <txid>, which must be the
-newest L0 transaction of the generation it copies.
+last usable transaction of the generation it copies (see list).
 `
 
 // haGenRun is one run of the verb with what it reads from the box named,
@@ -225,7 +225,11 @@ func (r haGenRun) list(ctx context.Context, host, loc string) int {
 		fmt.Fprintf(w, "head.json: %s, start_txid %d, created by %s (iid %s, lifetime %s, lock generation %d) at %s\n",
 			h.Generation, h.StartTXID, h.CreatedBy.Box, orNone(h.CreatedBy.IID), orNone(h.CreatedBy.Lifetime), h.CreatedBy.LockGeneration, stamp(h.CreatedBy.At))
 		for _, e := range h.History {
-			fmt.Fprintf(w, "  history: %s, start_txid %d, created %s, ended %s\n", e.Generation, e.StartTXID, stamp(e.CreatedAt), stamp(e.EndedAt))
+			left := ""
+			if e.LeftOut > 0 {
+				left = fmt.Sprintf(", the next start left out what it held up to transaction %d", e.LeftOut)
+			}
+			fmt.Fprintf(w, "  history: %s, start_txid %d, created %s, ended %s%s\n", e.Generation, e.StartTXID, stamp(e.CreatedAt), stamp(e.EndedAt), left)
 		}
 	} else {
 		fmt.Fprintln(w, "head.json: none")
@@ -236,7 +240,7 @@ func (r haGenRun) list(ctx context.Context, host, loc string) int {
 		fmt.Fprintln(w, "generations:")
 	}
 	for _, gi := range g.Generations {
-		fmt.Fprintf(w, "  %s: newest L0 transaction %d%s\n", gi.Name, gi.NewestL0, currency(g, gi.Name))
+		fmt.Fprintf(w, "  %s: last usable transaction %d%s\n", gi.Name, gi.End, currency(g, gi.Name))
 	}
 	v := g.Lock
 	switch {
@@ -305,7 +309,7 @@ func (r haGenRun) verifyGeneration(ctx context.Context, loc, gen string) (uint64
 }
 
 // verifyDamaged is whether a failed verify proves the folder itself
-// damaged: the lease's verdict (no L0, no plan to the newest L0, a failed
+// damaged: the lease's verdict (no end, no plan to it, a failed
 // check), a restored copy SQLite rejects, or a file that is not valid LTX
 // when no storage error explains it, as the nightly drill decides (#1764).
 func verifyDamaged(err error) bool {
@@ -392,7 +396,7 @@ func copySize(res lease.PointResult) string {
 
 // lossSentence names what a point keeps and what it gives up. A point at
 // head.json's own generation gives up what that generation holds past
-// its newest L0 (a marker's higher TXID, files above the L0); a point at a
+// its end (a marker's higher TXID, files past it that a start can't use); a point at a
 // history entry gives up everything written since that entry stopped
 // being current, whatever its TXIDs (they are not comparable across
 // generations).
@@ -404,7 +408,7 @@ func lossSentence(host string, res lease.PointResult) string {
 	old := res.OldHead
 	if res.Generation == old.Generation {
 		return fmt.Sprintf("Pointing %s at %s, the generation head.json names, keeps its data up to transaction %d and permanently gives up every transaction after it (%s started at transaction %d and reached %d; %s %d).",
-			host, res.Generation, res.NewestL0, old.Generation, old.StartTXID, res.OldReached, recorded, res.OldBound)
+			host, res.Generation, res.End, old.Generation, old.StartTXID, res.OldReached, recorded, res.OldBound)
 	}
 	var ended time.Time
 	for _, e := range old.History {
@@ -414,7 +418,7 @@ func lossSentence(host string, res lease.PointResult) string {
 		}
 	}
 	return fmt.Sprintf("Pointing %s at %s keeps its data up to transaction %d and permanently gives up everything written since %s stopped being current at %s (the old head, %s, started at transaction %d and reached %d; %s %d).",
-		host, res.Generation, res.NewestL0, res.Generation, stamp(ended), old.Generation, old.StartTXID, res.OldReached, recorded, res.OldBound)
+		host, res.Generation, res.End, res.Generation, stamp(ended), old.Generation, old.StartTXID, res.OldReached, recorded, res.OldBound)
 }
 
 // rerun is the recovery when nothing was written.
@@ -467,9 +471,9 @@ func (r haGenRun) refusal(pr *lease.PointRefusal, a haGenArgs, loc string) strin
 	case lease.PointNotPlannable:
 		return fmt.Sprintf("a take could not start from %s: %v", a.gen, pr.Err)
 	case lease.PointTXIDAbove:
-		return fmt.Sprintf("--accept-loss-after %d is above %s's newest L0 transaction, %d. The generation holds nothing after %d.", a.txid, a.gen, pr.NewestL0, pr.NewestL0)
+		return fmt.Sprintf("--accept-loss-after %d is above %s's last usable transaction, %d.", a.txid, a.gen, pr.End)
 	case lease.PointTXIDMismatch:
-		return fmt.Sprintf("--accept-loss-after %d is not %s's newest L0 transaction, %d. A point keeps everything up to the newest L0, so pass --accept-loss-after %d.", a.txid, a.gen, pr.NewestL0, pr.NewestL0)
+		return fmt.Sprintf("--accept-loss-after %d is not %s's last usable transaction, %d. A point keeps everything up to it, so pass --accept-loss-after %d.", a.txid, a.gen, pr.End, pr.End)
 	case lease.PointVerifyFailed:
 		return fmt.Sprintf("%s failed verify: %v", a.gen, pr.Err)
 	case lease.PointLockChanged:

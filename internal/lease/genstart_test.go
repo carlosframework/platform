@@ -276,7 +276,7 @@ func TestPlanStartRefusesNoL0(t *testing.T) {
 // files at most T reaches T.
 func TestPlanStartRefusesNoPlanToL0(t *testing.T) {
 	m := newGenBucket()
-	putLTX(m, gsFrom, ltxSpec{0, 1, 3}, ltxSpec{0, 5, 6}, ltxSpec{9, 1, 7}) // the L9 is above T
+	putLTX(m, gsFrom, ltxSpec{0, 1, 3}, ltxSpec{0, 8, 9}, ltxSpec{9, 1, 10}) // the L9 is above T
 	cs := newCounting(m)
 	_, err := lease.PlanStart(context.Background(), cs, gsBucket, gsLoc, genHead(gsFrom), true, 0)
 	wantRefusal(t, err, "no_plan_to_l0")

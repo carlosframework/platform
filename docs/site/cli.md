@@ -5266,14 +5266,15 @@ carlos ops restore-verify
 
 `ha-generations` recovers a region HA host whose wake was refused
 (`ha_generation_refused`). Run it on a box as the carlos user. `list <host>`
-shows the host's head.json, each storage generation with its newest L0
-transaction, and its lock. `verify <host> --gen <g-N>` restores one
+shows the host's head.json, each storage generation with its last usable
+transaction (where a start from it would begin), and its lock.
+`verify <host> --gen <g-N>` restores one
 generation into a temporary file, integrity-checks it and removes the file.
 Both only read. `point <host> --gen <g-N> --accept-loss-after <txid>` copies
 that generation into a new one and points the host at the copy. The
 generation must be the one head.json names or one in its history. Point
 permanently gives up every transaction after `<txid>`, which must be that
-generation's newest L0 transaction. It runs the same verify first. Without
+generation's last usable transaction. It runs the same verify first. Without
 `--yes` it is a dry run: it prints what is lost and what it would write and
 copy, in order, and writes nothing. An upload that arrives late in the old
 generation is not in the copy. If point stops before it writes head.json,

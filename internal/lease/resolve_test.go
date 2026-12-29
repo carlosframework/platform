@@ -39,6 +39,8 @@ type rvFixture struct {
 	m    *leasetest.VersionedBucket
 	mu   sync.Mutex
 	reqs []string // "METHOD key"
+	// wrote, when set, is the time inside every file (litestream's metadata).
+	wrote time.Time
 }
 
 func newRVFixture(t *testing.T) *rvFixture {
@@ -53,7 +55,12 @@ func newRVFixture(t *testing.T) *rvFixture {
 		}
 		fx.mu.Lock()
 		fx.reqs = append(fx.reqs, r.Method+" "+key)
+		wrote := fx.wrote
 		fx.mu.Unlock()
+		if r.Method == http.MethodHead && !wrote.IsZero() {
+			w.Header().Set("x-amz-meta-litestream-timestamp", wrote.UTC().Format(time.RFC3339Nano))
+			return
+		}
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
@@ -551,10 +558,25 @@ func TestPointInTimeRestoreAcrossABoundary(t *testing.T) {
 			}
 		}
 	}
-	fx.head(t, rvLoc, lease.Head{V: 1, Generation: g2, Predecessor: g1,
+	ctx := context.Background()
+	copied, err := lease.BindReplica(ctx, rvBucket, rvLoc, rvRegion, g2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2Start := newestTXID(t, copied.Client)
+	// g-2's own holder writes on, after the switch.
+	if _, err := db.Exec(`INSERT INTO t (body) VALUES ('three')`); err != nil {
+		t.Fatal(err)
+	}
+	dbdoortest.Sync(t, src, dir)
+	for f := range replicaFiles(t, dir) {
+		if !all[f] {
+			fx.putReplicaFile(t, dir, g2, f)
+		}
+	}
+	fx.head(t, rvLoc, lease.Head{V: 1, Generation: g2, StartTXID: g2Start, Predecessor: g1,
 		CreatedBy: lease.HeadCreator{LockGeneration: 2, At: switchAt},
 		History:   []lease.HeadHistory{{Generation: g1, CreatedAt: g1Created.Add(-time.Second), EndedAt: switchAt}}})
-	ctx := context.Background()
 
 	// After "one" landed (an --at rounds down to its second, and a file
 	// counts only from the next one) and before g-1 ended.
@@ -573,14 +595,44 @@ func TestPointInTimeRestoreAcrossABoundary(t *testing.T) {
 	if got := restoreAt(t, r1, time.Time{}); strings.Join(got, ",") != "one,two" {
 		t.Fatalf("a newest read of g-1 restored %v, want [one two] (the late file)", got)
 	}
+	// RestoreAt goes by when the store received a file too, whatever time
+	// is inside it: the late one was written while g-1 was current.
+	fx.mu.Lock()
+	fx.wrote = g1Created
+	fx.mu.Unlock()
+	out := filepath.Join(t.TempDir(), "at.db")
+	if ok, err := lease.RestoreAt(ctx, out, rvBucket, rvLoc, rvRegion, inG1); err != nil || !ok {
+		t.Fatalf("RestoreAt = %v, %v", ok, err)
+	}
+	if got := rows(t, out); strings.Join(got, ",") != "one" {
+		t.Fatalf("RestoreAt inside g-1's tenure restored %v, want [one] without the late file", got)
+	}
 
 	after := switchAt.Add(time.Minute)
 	r2, err := lease.ResolveReplicaAt(ctx, rvBucket, rvLoc, rvRegion, after)
 	if err != nil || r2.Generation != g2 {
 		t.Fatalf("at %s resolved %q, %v; want g-2", after, r2.Generation, err)
 	}
-	if got := restoreAt(t, r2, after); strings.Join(got, ",") != "one,two" {
-		t.Fatalf("a read after g-2's creation restored %v, want g-2's [one two]", got)
+	if got := restoreAt(t, r2, after); strings.Join(got, ",") != "one,two,three" {
+		t.Fatalf("a read after g-2's creation restored %v, want g-2's [one two three]", got)
+	}
+	// g-2 has its copy from the moment it is current. The store dates the
+	// copied files, in whole seconds, no earlier than the second of the switch.
+	for _, at := range []time.Time{switchAt, switchAt.Add(200 * time.Millisecond)} {
+		r, err := lease.ResolveReplicaAt(ctx, rvBucket, rvLoc, rvRegion, at)
+		if err != nil || r.Generation != g2 {
+			t.Fatalf("at %s resolved %q, %v; want g-2", at, r.Generation, err)
+		}
+		if got := restoreAt(t, r, at); strings.Join(got, ",") != "one,two" {
+			t.Fatalf("a read in the second of the switch restored %v, want g-2's copy, [one two]", got)
+		}
+		out := filepath.Join(t.TempDir(), "switch.db")
+		if ok, err := lease.RestoreAt(ctx, out, rvBucket, rvLoc, rvRegion, at); err != nil || !ok {
+			t.Fatalf("RestoreAt in the second of the switch = %v, %v", ok, err)
+		}
+		if got := rows(t, out); strings.Join(got, ",") != "one,two" {
+			t.Fatalf("RestoreAt in the second of the switch restored %v, want [one two]", got)
+		}
 	}
 }
 
@@ -608,5 +660,72 @@ func TestRestoreRootReadsNoHead(t *testing.T) {
 		if strings.HasSuffix(req, "head.json") || strings.Contains(req, "/"+gen+"/") {
 			t.Fatalf("RestoreRoot sent %q", req)
 		}
+	}
+}
+
+// A generation holding only a file a restore can't begin with is damaged, not
+// empty: the reader still lists it.
+func TestAMalformedSnapshotIsDamageNotAbsence(t *testing.T) {
+	fx := newRVFixture(t)
+	gen := replicagen.Name(4)
+	fx.file(rvLoc, gen, 9, 2, 12)
+	fx.head(t, rvLoc, lease.Head{V: 1, Generation: gen})
+	ctx := context.Background()
+	r, err := lease.ResolveReplica(ctx, rvBucket, rvLoc, rvRegion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has, err := lease.HasReplicaFiles(ctx, r.Client); err != nil || !has {
+		t.Fatalf("has files = %v, %v; want true", has, err)
+	}
+}
+
+// Once a host has generations, a read at a time while the root was current
+// goes by the store's times too: a file its last holder uploaded late is not
+// part of it, whatever time is inside the file.
+func TestAReadOfTheOldRootLeavesOutALateFile(t *testing.T) {
+	fx := newRVFixture(t)
+	src := filepath.Join(t.TempDir(), "src.db")
+	db, err := sql.Open("sqlite", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t (body) VALUES ('one')`); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	dbdoortest.Sync(t, src, dir)
+	first := replicaFiles(t, dir)
+	var last time.Time
+	for f := range first {
+		if lm := fx.putReplicaFile(t, dir, replicagen.Root, f); lm.After(last) {
+			last = lm
+		}
+	}
+	at := last.Add(1500 * time.Millisecond)
+	switchAt := at.Add(time.Second)
+	if _, err := db.Exec(`INSERT INTO t (body) VALUES ('two')`); err != nil {
+		t.Fatal(err)
+	}
+	dbdoortest.Sync(t, src, dir)
+	fx.m.Advance(time.Minute)
+	for f := range replicaFiles(t, dir) {
+		if !first[f] {
+			fx.putReplicaFile(t, dir, replicagen.Root, f)
+		}
+	}
+	fx.head(t, rvLoc, lease.Head{V: 1, Generation: replicagen.Name(1), Predecessor: replicagen.Root,
+		CreatedBy: lease.HeadCreator{LockGeneration: 1, At: switchAt},
+		History:   []lease.HeadHistory{{Generation: replicagen.Root, EndedAt: switchAt}}})
+	fx.mu.Lock()
+	fx.wrote = last.Add(-time.Second) // inside every file, the late one too
+	fx.mu.Unlock()
+	out := filepath.Join(t.TempDir(), "at.db")
+	if ok, err := lease.RestoreAt(context.Background(), out, rvBucket, rvLoc, rvRegion, at); err != nil || !ok {
+		t.Fatalf("RestoreAt = %v, %v", ok, err)
+	}
+	if got := rows(t, out); strings.Join(got, ",") != "one" {
+		t.Fatalf("a read of the root at %s restored %v, want [one] without the late file", at, got)
 	}
 }
