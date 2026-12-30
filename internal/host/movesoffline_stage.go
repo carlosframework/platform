@@ -178,7 +178,7 @@ func (w *movesWorker) offlineStageRound(ctx context.Context, s release.Store, re
 	}
 	srcPrefix := loc + "/"
 	judge := func(ctx context.Context, objs map[string]lease.MirrorObject) error {
-		switch err := w.offlineRestorable(ctx, rec, bucket, srcPrefix, objs); {
+		switch err := w.offlineRestorable(ctx, rec, bucket, srcPrefix, region, objs); {
 		case errors.Is(err, lease.ErrNoRestorableBackup):
 			return stageRefusal(backupDoesNotRestore(host))
 		case err != nil:
@@ -279,14 +279,18 @@ func backupDoesNotRestore(host string) string {
 
 // offlineRestorable judges objs, a listing of the instance's own replica that
 // the caller is about to move, as the landing judges the staged one
-// (lease.ListedCopy.Restorable). lease.ErrNoRestorableBackup is a refusal, its
-// cause logged here: found at the landing it would send back an instance that
-// is already offline. Any other error is no answer.
-func (w *movesWorker) offlineRestorable(ctx context.Context, rec provision.Record, bucket, prefix string, objs map[string]lease.MirrorObject) error {
+// (lease.ListedCopy.Restorable), and then that a restore of it would leave no
+// newer files out (lease.CheckReplica). lease.ErrNoRestorableBackup is a
+// refusal, its cause logged here: found at the landing it would send back an
+// instance that is already offline. Any other error is no answer.
+func (w *movesWorker) offlineRestorable(ctx context.Context, rec provision.Record, bucket, prefix, region string, objs map[string]lease.MirrorObject) error {
 	if err := w.sealFault("restorable"); err != nil {
 		return err
 	}
 	err := lease.ClassifyListing(prefix, objs).Restorable(ctx)
+	if err == nil && w.cfg.CheckReplica != nil {
+		err = w.cfg.CheckReplica(ctx, bucket, strings.TrimSuffix(prefix, "/"), region)
+	}
 	if errors.Is(err, lease.ErrNoRestorableBackup) {
 		w.notice(rec.Host+"#offline-unrestorable-"+backupCause(err), "moves: %s: offline move %s: the replica at %s/%s does not restore: %v", rec.Host, rec.Move.ID, bucket, prefix, err)
 	}
@@ -297,7 +301,7 @@ func (w *movesWorker) offlineRestorable(ctx context.Context, rec provision.Recor
 // it has no name for. It keys a notice, so that one cause does not silence
 // another: fixed text, where err's own names files and positions.
 func backupCause(err error) string {
-	for _, c := range []error{lease.ErrNoChainStart, lease.ErrShortBackupFile, lease.ErrMixedBackupFormats, lease.ErrChainGap, lease.ErrTrialRestoreFailed, lease.ErrRestoredCopyDamaged} {
+	for _, c := range []error{lease.ErrNoChainStart, lease.ErrShortBackupFile, lease.ErrMixedBackupFormats, lease.ErrChainGap, lease.ErrTrialRestoreFailed, lease.ErrRestoredCopyDamaged, lease.ErrHiddenFiles, lease.ErrNotABackupFile} {
 		if errors.Is(err, c) {
 			return c.Error()
 		}

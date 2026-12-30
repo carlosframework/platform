@@ -496,6 +496,8 @@ func TestRestoreToRetriesABusyFirstOpen(t *testing.T) {
 	dbDownloadBackoff = time.Millisecond
 	src := t.TempDir()
 	dbdoortest.Replicate(t, src, 2)
+	files := collect(t, NewClient(newTestDoor(t, src).do), 0, 0)
+	snapshotThrough(t, src, files[:1]) // so the check opens files too, first
 	door := newTestDoor(t, src)
 	var mu sync.Mutex
 	refused := map[string]int{}

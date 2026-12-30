@@ -5,11 +5,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/benbjohnson/litestream"
 	lsfile "github.com/benbjohnson/litestream/file"
 
+	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
 	"github.com/carlosframework/platform/internal/dbverify"
 )
 
@@ -71,6 +74,22 @@ func TestVerifyHibernatingFailsABrokenChain(t *testing.T) {
 	v, ok := got["broken.example.com"]
 	if !ok || v.Result != dbverify.ResultFailed || v.Reason != ReasonRestoreError {
 		t.Fatalf("broken chain verdict = %+v (present %v), want failed, %s", v, ok, ReasonRestoreError)
+	}
+	fx.scratchEmpty()
+}
+
+// So is one whose restore would leave newer files out: it restores clean, to
+// an older database (#2137).
+func TestVerifyHibernatingFailsHiddenFiles(t *testing.T) {
+	fx := newDrillFx(t, "hidden.example.com")
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 2)
+	dbdoortest.HideUploads(t, dir, time.Now().Add(-time.Hour))
+	fx.replicaFor[fx.prefix("hidden.example.com")] = dir
+	got := fx.run(context.Background(), fx.drill(), fx.routes("hidden.example.com"), nil)
+	v, ok := got["hidden.example.com"]
+	if !ok || v.Result != dbverify.ResultFailed || v.Reason != ReasonHiddenFiles || !strings.Contains(v.Detail, "numbered below it") {
+		t.Fatalf("verdict = %+v (present %v), want failed, %s", v, ok, ReasonHiddenFiles)
 	}
 	fx.scratchEmpty()
 }

@@ -601,7 +601,7 @@ func TestPointInTimeRestoreAcrossABoundary(t *testing.T) {
 	fx.wrote = g1Created
 	fx.mu.Unlock()
 	out := filepath.Join(t.TempDir(), "at.db")
-	if ok, err := lease.RestoreAt(ctx, out, rvBucket, rvLoc, rvRegion, inG1); err != nil || !ok {
+	if ok, _, err := lease.RestoreAt(ctx, out, rvBucket, rvLoc, rvRegion, inG1); err != nil || !ok {
 		t.Fatalf("RestoreAt = %v, %v", ok, err)
 	}
 	if got := rows(t, out); strings.Join(got, ",") != "one" {
@@ -627,7 +627,7 @@ func TestPointInTimeRestoreAcrossABoundary(t *testing.T) {
 			t.Fatalf("a read in the second of the switch restored %v, want g-2's copy, [one two]", got)
 		}
 		out := filepath.Join(t.TempDir(), "switch.db")
-		if ok, err := lease.RestoreAt(ctx, out, rvBucket, rvLoc, rvRegion, at); err != nil || !ok {
+		if ok, _, err := lease.RestoreAt(ctx, out, rvBucket, rvLoc, rvRegion, at); err != nil || !ok {
 			t.Fatalf("RestoreAt in the second of the switch = %v, %v", ok, err)
 		}
 		if got := rows(t, out); strings.Join(got, ",") != "one,two" {
@@ -647,9 +647,16 @@ func TestRestoreRootReadsNoHead(t *testing.T) {
 	gen := replicagen.Name(42)
 	fx.replica(t, rvLoc, gen, 3)
 	fx.head(t, rvLoc, lease.Head{V: 1, Generation: gen, StartTXID: 1, Predecessor: replicagen.Root})
-	before := len(fx.requests())
 	out := filepath.Join(t.TempDir(), "ha", "shop.db")
-	restored, err := lease.RestoreRoot(context.Background(), out, rvBucket, rvLoc, rvRegion)
+	stuck := errors.New("the box's copy can't be moved")
+	if restored, err := lease.RestoreRoot(context.Background(), out, rvBucket, rvLoc, rvRegion, func() error { return stuck }); restored || !errors.Is(err, stuck) {
+		t.Fatalf("restored beside the box's own copy: %v, %v", restored, err)
+	}
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a database was written: %v", err)
+	}
+	before := len(fx.requests())
+	restored, err := lease.RestoreRoot(context.Background(), out, rvBucket, rvLoc, rvRegion, func() error { return nil })
 	if err != nil || !restored {
 		t.Fatalf("restore = %v, %v", restored, err)
 	}
@@ -722,7 +729,7 @@ func TestAReadOfTheOldRootLeavesOutALateFile(t *testing.T) {
 	fx.wrote = last.Add(-time.Second) // inside every file, the late one too
 	fx.mu.Unlock()
 	out := filepath.Join(t.TempDir(), "at.db")
-	if ok, err := lease.RestoreAt(context.Background(), out, rvBucket, rvLoc, rvRegion, at); err != nil || !ok {
+	if ok, _, err := lease.RestoreAt(context.Background(), out, rvBucket, rvLoc, rvRegion, at); err != nil || !ok {
 		t.Fatalf("RestoreAt = %v, %v", ok, err)
 	}
 	if got := rows(t, out); strings.Join(got, ",") != "one" {

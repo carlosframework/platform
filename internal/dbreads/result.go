@@ -75,14 +75,23 @@ type Picked struct {
 
 // Summary is the result's sealed half, which only the CLI can open (§5.6).
 type Summary struct {
-	TXID     uint64    `json:"txid"`     // the copy's newest transaction
-	At       time.Time `json:"at"`       // that transaction's time, from its LTX header
-	Oldest   time.Time `json:"oldest"`   // history-gone: the earliest --at that works
-	Restored int64     `json:"restored"` // too-large: the restored size
-	Cap      int64     `json:"cap"`      // too-large: the box's cap
-	Error    string    `json:"error"`    // sql-error: SQLite's text; check-failed: the detail
-	Bytes    int64     `json:"bytes"`    // the output's plaintext byte count
-	SHA256   string    `json:"sha256"`   // the output's plaintext SHA-256, hex
+	TXID         uint64    `json:"txid"`                     // the copy's newest transaction
+	At           time.Time `json:"at"`                       // that transaction's time, from its LTX header
+	MayStopShort bool      `json:"may_stop_short,omitempty"` // dbdoor.RestorePlan.MayStopShort
+	Oldest       time.Time `json:"oldest"`                   // history-gone: the earliest --at that works
+	Restored     int64     `json:"restored"`                 // too-large: the restored size
+	Cap          int64     `json:"cap"`                      // too-large: the box's cap
+	Error        string    `json:"error"`                    // sql-error: SQLite's text; check-failed: the detail
+	Bytes        int64     `json:"bytes"`                    // the output's plaintext byte count
+	SHA256       string    `json:"sha256"`                   // the output's plaintext SHA-256, hex
 	// Files is a pull's planned files in order (plan 3); empty for a query.
 	Files []dbdoor.LTXFile `json:"files,omitempty"`
+	// LeavesOut says that a check-failed read made no copy because one would
+	// leave changes out: the newest copy, or one of an earlier moment.
+	LeavesOut string `json:"leaves_out,omitempty"`
 }
+
+const (
+	LeavesOutNewest = "newest"
+	LeavesOutMoment = "moment"
+)

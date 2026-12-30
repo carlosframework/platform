@@ -303,6 +303,29 @@ func TestUnrestorablePageWordsArePinned(t *testing.T) {
 	}
 }
 
+// Each refusal of a backup has a reason of its own, whatever wrapped it.
+func TestUnrestorableReasonsAreTheirOwn(t *testing.T) {
+	seen := map[string]error{}
+	for want, err := range map[string]error{
+		"short-file": lease.ErrShortBackupFile, "mixed-formats": lease.ErrMixedBackupFormats, "chain-gap": lease.ErrChainGap,
+		"trial-failed": lease.ErrTrialRestoreFailed, "trial-damaged": lease.ErrRestoredCopyDamaged, "staged-no-backup": errStagedNoBackup,
+		"no-chain-start": lease.ErrNoChainStart, "hidden-files": &lease.HiddenError{}, "not-a-backup-file": lease.ErrNotABackupFile,
+	} {
+		err = fmt.Errorf("restore: %w", &unusableCopy{where: "s3://b/x/", err: err})
+		if !errors.Is(err, lease.ErrNoRestorableBackup) {
+			t.Errorf("%s is no refusal", want)
+		}
+		if got := unrestorableReasonCode(err); got != want {
+			t.Errorf("%v: reason %q, want %q", err, got, want)
+		}
+		words := unrestorableReason(err)
+		if words == "" || seen[words] != nil {
+			t.Errorf("%s has the words %q", want, words)
+		}
+		seen[words] = err
+	}
+}
+
 // A window larger than one page holds is split into pages of at most
 // unrestorablePageMaxHosts lines, and every host has exactly one line.
 func TestUnrestorableLargeWindowNamesEveryHostOnce(t *testing.T) {

@@ -173,6 +173,7 @@ var VerifyReasons = []VerifyReason{
 	{"no_record", "there's no instance record for it"},
 	{"storage_unavailable", "the copy's storage couldn't be reached"},
 	{"import_aborted", "the instance's import was stopped and is still being undone"},
+	{"hidden_files", "restoring the copy would leave out newer files it holds"},
 }
 
 // VerifyReasonValue is code's alert value, 0 for a code VerifyReasons does

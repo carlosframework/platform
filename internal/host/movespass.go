@@ -318,6 +318,7 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		},
 		LiftFence:    svc.LiftFence,
 		HasHead:      lease.HasHead,
+		CheckReplica: lease.CheckReplica,
 		SetStatus:    reg.SetStatus,
 		CarryRequest: carry,
 
@@ -777,7 +778,11 @@ type moveCfg struct {
 	// or delete anything (spec 2026-11-12 region HA storage generations
 	// §6.3). Nil skips (tests without S3).
 	HasHead func(ctx context.Context, bucket, loc, region string) (bool, error)
-	Now     func() time.Time
+	// CheckReplica refuses a replica a restore would leave newer files of
+	// out (lease.CheckReplica, wired by armMovesPass). The offline stage
+	// round and the seal ask it. Nil skips (tests without S3).
+	CheckReplica func(ctx context.Context, bucket, loc, region string) error
+	Now          func() time.Time
 	// ReadyDelta is the readiness bar (#175): a preparing round whose
 	// lease.MirrorRound.DeltaBytes (bytes copied plus bytes deferred) is at
 	// most this promotes the move to ready. Zero means zero bytes moved: a

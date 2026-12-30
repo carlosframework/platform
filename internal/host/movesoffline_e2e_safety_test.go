@@ -95,6 +95,7 @@ func (w *e2eWorld) startAgent(b *offBox) {
 	c := &b.w.cfg
 	c.LaunchLayers = withAgentEnv(env, (&activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: b.dd, OptDir: b.opt}).LaunchLayers)
 	c.HasHead = lease.HasHead
+	c.CheckReplica = lease.CheckReplica
 	c.Checkpoint = func(ctx context.Context, dbPath string) error { return replicateDB(ctx, dbPath, bucket, region) }
 	bs, err := newBuildStates(&activator.Config{Bucket: bucket, Region: region, Prefix: sealPrefix}, b.reg, b.opt)
 	c.CarryRequest, c.RefreshBuildState = moveCarry(bs, err), moveRefresh(bs, err)

@@ -152,13 +152,15 @@ const (
 // unrestorableReasons is the page's words for why a copy cannot be
 // restored, by the code an owed file keeps. Approved copy (Paul, #2053).
 var unrestorableReasons = map[string]string{
-	"short-file":       "one of its files is too short to be a backup file",
-	"mixed-formats":    "it holds files in two backup formats",
-	"chain-gap":        "it has a gap between its files",
-	"trial-failed":     "a trial restore of it failed",
-	"trial-damaged":    "the database a trial restore made from it failed its integrity check",
-	"staged-no-backup": "the copy a move staged holds no backup files, while the instance's own backup does",
-	"no-chain-start":   "it has files, but no snapshot or first file to restore from",
+	"short-file":        "one of its files is too short to be a backup file",
+	"mixed-formats":     "it holds files in two backup formats",
+	"chain-gap":         "it has a gap between its files",
+	"trial-failed":      "a trial restore of it failed",
+	"trial-damaged":     "the database a trial restore made from it failed its integrity check",
+	"staged-no-backup":  "the copy a move staged holds no backup files, while the instance's own backup does",
+	"no-chain-start":    "it has files, but no snapshot or first file to restore from",
+	"hidden-files":      "it holds newer files that a restore would leave out",
+	"not-a-backup-file": "one of its files is not a readable backup file",
 }
 
 // unrestorableReasonCode is err's key in unrestorableReasons.
@@ -176,6 +178,10 @@ func unrestorableReasonCode(err error) string {
 		return "trial-damaged"
 	case errors.Is(err, errStagedNoBackup):
 		return "staged-no-backup"
+	case errors.Is(err, lease.ErrHiddenFiles):
+		return "hidden-files"
+	case errors.Is(err, lease.ErrNotABackupFile):
+		return "not-a-backup-file"
 	}
 	return "no-chain-start"
 }

@@ -1085,7 +1085,7 @@ func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, 
 	if err != nil {
 		return false, err
 	}
-	return restoreResolved(ctx, r, dbPath)
+	return restoreResolved(ctx, r, dbPath, func() error { return nil })
 }
 
 // RestoreRoot is Restore from the root layout, without reading head.json:
@@ -1095,16 +1095,32 @@ func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, 
 // head.json once, not twice (storage generations request budget). None
 // can appear meanwhile: only a generations take writes head.json, and it
 // needs the lock the caller holds.
-func RestoreRoot(ctx context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+//
+// clear, which moves the box's own copy out of the way, runs once the backup
+// isn't refused and before anything is restored: a start that is refused for the
+// files the backup holds, the first time or again, leaves that copy where it is.
+// It can be the only whole one. A restore that fails later on, at a file that is
+// damaged inside or on a full disk, has moved it.
+func RestoreRoot(ctx context.Context, dbPath, bucket, prefix, region string, clear func() error) (bool, error) {
 	r, err := BindReplica(ctx, bucket, prefix, region, replicagen.Root)
 	if err != nil {
 		return false, err
 	}
-	return restoreResolved(ctx, r, dbPath)
+	return restoreResolved(ctx, r, dbPath, clear)
 }
 
 // restoreResolved is Restore's tail over a resolved or bound replica.
-func restoreResolved(ctx context.Context, r Resolved, dbPath string) (bool, error) {
+func restoreResolved(ctx context.Context, r Resolved, dbPath string, clear func() error) (bool, error) {
+	held, _, err := judged(ctx, r.Client, 0, time.Time{})
+	if err != nil {
+		return false, err
+	}
+	if err := refuseNoPlan(ctx, held, r.Client); err != nil {
+		return false, err
+	}
+	if err := clear(); err != nil {
+		return false, err
+	}
 	// A nested row's instance directory may not exist yet the first time it
 	// wakes: the directory is created by the spawn path (isolated-exec
 	// design §3.1), which runs AFTER this restore. Without this, a fresh
@@ -1114,5 +1130,5 @@ func restoreResolved(ctx context.Context, r Resolved, dbPath string) (bool, erro
 		return false, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
 	}
 
-	return restoreFrom(ctx, r.Client, dbPath, 0)
+	return restoreHeld(ctx, held, r.Client, dbPath, 0)
 }

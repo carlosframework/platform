@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/superfly/ltx"
@@ -123,10 +124,92 @@ func (rr *recordedRead) Read(p []byte) (int, error) {
 // two page sizes (#1786, #1787). Copy approved by a Luna pass.
 const pageSizeSwapGuidance = "The replica contains files with two page sizes. The database file changed while no changes were replicated, so the restore was refused. Nothing was restored or overwritten, and no wrong data was returned. Do not delete replica files. Points before the swap still restore with `carlos db pull --at <time>`. Report this in discussion #1787."
 
+// restoreFrom is described above. Before it writes anything it refuses a
+// restore that would leave newer work out (checkListed), and then restores
+// from the listing it judged.
 func restoreFrom(ctx context.Context, client litestream.ReplicaClient, out string, txid ltx.TXID) (bool, error) {
+	held, _, err := judged(ctx, client, txid, time.Time{})
+	if err != nil {
+		return false, err
+	}
+	return restoreHeld(ctx, held, client, out, txid)
+}
+
+// judged is client held to one listing of the replica, which a restore to
+// txid or at was judged on (checkListed, AtMoment), also where it is refused. A replica that also holds
+// litestream v0.3 files is not judged: which format a restore reads is
+// litestream's choice, by their times.
+func judged(ctx context.Context, client litestream.ReplicaClient, txid ltx.TXID, at time.Time) (held litestream.ReplicaClient, short bool, err error) {
+	infos, err := listDated(ctx, client)
+	if err != nil {
+		return nil, false, fmt.Errorf("lease: list the replica to check a restore: %w", err)
+	}
+	held = listed(client, infos)
+	if at.IsZero() {
+		err = checkListed(ctx, client, infos, txid)
+	} else {
+		var m Moment
+		if m, err = AtMoment(ctx, client, infos, at); err == nil {
+			held, short = listed(client, m.Files), m.MayStopShort
+		}
+	}
+	if err == nil || !errors.Is(err, ErrNoRestorableBackup) {
+		return held, short, err
+	}
+	if txid == 0 {
+		if v3, gerr := hasV3(ctx, client); gerr != nil {
+			return nil, false, gerr
+		} else if v3 {
+			return held, false, nil
+		}
+	}
+	return held, short, err
+}
+
+func hasV3(ctx context.Context, client litestream.ReplicaClient) (bool, error) {
+	v3, ok := client.(litestream.ReplicaClientV3)
+	if !ok {
+		return false, nil
+	}
+	gens, err := v3.GenerationsV3(ctx)
+	if err != nil {
+		return false, fmt.Errorf("lease: list the replica's v0.3 files to check a restore: %w", err)
+	}
+	return len(gens) > 0, nil
+}
+
+// refuseNoPlan is restoreHeld's refusal of files that give no database, before
+// anything is restored. It asks the store only when there is one.
+func refuseNoPlan(ctx context.Context, held, client litestream.ReplicaClient) error {
+	infos, err := listLTXInfos(ctx, held)
+	if err != nil || len(infos) == 0 {
+		return err
+	}
+	_, perr := planOver(ctx, infos)
+	if perr == nil {
+		return nil
+	}
+	if v3, err := hasV3(ctx, client); v3 || err != nil {
+		return err
+	}
+	if plannerSaysGap(perr) {
+		return confirmGap(ctx, client, perr)
+	}
+	return nothingOrUnrestorable(ctx, client, perr)
+}
+
+// restoreUnjudged is restoreFrom without the check: for a storage
+// generation, where one owner numbers every file.
+func restoreUnjudged(ctx context.Context, client litestream.ReplicaClient, out string, txid ltx.TXID) (bool, error) {
+	return restoreHeld(ctx, client, client, out, txid)
+}
+
+// restoreHeld restores what held lists. "Nothing there" and a gap are then
+// asked of client again, never of the listing that said so.
+func restoreHeld(ctx context.Context, held, client litestream.ReplicaClient, out string, txid ltx.TXID) (bool, error) {
 	// A nil *DB is litestream's own pattern for URL restores (the CLI does
 	// the same): Restore only needs the replica client and the output path.
-	r := litestream.NewReplicaWithClient(nil, client)
+	r := litestream.NewReplicaWithClient(nil, held)
 	opt := litestream.NewRestoreOptions()
 	opt.OutputPath = out
 	opt.TXID = txid

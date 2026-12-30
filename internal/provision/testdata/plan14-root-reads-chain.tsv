@@ -480,3 +480,4 @@ plan14-root-reads-layout-first-start.tsv	bc696cc2a4be87447079f2b33dee01a65b9f256
 plan14-root-reads-ha-snapshot-ahead.tsv	a27a38582097ee8d88cec73ef613a4514d47e91d05091374171bcdcec1e2f5e1
 plan14-root-reads-offline-finish-target.tsv	497e27ed173ec768f5e7d2da253bc4b86c6e073ef9b76de908b7fd95372f6ffd
 plan14-root-reads-ha-stateless-lock.tsv	491df9f61f04970f5cf599e8e7f7b45fc28e38dbbb54c120201ac493e8723f37
+plan14-root-reads-hidden-files-refuse.tsv	fbcb999cf15ec23a9a6a096ceae360b20b8265ec9368ff63bcf4b003933b043c

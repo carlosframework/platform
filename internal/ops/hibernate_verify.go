@@ -132,6 +132,10 @@ const (
 	// be planned from the files it holds, because one is missing (a failed
 	// verdict). Only proven damage is failed.
 	ReasonRestoreError = "restore_error"
+	// ReasonHiddenFiles: a restore would leave out newer files the replica
+	// holds, so it is refused until somebody has looked (a failed verdict).
+	// The files themselves are not damaged.
+	ReasonHiddenFiles = "hidden_files"
 	// ReasonStorageUnavailable: listing failed, or the restore failed any
 	// way that is not proven damage: on the storage (an API,
 	// network or credential error, a body cut short), on this box's own
@@ -635,6 +639,9 @@ func (d Drill) drillOne(ctx context.Context, rt HibernatingRoute, now func() tim
 		return v, drillDecided
 	case restoreFailed:
 		v.Result, v.Reason, v.Detail = dbverify.ResultFailed, ReasonRestoreError, res.err.Error()
+		if errors.Is(res.err, lease.ErrHiddenFiles) {
+			v.Reason = ReasonHiddenFiles
+		}
 		return v, drillDecided
 	case restoreUnavailable:
 		v.Result, v.Reason, v.Detail = dbverify.ResultUnverified, ReasonStorageUnavailable, res.err.Error()

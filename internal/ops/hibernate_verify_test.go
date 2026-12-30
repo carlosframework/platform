@@ -224,6 +224,12 @@ func sharedReplica(t *testing.T) string {
 }
 
 func TestMain(m *testing.M) {
+	switch os.Getenv("STAND_IN") {
+	case "aws":
+		os.Exit(standInAWS(os.Args[1:]))
+	case "carlos":
+		os.Exit(standInCarlos(os.Args[1:]))
+	}
 	code := m.Run()
 	if sharedReplicaDir != "" {
 		os.RemoveAll(sharedReplicaDir)

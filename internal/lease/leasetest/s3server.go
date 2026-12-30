@@ -154,6 +154,8 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 		switch {
 		case r.Method == http.MethodGet && key == "" && q.Has("versions"):
 			f.serveList(w, bucket, q)
+		case r.Method == http.MethodGet && key == "" && q.Has("versioning"):
+			io.WriteString(w, `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`)
 		case r.Method == http.MethodGet && key == "" && q.Get("list-type") == "2":
 			f.serveListV2(w, bucket, q)
 		case r.Method == http.MethodGet && key != "":

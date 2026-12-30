@@ -215,6 +215,9 @@ func TestGenerationsMoveArmWiresHasHead(t *testing.T) {
 	if armedMovesWorker.Load().cfg.HasHead == nil {
 		t.Fatal("armMovesPass left HasHead nil: the generations refusal is off")
 	}
+	if armedMovesWorker.Load().cfg.CheckReplica == nil {
+		t.Fatal("armMovesPass left CheckReplica nil: the hidden-files refusal is off")
+	}
 }
 
 // genS3 records the seal world's S3 calls under the host's replica and

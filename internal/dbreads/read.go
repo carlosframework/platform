@@ -203,6 +203,12 @@ func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, a
 		return failB(CodeHistoryGone, Summary{Oldest: before.Oldest})
 	case errors.Is(err, dbdoor.ErrHistoryGone):
 		return failB(CodeHistoryGone, Summary{})
+	case errors.Is(err, lease.ErrHiddenFiles), errors.Is(err, lease.ErrChainGap):
+		s := Summary{Error: err.Error(), LeavesOut: LeavesOutNewest}
+		if !at.IsZero() {
+			s.LeavesOut = LeavesOutMoment
+		}
+		return failB(CodeCheckFailed, s)
 	case errors.Is(err, os.ErrNotExist):
 		return Result{}, true
 	case errors.Is(err, ltx.ErrInvalidFile): // read whole, and no restore takes it: another try can't help
@@ -303,7 +309,7 @@ func (a *Agent) attempt(ctx context.Context, req Request, pub *ecdh.PublicKey, a
 	endCode, sqlErr, rerr := relay(conn, cw)
 	last, n, sum, werr := cw.close()
 	a.logf("dbreads: %s: output %d bytes in %d confirmed chunks in %s", req.ID, n, last, time.Since(runStart).Round(time.Millisecond))
-	s := Summary{TXID: plan.TXID, At: plan.At, Bytes: n, SHA256: sum, Error: sqlErr}
+	s := Summary{TXID: plan.TXID, At: plan.At, MayStopShort: plan.MayStopShort, Bytes: n, SHA256: sum, Error: sqlErr}
 	if pull {
 		s.Files = plan.Planned
 		// A worker that sends more or less than it held is a check

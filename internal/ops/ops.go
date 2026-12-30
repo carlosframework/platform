@@ -55,6 +55,7 @@ func Commands() []*clireg.Node {
 		leaf("restore-verify", runRestoreVerify),
 		leaf("hibernate-verify", runHibernateVerify),
 		haGenerationsCommand(),
+		leaf("allow-start", runAllowStart),
 		leaf("plain-probe", runPlainProbe),
 		leaf("plain-verify", runPlainVerify),
 	}
@@ -101,6 +102,13 @@ func usage() {
                              host at one. point permanently gives up every
                              transaction after the one you name and writes
                              nothing without --yes.
+  carlos ops allow-start <host>
+                             for an instance that was not started because its
+                             backup holds newer files that a restore would
+                             leave out: show what those files say and who
+                             holds the lock, with --copy whether a copy of the
+                             backup is whole, and with --dir make the databases
+                             to look at. It only reads.
   carlos ops plain-probe     check, from this box, that its data bucket takes
                              daily copies and refuses to change or delete
                              them. Saves the result in the bucket for

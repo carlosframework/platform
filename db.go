@@ -239,6 +239,14 @@ func dbRestoreError(host string, err error) error {
 	case errors.Is(err, dbdoor.ErrNothingReplicated):
 		return fmt.Errorf("the platform has no copy of %s's database yet. Nothing has been replicated. "+
 			"If the app replicates its own database (replicate: \"app\"), the platform never will", host)
+	case errors.Is(err, lease.ErrHiddenFiles), errors.Is(err, lease.ErrChainGap):
+		var hidden *lease.HiddenError
+		var gap *lease.MomentGapError
+		if errors.As(err, &hidden) && hidden.Moment || errors.As(err, &gap) {
+			return fmt.Errorf("a copy of %s's database as of that time could leave out changes, so it was not made. Leave out --at for the newest copy", host)
+		}
+		return fmt.Errorf("a copy of %s's database would leave out newer changes, so it was not made. "+
+			"An operator has to look at the backup first: docs/refused-backup-runbook.md", host)
 	case errors.Is(err, lease.ErrNoRestorableBackup):
 		// Pending copy approval (#2053).
 		return fmt.Errorf("%s's backup has files, but no snapshot or first file to restore from, so there is no copy to read. "+
@@ -269,6 +277,9 @@ func dbPullHolds(r *dbdoor.Restored, at time.Time) string {
 	if at.IsZero() {
 		return fmt.Sprintf("It holds every change up to %s.\n", dbAsOf(r))
 	}
+	if r.MayStopShort {
+		return fmt.Sprintf("It holds every change up to %s.\n", dbAsOf(r)) + dbMayLeaveOut(at)
+	}
 	return fmt.Sprintf("It holds every change up to %s, the last one replicated before %s.\n", dbAsOf(r), dbTime(at))
 }
 
@@ -277,7 +288,17 @@ func dbQueryStatus(host string, r *dbdoor.Restored, at time.Time) string {
 	if at.IsZero() {
 		return fmt.Sprintf("Querying a copy of %s's database, up to %s. Nothing you run here reaches %s.\n", host, dbAsOf(r), host)
 	}
-	return fmt.Sprintf("Querying a copy of %s's database as it was before %s, up to %s. Nothing you run here reaches %s.\n", host, dbTime(at), dbAsOf(r), host)
+	line := fmt.Sprintf("Querying a copy of %s's database as it was before %s, up to %s. Nothing you run here reaches %s.\n", host, dbTime(at), dbAsOf(r), host)
+	if r.MayStopShort {
+		line += dbMayLeaveOut(at)
+	}
+	return line
+}
+
+// dbMayLeaveOut is the remark on a copy that may leave out changes made
+// between its last one and at (dbdoor.RestorePlan.MayStopShort).
+func dbMayLeaveOut(at time.Time) string {
+	return fmt.Sprintf("Changes made after that and before %s may be missing: the backup no longer has a time for each of them.\n", dbTime(at))
 }
 
 func runDBPull(args []string) {

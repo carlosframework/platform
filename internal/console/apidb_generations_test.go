@@ -445,9 +445,9 @@ func TestDoorRequestBudgetThroughTheProductionDoor(t *testing.T) {
 	}
 }
 
-// Astra Task 8 R1 (P2), through the production door: g-1 is retired part
-// way through a plan (after its empty snapshot level was listed, its first
-// L0 file is deleted and head names g-2 alone), so no listing or GET is
+// Astra Task 8 R1 (P2), through the production door: g-1's first file goes
+// with its retirement, which comes after its last level, the empty snapshot
+// level, was listed (head names g-2 alone), so no listing or GET is
 // answered 410. The client checks its binding (check=1), is told gone,
 // and restarts once onto g-2. Head reads: the resolution and the empty
 // snapshot check on each attempt, plus the one check: five.
@@ -456,9 +456,9 @@ func TestDoorPartialRetirementRestartsThroughTheProductionDoor(t *testing.T) {
 	b.replica(t, dbTestHost, genA, 3)
 	two := b.replica(t, dbTestHost, genB, 5)
 	b.head(t, dbTestHost, genA, genT0)
+	b.m.BareDelete("data-test", fmt.Sprintf("%s0000/%s", replicagen.Prefix("instances/"+dbTestHost, genA), ltx.FormatFilename(1, 1)))
 	c, tails := doorClient(t, fx, func(i int, _ string) {
-		if i == 1 { // after the first bound listing, the snapshot level
-			b.m.BareDelete("data-test", fmt.Sprintf("%s0000/%s", replicagen.Prefix("instances/"+dbTestHost, genA), ltx.FormatFilename(1, 1)))
+		if i == 1+litestream.SnapshotLevel { // the refused unbound listing, then every level
 			b.head(t, dbTestHost, genB, genT1)
 		}
 	})

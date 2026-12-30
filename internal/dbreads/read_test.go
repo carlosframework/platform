@@ -26,6 +26,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -255,6 +256,22 @@ func TestRetryWaitsForTheFirstWorkerToStop(t *testing.T) {
 	defer w.mu.Unlock()
 	if len(w.liveAtDial) != 2 || w.liveAtDial[1] != 0 {
 		t.Fatalf("live units at each dial: %v; the retry dialed beside the first worker", w.liveAtDial)
+	}
+}
+
+// A backup whose copy would leave newer changes out ends the read with what
+// is wrong, not as an interrupted read that a second try might finish (#2137).
+func TestAReadThatWouldLeaveChangesOutSaysSo(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t, 2)
+	dbdoortest.HideUploads(t, fx.replica, time.Now().Add(-time.Hour))
+	for at, want := range map[string]string{"": LeavesOutNewest, time.Now().Add(-time.Minute).UTC().Format(time.RFC3339): LeavesOutMoment} {
+		// One agent admits no read while the last one's worker is stopping.
+		a, _ := fx.agent("uk-1")
+		_, s, r := serveOne(t, a, fx, fx.request("SELECT count(*) FROM t", at))
+		if r.State != StateFailed || r.Code != CodeCheckFailed || !strings.Contains(s.Error, lease.ErrHiddenFiles.Error()) || s.LeavesOut != want {
+			t.Fatalf("at %q: result %+v, %q, leaves out %q", at, r, s.Error, s.LeavesOut)
+		}
 	}
 }
 
@@ -715,4 +732,30 @@ func TestServeKeepsThePublishedDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A read as of a moment the backup can't date every change to says so
+// (#2137).
+func TestAReadThatMayStopShortSaysSo(t *testing.T) {
+	t.Parallel()
+	fx := newFixture(t, 0)
+	for _, h := range dbdoortest.AllMoments(t) {
+		if h.Name != "no upload left" {
+			continue
+		}
+		fx.replica = h.Dir
+		for _, m := range h.Of {
+			if m.Rows == dbdoortest.None {
+				continue
+			}
+			// One agent admits no read while the last one's worker is stopping.
+			a, _ := fx.agent("uk-1")
+			_, s, r := serveOne(t, a, fx, fx.request("SELECT count(*) FROM t", m.At.Format(time.RFC3339)))
+			if r.State != StateDone || s.MayStopShort != m.Short {
+				t.Errorf("at %v: result %+v, says %v; may stop short: %v", m.At, r, s.MayStopShort, m.Short)
+			}
+		}
+		return
+	}
+	t.Fatal("no such history")
 }

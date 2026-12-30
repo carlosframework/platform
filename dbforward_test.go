@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
 	"github.com/carlosframework/platform/internal/dbreads"
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // These feed readDBForward crafted line streams, sealed with real keys:
@@ -168,6 +169,26 @@ func TestForwardedQueryMapsEveryCode(t *testing.T) {
 		s.result(dbreads.StateFailed, code, 0, sum)
 		if _, _, err := readFwd(t, s, key); err == nil || err.Error() != want {
 			t.Errorf("%s: %v, want %q", code, err, want)
+		}
+	}
+	// A refused copy says so in the words of a read of this region (#2137).
+	for leaves, h := range map[string]*lease.HiddenError{dbreads.LeavesOutNewest: {}, dbreads.LeavesOutMoment: {Moment: true}, "": nil} {
+		want := dbRestoreError(host, fmt.Errorf("%w: %s", dbdoor.ErrCheckFailed, "detail")).Error()
+		if h != nil {
+			want = dbRestoreError(host, h).Error()
+		}
+		sum := dbreads.Summary{Error: "detail", LeavesOut: leaves}
+		key, _ := dbreads.NewReplyKey()
+		s := newStream(t, key)
+		s.result(dbreads.StateFailed, dbreads.CodeCheckFailed, 0, sum)
+		if _, _, err := readFwd(t, s, key); err == nil || err.Error() != want {
+			t.Errorf("leaves out %q: %v, want %q", leaves, err, want)
+		}
+		key, _ = dbreads.NewReplyKey()
+		s = newStream(t, key)
+		s.result(dbreads.StateFailed, dbreads.CodeCheckFailed, 0, sum)
+		if _, err := readPull(t, s, key); err == nil || err.Error() != want {
+			t.Errorf("a pull that leaves out %q: %v, want %q", leaves, err, want)
 		}
 	}
 	for code, want := range map[string]string{
@@ -364,6 +385,29 @@ func readPullIn(t *testing.T, st *stream, key *ecdh.PrivateKey, dir string) (*db
 		return nil, err
 	}
 	return openDBPull(context.Background(), id, key, sink, *res, "shop.example.com", "region uk", dir)
+}
+
+// A copy that may leave changes out says so when it was read or made in
+// another region too (#2137).
+func TestAForwardedCopySaysThatItMayStopShort(t *testing.T) {
+	t.Parallel()
+	key, _ := dbreads.NewReplyKey()
+	s := newStream(t, key)
+	sum := summaryOf("n\n30\n")
+	sum.MayStopShort = true
+	s.chunk(1, true, []byte("n\n30\n"))
+	s.result(dbreads.StateDone, "", 1, sum)
+	ans, _, err := readFwd(t, s, key)
+	if err != nil || !ans.copied().MayStopShort || ans.copied().TXID != 7 {
+		t.Errorf("a query: %+v, %v", ans.copied(), err)
+	}
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 1)
+	key, _ = dbreads.NewReplyKey()
+	r, err := readPull(t, pullStream(t, key, dir, func(s *dbreads.Summary, _ [][]byte) { s.MayStopShort = true }), key)
+	if err != nil || !r.MayStopShort {
+		t.Errorf("a pull: %+v, %v", r, err)
+	}
 }
 
 func TestForwardedPullRestoresTheFiles(t *testing.T) {

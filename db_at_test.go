@@ -69,6 +69,14 @@ func TestDBAsOfLines(t *testing.T) {
 	if got, want := dbQueryStatus("a.go.tito.io", r, time.Time{}), "Querying a copy of a.go.tito.io's database, up to transaction 42, written 2026-10-07 13:58:02 UTC. Nothing you run here reaches a.go.tito.io.\n"; got != want {
 		t.Errorf("query without --at:\n got %q\nwant %q", got, want)
 	}
+	r.MayStopShort = true
+	const remark = "Changes made after that and before 2026-10-07 14:00:00 UTC may be missing: the backup no longer has a time for each of them.\n"
+	if got, want := dbPullHolds(r, at), "It holds every change up to transaction 42, written 2026-10-07 13:58:02 UTC.\n"+remark; got != want {
+		t.Errorf("pull that may stop short:\n got %q\nwant %q", got, want)
+	}
+	if got := dbQueryStatus("a.go.tito.io", r, at); !strings.HasPrefix(got, "Querying a copy of a.go.tito.io's database as it was before") || !strings.HasSuffix(got, "\n"+remark) {
+		t.Errorf("query that may stop short: %q", got)
+	}
 	if !strings.Contains(dbUsage, "Add --at <time> to either verb") {
 		t.Error("dbUsage does not explain --at")
 	}

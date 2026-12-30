@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/dbdoor/dbdoortest"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/locktest"
 	"github.com/carlosframework/platform/internal/release"
@@ -242,7 +244,7 @@ func TestHostDiesWithoutAStop(t *testing.T) {
 	// Read as a dead host's copy is: no last sync, no release.
 	next := newHost(t, fx)
 	file := filepath.Join(t.TempDir(), "copy.db")
-	ok, err := lease.RestoreAt(t.Context(), file, fx.Bucket, h.prefix(), "", time.Time{})
+	ok, _, err := lease.RestoreAt(t.Context(), file, fx.Bucket, h.prefix(), "", time.Time{})
 	if err != nil || !ok {
 		t.Fatalf("restore = %v, %v", ok, err)
 	}
@@ -672,7 +674,7 @@ func (h *host) prefix() string { return idPrefix(ownerOf(h.t, h).ID) }
 // wantCopy is what a restore would bring back, asked without the lock.
 func (h *host) wantCopy(want string) {
 	h.t.Helper()
-	dir, file, err := fetch(h.t.Context(), h.cfg, ownerOf(h.t, h), time.Time{})
+	dir, file, _, err := fetch(h.t.Context(), h.cfg, ownerOf(h.t, h), time.Time{})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -1019,7 +1021,7 @@ func TestLastChangeBeforeATakeoverCanBeRestored(t *testing.T) {
 		o.Since:                                        "moved here too",
 	} {
 		back := newHost(t, fx)
-		dir, file, err := fetch(t.Context(), back.cfg, o, at)
+		dir, file, _, err := fetch(t.Context(), back.cfg, o, at)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1620,4 +1622,76 @@ func TestRestoreMovesTheJournalToo(t *testing.T) {
 		t.Errorf("kept %v", kept)
 	}
 	h.wantNotes("one")
+}
+
+// mergedFiles are the two merged files of a database whose uploads are gone.
+func mergedFiles(t *testing.T) []string {
+	t.Helper()
+	h := dbdoortest.NewHistory(t)
+	h.Upload(2, 1)
+	h.Merge(1, dbdoortest.Minute(60, 30))
+	h.Upload(2, 61)
+	h.Merge(1, dbdoortest.Minute(120, 30))
+	merged, err := filepath.Glob(filepath.Join(h.Dir, "ltx", "1", "*.ltx"))
+	if err != nil || len(merged) != 2 {
+		t.Fatalf("%v, %v; want two merged files", merged, err)
+	}
+	return merged
+}
+
+// putMerged stores one of them in id's copy, as it arrived at half past an hour.
+func putMerged(t *testing.T, fx *locktest.LockFixture, id, file string, hour int) {
+	t.Helper()
+	body, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.PutObjectAt(idPrefix(id)+"/0001/"+filepath.Base(file), body, dbdoortest.Minute(60*hour, 30))
+}
+
+func putOwnerAt(t *testing.T, fx *locktest.LockFixture, o owner) {
+	t.Helper()
+	raw, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.PutObject(ownerKey, raw)
+}
+
+func remarks(out string, at time.Time) int {
+	return strings.Count(out, "Some changes made before "+at.UTC().Format(time.RFC3339)+" may be missing")
+}
+
+// A restore to a time that the copy can't date every change to says so, when it
+// only checks and when it puts the database in place (lease.Moment).
+func TestARestoreThatMayStopShortSaysSo(t *testing.T) {
+	merged := mergedFiles(t)
+	for _, check := range []bool{true, false} {
+		for at, want := range map[time.Time]int{dbdoortest.Minute(90, 0): 1, dbdoortest.Minute(121, 0): 0, {}: 0} {
+			fx := locktest.NewLockFixture(t)
+			o := owner{ID: newID(), Since: dbdoortest.Minute(0, 0)}
+			putOwnerAt(t, fx, o)
+			putMerged(t, fx, o.ID, merged[0], 1)
+			putMerged(t, fx, o.ID, merged[1], 2)
+			if out := mustRestore(t, newHost(t, fx), RestoreOptions{At: at, Check: check}); remarks(out, at) != want {
+				t.Errorf("check %v, at %v: want the remark %d times:\n%s", check, at, want, out)
+			}
+		}
+	}
+}
+
+// So does one that has to use the copy before the one that was current then,
+// because that one no longer reaches back to the time.
+func TestARestoreFromTheCopyBeforeSaysSo(t *testing.T) {
+	fx := locktest.NewLockFixture(t)
+	o := owner{ID: newID(), Since: dbdoortest.Minute(100, 0), Past: []past{{ID: newID(), Since: dbdoortest.Minute(0, 0), Until: dbdoortest.Minute(100, 0)}}}
+	putOwnerAt(t, fx, o)
+	merged := mergedFiles(t)
+	putMerged(t, fx, o.Past[0].ID, merged[0], 1)
+	putMerged(t, fx, o.ID, merged[1], 2)
+	for at, want := range map[time.Time]int{dbdoortest.Minute(110, 0): 1, dbdoortest.Minute(90, 0): 0} {
+		if out := mustRestore(t, newHost(t, fx), RestoreOptions{At: at, Check: true}); remarks(out, at) != want {
+			t.Errorf("at %v: want the remark %d times:\n%s", at, want, out)
+		}
+	}
 }

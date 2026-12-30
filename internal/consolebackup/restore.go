@@ -71,11 +71,12 @@ func Restore(ctx context.Context, cfg Config, opt RestoreOptions) error {
 		return noCopy(opt, ErrNoCopy)
 	}
 	if opt.Check {
-		dir, _, err := fetch(ctx, cfg, o, opt.At)
+		dir, _, short, err := fetch(ctx, cfg, o, opt.At)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintln(opt.Out, "The copy restores and passes SQLite's integrity check. Nothing was changed.")
+		sayShort(opt, short)
 		return os.RemoveAll(dir)
 	}
 	// The lock is for people, not for safety: with it, a console that is still
@@ -156,18 +157,18 @@ func put(ctx context.Context, cfg Config, opt RestoreOptions, held *lease.Held, 
 		fmt.Fprintf(opt.Out, "%s is already here. Nothing to restore.\n", cfg.DB)
 		return nil
 	}
-	target := cfg.DB
+	target, short := cfg.DB, false
 	if opt.Adopt {
 		if err := checkConsoleDB(ctx, cfg.DB); err != nil {
 			return fmt.Errorf("%s was not adopted, and the copy was left alone: %w", cfg.DB, err)
 		}
 	} else {
-		dir, file, err := fetch(ctx, cfg, old, opt.At)
+		dir, file, stops, err := fetch(ctx, cfg, old, opt.At)
 		if err != nil {
 			return err
 		}
 		defer os.RemoveAll(dir)
-		target = file
+		target, short = file, stops
 	}
 	was, err := readMark(ctx, target)
 	if err != nil {
@@ -238,6 +239,7 @@ func put(ctx context.Context, cfg Config, opt RestoreOptions, held *lease.Held, 
 	if !was.At.IsZero() {
 		fmt.Fprintf(opt.Out, "It holds every change up to %s.\n", was.At.Format(time.RFC3339))
 	}
+	sayShort(opt, short)
 	fmt.Fprint(opt.Out, afterRestore)
 	return nil
 }
@@ -336,17 +338,25 @@ func sameFile(a, b string) bool {
 	return err == nil && os.SameFile(x, y)
 }
 
+// sayShort is the remark on a copy that may leave out changes from before the
+// time asked for (lease.Moment).
+func sayShort(opt RestoreOptions, short bool) {
+	if short {
+		fmt.Fprintf(opt.Out, "Some changes made before %s may be missing: the copy no longer has a time for each of them.\n", opt.At.UTC().Format(time.RFC3339))
+	}
+}
+
 // fetch downloads o's copy, or the one that was current at at, into a new
 // directory beside the database, on the same disk so it can be linked into
 // place, and checks it.
-func fetch(ctx context.Context, cfg Config, o owner, at time.Time) (dir, file string, err error) {
+func fetch(ctx context.Context, cfg Config, o owner, at time.Time) (dir, file string, short bool, err error) {
 	parent := filepath.Dir(cfg.DB)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	made, err := os.MkdirTemp(parent, ".console-restore-")
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	defer func() {
 		if err != nil {
@@ -355,23 +365,25 @@ func fetch(ctx context.Context, cfg Config, o owner, at time.Time) (dir, file st
 	}()
 	file = filepath.Join(made, "console.db")
 	ok := false
-	for _, id := range o.current(at) {
-		if ok, err = lease.RestoreAt(ctx, file, cfg.Bucket, idPrefix(id), cfg.Region, at); err != nil {
-			return "", "", err
+	for i, id := range o.current(at) {
+		if ok, short, err = lease.RestoreAt(ctx, file, cfg.Bucket, idPrefix(id), cfg.Region, at); err != nil {
+			return "", "", false, err
 		} else if ok {
+			// An older copy answers for one that no longer reaches back to at.
+			short = short || i > 0 && !at.IsZero()
 			break
 		}
 	}
 	if !ok {
 		if at.IsZero() {
-			return "", "", ErrNoCopy
+			return "", "", false, ErrNoCopy
 		}
-		return "", "", fmt.Errorf("%w from %s or before", ErrNoCopy, at.UTC().Format(time.RFC3339))
+		return "", "", false, fmt.Errorf("%w from %s or before", ErrNoCopy, at.UTC().Format(time.RFC3339))
 	}
 	if err := lease.CheckDBContext(ctx, file); err != nil {
-		return "", "", fmt.Errorf("the copy is damaged, and nothing was changed: %w", err)
+		return "", "", false, fmt.Errorf("the copy is damaged, and nothing was changed: %w", err)
 	}
-	return made, file, nil
+	return made, file, short, nil
 }
 
 func fileExists(path string) (bool, error) {

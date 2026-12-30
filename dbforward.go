@@ -34,6 +34,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbreads"
+	"github.com/carlosframework/platform/internal/lease"
 )
 
 // The forwarded read's CLI sentences (copy record DBF-3 to DBF-8, DBF-11 to
@@ -109,6 +110,11 @@ type dbForwardAnswer struct {
 	capped  bool
 }
 
+// copied is the copy the answer was read from.
+func (a dbForwardAnswer) copied() *dbdoor.Restored {
+	return &dbdoor.Restored{TXID: a.summary.TXID, At: a.summary.At, MayStopShort: a.summary.MayStopShort}
+}
+
 // dbQueryForward is spec §5.5 steps 2 and 8 for a query.
 func dbQueryForward(ctx context.Context, t dbTarget, sqlText string, fwd dbdoor.Forward) error {
 	// json.Marshal would send U+FFFD for bytes that are not UTF-8, and the
@@ -160,7 +166,7 @@ func dbQueryForward(ctx context.Context, t dbTarget, sqlText string, fwd dbdoor.
 	if err != nil {
 		return err
 	}
-	fmt.Fprint(os.Stderr, dbQueryStatus(t.host, &dbdoor.Restored{TXID: ans.summary.TXID, At: ans.summary.At}, t.at))
+	fmt.Fprint(os.Stderr, dbQueryStatus(t.host, ans.copied(), t.at))
 	if _, err := stdout.Write(ans.rows); err != nil {
 		return err
 	}
@@ -336,6 +342,9 @@ func openDBForward(id string, key *ecdh.PrivateKey, sink dbChunkSink, res dbread
 				return dbForwardAnswer{}, dbRestoreError(host, &dbdoor.BeforeHistoryError{Oldest: s.Oldest})
 			}
 		case dbreads.CodeCheckFailed:
+			if s.LeavesOut != "" {
+				return dbForwardAnswer{}, dbRestoreError(host, &lease.HiddenError{Moment: s.LeavesOut == dbreads.LeavesOutMoment})
+			}
 			return dbForwardAnswer{}, dbRestoreError(host, fmt.Errorf("%w: %s", dbdoor.ErrCheckFailed, s.Error))
 		case dbreads.CodeChangedTwice:
 			return dbForwardAnswer{}, dbRestoreError(host, os.ErrNotExist)
@@ -461,7 +470,7 @@ func openDBPull(ctx context.Context, id string, key *ecdh.PrivateKey, sink dbChu
 		return nil, dbRestoreError(host, err)
 	}
 	os.RemoveAll(root)
-	return &dbdoor.Restored{Path: db, Dir: dir, TXID: s.TXID, At: s.At}, nil
+	return &dbdoor.Restored{Path: db, Dir: dir, TXID: s.TXID, At: s.At, MayStopShort: s.MayStopShort}, nil
 }
 
 // dbPullStopped is a pull that ended on its context: "stopped" for Ctrl-C,

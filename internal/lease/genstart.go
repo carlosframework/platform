@@ -41,6 +41,7 @@ const (
 	RefuseFileOver5GiB       = "file_over_5gib"        // a planned file exceeds the single-part copy limit
 	RefuseHeadMissing        = "head_missing"          // no head.json and no root LTX file, but g-* subtrees under the location
 	RefuseV3Backup           = "v03_backup"            // no head.json and no root LTX file, but litestream v0.3 backup files at the root
+	RefuseHiddenFiles        = "hidden_files"          // the copy would leave files made after its snapshot behind, or can't be shown not to
 )
 
 // StartRefusal is a take that must not start a generation from G: the
@@ -124,9 +125,11 @@ func generationEnd[V any](files map[ltxPos]V, rec HeadHistory) (end, leftOut uin
 // PlanStart lists the current generation G (head.Generation, or the root
 // generation when no head was found) and plans its successor's start at
 // G's end (generationEnd). cleanTXID is the TXID G's clean release marker
-// records, 0 when there is none. It makes exactly one ListVersions call
-// and no other request. A failed listing is an error; a state the start
-// rule cannot copy is a *StartRefusal.
+// records, 0 when there is none. It makes exactly one ListVersions call.
+// From the root, where any number of boxes wrote, it also reads the headers
+// the hidden-files check needs, of the versions listed; a generation has one
+// writer, so there it makes no other request. A failed request is an error; a
+// state the start rule cannot copy is a *StartRefusal.
 func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head Head, headFound bool, cleanTXID uint64) (StartPlan, error) {
 	if loc == "" || strings.HasSuffix(loc, "/") {
 		return StartPlan{}, fmt.Errorf("lease: plan start: bad location %q", loc)
@@ -227,6 +230,19 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 		return StartPlan{}, refuse(RefuseNoPlanToL0, "%s: the plan ends at %d, the generation at %d", from, infos[len(infos)-1].MaxTXID, T)
 	}
 
+	// Nothing is copied from the root until the copy is shown to leave no
+	// newer work out: what the new generation holds is not judged again.
+	if from == replicagen.Root {
+		rd := &versionReader{pinnedLTX: client, vs: vs, bucket: bucket, files: files}
+		err := checkListed(ctx, rd, client.infos, ltx.TXID(T))
+		if errors.Is(err, ErrNoRestorableBackup) {
+			return StartPlan{}, refuse(RefuseHiddenFiles, "%s: %w", loc, err)
+		}
+		if err != nil {
+			return StartPlan{}, fmt.Errorf("lease: plan start: check %s: %w", loc, err)
+		}
+	}
+
 	plan := StartPlan{From: from, T: T, LeftOut: leftOut}
 	add := func(pos ltxPos) {
 		v := files[pos]
@@ -256,6 +272,28 @@ func PlanStart(ctx context.Context, vs VersionedStore, bucket, loc string, head 
 		}
 	}
 	return plan, nil
+}
+
+// versionReader opens the exact versions a listing named.
+type versionReader struct {
+	*pinnedLTX
+	vs     VersionedStore
+	bucket string
+	files  map[ltxPos]ObjectVersion
+}
+
+func (r *versionReader) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	v, ok := r.files[ltxPos{level: level, min: uint64(minTXID), max: uint64(maxTXID)}]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	if ranged, ok := r.vs.(VersionRangeOpener); ok && size > 0 {
+		return ranged.OpenVersionRange(ctx, r.bucket, v.Key, v.VersionID, offset, size)
+	}
+	if offset != 0 {
+		return nil, errors.New("the store opens whole versions only")
+	}
+	return r.vs.OpenVersion(ctx, r.bucket, v.Key, v.VersionID)
 }
 
 // CopyStart copies every planned file, by its exact version id, to the

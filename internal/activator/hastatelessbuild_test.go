@@ -541,9 +541,10 @@ func TestHASwapReleaseHasItsBuildsStorage(t *testing.T) {
 	}
 }
 
-// nothingStored is restoreRootReplica over an empty replica.
-func nothingStored(_ context.Context, dbPath, _, _, _ string) (bool, error) {
-	return false, os.MkdirAll(filepath.Dir(dbPath), 0o700)
+// nothingStored is restoreRootReplica over an empty replica: like the real
+// one, it sets the local copy aside before it makes the new directory.
+func nothingStored(_ context.Context, dbPath, _, _, _ string, clear func() error) (bool, error) {
+	return false, errors.Join(clear(), os.MkdirAll(filepath.Dir(dbPath), 0o700))
 }
 
 // seedRig is an HA instance with a seed that has never had a database. v1

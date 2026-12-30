@@ -421,7 +421,7 @@ func RestoreTake(ctx context.Context, dbPath string, t *Take) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return false, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
 	}
-	return restoreFrom(ctx, t.reader, dbPath, 0)
+	return restoreUnjudged(ctx, t.reader, dbPath, 0)
 }
 
 // viewBound is the take bound of the lock h's acquire took over

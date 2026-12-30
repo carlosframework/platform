@@ -437,6 +437,7 @@ The box refused to start the host. The journal line names the reason:
 - `clean_marker_above_l0` and `no_plan_to_l0` mean the previous holder's data does not reach the last safe point recorded for its release.
 - `no_l0` and `empty_plan_with_data` mean the previous holder's copy holds no usable starting point.
 - `file_over_5gib` means one file is too large to copy.
+- `hidden_files` means this would be the host's first start in the new storage layout, and the old folder holds newer files that the copy would leave out, or a file that can't be read. Nothing was copied. Follow [When a restore would leave out newer files](refused-backup-runbook.md).
 - `head_missing` means generation folders exist but `head.json` does not.
 - `lock_not_generations` means a box that takes no generations locks (a fixed box, or a member with the switch off) met an ordinary lock on a host that has `head.json`. No box at vG or later writes an ordinary lock over a generations lock, so a binary below the floor took that lock, or someone edited it by hand.
 

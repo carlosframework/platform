@@ -36,6 +36,10 @@ type RestorePlan struct {
 	// At is the last planned file's header time: the time of the copy's
 	// newest transaction, as RestoreAsOf's Restored.At reports it.
 	At time.Time
+	// MayStopShort is set when a restore to an earlier moment may leave out changes
+	// made between At and that moment, because the backup can't date them one
+	// by one (lease.Moment).
+	MayStopShort bool
 }
 
 // PlanRestore plans a restore to target (0: latest) through c and reads the
@@ -46,9 +50,23 @@ type RestorePlan struct {
 // replica with files but no chain a restore can start from is
 // lease.ErrNoRestorableBackup for the latest copy, and ErrHistoryGone for
 // a target, which no chain ends at (#2053).
+//
+// A plan that would leave newer work out is refused (lease.CheckRestore),
+// for the copy that was asked for only.
 func PlanRestore(ctx context.Context, c *Client, target uint64) (RestorePlan, error) {
+	p, err := planRestore(ctx, c, target)
+	if err != nil {
+		return RestorePlan{}, err
+	}
+	if err := lease.CheckRestore(ctx, c, p.TXID); err != nil {
+		return RestorePlan{}, err
+	}
+	return p, nil
+}
+
+func planRestore(ctx context.Context, c *Client, target uint64) (RestorePlan, error) {
 	if target != 0 {
-		latest, err := PlanRestore(ctx, c, 0)
+		latest, err := planRestore(ctx, c, 0)
 		if errors.Is(err, lease.ErrNoRestorableBackup) {
 			return RestorePlan{}, ErrHistoryGone
 		}

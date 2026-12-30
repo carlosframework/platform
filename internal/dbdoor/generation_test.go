@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/litestream"
 	lsfile "github.com/benbjohnson/litestream/file"
 	"github.com/superfly/ltx"
 
@@ -483,23 +484,22 @@ func TestDoorOldConsoleListingKeepsTheUnboundGenerationlessProtocol(t *testing.T
 }
 
 // Astra Task 8 R1 (P2): a generation retired part way through a plan.
-// The snapshot level lists empty while g-1 is live; then g-1 is retired
-// and its first L0 file deleted, so level 0 still lists files and no
-// listing or download is answered 410. The plan finds no chain, and the
-// client checks its binding before reporting nothing to restore: gone,
-// so it restarts once and restores g-2.
+// g-1's first file goes with its retirement, so the plan finds no chain. The
+// last level is listed just before, so no listing or download is answered
+// 410, and the client checks its binding before reporting nothing to
+// restore: gone, so it restarts once and restores g-2.
 func TestDoorPartialRetirementChecksTheBindingAndRestarts(t *testing.T) {
 	d := newGenDoor(t)
 	d.replica(genOne, 3)
 	d.replica(genTwo, 5)
 	d.head = genOne
+	if err := os.Remove(d.gens[genOne].LTXFilePath(0, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
 	d.after = func(d *genDoor, i int, _ string) {
-		if i == 1 { // the first bound listing, the snapshot level
+		if i == 1+litestream.SnapshotLevel { // the refused unbound one, then every level
 			d.retired[genOne] = true
 			d.head = genTwo
-			if err := os.Remove(d.gens[genOne].LTXFilePath(0, 1, 1)); err != nil {
-				d.t.Error(err)
-			}
 		}
 	}
 	got, err := RestoreTo(context.Background(), NewClient(d.do), t.TempDir())

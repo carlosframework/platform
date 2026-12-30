@@ -88,6 +88,8 @@ type Restored struct {
 	// not of a later compaction (spec §8.1).
 	TXID uint64
 	At   time.Time
+	// MayStopShort is RestorePlan.MayStopShort.
+	MayStopShort bool
 }
 
 // restoredName is the copy's file name inside its private directory.
@@ -134,9 +136,10 @@ func RestoreToTarget(ctx context.Context, c *Client, parent string, target uint6
 // The plan is litestream's own (Timestamp set, TXID not). It keeps a file
 // only if its listed time is before at, and the door lists S3's
 // LastModified, the upload time, which is never earlier than the writes a
-// file holds. at is rounded down to its second first (restoreOnce says
-// why). So the copy can be older than at, never newer. Restored.At
-// says what it actually holds.
+// file holds. A merged file goes by the upload it ends at, while that is
+// listed (lease.AtMoment). at is rounded down to its second first
+// (restoreOnce says why). So the copy can be older than at, never newer.
+// Restored.At says what it actually holds.
 func RestoreAsOf(ctx context.Context, c *Client, parent string, at time.Time) (*Restored, error) {
 	// A requested time that rounds down to Go's zero time would read as
 	// "the newest copy" to litestream. Anything that early is before every
@@ -177,9 +180,22 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 	}
 	out := filepath.Join(dir, restoredName)
 	var rec *recorder
+	var l *listing
+	var short bool
 	for attempt := 0; ; attempt++ {
-		rec = &recorder{Client: c, dir: dir, at: at}
-		err = restoreOnce(ctx, rec, out, target, at)
+		rec = &recorder{Client: c, dir: dir}
+		// One listing for both: that the copy would leave no newer work out,
+		// and the restore of it.
+		l = &listing{rd: rec, maxFiles: -1}
+		headers := &headersOf{listing: l, rec: rec}
+		if at.IsZero() {
+			err = lease.CheckRestore(ctx, headers, target)
+		} else {
+			short, err = l.judgeAt(ctx, headers, asOf(at))
+		}
+		if err == nil {
+			err = restoreOnce(ctx, l, out, target, at)
+		}
 		if err == nil {
 			break
 		}
@@ -253,7 +269,7 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 			if target != 0 {
 				return nil, ErrHistoryGone
 			}
-			if oldest := rec.oldestStart(); !at.IsZero() && !oldest.IsZero() {
+			if oldest := l.oldest(); !at.IsZero() && !oldest.IsZero() {
 				if !oldest.Before(at.Truncate(time.Second)) {
 					return nil, &BeforeHistoryError{Oldest: historyBoundary(oldest)}
 				}
@@ -290,7 +306,26 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 		return nil, err
 	}
 	txid, at := rec.newest()
-	return &Restored{Path: out, Dir: dir, TXID: txid, At: at}, nil
+	return &Restored{Path: out, Dir: dir, TXID: txid, At: at, MayStopShort: short}, nil
+}
+
+// headersOf is a listing whose headers the check reads as the restore reads
+// its files: whole, waiting for a busy door, and holding one stream at a
+// time.
+type headersOf struct {
+	*listing
+	rec *recorder
+	one sync.Mutex
+}
+
+func (h *headersOf) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	h.one.Lock()
+	defer h.one.Unlock()
+	f, _, err := h.rec.fetch(ctx, nil, level, minTXID, maxTXID, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	return &downloaded{ctx: ctx, File: f}, nil
 }
 
 // noPlan is litestream finding no restore plan: nothing replicated, or no
@@ -331,51 +366,8 @@ type recorder struct {
 	mu          sync.Mutex
 	vanished    bool
 	checkFailed bool
-	at          time.Time // the as-of time; zero for the newest copy
-	oldest      time.Time // earliest time of a file a restore can start from
 	maxTXID     ltx.TXID
 	header      *bytes.Buffer // first ltx.HeaderSize bytes of the maxTXID file
-}
-
-// LTXFiles passes the listing through, and for an as-of restore checks it
-// first: every file must carry a time, and the earliest file a restore can
-// start from (any snapshot, or a file beginning at the first transaction)
-// is remembered so a time before it can be named.
-func (r *recorder) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
-	itr, err := r.Client.LTXFiles(ctx, level, seek, useMetadata)
-	if err != nil || r.at.IsZero() {
-		return itr, err
-	}
-	var infos []*ltx.FileInfo
-	for itr.Next() {
-		infos = append(infos, itr.Item())
-	}
-	err = itr.Err()
-	if cerr := itr.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return nil, err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, f := range infos {
-		if f.CreatedAt.IsZero() {
-			return nil, ErrNoTimes
-		}
-		if isHistoryStart(LTXFile{Level: level, MinTXID: uint64(f.MinTXID)}) {
-			if r.oldest.IsZero() || f.CreatedAt.Before(r.oldest) {
-				r.oldest = f.CreatedAt
-			}
-		}
-	}
-	return ltx.NewFileInfoSliceIterator(infos), nil
-}
-
-func (r *recorder) oldestStart() time.Time {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.oldest
 }
 
 func (r *recorder) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
@@ -417,17 +409,35 @@ const dbDownloadMaxStalls = 5
 // link would never finish. The file goes when the restore closes it; on
 // failure, with the whole directory.
 func (r *recorder) download(ctx context.Context, rc io.ReadCloser, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	f, written, err := r.fetch(ctx, rc, level, minTXID, maxTXID, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.verifyPinnedSnapshot(ctx, f, level, minTXID, maxTXID, offset, written); err != nil {
+		r.mu.Lock()
+		r.checkFailed = true
+		r.mu.Unlock()
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	return &downloaded{ctx: ctx, File: f}, nil
+}
+
+// fetch is download of a range, and how many bytes came, before anything
+// looks at them.
+func (r *recorder) fetch(ctx context.Context, rc io.ReadCloser, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (*os.File, int64, error) {
 	f, err := os.CreateTemp(r.dir, "ltx-*")
 	if err != nil {
 		if rc != nil {
 			rc.Close()
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	fail := func(err error) (io.ReadCloser, error) {
+	fail := func(err error) (*os.File, int64, error) {
 		f.Close()
 		os.Remove(f.Name())
-		return nil, err
+		return nil, 0, err
 	}
 	var written int64
 	stalls, wait := 0, dbDownloadBackoff
@@ -492,13 +502,7 @@ func (r *recorder) download(ctx context.Context, rc io.ReadCloser, level int, mi
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return fail(err)
 	}
-	if err := r.verifyPinnedSnapshot(ctx, f, level, minTXID, maxTXID, offset, written); err != nil {
-		r.mu.Lock()
-		r.checkFailed = true
-		r.mu.Unlock()
-		return fail(err)
-	}
-	return &downloaded{ctx: ctx, File: f}, nil
+	return f, written, nil
 }
 
 func (r *recorder) verifyPinnedSnapshot(ctx context.Context, f *os.File, level int, lo, hi ltx.TXID, offset, written int64) error {

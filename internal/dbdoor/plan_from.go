@@ -71,61 +71,43 @@ func listLevel(ctx context.Context, rd ReplicaReader, level, limit int) (ListRes
 }
 
 // listing is a read-only litestream.ReplicaClient over rd that lists through
-// ListLevel. It lists each level once and keeps what it saw for the rest of
-// the one call it serves, so a plan and a history scan in that call read
-// the same snapshot of the replica. For an as-of plan it also does what the
-// CLI's recorder does over the door's listings: refuse a listing with no
-// times (ErrNoTimes) and remember the earliest file a restore could start
-// from.
+// ListLevel. It lists every level once, the uploads first and the snapshots
+// last (a merge meanwhile then shows a file twice, never not at all), and
+// keeps what it saw for the rest of the one call it serves, so a plan and a
+// history scan in that call read the same snapshot of the replica.
 type listing struct {
 	rd       ReplicaReader
-	asOf     bool
 	maxFiles int // files the call may list across every level; negative: no cap
 	mu       sync.Mutex
-	levels   map[int][]LTXFile // each level as first listed
-	listed   int               // files listed so far, every level
-	oldest   time.Time
+	levels   [][]LTXFile // each level as listed, from 0 up
+	listed   int         // files listed so far, every level
 }
 
 func (l *listing) Type() string               { return "carlos-db-listing" }
 func (l *listing) Init(context.Context) error { return nil }
 func (l *listing) SetLogger(*slog.Logger)     {}
 
-// files is level as first listed in this call, listing it now if it has not
-// been. Past maxFiles listed files it is ErrTooManyFiles.
+// files is level as listed in this call, listing whatever it has not yet.
+// Past maxFiles listed files it is ErrTooManyFiles.
 func (l *listing) files(ctx context.Context, level int) ([]LTXFile, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if fs, ok := l.levels[level]; ok {
-		return fs, nil
-	}
-	limit := -1
-	if l.maxFiles >= 0 {
-		limit = l.maxFiles - l.listed
-	}
-	out, err := listLevel(ctx, l.rd, level, limit)
-	if err != nil {
-		return nil, err
-	}
-	if l.levels == nil {
-		l.levels = map[int][]LTXFile{}
-	}
-	l.levels[level] = out.Files
-	l.listed += len(out.Files)
-	return out.Files, nil
-}
-
-// listAll lists every level, the uploads first and the snapshots last. A
-// file is removed only once a file at a higher level, or a newer snapshot,
-// holds its transactions, so in this order a compaction or a snapshot running
-// meanwhile cannot make a whole copy look as if a file were missing.
-func (l *listing) listAll(ctx context.Context) error {
-	for level := 0; level <= litestream.SnapshotLevel; level++ {
-		if _, err := l.files(ctx, level); err != nil {
-			return err
+	for len(l.levels) <= litestream.SnapshotLevel {
+		limit := -1
+		if l.maxFiles >= 0 {
+			limit = l.maxFiles - l.listed
 		}
+		out, err := listLevel(ctx, l.rd, len(l.levels), limit)
+		if err != nil {
+			return nil, err
+		}
+		l.levels = append(l.levels, out.Files)
+		l.listed += len(out.Files)
 	}
-	return nil
+	if level < 0 || level >= len(l.levels) {
+		return nil, nil
+	}
+	return l.levels[level], nil
 }
 
 func (l *listing) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
@@ -133,21 +115,68 @@ func (l *listing) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool
 	if err != nil {
 		return nil, err
 	}
-	if l.asOf {
-		l.mu.Lock()
-		defer l.mu.Unlock()
+	return fileIterator(fs, level, seek), nil
+}
+
+// judgeAt judges a restore to at from this listing (lease.AtMoment), reading
+// headers through rd, and dates its merged files for the plan and the restore
+// that follow. It answers RestorePlan.MayStopShort.
+func (l *listing) judgeAt(ctx context.Context, rd ReplicaReader, at time.Time) (bool, error) {
+	infos, err := l.infos(ctx)
+	if err != nil {
+		return false, err
+	}
+	m, err := lease.AtMoment(ctx, rd, infos, at)
+	if err != nil {
+		return false, err
+	}
+	l.keep(m.Files)
+	return m.MayStopShort, nil
+}
+
+// infos is every file listed. One without a time is ErrNoTimes.
+func (l *listing) infos(ctx context.Context) ([]ltx.FileInfo, error) {
+	var infos []ltx.FileInfo
+	for level := 0; level <= litestream.SnapshotLevel; level++ {
+		fs, err := l.files(ctx, level)
+		if err != nil {
+			return nil, err
+		}
 		for _, f := range fs {
 			if f.CreatedAt.IsZero() {
 				return nil, ErrNoTimes
 			}
-			if isHistoryStart(f) {
-				if l.oldest.IsZero() || f.CreatedAt.Before(l.oldest) {
-					l.oldest = f.CreatedAt
-				}
+			infos = append(infos, ltx.FileInfo{Level: f.Level, MinTXID: ltx.TXID(f.MinTXID), MaxTXID: ltx.TXID(f.MaxTXID), Size: f.Size, CreatedAt: f.CreatedAt})
+		}
+	}
+	return infos, nil
+}
+
+// keep takes the dates of infos, which infos gave.
+func (l *listing) keep(infos []ltx.FileInfo) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for level := range l.levels {
+		for i := range l.levels[level] {
+			l.levels[level][i].CreatedAt = infos[0].CreatedAt
+			infos = infos[1:]
+		}
+	}
+}
+
+// oldest is when the earliest file a restore can start from had arrived; zero
+// when there is none.
+func (l *listing) oldest() (oldest time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, fs := range l.levels {
+		for _, f := range fs {
+			if isHistoryStart(f) && (oldest.IsZero() || f.CreatedAt.Before(oldest)) {
+				oldest = f.CreatedAt
 			}
 		}
 	}
-	return fileIterator(fs, level, seek), nil
+	return oldest
 }
 
 func (l *listing) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
@@ -168,11 +197,50 @@ var _ litestream.ReplicaClient = (*listing)(nil)
 // rd directly: the newest copy when at is zero, else the copy holding every
 // file listed before at rounded down to its second. Its errors are
 // RestoreAsOf's: ErrNothingReplicated, a *BeforeHistoryError naming the
-// oldest point kept, ErrNoTimes. A newest copy the planner refuses with
-// every level listed is lease.ErrNoRestorableBackup; an error in the
-// listing itself is returned as it is.
+// oldest point kept, ErrNoTimes, and the refusal of a copy that would leave
+// newer work out (lease.CheckRestore) or of the moment (lease.AtMoment). A
+// newest copy the planner refuses with every level listed is
+// lease.ErrNoRestorableBackup; an error in the listing itself is returned as
+// it is.
 func PlanFrom(ctx context.Context, rd ReplicaReader, at time.Time) (RestorePlan, error) {
-	return planFrom(ctx, &listing{rd: rd, asOf: !at.IsZero(), maxFiles: -1}, at)
+	return planChecked(ctx, &listing{rd: rd, maxFiles: -1}, at)
+}
+
+// planChecked is planFrom and the hidden-files check over the same listing. A
+// moment is judged first, since that dates the files the plan goes by.
+func planChecked(ctx context.Context, l *listing, at time.Time) (RestorePlan, error) {
+	if !at.IsZero() {
+		short, err := l.judgeAt(ctx, l, asOf(at))
+		if err != nil {
+			return RestorePlan{}, err
+		}
+		p, err := planFrom(ctx, l, at)
+		if err != nil {
+			return RestorePlan{}, err
+		}
+		p.MayStopShort = short
+		return p, nil
+	}
+	p, err := planFrom(ctx, l, at)
+	if err != nil {
+		return RestorePlan{}, err
+	}
+	if err := lease.CheckRestore(ctx, l, 0); err != nil {
+		return RestorePlan{}, err
+	}
+	return p, nil
+}
+
+// asOf is the bound litestream is given for a copy as of at: its whole
+// second, never the zero time that means the newest copy.
+func asOf(at time.Time) time.Time {
+	if at.IsZero() {
+		return at
+	}
+	if at = at.Truncate(time.Second); at.Before(EarliestAsOf) {
+		return EarliestAsOf
+	}
+	return at
 }
 
 // PlanListed plans the newest copy exactly as PlanFrom(ctx, rd,
@@ -188,7 +256,7 @@ func PlanFrom(ctx context.Context, rd ReplicaReader, at time.Time) (RestorePlan,
 // type assertion.
 func PlanListed(ctx context.Context, rd ReplicaReader) (RestorePlan, ReplicaReader, error) {
 	l := &listing{rd: rd, maxFiles: -1}
-	plan, err := planFrom(ctx, l, time.Time{})
+	plan, err := planChecked(ctx, l, time.Time{})
 	if err != nil {
 		return RestorePlan{}, nil, err
 	}
@@ -209,24 +277,15 @@ func (r listedReader) OpenLTXFile(ctx context.Context, level int, minTXID, maxTX
 // planFrom is PlanFrom over a listing the caller made, so the caller can
 // read the same listing afterwards.
 func planFrom(ctx context.Context, l *listing, at time.Time) (RestorePlan, error) {
-	var ts time.Time
-	if !at.IsZero() {
-		if at.Truncate(time.Second).Before(EarliestAsOf) {
-			at = EarliestAsOf
-		}
-		ts = at.Truncate(time.Second)
-	}
-	if err := l.listAll(ctx); err != nil {
+	ts := asOf(at)
+	// The first call lists every level, so an error in the listing ends here.
+	if _, err := l.files(ctx, 0); err != nil {
 		return RestorePlan{}, err
 	}
 	infos, err := litestream.CalcRestorePlan(ctx, l, 0, ts, slog.Default())
 	switch {
-	case errors.Is(err, ErrNoTimes):
-		return RestorePlan{}, ErrNoTimes
 	case errors.Is(err, litestream.ErrTxNotAvailable) || errors.Is(err, litestream.ErrNoSnapshots):
-		l.mu.Lock()
-		oldest := l.oldest
-		l.mu.Unlock()
+		oldest := l.oldest()
 		if !ts.IsZero() && !oldest.IsZero() {
 			if !oldest.Before(ts) {
 				return RestorePlan{}, &BeforeHistoryError{Oldest: historyBoundary(oldest)}
@@ -255,7 +314,8 @@ func planFrom(ctx context.Context, l *listing, at time.Time) (RestorePlan, error
 // time.Time{}) does, and finds where the kept history starts: the earliest
 // --at a restore accepts, by the rule the CLI restore names in its
 // *BeforeHistoryError. Both come from one listing of each level, so they
-// describe the same moment of the replica.
+// describe the same moment of the replica. It is a display of the copy, not a
+// restore, so nothing is refused for files it would leave out.
 //
 // It lists at most maxFiles files across every level and stops with
 // ErrTooManyFiles past that (a maxFiles below 1 admits none). An empty
@@ -268,21 +328,15 @@ func PositionAndHistory(ctx context.Context, rd ReplicaReader, maxFiles int) (pl
 	if err != nil {
 		return RestorePlan{}, time.Time{}, false, err
 	}
-	var oldest time.Time
-	for level := 0; level <= litestream.SnapshotLevel; level++ {
-		fs, err := l.files(ctx, level)
-		if err != nil {
-			return RestorePlan{}, time.Time{}, false, err
-		}
-		for _, f := range fs {
-			if f.CreatedAt.IsZero() {
-				return plan, time.Time{}, false, nil
-			}
-			if isHistoryStart(f) && (oldest.IsZero() || f.CreatedAt.Before(oldest)) {
-				oldest = f.CreatedAt
-			}
-		}
+	infos, err := l.infos(ctx)
+	if errors.Is(err, ErrNoTimes) {
+		return plan, time.Time{}, false, nil
 	}
+	if err != nil {
+		return RestorePlan{}, time.Time{}, false, err
+	}
+	l.keep(lease.DateMerged(infos)) // as a restore to a moment dates them
+	oldest := l.oldest()
 	if oldest.IsZero() {
 		return plan, time.Time{}, false, nil
 	}

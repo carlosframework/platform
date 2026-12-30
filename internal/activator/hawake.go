@@ -654,8 +654,8 @@ func (b *ExecBackend) haRestorePrelude(ctx context.Context, rt registry.Route) e
 // host that has one is only ever taken in generations mode, so its wake
 // is refused (lock_not_generations, paged); with none, the local copy is
 // kept only on proof (hafresh.DecideKeep over v, the view the acquire
-// classified), and anything else sets it aside and restores the database
-// and the files into a clean tree. A local state that cannot be read
+// classified). Anything else restores the database and the files into a clean
+// tree, and sets the local copy aside once the backup isn't refused. A local state that cannot be read
 // restores. Every error fails the wake, and fresh is false on every error
 // path.
 func (b *ExecBackend) restoreHA(ctx context.Context, rt registry.Route, v hafresh.View, first bool) (fresh bool, err error) {
@@ -707,13 +707,15 @@ func (b *ExecBackend) restoreHA(ctx context.Context, rt registry.Route, v hafres
 		b.stageWakeFiles(rt, base)
 		return false, nil
 	}
-	if err := b.setAside(p, host); err != nil {
-		return false, fmt.Errorf("%s: set aside the local copy: %w", host, err)
-	}
 	// From the root, without reading head.json again: this wake read it
 	// above (refuseHeadWithoutGenerations) and found none, and none can
 	// appear while it holds the lock. One head.json GET per wake.
-	restored, err := restoreRootReplica(ctx, p.dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
+	restored, err := restoreRootReplica(ctx, p.dbPath, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region, func() error {
+		if err := b.setAside(p, host); err != nil {
+			return fmt.Errorf("%s: set aside the local copy: %w", host, err)
+		}
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}

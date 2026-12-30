@@ -420,7 +420,7 @@ func (w *movesWorker) offlineTakeSeal(ctx context.Context, s release.Store, rec 
 	if err != nil {
 		return seal, fmt.Errorf("list the replica: %w", err)
 	}
-	switch err := w.offlineRestorable(ctx, rec, bucket, srcPrefix, objs); {
+	switch err := w.offlineRestorable(ctx, rec, bucket, srcPrefix, region, objs); {
 	case errors.Is(err, lease.ErrNoRestorableBackup):
 		return seal, &sealRefusal{item: "db", Reason: backupDoesNotRestore(host)}
 	case err != nil:

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -243,8 +244,8 @@ func TestALeftoverOfAnotherHostRefusesNothing(t *testing.T) {
 
 var noBackup = "the backup of " + offHost + " cannot be restored as it is, so it cannot be moved. see the offline move runbook"
 
-// spoilCases are the replicas a listing alone condemns, and the cause each
-// leaves in the box's log.
+// spoilCases are the replicas no restore may use, and the cause each leaves
+// in the box's log. All but the last two are condemned by their listing.
 var spoilCases = []struct {
 	name  string
 	spoil func(lw *landWorld, loc string)
@@ -258,6 +259,47 @@ var spoilCases = []struct {
 	{"a file cut short", func(lw *landWorld, loc string) {
 		lw.s3.f.Put(sealIE, loc+lw.ltxIn(sealIE, loc)[0], []byte("short"))
 	}, lease.ErrShortBackupFile},
+	{"files a restore would leave out", func(lw *landWorld, loc string) {
+		files := lw.ltxIn(sealIE, loc)
+		_, newest, err := ltx.ParseFilename(filepath.Base(files[len(files)-1]))
+		if err != nil {
+			lw.t.Fatal(err)
+		}
+		lw.s3.f.Put(sealIE, loc+"0009/"+ltx.FormatFilename(1, newest+5), backupFile(lw.t, 1, newest+5, lw.s3.f.Now().Add(-time.Hour)))
+	}, lease.ErrHiddenFiles},
+	// The store says that the file was there before the snapshot; its header,
+	// that it was made after it. A landing's copy has only the header.
+	{"files only the landing would refuse", func(lw *landWorld, loc string) {
+		files := lw.ltxIn(sealIE, loc)
+		_, newest, err := ltx.ParseFilename(filepath.Base(files[len(files)-1]))
+		if err != nil {
+			lw.t.Fatal(err)
+		}
+		lw.s3.f.Put(sealIE, loc+"0000/"+ltx.FormatFilename(newest+1, newest+1), backupFile(lw.t, newest+1, newest+1, lw.s3.f.Now().Add(time.Hour)))
+		lw.s3.f.Advance(3 * time.Second)
+		lw.s3.f.Put(sealIE, loc+"0009/"+ltx.FormatFilename(1, newest+5), backupFile(lw.t, 1, newest+5, lw.s3.f.Now()))
+	}, lease.ErrHiddenFiles},
+}
+
+// backupFile is a backup file of lo to hi with one page, made at made.
+func backupFile(t *testing.T, lo, hi ltx.TXID, made time.Time) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 1,
+		MinTXID: lo, MaxTXID: hi, Timestamp: made.UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 // newSpoilWorld is a source with a replica of several files, 23 rows, and the

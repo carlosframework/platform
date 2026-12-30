@@ -1,6 +1,7 @@
 package activator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/lease/leasetest"
 	"github.com/carlosframework/platform/internal/lease/locktest"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -151,7 +154,12 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 	}
 	setKnob(t, &restoreReplica, restore)
 	// restoreHA's root restore (no second head.json read) counts the same.
-	setKnob(t, &restoreRootReplica, restore)
+	setKnob(t, &restoreRootReplica, func(ctx context.Context, dbPath, bucket, prefix, region string, clear func() error) (bool, error) {
+		if err := clear(); err != nil {
+			return false, err
+		}
+		return restore(ctx, dbPath, bucket, prefix, region)
+	})
 	haFixtures.Store(b, h)
 	t.Cleanup(func() { haFixtures.Delete(b) })
 	return b, rt
@@ -769,6 +777,46 @@ func TestRestoreHANoMarkerRemovesStaleEnv(t *testing.T) {
 	}
 	if restoreCalls(b) != 1 {
 		t.Fatal("no restore")
+	}
+}
+
+// A start that is refused leaves the box's own copy where it is, however often
+// it is tried: that one can be the only whole copy.
+func TestRestoreHARefusedKeepsTheBoxsCopy(t *testing.T) {
+	t.Run("newer files left out", func(t *testing.T) { refusedKeepsTheBoxsCopy(t, lease.ErrHiddenFiles) })
+	t.Run("no first file", func(t *testing.T) {
+		refusedKeepsTheBoxsCopy(t, lease.ErrNoChainStart, "/0009/", "/0000/0000000000000001-")
+	})
+	t.Run("a gap", func(t *testing.T) { refusedKeepsTheBoxsCopy(t, lease.ErrChainGap, "/0009/", "/0000/0000000000000003-") })
+}
+
+func refusedKeepsTheBoxsCopy(t *testing.T, want error, gone ...string) {
+	t.Helper()
+	b, rt := haBackend(t, "shop.example.com")
+	writeDBAndRecord(t, b, rt, hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: haFixOf(b).lifetime, TXID: 5, Clean: true})
+	was, err := os.ReadFile(dbPathOf(b, rt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := leasetest.NewVersionedBucket()
+	m.AddBucket(b.Cfg.Bucket)
+	for key := range leasetest.PutRefusedBackup(t, m, b.Cfg.Bucket, b.Cfg.hibernatePrefix(rt.Host), true) {
+		if slices.ContainsFunc(gone, func(g string) bool { return strings.Contains(key, g) }) {
+			m.BareDelete(b.Cfg.Bucket, key)
+		}
+	}
+	handler, _ := leasetest.NewS3Server(m)
+	s3 := httptest.NewServer(handler)
+	t.Cleanup(s3.Close)
+	t.Setenv("CARLOS_S3_ENDPOINT", s3.URL)
+	setKnob(t, &restoreRootReplica, lease.RestoreRoot)
+	for n := range 3 {
+		if _, err := b.restoreHA(t.Context(), rt, markerView("b", "i-b", haFixOf(b).lifetime, 5, true), false); !errors.Is(err, want) || !errors.Is(err, lease.ErrNoRestorableBackup) {
+			t.Fatalf("start %d: %v", n+1, err)
+		}
+		if now, err := os.ReadFile(dbPathOf(b, rt)); err != nil || !bytes.Equal(now, was) || exists(dbPathOf(b, rt)+".stale") {
+			t.Fatalf("after start %d the box's copy isn't where it was: %v", n+1, err)
+		}
 	}
 }
 

@@ -266,6 +266,11 @@ func TestDBRestoreErrorsNameTheirCause(t *testing.T) {
 		// Files with no chain start are a damaged backup, never "nothing
 		// replicated" (#2053).
 		{fmt.Errorf("dbdoor: %w", lease.ErrNoRestorableBackup), "no snapshot or first file"},
+		// A backup that would give back older data (#2137). No other time is
+		// suggested.
+		{fmt.Errorf("dbdoor: %w", &lease.HiddenError{}), "docs/refused-backup-runbook.md"},
+		{fmt.Errorf("dbdoor: %w", &lease.HiddenError{Moment: true}), "Leave out --at"},
+		{fmt.Errorf("dbdoor: %w", &lease.MomentGapError{}), "Leave out --at"},
 		{dbdoor.ErrCheckFailed, "integrity check"},
 		{os.ErrNotExist, "changed while it was being read"},
 	}

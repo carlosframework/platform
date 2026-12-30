@@ -109,6 +109,15 @@ func (f *LockFixture) PutObject(key string, body []byte) {
 	f.storeLocked(key, body)
 }
 
+// PutObjectAt is PutObject of an object that was last modified at at.
+func (f *LockFixture) PutObjectAt(key string, body []byte, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o := f.storeLocked(key, body)
+	o.modified = at.UTC()
+	f.objects[key] = o
+}
+
 // LockBody is prefix's lock.json as stored now, nil when there is none.
 func (f *LockFixture) LockBody(prefix string) []byte {
 	f.mu.Lock()

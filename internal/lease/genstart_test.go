@@ -1,6 +1,7 @@
 package lease_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/superfly/ltx"
@@ -643,4 +646,121 @@ func TestPlanStartRefusesHeadMissing(t *testing.T) {
 	}
 	// With root LTX files the root is planned as before, g- subtrees or not
 	// (TestPlanStartRootSkipsEverythingButItsLTX).
+}
+
+// ltxAt is a file of min to max with every page, that its box made at made.
+func ltxAt(t *testing.T, min, max uint64, made time.Time) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 1,
+		MinTXID: ltx.TXID(min), MaxTXID: ltx.TXID(max), Timestamp: made.UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// The first start in generations copies from the root, where any number of
+// boxes wrote. A lost box's snapshot can hide the next one's uploads there,
+// and nothing judges what the new generation holds later, so nothing is
+// copied. A generation has one writer, and is not read.
+func TestPlanStartRefusesHiddenFilesAtTheRoot(t *testing.T) {
+	day := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	type file struct {
+		ltxSpec
+		made time.Duration // after day
+	}
+	lost := []file{{ltxSpec{0, 1, 40}, 0}, {ltxSpec{9, 1, 50}, time.Hour}}
+	next := append(slices.Clone(lost), file{ltxSpec{0, 41, 50}, 2 * time.Hour}, file{ltxSpec{0, 51, 51}, 2*time.Hour + 1})
+	own := append(slices.Clone(lost), file{ltxSpec{0, 41, 50}, time.Hour - time.Minute}, file{ltxSpec{0, 51, 51}, 2 * time.Hour})
+	for _, tc := range []struct {
+		name  string
+		gen   string
+		files []file
+		spoil string // a key whose body is no backup file
+		fails bool   // the store
+		want  string
+		opens int
+
+		leftOut uint64
+	}{
+		{name: "the next box's uploads are under the lost box's snapshot", files: next, want: lease.RefuseHiddenFiles, opens: 2},
+		{name: "the snapshot's own box uploaded them late", files: own, opens: 2},
+		{name: "a file under it can't be read as one", files: next, spoil: ltxKey(replicagen.Root, 0, 41, 50), want: lease.RefuseHiddenFiles, opens: 2},
+		{name: "the store doesn't answer", files: next, fails: true, want: "error", opens: 1},
+		// It isn't read, and what it holds above the end is said to be left out.
+		{name: "a start below the snapshot", files: append(slices.Clone(lost), file{ltxSpec{0, 41, 45}, 2 * time.Hour}), leftOut: 50},
+		{name: "a generation", gen: gsFrom, files: next},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.gen == "" {
+				tc.gen = replicagen.Root
+			}
+			m := newGenBucket()
+			for _, f := range tc.files {
+				k := ltxKey(tc.gen, f.level, f.min, f.max)
+				body := ltxAt(t, f.min, f.max, day.Add(f.made))
+				if k == tc.spoil {
+					body = make([]byte, 4096)
+				}
+				m.Put(gsBucket, k, body)
+			}
+			vs := &openCounter{VersionedStore: m, fails: tc.fails}
+			head, found := lease.Head{}, false
+			if tc.gen != replicagen.Root {
+				head, found = genHead(tc.gen), true
+			}
+			p, err := lease.PlanStart(t.Context(), vs, gsBucket, gsLoc, head, found, 0)
+			var r *lease.StartRefusal
+			switch {
+			case tc.want == "error":
+				if err == nil || errors.As(err, &r) || errors.Is(err, lease.ErrNoRestorableBackup) {
+					t.Errorf("err = %v, want one that asks again", err)
+				}
+			case tc.want != "":
+				wantRefusal(t, err, tc.want)
+				if !errors.Is(err, lease.ErrNoRestorableBackup) || len(p.Files) > 0 {
+					t.Errorf("%v, with %d files planned", err, len(p.Files))
+				}
+			case err != nil:
+				t.Error(err)
+			}
+			if p.LeftOut != tc.leftOut {
+				t.Errorf("left out up to %d, want %d", p.LeftOut, tc.leftOut)
+			}
+			if vs.opens != tc.opens {
+				t.Errorf("%d files opened, want %d", vs.opens, tc.opens)
+			}
+		})
+	}
+}
+
+// openCounter counts the exact versions opened.
+type openCounter struct {
+	lease.VersionedStore
+	mu    sync.Mutex
+	opens int
+	fails bool
+}
+
+func (c *openCounter) OpenVersion(ctx context.Context, bucket, key, id string) (io.ReadCloser, error) {
+	c.mu.Lock()
+	c.opens++
+	c.mu.Unlock()
+	if id == "" {
+		return nil, errors.New("opened without a version")
+	}
+	if c.fails {
+		return nil, errors.New("503")
+	}
+	return c.VersionedStore.OpenVersion(ctx, bucket, key, id)
 }

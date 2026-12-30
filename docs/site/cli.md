@@ -5287,6 +5287,19 @@ names.
 carlos ops ha-generations point shop.example.com --gen g-00000000000000000005 --accept-loss-after 120
 ```
 
+`allow-start` is for an instance that was not started because its backup
+holds newer files that a restore would leave out. Run it on a box as the
+carlos user. It only reads: it prints those files, what they show about which
+box wrote them, and who holds the instance's lock. With `--dir <new directory>`
+it also makes two databases to look at, each with a code: the newest copy, and
+the newest without that snapshot or a later one. With
+`--copy <set-aside/folder>` it says whether that copy of the backup is whole. It
+never says that a start is safe. What to do next is in `docs/refused-backup-runbook.md`.
+
+```sh
+carlos ops allow-start shop.example.com --dir /data/allow-start-1
+```
+
 - `plain-probe`: check, from this box, that its data bucket takes daily copies
   and refuses to change or delete them. Saves the result in the bucket for
   plain-verify to read.

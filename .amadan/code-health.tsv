@@ -1228,6 +1228,7 @@ sleep	internal/lease	TestRenewDeadlineStartsBeforeRemoteRequest	time.Sleep	2
 sleep	internal/lease	TestRenewalExpiryStartsAtItsCheck	time.Sleep	2
 sleep	internal/lease	TestRootPausedHolderStopWitness	time.Sleep	2
 sleep	internal/lease	TestRootRenewalAgainstRealS3	time.Sleep	1
+sleep	internal/lease	later	time.Sleep	1	# raised: the hidden-files check compares when backup files were made, and litestream stamps them from the real clock
 sleep	internal/lease	lmRun	time.Sleep	1	# raised: a slow first upload has to outlast litestream's fixed one-second monitor retry, and nothing signals that retry (as awaitOpenPasses)
 sleep	internal/lease	pausedHolderChild	time.Sleep	2
 sleep	internal/lease	pausedWitnessChild	time.Sleep	1

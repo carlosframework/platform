@@ -117,6 +117,7 @@ func (sw *sealWorld) arm(b *offBox) {
 	// armMovesPass's head.json question (spec §6.3).
 	c.HasHead = lease.HasHead
 	// armMovesPass's Checkpoint, as it is wired there.
+	c.CheckReplica = lease.CheckReplica
 	c.Checkpoint = func(ctx context.Context, dbPath string) error {
 		host := strings.TrimSuffix(filepath.Base(dbPath), ".db")
 		rep, err := lease.ReplicateWithLease(ctx, dbPath, sealIE, activator.HibernatePrefix(sealPrefix, host), sealIERegion)
