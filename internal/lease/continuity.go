@@ -78,12 +78,19 @@ func recordPath(dbPath string) (dir, path string, ok bool) {
 	if dir == "" {
 		return "", "", false
 	}
+	path, err := pathRecord(dir, dbPath)
+	return dir, path, err == nil
+}
+
+// pathRecord is dbPath's file in dir: a name derived from the cleaned
+// absolute path.
+func pathRecord(dir, dbPath string) (string, error) {
 	abs, err := filepath.Abs(dbPath)
 	if err != nil {
-		return "", "", false
+		return "", err
 	}
 	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
-	return dir, filepath.Join(dir, hex.EncodeToString(sum[:16])+".json"), true
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json"), nil
 }
 
 // cleanRecord is the state a clean close left: the database it is for,
@@ -149,10 +156,24 @@ func isContinuous(dbPath string) bool {
 	return ok && now == rec
 }
 
+// closedProven records a close whose last changes are proven uploaded: the
+// clean record, and the open save mark removed when the lease held to the
+// end (held). A lease lost on the way may mean another box has written the
+// replica since, so its mark stays.
+func closedProven(dbPath string, held bool) {
+	if err := recordClean(dbPath); err != nil {
+		log.Printf("lease: %s: clean record: %v (the next start snapshots)", dbPath, err)
+	}
+	if !held {
+		return
+	}
+	if err := clearOpenSave(dbPath); err != nil {
+		log.Printf("lease: %s: open save mark: %v (it stays)", dbPath, err)
+	}
+}
+
 // recordClean writes the clean record for dbPath's files as they are now.
 // Called only after a final sync and a store close that both succeeded.
-// The temporary file is a fresh one (O_EXCL), and the rename replaces
-// whatever is at the record's name rather than following it.
 func recordClean(dbPath string) error {
 	dir, path, ok := recordPath(dbPath)
 	if !ok {
@@ -166,6 +187,13 @@ func recordClean(dbPath string) error {
 	if err != nil {
 		return err
 	}
+	return putWhole(dir, path, raw)
+}
+
+// putWhole puts raw at path in dir, durably and whole. The temporary
+// file is a fresh one (O_EXCL), and the rename replaces whatever is at the
+// record's name rather than following it.
+func putWhole(dir, path string, raw []byte) error {
 	f, err := os.CreateTemp(dir, ".clean-*.tmp")
 	if err != nil {
 		return err
@@ -211,6 +239,27 @@ type Protection struct {
 	continuous bool
 	db         *sql.DB
 	tx         *sql.Tx
+	// marked is that this start wrote the database's open save mark, and
+	// found is the files as it found them, known when seen (opensave.go).
+	marked, seen bool
+	found        fileState
+}
+
+// giveBack drops a start that will not reach Replicate, and with it the mark
+// it wrote if nothing has written the database since. A mark that was there
+// before is someone else's.
+func (p *Protection) giveBack() {
+	if p == nil {
+		return
+	}
+	if p.marked && p.seen {
+		if now, ok := filesNow(p.path); ok && now == p.found {
+			if err := clearOpenSave(p.path); err != nil {
+				log.Printf("lease: %s: open save mark: %v (it stays)", p.path, err)
+			}
+		}
+	}
+	p.Release()
 }
 
 // Continuous reports whether the database was exactly as its last clean
@@ -260,13 +309,21 @@ func ProtectStart(dbPath string) (*Protection, error) {
 // continuous. The record is deleted before protect returns.
 func protect(dbPath string) (*Protection, error) {
 	p := &Protection{path: dbPath}
+	var err error
+	if p.marked, err = markOpenSave(dbPath); err != nil {
+		return nil, fmt.Errorf("lease: mark %s: %w", dbPath, err)
+	}
+	if p.marked {
+		p.found, p.seen = filesNow(dbPath)
+	}
 	pinned, err := p.pin()
 	if err != nil {
+		p.giveBack()
 		return nil, fmt.Errorf("lease: pin %s: %w", dbPath, err)
 	}
 	p.continuous = pinned && isContinuous(dbPath)
 	if err := clearClean(dbPath); err != nil {
-		p.Release()
+		p.giveBack()
 		return nil, fmt.Errorf("lease: clear the clean record of %s: %w", dbPath, err)
 	}
 	return p, nil
@@ -280,17 +337,22 @@ func (p *Protection) Drop() {
 		return
 	}
 	starts.Lock()
-	if starts.m[p.path] == p {
+	pending := starts.m[p.path] == p
+	if pending {
 		delete(starts.m, p.path)
 	}
 	starts.Unlock()
+	if pending {
+		p.giveBack()
+		return
+	}
 	p.Release()
 }
 
 // ReleaseStart drops dbPath's pending protection, if any: a start that
 // will not reach Replicate.
 func ReleaseStart(dbPath string) {
-	takeStart(dbPath).Release()
+	takeStart(dbPath).giveBack()
 }
 
 func takeStart(dbPath string) *Protection {
@@ -361,6 +423,10 @@ func beginContinuity(dbPath string) (*Protection, bool, error) {
 	if err != nil {
 		if cerr := clearClean(dbPath); cerr != nil {
 			return nil, false, fmt.Errorf("lease: clear the clean record of %s: %w", dbPath, cerr)
+		}
+		// Whatever runs has run unprotected: the mark is not optional.
+		if _, merr := markOpenSave(dbPath); merr != nil {
+			return nil, false, fmt.Errorf("lease: mark %s: %w", dbPath, merr)
 		}
 		log.Printf("lease: %s: %v (the start takes a full image)", dbPath, err)
 		return nil, false, nil

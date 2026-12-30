@@ -298,6 +298,7 @@ func setStartRecords(eb *activator.ExecBackend, dd string) {
 	if err := lease.SetContinuityDir(filepath.Join(dd, ".continuity")); err != nil {
 		log.Printf("agent: continuity records: %v (every start takes a full image)", err)
 	}
+	setOpenSaves(dd)
 	// The local copies crashes left behind (#2176): the metrics loop
 	// raises ha_crash_copy from the same directory.
 	eb.CrashDir = crashDir(dd)
@@ -4942,6 +4943,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 		// The starts this box refuses for want of a database, and the
 		// instances it has seen a saved copy of (#1969). Private Metrics.
 		savedCopyProbe(&p, svc)
+		if svc != nil {
+			p.InstancesRunning = svc.InstancesRunning
+		}
 		p.HAReadiness = armedHAReadiness.report(routes)
 		// Builds the root pass rolled back (D1), as the metrics loop's
 		// refusal watch last read them. Private Metrics only: hosts.
@@ -5083,6 +5087,9 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 		box.Label = labelOverride
 	}
 	stampManaged(&box)
+	// After the routes: an instance that left them since is still running or
+	// marked.
+	box.ManagedOpenSaves = managedOpenSaves(p.InstancesRunning)
 	if p.NameRegion != "" {
 		box.Name = status.DisplayName(box.Label, p.NameRegion)
 	}

@@ -1824,7 +1824,7 @@ func TestManagedLostSuspicion(t *testing.T) {
 				t.Fatal(err)
 			}
 			unlock := g.s.lockFleet("shop")
-			err := g.s.beginManagedRemovalHeld(ctx, g.box(label), managedRemovalMember, "member@example.com", d, T)
+			err := g.s.beginManagedRemovalHeld(ctx, g.box(label), managedRemovalMember, "member@example.com", d, nil, T)
 			if err == nil && label == "box-3" {
 				err = g.s.stopManagedRemoval(ctx, g.box(label), managedStopNoReport, T.Add(15*time.Minute))
 			}

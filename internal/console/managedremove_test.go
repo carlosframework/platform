@@ -184,7 +184,7 @@ func newRemovalRig(t *testing.T) *removalRig {
 func (g *removalRig) begin(at time.Time) {
 	g.t.Helper()
 	unlock := g.s.lockFleet(g.b.Fleet)
-	err := g.s.beginManagedRemovalHeld(context.Background(), g.box(), managedRemovalMember, "member@example.com", g.drain, at)
+	err := g.s.beginManagedRemovalHeld(context.Background(), g.box(), managedRemovalMember, "member@example.com", g.drain, nil, at)
 	unlock()
 	if err != nil {
 		g.t.Fatal(err)
@@ -1003,7 +1003,7 @@ func TestManagedRemovalHostClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock := g.s.lockFleet(g.b.Fleet)
-	err := g.s.beginManagedRemovalHeld(context.Background(), g.box(), managedRemovalMember, "member@example.com", g.drain, g.t0)
+	err := g.s.beginManagedRemovalHeld(context.Background(), g.box(), managedRemovalMember, "member@example.com", g.drain, nil, g.t0)
 	unlock()
 	if !errors.Is(err, errManagedHostClaim) {
 		t.Fatal(err)
@@ -1076,7 +1076,7 @@ func TestManagedRemovalIdempotentBegin(t *testing.T) {
 		g.step(g.t0.Add(time.Duration(i) * time.Minute))
 	}
 	unlock := g.s.lockFleet(g.b.Fleet)
-	err := g.s.beginManagedRemovalHeld(context.Background(), g.box(), managedRemovalMember, "member@example.com", g.drain+1, g.t0.Add(time.Hour))
+	err := g.s.beginManagedRemovalHeld(context.Background(), g.box(), managedRemovalMember, "member@example.com", g.drain+1, nil, g.t0.Add(time.Hour))
 	unlock()
 	if !errors.Is(err, errManagedRemoveDrain) {
 		t.Fatal(err)
@@ -1349,7 +1349,7 @@ func TestManagedBoxRemoveDoor(t *testing.T) {
 		}
 		unlock := g.s.lockFleet(g.b.Fleet)
 		f, _ := g.reg.GetFleet(g.b.Fleet)
-		_, _, err := g.s.removeManagedBoxHeld(context.Background(), f, g.b.Label, "member@example.com", managedRemovalMember, nil, g.t0)
+		_, _, err := g.s.removeManagedBoxHeld(context.Background(), f, g.b.Label, "member@example.com", managedRemovalMember, nil, nil, g.t0)
 		unlock()
 		if !errors.Is(err, errManagedRemoveHostClaim) {
 			t.Fatal(err)
@@ -2776,5 +2776,226 @@ func TestPlaceGateReadFails(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "console: place abc/blog: read the removal gate of fleet shop:") {
 		t.Fatalf("no log:\n%s", logs)
+	}
+}
+
+// beatSaves is a report with nothing running that names the instances with
+// an unfinished last save; nil is a box from before the report.
+func (g *removalRig) beatSaves(saves *status.OpenSaves) {
+	g.t.Helper()
+	zero := 0
+	readyBeatIn(g.t, g.st.Store, g.b, status.Box{Label: g.b.Label, GeneratedAt: time.Now().UTC(), ManagedHold: g.hid(),
+		ManagedHeldActive: &zero, ManagedOpenSaves: saves})
+}
+
+func openSaves(at time.Time, hosts ...string) *status.OpenSaves {
+	o := &status.OpenSaves{Instances: map[string]time.Time{}}
+	for _, h := range hosts {
+		o.Instances[h] = at
+	}
+	return o
+}
+
+// steps runs the worker each minute for the whole wait from from.
+func (g *removalRig) steps(from time.Time) (b managedBox) {
+	g.t.Helper()
+	for i := 0; i <= 15; i++ {
+		b = g.step(from.Add(time.Duration(i) * time.Minute))
+	}
+	return b
+}
+
+// removeLosing is a member's request to remove the box, accepting lost.
+func (g *removalRig) removeLosing(lost acceptedUnsaved, at time.Time) error {
+	g.t.Helper()
+	f, err := g.reg.GetFleet(g.b.Fleet)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	unlock := g.s.lockFleet(g.b.Fleet)
+	defer unlock()
+	_, stuck, err := g.s.removeManagedBoxHeld(context.Background(), f, g.b.Label, "member@example.com", managedRemovalMember, nil, lost, at)
+	if len(stuck) > 0 {
+		g.t.Fatal("stuck", stuck)
+	}
+	return err
+}
+
+// TestManagedRemovalWaitsForOpenSaves: a box whose apps have all stopped but
+// that may hold an instance's last changes alone keeps its machine (#457).
+func TestManagedRemovalWaitsForOpenSaves(t *testing.T) {
+	g := newRemovalRig(t)
+	opened := g.t0.Add(-time.Hour)
+	g.step(g.t0)
+	g.beatSaves(openSaves(opened, "a.example.com"))
+	if b := g.step(g.t0.Add(time.Minute)); b.State != "ready" || !b.Removal.DrainedAt.IsZero() {
+		t.Fatalf("drained over an unfinished save: %s %+v", b.State, b.Removal)
+	}
+	g.beatSaves(&status.OpenSaves{Unread: true})
+	if b := g.step(g.t0.Add(2 * time.Minute)); b.State != "ready" {
+		t.Fatalf("drained on a box that could not read its saves: %+v", b.Removal)
+	}
+	g.beatSaves(nil)
+	if b := g.step(g.t0.Add(3 * time.Minute)); b.State != "ready" {
+		t.Fatalf("drained on a box that stopped speaking of saves: %+v", b.Removal)
+	}
+	g.wantKept()
+	g.beatSaves(openSaves(opened))
+	if b := g.step(g.t0.Add(4 * time.Minute)); b.State != "terminating" {
+		t.Fatalf("saved: %s %+v", b.State, b.Removal)
+	}
+}
+
+// TestManagedRemovalStoppedOverOpenSaves: the stop names the instances, a
+// re-run asks about the ones still open, and only accepting exactly those
+// ends the machine.
+func TestManagedRemovalStoppedOverOpenSaves(t *testing.T) {
+	logs := captureLog(t)
+	g := newRemovalRig(t)
+	opened := g.t0.Add(-time.Hour)
+	g.beatSaves(openSaves(opened, "a.example.com", "b.example.com"))
+	b := g.steps(g.t0)
+	if b.State != "ready" || b.Removal.Stopped != managedStopSavesOpen {
+		t.Fatalf("at the cap: %s %+v", b.State, b.Removal)
+	}
+	if !strings.Contains(logs.String(), "stopped after 15 minutes: saves_open (records naming the box: 0; last report: held_active 0, registry 0, running 0, open saves 2)") {
+		t.Fatalf("the log does not say why:\n%s", logs)
+	}
+	if note := managedBoxNote(b); !strings.Contains(note, "a.example.com, b.example.com") {
+		t.Fatalf("show says %q", note)
+	}
+
+	// b finished since; a's agent has restarted, which changes nothing.
+	again := g.t0.Add(time.Hour)
+	g.beatSaves(openSaves(opened, "a.example.com"))
+	var refused *openSavesError
+	if err := g.removeLosing(nil, again); !errors.As(err, &refused) || len(refused.Instances) != 1 || refused.Instances[0].Host != "a.example.com" || !refused.Instances[0].CreatedAt.Equal(opened) {
+		t.Fatalf("the re-run: %v %+v", err, refused)
+	}
+	if g.box().Removal.Stopped != managedStopSavesOpen {
+		t.Fatal("a refused re-run changed the removal")
+	}
+	other := acceptedUnsaved{{Host: "a.example.com", CreatedAt: opened.Add(time.Second)}}
+	if err := g.removeLosing(other, again); !errors.As(err, &refused) {
+		t.Fatalf("accepting another start's changes: %v", err)
+	}
+	g.wantKept()
+	if err := g.removeLosing(refused.Instances, again); err != nil {
+		t.Fatal(err)
+	}
+	// A save that opens after the acceptance is not covered by it.
+	g.beatSaves(openSaves(opened.Add(time.Minute), "a.example.com"))
+	if b = g.step(again); b.State != "ready" {
+		t.Fatalf("a later save of the same host was lost: %+v", b.Removal)
+	}
+	g.beatSaves(openSaves(opened, "a.example.com"))
+	if b = g.step(again.Add(time.Minute)); b.State != "terminating" {
+		t.Fatalf("accepted: %s %+v", b.State, b.Removal)
+	}
+}
+
+// TestManagedRemovalOverARunningWorker: a process only the agent sees keeps
+// the machine, and nothing it holds can be accepted as lost while it runs.
+func TestManagedRemovalOverARunningWorker(t *testing.T) {
+	g := newRemovalRig(t)
+	saves := openSaves(g.t0, "a.example.com")
+	saves.Running = 1
+	g.beatSaves(saves)
+	if b := g.steps(g.t0); b.State != "ready" || b.Removal.Stopped != managedStopInstancesRunning {
+		t.Fatalf("at the cap: %s %+v", b.State, b.Removal)
+	}
+	// Stopped once over its save alone, then seen running again.
+	again := g.t0.Add(time.Hour)
+	g.begin(again)
+	saves.Running = 0
+	g.beatSaves(saves)
+	if b := g.steps(again); b.Removal.Stopped != managedStopSavesOpen {
+		t.Fatalf("at the second cap: %+v", b.Removal)
+	}
+	saves.Running = 1
+	g.beatSaves(saves)
+	last := again.Add(time.Hour)
+	if err := g.removeLosing(acceptedUnsaved{{Host: "a.example.com", CreatedAt: g.t0}}, last); err != nil {
+		t.Fatal(err)
+	}
+	if b := g.step(last); b.State != "ready" || len(b.Removal.LostSaves) != 0 {
+		t.Fatalf("accepted over a running worker: %s %+v", b.State, b.Removal)
+	}
+	g.wantKept()
+}
+
+// TestManagedRemovalUnreadThenSilent: a box that could not read its saves and
+// then stops speaking of them, as after a rollback, has reported nothing.
+func TestManagedRemovalUnreadThenSilent(t *testing.T) {
+	g := newRemovalRig(t)
+	g.step(g.t0)
+	g.beatSaves(&status.OpenSaves{Unread: true})
+	g.step(g.t0.Add(time.Minute))
+	g.beatSaves(nil)
+	if b := g.step(g.t0.Add(2 * time.Minute)); b.State != "ready" {
+		t.Fatalf("%s %+v", b.State, b.Removal)
+	}
+	g.wantKept()
+}
+
+// TestManagedRemovalSavesFirstReadAtTheCap: a report read too late to count
+// still tells that the box speaks of saves, so a re-run that finds it silent
+// does not take that as none.
+func TestManagedRemovalSavesFirstReadAtTheCap(t *testing.T) {
+	g := newRemovalRig(t)
+	g.at(g.t0)
+	g.step(g.t0)
+	g.beatSaves(openSaves(g.t0, "a.example.com"))
+	start := g.t0.Add(managedRemovalWait - 5*time.Second)
+	g.st.mu.Lock()
+	g.st.onGet = func(key string) {
+		if key == g.beatAt {
+			g.at(start.Add(10 * time.Second))
+		}
+	}
+	g.st.mu.Unlock()
+	g.at(start)
+	if b := g.step(start); b.Removal.Stopped != managedStopNoReport {
+		t.Fatalf("%s %+v", b.State, b.Removal)
+	}
+	g.st.mu.Lock()
+	g.st.onGet = nil
+	g.st.mu.Unlock()
+	g.beatSaves(nil)
+	again := g.t0.Add(time.Hour)
+	g.at(again)
+	if err := g.removeLosing(nil, again); err != nil {
+		t.Fatal(err)
+	}
+	if b := g.step(again); b.State != "ready" {
+		t.Fatalf("%s %+v", b.State, b.Removal)
+	}
+	g.wantKept()
+}
+
+// TestManagedRemovalReRunOnceSaved: a re-run asks nothing when the saves have
+// finished since.
+func TestManagedRemovalReRunOnceSaved(t *testing.T) {
+	g := newRemovalRig(t)
+	g.beatSaves(openSaves(g.t0, "a.example.com"))
+	g.steps(g.t0)
+	g.beatSaves(openSaves(g.t0))
+	again := g.t0.Add(time.Hour)
+	if err := g.removeLosing(nil, again); err != nil {
+		t.Fatal(err)
+	}
+	if b := g.step(again); b.State != "terminating" {
+		t.Fatalf("%s %+v", b.State, b.Removal)
+	}
+}
+
+// TestManagedRemovalOlderBoxReportsNoSaves: a box from before the report
+// says nothing about saves and is removed as before.
+func TestManagedRemovalOlderBoxReportsNoSaves(t *testing.T) {
+	g := newRemovalRig(t)
+	g.step(g.t0)
+	g.beatSaves(nil)
+	if b := g.step(g.t0.Add(time.Minute)); b.State != "terminating" {
+		t.Fatalf("%s %+v", b.State, b.Removal)
 	}
 }

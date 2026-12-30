@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"time"
 
@@ -327,13 +326,11 @@ func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64,
 		}
 	}
 	r.closeErr = r.store.Close(ctx)
-	if sync && syncErr == nil && r.closeErr == nil {
-		if rerr := recordClean(r.db.Path()); rerr != nil {
-			log.Printf("lease: %s: clean record: %v (the next start snapshots)", r.db.Path(), rerr)
-		}
-	}
 	r.finishTXID = uint64(r.db.Replica.Pos().TXID)
 	r.finishErr = errors.Join(syncErr, r.closeErr, r.rn.Err(), r.decideFinal())
+	if sync && syncErr == nil && r.closeErr == nil {
+		closedProven(r.db.Path(), r.finishErr == nil)
+	}
 	if r.snapErr == nil && snapTXID != r.finishTXID {
 		// Harmless for a restore (the snapshot, then the L0 files after
 		// it), but not the one-file restore this was for.

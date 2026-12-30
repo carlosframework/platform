@@ -13,7 +13,8 @@ import (
 )
 
 // askWorld is a console that names the instances of rounds, one list per
-// refusal, then answers ok. It keeps every body it was sent.
+// refusal, then answers ok. A list after "lost:" is of unsaved changes. It
+// keeps every body it was sent.
 func askWorld(t *testing.T, ok string, rounds ...string) (*apiSession, *[]map[string]json.RawMessage) {
 	t.Helper()
 	var bodies []map[string]json.RawMessage
@@ -26,7 +27,12 @@ func askWorld(t *testing.T, ok string, rounds ...string) (*apiSession, *[]map[st
 		bodies = append(bodies, in)
 		if n := len(bodies) - 1; n < len(rounds) {
 			w.WriteHeader(http.StatusConflict)
-			io.WriteString(w, `{"error":"old words","code":"no_saved_copy","boxes":["pi-3"],"instances":`+rounds[n]+`}`)
+			code := "no_saved_copy"
+			list, lost := strings.CutPrefix(rounds[n], "lost:")
+			if lost {
+				code = "unsaved_changes"
+			}
+			io.WriteString(w, `{"error":"old words","code":"`+code+`","boxes":["pi-3"],"instances":`+list+`}`)
 			return
 		}
 		io.WriteString(w, ok)
@@ -272,5 +278,45 @@ func TestEveryDoorCommandAsks(t *testing.T) {
 				t.Fatalf("sent back %q", accepted)
 			}
 		})
+	}
+}
+
+// Removing a managed box may ask both questions. Each answer goes back in its
+// own field, and answering the second does not take the first one back.
+func TestRemoveManagedBoxAsksAboutUnsavedChanges(t *testing.T) {
+	ctx, acct := context.Background(), apiAcct{Seg: "abcd"}
+	s, bodies := askWorld(t, `{"outcome":"started"}`, "["+askA+"]", "lost:["+askB+"]")
+	out := typeAnswers(t, true, "y\ny\n")
+	if got, err := s.removeManagedBox(ctx, acct, "acme", "ie-1"); err != nil || got != "started" {
+		t.Fatal(got, err)
+	}
+	if len(*bodies) != 3 {
+		t.Fatalf("%d requests, want 3", len(*bodies))
+	}
+	if last := (*bodies)[2]; string(last["accept_no_saved_copy"]) != "["+askA+"]" || string(last["accept_lost_changes"]) != "["+askB+"]" {
+		t.Fatalf("the last request = %s", last)
+	}
+	_, second, _ := strings.Cut(out.String(), msgLostHeading)
+	if !strings.Contains(second, "b.example.com  blog") || !strings.Contains(second, msgLostCost) || strings.Contains(second, msgUnsavedNever) {
+		t.Fatalf("the second question:\n%s", second)
+	}
+
+	s, bodies = askWorld(t, `{"outcome":"started"}`, "lost:["+askB+"]")
+	typeAnswers(t, true, "n\n")
+	if _, err := s.removeManagedBox(ctx, acct, "acme", "ie-1"); !errors.Is(err, errUnsavedDeclined) || len(*bodies) != 1 {
+		t.Fatalf("declined: %v, %d requests", err, len(*bodies))
+	}
+
+	// Without a terminal the flag must name them, and the other flag does not.
+	s, _ = askWorld(t, `{"outcome":"started"}`, "lost:["+askB+"]")
+	typeAnswers(t, false, "")
+	s.acceptUnsaved = "b.example.com"
+	if _, err := s.removeManagedBox(ctx, acct, "acme", "ie-1"); err == nil || !strings.Contains(err.Error(), "--accept-lost-changes b.example.com") {
+		t.Fatalf("no terminal: %v", err)
+	}
+	s, bodies = askWorld(t, `{"outcome":"started"}`, "lost:["+askB+"]")
+	s.acceptLost = "b.example.com"
+	if _, err := s.removeManagedBox(ctx, acct, "acme", "ie-1"); err != nil || len(*bodies) != 2 {
+		t.Fatalf("named: %v, %d requests", err, len(*bodies))
 	}
 }

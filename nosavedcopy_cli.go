@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -51,6 +52,31 @@ const (
 	acceptUnsavedFlagUsage = "go ahead although these `instances` have no known saved copy of their database, as hosts separated by commas. they may not start again"
 )
 
+// The same for changes that may be on the box alone: its removal ends the
+// machine and loses them.
+const (
+	msgLostHeading  = "the last changes of these instances may be on this box alone:"
+	msgLostCost     = "if you go ahead, the machine is destroyed and those changes are lost. each instance starts again from its last saved copy, if it has one."
+	msgLostWait     = "the box may still be saving them. you can stop here and try again later."
+	msgLostFlag     = "nothing changed. to go ahead without being asked, name every instance: --accept-lost-changes %s"
+	msgLostNotNamed = "nothing changed. --accept-lost-changes does not name %s"
+
+	acceptLostFlagUsage = "go ahead although the last changes of these `instances` may not be saved, as hosts separated by commas. those changes are lost"
+)
+
+// unsavedQuestion is one kind of 409 that names instances: the request
+// field that carries its list back, and how the flag that answers it reads.
+type unsavedQuestion struct {
+	code, field         string
+	flagWords, notNamed string
+	lost                bool
+}
+
+var unsavedQuestions = []unsavedQuestion{
+	{code: "no_saved_copy", field: "accept_no_saved_copy", flagWords: msgUnsavedFlag, notNamed: msgUnsavedNotNamed},
+	{code: "unsaved_changes", field: "accept_lost_changes", flagWords: msgLostFlag, notNamed: msgLostNotNamed, lost: true},
+}
+
 // errUnsavedDeclined is a no at the question, or Ctrl-C there.
 var errUnsavedDeclined = errors.New("stopped. nothing changed")
 
@@ -66,12 +92,13 @@ func acceptUnsavedFlag(fs *flag.FlagSet) *string {
 // it names hosts, and a host named again may be another instance by then.
 func (s *apiSession) postAsking(ctx context.Context, path string, in any, cost string) (int, []byte, error) {
 	code, body, err := s.postJSON(ctx, path, in)
+	accepted := map[string]json.RawMessage{}
 	for range 5 {
-		named, silent := unsavedFrom(code, body)
+		q, named, silent := unsavedFrom(code, body)
 		if err != nil || len(named) == 0 {
 			return code, body, err
 		}
-		if err := s.askUnsaved(ctx, named, silent, cost); err != nil {
+		if err := s.askUnsaved(ctx, q, named, silent, cost); err != nil {
 			return code, nil, err
 		}
 		raw, err := json.Marshal(in)
@@ -82,31 +109,36 @@ func (s *apiSession) postAsking(ctx context.Context, path string, in any, cost s
 		if err := json.Unmarshal(raw, &again); err != nil {
 			return 0, nil, err
 		}
-		if again["accept_no_saved_copy"], err = json.Marshal(named); err != nil {
+		if accepted[q.field], err = json.Marshal(named); err != nil {
 			return 0, nil, err
 		}
+		maps.Copy(again, accepted)
 		if code, body, err = s.postJSON(ctx, path, again); err != nil {
 			return code, body, err
 		}
 	}
-	if named, _ := unsavedFrom(code, body); len(named) > 0 {
+	if _, named, _ := unsavedFrom(code, body); len(named) > 0 {
 		return code, nil, errors.New(msgUnsavedMoved)
 	}
 	return code, body, nil
 }
 
-// unsavedFrom reads a door's answer: the instances it names, and the boxes
-// whose older release cannot say. None for any other answer.
-func unsavedFrom(code int, body []byte) (named []unsavedInstance, silent []string) {
+// unsavedFrom reads a door's answer: what it asks, the instances it names,
+// and the boxes whose older release cannot say. None for any other answer.
+func unsavedFrom(code int, body []byte) (q unsavedQuestion, named []unsavedInstance, silent []string) {
 	var e struct {
 		Code      string            `json:"code"`
 		Instances []unsavedInstance `json:"instances"`
 		Boxes     []string          `json:"boxes"`
 	}
-	if code != http.StatusConflict || json.Unmarshal(body, &e) != nil || e.Code != "no_saved_copy" {
-		return nil, nil
+	if code != http.StatusConflict || json.Unmarshal(body, &e) != nil {
+		return q, nil, nil
 	}
-	return e.Instances, e.Boxes
+	i := slices.IndexFunc(unsavedQuestions, func(q unsavedQuestion) bool { return q.code == e.Code })
+	if i < 0 {
+		return q, nil, nil
+	}
+	return unsavedQuestions[i], e.Instances, e.Boxes
 }
 
 // printUnsaved names the instances and says what going ahead costs.
@@ -123,32 +155,48 @@ func printUnsaved(w io.Writer, named []unsavedInstance, silent []string, cost st
 	fmt.Fprintln(w, msgUnsavedWait)
 }
 
+// printLost is printUnsaved for changes that may be on the box alone.
+func printLost(w io.Writer, named []unsavedInstance) {
+	fmt.Fprintln(w, msgLostHeading)
+	for _, u := range named {
+		fmt.Fprintln(w, strings.TrimRight("  "+u.Host+"  "+u.App, " "))
+	}
+	fmt.Fprintln(w, msgLostCost)
+	fmt.Fprintln(w, msgLostWait)
+}
+
 // askUnsaved is nil when named is accepted, by the flag or at the question.
-func (s *apiSession) askUnsaved(ctx context.Context, named []unsavedInstance, silent []string, cost string) error {
-	printUnsaved(stdout, named, silent, cost)
+func (s *apiSession) askUnsaved(ctx context.Context, q unsavedQuestion, named []unsavedInstance, silent []string, cost string) error {
+	typed, first := s.acceptUnsaved, &s.flagAccepted
+	if q.lost {
+		typed, first = s.acceptLost, &s.lostAccepted
+		printLost(stdout, named)
+	} else {
+		printUnsaved(stdout, named, silent, cost)
+	}
 	hosts := make([]string, len(named))
 	for i, u := range named {
 		hosts[i] = u.Host
 	}
-	if s.acceptUnsaved != "" {
-		if s.flagAccepted != nil && slices.ContainsFunc(named, func(u unsavedInstance) bool { return !slices.ContainsFunc(s.flagAccepted, u.same) }) {
+	if typed != "" {
+		if *first != nil && slices.ContainsFunc(named, func(u unsavedInstance) bool { return !slices.ContainsFunc(*first, u.same) }) {
 			return errors.New(msgUnsavedMoved)
 		}
-		accepted := strings.Split(strings.ToLower(s.acceptUnsaved), ",")
+		accepted := strings.Split(strings.ToLower(typed), ",")
 		for i := range accepted {
 			accepted[i] = strings.TrimSpace(accepted[i])
 		}
 		left := slices.DeleteFunc(hosts, func(h string) bool { return slices.Contains(accepted, strings.ToLower(h)) })
 		if len(left) > 0 {
-			return fmt.Errorf(msgUnsavedNotNamed, strings.Join(left, ", "))
+			return fmt.Errorf(q.notNamed, strings.Join(left, ", "))
 		}
-		if s.flagAccepted == nil {
-			s.flagAccepted = named
+		if *first == nil {
+			*first = named
 		}
 		return nil
 	}
 	if !interactiveTerminal() {
-		return fmt.Errorf(msgUnsavedFlag, strings.Join(hosts, ","))
+		return fmt.Errorf(q.flagWords, strings.Join(hosts, ","))
 	}
 	// A command that follows its work has taken Ctrl-C for its own, so the
 	// question must end with ctx too.

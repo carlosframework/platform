@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -65,13 +66,32 @@ type managedRemoval struct {
 	// held_active for as long as it is active). Nil until a report of
 	// this run.
 	LastReport *managedHoldCounts `json:"last_report,omitempty"`
+	// SavesReported is that the box spoke of open saves, readable or not, at
+	// any time in this removal: a report that doesn't is none, not a zero.
+	SavesReported bool `json:"saves_reported,omitempty"`
+	// LostSaves is the open saves someone accepted losing, by host, each
+	// with the time it opened: a later one of the same host is not it.
+	LostSaves map[string]time.Time `json:"lost_saves,omitempty"`
 }
 
-// managedHoldCounts is one hold report's counts: root's held_active and
-// the registry's resident, hibernating and sidecar counts summed.
+// managedHoldCounts is one hold report's counts: root's held_active, the
+// registry's resident, hibernating and sidecar counts summed, and the
+// instances whose last changes the box may hold alone (when each opened),
+// without those whose loss was accepted.
 type managedHoldCounts struct {
-	HeldActive int `json:"held_active"`
-	Registry   int `json:"registry"`
+	HeldActive int                  `json:"held_active"`
+	Registry   int                  `json:"registry"`
+	Running    int                  `json:"running,omitempty"` // by the agent's own count
+	OpenSaves  map[string]time.Time `json:"open_saves,omitempty"`
+}
+
+func (c managedHoldCounts) total() int {
+	return c.HeldActive + c.Registry + c.Running + len(c.OpenSaves)
+}
+
+// onlySaves is whether everything has stopped and a last save is still open.
+func (c *managedHoldCounts) onlySaves() bool {
+	return c != nil && c.HeldActive+c.Registry+c.Running == 0 && c.total() > 0
 }
 
 // managedLost is a ready box's loss stamp. Task 4 only carries it (its
@@ -100,6 +120,9 @@ const (
 	managedStopNoReport            = "no_report"
 	managedStopInventoryIncomplete = "inventory_incomplete"
 	managedStopAppsPlaced          = "apps_placed"
+	// managedStopSavesOpen: everything stopped, and the box may still hold
+	// the only copy of an instance's last changes.
+	managedStopSavesOpen = "saves_open"
 )
 
 // managedRemovalWait is how long a removal waits for its box to report
@@ -115,19 +138,29 @@ type managedHolder interface {
 }
 
 // managedHoldReport reads beat as this removal's report: ok only when the
-// snapshot carries r's own hold id and root's held_active count, and then
-// counts is held_active plus the registry counts (resident, hibernating,
-// sidecars), all from that one snapshot. A negative count is no report.
-func managedHoldReport(r *managedRemoval, beat *status.Box) (counts int, ok bool) {
+// snapshot carries r's own hold id and root's held_active count. Every count
+// is from that one snapshot, and a negative one is no report. A box from
+// before open saves says nothing of them and is taken as it was then; one
+// that could not read them, or stopped speaking of them, reports nothing.
+func managedHoldReport(r *managedRemoval, beat *status.Box) (counts managedHoldCounts, ok bool) {
 	if r == nil || beat == nil || r.HoldID == "" || beat.ManagedHold != r.HoldID || beat.ManagedHeldActive == nil {
-		return 0, false
+		return counts, false
 	}
-	parts := []int{*beat.ManagedHeldActive, beat.Routes.Resident, beat.Routes.Hibernating, beat.Sidecars}
-	for _, n := range parts {
-		if n < 0 {
-			return 0, false
-		}
-		counts += n
+	if min(*beat.ManagedHeldActive, beat.Routes.Resident, beat.Routes.Hibernating, beat.Sidecars) < 0 {
+		return counts, false
+	}
+	saves := beat.ManagedOpenSaves
+	if saves == nil && r.SavesReported || saves != nil && (saves.Unread || saves.Instances == nil || saves.Running < 0) {
+		return counts, false
+	}
+	counts = managedHoldCounts{HeldActive: *beat.ManagedHeldActive, Registry: beat.Routes.Resident + beat.Routes.Hibernating + beat.Sidecars}
+	if saves != nil {
+		counts.Running = saves.Running
+		counts.OpenSaves = maps.Clone(saves.Instances)
+		maps.DeleteFunc(counts.OpenSaves, func(host string, since time.Time) bool {
+			lost, ok := r.LostSaves[host]
+			return ok && lost.Equal(since)
+		})
 	}
 	return counts, true
 }
@@ -227,8 +260,9 @@ var (
 // its drain start, reason, hold id and hold times kept (the box stays held,
 // so once committed a re-run only reads heartbeats) and a fresh wait. An
 // active removal is left as it is. Either write clears NextCleanupAt, so
-// no earlier schedule postpones the removal past its wait.
-func (s *Server) beginManagedRemovalHeld(ctx context.Context, b managedBox, reason, by string, drainStart int64, now time.Time) error {
+// no earlier schedule postpones the removal past its wait. lost is the open
+// saves by accepted losing (openSavesGate).
+func (s *Server) beginManagedRemovalHeld(ctx context.Context, b managedBox, reason, by string, drainStart int64, lost map[string]time.Time, now time.Time) error {
 	if s.cfg.HostClaim {
 		return errManagedHostClaim
 	}
@@ -256,6 +290,14 @@ func (s *Server) beginManagedRemovalHeld(ctx context.Context, b managedBox, reas
 			r.Stopped, r.StoppedAt = "", time.Time{}
 			r.RequestedAt, r.WaitUntil = now, now.Add(managedRemovalWait)
 			r.RunningReported, r.LastReport = false, nil
+			if len(lost) > 0 {
+				all := maps.Clone(r.LostSaves)
+				if all == nil {
+					all = map[string]time.Time{}
+				}
+				maps.Copy(all, lost)
+				r.LostSaves = all
+			}
 		})
 	}
 	next.NextCleanupAt = time.Time{}
@@ -382,6 +424,11 @@ func (s *Server) stepManagedRemoval(ctx context.Context, b managedBox, now time.
 			if beatErr != nil {
 				beat = nil
 			}
+			// Kept by whichever write ends this pass, the stop at the cap
+			// included: a report too late to count still tells this much.
+			if beat != nil && beat.ManagedOpenSaves != nil {
+				b = managedWithRemoval(b, func(r *managedRemoval) { r.SavesReported = true })
+			}
 			if at, late := expired(); late {
 				return s.stopManagedRemovalAtCap(ctx, b, whole, naming, at)
 			}
@@ -398,6 +445,8 @@ func (s *Server) stopManagedRemovalAtCap(ctx context.Context, b managedBox, whol
 	switch {
 	case !whole:
 		reason = managedStopInventoryIncomplete
+	case naming == 0 && r.RunningReported && r.LastReport.onlySaves():
+		reason = managedStopSavesOpen
 	case naming > 0 || r.RunningReported:
 		reason = managedStopInstancesRunning
 	case r.HoldCommittedAt.IsZero():
@@ -420,7 +469,11 @@ func managedStopDetail(r *managedRemoval, whole bool, naming int) string {
 	if r.LastReport == nil {
 		return fmt.Sprintf("%s; no report carried hold %s this run", records, r.HoldID)
 	}
-	return fmt.Sprintf("%s; last report: held_active %d, registry %d", records, r.LastReport.HeldActive, r.LastReport.Registry)
+	detail := fmt.Sprintf("%s; last report: held_active %d, registry %d", records, r.LastReport.HeldActive, r.LastReport.Registry)
+	if r.SavesReported {
+		detail += fmt.Sprintf(", running %d, open saves %d", r.LastReport.Running, len(r.LastReport.OpenSaves))
+	}
+	return detail
 }
 
 // stopManagedRemoval ends the run without terminating anything: the box
@@ -486,11 +539,12 @@ func (s *Server) settleManagedRemoval(ctx context.Context, b managedBox, clear b
 			n.HoldCommittedAt = now
 		}
 		if reported {
-			n.RunningReported = counts > 0
-			n.LastReport = &managedHoldCounts{HeldActive: *beat.ManagedHeldActive, Registry: counts - *beat.ManagedHeldActive}
+			n.RunningReported = counts.total() > 0
+			n.LastReport = &counts
 		}
 	})
-	if clear && reported && counts == 0 {
+	switch {
+	case clear && reported && counts.total() == 0:
 		// Never before the recorded commit, even on a clock that stepped
 		// back since (Fable P3-4).
 		next.Removal.DrainedAt = now
@@ -499,7 +553,7 @@ func (s *Server) settleManagedRemoval(ctx context.Context, b managedBox, clear b
 		}
 		next.State = "terminating"
 		next.NextCleanupAt = time.Time{}
-	} else {
+	default:
 		next.NextCleanupAt = now.Add(time.Minute)
 	}
 	if err := s.saveManagedBox(ctx, b, next, now); err != nil {
@@ -639,7 +693,8 @@ const (
 // so a re-run after a restart between the drain and the stamp adopts the
 // first drain. A box before ready is failed with its removal in one
 // write. A publishing box is never removed (C08 of 2b-1).
-func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, label, by, reason string, accepted acceptedUnsaved, now time.Time) (managedRemoveOutcome, []string, error) {
+// A box stopped over open saves asks about them first (openSavesGate).
+func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, label, by, reason string, accepted, lost acceptedUnsaved, now time.Time) (managedRemoveOutcome, []string, error) {
 	if s.cfg.HostClaim {
 		return "", nil, errManagedRemoveHostClaim
 	}
@@ -666,6 +721,10 @@ func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, la
 		if b.Removal != nil && b.Removal.Stopped == "" {
 			return managedRemoveAlreadyRemoving, nil, nil
 		}
+		given, err := s.openSavesGate(ctx, b, reason, lost)
+		if err != nil {
+			return "", nil, err
+		}
 		stuck, since, err := s.drainBoxHeld(ctx, f.Name, label, now, func(plan []relabel) error {
 			return s.savedCopyGate(ctx, f.Name, label, relabelMoves(plan), accepted, now)
 		})
@@ -675,7 +734,7 @@ func (s *Server) removeManagedBoxHeld(ctx context.Context, f *registry.Fleet, la
 		if b, err = s.loadManagedBox(ctx, b); err != nil {
 			return "", nil, err
 		}
-		if err = s.beginManagedRemovalHeld(ctx, b, reason, by, since, now); err != nil {
+		if err = s.beginManagedRemovalHeld(ctx, b, reason, by, since, given, now); err != nil {
 			return "", nil, err
 		}
 		return managedRemoveStarted, nil, nil
@@ -723,7 +782,8 @@ func readManagedObject(w http.ResponseWriter, r *http.Request, out any) bool {
 
 // handleAPIManagedBoxRemove is POST /api/cli/fleets/{account}/{fleet}/
 // boxes/{label}/remove (any member, a human act like drain). Its body is
-// an empty JSON object, or accept_no_saved_copy (savedCopyGate); its answer is {"outcome": managedRemoveOutcome}.
+// an empty JSON object, accept_no_saved_copy (savedCopyGate) and
+// accept_lost_changes (openSavesGate); its answer is {"outcome": managedRemoveOutcome}.
 func (s *Server) handleAPIManagedBoxRemove(w http.ResponseWriter, r *http.Request) {
 	addr, acct, fleet, _, ok := s.apiFleet(w, r)
 	if !ok {
@@ -744,6 +804,7 @@ func (s *Server) handleAPIManagedBoxRemove(w http.ResponseWriter, r *http.Reques
 	}
 	var in struct {
 		Accept acceptedUnsaved `json:"accept_no_saved_copy"`
+		Lost   acceptedUnsaved `json:"accept_lost_changes"`
 	}
 	if !readManagedObject(w, r, &in) {
 		return
@@ -754,9 +815,9 @@ func (s *Server) handleAPIManagedBoxRemove(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	unlock := s.lockFleet(fleet.Name)
-	outcome, stuck, err := s.removeManagedBoxHeld(r.Context(), fleet, label, addr, managedRemovalMember, in.Accept, s.managedClockNow())
+	outcome, stuck, err := s.removeManagedBoxHeld(r.Context(), fleet, label, addr, managedRemovalMember, in.Accept, in.Lost, s.managedClockNow())
 	unlock()
-	if writeNoSavedCopy(w, err) {
+	if writeNoSavedCopy(w, err) || writeOpenSaves(w, err) {
 		return
 	}
 	var paused *fleetPausedError
@@ -946,7 +1007,7 @@ func (s *Server) removeManagedFleetCounted(ctx context.Context, f *registry.Flee
 		if b.State == "terminated" {
 			continue
 		}
-		outcome, stuck, err := s.removeManagedBoxHeld(ctx, f, b.Label, by, managedRemovalFleet, nil, now)
+		outcome, stuck, err := s.removeManagedBoxHeld(ctx, f, b.Label, by, managedRemovalFleet, nil, nil, now)
 		if err == nil && len(stuck) > 0 {
 			// No app is placed, so the inventory holds no record: a drain
 			// has nothing to strand. Never expected; refused all the same.

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -285,6 +286,8 @@ func managedRemovalNote(b managedBox) string {
 		return fmt.Sprintf(managedNoteStoppedNoReport, b.Fleet, b.Label)
 	case managedStopInventoryIncomplete:
 		return fmt.Sprintf(managedNoteStoppedInventory, b.Fleet, b.Label)
+	case managedStopSavesOpen:
+		return fmt.Sprintf(managedNoteStoppedSavesOpen, firstHosts(slices.Sorted(maps.Keys(b.Removal.LastReport.OpenSaves))), b.Fleet, b.Label)
 	case managedStopAppsPlaced:
 		return fmt.Sprintf(managedNoteStoppedAppsPlaced, b.Fleet, b.Fleet)
 	case managedStopHoldUnconfirmed:
@@ -338,6 +341,7 @@ const (
 	managedNoteStoppedInventory  = "removal stopped. the console could not read the fleet's instances, so the machine was not terminated. try again with carlos fleets boxes remove %s %s"
 	managedNoteStoppedAppsPlaced = "removal stopped. an app was placed on %s while it was being removed, so no machine was terminated. move the app with carlos apps place, then run carlos fleets remove %s again"
 	managedNoteStoppedHold       = "removal stopped. the box did not confirm within 15 minutes that it takes no new instances, so its machine was not terminated. try again with carlos fleets boxes remove %s %s"
+	managedNoteStoppedSavesOpen  = "removal stopped. the last changes of these instances may not be saved, so the machine was not terminated: %s. run carlos fleets boxes remove %s %s to check again and choose"
 )
 
 // Approved copy (2c-lite C40-C45).

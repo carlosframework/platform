@@ -3808,6 +3808,8 @@ carlos fleets drain --accept-no-saved-copy a.example.com,b.example.com acme pi-1
 
 If you leave one out, the command names it and changes nothing.
 
+Removing a managed box can also stop because the last changes of some instances may be on that box alone. Run `carlos fleets boxes remove` again to check. If some still aren't saved, the command lists the instances and asks. If you say yes, the machine is destroyed and those changes are lost. In a script, name them with `--accept-lost-changes`.
+
 ### carlos fleets maintenance start
 
 Takes one box out of service so you can resize, patch or reboot its machine, then put the same box back. Unlike `drain`, the box stays in the fleet: it keeps its label and token, and nothing has to be added again.

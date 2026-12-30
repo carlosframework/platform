@@ -3,7 +3,6 @@ package lease
 import (
 	"context"
 	"errors"
-	"log"
 	"time"
 )
 
@@ -66,9 +65,8 @@ func (h *Held) Checkpoint(ctx context.Context, dbPath string) (receipt Checkpoin
 	}
 	closeErr := store.Close(opCtx)
 	if openErr == nil && syncErr == nil && closeErr == nil {
-		if rerr := recordClean(dbPath); rerr != nil {
-			log.Printf("lease: %s: clean record: %v (the next start snapshots)", dbPath, rerr)
-		}
+		_, lost := h.rn.SafeUntil()
+		closedProven(dbPath, lost == nil)
 	}
 	until, healthErr := h.rn.SafeUntil()
 	err = errors.Join(openErr, syncErr, closeErr, healthErr, opCtx.Err())

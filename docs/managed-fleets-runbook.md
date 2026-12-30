@@ -207,7 +207,7 @@ that has not happened within 15 minutes, the removal stops and terminates nothin
 console log has:
 
 ```text
-console: managed remove <fleet>/<label>: stopped after 15 minutes: <reason> (records naming the box: <n>; last report: held_active <h>, registry <r>)
+console: managed remove <fleet>/<label>: stopped after 15 minutes: <reason> (records naming the box: <n>; last report: held_active <h>, registry <r>, running <n>, open saves <n>)
 ```
 
 `records naming the box` counts the fleet's records still assigned to the box. `held_active` is root's count from
@@ -223,6 +223,12 @@ There is no supported way to stop such a unit on a managed box from outside. The
 managed boxes take no per-box named-unit declaration. Re-running the removal does not help. Escalate it on #457
 with the fleet, label and the O02 line. Until then the box stays held and takes no new instances, and its machine
 keeps running and costing money; record that cost with the escalation.
+
+**`saves_open`**: everything on the box has stopped, but the box may hold the only copy of some instances' last
+changes. Show names the instances, and `open saves` in the log line counts them. Usually the box can't write to
+the fleet's bucket: check that the bucket exists and that the fleet's key still works. An instance that crashed on
+this box and then started on another one is listed too. Run the removal again to check the box again. It asks the
+member to accept losing whatever still isn't saved. Don't terminate the machine by hand to get past this.
 
 **`hold_unconfirmed`**: the box never confirmed the hold. Check the following:
 

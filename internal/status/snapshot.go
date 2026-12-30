@@ -234,6 +234,9 @@ type Probes struct {
 	StartRefusalsTotal int
 	SavedCopies        map[string]SavedCopy
 	ReplicaStore       string
+	// InstancesRunning is how many instances the agent has processes of,
+	// asked after the routes were read. Nil on a box with no activator.
+	InstancesRunning func() int
 	// ReleaseRefusals is the builds this box rolled back and is now refusing
 	// to re-adopt (D1); nil when there are none. Private Metrics only.
 	ReleaseRefusals []ReleaseRefusal
@@ -1163,6 +1166,17 @@ type Replication struct {
 	LagSecs *int64 `json:"lag_seconds"`
 }
 
+// OpenSaves is a managed box's word on its last saves: each instance with one
+// unfinished and when the start that opened it began, empty when all are
+// saved. Running is how many instances its agent may still have a process
+// of, one with no route any more included: until it is 0 the rest can grow.
+// Unread is that the box could not tell.
+type OpenSaves struct {
+	Instances map[string]time.Time `json:"instances"`
+	Running   int                  `json:"running"`
+	Unread    bool                 `json:"unread,omitempty"`
+}
+
 // Box is one box's self-report: what CollectBox produces and WriteBox
 // serializes. Every field here has already had its needles pulled — there is
 // no hostname, machine id, or raw ratio anywhere in this type — with two
@@ -1253,6 +1267,10 @@ type Box struct {
 	// on every box root has not held, so those snapshots keep their bytes.
 	ManagedHold       string `json:"managed_hold,omitempty"`
 	ManagedHeldActive *int   `json:"managed_held_active,omitempty"`
+	// ManagedOpenSaves is the instances whose databases on a managed box may
+	// hold changes no replica has. It names hosts: bucket-private like
+	// ManagedHold (BuildFleet names neither), and absent on every other box.
+	ManagedOpenSaves *OpenSaves `json:"managed_open_saves,omitempty"`
 	// InstanceUsageDroppedBytes is how many bytes of per-instance usage this
 	// box's agent has dropped since it started (instance usage spec §5): a
 	// bucket past the 24-hour write horizon, or one with no safe object key.

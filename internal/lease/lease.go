@@ -800,15 +800,17 @@ func (r *Replicator) Close(ctx context.Context) error {
 	// forces init + a replica sync; its error is deliberately dropped — with
 	// the DB now initialized, store.Close's own final sync is the one that
 	// counts, and its error is returned.
-	_ = r.guardedSync(ctx, false)
-	return r.teardownAndRelease(ctx)
+	synced := r.guardedSync(ctx, false) == nil
+	return r.teardownAndRelease(ctx, synced)
 }
 
 // teardownAndRelease is a non-HA close's teardown once its sync phase is
 // over: the store closed (its own final sync included), then the lease
 // released under a budget of its own. ErrSpent, with nothing released,
 // when an abandonment tore the replicator down meanwhile.
-func (r *Replicator) teardownAndRelease(ctx context.Context) error {
+// synced is whether that phase proved the last changes uploaded, or that
+// there are none: only then does the open save mark go.
+func (r *Replicator) teardownAndRelease(ctx context.Context, synced bool) error {
 	if !r.claimTeardown() {
 		return ErrSpent // abandoned meanwhile: nothing is released
 	}
@@ -817,9 +819,7 @@ func (r *Replicator) teardownAndRelease(ctx context.Context) error {
 	if err == nil {
 		// The final sync and the close succeeded: the files as they are
 		// now are what the replica holds (continuity.go).
-		if rerr := recordClean(r.db.Path()); rerr != nil {
-			log.Printf("lease: %s: clean record: %v (the next start snapshots)", r.db.Path(), rerr)
-		}
+		closedProven(r.db.Path(), synced && r.rn.Err() == nil)
 	}
 
 	lease := r.rn.stop()
@@ -884,7 +884,7 @@ func (r *Replicator) CloseProven(ctx context.Context) error {
 	}
 	err := r.guardedSync(ctx, true)
 	if err == nil {
-		return r.teardownAndRelease(ctx)
+		return r.teardownAndRelease(ctx, true)
 	}
 	if r.isTornDown() {
 		// Abandoned while the checkpoint was in flight, which answers for
@@ -894,7 +894,7 @@ func (r *Replicator) CloseProven(ctx context.Context) error {
 	if empty, eerr := r.provenEmpty(ctx); eerr == nil && empty {
 		// Nothing to checkpoint: a proven-empty checkpoint, released as
 		// Close releases (M1 review Astra P1-2).
-		return r.teardownAndRelease(ctx)
+		return r.teardownAndRelease(ctx, true)
 	}
 	r.endClose()
 	if lost := r.rn.Err(); lost != nil {

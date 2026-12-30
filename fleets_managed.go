@@ -167,6 +167,7 @@ func runFleetsManagedRemove(args []string) error {
 	acctIDRaw := fs.String("account-id", "", fleetsBoxesRemoveIDFlag)
 	consoleFlag := consoleOption(fs, fleetsBoxesRemoveConsoleFlag)
 	accept := acceptUnsavedFlag(fs)
+	lost := fs.String("accept-lost-changes", "", acceptLostFlagUsage)
 	fs.Usage = flagUsage(fs, fleetsBoxesRemoveUsage)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -192,7 +193,7 @@ func runFleetsManagedRemove(args []string) error {
 	if err != nil {
 		return &exitError{code: 1, err: err}
 	}
-	sess.acceptUnsaved = *accept
+	sess.acceptUnsaved, sess.acceptLost = *accept, *lost
 	printUsing(stdout, sess)
 	ctx := context.Background()
 	if acct.Seg == "" {

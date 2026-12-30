@@ -487,7 +487,7 @@ func TestManagedLostEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			unlock := g.s.lockFleet("shop")
-			err := g.s.beginManagedRemovalHeld(context.Background(), g.box("box-2"), managedRemovalMember, "member@example.com", d, g.t0)
+			err := g.s.beginManagedRemovalHeld(context.Background(), g.box("box-2"), managedRemovalMember, "member@example.com", d, nil, g.t0)
 			if err == nil {
 				err = g.s.stopManagedRemoval(context.Background(), g.box("box-2"), managedStopNoReport, g.t0.Add(15*time.Minute))
 			}
@@ -1011,7 +1011,7 @@ func TestManagedLostFromSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock := g2.s.lockFleet("shop")
-	err := g2.s.beginManagedRemovalHeld(context.Background(), g2.box("box-1"), managedRemovalMember, "member@example.com", d, T)
+	err := g2.s.beginManagedRemovalHeld(context.Background(), g2.box("box-1"), managedRemovalMember, "member@example.com", d, nil, T)
 	unlock()
 	if err != nil {
 		t.Fatal(err)

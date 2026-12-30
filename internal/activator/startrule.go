@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -320,6 +321,13 @@ func (b *ExecBackend) supersede(host, dir string, names []string) (string, error
 		// An empty .partial is left: it counts as set aside, which only
 		// refuses an empty start, and nothing has moved.
 		return partial, fmt.Errorf("sync %s: %w", hostDir, err)
+	}
+	// Changes only this box may have go aside with the files: their mark is
+	// at the new place before the first of them moves.
+	for _, n := range names {
+		if err := lease.CopyOpenSave(filepath.Join(dir, n), filepath.Join(hostDir, stamp, n)); err != nil {
+			return partial, fmt.Errorf("mark the unsaved changes at %s: %w", dir, err)
+		}
 	}
 	for _, n := range names {
 		if err := setAsideRename(src, n, partial, n); err != nil {

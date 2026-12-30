@@ -66,17 +66,26 @@ func (e *noSavedCopyError) Error() string { return msgNoSavedCopy(e.Instances) }
 
 // msgNoSavedCopy is what a carlos command from before the question prints.
 func msgNoSavedCopy(named []unsavedInstance) string {
-	const show = 10
-	hosts := make([]string, 0, show)
-	for _, u := range named[:min(len(named), show)] {
-		hosts = append(hosts, u.Host)
+	return "nothing changed. the platform knows of no saved copy of the database of " + firstHosts(unsavedHosts(named)) +
+		". an instance without one may not start again after it is tied or moved. update the carlos command, then run this again to see the choices"
+}
+
+func unsavedHosts(named []unsavedInstance) []string {
+	hosts := make([]string, len(named))
+	for i, u := range named {
+		hosts[i] = u.Host
 	}
-	list := strings.Join(hosts, ", ")
-	if more := len(named) - show; more > 0 {
+	return hosts
+}
+
+// firstHosts is hosts in a sentence, the first ten in full.
+func firstHosts(hosts []string) string {
+	const show = 10
+	list := strings.Join(hosts[:min(len(hosts), show)], ", ")
+	if more := len(hosts) - show; more > 0 {
 		list += fmt.Sprintf(" and %d more", more)
 	}
-	return "nothing changed. the platform knows of no saved copy of the database of " + list +
-		". an instance without one may not start again after it is tied or moved. update the carlos command, then run this again to see the choices"
+	return list
 }
 
 // writeNoSavedCopy answers err if it is the refusal, and reports whether it

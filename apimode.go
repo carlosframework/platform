@@ -71,6 +71,9 @@ type apiSession struct {
 	// flagAccepted is the list it accepted, the first one a door named.
 	acceptUnsaved string
 	flagAccepted  []unsavedInstance
+	// acceptLost and lostAccepted are the same for --accept-lost-changes.
+	acceptLost   string
+	lostAccepted []unsavedInstance
 	// The memberships response, fetched at most once (listAccounts):
 	// account resolution reads the accounts, app resolution reads each
 	// account's apps — same wire bytes, one request.
