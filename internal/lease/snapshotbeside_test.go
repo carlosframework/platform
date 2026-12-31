@@ -102,9 +102,7 @@ func (c *slowSnapshot) wantCopy(s *gapDB, sync func(context.Context) error) {
 	if err := sync(context.Background()); err != nil {
 		s.Fatal(err)
 	}
-	if err := os.CopyFS(filepath.Join(dir, "ltx", "0"), os.DirFS(filepath.Join(s.replica, "ltx", "0"))); err != nil {
-		s.Fatal(err)
-	}
+	copyLevel(s.T, s.replica, dir, "0")
 	if ok, err := restoreFrom(context.Background(), lsfile.NewReplicaClient(dir), uploads, txid); err != nil || !ok {
 		s.Fatalf("the uploads to %s: %v, %v", txid, ok, err)
 	}

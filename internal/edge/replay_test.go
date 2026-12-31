@@ -199,8 +199,7 @@ func newRpSceneWith(t *testing.T, aAct Activator) *rpScene {
 		}
 	}
 	x.publishDora(t, "ie")
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		x.dialMu.Lock()
 		x.dials = append(x.dials, addr)
 		x.dialMu.Unlock()
@@ -210,8 +209,7 @@ func newRpSceneWith(t *testing.T, aAct Activator) *rpScene {
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, to)
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 	return x
 }
 

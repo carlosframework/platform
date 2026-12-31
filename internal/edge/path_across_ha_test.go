@@ -215,8 +215,7 @@ func newPathAcrossHAScene(t *testing.T, o acrossHAOpts) *pathAcrossHAScene {
 	for _, be := range s.boxes() {
 		byIP[s.ips[be]] = be.tlsAddr
 	}
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		ip, _, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
@@ -228,8 +227,7 @@ func newPathAcrossHAScene(t *testing.T, o acrossHAOpts) *pathAcrossHAScene {
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, byIP[ip])
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 	for _, be := range s.boxes() {
 		act := &acrossHAAct{box: be.box, holders: map[string]string{acrossTenant: o.tHolder, acrossHub: o.hubHolder}}
 		s.setAct(t, be, act, act)

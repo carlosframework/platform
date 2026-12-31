@@ -44,8 +44,7 @@ func NewHAForwardScene(t *testing.T, act Activator) *HAForwardScene {
 	t.Helper()
 	s := &HAForwardScene{x: newFwScene(t, fwOpts{aAct: act})}
 	addr := s.x.b.tlsAddr
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		s.dials.Add(1)
 		if s.stall.Load() {
 			<-ctx.Done()
@@ -53,8 +52,7 @@ func NewHAForwardScene(t *testing.T, act Activator) *HAForwardScene {
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 	return s
 }
 
@@ -120,13 +118,11 @@ func (s *HAForwardScene) PausePeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		s.dials.Add(1)
 		var d net.Dialer
 		return d.DialContext(ctx, network, l.Addr().String())
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 }
 
 // HoldDial controls the real forward transport's connect boundary.
@@ -135,8 +131,7 @@ func (s *HAForwardScene) HoldDial(t *testing.T, mode string) (<-chan struct{}, f
 	started, release := make(chan struct{}), make(chan struct{})
 	var startOnce, releaseOnce sync.Once
 	resume := func() { releaseOnce.Do(func() { close(release) }) }
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		s.dials.Add(1)
 		startOnce.Do(func() { close(started) })
 		select {
@@ -154,8 +149,8 @@ func (s *HAForwardScene) HoldDial(t *testing.T, mode string) (<-chan struct{}, f
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, s.x.b.tlsAddr)
-	}
-	t.Cleanup(func() { resume(); forwardDial = old })
+	})
+	t.Cleanup(resume)
 	return started, resume
 }
 
@@ -223,13 +218,12 @@ func (s *HAForwardScene) HoldBadHostHandshake(t *testing.T) (<-chan struct{}, fu
 		return s.x.b.live.Load().getCert(hello)
 	}}
 	server.StartTLS()
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		s.dials.Add(1)
 		var d net.Dialer
 		return d.DialContext(ctx, network, server.Listener.Addr().String())
-	}
-	t.Cleanup(func() { resume(); s.CloseIdleForwards(); server.Close(); forwardDial = old })
+	})
+	t.Cleanup(func() { resume(); s.CloseIdleForwards(); server.Close() })
 	return started, resume
 }
 
@@ -245,13 +239,12 @@ func (s *HAForwardScene) RefuseOtherHostHandshake(t *testing.T) {
 		return s.x.b.live.Load().getCert(hello)
 	}}
 	server.StartTLS()
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		s.dials.Add(1)
 		var d net.Dialer
 		return d.DialContext(ctx, network, server.Listener.Addr().String())
-	}
-	t.Cleanup(func() { s.CloseIdleForwards(); server.Close(); forwardDial = old })
+	})
+	t.Cleanup(func() { s.CloseIdleForwards(); server.Close() })
 }
 
 func (s *HAForwardScene) Ingress(t *testing.T, lookup func(string) (registry.Route, bool), mode string) {

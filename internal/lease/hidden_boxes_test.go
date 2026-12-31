@@ -113,12 +113,6 @@ func TestHiddenFilesOfRealBoxes(t *testing.T) {
 				t.Fatal(err)
 			}
 			atLoss := filepath.Join(t.TempDir(), "r")
-			copyAll := func() {
-				os.RemoveAll(atLoss)
-				if err := os.CopyFS(atLoss, os.DirFS(g.replica)); err != nil {
-					t.Fatal(err)
-				}
-			}
 			for i := range pending {
 				wakeExec(t, app, fmt.Sprintf(`INSERT INTO t (body) VALUES ('before the loss %d')`, i))
 				if err := r.db.Sync(ctx); err != nil {
@@ -136,8 +130,8 @@ func TestHiddenFilesOfRealBoxes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			copyAll()
-			before := filesOf(t, g.replica)
+			copyFinished(t, g.replica, atLoss)
+			before := filesOf(t, atLoss)
 			later()
 			if _, err := r.db.Snapshot(ctx); err != nil {
 				t.Fatal(err)

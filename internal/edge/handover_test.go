@@ -440,12 +440,11 @@ func TestMoveTicketPausePoints(t *testing.T) {
 	x.CloseIdle()
 	var atDial atomic.Int64
 	atDial.Store(-1)
-	prev := forwardDial
-	forwardDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	prev := *testForwardDial.Load()
+	setForwardDial(t, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		atDial.CompareAndSwap(-1, x.mv.ended.Load())
 		return prev(ctx, network, addr)
-	}
-	t.Cleanup(func() { forwardDial = prev })
+	})
 	if resp, _ := x.fetch(t, fwHost, "/fwd"); resp.StatusCode != 200 {
 		t.Fatalf("forward: %d", resp.StatusCode)
 	}
@@ -606,11 +605,9 @@ func hoCap(t *testing.T) {
 func hoUnreachable(t *testing.T, x *hoScene) {
 	t.Helper()
 	x.CloseIdle()
-	old := forwardDial
-	forwardDial = func(context.Context, string, string) (net.Conn, error) {
+	setForwardDial(t, func(context.Context, string, string) (net.Conn, error) {
 		return nil, fmt.Errorf("connection refused")
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 }
 
 // An upgrade released from taken still switches protocols through the

@@ -137,11 +137,21 @@ func TestADailySnapshotsRowHidesNothing(t *testing.T) {
 // reads it. The copy holds one, cut short, so the next box meets it.
 func copyFinished(t *testing.T, from, to string) {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join(from, "ltx", "*", "*.ltx"))
+	last := copyLevel(t, from, to, "*")
+	unfinished := lsfile.NewReplicaClient(to).LTXFilePath(0, last+1, last+1) + ".tmp"
+	if err := os.WriteFile(unfinished, []byte("cut short"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// copyLevel copies the finished uploads of one level, or of all ("*"), and
+// returns the highest number among them.
+func copyLevel(t *testing.T, from, to, level string) (last ltx.TXID) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(from, "ltx", level, "*.ltx"))
 	if err != nil || len(files) == 0 {
 		t.Fatal(files, err)
 	}
-	var last ltx.TXID
 	for _, f := range files {
 		st, err := os.Stat(f)
 		if err != nil {
@@ -162,8 +172,5 @@ func copyFinished(t *testing.T, from, to string) {
 			last = txid
 		}
 	}
-	unfinished := lsfile.NewReplicaClient(to).LTXFilePath(0, last+1, last+1) + ".tmp"
-	if err := os.WriteFile(unfinished, []byte("cut short"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	return last
 }

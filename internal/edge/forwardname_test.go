@@ -31,14 +31,12 @@ func holderRefusingName(t *testing.T, x *fwScene, name, mode string) *atomic.Int
 	}}
 	server.StartTLS()
 	var dials atomic.Int64
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		dials.Add(1)
 		var d net.Dialer
 		return d.DialContext(ctx, network, server.Listener.Addr().String())
-	}
+	})
 	t.Cleanup(func() {
-		forwardDial = old
 		x.a.edge.forwardTransports.Range(func(_, v any) bool {
 			v.(*http.Transport).CloseIdleConnections()
 			return true

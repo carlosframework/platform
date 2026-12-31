@@ -113,13 +113,11 @@ func learnScene(t *testing.T, act *learnAct, bAct Activator) (*fwScene, *atomic.
 // countDials points every forward dial at addr, counting them.
 func countDials(t *testing.T, n *atomic.Int64, addr string) {
 	t.Helper()
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		n.Add(1)
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 }
 
 // armRules gives the scene's app edge rules on annie, so annie wraps every
@@ -294,12 +292,10 @@ func TestLearnedHolderUnreachableFailsClosed(t *testing.T) {
 			act := newLearnAct("betty")
 			x, _ := learnScene(t, act, nil)
 			if blackholed {
-				old := forwardDial
-				forwardDial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				setForwardDial(t, func(ctx context.Context, _, _ string) (net.Conn, error) {
 					<-ctx.Done()
 					return nil, ctx.Err()
-				}
-				t.Cleanup(func() { forwardDial = old })
+				})
 			} else {
 				x.b.door.Listener.Close()
 				x.b.door.CloseClientConnections()

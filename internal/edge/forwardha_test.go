@@ -394,12 +394,10 @@ func (x *fwScene) publishViewFiles(t *testing.T, gen time.Time) {
 // fwDialTo points every forward dial at addr for the test's lifetime.
 func fwDialTo(t *testing.T, addr string) {
 	t.Helper()
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	setForwardDial(t, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 }
 
 func (x *fwScene) fetch(t *testing.T, host, path string, hdr ...string) (*http.Response, string) {
@@ -680,12 +678,11 @@ func TestFrontForwardSuspectRefusalRunsNoLocalStep(t *testing.T) {
 	x := newFwScene(t, fwOpts{})
 	x.aAct.refuse = true
 	var dials atomic.Int64
-	old := forwardDial
-	forwardDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	old := *testForwardDial.Load()
+	setForwardDial(t, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dials.Add(1)
 		return old(ctx, network, addr)
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 	cookie := gate.CookieName + "=" + gate.Mint(fwGatedHost, x.hash, time.Now().Add(time.Hour))
 	calls := x.b.calls.Load()
 	cases := []struct {
@@ -1142,12 +1139,10 @@ func TestForwardHANotInView(t *testing.T) {
 func TestForwardHADialFailureIs503RetryTen(t *testing.T) {
 	stall := func(t *testing.T) {
 		t.Helper()
-		old := forwardDial
-		forwardDial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		setForwardDial(t, func(ctx context.Context, _, _ string) (net.Conn, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
-		}
-		t.Cleanup(func() { forwardDial = old })
+		})
 	}
 	forward := func(t *testing.T, x *fwScene) {
 		t.Helper()
@@ -1225,11 +1220,9 @@ func TestForwardHADialFailureIs503RetryTen(t *testing.T) {
 // dialled it.
 func TestForwardHAQueuedPastTheDeadlineIsNotUnreachable(t *testing.T) {
 	x := newFwScene(t, fwOpts{})
-	old := forwardDial
-	forwardDial = func(context.Context, string, string) (net.Conn, error) {
+	setForwardDial(t, func(context.Context, string, string) (net.Conn, error) {
 		return nil, fmt.Errorf("%w: %w", errForwardDialQueued, context.DeadlineExceeded)
-	}
-	t.Cleanup(func() { forwardDial = old })
+	})
 	resp, body := x.fetch(t, fwHost, "/")
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "10" ||
 		body != "instance is waking elsewhere; retry shortly\n" {

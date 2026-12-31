@@ -76,9 +76,7 @@ func TestAColdStartBehindItsNewestSnapshotKeepsWhatItBacksUp(t *testing.T) {
 			// would still upload, which a lost box doesn't, so the copy is
 			// taken first and the next box gets the copy.
 			atLoss := filepath.Join(t.TempDir(), "replica")
-			if err := os.CopyFS(atLoss, os.DirFS(g.replica)); err != nil {
-				t.Fatal(err)
-			}
+			copyFinished(t, g.replica, atLoss)
 			store.failing.Store(false)
 			app.Close()
 			r.Abandon(ctx)
@@ -137,9 +135,7 @@ func lostBox(t *testing.T, g *gapRig, pending int) (late map[string][]byte) {
 		t.Fatal(err)
 	}
 	atLoss := filepath.Join(t.TempDir(), "replica")
-	if err := os.CopyFS(atLoss, os.DirFS(g.replica)); err != nil {
-		t.Fatal(err)
-	}
+	copyFinished(t, g.replica, atLoss)
 	for i := range pending {
 		wakeExec(t, app, fmt.Sprintf(`INSERT INTO t (body) VALUES ('before the loss %d')`, i))
 		if err := r.db.Sync(ctx); err != nil {
