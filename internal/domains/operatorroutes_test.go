@@ -205,9 +205,9 @@ func TestARecordsRouteIsOfferedToNobody(t *testing.T) {
 }
 
 // An operator gives their route to a customer. The customer gets the route and
-// an address. The address the operator had for the app stays the operator's
-// and still goes to the customer's server, so every pass says so and what to
-// run, until somebody does. Then it stays gone.
+// an address. The address the operator had for the app stays the operator's,
+// and the edge refuses it with no route of theirs behind it, so every pass says
+// so and what to run, until somebody does. Then it stays gone.
 func TestTheOperatorsOwnAddressAfterAGift(t *testing.T) {
 	sc := newPlanScene(t, planCfg(nil))
 	filed := operatorRoutes("derby", OpsSqid)[1:2] // a service, at a TCP address
@@ -215,7 +215,7 @@ func TestTheOperatorsOwnAddressAfterAGift(t *testing.T) {
 	mustReconcile(t, sc.s, sc)
 	own, theirs := registry.Route{Host: "derby.bab.oncarlos.test"}, registry.Route{Host: "derby." + sc.sqid + ".oncarlos.test"}
 	planPut(t, sc.s, "apps/"+sc.sqid+"/derby/channels/stable.json", "{}")
-	const left = "derby.bab.oncarlos.test is the operator's platform address for app derby, and the operator has no route of their own left for that app. The address still goes where it did. " +
+	const left = "derby.bab.oncarlos.test is the operator's platform address for app derby, and the operator has no route of their own left for that app, so the address may no longer answer. " +
 		"If the app's route was given to a customer, run: carlos remove derby.bab.oncarlos.test\n"
 	pass := func(when, want string, named bool) {
 		t.Helper()

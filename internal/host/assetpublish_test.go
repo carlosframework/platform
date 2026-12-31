@@ -820,17 +820,21 @@ func TestConsoleClassRouteDoesNotPublish(t *testing.T) {
 	w := newAssetWorld(t)
 	w.ship("v1", "/assets/")
 	w.instance("shop.example.com", assetGen1, "v1")
-	if err := w.reg.Upsert(registry.Route{Host: "console.example.com", Kind: "service", Addr: "127.0.0.1:8090", Status: "ready",
-		Platform: true, Account: release.OpsAccount, App: "console", Version: "v1"}); err != nil {
-		t.Fatal(err)
+	for host, minted := range map[string]bool{"console.example.com": false, "console.bab.example.com": true} {
+		if err := w.reg.Upsert(registry.Route{Host: host, Kind: "service", Addr: "127.0.0.1:8090", Status: "ready",
+			Platform: minted, Account: release.OpsAccount, App: "console", Version: "v1"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	w.auth.recordsPass(assetT0, provision.ReconcileReport{Complete: map[string]bool{release.OpsAccount + "/console": true}})
 	w.confirm()
 	hosts := w.hosts()
 	wantAssets(t, hosts, "shop.example.com", []string{"/assets/"}, assetGen1, assetT0)
-	wantNoAssets(t, hosts, "console.example.com")
-	if _, ok := w.policy.For("console.example.com"); ok {
-		t.Fatal("For answered for the console route")
+	for _, h := range []string{"console.example.com", "console.bab.example.com"} {
+		wantNoAssets(t, hosts, h)
+		if _, ok := w.policy.For(h); ok {
+			t.Fatalf("For answered for the console route %s", h)
+		}
 	}
 }
 

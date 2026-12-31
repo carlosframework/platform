@@ -1,12 +1,14 @@
 package edge
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// Platform aliases (#338 follow-up; static rows #1760).
+// Platform aliases (#338 follow-up; static rows #1760; proxied rows without
+// a socket below).
 //
 // A platform alias is a row the domains pass minted (Route.Platform, the
 // <app>.<sqid>.<apps-domain> apex) that copies another route's socket: no
@@ -29,12 +31,29 @@ import (
 //     own tenant (the same effective account and app) on its socket,
 //     whatever their status;
 //   - exactly one owner, ready: the alias resolves to it (sources);
-//   - one owner not ready (moving, failed, creating), two owners, or no
-//     owner of its own while another tenant's route holds the socket: the
-//     alias is not served at all (refused). It never falls back to a
-//     direct proxy that would skip the owner's readiness, fence or tenancy;
-//   - nobody's socket (a stale path, a hand-made row): neither. The row
-//     stays the plain socket route it always was.
+//   - anything else (one owner not ready, two owners, or no owner of its
+//     own): the alias is not served at all (refused), as a static alias
+//     with no owner is not (below). It never falls back to a direct proxy
+//     that would skip the owner's readiness, fence or tenancy.
+//
+// A minted row of any other kind without a socket (proxiedAlias: it copied a
+// network address, or a fleet placement whose socket is on the fleet's box)
+// has no socket to name its owners by. They are the non-platform,
+// non-sidecar, non-static routes of its effective account and app, whatever
+// their status, that list its address, or for a row with no address those
+// with none either and the same placement:
+//   - no owner: refused, as a socket alias with none is. The row keeps the
+//     address it was minted with, so one whose owner stops listing that
+//     address is refused until it is minted again;
+//   - no owner gated: neither. The row stays its own entry;
+//   - exactly one owner, ready: it resolves to it (sources), and is served
+//     with that route's entry and gate;
+//   - anything else (one not ready, or two and one of them gated): refused.
+//
+// A row with no address can't say which of several routes on one placement
+// it was minted from, so it is refused as soon as one of them is gated, and
+// stays its own entry when none is. That entry goes to the fleet's box,
+// whose edge applies this same rule to its own rows.
 //
 // A minted static row (Kind static, no socket: the static arm serves it)
 // copies its app's account, app and channel and no gate, so served as its
@@ -64,19 +83,23 @@ import (
 // static arm, or a backend of its own: a socket, a tunnel, TCP upstreams,
 // a backing, a fleet's copies, or a fleet or link placement (staticBound).
 //
-// A refused static row is held out by every reader as any refused row is
-// (FleetArmVerdict carries it). A name attached to it is skipped by the
-// attached-hostname fold and is then an unrouted name, exactly as main
-// treats any: a catch-all that answers it serves the catch-all's own
-// content, never the gated app's. A folded row keeps its identity as the
-// minted row for the regional fold (upstream.staticApex), so a regional
-// name colliding with it is denied as it was before the fold.
+// A refused row that no route of its app owns, and any refused row without
+// a socket, is held out by every reader as any refused row is
+// (FleetArmVerdict carries it, aliasHeldOut): it was minted, so no
+// catch-all or regional name takes it. A socket row refused beside an owner
+// (not ready, or two of them) is only not served. A name attached to it is
+// skipped by the attached-hostname fold and is then an unrouted name,
+// exactly as main treats any: a catch-all that answers it serves the
+// catch-all's own content, never the gated app's. A folded row without a
+// socket keeps its identity as the minted row for the regional fold
+// (upstream.staticApex), so a regional name colliding with it is denied as
+// it was before the fold.
 
 // platformAliasKey is a socket as one tenant holds it.
 type platformAliasKey struct{ account, app, socket string }
 
-// staticAliasKey is a static app as one tenant holds it, on every channel.
-type staticAliasKey struct{ account, app string }
+// tenantAppKey is an app as one tenant holds it, on every channel.
+type tenantAppKey struct{ account, app string }
 
 // staticBound reports whether rt carries a dispatch binding or a backend of
 // its own that DispatchArm takes ahead of, or beside, the static arm.
@@ -97,6 +120,60 @@ func staticBound(rt registry.Route) bool {
 // socket), with an app.
 func isStaticPlatform(rt registry.Route) bool {
 	return rt.Platform && rt.Kind == "static" && rt.Socket == "" && rt.App != ""
+}
+
+// proxiedAlias reports whether rt is a platform row the proxied rule judges:
+// any kind but static, no socket, with an app. The domains pass mints no row
+// without an app (candidateApps), and one has no owner to be judged by.
+func proxiedAlias(rt registry.Route) bool {
+	return rt.Platform && rt.Kind != "static" && rt.Socket == "" && rt.App != ""
+}
+
+// proxiedAliasRefusal is the log fragment for a proxied platform row
+// PlatformAliasFold refuses.
+const proxiedAliasRefusal = "platform name with no route of its app at its address here, or no single ready one"
+
+// ownerlessAliasRefusal is the log fragment for a socket platform row
+// refused because no route of its app holds its socket.
+const ownerlessAliasRefusal = "platform name of an app with no route here on its socket"
+
+// aliasHeldOut reports whether a, a platform row PlatformAliasFold refuses
+// over routes, is held out of every later fold as well, and why: any row
+// without a socket, and a socket row no route of its own app holds.
+func aliasHeldOut(a registry.Route, routes []registry.Route) (why string, held bool) {
+	switch {
+	case proxiedAlias(a):
+		return proxiedAliasRefusal, true
+	case a.Socket == "":
+		return platformAliasRefusal, true
+	}
+	owned := slices.ContainsFunc(routes, func(s registry.Route) bool {
+		return !s.Platform && !s.IsSidecar() && s.App != "" && s.App == a.App && s.Socket == a.Socket &&
+			registry.EffectiveAccount(s.Account) == registry.EffectiveAccount(a.Account)
+	})
+	return ownerlessAliasRefusal, !owned
+}
+
+// proxiedFold is the proxied rule for one ready platform row a over the
+// proxied routes of its app: source is the host it resolves to, refuse
+// whether it is refused; neither leaves it untouched.
+func proxiedFold(a registry.Route, routes []registry.Route) (source string, refuse bool) {
+	var own []registry.Route
+	for _, o := range routes {
+		addrs := o.AddrList()
+		if slices.Contains(addrs, a.Addr) || a.Addr == "" && len(addrs) == 0 && o.Region == a.Region {
+			own = append(own, o)
+		}
+	}
+	switch {
+	case len(own) == 0:
+		return "", true
+	case !slices.ContainsFunc(own, registry.Route.Gated):
+		return "", false
+	case len(own) == 1 && own[0].Status == "ready":
+		return own[0].Host, false
+	}
+	return "", true
 }
 
 // platformAliasRefusal is the log fragment for a static platform row
@@ -131,34 +208,34 @@ func staticFold(a registry.Route, o staticOwners) (source string, refuse bool) {
 // platformAliasEntry is the entry Reload gives a resolved platform alias
 // (foldPlatformAliases' take): its source's own entry, with the alias's own
 // prefix map (none for a minted apex; never the source's, Astra r2 P1) and
-// the alias marks. A folded minted static row (#1760) keeps its identity as
-// a real route for the regional fold (staticApex) and routes no prefix at
-// all, its own stored path rows included (Astra R4): a prefix would select
+// the alias marks. A folded row without a socket keeps its identity as a
+// real route for the regional fold (staticApex); a static one (#1760) also
+// routes no prefix at all, its own stored path rows included (Astra R4): a prefix would select
 // its target's entry and gate ahead of the owner's, so every request to a
 // gated app's apex goes to the owner under the owner's gate.
 func platformAliasEntry(own, up upstream) upstream {
 	up.paths = own.paths
 	up.alias, up.platformAlias = true, true
-	up.staticApex = isStaticPlatform(own.route)
-	if up.staticApex {
+	up.staticApex = isStaticPlatform(own.route) || proxiedAlias(own.route)
+	if isStaticPlatform(own.route) {
 		up.paths = nil
 	}
 	return up
 }
 
 // PlatformAliasFold applies the rule above to one registry listing. It
-// judges only ready platform rows with a socket, and ready static platform
-// rows; the caller serves nothing that is not ready anyway.
+// judges only ready platform rows; the caller serves nothing that is not
+// ready anyway.
 func PlatformAliasFold(routes []registry.Route) (sources map[string]string, refused map[string]bool) {
 	owners := map[platformAliasKey][]registry.Route{}
-	held := map[string]bool{}
-	statics := map[staticAliasKey]*staticOwners{}
+	proxied := map[tenantAppKey][]registry.Route{}
+	statics := map[tenantAppKey]*staticOwners{}
 	for _, s := range routes {
 		if s.Platform || s.IsSidecar() || s.App == "" {
 			continue
 		}
 		if s.Kind == "static" {
-			k := staticAliasKey{registry.EffectiveAccount(s.Account), s.App}
+			k := tenantAppKey{registry.EffectiveAccount(s.Account), s.App}
 			o := statics[k]
 			if o == nil {
 				o = &staticOwners{}
@@ -173,13 +250,15 @@ func PlatformAliasFold(routes []registry.Route) (sources map[string]string, refu
 					o.localOpen = true
 				}
 			}
+		} else {
+			k := tenantAppKey{registry.EffectiveAccount(s.Account), s.App}
+			proxied[k] = append(proxied[k], s)
 		}
 		if s.Socket == "" {
 			continue
 		}
 		k := platformAliasKey{registry.EffectiveAccount(s.Account), s.App, s.Socket}
 		owners[k] = append(owners[k], s)
-		held[s.Socket] = true
 	}
 	sources, refused = map[string]string{}, map[string]bool{}
 	for _, a := range routes {
@@ -188,7 +267,7 @@ func PlatformAliasFold(routes []registry.Route) (sources map[string]string, refu
 		}
 		if isStaticPlatform(a) {
 			var o staticOwners
-			if p := statics[staticAliasKey{registry.EffectiveAccount(a.Account), a.App}]; p != nil {
+			if p := statics[tenantAppKey{registry.EffectiveAccount(a.Account), a.App}]; p != nil {
 				o = *p
 			}
 			switch src, refuse := staticFold(a, o); {
@@ -199,14 +278,22 @@ func PlatformAliasFold(routes []registry.Route) (sources map[string]string, refu
 			}
 			continue
 		}
-		if a.Socket == "" {
+		if proxiedAlias(a) {
+			switch src, refuse := proxiedFold(a, proxied[tenantAppKey{registry.EffectiveAccount(a.Account), a.App}]); {
+			case refuse:
+				refused[a.Host] = true
+			case src != "":
+				sources[a.Host] = src
+			}
 			continue
 		}
+		if a.Socket == "" {
+			continue // no app: never minted
+		}
 		own := owners[platformAliasKey{registry.EffectiveAccount(a.Account), a.App, a.Socket}]
-		switch {
-		case a.App != "" && len(own) == 1 && own[0].Status == "ready":
+		if len(own) == 1 && own[0].Status == "ready" {
 			sources[a.Host] = own[0].Host
-		case len(own) > 0 || held[a.Socket]:
+		} else {
 			refused[a.Host] = true
 		}
 	}

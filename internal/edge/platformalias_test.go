@@ -9,9 +9,9 @@ import (
 )
 
 // The fold's rule: an alias resolves only to the one ready route of its
-// own effective account and app on its socket. Another tenant's socket, two
-// of its own tenant's routes, or its one owner not ready: refused, never a
-// direct proxy. A socket nobody holds: neither.
+// own effective account and app on its socket. Anything else (another
+// tenant's socket, two of its own tenant's routes, its one owner not ready,
+// a socket nobody holds) is refused, never a direct proxy.
 func TestPlatformAliasFold(t *testing.T) {
 	inst := func(host, acct, app, sock string) registry.Route {
 		return registry.Route{Host: host, Kind: "instance", Account: acct, App: app, Socket: sock, Status: "ready", Hibernate: true}
@@ -24,7 +24,7 @@ func TestPlatformAliasFold(t *testing.T) {
 		alias("shop.abc.example.com", "abc", "shop", "/s/a.sock"),
 		alias("shop.xyz.example.com", "xyz", "shop", "/s/a.sock"),     // another account
 		alias("blog.abc.example.com", "abc", "blog", "/s/a.sock"),     // another app
-		alias("stale.abc.example.com", "abc", "shop", "/s/gone.sock"), // nobody's socket
+		alias("stale.abc.example.com", "abc", "shop", "/s/gone.sock"), // nobody's socket: refused
 		inst("legacy.example.com", "", "ops", "/s/l.sock"),            // empty account is the ops account
 		alias("ops.bab.example.com", "bab", "ops", "/s/l.sock"),       // ...so this is the same tenant
 		inst("d1.abc.example.com", "abc", "dup", "/s/d.sock"),         // two of one tenant's
@@ -41,7 +41,8 @@ func TestPlatformAliasFold(t *testing.T) {
 		t.Errorf("sources = %v, want %v", sources, wantSources)
 	}
 	wantRefused := map[string]bool{"shop.xyz.example.com": true, "blog.abc.example.com": true,
-		"dup.abc.example.com": true, "notready.abc.example.com": true}
+		"dup.abc.example.com": true, "notready.abc.example.com": true,
+		"stale.abc.example.com": true, "side.abc.example.com": true}
 	if !maps.Equal(refused, wantRefused) {
 		t.Errorf("refused = %v, want %v", refused, wantRefused)
 	}

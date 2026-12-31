@@ -697,7 +697,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	}
 	hosts := make(map[string]edgeHost, len(routes))
 	// A platform alias the edge refuses to serve (edge.PlatformAliasFold:
-	// another tenant's socket, or an owner that is not ready) is not
+	// no owner of its own, or an owner that is not ready) is not
 	// advertised either, nor anything attached to it (#338 follow-up).
 	platformSources, refusedAliases := edge.PlatformAliasFold(routes)
 	// Fleet public routes (spec §4.4): the file names exactly what the edge

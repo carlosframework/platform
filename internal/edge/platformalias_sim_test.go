@@ -9,19 +9,18 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// preBranchPlatformAliasFold is PlatformAliasFold as main had it before
-// #1760, the oracle the simulation holds every ungated app and every socket
-// alias to: it judged only ready platform rows with a socket.
-func preBranchPlatformAliasFold(routes []registry.Route) (sources map[string]string, refused map[string]bool) {
+// socketAliasOracle is the socket rule stated on its own, the oracle the
+// simulation holds every socket alias to (and every ungated static app,
+// which it leaves alone): it judges only ready platform rows with a socket,
+// and an alias without exactly one ready owner of its own is refused.
+func socketAliasOracle(routes []registry.Route) (sources map[string]string, refused map[string]bool) {
 	owners := map[platformAliasKey][]registry.Route{}
-	held := map[string]bool{}
 	for _, s := range routes {
 		if s.Platform || s.IsSidecar() || s.App == "" || s.Socket == "" {
 			continue
 		}
 		k := platformAliasKey{registry.EffectiveAccount(s.Account), s.App, s.Socket}
 		owners[k] = append(owners[k], s)
-		held[s.Socket] = true
 	}
 	sources, refused = map[string]string{}, map[string]bool{}
 	for _, a := range routes {
@@ -29,10 +28,9 @@ func preBranchPlatformAliasFold(routes []registry.Route) (sources map[string]str
 			continue
 		}
 		own := owners[platformAliasKey{registry.EffectiveAccount(a.Account), a.App, a.Socket}]
-		switch {
-		case a.App != "" && len(own) == 1 && own[0].Status == "ready":
+		if len(own) == 1 && own[0].Status == "ready" {
 			sources[a.Host] = own[0].Host
-		case len(own) > 0 || held[a.Socket]:
+		} else {
 			refused[a.Host] = true
 		}
 	}
@@ -138,7 +136,7 @@ func genSimWorld(r *rand.Rand) simWorld {
 // either refused or resolves to a ready, unbound, gated route of its own
 // app (and then is not bound, not a canary, and has no ungated local route
 // beside that one); a minted static name with no static route of its app is
-// refused; for every other row the result is the pre-branch rule's. And
+// refused; for every other row the result is the socket rule's. And
 // over the map Reload builds (the production platform-alias entry, the
 // attached-hostname fold, the regional fold, the final refusals, the
 // catch-all lookup): no minted name of a gated app, no name attached to
@@ -155,7 +153,7 @@ func TestStaticPlatformAliasInvariantSimulation(t *testing.T) {
 	for iter := range 2000 {
 		w := genSimWorld(r)
 		sources, refused := PlatformAliasFold(w.routes)
-		oldSources, oldRefused := preBranchPlatformAliasFold(w.routes)
+		oldSources, oldRefused := socketAliasOracle(w.routes)
 		v := FleetArmVerdict(w.routes, ForwardOwners{}, false, false)
 		fail := func(format string, args ...any) {
 			t.Helper()
@@ -246,7 +244,7 @@ func TestStaticPlatformAliasInvariantSimulation(t *testing.T) {
 			src, folded := sources[a.Host]
 			if !isStaticPlatform(a) || a.Status != "ready" {
 				if src != oldSources[a.Host] || refused[a.Host] != oldRefused[a.Host] {
-					fail("%s: got (%q, %t), pre-branch (%q, %t)", a.Host, src, refused[a.Host], oldSources[a.Host], oldRefused[a.Host])
+					fail("%s: got (%q, %t), socket rule (%q, %t)", a.Host, src, refused[a.Host], oldSources[a.Host], oldRefused[a.Host])
 				}
 				continue
 			}

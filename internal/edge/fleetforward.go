@@ -321,8 +321,8 @@ type FleetServed struct{ Fleet, Link, App, Account string }
 //     only where tunnels are on (FleetServeEligible passes a row that is
 //     not fleet-placed or carries its own Tunnel);
 //
-// then over the listing: a static platform alias PlatformAliasFold refuses
-// is refused (#1760), and a platform alias whose source is refused is
+// then over the listing: a platform alias PlatformAliasFold refuses
+// and holds out is refused (#1760, aliasHeldOut), and a platform alias whose source is refused is
 // refused with it (it is served with its source's own entry,
 // PlatformAliasFold), so whatever is attached to or claimed on it goes too.
 //
@@ -364,16 +364,21 @@ func FleetArmVerdict(routes []registry.Route, owners ForwardOwners, hub, tunnels
 		}
 	}
 	sources, aliasRefused := PlatformAliasFold(routes)
-	// A static platform alias the fold refuses (#1760) is refused here too,
-	// so it is held out of every later fold as any refused row is: no
-	// attached hostname, regional row or "*.<parent>" catch-all answers its
-	// name, and the edges file publishes none of it.
+	// A platform alias the fold refuses and holds out (aliasHeldOut: one
+	// without a socket, #1760 for a static one, or one no route owns) is
+	// refused here too, so it is held out of every later fold as any
+	// refused row is: no attached hostname, regional row or "*.<parent>"
+	// catch-all answers its name, and the edges file publishes none of it.
 	for _, rt := range routes {
-		if !aliasRefused[rt.Host] || !isStaticPlatform(rt) {
+		if !aliasRefused[rt.Host] {
+			continue
+		}
+		why, held := aliasHeldOut(rt, routes)
+		if !held {
 			continue
 		}
 		if _, own := v.Refused[rt.Host]; !own {
-			v.Refused[rt.Host] = platformAliasRefusal
+			v.Refused[rt.Host] = why
 		}
 		delete(v.Arm, rt.Host)
 	}

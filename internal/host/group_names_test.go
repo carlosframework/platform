@@ -677,7 +677,13 @@ var groupNameProducerInventory = map[string]string{
 	// alias is, or withheld everywhere as a refused row is
 	// (FleetArmVerdict carries the refusal); a name attached to a refused
 	// one is skipped, as main skips an attachment of any refused row.
-	"../edge/platformalias.go:PlatformAliasFold": "6038d8dbebd97c75d90e8d9468e98364bc515cd0800b50ff706f65fd2d9fb5ea",
+	// One owner for every kind: a socket alias with no owner of its own is
+	// refused, and a minted row of any other kind without a socket is
+	// judged by proxiedFold over its app's routes (served with its owner's
+	// entry, left alone, or refused). It only
+	// withholds or folds a name the domains pass already minted; no name is
+	// derived, minted or renamed; same class.
+	"../edge/platformalias.go:PlatformAliasFold": "da2a987144abef0eae50ae3f833a3bd3289d1b0cf8dae7b5768d85bd9529326c",
 	// Gated static aliases (#1760, Astra R3 P1.3): a folded minted static
 	// row (upstream.staticApex) counts as a real route in the collision
 	// check, so a regional name over it is denied as it was on main, where

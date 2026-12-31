@@ -4086,7 +4086,8 @@ again in another account of theirs:
    settings, size, outbound allow-list, image keys, and asset and page settings.
 2. Set the ones it still needs again.
 3. If nobody should use the app's platform address in the old account, drop it
-   with `carlos remove`. It stays there and still goes where it did.
+   with `carlos remove`. It stays there, but it may stop answering once that
+   route has moved.
 
 An instance whose files are in a directory of its own can't be moved like this.
 

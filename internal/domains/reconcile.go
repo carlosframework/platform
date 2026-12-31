@@ -1457,7 +1457,7 @@ func logOperatorRoutes(owners map[string][]string, routes []registry.Route, apps
 		named := release.HostAccountLabel(rt.Host, appsDomain)
 		if !rt.Canary && !stands[rt.App] && (named == "" || named == OpsSqid) && slices.ContainsFunc(held, func(a string) bool { return a != OpsSqid }) {
 			// copy: approved (log.leftover)
-			log.Printf("domains: %s is the operator's platform address for app %s, and the operator has no route of their own left for that app. The address still goes where it did. "+
+			log.Printf("domains: %s is the operator's platform address for app %s, and the operator has no route of their own left for that app, so the address may no longer answer. "+
 				"If the app's route was given to a customer, run: carlos remove %s", rt.Host, rt.App, rt.Host)
 		}
 	}

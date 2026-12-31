@@ -732,10 +732,11 @@ type upstream struct {
 	// (platformalias.go). It is an alias like the above, but its own host is
 	// a platform host, so currentHosts keeps it in the wildcard parent set.
 	platformAlias bool
-	// staticApex marks a platform alias folded from a minted static row
-	// (#1760: a gated static app's apex served with its owner's entry). On
-	// main that row was its own entry, a real route, so the regional fold
-	// still treats it as one: a regional name colliding with it is denied.
+	// staticApex marks a platform alias folded from a minted row without a
+	// socket (#1760: a gated static app's apex served with its owner's
+	// entry; proxiedFold for any other kind). Unfolded, that row is its own
+	// entry, a real route, so the regional fold still treats it as one: a
+	// regional name colliding with it is denied.
 	staticApex bool
 	// paths, when non-nil, splits this hostname's traffic by leading URL
 	// segment: a bare first segment ("paulca") mapped to the HOSTNAME of the

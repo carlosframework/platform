@@ -67,6 +67,15 @@ func AdmissionFixedHTTPWitness(t *testing.T, act Activator) {
 	t.Helper()
 	s := newDoorScene(t)
 	s.e.act = act
+	// A platform row is minted from a route of its app and served beside it
+	// (PlatformAliasFold), so each row marked Platform below has its owner.
+	for _, host := range []string{doorOwnHost, doorSplitHost} {
+		owner, _ := s.e.reg.Get(host)
+		owner.Host = "owner." + host
+		if err := s.e.reg.Upsert(*owner); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, rt := range []registry.Route{{Host: doorOwnHost, Platform: true}, {Host: doorOwnHost, Unit: "console.service"}, {Host: doorOwnHost, Backing: registry.BackingUnit, Unit: "carlos-app@example.service"}} {
 		original, _ := s.e.reg.Get(doorOwnHost)
 		original.Platform, original.Unit, original.Backing = rt.Platform, rt.Unit, rt.Backing

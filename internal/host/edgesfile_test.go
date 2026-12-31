@@ -2656,6 +2656,13 @@ func TestEdgesFilePublishesDerivedRowAtOnce(t *testing.T) {
 	ctx := context.Background()
 	store := release.NewDirStore(t.TempDir())
 	reg := edgesTestRegistry(t)
+	// The routes the platform rows below were minted from.
+	for app, addr := range map[string]string{"shop": "10.0.0.1:3000", "mail": "10.0.0.1:3001", "blog": "10.0.0.1:3002"} {
+		if err := reg.Upsert(registry.Route{Host: app + ".example.org", Account: "bdq", App: app, Kind: "service",
+			Addr: addr, Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := reg.Upsert(registry.Route{Host: "shop.bdq.apps.test", Account: "bdq", App: "shop", Kind: "service",
 		Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
 		t.Fatal(err)
@@ -2743,6 +2750,10 @@ func TestEdgesFilePublishesExactClaimUnderKeptName(t *testing.T) {
 	reg := edgesTestRegistry(t)
 	route := func(p string) {
 		t.Helper()
+		if err := reg.Upsert(registry.Route{Host: p + ".example.org", Account: "bdq", App: p, Kind: "service",
+			Addr: "10.0.0.1:3000", Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
 		if err := reg.Upsert(registry.Route{Host: p + ".bdq.apps.test", Account: "bdq", App: p, Kind: "service",
 			Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
 			t.Fatal(err)
