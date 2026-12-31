@@ -383,6 +383,43 @@ func TestNoReplicaWriteAfterTheMarker(t *testing.T) {
 	}
 }
 
+// A renewal that fails while the close writes to its own disk makes the
+// release unclean, however far the uploads got: the next box waits a lease
+// term. A box that keeps no open save marks removes none, and so has nothing
+// to look out for after the record.
+func TestFinishNoticesALeaseLostWhileItRecordsTheClose(t *testing.T) {
+	for _, c := range []struct {
+		write string
+		marks bool
+		fails bool
+	}{{"record", false, true}, {"record", true, true}, {"mark", true, true}, {"mark", false, false}} {
+		t.Run(fmt.Sprintf("%s/marks %v", c.write, c.marks), func(t *testing.T) {
+			haBox(t)
+			if c.marks {
+				t.Cleanup(lease.SetOpenSaveDirForTest(filepath.Join(t.TempDir(), "marks")))
+			}
+			fx := leasetest.NewLockFixture(t)
+			h := haHeld(t, fx, "instances/h")
+			lease.SetReplicaClientForTest(h, lsfile.NewReplicaClient(t.TempDir()))
+			path := tempDB(t)
+			r, err := h.Replicate(ctx, path, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addRows(t, path, 3)
+			lost := errors.New("renewal: AccessDenied")
+			t.Cleanup(lease.SetCloseWriteHookForTest(func(w string) {
+				if w == c.write {
+					lease.LoseLeaseForTest(r, lost)
+				}
+			}))
+			if _, err := r.Finish(ctx); errors.Is(err, lost) != c.fails || !c.fails && err != nil {
+				t.Fatalf("Finish = %v, want the lost lease %v", err, c.fails)
+			}
+		})
+	}
+}
+
 // Review fix 2: a marker PUT is one request per attempt. The SDK would
 // retry a 503 by itself; the obligation queue owns the retries instead,
 // through the release, RetryPending and AcquireHA's settle alike.

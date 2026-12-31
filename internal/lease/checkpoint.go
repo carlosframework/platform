@@ -65,8 +65,7 @@ func (h *Held) Checkpoint(ctx context.Context, dbPath string) (receipt Checkpoin
 	}
 	closeErr := store.Close(opCtx)
 	if openErr == nil && syncErr == nil && closeErr == nil {
-		_, lost := h.rn.SafeUntil()
-		closedProven(dbPath, lost == nil)
+		closedProven(dbPath, func() bool { _, lost := h.rn.SafeUntil(); return lost == nil })
 	}
 	until, healthErr := h.rn.SafeUntil()
 	err = errors.Join(openErr, syncErr, closeErr, healthErr, opCtx.Err())

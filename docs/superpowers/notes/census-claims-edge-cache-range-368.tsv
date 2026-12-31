@@ -1,0 +1,1 @@
+internal/edge/edge.go:Edge.ServeHTTP	#368: the cacheable expression also refuses a request that carries a Range header (rangedRequest), so it neither looks up nor fills the in-memory response cache. A read of the request header in hand and a refusal only; no read of root-owned state added

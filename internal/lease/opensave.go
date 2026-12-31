@@ -169,6 +169,9 @@ func CopyOpenSave(from, to string) error {
 	return putOpenSave(dir, dst, o)
 }
 
+// keepsOpenSaves is whether this agent keeps marks: only a managed box's does.
+func keepsOpenSaves() bool { return openSaveDir.get() != "" }
+
 // clearOpenSave removes dbPath's mark. A failure keeps the mark, which is
 // the safe way to be wrong.
 func clearOpenSave(dbPath string) error {
@@ -176,6 +179,7 @@ func clearOpenSave(dbPath string) error {
 	if dir == "" {
 		return nil
 	}
+	closeWriteHook("mark")
 	path, err := pathRecord(dir, dbPath)
 	if err != nil {
 		return err

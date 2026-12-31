@@ -159,22 +159,35 @@ func isContinuous(dbPath string) bool {
 // closedProven records a close whose last changes are proven uploaded: the
 // clean record, and the open save mark removed when the lease held to the
 // end (held). A lease lost on the way may mean another box has written the
-// replica since, so its mark stays.
-func closedProven(dbPath string, held bool) {
+// replica since, so its mark stays. held is asked only where marks are kept:
+// it reads the renewer's health, which notes when it was last read.
+func closedProven(dbPath string, held func() bool) {
+	noteClean(dbPath)
+	if keepsOpenSaves() && held() {
+		noteSaved(dbPath)
+	}
+}
+
+func noteClean(dbPath string) {
 	if err := recordClean(dbPath); err != nil {
 		log.Printf("lease: %s: clean record: %v (the next start snapshots)", dbPath, err)
 	}
-	if !held {
-		return
-	}
+}
+
+func noteSaved(dbPath string) {
 	if err := clearOpenSave(dbPath); err != nil {
 		log.Printf("lease: %s: open save mark: %v (it stays)", dbPath, err)
 	}
 }
 
+// closeWriteHook runs before each of a close's own disk writes, the clean
+// "record" and the "mark" (a test seam for a lease lost during one).
+var closeWriteHook = func(write string) {}
+
 // recordClean writes the clean record for dbPath's files as they are now.
 // Called only after a final sync and a store close that both succeeded.
 func recordClean(dbPath string) error {
+	closeWriteHook("record")
 	dir, path, ok := recordPath(dbPath)
 	if !ok {
 		return nil

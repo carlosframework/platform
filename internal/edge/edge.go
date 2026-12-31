@@ -3285,9 +3285,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//
 	// Nor is door traffic, from this box's door, a hop's or a tunnel's
 	// (lruBypassed, one-platform P15).
+	//
+	// Nor is a ranged request (#368): the key carries no range, so a part
+	// would be replayed as the whole file, and the whole would answer a
+	// player that asked for a part.
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == "" &&
-		!up.route.IsForward() && !up.route.Gated() && !lruBypassed(r) && !e.pagesOptedIn(up) && !pinned && pathLRUAllowed(up)
+		!up.route.IsForward() && !up.route.Gated() && !lruBypassed(r) && !rangedRequest(r) && !e.pagesOptedIn(up) && !pinned && pathLRUAllowed(up)
 	var key CacheKey
 	if cacheable {
 		key = cacheKeyFor(r, host)
@@ -3428,6 +3432,14 @@ func markedRequest(r *http.Request) bool {
 // answer, so door traffic never touches the LRU.
 func lruBypassed(r *http.Request) bool {
 	return markedRequest(r) || doorOriginated(r)
+}
+
+// rangedRequest reports whether r asks for part of a response (#368). Such a
+// request never reads the response LRU or fills it. It is not part of
+// lruBypassed, which the next edge is told of and the asset cache asks too:
+// that cache answers ranges from a complete copy.
+func rangedRequest(r *http.Request) bool {
+	return len(r.Header.Values("Range")) > 0
 }
 
 // doorOriginated reports whether r is, or may be, door traffic: it came
@@ -3662,7 +3674,7 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	}
 	// ServeHTTP's cacheable refuses these already; checked again here so a
 	// store path that forgets cannot put a door answer in the LRU.
-	if lruBypassed(rec.request) {
+	if lruBypassed(rec.request) || rangedRequest(rec.request) {
 		return
 	}
 	// A response that opted into the page cache (Carlos-Page-Cache: on, read
@@ -3673,6 +3685,11 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		return
 	}
 	if rec.status < 200 || rec.status >= 300 {
+		return
+	}
+	// A part of a file is never the answer for its URL, even when the app
+	// sent one unasked (#368).
+	if rec.status == http.StatusPartialContent || len(rec.Header().Values("Content-Range")) > 0 {
 		return
 	}
 	// Another box's answer, relayed after this box's wake met its lease

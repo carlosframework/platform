@@ -326,10 +326,16 @@ func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64,
 		}
 	}
 	r.closeErr = r.store.Close(ctx)
-	r.finishTXID = uint64(r.db.Replica.Pos().TXID)
-	r.finishErr = errors.Join(syncErr, r.closeErr, r.rn.Err(), r.decideFinal())
 	if sync && syncErr == nil && r.closeErr == nil {
-		closedProven(r.db.Path(), r.finishErr == nil)
+		noteClean(r.db.Path())
+	}
+	r.finishTXID = uint64(r.db.Replica.Pos().TXID)
+	// Read after the disk write above, which can take long enough for a
+	// renewal to fail: a clean marker lets the next box start at once.
+	r.finishErr = errors.Join(syncErr, r.closeErr, r.rn.Err(), r.decideFinal())
+	if sync && r.finishErr == nil && keepsOpenSaves() {
+		noteSaved(r.db.Path())
+		r.finishErr = r.rn.Err() // and after this one
 	}
 	if r.snapErr == nil && snapTXID != r.finishTXID {
 		// Harmless for a restore (the snapshot, then the L0 files after

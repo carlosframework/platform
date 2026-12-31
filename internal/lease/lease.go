@@ -819,7 +819,7 @@ func (r *Replicator) teardownAndRelease(ctx context.Context, synced bool) error 
 	if err == nil {
 		// The final sync and the close succeeded: the files as they are
 		// now are what the replica holds (continuity.go).
-		closedProven(r.db.Path(), synced && r.rn.Err() == nil)
+		closedProven(r.db.Path(), func() bool { return synced && r.rn.Err() == nil })
 	}
 
 	lease := r.rn.stop()

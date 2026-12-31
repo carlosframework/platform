@@ -65,6 +65,14 @@ func SetFinalSyncHookForTest(hook func()) func() {
 	return func() { finalSyncHook = prev }
 }
 
+// SetCloseWriteHookForTest runs hook before each disk write a close makes of
+// its own, and returns the restore.
+func SetCloseWriteHookForTest(hook func(write string)) func() {
+	prev := closeWriteHook
+	closeWriteHook = hook
+	return func() { closeWriteHook = prev }
+}
+
 // StoreMonitorsForTest reports whether r's litestream store starts the
 // compaction and snapshot monitors, and its L0 retention check interval
 // (0: no L0 retention monitor).

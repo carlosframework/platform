@@ -159,6 +159,7 @@ func TestOpenSaveOfAHiddenWrite(t *testing.T) {
 	if err := os.Chtimes(g.path, fi.ModTime(), fi.ModTime()); err != nil {
 		t.Fatal(err)
 	}
+	g.settled() // or the mark stays for being asked too soon
 	p.Drop()
 	g.wantOpen("given back", true)
 }

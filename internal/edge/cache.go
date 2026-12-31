@@ -431,9 +431,10 @@ func (c *Cache) get(key CacheKey) (*CachedResponse, bool) {
 // (storing under varyValue(request, vary) while looking up under "") is the
 // bug that once made every Vary-carrying response a permanent miss.
 //
-// A request lruBypassed refuses (held, or door traffic) is always a miss.
+// A request lruBypassed refuses (held, or door traffic) is always a miss, and
+// so is one with a Range (#368).
 func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool) {
-	if lruBypassed(r) {
+	if lruBypassed(r) || rangedRequest(r) {
 		return nil, false
 	}
 	c.mu.Lock()
@@ -450,7 +451,7 @@ func (c *Cache) GetFor(baseKey CacheKey, r *http.Request) (*CachedResponse, bool
 // app's included, until the entry's TTL ran out. Entries with no Served
 // (stored before this field) never match.
 func (c *Cache) GetForRoute(baseKey CacheKey, r *http.Request, served string) (*CachedResponse, bool) {
-	if lruBypassed(r) {
+	if lruBypassed(r) || rangedRequest(r) {
 		return nil, false
 	}
 	c.mu.Lock()

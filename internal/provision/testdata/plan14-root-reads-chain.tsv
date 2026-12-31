@@ -482,3 +482,5 @@ plan14-root-reads-offline-finish-target.tsv	497e27ed173ec768f5e7d2da253bc4b86c6e
 plan14-root-reads-ha-stateless-lock.tsv	491df9f61f04970f5cf599e8e7f7b45fc28e38dbbb54c120201ac493e8723f37
 plan14-root-reads-hidden-files-refuse.tsv	fbcb999cf15ec23a9a6a096ceae360b20b8265ec9368ff63bcf4b003933b043c
 plan14-root-reads-mf-open-saves.tsv	0fe0896b465b09ba49048d47fdb015d15a185b4afd1292fec54e13dd04c3be45
+plan14-root-reads-edge-cache-range-368.tsv	bbfbe65274e14ca4c4fde524f4dee83d6b5aab5478f0972f13e57b270f367379
+plan14-root-reads-open-save-order.tsv	9dd0a8009acd218da89c7567544b8e2fc75890f0c90558fb09381523de73e7c7
