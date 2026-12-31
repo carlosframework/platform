@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -26,7 +27,7 @@ func (e *restoreFailure) Error() string { return e.Err.Error() }
 func (e *restoreFailure) Unwrap() error { return e.Err }
 
 // restoredTemporaryNote is what a restore says about serving a tmp- app again
-// (Astra plan round 4). The usual advice, `carlos add <host>`, cannot help:
+// (Astra plan round 4). The usual advice, `carlos add`, cannot help:
 // appRail (cli.go, Task 3) refuses every tmp- name, kept ones included. It
 // does not need to. Trash drops a temporary app's routes but keeps its
 // instance records, restore leaves them alone, and once the marker is gone
@@ -38,6 +39,14 @@ func (e *restoreFailure) Unwrap() error { return e.Err }
 func restoredTemporaryNote(app string) string {
 	return app + " is restored with its releases and channels intact. Its instance records were kept, " +
 		"so hosts bring its routes back on their next pass."
+}
+
+// restoredServeAgain is the end of what a restore says about any other app,
+// from either door.
+func restoredServeAgain(app, sqid string) string {
+	return fmt.Sprintf(" Routes made from an instance record come back on their own. No others do. "+
+		"To add one again, run this on its box, with any other flags it had: "+
+		"`carlos add --app %s --account-id %s <host>`", app, sqid)
 }
 
 // restoreApp is the one restore every console door runs (temporary static

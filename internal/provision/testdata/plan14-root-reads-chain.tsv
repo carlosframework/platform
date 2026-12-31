@@ -485,3 +485,4 @@ plan14-root-reads-mf-open-saves.tsv	0fe0896b465b09ba49048d47fdb015d15a185b4afd12
 plan14-root-reads-edge-cache-range-368.tsv	bbfbe65274e14ca4c4fde524f4dee83d6b5aab5478f0972f13e57b270f367379
 plan14-root-reads-open-save-order.tsv	9dd0a8009acd218da89c7567544b8e2fc75890f0c90558fb09381523de73e7c7
 plan14-root-reads-reserved-endings.tsv	e9814461b3a81d8ac16d3bd2539d920f42391f4a578df492c746d3a6e06a9f29
+plan14-root-reads-operator-routes.tsv	93f7c0c456d8313258e574a1c8436a4cad7e840d1dcb72393674a24a8ae1cc36

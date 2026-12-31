@@ -91,7 +91,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// migrate-app is the CONSOLE half of `carlos accounts migrate`. It lives here
+// migrate-app moves the console's side of an app, and nothing else. It lives here
 // rather than in the carlos binary on purpose: the console's app→account row
 // is console state, and the carlos CLI has no business opening the console's
 // database — box-side authority changes go through this binary, exactly like
@@ -122,19 +122,40 @@ func TestMigrateAppVerb(t *testing.T) {
 
 	// Unknown app and unknown account are refused, clearly, before anything
 	// is written.
-	if out, err := run("migrate-app", "-app", "ghost", "-to", "kqmvexample"); err == nil {
+	if out, err := run("migrate-app", "-app", "ghost", "-from", "bab", "-to", "kqmvexample"); err == nil {
 		t.Errorf("migrating an unknown app succeeded: %s", out)
 	} else if !strings.Contains(out, "ghost") {
 		t.Errorf("unknown-app error does not name the app: %s", out)
 	}
-	if out, err := run("migrate-app", "-app", "kass", "-to", "nosuch"); err == nil {
+	if out, err := run("migrate-app", "-app", "kass", "-from", "bab", "-to", "nosuch"); err == nil {
 		t.Errorf("migrating to an unknown account succeeded: %s", out)
 	} else if !strings.Contains(out, "nosuch") {
 		t.Errorf("unknown-account error does not name the account: %s", out)
 	}
 
+	// Without its source it is refused, and names the flag. Only one account
+	// has the app and it isn't the destination, so a source could be guessed.
+	if out, err := run("migrate-app", "-app", "kass", "-to", "kqmvexample"); err == nil {
+		t.Errorf("migrating without a source succeeded: %s", out)
+	} else if !strings.Contains(out, "-from <sqid>") {
+		t.Errorf("the refusal doesn't name the flag: %s", out)
+	}
+	if out, err := run("migrate-app", "-app", "kass", "-from", "nosuch", "-to", "kqmvexample"); err == nil {
+		t.Errorf("migrating from an unknown account succeeded: %s", out)
+	} else if !strings.Contains(out, "nosuch") {
+		t.Errorf("unknown-source error does not name the account: %s", out)
+	}
+	st, err = console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if apps, err := st.AppsIn(console.OpsAccountID); err != nil || len(apps) != 1 || apps[0] != "kass" {
+		t.Fatalf("after the refusals AppsIn(ops) = %v %v, want [kass]", apps, err)
+	}
+	st.Close()
+
 	// The move.
-	if out, err := run("migrate-app", "-app", "kass", "-to", "kqmvexample"); err != nil {
+	if out, err := run("migrate-app", "-app", "kass", "-from", "bab", "-to", "kqmvexample"); err != nil {
 		t.Fatalf("migrate-app: %v\n%s", err, out)
 	}
 	st, err = console.Open(dbPath)
@@ -152,12 +173,16 @@ func TestMigrateAppVerb(t *testing.T) {
 
 	// Idempotent: an operator who is not sure whether it landed can just run
 	// it again.
-	out, err := run("migrate-app", "-app", "kass", "-to", "kqmvexample")
+	out, err := run("migrate-app", "-app", "kass", "-from", "bab", "-to", "kqmvexample")
 	if err != nil {
 		t.Fatalf("re-running migrate-app must be a no-op: %v\n%s", err, out)
 	}
 	if !strings.Contains(out, "already") {
 		t.Errorf("re-run output does not say it was already done: %s", out)
+	}
+	// "Already there" is no answer to a source that doesn't exist.
+	if out, err := run("migrate-app", "-app", "kass", "-from", "nosuch", "-to", "kqmvexample"); err == nil || !strings.Contains(out, "nosuch") {
+		t.Errorf("an unknown source for a moved app: %v\n%s", err, out)
 	}
 	st, err = console.Open(dbPath)
 	if err != nil {

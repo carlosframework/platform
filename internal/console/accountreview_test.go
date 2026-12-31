@@ -144,9 +144,7 @@ func TestAccountReviewPageShowsOwnedCandidatesAndHidesFromNonMembers(t *testing.
 	}
 	for _, route := range routes {
 		if route.App == "kass" && !route.Platform {
-			if err := reg.SetAccount(route.Host, "cdef"); err != nil {
-				t.Fatal(err)
-			}
+			moveRoute(t, reg, route.Host, "cdef")
 		}
 	}
 	reg.Close()

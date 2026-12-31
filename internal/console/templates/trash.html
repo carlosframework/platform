@@ -8,8 +8,9 @@
 {{if .Trashed}}
 <p>A deleted app serves nothing and is hidden from the app list, but everything it had —
   its releases, its channels, its history — is still here. Restoring one brings all of that
-  back with <strong>no routes</strong>: run <code>carlos add &lt;host&gt;</code> afterwards to
-  serve it again.</p>
+  back. <strong>Routes made from an instance record come back on their own. No others do.</strong> To add one
+  again, run <code>carlos add --app &lt;app&gt; --account-id &lt;account&gt; &lt;host&gt;</code> on its box, with
+  any other flags it had.</p>
 <p class="small">A temporary app (named tmp-...) needs no carlos add: its instance records are kept
   in the Trash, so hosts serve it again on their own once it is restored.</p>
 <p class="small">Left alone, the platform destroys a trashed app on its own on the date in the last column:

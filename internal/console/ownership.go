@@ -526,13 +526,12 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 	// on.
 	s.bumpSerial(r.Context())
 	// The anti-ghost rule, said where the person can read it: restoring brings
-	// back releases and channels and no routes at all (spec §3), so an app
-	// restored and left alone serves nothing and nobody can tell why.
+	// back releases and channels, and only the routes an instance record makes
+	// (spec §3), so an app with none serves nothing and nobody can tell why.
 	if release.IsTemporaryName(app) {
 		s.setFlash(w, "ok", restoredTemporaryNote(app))
 	} else {
-		s.setFlash(w, "ok", "Restored “"+app+"”, with its releases and channels intact and with NO routes: "+
-			"run `carlos add <host>` to serve it again.")
+		s.setFlash(w, "ok", "Restored “"+app+"”, with its releases and channels intact."+restoredServeAgain(app, acct.Sqid))
 	}
 	// Home, not back to the Trash: the app is not in the trash any more, and
 	// the list it rejoined is the thing worth looking at.

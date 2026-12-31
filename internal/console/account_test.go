@@ -498,26 +498,24 @@ func TestBackfillNeverRecreatesAnAppThatLivesInAnotherAccount(t *testing.T) {
 	}
 }
 
-// The advice is the whole point of the report: an operator reading the log
-// must be able to copy three commands per person, not go and design a
-// migration. It names the apps, so nobody is left behind.
-func TestGrantHolderAdviceIsCopyPasteable(t *testing.T) {
+// The line names the people and their apps, so nobody is left behind. It gives
+// no command: every one of them is wrong for some of these people.
+func TestGrantHolderAdviceNamesPeopleAndApps(t *testing.T) {
 	msg := grantHolderAdvice([]GrantHolder{
 		{Address: "dev@keymail.dev", Apps: []string{"toy", "other"}},
 		{Address: "sam@keymail.dev", Apps: []string{"blog"}},
 	})
 	for _, want := range []string{
-		"2 grant holders need accounts",
+		"2 addresses hold a grant",
 		"dev@keymail.dev", "toy", "other", "sam@keymail.dev", "blog",
-		// The -owner flag is required, so advice that omits it is advice that
-		// fails when pasted. And the `console member -add … -role owner` step is
-		// gone: the manifest owner materializes into the membership, which is
-		// the point — a step an operator can skip is a step that produces an
-		// account nobody can open, as it did in production.
-		"carlos accounts create --name <name> --owner <address>", "console migrate-app",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("advice does not mention %q: %s", want, msg)
+		}
+	}
+	for _, never := range []string{"migrate-app", "accounts migrate", "accounts create", "console member", "console revoke", "run:"} {
+		if strings.Contains(msg, never) {
+			t.Errorf("advice sends the operator to %q: %s", never, msg)
 		}
 	}
 	if grantHolderAdvice(nil) != "" {
@@ -525,7 +523,7 @@ func TestGrantHolderAdviceIsCopyPasteable(t *testing.T) {
 	}
 }
 
-// The console half of `carlos accounts migrate`: the app→account row moves,
+// The console's side of an app's move: the app→account row moves,
 // and re-running is a no-op rather than an error — an operator who is not
 // sure whether the move landed must be able to just run it again.
 func TestMoveAppBetweenAccounts(t *testing.T) {

@@ -25,7 +25,8 @@ func restoreHint(app string) string {
 	if release.IsTemporaryName(app) {
 		return "restoring brings back its releases and channels, and hosts bring its routes back from its instance records"
 	}
-	return "restoring brings back its releases and channels, but no routes. carlos add <host> serves it again"
+	return "restoring brings back its releases and channels, and the routes made from an instance record. " +
+		"It brings back no others. To add one again after that, run this on its box, with any other flags it had: carlos add --app " + app + " --account-id <account> <host>"
 }
 
 // inDuration says how far away d is, in the largest whole unit: "in 3d",

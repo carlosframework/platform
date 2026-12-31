@@ -504,7 +504,7 @@ Discussion #1645.
 | op-accounts-plan | operator | `accounts plan` | `GET /fleet/economics/accounts`<br>`/fleet/economics/tier` | The console sets the pool tier only. |
 | op-accounts-find | operator | `accounts find` |  | The accounts of one person, by email address, with the sqid each operator command asks for. |
 | op-accounts-platform | operator | `accounts platform` |  | The operator account pages show grants in slice 3. |
-| op-accounts-migrate | operator | `accounts migrate` |  | A one-off migration of an app's objects. |
+| op-accounts-migrate | operator | `accounts migrate` |  | Switched off. |
 | op-accounts-subdomain | operator | `accounts subdomain set`<br>`accounts subdomain remove`<br>`accounts subdomain show`<br>`accounts subdomain inventory` |  | Platform operators only. The account settings page shows the subdomain, read-only. |
 | op-billing | operator | `billing problems`<br>`billing close`<br>`billing house` |  | Billing problems and house accounts. |
 | op-billing-pages | operator |  | `/fleet/billing`<br>`/fleet/billing/accounts`<br>`/fleet/billing/payments`<br>`/fleet/billing/sync`<br>`/fleet/billing/sync/status` | The operator Billing pages: the overview, paying accounts and payments, and their background sync. |

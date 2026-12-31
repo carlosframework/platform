@@ -55,7 +55,7 @@ func TestSidecarAbsentIsNotAnError(t *testing.T) {
 	}
 }
 
-// accounts migrate copies every key under an app's prefix, so a sidecar can
+// A copy of every key under an app's prefix brings its sidecars, so one can
 // arrive under an account it was never written for, still carrying rollups for
 // a bucket named after the old one. Refusing beats reporting one account's
 // coverage as another's.

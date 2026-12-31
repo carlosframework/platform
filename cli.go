@@ -195,6 +195,86 @@ func refuseAddNested(host string, existing *registry.Route, dataDir string) erro
 	return nil
 }
 
+// addAccount is what `carlos add` does about the account of a route that is
+// already there. done is what it did, for the terminal, when that is all there
+// was to do; "" sends the caller on.
+//
+// A customer's route is never moved by a command that doesn't say whose it is:
+// no pass would put it back. A command that says only that (given) moves a route
+// that no customer has. It changes the account and nothing else, so it needs
+// none of the flags the route was first added with, a nested instance can be
+// moved too, and running it twice does no more than once. It refuses a
+// customer's route, whichever app it names, since the settings there are
+// theirs: the full write resets those. For the route's own app it refuses a
+// record's route and a platform address too. The short write compares the
+// account with the one read, so a route that a customer has got by then stays,
+// and it leaves a hostname with an import under way alone. Another app's name
+// on a route that no customer has goes on to the full write, which doesn't
+// compare.
+func addAccount(r *registry.Registry, existing *registry.Route, app, account string, given map[string]bool) (done string, err error) {
+	if existing == nil {
+		return "", nil
+	}
+	named := given["account"] || given["account-id"]
+	if !named && domains.CustomerRoute(*existing) {
+		// copy: approved (add.whose)
+		return "", fmt.Errorf("this route is in account %s. Say whose it is to be: --account-id %s to leave it there, or --account ops for the operator's own. Nothing was changed",
+			existing.Account, existing.Account)
+	}
+	for name := range given {
+		if !slices.Contains([]string{"registry", "app", cliAliases["app"], "account", "account-id"}, name) {
+			return "", nil
+		}
+	}
+	if !named {
+		return "", nil
+	}
+	// Whichever app it names, this much never takes a route that is a customer's here.
+	leaving := domains.CustomerRoute(*existing) && existing.Account != account
+	switch {
+	case existing.Runtime != "":
+		return "", nil // refuseAddRootfs refuses it, and says why
+	case !leaving && (existing.App != app || existing.IsDemo() || provision.LayoutJournalExists(dataDir(), existing.Host)):
+		return "", nil
+	case existing.Account == account:
+		return fmt.Sprintf("it is already in account %s. Nothing was changed", account), nil // copy: approved (add.same)
+	case existing.Provisioned:
+		return "", errors.New("this route was made from an instance record, and stays in the record's account. Nothing was changed") // copy: approved (add.record)
+	case existing.Platform:
+		return "", errors.New("this is a platform address, and stays with the account it was made for. Nothing was changed") // copy: approved (add.platform)
+	case leaving && provision.NestedPaths(dataDir(), *existing):
+		return "", nil // refuseAddNested refuses it, and says why
+	case leaving:
+		// copy: approved (add.customers)
+		return "", errors.New("this route is in a customer's account, and naming only the app and an account doesn't move it. " +
+			"Add it again with all its flags to move it, --kind included. That resets its update settings, size, outbound allow-list, image keys, and asset and page settings. Nothing was changed")
+	}
+	ok, err := r.SetAccountIfUnchanged(context.Background(), *existing, account)
+	switch {
+	case errors.Is(err, registry.ErrImportUnderway):
+		err = errors.New("an import is under way at this hostname. Nothing was changed; run it again when the import has finished or been undone") // copy: approved (add.importing)
+	case err == nil && !ok:
+		err = errors.New("the route changed while this ran. Nothing was changed; run it again") // copy: approved (add.changed)
+	}
+	return fmt.Sprintf("it is now in account %s. Nothing else about it changed", account), err // copy: approved (add.moved)
+}
+
+// whoseRoute is the end of the line `carlos add` prints: whose the route is
+// now, from the stored row and not from the flags. A command that named no
+// account made it the operator's, and the line has to say so.
+func whoseRoute(r *registry.Registry, host string) string {
+	rt, err := r.Get(host)
+	switch {
+	case err != nil:
+		return fmt.Sprintf(". Whose it is couldn't be read back: %v", err) // copy: approved (add.unread)
+	case rt == nil:
+		return ". Somebody removed it again right away" // copy: approved (add.gone)
+	case domains.CustomerRoute(*rt):
+		return ". It is in account " + rt.Account // copy: approved (add.in)
+	}
+	return ". It is the operator's own route, and no customer's" // copy: approved (add.operators)
+}
+
 // addMintsNested reports whether `carlos add` on this box mints the
 // nested defaults. A layout intent recorded for the box decides; an intent
 // that cannot be read is an error, not a guess, and the operator can pass
@@ -452,6 +532,14 @@ func runAdd(args []string) {
 			host, *dbPath, provision.DefaultDBPath(dataDir(), host))
 	}
 	account := resolveAccount(*reg, *acct, *acctID)
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = strings.TrimSpace(f.Value.String()) != "" })
+	if done, err := addAccount(r, existing, *app, account, given); err != nil {
+		log.Fatalf("add %s: %v", host, err)
+	} else if done != "" {
+		fmt.Printf("%s: %s\n", host, done)
+		return
+	}
 	// A `daemon` route may not hibernate: the capability means the platform
 	// owns the process (enable, start, restart-on-adopt), and hibernation is
 	// the activator stopping the very process that declaration exists to keep
@@ -477,11 +565,12 @@ func runAdd(args []string) {
 	// verb the operator reads back must say which one happened (issue #69):
 	// "added" printed over a rewrite is how one app's operator was left
 	// believing a fresh row existed while a running edge kept the old one.
-	if err := refuseAddRootfs(host, existing); err != nil {
-		log.Fatalf("%v", err)
+	refusal := refuseAddRootfs(host, existing)
+	if refusal == nil {
+		refusal = refuseAddNested(host, existing, dataDir())
 	}
-	if err := refuseAddNested(host, existing, dataDir()); err != nil {
-		log.Fatalf("%v", err)
+	if refusal != nil {
+		log.Fatalf("%v", refusal)
 	}
 	route := registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
@@ -560,9 +649,9 @@ func runAdd(args []string) {
 		log.Fatal(refuseForwardWrite(r, host, err))
 	}
 	if existing != nil {
-		fmt.Printf("%s %s (existing route)\n", colorFor(os.Stdout).ok("updated"), host)
+		fmt.Printf("%s %s (existing route)%s\n", colorFor(os.Stdout).ok("updated"), host, whoseRoute(r, host))
 	} else {
-		fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("added"), host)
+		fmt.Printf("%s %s%s\n", colorFor(os.Stdout).ok("added"), host, whoseRoute(r, host))
 	}
 }
 
@@ -696,8 +785,7 @@ func runInstances(args []string) {
 // DIFFERENT version than the route is actually serving changes what
 // production serves on the next adopt/recheck pass. Before writing
 // anything, this resolves what the TARGET channel's signed pointer says
-// (same env/store plumbing as runAccountsMigrate/verifyMigratedPointers:
-// CARLOS_RELEASE_PUBKEY, the deployment store) and compares it — see
+// (with CARLOS_RELEASE_PUBKEY and the deployment store) and compares it — see
 // routeVersionCheck — against what the route is actually serving. Two
 // outcomes can be written: the versions agree (proceed unconditionally), or
 // they genuinely disagree and the operator passed --allow-version-change
@@ -747,21 +835,19 @@ func runInstances(args []string) {
 // A Platform+Canary route's Channel is a harder boundary: the domains
 // reconciler's canary-minting pass (internal/domains/reconcile.go) is
 // idempotent via `followed`, a check computed from THAT ROUTE'S OWN Channel
-// column — not from the `byHost` map the same loop also sets but never
-// reads for that purpose (a claim this comment got wrong in an earlier
-// revision; re-review NEW 1 caught it). So ANY change to a Platform+Canary
-// route's channel — not only a move off canary/*, moving BETWEEN two
-// canary/* channels is just as reachable — makes `followed` false for the
-// channel it left, and the next reconcile pass re-Upserts the same host
-// from `firstReadyUpstream`, silently reverting this verb's write and
-// blanking version/status/dns/cert/ENVIRONMENT columns to mintedRoute's
-// zero values (mintedRoute never sets Environment — see its doc comment).
+// column. So ANY change to a Platform+Canary route's channel — not only a
+// move off canary/*, moving BETWEEN two canary/* channels is just as
+// reachable — makes `followed` false for the channel it left, if no other
+// route of the app is on that channel. If this one has that canary's hostname,
+// the next pass rebuilds it there, and this verb's write is silently undone.
+// Otherwise, if the new channel is a canary/* one with no canary, a pass that
+// knows the route's account removes the route.
 // platformCanaryOwnedRow refuses this unconditionally, structurally, for
 // every candidate route in pass 1 below — not only in the --host branch —
 // so it holds even if a future change lets --app include Platform routes.
 // The SAME function guards the --environment axis (2026-08-02 review,
-// IMPORTANT 4): the re-mint above rebuilds the whole ROW from mintedRoute,
-// not just the channel it derives, so an environment binding on a
+// IMPORTANT 4): the pass makes, rebuilds and removes the whole ROW (mintedRoute), not
+// just the channel it derives, so an environment binding on a
 // Platform+Canary route is a binding on a row this verb does not own.
 // registry.Upsert now preserves a non-empty Environment, which makes such a
 // binding survivable rather than silently reverted — but "survives the
@@ -1230,8 +1316,7 @@ func runRoute(args []string) {
 			}
 		}
 		if anyNeedsCheck {
-			// Resolved once, the same way verifyMigratedPointers does:
-			// byte/version comparison needs the public key, not the signing key
+			// Resolved once. The version comparison needs the public key, not the signing key
 			// — this verb never writes a release object, only the registry row.
 			// A run needing no check at all (every candidate a no-op or
 			// Platform+Canary-refused) never reaches here, so it needs no

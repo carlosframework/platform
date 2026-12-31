@@ -316,11 +316,7 @@ func ClassifyEnvelope(envelopeB64 string) EnvelopeVersion {
 }
 
 // EnvelopeBound reports whether envelopeB64 carries a binding, CSB2 or
-// CSB3, read off its prefix without any key. Bad base64 reads as false. The
-// console's config door uses it to refuse a v1 envelope for an app on a
-// fleet, whose envelopes are always bound; the config store refuses one
-// anywhere it is not already stored (checkUnboundSets); and accounts
-// migrate refuses to copy a bound secret to another account.
+// CSB3, read off its prefix without any key. Bad base64 reads as false.
 func EnvelopeBound(envelopeB64 string) bool {
 	switch EnvelopeVersionOf(envelopeB64) {
 	case EnvelopeCSB2, EnvelopeCSB3:

@@ -5409,8 +5409,8 @@ func (s *Server) claimNamePrefixes(ctx context.Context, acct *Account, name stri
 		//
 		// The legacy unqualified prefix (ops only) is therefore outside the
 		// exemption and still refuses whoever is asking: those objects are
-		// owed an `accounts migrate -from legacy`, and a name handed out
-		// over them puts an app in that migration's way.
+		// somebody's app still, and a name handed out over them puts
+		// another app in its place.
 		if ownerClaim && ownerExempt(prefix, ownPrefix) {
 			adoptingExistingApp = true
 			continue

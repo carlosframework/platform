@@ -139,8 +139,8 @@ func TestNonOwnerStillRefusedOverExistingObjects(t *testing.T) {
 
 // TestLegacyPrefixStillBlocksAnOwner: the exemption covers the ACCOUNT-
 // QUALIFIED prefix only. Legacy objects at apps/<app>/ predate account scoping
-// and are owed an `accounts migrate -from legacy`; handing the name out would
-// put an app in the way of that migration.
+// and are somebody's app still; handing the name out would put another app over
+// them.
 func TestLegacyPrefixStillBlocksAnOwner(t *testing.T) {
 	fx := newConsoleFixture(t)
 	if _, err := fx.rel.Put(context.Background(), "apps/oldsite/channels/stable.json", []byte(`{}`), ""); err != nil {

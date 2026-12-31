@@ -74,8 +74,8 @@ func TestKeysAreAccountScoped(t *testing.T) {
 		t.Errorf("ArtifactKey = %q", got)
 	}
 	// The legacy shapes stay reachable BY NAME — no read path resolves
-	// through them any more, but `accounts migrate -from legacy` still has to
-	// be able to spell them, forever.
+	// through them any more, but the miss that says where the files are, and
+	// the name checks that refuse them, have to be able to spell them.
 	if got := LegacyChannelKey("kass", "stable"); got != "apps/kass/channels/stable.json" {
 		t.Errorf("LegacyChannelKey = %q", got)
 	}
@@ -116,30 +116,44 @@ func TestGetQualifiedDoesNotFallBack(t *testing.T) {
 	}
 }
 
+// legacyHintMark is in every hint, whatever the app. legacyHintFor is the whole
+// sentence for one app, spelled out here rather than built from the constant.
+const legacyHintMark = "from before accounts existed"
+
+func legacyHintFor(app string) string {
+	return "If this deployment is from before accounts existed, the app's files may still be at apps/" + app +
+		"/, which nothing reads any more. Ask at https://amadan.net/carlos/platform."
+}
+
 // A miss is actionable: a deployment that upgraded from a pre-accounts binary
-// without migrating gets the exact command, not a mystery 404. It is still
+// without migrating is told where its files are and where to ask, not a mystery 404. It is still
 // os.ErrNotExist-wrapped, so every caller's "has this app ever shipped here"
 // check keeps working.
-func TestQualifiedMissNamesTheMigrationCommand(t *testing.T) {
+func TestQualifiedMissSaysWhereToAsk(t *testing.T) {
 	s := NewDirStore(t.TempDir())
-	_, _, err := GetQualified(context.Background(), s, ChannelKey("kqmv", "kass", "stable"))
+	_, _, err := GetQualified(context.Background(), s, ChannelKey(OpsAccount, "kass", "stable"))
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("miss = %v, want os.ErrNotExist-wrapped", err)
 	}
-	if !strings.Contains(err.Error(), "carlos accounts migrate --app kass --from legacy --to kqmv") {
+	if !strings.Contains(err.Error(), legacyHintFor("kass")) {
 		t.Errorf("miss does not name the fix:\n%s", err)
+	}
+	// Only the operator's own app can be in that state.
+	_, _, err = GetQualified(context.Background(), s, ChannelKey("kqmv", "kass", "stable"))
+	if !errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), legacyHintMark) {
+		t.Errorf("a customer's miss = %v, want one with no hint", err)
 	}
 }
 
 // The hint is only for app keys. A miss on anything else (status snapshots,
-// account manifests) must not advertise a command that cannot apply to it.
+// account manifests) must not carry advice that cannot apply to it.
 func TestNonAppKeyMissCarriesNoMigrationHint(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	_, _, err := GetQualified(context.Background(), s, "status/fleet.json")
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("miss = %v, want os.ErrNotExist-wrapped", err)
 	}
-	if strings.Contains(err.Error(), "accounts migrate") {
+	if strings.Contains(err.Error(), legacyHintMark) {
 		t.Errorf("status/fleet.json miss suggested a migration:\n%s", err)
 	}
 }
@@ -153,7 +167,7 @@ func TestGetQualifiedPropagatesRealErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "on fire") {
 		t.Fatalf("want the real error, got %v", err)
 	}
-	if strings.Contains(err.Error(), "accounts migrate") {
+	if strings.Contains(err.Error(), legacyHintMark) {
 		t.Errorf("a broken bucket was reported as an unmigrated app:\n%s", err)
 	}
 }
@@ -196,12 +210,12 @@ func TestLegacyOnlyAppIsInvisibleToTheRuntime(t *testing.T) {
 
 	if _, err := GetManifest(ctx, s, OpsAccount, "old", "v1"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("GetManifest resolved a legacy-only app: %v", err)
-	} else if !strings.Contains(err.Error(), "--from legacy") {
+	} else if !strings.Contains(err.Error(), legacyHintFor("old")) {
 		t.Errorf("GetManifest miss is not actionable:\n%s", err)
 	}
 	if _, err := Channel(ctx, s, pub, OpsAccount, "old", "stable"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("Channel resolved a legacy-only app: %v", err)
-	} else if !strings.Contains(err.Error(), "carlos accounts migrate --app old --from legacy --to bab") {
+	} else if !strings.Contains(err.Error(), legacyHintFor("old")) {
 		t.Errorf("Channel miss is not actionable:\n%s", err)
 	}
 	// Listing paths see nothing either, so the console and `carlos channels`
@@ -277,32 +291,6 @@ func TestAdoptNeverDownloadsALegacyArtifact(t *testing.T) {
 	}
 }
 
-// The other half of the bargain: the migration verb's access to legacy keys
-// is EXPLICIT, and outlives the fallback. It is the upgrade path for any
-// deployment arriving from a pre-accounts binary, so it works forever.
-func TestGetMigrationSourceStillReadsLegacy(t *testing.T) {
-	s := NewDirStore(t.TempDir())
-	ctx := context.Background()
-	if _, err := s.Put(ctx, LegacyChannelKey("old", "stable"), []byte("legacy"), ""); err != nil {
-		t.Fatal(err)
-	}
-	body, _, usedLegacy, err := GetMigrationSource(ctx, s,
-		ChannelKey(OpsAccount, "old", "stable"), LegacyChannelKey("old", "stable"))
-	if err != nil || string(body) != "legacy" || !usedLegacy {
-		t.Fatalf("migration source: body=%q usedLegacy=%v err=%v", body, usedLegacy, err)
-	}
-	// Qualified still wins where both exist — that precedence is what stops
-	// the verb copying a stale legacy pointer over a live qualified one.
-	if _, err := s.Put(ctx, ChannelKey(OpsAccount, "old", "stable"), []byte("qualified"), ""); err != nil {
-		t.Fatal(err)
-	}
-	body, _, usedLegacy, err = GetMigrationSource(ctx, s,
-		ChannelKey(OpsAccount, "old", "stable"), LegacyChannelKey("old", "stable"))
-	if err != nil || string(body) != "qualified" || usedLegacy {
-		t.Fatalf("qualified must win: body=%q usedLegacy=%v err=%v", body, usedLegacy, err)
-	}
-}
-
 // A MIGRATED app waiting on its first promotion to a channel is ordinary,
 // and must not be told to migrate. This is kass's live shape on the flagship:
 // fully migrated to its own account, with a route following stable whose
@@ -343,7 +331,7 @@ func TestAdoptDoesNotSuggestMigrationForAMigratedApp(t *testing.T) {
 	if !strings.Contains(out.String(), "channel has no release yet\n") {
 		t.Errorf("want the plain skip line and nothing appended to it, got:\n%s", out.String())
 	}
-	if strings.Contains(out.String(), "accounts migrate") {
+	if strings.Contains(out.String(), legacyHintMark) {
 		t.Errorf("a migrated app was told to migrate:\n%s", out.String())
 	}
 }
@@ -394,14 +382,13 @@ func TestAdoptListsAnAppsPrefixOncePerPass(t *testing.T) {
 	if s.n != 1 {
 		t.Errorf("listed %s %d times in one pass, want 1", s.prefix, s.n)
 	}
-	if strings.Contains(out.String(), "accounts migrate") {
+	if strings.Contains(out.String(), legacyHintMark) {
 		t.Errorf("a migrated app was told to migrate:\n%s", out.String())
 	}
 }
 
 // The other side of the same line: an app with NOTHING under its qualified
-// prefix is the deployment that upgraded without migrating, and it gets the
-// verb by name. Reserving the advice is what makes it worth reading.
+// prefix is the deployment that upgraded without migrating, and it is told so. Reserving the advice is what makes it worth reading.
 func TestAdoptSuggestsMigrationForAnUnmigratedApp(t *testing.T) {
 	dir := NewDirStore(t.TempDir())
 	ctx := context.Background()
@@ -436,8 +423,8 @@ func TestAdoptSuggestsMigrationForAnUnmigratedApp(t *testing.T) {
 			t.Errorf("Pass: %v", err)
 		}
 	})
-	if !strings.Contains(out.String(), "carlos accounts migrate --app old --from legacy --to bab") {
-		t.Errorf("an unmigrated app was not told how to migrate:\n%s", out.String())
+	if !strings.Contains(out.String(), legacyHintFor("old")) {
+		t.Errorf("an unmigrated app was not told where its files are:\n%s", out.String())
 	}
 }
 
@@ -449,7 +436,7 @@ func TestAdoptSuggestsMigrationForAnUnmigratedApp(t *testing.T) {
 //
 // The test drives it through the tripwire: the distinction is computed from
 // the qualified prefix alone, never by peeking at legacy.
-func TestPromoteOnLadderNamesTheMigrationForAnUnmigratedApp(t *testing.T) {
+func TestPromoteOnLadderSaysTheAppIsUnmigrated(t *testing.T) {
 	dir := NewDirStore(t.TempDir())
 	ctx := context.Background()
 	priv, _ := testKeys(t)
@@ -480,8 +467,8 @@ func TestPromoteOnLadderNamesTheMigrationForAnUnmigratedApp(t *testing.T) {
 	if err == nil {
 		t.Fatal("promoting an unmigrated app succeeded")
 	}
-	if !strings.Contains(err.Error(), "carlos accounts migrate --app old --from legacy --to bab") {
-		t.Errorf("the refusal does not name the fix:\n%v", err)
+	if !strings.Contains(err.Error(), legacyHintFor("old")) {
+		t.Errorf("the refusal does not say where the files are:\n%v", err)
 	}
 	if strings.Contains(err.Error(), "no rung yet") {
 		t.Errorf("the ladder answered instead of the migration:\n%v", err)
@@ -505,27 +492,15 @@ func TestPromoteOnLadderKeepsTheLadderRefusalForAShippedApp(t *testing.T) {
 	if !strings.Contains(err.Error(), "no rung yet") {
 		t.Errorf("want the ladder's refusal, got:\n%v", err)
 	}
-	if strings.Contains(err.Error(), "accounts migrate") {
+	if strings.Contains(err.Error(), legacyHintMark) {
 		t.Errorf("a shipped app was told to migrate:\n%v", err)
-	}
-}
-
-// A store error that is not "not found" is never retried against legacy:
-// masking a broken bucket as a fallback miss would make it look like an
-// unmigrated app, and the migration would then "verify" an app it never read.
-func TestGetMigrationSourcePropagatesRealErrors(t *testing.T) {
-	s := &erroringStore{err: errors.New("bucket on fire")}
-	_, _, _, err := GetMigrationSource(context.Background(), s, "a", "b")
-	if err == nil || !strings.Contains(err.Error(), "on fire") {
-		t.Fatalf("want the real error, got %v", err)
 	}
 }
 
 // Promote against an app whose pointer only exists at the legacy key does not
 // see it: the new pointer is a FIRST promote at the qualified key, and the
 // legacy history does not come forward. That is the retirement's real cost,
-// stated — carrying history across is what `accounts migrate` is for, and it
-// is why a miss names that verb. The legacy object is still never deleted.
+// stated. The legacy object is still never deleted.
 func TestPromoteDoesNotInheritALegacyPointer(t *testing.T) {
 	s := NewDirStore(t.TempDir())
 	ctx := context.Background()

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -708,8 +709,8 @@ func TestAuditIsScopedToTheAccount(t *testing.T) {
 	}
 }
 
-// The silent blackhole: `carlos accounts migrate` re-stamps the ROUTES, and
-// if `console migrate-app` is then skipped, the console promotes into one
+// The silent blackhole: an app's ROUTES are in one account and its console row
+// in another, as an unfinished move leaves them. The console promotes into one
 // account's keys while every host reads another's. "Promoted v2 to stable"
 // flashes green and nothing deploys, forever, with no error anywhere.
 //
@@ -743,9 +744,7 @@ func TestAppPageWarnsWhenAccountsDisagree(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, host := range []string{"kass.carlosapp.dev", "docs.kass.carlosapp.dev"} {
-		if err := reg.SetAccount(host, sqid); err != nil {
-			t.Fatal(err)
-		}
+		moveRoute(t, reg, host, sqid)
 	}
 	reg.Close()
 
@@ -866,5 +865,17 @@ func TestAccountNavHasSections(t *testing.T) {
 	_, _, team := get(t, c, fx.ts.URL+nav+"/team")
 	if !strings.Contains(header(t, team), `/team" aria-current="page"`) {
 		t.Fatal("team page does not mark Team active")
+	}
+}
+
+// moveRoute puts a host's route in an account, from the row as it is now.
+func moveRoute(t *testing.T, reg *registry.Registry, host, acct string) {
+	t.Helper()
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("route %s: %+v, %v", host, rt, err)
+	}
+	if ok, err := reg.SetAccountIfUnchanged(context.Background(), *rt, acct); err != nil || !ok {
+		t.Fatalf("move %s to %q: %v, %v", host, acct, ok, err)
 	}
 }

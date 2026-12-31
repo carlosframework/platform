@@ -826,8 +826,8 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 				// promoted yet is ordinary — a migrated app waiting on its
 				// first stable promotion sits here for days — and gets the
 				// plain line. An app with NOTHING under its qualified prefix
-				// upgraded without migrating, and gets the store's error,
-				// which names the verb. Advice that fires every hour on a
+				// may be from before accounts, and gets the store's error,
+				// which for the operator's own app says where to ask. Advice that fires every hour on a
 				// healthy fleet is advice nobody reads.
 				ak := acctApp{k.acct, k.app}
 				st, cached := migrated[ak]

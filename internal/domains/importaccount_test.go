@@ -37,6 +37,12 @@ func startImport(t *testing.T, reg *registry.Registry, host, acct string) regist
 	return *got
 }
 
+// shopHost is a hostname of shop's that names the scene's account, so the pass
+// gives a route there that account.
+func (sc *planScene) shopHost(name string) string {
+	return name + ".shop." + sc.sqid + ".oncarlos.test"
+}
+
 func service(host, acct string) registry.Route {
 	return registry.Route{Host: host, Kind: "service", Addr: "127.0.0.1:8401", App: "shop", Account: acct,
 		Status: "ready", Channel: "stable", CreatedAt: 1700000000}
@@ -60,36 +66,37 @@ func mustNoRow(t *testing.T, reg *registry.Registry, host string) {
 	}
 }
 
-// #2117: the bucket holds shop under one account alone, and the import's
-// route names another. The pass gives every other such route that account
+// #2117: the hostnames name the account that holds shop, and the routes, the
+// import's too, have the operator's. The pass gives every other such route that account
 // and leaves the import's as it is, in the plan too. When the import is
 // over the route is stamped like any other.
 func TestReconcileLeavesAnImportsAccount(t *testing.T) {
 	sc := newPlanScene(t, planCfg(nil))
 	planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/stable.json", "{}")
-	sc.upsert(t, service("a.shop.example.com", "bab"), service("b.shop.example.com", "bab"))
-	row := startImport(t, sc.reg, "a.shop.example.com", "cac")
+	a, b := sc.shopHost("a"), sc.shopHost("b")
+	sc.upsert(t, service(a, "bab"), service(b, "bab"))
+	row := startImport(t, sc.reg, a, "bab")
 	sc.read(t)
 	for _, m := range sc.plan(t) {
-		if m == "set-account a.shop.example.com "+sc.sqid {
+		if m == "set-account "+a+" "+sc.sqid {
 			t.Fatal("the plan would change the import's account")
 		}
 	}
 	if err := Reconcile(context.Background(), sc.s, sc.reg, sc.cfg); err != nil {
 		t.Fatal(err)
 	}
-	mustRow(t, sc.reg, "a.shop.example.com", row)
-	if rt, _ := sc.reg.Get("b.shop.example.com"); rt == nil || rt.Account != sc.sqid {
+	mustRow(t, sc.reg, a, row)
+	if rt, _ := sc.reg.Get(b); rt == nil || rt.Account != sc.sqid {
 		t.Fatalf("the app's other route = %+v, want account %s", rt, sc.sqid)
 	}
-	mustNoRow(t, sc.reg, "shop.cac.oncarlos.test") // no name for the account it can't vouch for
-	if err := sc.reg.CommitImport("a.shop.example.com", guardSeed); err != nil {
+	mustNoRow(t, sc.reg, "shop.bab.oncarlos.test") // no name for the account it can't vouch for
+	if err := sc.reg.CommitImport(a, guardSeed); err != nil {
 		t.Fatal(err)
 	}
 	if err := Reconcile(context.Background(), sc.s, sc.reg, sc.cfg); err != nil {
 		t.Fatal(err)
 	}
-	if rt, _ := sc.reg.Get("a.shop.example.com"); rt == nil || rt.Account != sc.sqid {
+	if rt, _ := sc.reg.Get(a); rt == nil || rt.Account != sc.sqid {
 		t.Fatalf("after the import: %+v, want account %s", rt, sc.sqid)
 	}
 }
@@ -111,24 +118,31 @@ func (l *lateImport) ImportJournalHosts() ([]string, error) {
 
 func (sc *planScene) apps(t *testing.T, reg appRegistry) {
 	t.Helper()
-	sc.read(t)
-	if err := reconcileApps(context.Background(), sc.s, reg, sc.cfg, sc.keys, sc.known, sc.routes,
-		func(context.Context, release.Store, string, string, time.Time) error { return nil }); err != nil {
+	if err := sc.pass(t, reg); err != nil {
 		t.Fatal(err)
 	}
 }
 
+func (sc *planScene) pass(t *testing.T, reg appRegistry) error {
+	t.Helper()
+	sc.read(t)
+	return reconcileApps(context.Background(), sc.s, reg, sc.cfg, sc.keys, sc.known, sc.routes,
+		func(context.Context, release.Store, string, string, time.Time) error { return nil })
+}
+
 // An import that starts after the reading is met by the write itself: its
 // account stays, no mint replaces its route, and a canary route isn't taken
-// for a retired one on the strength of an account the pass couldn't stamp.
+// for a retired one on the strength of an account the pass couldn't stamp. The
+// pass's list is out of date then, so it stops there.
 func TestReconcileMeetsAnImportThatStartsMidPass(t *testing.T) {
 	t.Run("stamp", func(t *testing.T) {
 		sc := newPlanScene(t, planCfg(nil))
 		planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/stable.json", "{}")
-		sc.upsert(t, service("a.shop.example.com", "bab"))
+		host := sc.shopHost("a")
+		sc.upsert(t, service(host, "bab"))
 		var row registry.Route
-		sc.apps(t, &lateImport{sc.reg, func() { row = startImport(t, sc.reg, "a.shop.example.com", "cac") }})
-		mustRow(t, sc.reg, "a.shop.example.com", row)
+		mustStop(t, sc.pass(t, &lateImport{sc.reg, func() { row = startImport(t, sc.reg, host, "bab") }}), host)
+		mustRow(t, sc.reg, host, row)
 		mustNoRow(t, sc.reg, "shop.bab.oncarlos.test")
 	})
 	// A canary's pointer is gone, and by the time the pass comes to remove its
@@ -142,7 +156,7 @@ func TestReconcileMeetsAnImportThatStartsMidPass(t *testing.T) {
 			sc.upsert(t, registry.Route{Host: host, Kind: "static", App: "shop", Account: sc.sqid,
 				Status: "ready", Channel: "canary/old", Platform: true, Canary: true, CreatedAt: 1700000000})
 			var row registry.Route
-			sc.apps(t, &lateImport{sc.reg, func() {
+			mustStop(t, sc.pass(t, &lateImport{sc.reg, func() {
 				if err := sc.reg.Delete(host); err != nil {
 					t.Fatal(err)
 				}
@@ -154,7 +168,7 @@ func TestReconcileMeetsAnImportThatStartsMidPass(t *testing.T) {
 				} else {
 					row = *rt
 				}
-			}})
+			}}), host)
 			mustRow(t, sc.reg, host, row)
 		})
 	}
@@ -169,11 +183,11 @@ func TestReconcileMeetsAnImportThatStartsMidPass(t *testing.T) {
 			sc.upsert(t, registry.Route{Host: "www.shop.example.com", Kind: "static", App: "shop", Account: sc.sqid,
 				Status: "ready", Channel: "stable"})
 			var row registry.Route
-			sc.apps(t, &lateImport{sc.reg, func() {
+			mustStop(t, sc.pass(t, &lateImport{sc.reg, func() {
 				// The host had no route when the pass listed them.
 				sc.upsert(t, service(host, sc.sqid))
 				row = startImport(t, sc.reg, host, sc.sqid)
-			}})
+			}}), host)
 			mustRow(t, sc.reg, host, row)
 		})
 	}
@@ -196,7 +210,7 @@ func TestReconcileMintsNothingAtAnImportsHost(t *testing.T) {
 			}
 			sc.read(t)
 			for _, m := range sc.plan(t) {
-				if m == "upsert "+host {
+				if m == "add "+host {
 					t.Fatal("the plan would mint at the import's host")
 				}
 			}
@@ -233,7 +247,7 @@ func TestReconcileMintsNoCanaryOverARoute(t *testing.T) {
 	}
 	sc.read(t)
 	for _, m := range sc.plan(t) {
-		if m == "upsert "+canary {
+		if m == "add "+canary {
 			t.Fatal("the plan would replace the route")
 		}
 	}
@@ -263,7 +277,7 @@ func mixedApp(t *testing.T) *planScene {
 	sc.reg = reg
 	planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/stable.json", "{}")
 	planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/canary/beta.json", "{}")
-	sc.upsert(t, service("a.shop.example.com", "bab"), service("b.shop.example.com", "bab"),
+	sc.upsert(t, service("a.shop.example.com", "bab"), service(sc.shopHost("b"), "bab"),
 		registry.Route{Host: "www.shop.example.com", Kind: "static", App: "shop", Account: sc.sqid, Status: "ready", Channel: "stable"},
 		registry.Route{Host: "beta.shop.bab.oncarlos.test", Kind: "static", App: "shop", Account: "bab",
 			Status: "ready", Channel: "canary/beta", Platform: true, Canary: true})
@@ -290,7 +304,7 @@ func TestReconcileChangesNothingWhenTheJournalCannotBeRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc.apps(t, noJournal{sc.reg})
+	mustStop(t, sc.pass(t, noJournal{sc.reg}), "the import journal")
 	after, err := sc.reg.List()
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +327,7 @@ func TestReconcileTrashRemovesNothingWhenTheJournalCannotBeRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc.apps(t, noJournal{sc.reg})
+	mustStop(t, sc.pass(t, noJournal{sc.reg}), "the import journal")
 	if after, err := sc.reg.List(); err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatalf("routes changed (%v):\nbefore %+v\nafter  %+v", err, before, after)
 	}
@@ -337,7 +351,7 @@ func TestReconcileGoesOnBesideAnUnreadableJournalRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustRow(t, sc.reg, "a.shop.example.com", *row)
-	if rt, _ := sc.reg.Get("b.shop.example.com"); rt == nil || rt.Account != sc.sqid {
+	if rt, _ := sc.reg.Get(sc.shopHost("b")); rt == nil || rt.Account != sc.sqid {
 		t.Errorf("the app's other route = %+v, want account %s", rt, sc.sqid)
 	}
 	if rt, _ := sc.reg.Get("shop." + sc.sqid + ".oncarlos.test"); rt == nil {
@@ -405,6 +419,25 @@ func TestReconcilePutsItsOwnCanaryBack(t *testing.T) {
 	}
 }
 
+// Another account's canary at the hostname isn't this account's to put back, and
+// it stops no pass: that account has no such channel, so its row goes, and the
+// next pass adds the address.
+func TestReconcileLeavesAnotherAccountsCanaryToItsOwnStep(t *testing.T) {
+	sc := newPlanScene(t, planCfg(nil))
+	putAccount(t, sc.s, otherID)
+	host := "beta.shop." + sc.sqid + ".oncarlos.test"
+	planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/stable.json", "{}")
+	planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/canary/beta.json", "{}")
+	sc.upsert(t, registry.Route{Host: "www.shop.example.com", Kind: "static", App: "shop", Account: sc.sqid, Status: "ready", Channel: "stable"},
+		registry.Route{Host: host, Kind: "static", App: "shop", Account: otherAcct, Status: "ready", Channel: "canary/beta", Platform: true, Canary: true})
+	sc.apps(t, sc.reg)
+	mustNoRow(t, sc.reg, host)
+	sc.apps(t, sc.reg)
+	if rt := mustGet(t, sc.reg, host); rt.Account != sc.sqid || rt.Channel != "canary/beta" {
+		t.Fatalf("= %+v, want this account's canary", rt)
+	}
+}
+
 // A trashed app's route that changed after the pass listed it isn't removed
 // yet. It is no reason to give the app a platform domain.
 func TestReconcileMintsNothingForATrashedAppsRemainingRoute(t *testing.T) {
@@ -413,11 +446,11 @@ func TestReconcileMintsNothingForATrashedAppsRemainingRoute(t *testing.T) {
 	own := registry.Route{Host: "www.shop.example.com", Kind: "static", App: "shop", Account: sc.sqid, Status: "ready", Channel: "stable"}
 	sc.upsert(t, own)
 	sc.trash(t, "shop", time.Unix(planNow, 0).Add(-time.Hour))
-	sc.apps(t, &lateImport{sc.reg, func() {
+	mustStop(t, sc.pass(t, &lateImport{sc.reg, func() {
 		changed := own
 		changed.Channel = "canary/beta"
 		sc.upsert(t, changed)
-	}})
+	}}), own.Host)
 	if rt, _ := sc.reg.Get(own.Host); rt == nil {
 		t.Fatal("fixture: the changed route went, so this proves nothing")
 	}
@@ -476,6 +509,101 @@ func TestReconcileSeesADemoAnImportHolds(t *testing.T) {
 					t.Errorf("%s was copied from the route an import holds: %+v", host, rt)
 				}
 			}
+		})
+	}
+}
+
+// An import that starts during a pass, at the very route the pass is about to
+// write, holds up that pass alone: the next one reads it in the journal, goes
+// round it and does the rest. One starting at any other route holds up none.
+// So passes in a row stop only if each has such an import of its own.
+func TestAnImportThatStartsMidPassHoldsUpOnePass(t *testing.T) {
+	sc := newPlanScene(t, planCfg(nil))
+	planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/stable.json", "{}")
+	a, b, c, settled := sc.shopHost("a"), sc.shopHost("b"), sc.shopHost("c"), "d.shop.example.com"
+	sc.upsert(t, service(a, "bab"), service(b, "bab"), service(c, "bab"), service(settled, sc.sqid))
+	starts := func(host string) *lateImport {
+		return &lateImport{sc.reg, func() { startImport(t, sc.reg, host, "bab") }}
+	}
+	mustStopChanged(t, sc.pass(t, starts(a)), a)
+	mustStopChanged(t, sc.pass(t, starts(b)), b)
+	sc.apps(t, starts(settled))
+	for host, want := range map[string]string{a: "bab", b: "bab", c: sc.sqid} {
+		if rt := mustGet(t, sc.reg, host); rt.Account != want {
+			t.Errorf("%s is in %s, want %s", host, rt.Account, want)
+		}
+	}
+	mustGet(t, sc.reg, "shop."+sc.sqid+".oncarlos.test")
+	sc.apps(t, sc.reg)
+}
+
+// mustStopChanged is mustStop with the reason a page gives an operator: another
+// writer got there first.
+func mustStopChanged(t *testing.T, err error, at string) {
+	t.Helper()
+	mustStop(t, err, at)
+	var stop *Stopped
+	if errors.As(err, &stop) && stop.Why != rowChanged {
+		t.Errorf("it stopped at %s because %q, want %q", at, stop.Why, rowChanged)
+	}
+}
+
+// An import that starts during a pass and is rolled back before the pass gets
+// to the mint has put the listed route back just as it was, and still holds
+// its hostname. Nothing is copied from it until the import lets go.
+func TestAMintWaitsForAnImportOnItsSource(t *testing.T) {
+	sc := newPlanScene(t, planCfg(nil))
+	planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/stable.json", "{}")
+	host, minted := sc.shopHost("a"), "shop."+sc.sqid+".oncarlos.test"
+	sc.upsert(t, service(host, sc.sqid))
+	was := *mustGet(t, sc.reg, host)
+	mustStopChanged(t, sc.pass(t, &lateImport{sc.reg, func() {
+		startImport(t, sc.reg, host, sc.sqid)
+		if err := errors.Join(sc.reg.CloseImportGate(host, guardSeed, 1), sc.reg.RestoreImportRoute(host, guardSeed)); err != nil {
+			t.Fatal(err)
+		}
+	}}), minted)
+	if rt := mustGet(t, sc.reg, host); *rt != was {
+		t.Fatalf("fixture: %+v was %+v, so this proves nothing", *rt, was)
+	}
+	sc.apps(t, sc.reg)
+	mustNoRow(t, sc.reg, minted)
+	if err := sc.reg.DeleteImportJournal(host, guardSeed); err != nil {
+		t.Fatal(err)
+	}
+	sc.apps(t, sc.reg)
+	mustGet(t, sc.reg, minted)
+}
+
+// An import that ends during a pass, finished or undone, is still in what that
+// pass read of the journal. The next pass treats its route like any other.
+func TestAnImportThatEndsMidPassIsOrdinaryInTheNext(t *testing.T) {
+	for name, undone := range map[string]bool{"finished": false, "undone": true} {
+		t.Run(name, func(t *testing.T) {
+			sc := newPlanScene(t, planCfg(nil))
+			planPut(t, sc.s, "apps/"+sc.sqid+"/shop/channels/stable.json", "{}")
+			host := sc.shopHost("a")
+			sc.upsert(t, service(host, "bab"))
+			startImport(t, sc.reg, host, "bab")
+			sc.apps(t, &lateImport{sc.reg, func() {
+				var err error
+				if undone {
+					err = errors.Join(sc.reg.CloseImportGate(host, guardSeed, 1), sc.reg.RestoreImportRoute(host, guardSeed), sc.reg.DeleteImportJournal(host, guardSeed))
+				} else {
+					err = sc.reg.CommitImport(host, guardSeed)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}})
+			if rt := mustGet(t, sc.reg, host); rt.Account != "bab" {
+				t.Fatalf("the pass that saw the import wrote %+v", rt)
+			}
+			sc.apps(t, sc.reg)
+			if rt := mustGet(t, sc.reg, host); rt.Account != sc.sqid {
+				t.Fatalf("the next pass left it in %s", rt.Account)
+			}
+			mustGet(t, sc.reg, "shop."+sc.sqid+".oncarlos.test")
 		})
 	}
 }

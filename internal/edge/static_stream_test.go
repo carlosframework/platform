@@ -360,7 +360,7 @@ func TestStaticStreamMissingArtifactMigrationHint(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, _, err := site.ensureExtracted(t.Context(), "v1", "")
-			if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "carlos accounts migrate --app site --from legacy --to bab") {
+			if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "files may still be at apps/site/, which nothing reads any more") {
 				t.Fatalf("missing migration hint or not-found sentinel: %v", err)
 			}
 		})

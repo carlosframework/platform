@@ -249,26 +249,6 @@ func TestFastTrackKeepsTheSignedDigestsVerbatim(t *testing.T) {
 	}
 }
 
-func TestRebindKeepsDigests(t *testing.T) {
-	s := NewDirStore(t.TempDir())
-	ctx := context.Background()
-	priv, pub := testKeys(t)
-	markerOn(t, s, priv, "bab")
-	shipRelease(t, s, "bab", "km", "v1", adoptPlatform, []byte("one"))
-	if err := Promote(ctx, s, priv, "bab", "km", "stable", "v1"); err != nil {
-		t.Fatal(err)
-	}
-	raw, _, _ := s.Get(ctx, ChannelKey("bab", "km", "stable"))
-	out, err := RebindPointer(priv, raw, "bab", "cdf", "km", "stable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := verifyPointer(pub, out, "cdf", "km", "stable")
-	if err != nil || p.Digest != manifestDigestOf(t, s, "bab", "km", "v1") {
-		t.Fatalf("rebound pointer = %+v, %v; want the digest carried verbatim", p, err)
-	}
-}
-
 // reship deletes every object of a shipped version and ships the name again
 // with other bytes: the reused-name replay of #253.
 func reship(t *testing.T, s Store, acct, app, ver string, body []byte) {

@@ -242,8 +242,11 @@ func TestMaterializeAccountsKeepsAnAccountKnownWhenTheRowWriteFails(t *testing.T
 		t.Fatal("a closed registry accepted PutAccount — this test injects nothing")
 	}
 
-	known := materializeAccounts(ctx, s, acctKeys, reg)
+	known, err := materializeAccounts(ctx, s, acctKeys, reg)
 
+	if err != nil {
+		t.Fatalf("a failed local row write was taken for a manifest that couldn't be read: %v", err)
+	}
 	if !known[sqid] {
 		t.Fatalf("account %s missing from the set: %v — a failed local row write does not unmake an account whose identity already checked out", sqid, known)
 	}

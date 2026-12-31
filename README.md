@@ -215,32 +215,23 @@ the multi-account migration.
 `apps/<account-sqid>/<app>/…`, and that key path *is* the app→account linkage
 — there is no separate manifest. **Every read path resolves those qualified
 keys and nothing else** (the legacy read-fallback was retired on 2026-08-03,
-once both deployments were migrated). Moving an app is a verb:
-
-    carlos accounts migrate --app kass --to <sqid> --dry-run   # prints the plan
-    carlos accounts migrate --app kass --to <sqid>
-    console migrate-app --app kass --to <sqid>                # on the console's box
-
-It copies the objects and re-stamps the app's routes. It moves static sites
-and services only. An app with an instance or sidecar that holds data is
-refused before anything is copied. The console keeps its
-own app→account row — console state is the console's authority, and the
-carlos binary deliberately never opens its database — so `console
-migrate-app` completes the move; `carlos accounts migrate` prints that exact
-command when it finishes. Both halves are idempotent.
+once both deployments were migrated).
+`carlos accounts migrate`, which moved an app's files from one account to
+another, is switched off. The console keeps its own app→account row, because
+the carlos binary never opens its database. `console migrate-app --app <app>
+--from <sqid> --to <sqid>`, on the console's box, changes the console's side
+only, for an app whose routes already name the other account. It moves no files
+and no routes. The app's tokens and email history go with it. Its door keys and customer
+credentials are revoked, approvals that are waiting are cancelled, and its
+alert settings are deleted.
 
 **Upgrading from a pre-accounts binary?** Your objects are all at the old
-account-less `apps/<app>/…` keys, which nothing reads any more — so the apps
-will go quiet rather than serve something stale, and every miss tells you so
-by name:
-
-    carlos accounts migrate --app <app> --from legacy --to bab   # --to <sqid> for a tenant
-
-That `--from legacy` source is permanent. However long a deployment sits on an
-old build, this is the way off those keys.
-
-**It never deletes a legacy object.** Deleting them is a separate operator
-step, and an unhurried one now that nothing resolves through them.
+account-less `apps/<app>/…` keys, which nothing reads any more. An app that is
+already running may keep serving its last build, but it gets nothing new from
+those files, and an app that isn't running may not start. Before you upgrade, ask at
+https://amadan.net/carlos/platform. Don't copy the files yourself: a release
+pointer from before accounts existed is refused. Nothing deletes the old
+objects.
 
 ## Releasing the platform
 
@@ -440,11 +431,10 @@ Completing refuses a console that isn't a release build or doesn't name
 its commit. From then on, never run a console or
 `carlos accounts migrate` older than the floor: an older build creates
 records without recording them. The roll script refuses a console below
-the floor, and `carlos accounts migrate` refuses to run below it.
+the floor.
 
 A floor written by a console that wasn't a release names only a commit.
-`carlos accounts migrate` can't tell whether a release contains a commit,
-so it refuses every release. Give the floor a release: with the deployment
+Give the floor a release: with the deployment
 bucket's credentials and the vX.Y.Z release console, run `console
 hosts-used raise-floor -release vX.Y.Z -checkout <checkout>` in a platform
 checkout with its tags fetched. It accepts only the running console's

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -946,6 +947,252 @@ func TestAddPreservesUpstreamsOnReAdd(t *testing.T) {
 	if soloRt.Addr != "127.0.0.1:9200" {
 		t.Errorf("solo Addr = %q, want the second --addr to have won", soloRt.Addr)
 	}
+}
+
+// Adding a route again says whose it is. A customer's is never moved by a
+// command that doesn't say, or that names only the app and an account. For a
+// route that no customer has, that command changes only the account, which is how
+// an instance under its own directory can be moved too.
+func TestReAddAndTheAccount(t *testing.T) {
+	bin := buildCarlos(t)
+	scratch, dd := t.TempDir(), t.TempDir()
+	regPath := filepath.Join(t.TempDir(), "registry.db")
+	const host, customer, other = "shop.example.com", "mdbbndjqx", "cac"
+	full := registry.Route{Host: host, Kind: "service", App: "shop", Status: "ready", Addr: "127.0.0.1:9", Channel: "beta", StatusNamed: true, CreatedAt: 1700000000}
+	nested := registry.Route{Host: host, Kind: "instance", App: "shop", Status: "ready", Channel: "beta", Hibernate: true, CreatedAt: 1700000000,
+		Socket: provision.NestedSocket(host), DBPath: provision.NestedDBPath(dd, host)}
+	record, platform, flatRecord, rootfs := nested, full, full, nested
+	record.Provisioned, platform.Platform, flatRecord.Provisioned = true, true, true
+	rootfs.Runtime = "rootfs"
+	for _, c := range []struct {
+		name  string
+		row   registry.Route
+		was   string
+		flags string
+		want  string // the account after; "" is refused, with nothing changed
+		say   string
+		only  bool // nothing else changes
+	}{
+		{"a customer's, nothing said", full, customer, "-app shop -kind service", "", "in account " + customer + ". Say whose it is to be: --account-id " + customer + " to leave it there, or --account ops", false},
+		{"a customer's, another app", full, customer, "-app bowler -kind service", "", "in account " + customer, false},
+		{"a customer's, an empty account", full, customer, "-app shop -account-id=", "", "in account " + customer, false},
+		{"a customer's, nested, nothing said", nested, customer, "-app shop", "", "in account " + customer, false},
+		{"a customer's, theirs", full, customer, "-app shop -kind service -account-id " + customer, customer, "updated", false},
+		{"a customer's, to the operator", full, customer, "-app shop -account ops", "", "--kind included. That resets its update settings", false},
+		{"a customer's, to another", full, customer, "-app shop -account-id " + other, "", "is in a customer's account, and naming only", false},
+		{"a customer's, nested, to another", nested, customer, "-app shop -account-id " + other, "", "its paths are nested", false},
+		{"a customer's, to another, for another app", full, customer, "-app bowler -account-id " + other, "", "--kind included", false},
+		{"a customer's, to the operator, for another app", full, customer, "-app bowler -account ops", "", "is in a customer's account, and naming only", false},
+		{"a customer's, theirs, for another app", full, customer, "-app bowler -account-id " + customer, customer, "updated", false},
+		{"a customer's, a rootfs one's, to another", rootfs, customer, "-app shop -account-id " + other, "", "a rootfs row comes from its record", false},
+		{"a customer's, a record's, for another app", flatRecord, customer, "-app bowler -account-id " + other, "", "stays in the record's account", false},
+		{"a customer's, a record's", record, customer, "-app shop -account-id " + other, "", "stays in the record's account", false},
+		{"a customer's, a platform address", platform, customer, "-app shop -account-id " + other, "", "stays with the account it was made for", false},
+		{"a customer's, where it is", full, customer, "-app shop -account-id " + customer, customer, "already in account " + customer, true},
+		{"a customer's, to the operator, with a flag", full, customer, "-app shop -kind service -account ops", "bab", "updated", false},
+		{"the operator's, nothing said", full, "bab", "-app shop -kind service", "bab", "updated", false},
+		{"nobody's, nothing said", full, "", "-app shop -kind service", "bab", "updated", false},
+		{"the operator's, to a customer", full, "bab", "-app shop -account-id " + customer, customer, "now in account " + customer, true},
+		{"nobody's, to a customer", full, "", "-app shop -account-id " + customer, customer, "now in account " + customer, true},
+		{"nested, to a customer", nested, "bab", "-app shop -account-id " + customer, customer, "now in account " + customer, true},
+		{"nested, with a flag", nested, "bab", "-app shop -hibernate -account-id " + customer, "", "its paths are nested", false},
+		{"nested, another app", nested, "bab", "-app bowler -account-id " + customer, "", "its paths are nested", false},
+		{"nested, where it is", nested, "bab", "-app shop -account ops", "bab", "already in account bab. Nothing", true},
+		{"nested, nobody's, to the operator", nested, "", "-app shop -account-id bab", "bab", "now in account bab", true},
+		{"nobody's, to the operator", full, "", "-app shop -account ops", "bab", "now in account bab", true},
+		{"an old address, to the operator", full, "them@example.com", "-app shop -account ops", "bab", "now in account bab", true},
+		{"moved before", full, customer, "-app shop -account-id " + customer, customer, "already in account " + customer, true},
+		{"with the short flag", full, "bab", "-a shop -account-id " + customer, customer, "now in account " + customer, true},
+		{"a record's, nested", record, "bab", "-app shop -account-id " + customer, "", "stays in the record's account", false},
+		{"a record's, flat", flatRecord, "bab", "-app shop -account-id " + customer, "", "stays in the record's account", false},
+		{"a platform address", platform, "bab", "-app shop -account-id " + customer, "", "stays with the account it was made for", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			reg, err := registry.Open(regPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reg.Close()
+			if err := reg.Delete(host); err != nil {
+				t.Fatal(err)
+			}
+			c.row.Account = c.was
+			if err := reg.Upsert(c.row); err != nil {
+				t.Fatal(err)
+			}
+			before, err := reg.Get(host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(bin, append(append([]string{"add", "-registry", regPath}, strings.Fields(c.flags)...), host)...)
+			cmd.Env, cmd.Dir = append(carlosTestEnv(t), "CARLOS_DATA_DIR="+dd), scratch
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != (c.want != "") || !strings.Contains(string(out), c.say) {
+				t.Fatalf("%v, want account %q and %q:\n%s", err, c.want, c.say, out)
+			}
+			after, err := reg.Get(host)
+			if err != nil || after == nil {
+				t.Fatalf("%+v %v", after, err)
+			}
+			if c.want != "" && after.Account != c.want {
+				t.Fatalf("account %q, want %q", after.Account, c.want)
+			}
+			if c.want == "" || c.only {
+				if c.only {
+					before.Account = c.want
+				}
+				if !reflect.DeepEqual(after, before) {
+					t.Fatalf("the row is\n%+v, want\n%+v", after, before)
+				}
+			}
+		})
+	}
+}
+
+// The account is written only while the route is still in the one that was read.
+// One that a customer has got in between stays theirs.
+func TestAddAccountLeavesARouteACustomerJustGot(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir())
+	const host, customer, other = "shop.example.com", "mdbbndjqx", "cac"
+	for _, was := range []string{"", "bab"} {
+		if err := reg.Upsert(registry.Route{Host: host, Kind: "service", App: "shop", Account: was, Status: "ready", Addr: "127.0.0.1:9"}); err != nil {
+			t.Fatal(err)
+		}
+		read, err := reg.Get(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := reg.SetAccountIfUnchanged(context.Background(), *read, customer); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		done, err := addAccount(reg, read, "shop", other, map[string]bool{"app": true, "account-id": true})
+		if err == nil || !strings.Contains(err.Error(), "the route changed while this ran") {
+			t.Errorf("in %q when read: %q %v", was, done, err)
+		}
+		if now, err := reg.Get(host); err != nil || now.Account != customer {
+			t.Errorf("in %q when read: now %+v %v", was, now, err)
+		}
+		if err := reg.Delete(host); err != nil {
+			t.Fatal(err)
+		}
+		if got := whoseRoute(reg, host); got != ". Somebody removed it again right away" {
+			t.Errorf("gone when read back: %q", got)
+		}
+	}
+}
+
+// A route that an instance record has taken over since it was read stays in the
+// record's account.
+func TestAddAccountLeavesARouteARecordJustGot(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir())
+	const host = "shop.example.com"
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "service", App: "shop", Account: "bab", Status: "ready", Addr: "127.0.0.1:9"}); err != nil {
+		t.Fatal(err)
+	}
+	read, err := reg.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetProvisioned(host, true); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := addAccount(reg, read, "shop", "cac", map[string]bool{"app": true, "account-id": true}); err == nil || !strings.Contains(err.Error(), "the route changed while this ran") {
+		t.Errorf("%q %v", done, err)
+	}
+	if now, err := reg.Get(host); err != nil || now.Account != "bab" {
+		t.Errorf("now %+v %v", now, err)
+	}
+}
+
+// While an import is under way at the hostname, the short form changes nothing
+// and says so, also when the route is as it was read. Afterwards it works.
+func TestAddAccountDuringAnImport(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	t.Setenv("CARLOS_DATA_DIR", t.TempDir())
+	const host, customer, seed = "shop.example.com", "mdbbndjqx", "sd_aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "service", App: "shop", Account: "bab", Status: "ready", Addr: "127.0.0.1:9"}); err != nil {
+		t.Fatal(err)
+	}
+	was, err := reg.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := registry.Route{Host: host, Kind: "instance", Socket: "/run/carlos/instances/a/app.sock", DBPath: "/data/instances/a/a.db", App: "shop",
+		Account: "bab", Status: "ready", Channel: "stable", Hibernate: true, Provisioned: true, ImportGate: "abc123", SeedSource: `{"id":"` + seed + `","kind":"import","state":"swapped"}`}
+	add := func() (string, error) {
+		read, err := reg.Get(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done, err := addAccount(reg, read, "shop", customer, map[string]bool{"app": true, "account-id": true})
+		if now, _ := reg.Get(host); err != nil && !reflect.DeepEqual(now, read) {
+			t.Errorf("refused, and the route is %+v, was %+v", now, read)
+		}
+		return done, err
+	}
+	if err := reg.SwapForImport(registry.ImportJournal{Host: host, SeedID: seed, Original: *was, RecordKey: "apps/bab/shop/instances/" + host + ".json", At: 1}, swapped); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := add(); err == nil || !strings.Contains(err.Error(), "made from an instance record") {
+		t.Errorf("the import's own route: %q %v", done, err)
+	}
+	for _, err := range []error{reg.CloseImportGate(host, seed, 1), reg.RestoreImportRoute(host, seed)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if done, err := add(); err == nil || err.Error() != "an import is under way at this hostname. Nothing was changed; run it again when the import has finished or been undone" {
+		t.Errorf("the route an undone import put back: %q %v", done, err)
+	}
+	if err := reg.DeleteImportJournal(host, seed); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := add(); err != nil || !strings.HasPrefix(done, "it is now in account "+customer) {
+		t.Errorf("after the import: %q %v", done, err)
+	}
+}
+
+// What `carlos add` prints ends with whose the route is now. With no account it
+// is the operator's, and the line says that in words.
+func TestAddSaysWhoseTheRouteIs(t *testing.T) {
+	bin := buildCarlos(t)
+	scratch, regPath := t.TempDir(), filepath.Join(t.TempDir(), "registry.db")
+	const host, customer = "shop.example.com", "mdbbndjqx"
+	const operators = ". It is the operator's own route, and no customer's\n"
+	flags := []string{"add", "-registry", regPath, "-app", "shop", "-kind", "service", "-addr", "127.0.0.1:9"}
+	run := func(want string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env, cmd.Dir = carlosTestEnv(t), scratch
+		if out, err := cmd.Output(); err != nil || string(out) != want {
+			t.Errorf("%v: %v, printed %q, want %q", args, err, out, want)
+		}
+	}
+	to := func(acct string, last string) []string {
+		return append(append([]string{}, flags...), "-account-id", acct, last)
+	}
+	run("added "+host+operators, append(append([]string{}, flags...), host)...)
+	run("updated "+host+" (existing route)"+operators, append(append([]string{}, flags...), host)...)
+	run("updated "+host+" (existing route). It is in account "+customer+"\n", to(customer, host)...)
+	run("updated "+host+" (existing route)"+operators, to("bab", host)...)
+	run("added other.example.com. It is in account "+customer+"\n", to(customer, "other.example.com")...)
+	only := []string{"add", "-registry", regPath, "-app", "shop", "-account-id", customer, host}
+	run(host+": it is now in account "+customer+". Nothing else about it changed\n", only...)
+	run(host+": it is already in account "+customer+". Nothing was changed\n", only...)
 }
 
 // TestAddUnitStamp exercises `carlos add --unit` at the door, validating the

@@ -164,7 +164,7 @@ func TestAPISessionRestoreApp(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		json.NewEncoder(w).Encode(map[string]any{
-			"result": "restored", "note": "app is restored with NO routes: run `carlos add <host>`",
+			"result": "restored", "note": "app is restored with NO routes. Run `carlos add`",
 		})
 	}))
 	defer ts.Close()
@@ -465,8 +465,8 @@ func TestRestoreHintNeverSendsATmpAppToCarlosAdd(t *testing.T) {
 	if h := restoreHint("tmp-a"); strings.Contains(h, "carlos add") {
 		t.Errorf("restoreHint(tmp-a) = %q: carlos add refuses every tmp- name", h)
 	}
-	if h := restoreHint("docs"); !strings.Contains(h, "carlos add") {
-		t.Errorf("restoreHint(docs) = %q, want the carlos add advice kept for ordinary apps", h)
+	if h := restoreHint("docs"); !strings.HasSuffix(h, "carlos add --app docs --account-id <account> <host>") {
+		t.Errorf("restoreHint(docs) = %q, want the whole carlos add command for ordinary apps", h)
 	}
 	buf := captureStdout(t)
 	printTrashed("tmp-a", "2026-09-29T12:00:00Z", time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC))

@@ -367,8 +367,6 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		out.Routes, err = r.HoldRows()
 	case "WithHoldsFrozen":
 		err = r.WithHoldsFrozen(func(held []Route) error { return callback(remoteResponse{Callback: "holds", Held: held}) })
-	case "SetAccount":
-		err = r.SetAccount(q.Host, q.Account)
 	case "SetChannel":
 		err = r.SetChannel(q.Host, q.Channel)
 	case "SetStatus":

@@ -88,7 +88,7 @@ func (sc *planScene) read(t *testing.T) {
 	if sc.routes, err = sc.reg.List(); err != nil {
 		t.Fatal(err)
 	}
-	sc.known = materializeAccounts(ctx, sc.s, acctKeys, sc.reg)
+	sc.known, _ = materializeAccounts(ctx, sc.s, acctKeys, sc.reg)
 }
 
 // regSnapshot is every registry table the apps steps can write, encoded.
@@ -151,9 +151,12 @@ func (sc *planScene) addEligible(t *testing.T) {
 	sc.trash(t, "derp", time.Unix(planNow, 0).Add(-31*24*time.Hour))
 }
 
+// blogHost is addConvergeable's unstamped route.
+func (sc *planScene) blogHost() string { return "www.blog." + sc.sqid + ".oncarlos.test" }
+
 // addConvergeable adds what one live pass settles for good: "blog", a static
-// app with an unstamped custom route, a canary pointer and a retired canary
-// host; and "gone", trashed inside the cooloff with one ordinary route.
+// app with an unstamped route on a hostname that names its account, a canary
+// pointer and a retired canary host; and "gone", trashed inside the cooloff with one ordinary route.
 func (sc *planScene) addConvergeable(t *testing.T) {
 	t.Helper()
 	sq := sc.sqid
@@ -161,7 +164,7 @@ func (sc *planScene) addConvergeable(t *testing.T) {
 	planPut(t, sc.s, "apps/"+sq+"/blog/channels/canary/beta.json", "{}")
 	planPut(t, sc.s, "apps/"+sq+"/gone/channels/stable.json", "{}")
 	sc.upsert(t,
-		registry.Route{Host: "blog.example.com", Kind: "static", App: "blog", Status: "ready", Channel: "stable"},
+		registry.Route{Host: sc.blogHost(), Kind: "static", App: "blog", Status: "ready", Channel: "stable"},
 		registry.Route{Host: "old.blog." + sq + ".oncarlos.test", Kind: "static", App: "blog", Account: sq,
 			Status: "ready", Channel: "canary/old", Platform: true, Canary: true},
 		registry.Route{Host: "gone.example.com", Kind: "service", App: "gone", Account: sq,
@@ -186,12 +189,11 @@ func (sc *planScene) addJournaled(t *testing.T) {
 	if err != nil || original == nil {
 		t.Fatalf("get %s: %v %v", legacy.Host, original, err)
 	}
-	const seedID = "sd_aaaaaaaaaaaaaaaaaaaaaaaaaa"
 	next := registry.Route{Host: legacy.Host, Kind: "instance", Socket: "/run/carlos/instances/a/app.sock",
 		DBPath: "/data/instances/a/a.shop.example.com.db", App: "shop", Account: sq, Status: "ready", Channel: "stable",
 		Hibernate: true, Provisioned: true, ImportGate: "abc123",
-		SeedSource: `{"id":"` + seedID + `","kind":"import","state":"swapped"}`}
-	if err := sc.reg.SwapForImport(registry.ImportJournal{Host: legacy.Host, SeedID: seedID, Original: *original,
+		SeedSource: `{"id":"` + importSeed + `","kind":"import","state":"swapped"}`}
+	if err := sc.reg.SwapForImport(registry.ImportJournal{Host: legacy.Host, SeedID: importSeed, Original: *original,
 		RecordKey: "apps/" + sq + "/shop/instances/a.shop.example.com.json", At: 1}, next); err != nil {
 		t.Fatal(err)
 	}
@@ -205,9 +207,9 @@ func (sc *planScene) plan(t *testing.T) []string {
 	before := regSnapshot(t, sc.reg)
 	routesBefore := slices.Clone(sc.routes)
 	puts, deletes := sc.s.puts.Load(), sc.s.deletes.Load()
-	muts, err := planApps(context.Background(), sc.s, sc.reg, sc.cfg, sc.keys, sc.known, sc.routes)
-	if err != nil {
-		t.Fatal(err)
+	muts, stop, err := planApps(context.Background(), sc.s, sc.reg, sc.cfg, sc.keys, sc.known, sc.routes)
+	if err != nil || stop != nil {
+		t.Fatal(stop, err)
 	}
 	if after := regSnapshot(t, sc.reg); after != before {
 		t.Errorf("the plan wrote the registry:\nbefore %s\nafter  %s", before, after)
@@ -240,12 +242,12 @@ func TestPlanAppsMakesNoWrites(t *testing.T) {
 
 	got := sc.plan(t)
 	want := []string{
-		"set-account blog.example.com " + sq,                    // 1b: an unstamped route
+		"set-account " + sc.blogHost() + " " + sq,               // 1b: an unstamped route
 		"delete-if-unchanged gone.example.com",                  // 1c: a trashed app's route
 		"delete-if-unchanged b.shop.example.com",                // 1c: unjournaled; a.shop is journaled, kept
 		"purge " + sq + "/derp",                                 // 1d: past the cooloff
-		"upsert blog." + sq + ".oncarlos.test",                  // 2: a static app's platform domain
-		"upsert beta.blog." + sq + ".oncarlos.test",             // 3: a canary pointer's host
+		"add blog." + sq + ".oncarlos.test",                     // 2: a static app's platform domain; shop is trashed and gets none
+		"add beta.blog." + sq + ".oncarlos.test",                // 3: a canary pointer's host
 		"delete-if-unchanged old.blog." + sq + ".oncarlos.test", // 3: a retired canary host
 	}
 	if !reflect.DeepEqual(sortedCopy(got), sortedCopy(want)) {
@@ -272,7 +274,7 @@ func TestPlanAppsMakesNoWrites(t *testing.T) {
 	for _, rt := range after {
 		a[rt.Host] = rt
 		if old, ok := b[rt.Host]; !ok {
-			live = append(live, "upsert "+rt.Host)
+			live = append(live, "add "+rt.Host)
 		} else if old.Account != rt.Account {
 			live = append(live, "set-account "+rt.Host+" "+rt.Account)
 		}

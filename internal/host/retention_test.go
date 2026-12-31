@@ -115,8 +115,7 @@ func TestRetentionPassResolvesEmptyAccountRoutesViaRouteAccount(t *testing.T) {
 	defer reg.Close()
 	// Account column left empty — the state every route is in until the
 	// domains pass stamps it (reconcile.go: "A route with an empty account
-	// column resolves to ops until 1b writes the account the BUCKET
-	// asserts"). v03/v02 are this box's pins, both outside keep-20.
+	// column resolves to ops until it is stamped"). v03/v02 are this box's pins, both outside keep-20.
 	if err := reg.Upsert(registry.Route{
 		Host: "kass.example.com", Kind: "instance", App: "kass",
 		Version: "v03", PrevVersion: "v02", Status: "ready",

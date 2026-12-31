@@ -3597,9 +3597,8 @@ carlos accounts create --name acme --owner someone@example.com
 in with. It needs no identity of its own and takes precedence over any
 logged-in one.
 
-`carlos accounts migrate` copies an app's objects to an account-qualified
-prefix and re-stamps its routes. Run it with `--dry-run` first; it prints the
-plan and touches nothing.
+`carlos accounts migrate` is switched off. If you still have files from before
+accounts existed, ask at https://amadan.net/carlos/platform.
 
 ### carlos accounts plan
 
@@ -4059,6 +4058,41 @@ tenant. `--unit console.service` names the systemd unit that owns the route's
 process, which is what lets adoption cycle it and the root pass deliver its
 config; it needs `--addr` and neither `--socket` nor `--hibernate`; leave it
 off for an ordinary exec child.
+
+`--account-id` files the route under a customer's account. `--account` takes the
+account's ID or name. Without either, a new route is the operator's and stays
+theirs. The one exception is a hostname under a customer's own platform address,
+when that customer has the app and the operator doesn't.
+
+To move a route that no customer has, add it again with only its app and the
+account. Nothing else about it changes, so leave its other flags out:
+
+```sh
+carlos add --app hello --account-id bac hello.example.com
+```
+
+In this short form the command doesn't move a route to another account if it's a
+customer's when the command reads it, even when it names another app. If it names
+another app and that customer's own account, it gives the route to that app and
+resets the route's settings. When it names the route's own app, it also refuses
+to move a route made from an instance record or a platform address. A refusal
+changes nothing.
+
+To move a customer's route to another account, for example when they made the app
+again in another account of theirs:
+
+1. Add it again with the new account and all the flags it was added with. Give
+   `--kind` too, also when it's the default. This resets the route's update
+   settings, size, outbound allow-list, image keys, and asset and page settings.
+2. Set the ones it still needs again.
+3. If nobody should use the app's platform address in the old account, drop it
+   with `carlos remove`. It stays there and still goes where it did.
+
+An instance whose files are in a directory of its own can't be moved like this.
+
+Adding a customer's route again always needs `--account-id` or `--account`. When
+you move one of the operator's routes, the app's platform address in the
+operator's account stays too. Drop it with `carlos remove`.
 
 ### carlos remove
 

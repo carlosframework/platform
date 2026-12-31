@@ -462,10 +462,9 @@ func configCheckSealedAlso(k, app string, regions []regionSecretsKey, v appconfi
 // configCheckFleetVar is configCheckSealedTo's rule for one sealed var k of
 // an app on fleet, whose key's fingerprint is fp: it must say it is sealed
 // to that key (an older CLI says nothing and is told to upgrade), and be
-// exactly CSB2. Named, not EnvelopeBound: that covers CSB3 too (accounts
-// migrate relies on it), and fp is the fleet's P-256 key, which a CSB3
-// envelope is never sealed to, whatever sealed_to it claims (PQ secrets
-// spec decision 8). A CSB3 envelope gets configCheckSealedTo's own
+// exactly CSB2. Named, not EnvelopeBound: that covers CSB3 too, and fp is the
+// fleet's P-256 key, which a CSB3 envelope is never sealed to, whatever
+// sealed_to it claims (PQ secrets spec decision 8). A CSB3 envelope gets configCheckSealedTo's own
 // refusal first; this is the second lock on the same door.
 func configCheckFleetVar(k, app, fleet, fp string, v appconfig.Var) *configRefusal {
 	switch {

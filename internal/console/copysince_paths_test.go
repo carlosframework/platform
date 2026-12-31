@@ -631,8 +631,5 @@ var copyInventory = map[string]map[string]int{
 		"(*internal/console.Server).retirementStepsLocked": 1, // none: the tombstone; a later restore is a create
 		"(*internal/console.Server).signinTouchOnce":       2, // none: the sign-in touch's reset and stamp, the exact bytes read (#852)
 		"(*internal/console.Server).convergeSigninOnce":    1, // none: gate and signin only, over the exact bytes read (#852)
-		// none: an account migration copies a record verbatim into another
-		// deployment's bucket, whose boxes hold no verdicts from this one.
-		"github.com/carlosframework/platform.putMigrationObject": 1,
 	},
 }

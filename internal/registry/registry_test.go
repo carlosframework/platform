@@ -732,8 +732,8 @@ func TestDomainSettersAreNarrow(t *testing.T) {
 	if err := reg.Upsert(Route{Host: "kass.training", Kind: "instance", App: "kass", Channel: "stable"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetAccount("kass.training", "paul"); err != nil {
-		t.Fatal(err)
+	if ok, err := reg.SetAccountIfUnchanged(t.Context(), Route{Host: "kass.training", App: "kass"}, "paul"); err != nil || !ok {
+		t.Fatalf("SetAccountIfUnchanged = %v, %v", ok, err)
 	}
 	if err := reg.SetDNSStatus("kass.training", "elsewhere", 111); err != nil {
 		t.Fatal(err)
@@ -775,7 +775,7 @@ func TestStatusNamedRoundTrip(t *testing.T) {
 }
 
 // SetChannel is the narrow UPDATE `carlos route` writes through: same
-// rationale as SetAccount (a read-modify-write Upsert racing a deploy's
+// rationale as SetChannel (a read-modify-write Upsert racing a deploy's
 // SetVersions or the activator's SetNextDue would clobber those columns), and
 // it must fail loudly on an unknown host so the CLI can name it rather than
 // silently doing nothing.

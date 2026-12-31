@@ -20,8 +20,8 @@ import (
 // for the manifest's built_at — best-effort meaning: S3 stamps are
 // second-granularity (same-second ships tie, broken deterministically by
 // version name descending, the final-sort tie-break every caller already
-// uses), and `accounts migrate` re-stamps the whole pre-migration backlog at
-// migration time. A caller then reads only the manifests it will render —
+// uses), and an app whose objects were copied into place carries the time of
+// the copy. A caller then reads only the manifests it will render —
 // fetch-then-sort read every manifest ever shipped, and a CI-shipped app
 // (tito's titogo, 318 versions) took ~8s of sequential bucket GETs per page
 // render that way.

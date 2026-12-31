@@ -1176,9 +1176,10 @@ ORDER BY o.address, o.app`, OpsAccountID)
 }
 
 // grantHolderAdvice renders the leftover grant holders as something an
-// operator can act on: who, which apps, and the exact three commands that give
-// one of them an account. A count and a list would be a to-do; this is a
-// runbook, and the difference decides whether it gets done.
+// operator can read: who, and which apps. It names no command. What's right
+// depends on where the app is now and on who the person is, and the grants
+// table says neither: an app may have moved, and an address may be a member's
+// under another spelling.
 //
 // Returns "" when there is nobody, so the caller logs nothing rather than a
 // line saying nothing happened.
@@ -1187,25 +1188,15 @@ func grantHolderAdvice(holders []GrantHolder) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "console: %d grant holders need accounts of their own — they hold pre-accounts "+
-		"app grants and were deliberately NOT made members of ops (a membership there is access to "+
-		"console, platform-site and every unmigrated app): ", len(holders))
+	// copy: approved
+	fmt.Fprintf(&b, "console: %d addresses hold a grant for an app and match no member of the operator's account. "+
+		"An app named here may be in another account by now: ", len(holders))
 	for i, h := range holders {
 		if i > 0 {
 			b.WriteString("; ")
 		}
 		fmt.Fprintf(&b, "%s (%s)", h.Address, strings.Join(h.Apps, " "))
 	}
-	// Two commands, not three: `accounts create -owner` now records the owner in
-	// the account manifest and the console materializes it into an owner
-	// membership, so the `console member -add … -role owner` step this advice
-	// used to carry is gone. It was never optional — an operator who skipped it
-	// got an account nobody could open, which is exactly what happened on the
-	// flagship — and the surest way to stop a step being skipped is to not need
-	// it. The -owner flag is REQUIRED, so it has to appear here or the copied
-	// command fails.
-	b.WriteString(". Give each one their own with: carlos accounts create --name <name> --owner <address> " +
-		"&& console migrate-app --app <app> --to <sqid>")
 	return b.String()
 }
 
@@ -2733,8 +2724,8 @@ func (s *Store) AppAccounts(app string) ([]int64, error) {
 }
 
 // MoveApp re-homes a claimed app from one account to another — the console
-// half of `carlos accounts migrate`, which moves the bucket objects and the
-// registry routes but deliberately never opens this database.
+// half of a move, for an app whose files and routes are already the
+// destination's: nothing here touches either.
 //
 // Idempotent: if the row is already at the destination there is nothing to
 // do, so an operator who is unsure whether the move landed can simply run it

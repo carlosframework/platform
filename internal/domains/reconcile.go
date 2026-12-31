@@ -85,9 +85,15 @@ type Config struct {
 // Reconcile runs the spec §3 steps in order, idempotently: bucket account
 // manifests → registry accounts + route linkage, platform-domain minting,
 // canary-host minting/removal, then DNS and TLS health stamps. Per-item
-// failures are logged and skipped — one bad manifest or one unresolvable
-// host must never take the pass down; only setup-level failures (listing the
-// bucket or the registry) return an error.
+// failures are logged and skipped; only setup-level failures (listing the
+// bucket or the registry) return an error. A listed account manifest that
+// can't be read or believed is neither: the other accounts are still
+// materialized, and then the pass ends with no route changed, because
+// everything after that reads a bucket key by which accounts exist
+// (materializeAccounts). A failed route write ends the pass too, and so does
+// one whose row is no longer as listed: the next pass starts from a fresh list.
+// After a failed removal the other trash removals and the purge requests still
+// run first. A pass that ends like this returns a *Stopped, which the caller counts.
 //
 // Removing a route happens on exactly two grounds. INFERRED: a route with
 // Platform set whose canary channel pointer is gone from the bucket — and
@@ -129,7 +135,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- 1. account materialization ------------------------------------------
-	known := materializeAccounts(ctx, s, acctKeys, reg)
+	known, err := materializeAccounts(ctx, s, acctKeys, reg)
+	if err != nil {
+		return err // a *Stopped: no route changes on part of the accounts
+	}
+	logRoutesOutsideAccounts(known, routes)
+	logOperatorRoutes(appOwners(keys, known), routes, cfg.AppsDomain)
 
 	return reconcileApps(ctx, s, reg, cfg, keys, known, routes, release.RequestClaimAutoPurge)
 }
@@ -173,14 +184,19 @@ func reconcileFromIndex(ctx context.Context, s release.Store, reg *registry.Regi
 	}
 
 	// --- 1. account materialization (live, never planned) --------------------
-	known := materializeAccounts(ctx, s, acctKeys, reg)
+	known, err := materializeAccounts(ctx, s, acctKeys, reg)
+	if err != nil {
+		return true, err // a *Stopped: no route changes on part of the accounts
+	}
+	logRoutesOutsideAccounts(known, routes)
 
-	muts, err := planApps(ctx, s, reg, cfg, keys, known, routes)
+	muts, stop, err := planApps(ctx, s, reg, cfg, keys, known, routes)
 	if err != nil {
 		return true, err
 	}
 	if len(muts) == 0 {
-		return true, nil
+		logOperatorRoutes(appOwners(keys, known), routes, cfg.AppsDomain)
+		return true, stop
 	}
 	log.Printf("domains: index plan has %d changes; reconciling from the bucket", len(muts))
 	// Always a fresh listing, even right after this pass's own build: the
@@ -192,6 +208,7 @@ func reconcileFromIndex(ctx context.Context, s release.Store, reg *registry.Regi
 	if routes, err = reg.List(); err != nil { // the plan's steps worked on a copy; read afresh anyway
 		return true, fmt.Errorf("domains: list routes: %w", err)
 	}
+	logOperatorRoutes(appOwners(keys, known), routes, cfg.AppsDomain)
 	return true, reconcileApps(ctx, s, reg, cfg, keys, known, routes, release.RequestClaimAutoPurge)
 }
 
@@ -280,37 +297,22 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 	// mint a route or claim an app (appKeyOwner). The shapes are told apart by
 	// whether the first segment is a KNOWN account sqid, which is why the
 	// account set had to be read first.
-	// owners is app name -> the accounts that hold objects for it. A LIST, not
-	// one account: the same app name legitimately exists in several accounts,
-	// and collapsing them to one would re-home every tenant's app onto
-	// whichever account the bucket listing happened to reach last.
-	owners := map[string][]string{}
-	for _, key := range keys {
-		acct, app, _, ok := appKeyOwner(key, known)
-		if !ok {
-			continue
-		}
-		if !slices.Contains(owners[app], acct) {
-			owners[app] = append(owners[app], acct)
-		}
-	}
+	owners := appOwners(keys, known)
 	// Trashed apps are stamped here like any other, deliberately: the stamp is
 	// what makes the removal lookup below match. A route with an empty account
-	// column resolves to ops until 1b writes the account the BUCKET asserts,
-	// so skipping trashed apps here would leave such a row reading "ops" while
-	// its marker sits under the tenant's sqid — and the app would go on
-	// serving from its custom domain forever. Stamping a row that is about to
-	// be deleted costs one write and buys "ALL of them".
+	// column resolves to ops until it is stamped, so skipping trashed apps here
+	// would leave a customer's own platform address reading "ops" while its
+	// marker sits under their sqid, and it would go on serving. Stamping a row
+	// that is about to be deleted costs one write and buys "ALL of them".
 	//
 	// A host in the import journal is an import's for now, and nothing here
 	// changes it: not its account (#2117: the import finds its record, its
 	// build and its settings by it), and no mint creates or replaces a route
-	// there. SetAccount, MintRoute and DeleteIfUnchanged refuse such a host
-	// in the write itself, so those hold for an import that starts after the
-	// reading below too. The reading also keeps an import's row from being
-	// the one a mint copies; a later import's row can still be copied from.
-	// A journal that can't be read could hide any host, so then this pass
-	// stamps and mints nothing.
+	// there. The writes refuse such a host themselves, so that holds for an
+	// import that starts after the reading below too: it ends this pass, and
+	// the next one reads it here. The reading also keeps an import's row from
+	// being the one a mint copies. A journal that can't be read could hide any
+	// host, so then this pass changes no route at all, and says so at its end.
 	journaled, jerr := importJournalHosts(reg)
 	if jerr != nil {
 		logf("domains: the import journal could not be read: %v (this pass changes no route's account, creates no route, and removes no route of a trashed app)", jerr)
@@ -319,6 +321,9 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 		if routes[i].App == "" {
 			continue // an app-less route (status page, bare proxy) has no account
 		}
+		if routes[i].IsForward() {
+			continue // the forward phase's own; no write here would land
+		}
 		if jerr != nil || journaled[routes[i].Host] {
 			continue
 		}
@@ -326,12 +331,18 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 		if acct == "" || routes[i].Account == acct {
 			continue
 		}
-		if err := reg.SetAccount(routes[i].Host, acct); err != nil {
-			logf("domains: stamp account on %s: %v", routes[i].Host, err)
-			if errors.Is(err, registry.ErrImportUnderway) {
-				journaled[routes[i].Host] = true // it began since the reading
-			}
-			continue
+		changed, err := reg.SetAccountIfUnchanged(ctx, routes[i], acct)
+		if err != nil && !errors.Is(err, registry.ErrImportUnderway) {
+			// It can't say whether somebody else has written this route since,
+			// so it's treated as if they had.
+			logf("domains: stamp account on %s: %v; leaving the rest to the next pass", routes[i].Host, err)
+			return &Stopped{At: routes[i].Host, Why: err.Error()}
+		}
+		if !changed {
+			// Somebody else has written this route since the pass listed it.
+			// Every step below decides from that list, so none of them runs.
+			logf("domains: route %s changed since this pass listed it; leaving the rest to the next pass", routes[i].Host)
+			return &Stopped{At: routes[i].Host, Why: rowChanged}
 		}
 		routes[i].Account = acct
 	}
@@ -354,6 +365,7 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 	// back at a listed host and retire its journal row in between, so the
 	// delete is conditional on the row still being the one listed
 	// (DeleteIfUnchanged); a row that changed is left for the next pass.
+	var stale *Stopped // a removal failed, or its row had changed: the list is out of date
 	if len(trashed) > 0 {
 		keptLive := routes[:0]
 		for _, rt := range routes {
@@ -376,12 +388,12 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 				deleted, err := reg.DeleteIfUnchanged(rt)
 				if err != nil {
 					logf("domains: remove route %s of trashed app %s: %v", rt.Host, rt.App, err)
-					keptLive = append(keptLive, rt) // still there; try next pass
+					stale = &Stopped{At: rt.Host, Why: err.Error()}
 					continue
 				}
 				if !deleted {
 					logf("domains: not removing route %s of trashed app %s: the row changed since this pass listed it", rt.Host, rt.App)
-					keptLive = append(keptLive, rt) // judged again next pass, from a fresh list
+					stale = &Stopped{At: rt.Host, Why: rowChanged}
 					continue
 				}
 				logf("domains: removed route %s — app %s is in the trash", rt.Host, rt.App)
@@ -409,6 +421,40 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 			if err := purge(ctx, s, k.acct, k.app, cfg.Now()); err != nil {
 				logf("domains: request auto-purge %s/%s: %v", k.acct, k.app, err)
 			}
+		}
+	}
+
+	// The steps below add and remove addresses on the word of the list. Once
+	// a removal has shown it to be out of date, they wait for a fresh one.
+	if stale != nil {
+		logf("domains: a trashed app's route wasn't removed; leaving the rest to the next pass")
+		return stale
+	}
+	// mint adds nr, copied from src, only while both hostnames are as listed.
+	// An error ends the pass.
+	mint := func(nr, src registry.Route) error {
+		added, err := reg.AddPlatformRoute(nr, src)
+		if err != nil && !errors.Is(err, registry.ErrImportUnderway) {
+			logf("domains: mint %s: %v; leaving the rest to the next pass", nr.Host, err)
+			return &Stopped{At: nr.Host, Why: err.Error()}
+		}
+		if !added {
+			logf("domains: not minting %s: it or %s changed since this pass listed them; leaving the rest to the next pass", nr.Host, src.Host)
+			return &Stopped{At: nr.Host, Why: rowChanged}
+		}
+		return nil
+	}
+
+	// A forward row with a field it mustn't have serves nobody. No step below
+	// copies it or writes it, so it holds up nobody else's work. The rest of the
+	// pass runs, and then says so. The row still counts as what its fields say
+	// it is: as its app's platform address or as a canary's, it keeps that app
+	// from getting one until the row is repaired.
+	var damaged *Stopped
+	for _, rt := range routes {
+		if rt.IsForward() && !rt.InertForward() {
+			logf("domains: route %s is a damaged forward row: it has fields that no such row may have, and nobody is served by it; it needs repair", rt.Host)
+			damaged = &Stopped{At: rt.Host, Why: "its row is damaged: it should only forward to another box, and it has fields that no such row may have"}
 		}
 	}
 
@@ -449,8 +495,14 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 		if jerr != nil {
 			break // the journal could not be read: nothing is minted
 		}
-		if hasApex[k] || trashed[k] != nil {
-			continue // a trashed app's route can outlive its removal by a pass
+		if hasApex[k] {
+			continue
+		}
+		if !known[k.acct] {
+			continue // a route keeps an account that is unknown or over, and gets no new address in it
+		}
+		if trashed[k] != nil {
+			continue // a route kept for its import (1c) is no reason for an address
 		}
 		host := fmt.Sprintf("%s.%s.%s", k.app, k.acct, cfg.AppsDomain)
 		if byHost[host] {
@@ -464,9 +516,8 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 			continue // nothing serving to copy an upstream from; next pass
 		}
 		nr := mintedRoute(host, k.app, k.acct, *src)
-		if err := reg.MintRoute(nr); err != nil {
-			logf("domains: mint %s: %v", host, err)
-			continue
+		if err := mint(nr, *src); err != nil {
+			return err
 		}
 		logf("domains: minted platform domain %s (upstream %s)", host, src.Host)
 		routes = append(routes, nr)
@@ -528,18 +579,17 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 			continue // an import has this name until it finishes
 		}
 		at := slices.IndexFunc(routes, func(rt registry.Route) bool { return rt.Host == host })
-		if at >= 0 && !(routes[at].Platform && routes[at].Canary && routes[at].App == app && release.RouteAccount(routes[at]) == acct) {
+		if at >= 0 && !(routes[at].Platform && routes[at].Canary && !routes[at].IsForward() && routes[at].App == app && routes[at].Account == acct) {
 			// Somebody's route, which a mint never replaces. One of our own
 			// that no longer follows its channel (above) is rebuilt.
-			logf("domains: canary channel %s for app %s has no host: %s is another route's — skipping", channel, app, host)
+			logf("domains: canary channel %s for app %s has no address: another route is at %s", channel, app, host)
 			continue
 		}
 		nr := mintedRoute(host, app, acct, *src)
 		nr.Channel = channel
 		nr.Canary = true
-		if err := reg.MintRoute(nr); err != nil {
-			logf("domains: mint canary %s: %v", host, err)
-			continue
+		if err := mint(nr, *src); err != nil {
+			return err
 		}
 		logf("domains: minted canary domain %s (channel %s)", host, channel)
 		if at >= 0 {
@@ -557,37 +607,37 @@ func reconcileApps(ctx context.Context, s release.Store, reg appRegistry, cfg Co
 	// its tar — removing it on retirement would delete the app's platform
 	// domain and re-mint it next pass, forever), and the channel prefix.
 	//
-	// The app is found by the row's account, so a row the journal kept from
-	// being stamped above is left here too. The list is from the top of the pass,
-	// so the delete is of the row listed or nothing, as the trash's is: the
-	// hostname may be another route's by now, or an import's.
-	kept := routes[:0]
+	// And the route's account must be one this pass heard of, live or retired:
+	// with an account it knows nothing about, its pointers were passed over
+	// above, and their absence says nothing.
 	for _, rt := range routes {
-		if jerr == nil && !journaled[rt.Host] && rt.Platform && rt.Canary && strings.HasPrefix(rt.Channel, "canary/") &&
+		_, heard := known[release.RouteAccount(rt)]
+		if jerr == nil && !journaled[rt.Host] && heard && !rt.IsForward() && rt.Platform && rt.Canary && strings.HasPrefix(rt.Channel, "canary/") &&
 			!canaryChannels[appKey{release.RouteAccount(rt), rt.App}][rt.Channel] {
 			deleted, err := reg.DeleteIfUnchanged(rt)
 			if err != nil {
-				logf("domains: remove retired canary route %s: %v", rt.Host, err)
-				kept = append(kept, rt) // still there; stamp it honestly below
-				continue
+				logf("domains: remove retired canary route %s: %v; leaving the rest to the next pass", rt.Host, err)
+				return &Stopped{At: rt.Host, Why: err.Error()}
 			}
 			if !deleted {
-				logf("domains: not removing retired canary route %s: the row changed since this pass listed it", rt.Host)
-				kept = append(kept, rt) // judged again next pass, from a fresh list
-				continue
+				logf("domains: not removing retired canary route %s: the row changed since this pass listed it; leaving the rest to the next pass", rt.Host)
+				return &Stopped{At: rt.Host, Why: rowChanged}
 			}
 			logf("domains: removed retired canary route %s (channel %s)", rt.Host, rt.Channel)
-			continue
 		}
-		kept = append(kept, rt)
 	}
-	routes = kept
 
 	// Sections 4 and 5 — the per-box health stamps — live in StampHealth
 	// (#303): they write THIS box's registry and must run on every box, not
 	// only on the housekeeper this pass is gated to. The agent runs it once
 	// per tick after this pass, on every box; this pass does not, so the
 	// housekeeper stamps once like everyone else.
+	if jerr != nil {
+		return &Stopped{At: "the import journal", Why: journalUnread} // copy: approved
+	}
+	if damaged != nil {
+		return damaged
+	}
 	return nil
 }
 
@@ -1123,7 +1173,14 @@ func AccountManifestSqid(key string) (string, bool) {
 }
 
 // materializeAccounts turns the deployment's account manifests into this
-// box's registry account rows, and returns the set of sqids that exist.
+// box's registry account rows, and returns the set of sqids that exist: true
+// for a live account, a false entry for a retired one, no entry for one the
+// listing didn't hold.
+//
+// The error is a *Stopped when a listed manifest couldn't be read, or couldn't be
+// believed. That account may exist, so the set can't be used to tell whose a
+// key is, and the caller changes no route on it. Every other manifest has
+// been materialized as usual.
 //
 // The return value is the point: known is what makes an apps/<sqid>/<app>/…
 // key path unambiguous (appKeyOwner), so it drives the trash-marker scan,
@@ -1131,7 +1188,7 @@ func AccountManifestSqid(key string) (string, bool) {
 // pass that reads a bucket key. It is a function rather than an inline loop
 // so that invariant is reachable by a test; there is one vantage, and reg is
 // never nil.
-func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string, reg *registry.Registry) map[string]bool {
+func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string, reg *registry.Registry) (known map[string]bool, err error) {
 	// The console originates account truth as accounts/<sqid>/account.json in
 	// the bucket; this is the only place it becomes registry state, and the id
 	// in the manifest is TAKEN AS GIVEN — never assigned here. That is the
@@ -1139,7 +1196,8 @@ func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string
 	// with byte-identical account identity, so platform domains never re-home.
 	// A deployment with no console has no manifests: everything stays under
 	// the built-in ops account.
-	known := map[string]bool{OpsSqid: true} // sqid -> materialized
+	known = map[string]bool{OpsSqid: true} // sqid -> live
+	var unread []string
 	for _, key := range acctKeys {
 		sqid, ok := AccountManifestSqid(key)
 		if !ok {
@@ -1148,11 +1206,13 @@ func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
 			log.Printf("domains: skipping %s: read failed: %v", key, err)
+			unread = append(unread, key)
 			continue
 		}
 		var m AccountManifest
 		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
 			log.Printf("domains: skipping %s: malformed account manifest: %v", key, err)
+			unread = append(unread, key)
 			continue
 		}
 		// Three things must agree: the key path, the body's sqid, and the
@@ -1162,6 +1222,7 @@ func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string
 		// recomputes the sqid — so it is skipped, loudly, never guessed at.
 		if m.Sqid != sqid || Sqid(m.ID) != sqid {
 			log.Printf("domains: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, Sqid(m.ID))
+			unread = append(unread, key)
 			continue
 		}
 		// A tombstoned manifest is materialized nowhere and, if this registry
@@ -1170,6 +1231,9 @@ func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string
 		// accounts list` on every box forever — a deletion that only ever took
 		// effect in the console that performed it.
 		if m.Deleted() {
+			if sqid != OpsSqid { // built in, whatever a file says
+				known[sqid] = false
+			}
 			if err := reg.DeleteAccount(m.Sqid); err != nil {
 				log.Printf("domains: retire account %s: %v", sqid, err)
 			}
@@ -1195,7 +1259,17 @@ func materializeAccounts(ctx context.Context, s release.Store, acctKeys []string
 			continue
 		}
 	}
-	return known
+	if len(unread) > 0 {
+		log.Printf("domains: ACCOUNT MANIFEST NOT READ: %s. This pass changes no route, for any account: a trashed app keeps serving, "+
+			"and a new platform or canary address waits. The next pass tries again. If this line repeats, that object needs repair: "+
+			"it must be there, parse, and name its own account", strings.Join(unread, ", "))
+		why := "this account record can't be read, or isn't valid"
+		if n := len(unread) - 1; n > 0 {
+			why += fmt.Sprintf(" (and %d more)", n)
+		}
+		return known, &Stopped{At: unread[0], Why: why}
+	}
+	return known, nil
 }
 
 // appKeyOwner reads the app→account linkage straight out of a bucket key:
@@ -1272,23 +1346,66 @@ func canaryPointer(key string, known map[string]bool) (app, name string, ok bool
 // may be keyed on the name alone.
 type appKey struct{ acct, app string }
 
+// logRoutesOutsideAccounts names every route in an account this pass's
+// listing didn't hold. No step moves such a route or gives it an address. Once
+// a pass, over the pass's first list of routes, and not in the steps, which an
+// indexed pass can run twice.
+func logRoutesOutsideAccounts(known map[string]bool, routes []registry.Route) {
+	for _, rt := range routes {
+		if _, listed := known[rt.Account]; listed || rt.App == "" || rt.IsForward() || !CustomerRoute(rt) {
+			continue
+		}
+		log.Printf("domains: route %s of app %s is in account %s, which wasn't in this pass's list of accounts: it stays there and gets no new platform address", rt.Host, rt.App, rt.Account)
+	}
+}
+
+// CustomerRoute reports whether a route names an account other than the
+// operator's own. ValidSqid and not ValidAccount: before accounts had sqids
+// the column held a name ("ops", or an address), and such a row names nobody.
+func CustomerRoute(rt registry.Route) bool {
+	return rt.Account != OpsSqid && ValidSqid(rt.Account)
+}
+
+// appOwners is app name -> the accounts that hold objects for it. A LIST, not
+// one account: the same app name legitimately exists in several accounts,
+// and collapsing them to one would re-home every tenant's app onto
+// whichever account the bucket listing happened to reach last.
+func appOwners(keys []string, known map[string]bool) map[string][]string {
+	owners := map[string][]string{}
+	for _, key := range keys {
+		acct, app, _, ok := appKeyOwner(key, known)
+		if ok && !slices.Contains(owners[app], acct) {
+			owners[app] = append(owners[app], acct)
+		}
+	}
+	return owners
+}
+
 // resolveRouteAccount decides which account a route's app belongs to, given
 // the accounts the BUCKET says hold objects under that app name. "" means
 // leave the row alone.
 //
 // The rules, in order:
-//   - the row's own account already holds objects: it is right, keep it;
-//   - exactly one account holds them: adopt it (this is what makes a
-//     migration land);
-//   - several do, and the row names none of them: leave it alone. Picking one
-//     would re-home somebody's app onto another tenant's bytes, which is far
-//     worse than a row that reconciliation declines to touch.
+//   - the row names a customer's account: leave it alone, whatever the bucket
+//     holds. An account that holds nothing under the name now is no evidence
+//     that the route is somebody else's;
+//   - the row is the operator's, and their account holds objects under the
+//     name: it is right, keep it;
+//   - the hostname names an account that holds them: it is that account's;
+//   - only the operator holds them, or nobody does and the row is nobody's: it
+//     is the operator's;
+//   - anything else: leave it alone. App names are unique within an account
+//     only, so holding the name doesn't say whose the route is. An operator
+//     says it, with `carlos add` (logOperatorRoutes).
 func resolveRouteAccount(rt registry.Route, owners []string, appsDomain string) string {
+	if CustomerRoute(rt) {
+		return ""
+	}
 	if len(owners) == 0 {
 		if rt.Account == "" {
 			return OpsSqid // nothing shipped yet: ops, like a console-less box
 		}
-		return "" // the row says something; the bucket says nothing. Believe the row.
+		return ""
 	}
 	// A row that names one of the owners is right; keep it.
 	if release.ValidAccount(rt.Account) && slices.Contains(owners, rt.Account) {
@@ -1303,15 +1420,47 @@ func resolveRouteAccount(rt registry.Route, owners []string, appsDomain string) 
 	if sq := release.HostAccountLabel(rt.Host, appsDomain); sq != "" && slices.Contains(owners, sq) {
 		return sq
 	}
-	if len(owners) == 1 {
-		return owners[0]
+	// Alone, and not ops-if-present: an unstamped row already reads as ops at
+	// runtime, so stamping a tie buys nothing — and a wrong stamp is what
+	// #344 cost.
+	if len(owners) == 1 && owners[0] == OpsSqid {
+		return OpsSqid
 	}
-	// Several owners and nothing that decides between them. NOT ops-if-
-	// present: an unstamped row already reads as ops at runtime, so
-	// stamping buys nothing — and a wrong stamp is what #344 cost.
-	log.Printf("domains: %s (app %q) names account %q, but objects exist under %v — leaving it alone",
-		rt.Host, rt.App, rt.Account, owners)
 	return ""
+}
+
+// logOperatorRoutes names the routes in no customer's account that an operator
+// may have to settle by hand: one that nothing decides, and a platform address
+// of the operator's own that is all they have left of an app, while a customer
+// has one of that name. Once a pass, before the steps, over the list the pass
+// decides from.
+func logOperatorRoutes(owners map[string][]string, routes []registry.Route, appsDomain string) {
+	stands := map[string]bool{} // the apps that a route the pass didn't make has, in no customer's account
+	for _, rt := range routes {
+		if !rt.Platform && !rt.IsForward() && !CustomerRoute(rt) {
+			stands[rt.App] = true
+		}
+	}
+	for _, rt := range routes {
+		held := owners[rt.App]
+		if rt.App == "" || rt.IsForward() || rt.Provisioned || CustomerRoute(rt) {
+			continue
+		}
+		if !rt.Platform {
+			if len(held) > 0 && resolveRouteAccount(rt, held, appsDomain) == "" {
+				// copy: approved (log.waiting)
+				log.Printf("domains: route %s of app %s is in no customer's account, and stays so. These accounts have files for an app of that name: %s. "+
+					"If the route is for one of them, run: carlos add --app %s --account-id <account> %s", rt.Host, rt.App, strings.Join(held, ", "), rt.App, rt.Host)
+			}
+			continue
+		}
+		named := release.HostAccountLabel(rt.Host, appsDomain)
+		if !rt.Canary && !stands[rt.App] && (named == "" || named == OpsSqid) && slices.ContainsFunc(held, func(a string) bool { return a != OpsSqid }) {
+			// copy: approved (log.leftover)
+			log.Printf("domains: %s is the operator's platform address for app %s, and the operator has no route of their own left for that app. The address still goes where it did. "+
+				"If the app's route was given to a customer, run: carlos remove %s", rt.Host, rt.App, rt.Host)
+		}
+	}
 }
 
 // candidateApps returns the (account, app) pairs eligible for a platform
@@ -1322,9 +1471,8 @@ func resolveRouteAccount(rt registry.Route, owners []string, appsDomain string) 
 // minted ones has been removed by its operator, and re-minting from a mint
 // would keep a ghost alive forever.
 //
-// The account is the one already stamped on the route by the linkage step
-// above, so an app whose objects have moved mints under the account that now
-// owns them.
+// The account is the one on the route, which for a customer's route is the
+// one it was given when it was made.
 func candidateApps(routes []registry.Route) []appKey {
 	seen := map[appKey]bool{}
 	real := map[appKey]bool{} // has a non-platform route
@@ -1357,7 +1505,8 @@ func candidateApps(routes []registry.Route) []appKey {
 // from a mint would be self-reference. "Something to copy" is a proxy
 // upstream (Socket or Addr) for instances and services, or — for static
 // routes — the release channel, since a static route's backend IS its
-// channel pointer, not a socket.
+// channel pointer, not a socket. Not a forward row, which has none of these
+// unless it's damaged.
 //
 // It picks from routes. An app with a demo's route anywhere in all, an
 // import's rows included, has nothing to copy.
@@ -1369,7 +1518,7 @@ func firstReadyUpstream(all, routes []registry.Route, k appKey) *registry.Route 
 	}
 	for i := range routes {
 		rt := &routes[i]
-		if rt.App != k.app || release.RouteAccount(*rt) != k.acct || rt.Platform || rt.Status != "ready" {
+		if rt.App != k.app || release.RouteAccount(*rt) != k.acct || rt.Platform || rt.Status != "ready" || rt.IsForward() {
 			continue
 		}
 		if rt.Socket != "" || rt.Addr != "" || (rt.Kind == "static" && rt.Channel != "") {
@@ -1399,14 +1548,8 @@ func firstReadyUpstream(all, routes []registry.Route, k appKey) *registry.Route 
 // route, so `carlos route -environment` is allowed on a plain Platform apex.
 // It is NOT allowed on a Platform+Canary route (platformCanaryOwnedRow,
 // cli.go) — not because this function derives Environment, but because if
-// such a route's `followed` check (below) goes false again, the Upsert(nr)
-// that follows rebuilds the whole row from this function's values. That is
-// the same zero-value-on-re-mint caveat runRoute documents for
-// Channel/Version/Status/DNS/Cert. Since the 2026-08-02 review,
-// registry.Upsert preserves a non-empty existing environment through exactly
-// this path (IMPORTANT 3), so a binding is no longer silently lost here —
-// but a row this function rebuilds is still not one the route verb hands an
-// operator, which is why the CLI refusal exists on top of the preservation.
+// such a route is retired and its canary comes back, the row is made again
+// from this function's values, without the binding.
 //
 // Region is copied from src (customer-fleets follow-up): a fleet-placed
 // source's minted apex must carry the same "fleet/<name>" Region so the

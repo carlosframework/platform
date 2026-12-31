@@ -13,12 +13,10 @@
 // nearly forced a rollback during the migration itself. The runtime now reads
 // account-qualified keys and nothing else.
 //
-// What remains is the other half of the bargain. No code path ever deleted a
-// legacy object, and a deployment upgrading straight from a pre-accounts
-// binary still has all of its data at the legacy keys — so
-// `carlos accounts migrate -from legacy` reads them EXPLICITLY, forever
-// (GetMigrationSource), and a qualified miss names that command instead of
-// 404ing mysteriously (GetQualified).
+// No code path ever deleted a legacy object, so a deployment upgrading straight
+// from a pre-accounts binary still has all of its data at the legacy keys. A
+// miss on the operator's own app says so, and where to ask (GetQualified);
+// nothing here moves them.
 package release
 
 import (
@@ -35,20 +33,6 @@ import (
 // the frozen encoder. It is the default account for CLI-added apps, and what
 // a caller that genuinely has no account in hand passes.
 const OpsAccount = "bab"
-
-// LegacySource names the account-less key space, so an operator can point at
-// it. Before accounts existed every app lived at apps/<app>/…, and those keys
-// carry no sqid — which left `accounts migrate` with no way to spell "move
-// THIS into ops": the verb refuses a bare move into ops (ops is also its
-// default source, and guessing the direction is not its job), and -from only
-// took a sqid the legacy space does not have. Ops apps were stranded on legacy
-// keys, and the read-fallback could never be retired.
-//
-// Usable as a sentinel because the frozen encoder's alphabet omits i, l and o,
-// so Sqid() can never emit "legacy" for any id. TestLegacySourceIsNotASqid
-// pins that, because the day the alphabet changes is the day this silently
-// becomes a real account's name.
-const LegacySource = "legacy"
 
 // ValidAccount reports whether a is usable as an account key segment.
 func ValidAccount(a string) bool { return controlname.ValidAccount(a) }
@@ -78,9 +62,8 @@ func ValidAccount(a string) bool { return controlname.ValidAccount(a) }
 // because a tripwire only guards the paths a test routes through it.
 //
 // A store error that is not "not found" is returned untouched and never
-// annotated: an unreachable bucket is not an unmigrated app, and pointing an
-// operator at `accounts migrate` when the bucket is broken sends them at the
-// wrong problem.
+// annotated: an unreachable bucket is not an unmigrated app, and saying it is
+// sends an operator at the wrong problem.
 func GetQualified(ctx context.Context, s Store, key string) (body []byte, etag string, err error) {
 	body, etag, err = s.Get(ctx, key)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
@@ -108,8 +91,12 @@ func OpenQualifiedStreaming(ctx context.Context, s Store, key string) (io.ReadCl
 	return rc, etag, err
 }
 
-// migrationHint turns a miss on an account-qualified APP key into the exact
-// command that fixes it, for the one deployment shape that produces a
+// legacyFilesHint takes the app's old prefix.
+const legacyFilesHint = ". If this deployment is from before accounts existed, the app's files may still be at %s, " +
+	"which nothing reads any more. Ask at https://amadan.net/carlos/platform."
+
+// migrationHint says where the files are, and where to ask, on a miss of an
+// account-qualified APP key, for the one deployment shape that produces a
 // surprising 404: upgraded from a pre-accounts binary, objects still at
 // apps/<app>/…, nothing migrated. Every runtime read funnels through
 // GetQualified, so this sentence is written once and reaches all of them.
@@ -121,25 +108,23 @@ func OpenQualifiedStreaming(ctx context.Context, s Store, key string) (io.ReadCl
 // what the tripwire test can then pin. The wording carries the condition
 // instead, so it stays honest for an app that simply has no such channel.
 //
-// "" for anything that is not an app key: a status snapshot or an account
-// manifest must not advertise a command that cannot apply to it.
+// "" for anything that is not the operator's own app key: a status snapshot, an
+// account manifest or a customer's app must not carry advice that cannot
+// apply to it. The old keys were never a customer's.
 func migrationHint(key string) string {
 	rest, ok := strings.CutPrefix(key, "apps/")
 	if !ok {
 		return ""
 	}
 	acct, rest, ok := strings.Cut(rest, "/")
-	if !ok || !ValidAccount(acct) {
+	if !ok || acct != OpsAccount {
 		return ""
 	}
 	app, _, ok := strings.Cut(rest, "/")
 	if !ok || !ValidApp(app) {
 		return ""
 	}
-	return fmt.Sprintf(" — if this deployment predates account-scoped bucket keys its objects "+
-		"are still at %s, which the runtime no longer reads; move them once with: "+
-		"carlos accounts migrate --app %s --from legacy --to %s",
-		legacyAppPrefix(app), app, acct)
+	return fmt.Sprintf(legacyFilesHint, legacyAppPrefix(app)) // copy: approved
 }
 
 // AppHasQualifiedObjects reports whether app has ANYTHING under its
@@ -147,8 +132,7 @@ func migrationHint(key string) string {
 // deployments a missing object can mean:
 //
 //   - nothing there at all — this deployment upgraded from a pre-accounts
-//     binary and never migrated. `accounts migrate -from legacy` is the fix,
-//     and saying so is the point of the hint.
+//     binary and never migrated. Saying so is the point of the hint.
 //   - something there, but not this key — ordinary. A migrated app waiting on
 //     its first promotion to a channel is in exactly this state, and telling
 //     it to migrate would be wrong every hour of every day until somebody
@@ -163,37 +147,6 @@ func migrationHint(key string) string {
 func AppHasQualifiedObjects(ctx context.Context, s Store, acct, app string) (bool, error) {
 	keys, err := s.List(ctx, AppPrefix(acct, app))
 	return len(keys) > 0, err
-}
-
-// GetMigrationSource reads key, and on NOT-FOUND reads legacy instead. It is
-// the shape the retired read-fallback had, kept for the ONE caller whose
-// access to the account-less key space is explicit and permanent: `carlos
-// accounts migrate`, which must be able to move an app off those keys however
-// long a deployment waits before upgrading. Nothing in a serving path may
-// call it.
-//
-// It reports which key answered, so the verb's post-copy verification knows
-// what it just compared against.
-//
-// A store error that is not "not found" is returned as-is and never retried
-// against legacy. Masking a broken bucket as a fallback miss would make it
-// look like an unmigrated app — and the migration would then happily "verify"
-// an app it never actually read.
-func GetMigrationSource(ctx context.Context, s Store, key, legacy string) (body []byte, etag string, usedLegacy bool, err error) {
-	body, etag, err = s.Get(ctx, key)
-	if err == nil {
-		return body, etag, false, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, "", false, err
-	}
-	body, etag, err = s.Get(ctx, legacy)
-	if err != nil {
-		// Both absent: report the miss against the key the caller asked for,
-		// still os.ErrNotExist-wrapped so errors.Is keeps working.
-		return nil, "", false, err
-	}
-	return body, etag, true, nil
 }
 
 // HostAccountLabel extracts the account sqid a PLATFORM host names in its

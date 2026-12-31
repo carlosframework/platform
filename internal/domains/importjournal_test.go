@@ -140,9 +140,7 @@ func TestReconcileTrashLeavesARowARollbackRestoredMidPass(t *testing.T) {
 			}
 		}
 	}}
-	if err := domains.Reconcile(ctx, store, reg, cfg(t)); err != nil {
-		t.Fatal(err)
-	}
+	mustStop(t, domains.Reconcile(ctx, store, reg, cfg(t)), original.Host)
 	if !ran {
 		t.Fatal("the rollback never ran between the list and the trash loop")
 	}

@@ -251,7 +251,7 @@ op-economics	operator	operator	economics bill ; economics backhaul	GET /fleet/ec
 op-accounts-plan	operator	operator	accounts plan	GET /fleet/economics/accounts ; /fleet/economics/tier			The console sets the pool tier only.
 op-accounts-find	operator	operator	accounts find				The accounts of one person, by email address, with the sqid each operator command asks for.
 op-accounts-platform	operator	operator	accounts platform				The operator account pages show grants in slice 3.
-op-accounts-migrate	operator	operator	accounts migrate				A one-off migration of an app's objects.
+op-accounts-migrate	operator	operator	accounts migrate				Switched off.
 op-accounts-subdomain	operator	operator	accounts subdomain set ; accounts subdomain remove ; accounts subdomain show ; accounts subdomain inventory				Platform operators only. The account settings page shows the subdomain, read-only.
 op-billing	operator	operator	billing problems ; billing close ; billing house				Billing problems and house accounts.
 op-billing-pages	operator	operator		/fleet/billing ; /fleet/billing/accounts ; /fleet/billing/payments ; /fleet/billing/sync ; /fleet/billing/sync/status			The operator Billing pages: the overview, paying accounts and payments, and their background sync.

@@ -4304,9 +4304,10 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 		log.Printf("agent: domains loop auto-purge disabled: CARLOS_RELEASE_PUBKEY is not set — trashed apps will be hidden but never destroyed")
 	}
 	armDomainsIndex(&cfg, os.Getenv)
-	duty := domainsDuty(func(ctx context.Context) error {
+	stops := newDomainsStops(dataDir(), metricsBoxLabel(os.Getenv, readMachineID()))
+	duty := domainsDuty(stops.counted(func(ctx context.Context) error {
 		return domains.Reconcile(ctx, store, reg, cfg)
-	})
+	}))
 	fleetBox := shouldSkipPublisherElection(os.Getenv)
 	early := newEarlyStamper(reg, cfg, fleetBox, time.Minute)
 	for {

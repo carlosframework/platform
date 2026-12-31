@@ -21,9 +21,8 @@
 //     own) into the Domains & TLS table this page already draws, so an
 //     attach shows up the moment it lands, not only once a route exists to
 //     join it to.
-//   - The full account move. `carlos accounts migrate` moves bucket objects
-//     and re-stamps routes on the box; what the console owns is its own
-//     record, so what Settings offers is the repair half — making this
+//   - The full account move, which is switched off (`carlos accounts
+//     migrate`). What the console owns is its own record, so what Settings offers is the repair half — making this
 //     database agree with what the routes already say.
 package console
 

@@ -1769,7 +1769,7 @@ type apiTrashResult struct {
 }
 
 // apiRestoreResult is handleAPIRestoreApp's success shape: the server's own
-// reminder that restoring resurrects no routes (spec §3), carried verbatim
+// reminder of which routes come back (spec §3), carried verbatim
 // so the signed-in and headless paths do not drift apart on wording by
 // accident — one is the console's copy, the other this binary's own.
 type apiRestoreResult struct {

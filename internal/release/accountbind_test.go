@@ -8,7 +8,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 )
 
 // A pointer signed for one account's app must not verify at another
@@ -97,74 +96,6 @@ func TestSignPointerRequiresAccount(t *testing.T) {
 	priv, _ := testKeys(t)
 	if _, err := signPointer(RootSigner(priv), &ChannelPointer{App: "blog", Channel: "edge", Version: "9f3c1ad"}); err == nil {
 		t.Fatal("signed a pointer with no account")
-	}
-}
-
-// Moving an app between accounts: a bound pointer is re-signed for the new
-// account (deterministically, so a re-run compares equal), an unbound one is
-// re-signed bound to the destination, and the result verifies at the
-// destination only.
-func TestRebindPointerMovesTheBinding(t *testing.T) {
-	s := NewDirStore(t.TempDir())
-	ctx := context.Background()
-	priv, pub := testKeys(t)
-	shipRelease(t, s, "aaa", "blog", "9f3c1ad", "linux-arm64", []byte("bytes"))
-	if err := Promote(ctx, s, priv, "aaa", "blog", "edge", "9f3c1ad"); err != nil {
-		t.Fatal(err)
-	}
-	raw, _, err := s.Get(ctx, ChannelKey("aaa", "blog", "edge"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if acct, err := PointerAccount(raw); err != nil || acct != "aaa" {
-		t.Fatalf("PointerAccount = %q, %v", acct, err)
-	}
-	moved, err := RebindPointer(priv, raw, "aaa", "bbb", "blog", "edge")
-	if err != nil {
-		t.Fatal(err)
-	}
-	again, err := RebindPointer(priv, raw, "aaa", "bbb", "blog", "edge")
-	if err != nil || string(again) != string(moved) {
-		t.Fatalf("rebind is not deterministic (%v)", err)
-	}
-	got, err := verifyPointer(pub, moved, "bbb", "blog", "edge")
-	if err != nil {
-		t.Fatalf("rebound pointer does not verify at the destination: %v", err)
-	}
-	orig, _ := verifyPointer(pub, raw, "aaa", "blog", "edge")
-	if got.Version != orig.Version || !got.PromotedAt.Equal(orig.PromotedAt) || got.Account != "bbb" {
-		t.Fatalf("rebind changed more than the account: %+v vs %+v", got, orig)
-	}
-	if _, err := verifyPointer(pub, moved, "aaa", "blog", "edge"); err == nil {
-		t.Fatal("rebound pointer still verifies at the source account")
-	}
-	// A pointer from before the binding verifies nowhere as it is (hunt
-	// H3-M8), so the rebind binds it to the destination, with everything
-	// else kept, and is deterministic as for a bound pointer.
-	golden := []byte(goldenRootSignedWrapper)
-	goldPriv := ed25519.NewKeyFromSeed(goldenSeed())
-	goldPub := goldPriv.Public().(ed25519.PublicKey)
-	bound, err := RebindPointer(goldPriv, golden, "aaa", "bbb", "kass", "canary/platform-adoption")
-	if err != nil {
-		t.Fatalf("rebind of an account-less pointer: %v", err)
-	}
-	if again, err := RebindPointer(goldPriv, golden, "aaa", "bbb", "kass", "canary/platform-adoption"); err != nil || string(again) != string(bound) {
-		t.Fatalf("rebind of an account-less pointer is not deterministic (%v)", err)
-	}
-	gp, err := verifyPointer(goldPub, bound, "bbb", "kass", "canary/platform-adoption")
-	if err != nil {
-		t.Fatalf("rebound account-less pointer does not verify at the destination: %v", err)
-	}
-	if gp.Account != "bbb" || gp.Version != "9f3c1ad" || !gp.PromotedAt.Equal(time.Date(2026, 7, 30, 11, 4, 17, 0, time.UTC)) || len(gp.History) != 2 {
-		t.Fatalf("rebind changed more than the account: %+v", gp)
-	}
-	if _, err := verifyPointer(goldPub, bound, "aaa", "kass", "canary/platform-adoption"); err == nil {
-		t.Fatal("rebound account-less pointer verifies at the source account")
-	}
-	// Rebinding needs the root key the pointer verifies against.
-	wrong := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
-	if _, err := RebindPointer(wrong, raw, "aaa", "bbb", "blog", "edge"); err == nil {
-		t.Fatal("rebound a pointer with a key it does not verify against")
 	}
 }
 

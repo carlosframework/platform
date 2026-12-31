@@ -475,7 +475,7 @@ func TestAppDeleteIsOwnerOnly(t *testing.T) {
 // ---- handleAppMoveAccount ---------------------------------------------------
 
 // stampKassRoutes re-writes the fixture's kass routes with a stamped account,
-// which is what `carlos accounts migrate` leaves behind: the routes name the
+// which is what an unfinished move leaves behind: the routes name the
 // new account, the console record still names the old one. That disagreement
 // IS the state this handler repairs — and the target comes from the routes,
 // never the form.

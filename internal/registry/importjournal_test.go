@@ -753,9 +753,9 @@ func TestDeleteIfUnchanged(t *testing.T) {
 		"a gate":           func(r *Route) { r.ImportGate = ImportGateClosed },
 		"a seed column":    func(r *Route) { r.SeedSource = `{"id":"` + importSeedID + `"}` },
 		"another creation": func(r *Route) { r.CreatedAt++ },
-		"another channel":  func(r *Route) { r.Channel = "canary/old" },
-		"the platform's":   func(r *Route) { r.Platform = !r.Platform },
-		"a canary":         func(r *Route) { r.Canary = !r.Canary },
+		"another channel":  func(r *Route) { r.Channel = "edge" },
+		"a platform route": func(r *Route) { r.Platform = true },
+		"a canary":         func(r *Route) { r.Canary = true },
 	} {
 		stale := stored
 		mutate(&stale)

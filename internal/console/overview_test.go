@@ -678,9 +678,7 @@ func TestAppPageShowsPartialMismatchNotFullAlarm(t *testing.T) {
 	// Only ONE of kass's two fixture routes moves (kass.carlosapp.dev);
 	// docs.kass.carlosapp.dev stays on ops — a partial mismatch, not a full
 	// one.
-	if err := reg.SetAccount("kass.carlosapp.dev", sqid); err != nil {
-		t.Fatal(err)
-	}
+	moveRoute(t, reg, "kass.carlosapp.dev", sqid)
 	reg.Close()
 
 	_, _, body := get(t, c, fx.u("/apps/kass"))

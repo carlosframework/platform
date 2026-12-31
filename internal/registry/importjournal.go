@@ -29,8 +29,8 @@ const ImportGateClosed = "closed"
 var ErrImportJournal = errors.New("registry: the import journal does not allow this")
 
 // ErrImportUnderway is the answer of a write that leaves a host alone while
-// the import journal holds a row for it, in any state (SetAccount,
-// MintRoute). Nothing was written; the host can be written again once the
+// the import journal holds a row for it, in any state
+// (SetAccountIfUnchanged, AddPlatformRoute). Nothing was written; the host can be written again once the
 // import has finished or been undone.
 var ErrImportUnderway = errors.New("registry: an import is under way at this host")
 

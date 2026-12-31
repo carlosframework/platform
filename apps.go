@@ -113,9 +113,12 @@ const appsUsage = `usage: carlos apps <create|place|build-probe|set|interactive|
 
   restore [flags] <app>   undo a delete restorable for 30 days, or 3 for a
                   temporary app. Releases, channels and the production flag
-                  are exactly as they were — but NO routes come back, not
-                  even the platform apex: run "carlos add <host>" afterwards
-                  to serve it again.
+                  are exactly as they were. Routes made from an instance
+                  record come back on their own on the next pass. No others
+                  do. To add one again, run
+                  "carlos add --app <app> --account-id <account> <host>" on
+                  its box, with any other flags it had. The app's platform
+                  address comes back once the app has a route.
                   A tmp- app needs none of that: its instance records
                   are kept in the Trash, so hosts bring its routes back
                   on their next pass.
@@ -437,7 +440,13 @@ func runAppsRestore(args []string) {
 			// drift apart on what they tell someone about routing.
 			fmt.Fprintln(stdout, res.Note)
 		} else {
-			mutedf(stdout, "%s has NO routes — carlos add <host> to serve it again\n", app)
+			seg := acct.Seg
+			if !acct.Exact {
+				seg = "<account>" // a name: --account-id takes the ID alone
+			}
+			mutedf(stdout, "Routes made from an instance record come back on their own. No others do. "+
+				"To add one again, run this on its box, with any other flags it had: "+
+				"carlos add --app %s --account-id %s <host>\n", app, seg)
 		}
 		return
 	}
@@ -458,8 +467,10 @@ func runAppsRestore(args []string) {
 			"so hosts bring its routes back on their next pass", app)
 		return
 	}
-	mutedf(stdout, "%s is restored with its releases and channels intact, and with NO routes — "+
-		"carlos add <host> to serve it again", app)
+	mutedf(stdout, "%s is restored with its releases and channels intact. "+
+		"Routes made from an instance record come back on their own. No others do. "+
+		"To add one again, run this on its box, with any other flags it had: "+
+		"carlos add --app %s --account-id %s <host>", app, app, acctID)
 }
 
 // validPlaceTarget is the client-side grammar gate for a fleet placement

@@ -117,6 +117,7 @@ func claimBoxDataCensus(dataDir string) []string {
 		// geoipmirror.go's "current") and the metrics loop's alert state.
 		filepath.Join(dataDir, "carlos", "geoip", "current"),
 		filepath.Join(dataDir, "monitor", "alerts.json"),
+		domainsStopsPath(dataDir), // the domains pass's count of early stops
 		// The agent's records for the nightly restore drill (boxself) and
 		// the drill's local copy of its record (dbverify.LocalPath), and the
 		// agent's plan decisions for daily copies (plans_pass.go). All four

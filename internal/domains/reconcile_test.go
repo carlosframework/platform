@@ -192,15 +192,17 @@ func TestReconcileRetiresTombstonedAccounts(t *testing.T) {
 }
 
 // The app→account linkage IS the bucket key path: an app under
-// apps/<sqid>/<app>/… belongs to that account. A legacy unqualified
-// apps/<app>/… key is not linkage at all any more — the runtime cannot read
+// apps/<sqid>/<app>/… belongs to that account, and so does a route at that
+// account's address. A legacy unqualified apps/<app>/… key is not linkage at all any more — the runtime cannot read
 // it, so it says nothing about who owns what. oldapp here still lands under
 // ops, but from its ROUTE's default, not from the leftover object.
 func TestReconcileDerivesAccountFromKeyPath(t *testing.T) {
-	s, reg := dirStore(t), regWith(t,
-		registry.Route{Host: "kass.training", Kind: "instance", App: "kass", Status: "ready", Addr: "127.0.0.1:9000"},
-		registry.Route{Host: "old.example.com", Kind: "instance", App: "oldapp", Status: "ready", Addr: "127.0.0.1:9001"})
+	s := dirStore(t)
 	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	own := "www.kass." + sqid + ".oncarlos.test"
+	reg := regWith(t,
+		registry.Route{Host: own, Kind: "instance", App: "kass", Status: "ready", Addr: "127.0.0.1:9000"},
+		registry.Route{Host: "old.example.com", Kind: "instance", App: "oldapp", Status: "ready", Addr: "127.0.0.1:9001"})
 	putKey(t, s, "apps/"+sqid+"/kass/channels/stable.json")
 	putKey(t, s, "apps/oldapp/channels/stable.json")
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
@@ -216,32 +218,32 @@ func TestReconcileDerivesAccountFromKeyPath(t *testing.T) {
 		t.Errorf("oldapp minted route = %+v, want platform under bab", old)
 	}
 	// The source route carries the sqid too, so adopt builds the right keys.
-	if src := mustGet(t, reg, "kass.training"); src.Account != sqid {
+	if src := mustGet(t, reg, own); src.Account != sqid {
 		t.Errorf("source route account = %q, want %s", src.Account, sqid)
 	}
 }
 
 // A leftover legacy object must not claim an app for ops. This is the shape
 // every migrated app's bucket is in — the migration copies and deliberately
-// never deletes — and the route was added before any of it, so it carries no
-// account yet.
+// never deletes — and the route was added before any of it, so it is in the
+// operator's account, at the customer's address.
 //
-// It used to go the other way: the legacy leftover made OPS an owner of
-// kass's objects, an unstamped route reads as ops, ops was among the owners,
-// and the route got stamped ops — pointing adopt at a prefix holding nothing
-// but the copy nobody serves. With legacy keys ignored there is exactly one
-// owner, the account the app actually lives in.
+// If the leftover counted, OPS would be an owner of kass's objects and the
+// row's account would be right as it is — pointing adopt at a prefix holding
+// nothing but the copy nobody serves. With legacy keys ignored there is
+// exactly one owner, the account the app actually lives in.
 func TestReconcileIgnoresLeftoverLegacyKeys(t *testing.T) {
-	s, reg := dirStore(t), regWith(t,
-		registry.Route{Host: "kass.training", Kind: "static", App: "kass",
-			Status: "ready", Channel: "stable"})
+	s := dirStore(t)
 	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	own := "www.kass." + sqid + ".oncarlos.test"
+	reg := regWith(t, registry.Route{Host: own, Kind: "static", App: "kass", Account: "bab",
+		Status: "ready", Channel: "stable"})
 	putKey(t, s, "apps/"+sqid+"/kass/channels/stable.json")
 	putKey(t, s, "apps/kass/channels/stable.json")
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
 		t.Fatal(err)
 	}
-	if src := mustGet(t, reg, "kass.training"); src.Account != sqid {
+	if src := mustGet(t, reg, own); src.Account != sqid {
 		t.Errorf("source route account = %q, want %s — a legacy leftover claimed the app for ops",
 			src.Account, sqid)
 	}
@@ -328,8 +330,17 @@ func TestReconcileRetiresCanaryHostLeftOnALegacyPointer(t *testing.T) {
 	}
 }
 
-// A malformed account manifest is one skipped line, never a failed pass, and
-// never a guessed id.
+// mustStop fails unless err says the pass stopped at that hostname or key.
+func mustStop(t *testing.T, err error, at string) {
+	t.Helper()
+	var stop *domains.Stopped
+	if !errors.As(err, &stop) || stop.At != at || stop.Why == "" {
+		t.Fatalf("the pass returned %v, want a stop at %s", err, at)
+	}
+}
+
+// A malformed account manifest stops the pass once the good ones are in, and
+// never leads to a guessed id.
 func TestReconcileSkipsMalformedAccountManifest(t *testing.T) {
 	s, reg := dirStore(t), regWith(t, registry.Route{Host: "kass.training", Kind: "instance",
 		App: "kass", Status: "ready", Addr: "127.0.0.1:9000"})
@@ -338,8 +349,10 @@ func TestReconcileSkipsMalformedAccountManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
-	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
-		t.Fatalf("one bad manifest must not fail the pass: %v", err)
+	err := domains.Reconcile(ctx, s, reg, cfg(t))
+	mustStop(t, err, "accounts/bad/account.json")
+	if !strings.Contains(err.Error(), "(and 1 more)") {
+		t.Errorf("%q doesn't say there's a second one", err)
 	}
 	if id, _, _ := reg.AccountBySqid(sqid); id != 793481920157 {
 		t.Error("good manifest not processed after the bad ones")
@@ -360,9 +373,7 @@ func TestReconcileRejectsMismatchedSqid(t *testing.T) {
 		[]byte(`{"id":42,"sqid":"kqmv","name":"Liar"}`), ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
-		t.Fatal(err)
-	}
+	mustStop(t, domains.Reconcile(ctx, s, reg, cfg(t)), "accounts/kqmv/account.json")
 	if id, _, _ := reg.AccountBySqid("kqmv"); id != 0 {
 		t.Errorf("materialized a manifest whose sqid isn't Sqid(id): id=%d", id)
 	}
@@ -872,14 +883,17 @@ func TestReconcileTrashedAppDropsAllRoutesAndMintsNothing(t *testing.T) {
 // "ALL of them" includes a route that never got its account column stamped.
 // Such a row reads as ops until step 1b stamps it, so the removal lookup would
 // miss a marker written under the tenant's account — the app would keep
-// serving from its custom domain forever. The stamp has to land FIRST, from
-// the account the bucket actually asserts, and then the removal matches.
+// serving from its address forever. The stamp has to land FIRST, and then the
+// removal matches. A route that nothing says is the tenant's is the operator's,
+// so their marker doesn't take it, until an operator gives it to them.
 func TestReconcileTrashedAppWithUnstampedRouteStillDrops(t *testing.T) {
-	s, reg := dirStore(t), regWith(t,
-		registry.Route{Host: "derp.custom", Kind: "static", App: "derp",
-			Status: "ready", Channel: "stable"}, // no Account column at all
-	)
+	s := dirStore(t)
 	sqid := writeAccountManifest(t, s, 793481920157, "Kass")
+	own := "www.derp." + sqid + ".oncarlos.test"
+	reg := regWith(t, // no Account column at all
+		registry.Route{Host: own, Kind: "static", App: "derp", Status: "ready", Channel: "stable"},
+		registry.Route{Host: "derp.custom", Kind: "static", App: "derp", Status: "ready", Channel: "stable"},
+	)
 	putKey(t, s, "apps/"+sqid+"/derp/channels/stable.json")
 	if err := release.TrashApp(ctx, s, sqid, "derp", "paul@keymail.dev", time.Unix(1753900000, 0)); err != nil {
 		t.Fatal(err)
@@ -887,8 +901,23 @@ func TestReconcileTrashedAppWithUnstampedRouteStillDrops(t *testing.T) {
 	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
 		t.Fatal(err)
 	}
-	if got := routesFor(t, reg, "derp"); len(got) != 0 {
-		t.Errorf("unstamped route of a trashed app survived: %+v", got)
+	if rt, err := reg.Get(own); err != nil || rt != nil {
+		t.Errorf("unstamped route of a trashed app survived: %+v %v", rt, err)
+	}
+	filed := mustGet(t, reg, "derp.custom")
+	if filed.Account != "" {
+		t.Errorf("the operator's route went to %s", filed.Account)
+	}
+	if ok, err := reg.SetAccountIfUnchanged(ctx, *filed, sqid); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := domains.Reconcile(ctx, s, reg, cfg(t)); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range routesFor(t, reg, "derp") {
+		if rt.Account == sqid {
+			t.Errorf("a route of the trashed app survived: %+v", rt)
+		}
 	}
 }
 

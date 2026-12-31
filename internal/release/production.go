@@ -44,8 +44,8 @@ type ProductionFlag struct {
 // releases/, deliberately NEVER under ChannelsPrefix — those listings are
 // parsed as channel pointers by the console and the CLI.
 //
-// WARNING to anything that copies objects under an app prefix (`carlos
-// accounts migrate` is the one such thing today): this object must be
+// WARNING to anything that copies objects under an app prefix (nothing does
+// today): this object must be
 // RE-DECLARED at a new account, never copied. Its signed payload names the
 // account, so a byte-identical copy fails validateProductionFlag at the
 // destination forever — which every box reads as "unreadable, keep baking",

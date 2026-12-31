@@ -358,8 +358,8 @@ hibernated instance state stays in the old placement's bucket.</p>
 <p class="small">{{if not .IsOwner}}Moving the record is the account owner's
 to do{{else if not .Settings.TargetKnown}}The routes name an account this
 console does not know{{else}}You are not a member of that account{{end}} —
-the operator path is <code>console migrate-app --app {{.Detail.App}} --to
-{{.Settings.MismatchTarget}}</code> on the console's box.</p>
+the operator path is <code>console migrate-app --app {{.Detail.App}} --from
+{{.Account.Sqid}} --to {{.Settings.MismatchTarget}}</code> on the console's box.</p>
 {{end}}
 </section>
 {{else if .AccountReview.NoInstances}}<section class="unit">
@@ -368,10 +368,8 @@ the operator path is <code>console migrate-app --app {{.Detail.App}} --to
 </section>
 {{else}}{{if .IsOwner}}<section class="unit">
 <h2>Account</h2>
-<p class="small">This app deploys from {{.Account.Name}}. Moving an app to a
-different account moves its bucket objects and re-stamps its routes —
-<code>carlos accounts migrate</code>, an operator act; once run, this page
-offers the final console-record step.</p>
+<p class="small">This app deploys from {{.Account.Name}}. Moving an app
+to another account is switched off for now.</p>
 </section>{{end}}{{end}}
 {{end}}
 {{if eq .SettingsSection "environments"}}

@@ -1932,7 +1932,8 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 // the byte-identical 404 an unknown one gets: this door must not become the
 // way to ask whether somebody's app has been deleted.
 //
-// Restoring resurrects NO routes — not the platform apex, not custom domains
+// Restoring itself resurrects no routes. Hosts bring back the ones made from an
+// instance record; nothing brings back the others, custom domains included
 // (spec §3, the anti-ghost rule: reconcile's minting is route-driven, and
 // re-minting from pointers would resurrect every deliberately-retired app
 // forever). The response says so, because nothing else in the terminal will.
@@ -1994,8 +1995,7 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 	// Without the bump a restore through this door is invisible to the fleet
 	// until the hourly floor comes round.
 	s.bumpSerial(ctx)
-	note := app + " is restored with its releases and channels intact, and with NO routes:" +
-		" run `carlos add <host>` to serve it again."
+	note := app + " is restored with its releases and channels intact." + restoredServeAgain(app, acct.Sqid)
 	if release.IsTemporaryName(app) {
 		note = restoredTemporaryNote(app)
 	}

@@ -364,15 +364,16 @@ func routeWriterCases() []writerCase {
 				}
 			}},
 		// The one row a mint replaces is the platform's own canary.
-		{name: "MintRoute", encloses: []string{"upsertRoute"}, refuses: true,
+		{name: "AddPlatformRoute over its own canary", encloses: []string{"upsertRoute"},
 			setup: func(t *testing.T, r *Registry) (string, writerCall) {
 				own := func(rt *Route) { rt.Platform, rt.Canary = true, true }
 				host := plainRow(t, r, own)
+				src := plainRow(t, r, func(rt *Route) { rt.Host = "source." + rt.Host })
 				return host, func(bool) (bool, error) {
 					rt := fwRow()
 					own(&rt)
 					rt.Channel = "beta"
-					return false, r.MintRoute(rt)
+					return r.AddPlatformRoute(rt, mustRoute(t, r, src))
 				}
 			}},
 		// Upsert moves the source's socket and carries the tenant's alias
@@ -423,7 +424,6 @@ func routeWriterCases() []writerCase {
 				return host, func(bool) (bool, error) { return false, r.ClearNextDueIf(host, 99) }
 			}},
 		errCase("SetSeedSource", true, nil, func(r *Registry, h string) error { return r.SetSeedSource(h, `{"id":"sd_x"}`) }),
-		errCase("SetAccount", false, nil, func(r *Registry, h string) error { return r.SetAccount(h, "baj") }),
 		errCase("SetChannel", true, nil, func(r *Registry, h string) error { return r.SetChannel(h, "beta") }),
 		errCase("SetStatus", true, nil, func(r *Registry, h string) error { return r.SetStatus(h, "failed") }),
 		errCase("SetCaps", true, nil, func(r *Registry, h string) error { return r.SetCaps(h, "", "smtp") }),
@@ -504,6 +504,21 @@ func routeWriterCases() []writerCase {
 				host := plainRow(t, r, nil)
 				return host, func(bool) (bool, error) {
 					return r.DeleteIfUnchanged(mustRoute(t, r, host))
+				}
+			}},
+		{name: "AddPlatformRoute", encloses: []string{"upsertRoute"}, refuses: true,
+			setup: func(t *testing.T, r *Registry) (string, writerCall) {
+				host := plainRow(t, r, nil)
+				return host, func(bool) (bool, error) {
+					src := mustRoute(t, r, host)
+					return r.AddPlatformRoute(Route{Host: "apex." + host, Kind: "instance", App: src.App, Account: src.Account, Platform: true}, src)
+				}
+			}},
+		{name: "SetAccountIfUnchanged", encloses: []string{"SetAccountIfUnchanged"}, refuses: true,
+			setup: func(t *testing.T, r *Registry) (string, writerCall) {
+				host := plainRow(t, r, nil)
+				return host, func(bool) (bool, error) {
+					return r.SetAccountIfUnchanged(ctx, mustRoute(t, r, host), "baj")
 				}
 			}},
 
@@ -611,7 +626,8 @@ var boolWriters = map[string]bool{
 	"DeleteSeedRoute":         true,
 	"DeleteReplicaAssignment": true, "ReplaceReplicaAssignment": true,
 	"InstallLifetimeIf": true, "SetEgressAllowIf": true, "SetHoldIf": true, "SetHoldIfSeq": true, "HandHold": true, "ReleaseHold": true,
-	"ReleaseHoldSeq": true, "DeleteIfHold": true, "DeleteIfHoldWithTimers": true, "DeleteIfUnchanged": true,
+	"ReleaseHoldSeq": true, "DeleteIfHold": true, "DeleteIfHoldWithTimers": true, "DeleteIfUnchanged": true, "SetAccountIfUnchanged": true,
+	"AddPlatformRoute":                      true,
 	"RepointPlatformSocket (alias forward)": true, "RepointPlatformSocket (source forward)": true,
 }
 
@@ -768,6 +784,10 @@ func TestRestoreWritersRefuseForwardInputsAtAbsentHosts(t *testing.T) {
 		{name: "AdoptClaimRoute", host: fwHost, absent: true, call: func(t *testing.T, r *Registry) error { return r.AdoptClaimRoute(ctx, fwd, fwOwner) }},
 		{name: "DeleteIfUnchanged", host: fwHost, absent: true,
 			call: func(t *testing.T, r *Registry) error { _, err := r.DeleteIfUnchanged(fwd); return err }},
+		{name: "AddPlatformRoute", host: fwHost, absent: true,
+			call: func(t *testing.T, r *Registry) error { _, err := r.AddPlatformRoute(fwd, legacyRow()); return err }},
+		{name: "SetAccountIfUnchanged", host: fwHost, absent: true,
+			call: func(t *testing.T, r *Registry) error { _, err := r.SetAccountIfUnchanged(ctx, fwd, "baj"); return err }},
 		{name: "SwapForImport", host: importHost,
 			setup: func(t *testing.T, r *Registry) { mustUpsert(t, r, legacyRow()) },
 			call: func(t *testing.T, r *Registry) error {

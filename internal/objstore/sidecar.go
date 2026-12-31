@@ -111,7 +111,7 @@ func GetSidecar(ctx context.Context, s release.Store, acct, app string) (*ScanSi
 		return nil, "", fmt.Errorf("objstore: %s: schema %d is not %d",
 			ScanKey(acct, app), sc.Schema, SidecarSchema)
 	}
-	// `accounts migrate` copies every key under an app's prefix, so a sidecar
+	// A copy of every key under an app's prefix brings its sidecars, so one
 	// can arrive under an account it was never written for, carrying rollups
 	// for a bucket named after the old one. Refusing beats reporting another
 	// account's coverage as this one's.

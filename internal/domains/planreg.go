@@ -2,6 +2,7 @@ package domains
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -14,9 +15,9 @@ import (
 // recordingRegistry stands in for it when the steps run as a plan.
 type appRegistry interface {
 	List() ([]registry.Route, error)
-	MintRoute(registry.Route) error
+	AddPlatformRoute(rt, source registry.Route) (bool, error)
 	DeleteIfUnchanged(registry.Route) (bool, error)
-	SetAccount(host, acct string) error
+	SetAccountIfUnchanged(ctx context.Context, listed registry.Route, acct string) (bool, error)
 	ImportJournalHosts() ([]string, error)
 }
 
@@ -36,9 +37,9 @@ func (r *recordingRegistry) ImportJournalHosts() ([]string, error) {
 	return r.reg.ImportJournalHosts()
 }
 
-func (r *recordingRegistry) MintRoute(rt registry.Route) error {
-	r.mutations = append(r.mutations, "upsert "+rt.Host)
-	return nil
+func (r *recordingRegistry) AddPlatformRoute(rt, _ registry.Route) (bool, error) {
+	r.mutations = append(r.mutations, "add "+rt.Host)
+	return true, nil
 }
 
 func (r *recordingRegistry) DeleteIfUnchanged(rt registry.Route) (bool, error) {
@@ -46,9 +47,9 @@ func (r *recordingRegistry) DeleteIfUnchanged(rt registry.Route) (bool, error) {
 	return true, nil
 }
 
-func (r *recordingRegistry) SetAccount(host, acct string) error {
-	r.mutations = append(r.mutations, "set-account "+host+" "+acct)
-	return nil
+func (r *recordingRegistry) SetAccountIfUnchanged(_ context.Context, listed registry.Route, acct string) (bool, error) {
+	r.mutations = append(r.mutations, "set-account "+listed.Host+" "+acct)
+	return true, nil
 }
 
 // Mutations is every mutation recorded so far, in the order the steps made
@@ -62,14 +63,20 @@ func (r *recordingRegistry) Mutations() []string { return slices.Clone(r.mutatio
 // the live pass over the same inputs would change nothing. The steps change
 // their slice in place, so a live pass after a plan lists the registry
 // afresh rather than reusing anything the plan touched.
-func planApps(ctx context.Context, s release.Store, reg appRegistry, cfg Config, keys []string, known map[string]bool, routes []registry.Route) (mutations []string, err error) {
+//
+// stop is the plan's own *Stopped, or nil. It takes nothing away from the
+// mutations: with any, the live pass runs and gives its own.
+func planApps(ctx context.Context, s release.Store, reg appRegistry, cfg Config, keys []string, known map[string]bool, routes []registry.Route) (mutations []string, stop, err error) {
 	rec := &recordingRegistry{reg: reg}
 	purge := func(_ context.Context, _ release.Store, acct, app string, _ time.Time) error {
 		rec.mutations = append(rec.mutations, "purge "+acct+"/"+app)
 		return nil
 	}
 	if err := reconcileApps(ctx, s, rec, cfg, keys, known, slices.Clone(routes), purge); err != nil {
-		return nil, err
+		if !errors.As(err, new(*Stopped)) {
+			return nil, nil, err
+		}
+		stop = err
 	}
-	return rec.Mutations(), nil
+	return rec.Mutations(), stop, nil
 }

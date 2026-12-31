@@ -60,7 +60,7 @@ VALUES (?, 'kass', 'kass.bab.oncarlos.com', ?, ?, 'gid', ?, 'paul@keymail.dev', 
 		gen, done int
 	}{{"on", 1, 0}, {"on", 1, 1}, {"off", 2, 1}} {
 		gate(c.state, c.gen, c.done)
-		out, err := run("migrate-app", "-app", "kass", "-to", "kqmvexample")
+		out, err := run("migrate-app", "-app", "kass", "-from", "bab", "-to", "kqmvexample")
 		if err == nil || !strings.Contains(out, "turn the sign-in gate off first") {
 			t.Fatalf("migrate-app with the gate %s (gen %d, done %d) = %v\n%s", c.state, c.gen, c.done, err, out)
 		}
@@ -69,7 +69,7 @@ VALUES (?, 'kass', 'kass.bab.oncarlos.com', ?, ?, 'gid', ?, 'paul@keymail.dev', 
 		}
 	}
 	gate("off", 2, 2)
-	if out, err := run("migrate-app", "-app", "kass", "-to", "kqmvexample"); err != nil {
+	if out, err := run("migrate-app", "-app", "kass", "-from", "bab", "-to", "kqmvexample"); err != nil {
 		t.Fatalf("migrate-app with the gate off: %v\n%s", err, out)
 	}
 	if inOps() {

@@ -375,9 +375,10 @@ func AppPolicyKey(acct, app string) string { return AppPolicyPrefix + acct + "/"
 func appPrefix(acct, app string) string { return "apps/" + acct + "/" + app + "/" }
 
 // The legacy, account-less key shapes. Since the read-fallback was retired
-// (qualified.go) they exist for the migration verb, which copies from here to
-// there, and for tests building a pre-accounts bucket. Nothing writes them,
-// and no runtime read resolves through them.
+// (qualified.go) they exist for the hint on a miss, which names them, for the
+// checks that look for old objects before a name is used again (the console's,
+// and host recovery's), and for tests building a pre-accounts bucket. Nothing
+// writes them, and no runtime read resolves through them.
 //
 // The two LIST prefixes that used to live here (channels/, releases/) are
 // gone with the fallback that was their only caller. A dead builder naming a
@@ -392,8 +393,7 @@ func LegacyChannelKey(app, channel string) string {
 	return legacyAppPrefix(app) + "channels/" + channel + ".json"
 }
 
-// LegacyAppPrefix is everything an unmigrated app owns in the bucket — what
-// `accounts migrate -from legacy` lists and copies.
+// LegacyAppPrefix is everything an unmigrated app owns in the bucket.
 func LegacyAppPrefix(app string) string { return legacyAppPrefix(app) }
 
 func legacyAppPrefix(app string) string { return "apps/" + app + "/" }
@@ -627,7 +627,7 @@ var ErrPointerUnbound = errors.New("release: pointer names no account")
 
 // verifyPredecessor reads the pointer a write verb is about to replace. It
 // is verifyPointer with the account binding optional, because the verbs that
-// re-sign a channel (Promote, Rollback, fast-track, Resign, RebindPointer)
+// re-sign a channel (Promote, Rollback, fast-track, Resign)
 // are how a pre-binding pointer gets its account: what they write is bound,
 // since signPointer requires one, so the pointer they read need not be.
 // Every reader that ACTS on a pointer (Channel, adoption, the held stage,
@@ -903,8 +903,8 @@ func putImmutable(ctx context.Context, s Store, key string, body []byte) error {
 
 // GetManifest fetches and validates a release manifest, requiring it to name
 // the app/version its key claims. Reads the account-qualified key and only
-// that one. Not-found is os.ErrNotExist-wrapped, and names `accounts migrate
-// -from legacy` for a deployment whose objects never moved.
+// that one. Not-found is os.ErrNotExist-wrapped, and says where the files are
+// for a deployment whose objects never moved.
 func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Manifest, error) {
 	m, _, err := GetManifestRaw(ctx, s, acct, app, version)
 	return m, err
@@ -944,7 +944,7 @@ func parseManifest(raw []byte, acct, app, version string) (*Manifest, error) {
 
 // Promote points a channel at a shipped version with the deployment's root
 // key. It is Signer.Promote with RootSigner — the shape every caller that
-// holds the root key (the console, the migration verb, the tests) keeps using
+// holds the root key (the console, the tests) keeps using
 // unchanged.
 func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, version string, rec ...Promotion) error {
 	return RootSigner(priv).Promote(ctx, s, acct, app, channel, version, rec...)
@@ -960,7 +960,7 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 //
 // An optional rec appends an entry to the pointer's audit trail (who, from
 // which rung, hotfix or not). It is variadic because most callers — the
-// migration verb, the tests, anything moving a pointer mechanically — have no
+// tests, anything moving a pointer mechanically — have no
 // promotion to record; a promotion a person made does.
 func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, version string, rec ...Promotion) error {
 	return sg.promote(ctx, s, acct, app, channel, version, nil, "", rec...)
@@ -1007,9 +1007,7 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 	key := ChannelKey(acct, app, channel)
 	// The qualified key and nothing else, so the etag CAS holds against the
 	// object actually being written. An app still on legacy keys reads as a
-	// FIRST promote here and its history does not come forward — carrying
-	// history across the two key spaces is `accounts migrate`'s job, not a
-	// side effect of the next deploy.
+	// FIRST promote here and its history does not come forward.
 	//
 	// GetQualified for uniform plumbing, though the hint it attaches is
 	// DISCARDED below: an absent pointer is the legitimate first promotion of
@@ -1485,8 +1483,8 @@ func VersionRung(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app,
 // Channel resolves a channel's current pointer, verifying its signature —
 // the one read path the fleet uses, so nothing unsigned ever reaches a box.
 // Account-qualified only: an app whose pointer is still at the legacy key
-// does not resolve here, it resolves after `accounts migrate`. Not-found is
-// os.ErrNotExist-wrapped and says exactly that.
+// does not resolve here. Not-found is os.ErrNotExist-wrapped and says exactly
+// that.
 func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, channel string) (*ChannelPointer, error) {
 	raw, _, err := GetQualified(ctx, s, ChannelKey(acct, app, channel))
 	if err != nil {

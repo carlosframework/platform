@@ -2227,10 +2227,10 @@ func TestAPITrashAndRestoreApp(t *testing.T) {
 	if back.Result != "restored" {
 		t.Fatalf("restore result = %q, want restored", back.Result)
 	}
-	// Restore resurrects NO routes (spec §3, the anti-ghost rule) — the
+	// Only an instance record's routes come back (spec §3, the anti-ghost rule): the
 	// answer has to say so, because nothing else will.
-	if !strings.Contains(back.Note, "carlos add") {
-		t.Fatalf("restore note = %q, want it to name `carlos add`", back.Note)
+	if !strings.HasSuffix(back.Note, "channels intact. Routes made from an instance record come back on their own. No others do. To add one again, run this on its box, with any other flags it had: `carlos add --app titogo --account-id bab <host>`") {
+		t.Fatalf("restore note = %q, want the whole carlos add command", back.Note)
 	}
 	if tomb := tombstone(t, fx, "titogo"); tomb != nil {
 		t.Fatalf("trash marker survived a restore: %+v", tomb)

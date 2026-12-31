@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"reflect"
@@ -8,36 +9,18 @@ import (
 	"testing"
 )
 
-// The domains pass and `carlos accounts migrate` don't change an import's
+// The domains pass and `carlos add`'s short form don't change an import's
 // account while it is under way (#2117): the writes they make refuse a host
-// the import journal holds, in each of its states, and write nothing. Other
-// writers, `carlos add` and `carlos remove` among them, don't ask the journal. A mint is the
-// pass's own, so it is made on local.
+// the import journal holds, in each of its states, and write nothing, also
+// when the row is just as listed. `carlos add` with its other flags and
+// `carlos remove` don't ask the journal.
 func TestImportGuard(t *testing.T) {
-	path := t.TempDir() + "/registry.db"
-	reg, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { reg.Close() })
-	assertImportGuard(t, reg, reg)
-}
-
-// The same through root's registry child: the refusal keeps its identity
-// across the pipe.
-func TestRemoteImportGuard(t *testing.T) {
-	remote, path := remoteTestRegistry(t)
-	local, err := Open(path)
+	ctx := context.Background()
+	local, err := Open(t.TempDir() + "/registry.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { local.Close() })
-	assertImportGuard(t, remote, local)
-}
-
-// assertImportGuard writes through reg; local owns the journal.
-func assertImportGuard(t *testing.T, reg, local *Registry) {
-	t.Helper()
 	if err := local.Upsert(legacyRow()); err != nil {
 		t.Fatal(err)
 	}
@@ -52,12 +35,24 @@ func assertImportGuard(t *testing.T, reg, local *Registry) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reg.SetAccount(importHost, "cac"); !errors.Is(err, ErrImportUnderway) {
-			t.Errorf("%s: SetAccount = %v, want ErrImportUnderway", state, err)
+		listed := legacyRow() // with no row there, the one that was
+		if before != nil {
+			listed = *before
+		}
+		if ok, err := local.SetAccountIfUnchanged(ctx, listed, "cac"); ok || !errors.Is(err, ErrImportUnderway) {
+			t.Errorf("%s: SetAccountIfUnchanged = %v %v, want ErrImportUnderway", state, ok, err)
 		}
 		// No mint is made there.
-		if err := local.MintRoute(mintOf(importHost, other)); !errors.Is(err, ErrImportUnderway) {
-			t.Errorf("%s: a mint at the import's host = %v, want ErrImportUnderway", state, err)
+		src := mustRoute(t, local, other.Host)
+		if ok, err := local.AddPlatformRoute(mintOf(importHost, src), src); ok || !errors.Is(err, ErrImportUnderway) {
+			t.Errorf("%s: a mint at the import's host = %v %v, want ErrImportUnderway", state, ok, err)
+		}
+		// Nor is one made from the import's route, however like the listed one it is.
+		if ok, err := local.AddPlatformRoute(mintOf("new.shop.example.com", listed), listed); ok || !errors.Is(err, ErrImportUnderway) {
+			t.Errorf("%s: a mint from the import's route = %v %v, want ErrImportUnderway", state, ok, err)
+		}
+		if rt, err := local.Get("new.shop.example.com"); err != nil || rt != nil {
+			t.Errorf("%s: a mint from the import's route wrote %+v %v", state, rt, err)
 		}
 		after, err := local.Get(importHost)
 		if err != nil {
@@ -76,8 +71,8 @@ func assertImportGuard(t *testing.T, reg, local *Registry) {
 		}
 		// Any other host is written as before.
 		for _, acct := range []string{"cac", "bab"} {
-			if err := reg.SetAccount(other.Host, acct); err != nil {
-				t.Errorf("%s: SetAccount elsewhere: %v", state, err)
+			if ok, err := local.SetAccountIfUnchanged(ctx, mustRoute(t, local, other.Host), acct); err != nil || !ok {
+				t.Errorf("%s: SetAccountIfUnchanged elsewhere: %v %v", state, ok, err)
 			}
 			if got := mustRoute(t, local, other.Host); got.Account != acct {
 				t.Errorf("%s: the other route's account = %q, want %q", state, got.Account, acct)
@@ -120,22 +115,22 @@ func assertImportGuard(t *testing.T, reg, local *Registry) {
 
 	// Once the journal lets go, both write again.
 	mustUpsert(t, local, legacyRow())
-	src := mustRoute(t, local, importHost)
 	if err := local.Delete(importHost); err != nil {
 		t.Fatal(err)
 	}
-	if err := local.MintRoute(mintOf(importHost, src)); err != nil {
-		t.Fatalf("MintRoute after the import: %v", err)
+	src := mustRoute(t, local, other.Host)
+	if ok, err := local.AddPlatformRoute(mintOf(importHost, src), src); err != nil || !ok {
+		t.Fatalf("AddPlatformRoute after the import: %v %v", ok, err)
 	}
-	if err := reg.SetAccount(importHost, "cac"); err != nil {
-		t.Fatalf("SetAccount after the import: %v", err)
+	if ok, err := local.SetAccountIfUnchanged(ctx, mustRoute(t, local, importHost), "cac"); err != nil || !ok {
+		t.Fatalf("SetAccountIfUnchanged after the import: %v %v", ok, err)
 	}
 	if got := mustRoute(t, local, importHost); got.Account != "cac" {
 		t.Fatalf("account = %q, want cac", got.Account)
 	}
 	// A host with no row and no import is no error, as before.
-	if err := reg.SetAccount("nobody.example.com", "cac"); err != nil {
-		t.Fatalf("SetAccount of an unknown host: %v", err)
+	if ok, err := local.SetAccountIfUnchanged(ctx, Route{Host: "nobody.example.com"}, "cac"); err != nil || ok {
+		t.Fatalf("SetAccountIfUnchanged of an unknown host: %v %v", ok, err)
 	}
 }
 
@@ -146,14 +141,14 @@ func mintOf(host string, src Route) Route {
 }
 
 // A mint creates a route and never replaces one.
-func TestMintRouteReplacesNobodysRoute(t *testing.T) {
+func TestAMintReplacesNobodysRoute(t *testing.T) {
 	const host = "shop.bab.oncarlos.test"
 	reg := openTestRegistry(t)
 	mustUpsert(t, reg, legacyRow(), Route{Host: host, Kind: "instance", App: "shop", Account: "bab", Status: "ready",
 		Socket: "/run/carlos/other.sock", DBPath: "/data/other.db"})
 	src, taken := mustRoute(t, reg, importHost), mustRoute(t, reg, host)
-	if err := reg.MintRoute(mintOf(host, src)); !errors.Is(err, ErrMintTaken) {
-		t.Errorf("a mint over a route = %v, want ErrMintTaken", err)
+	if ok, err := reg.AddPlatformRoute(mintOf(host, src), src); err != nil || ok {
+		t.Errorf("a mint over a route = %v %v, want nothing written", ok, err)
 	}
 	if got := mustRoute(t, reg, host); !reflect.DeepEqual(got, taken) {
 		t.Errorf("the route changed: %+v, want %+v", got, taken)
@@ -161,8 +156,8 @@ func TestMintRouteReplacesNobodysRoute(t *testing.T) {
 	if err := reg.Delete(host); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.MintRoute(mintOf(host, src)); err != nil {
-		t.Fatal(err)
+	if ok, err := reg.AddPlatformRoute(mintOf(host, src), src); err != nil || !ok {
+		t.Fatalf("the mint = %v %v", ok, err)
 	}
 	if got := mustRoute(t, reg, host); got.Addr != src.Addr || !got.Platform {
 		t.Fatalf("minted %+v", got)
@@ -171,50 +166,52 @@ func TestMintRouteReplacesNobodysRoute(t *testing.T) {
 
 // A canary's route the platform minted is rebuilt from the mint, and only by
 // one for the same app and account.
-func TestMintRouteRebuildsThePlatformsOwnCanary(t *testing.T) {
+func TestAMintRebuildsThePlatformsOwnCanary(t *testing.T) {
 	const host = "beta.shop.bab.oncarlos.test"
 	own := Route{Host: host, Kind: "static", App: "shop", Account: "bab", Status: "ready", Channel: "stable", Platform: true, Canary: true}
 	mint := own
 	mint.Channel = "canary/beta"
 	with := func(change func(*Route)) Route { rt := own; change(&rt); return rt }
+	source := legacyRow()
+	source.Kind, source.Account = "static", "bab"
 	for name, c := range map[string]struct {
 		stored Route
-		want   error
+		want   bool
 	}{
-		"its own":          {own, nil},
-		"another app's":    {with(func(rt *Route) { rt.App = "blog" }), ErrMintTaken},
-		"another account":  {with(func(rt *Route) { rt.Account = "cac" }), ErrMintTaken},
-		"not a canary's":   {with(func(rt *Route) { rt.Canary = false }), ErrMintTaken},
-		"not the platform": {with(func(rt *Route) { rt.Platform = false }), ErrMintTaken},
+		"its own":          {own, true},
+		"another app's":    {with(func(rt *Route) { rt.App = "blog" }), false},
+		"another account":  {with(func(rt *Route) { rt.Account = "cac" }), false},
+		"not a canary's":   {with(func(rt *Route) { rt.Canary = false }), false},
+		"not the platform": {with(func(rt *Route) { rt.Platform = false }), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reg := openTestRegistry(t)
-			mustUpsert(t, reg, c.stored)
+			mustUpsert(t, reg, source, c.stored)
 			before := mustRoute(t, reg, host)
-			if err := reg.MintRoute(mint); !errors.Is(err, c.want) {
-				t.Fatalf("= %v, want %v", err, c.want)
+			if ok, err := reg.AddPlatformRoute(mint, mustRoute(t, reg, source.Host)); err != nil || ok != c.want {
+				t.Fatalf("= %v %v, want %v", ok, err, c.want)
 			}
 			got := mustRoute(t, reg, host)
-			if c.want == nil && got.Channel != mint.Channel {
+			if c.want && got.Channel != mint.Channel {
 				t.Fatalf("channel %q, want %q", got.Channel, mint.Channel)
 			}
-			if c.want != nil && !reflect.DeepEqual(got, before) {
+			if !c.want && !reflect.DeepEqual(got, before) {
 				t.Fatalf("the route changed: %+v, want %+v", got, before)
 			}
 		})
 	}
 	t.Run("by an apex", func(t *testing.T) {
 		reg := openTestRegistry(t)
-		mustUpsert(t, reg, own)
+		mustUpsert(t, reg, source, own)
 		apex := mint
 		apex.Canary = false
-		if err := reg.MintRoute(apex); !errors.Is(err, ErrMintTaken) {
-			t.Fatalf("= %v, want ErrMintTaken", err)
+		if ok, err := reg.AddPlatformRoute(apex, mustRoute(t, reg, source.Host)); err != nil || ok {
+			t.Fatalf("= %v %v, want nothing written", ok, err)
 		}
 	})
 }
 
-// SetAccount's UPDATE leaves a journaled host out itself: it isn't written
+// SetAccountIfUnchanged's UPDATE leaves a journaled host out itself: it isn't written
 // and then rolled back. The trigger stops any change of an account, and on a
 // host with no import it fires.
 func TestSetAccountNeverWritesAnImportsRow(t *testing.T) {
@@ -229,19 +226,20 @@ func TestSetAccountNeverWritesAnImportsRow(t *testing.T) {
 	if _, err := reg.sql.Exec(`CREATE TRIGGER no_account_write BEFORE UPDATE OF account ON routes BEGIN SELECT RAISE(ABORT, 'account write attempted'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetAccount(other.Host, "cac"); err == nil || !strings.Contains(err.Error(), "account write attempted") {
+	ctx := context.Background()
+	if _, err := reg.SetAccountIfUnchanged(ctx, mustRoute(t, reg, other.Host), "cac"); err == nil || !strings.Contains(err.Error(), "account write attempted") {
 		t.Fatalf("a host with no import = %v, want the trigger's abort (it isn't armed)", err)
 	}
-	if err := reg.SetAccount(importHost, "cac"); !errors.Is(err, ErrImportUnderway) {
+	if _, err := reg.SetAccountIfUnchanged(ctx, mustRoute(t, reg, importHost), "cac"); !errors.Is(err, ErrImportUnderway) {
 		t.Fatalf("the import's host = %v, want ErrImportUnderway", err)
 	}
 }
 
 // The mint is the agent's own, on the registry it opened: root's child
 // makes none.
-func TestMintRouteIsLocalOnly(t *testing.T) {
+func TestAMintIsLocalOnly(t *testing.T) {
 	remote, _ := remoteTestRegistry(t)
-	if err := remote.MintRoute(mintOf("shop.bab.oncarlos.test", legacyRow())); !errors.Is(err, errRemoteMethod) {
-		t.Fatalf("MintRoute through root's child = %v, want errRemoteMethod", err)
+	if _, err := remote.AddPlatformRoute(mintOf("shop.bab.oncarlos.test", legacyRow()), legacyRow()); !errors.Is(err, errRemoteMethod) {
+		t.Fatalf("AddPlatformRoute through root's child = %v, want errRemoteMethod", err)
 	}
 }

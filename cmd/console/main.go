@@ -20,10 +20,10 @@
 //	                                   accounts model — a member can deploy
 //	                                   every app in the account — so adding
 //	                                   and REMOVING one is box-side authority
-//	console migrate-app -app <a> -to <sqid>
-//	                                   re-home an app onto another account —
-//	                                   the console half of
-//	                                   `carlos accounts migrate`
+//	console migrate-app -app <a> -from <sqid> -to <sqid>
+//	                                   move an app's row to another account:
+//	                                   the console's side only, for an app
+//	                                   whose routes already name it
 //
 // serve reads: CONSOLE_ADDR (default 127.0.0.1:8090), CONSOLE_DB (default
 // /data/console/console.db), CONSOLE_ORIGIN (required, e.g.
@@ -309,27 +309,28 @@ func main() {
 func usage() {
 	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners | " +
 		"member -add|-remove <address> <account-sqid> [-role owner|member] | member -list <account-sqid> | " +
-		"migrate-app -app <app> -to <sqid> [-from <sqid>] | " +
+		"migrate-app -app <app> -from <sqid> -to <sqid> | " +
 		"hosts-used roster -o <file> | hosts-used activate -roster <file> -listings <file> [-close-fleet <fleet>]... | hosts-used invalidate | hosts-used raise-floor -release <vX.Y.Z> -checkout <dir> | " +
 		"restore [-at <time>] [-check] | restore -if-missing | restore -adopt")
 }
 
-// migrateApp completes the second half of `carlos accounts migrate`: that
-// verb moves the app's bucket objects and re-stamps its registry routes, but
-// the console's own app→account row is CONSOLE state, and the carlos binary
-// has no business opening this database. So the move finishes here, box-side,
-// exactly like `console grant`.
+// migrateApp moves the console's own record of an app to another account, and
+// what hangs from it (Store.MoveApp). It moves no files and no routes: it is
+// for an app whose routes already name the other account.
 //
 // Idempotent, so an operator who is unsure whether it landed can run it
-// again; an unknown app or account is refused before anything is written.
+// again; an unknown app or account, the source included, is refused before
+// anything is written or reported as done.
 func migrateApp(args []string) {
 	fs := flag.NewFlagSet("migrate-app", flag.ExitOnError)
 	app := fs.String("app", "", "app to move")
 	to := fs.String("to", "", "destination account sqid")
-	from := fs.String("from", "", "source account sqid (default: the one account that claims the app)")
+	from := fs.String("from", "", "source account sqid")
 	fs.Parse(args)
-	if *app == "" || *to == "" {
-		log.Fatal("usage: console migrate-app -app <app> -to <sqid> [-from <sqid>]")
+	// The source is never worked out: an app name is unique within an account
+	// only, and the one account that has it may not be the one that was meant.
+	if *app == "" || *to == "" || *from == "" {
+		log.Fatal("usage: console migrate-app -app <app> -from <sqid> -to <sqid>")
 	}
 	st := openConsoleDB()
 	defer st.Close()
@@ -340,6 +341,13 @@ func migrateApp(args []string) {
 	}
 	if dst == nil {
 		log.Fatalf("no account %q in this console — create it first (the switcher's \"New account\", or carlos accounts create)", *to)
+	}
+	src, err := st.AccountBySqid(*from)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if src == nil {
+		log.Fatalf("no account %q in this console", *from)
 	}
 	holders, err := st.AppAccounts(*app)
 	if err != nil {
@@ -353,32 +361,7 @@ func migrateApp(args []string) {
 		return
 	}
 
-	var src int64
-	switch {
-	case *from != "":
-		a, err := st.AccountBySqid(*from)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if a == nil {
-			log.Fatalf("no account %q in this console", *from)
-		}
-		src = a.ID
-	case len(holders) == 1:
-		src = holders[0]
-	default:
-		// Several accounts claim this name — legitimate, since names are
-		// unique per account rather than globally. Picking one would re-home
-		// the wrong tenant's app, so say which ones and stop.
-		var names []string
-		for _, id := range holders {
-			if a, _ := st.AccountByID(id); a != nil {
-				names = append(names, a.Sqid+" ("+a.Name+")")
-			}
-		}
-		log.Fatalf("%q is claimed by several accounts — pass -from <sqid>: %s", *app, strings.Join(names, ", "))
-	}
-	if err := st.MoveApp(*app, src, dst.ID); err != nil {
+	if err := st.MoveApp(*app, src.ID, dst.ID); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("moved %s to %s (%s)\n", *app, *to, dst.Name)

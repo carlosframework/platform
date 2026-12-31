@@ -460,13 +460,14 @@ func TestAppIndexRefreshFailureBuildsNext(t *testing.T) {
 }
 
 // An app with only logs/ is owned, as in the flat listing: its marker parses
-// to the account, so its route is stamped with it, not ops.
+// to the account, so its route at that account's address is stamped with it.
 func TestAppIndexDataOnlyAppOwned(t *testing.T) {
 	w := newIxWorld(t)
 	w.put(t, appKey2(ixAcctB, "quiet")+"logs/2026-12-01/a.log", false)
-	w.upsert(t, registry.Route{Host: "quiet.example.com", Kind: "service", App: "quiet", Status: "pending", Addr: "127.0.0.1:9"})
+	host := "www.quiet." + ixAcctB + ".oncarlos.test"
+	w.upsert(t, registry.Route{Host: host, Account: OpsSqid, Kind: "service", App: "quiet", Status: "pending", Addr: "127.0.0.1:9"})
 	w.pass(t)
-	if rt := w.ix.route(t, "quiet.example.com"); rt == nil || rt.Account != ixAcctB {
+	if rt := w.ix.route(t, host); rt == nil || rt.Account != ixAcctB {
 		t.Fatalf("the data-only app's route: %+v, want account %s", rt, ixAcctB)
 	}
 	if keys, _ := w.ix.keys(t); !slices.Contains(keys, appKey2(ixAcctB, "quiet")+"logs/") {
@@ -487,7 +488,7 @@ var ixFixtures = []struct {
 	run  func(t *testing.T, w *ixWorld)
 }{
 	{"RetiredPointerNoMint", ixRetiredPointerNoMint},
-	{"MovedAccountMintsUnderNewOwner", ixMovedAccountMintsUnderNewOwner},
+	{"MovedAppLeavesTheRouteAlone", ixMovedAppLeavesTheRouteAlone},
 	{"NewAppNotStampedOps", ixNewAppNotStampedOps},
 	{"PointerDeletedRetired", ixPointerDeletedRetired},
 	{"TrashedCanaryRetired", ixTrashedCanaryRetired},
@@ -522,47 +523,65 @@ func ixRetiredPointerNoMint(t *testing.T, w *ixWorld) {
 func TestDomainsIndexRetiredPointerNoMint(t *testing.T) { ixRetiredPointerNoMint(t, newIxWorld(t)) }
 
 // codex 2: an app moved from A to B with its bumps lost, while its route is
-// stamped A. The plan would mint under A; the live pass resolves B first. No
-// A-labelled platform host exists after the pass or after the backstop.
-func ixMovedAccountMintsUnderNewOwner(t *testing.T, w *ixWorld) {
+// stamped A. Neither the plan nor the live pass gives the route to B because
+// B holds the app now. Once something else has given B every route of the app,
+// A's platform address with them, the pass mints B no second address.
+func ixMovedAppLeavesTheRouteAlone(t *testing.T, w *ixWorld) {
 	w.put(t, appKey2(ixAcctA, "blog")+"channels/stable.json", false)
-	w.upsert(t, registry.Route{Host: "blog.example.com", Kind: "static", App: "blog", Account: ixAcctA, Status: "pending", Channel: "stable"})
+	w.upsert(t, registry.Route{Host: "blog.example.com", Kind: "static", App: "blog", Account: ixAcctA, Status: "ready", Channel: "stable"})
 	w.pass(t)
 	w.put(t, appKey2(ixAcctB, "blog")+"channels/stable.json", true)
 	w.del(t, appKey2(ixAcctA, "blog")+"channels/stable.json", true)
-	w.ready(t, "blog.example.com")
-	check := func(when string) {
+	check := func(when, acct string) {
 		t.Helper()
-		if rt := w.ix.route(t, "blog.example.com"); rt == nil || rt.Account != ixAcctB {
-			t.Fatalf("%s: the route is %+v, want account %s", when, rt, ixAcctB)
+		if rt := w.ix.route(t, "blog.example.com"); rt == nil || rt.Account != acct {
+			t.Fatalf("%s: the route is %+v, want account %s", when, rt, acct)
 		}
-		if rt := w.ix.route(t, "blog."+ixAcctB+".oncarlos.test"); rt == nil {
-			t.Fatalf("%s: no platform domain under %s", when, ixAcctB)
+		if rt := w.ix.route(t, "blog."+ixAcctA+".oncarlos.test"); rt == nil || rt.Account != acct {
+			t.Fatalf("%s: the platform domain is %+v, want account %s", when, rt, acct)
 		}
-		if rt := w.ix.route(t, "blog."+ixAcctA+".oncarlos.test"); rt != nil {
-			t.Fatalf("%s: an A-labelled platform host exists: %+v", when, rt)
+		if rt := w.ix.route(t, "blog."+ixAcctB+".oncarlos.test"); rt != nil {
+			t.Fatalf("%s: a second platform domain: %+v", when, rt)
 		}
 	}
 	w.pass(t)
-	check("after the pass")
+	check("after the pass", ixAcctA)
 	w.advance(release.ChangeIndexBackstop * 2)
 	w.pass(t)
-	check("after the backstop")
+	check("after the backstop", ixAcctA)
+	w.each(func(sc *ixScene) {
+		for _, host := range []string{"blog.example.com", "blog." + ixAcctA + ".oncarlos.test"} {
+			moveRoute(t, sc.reg, host, ixAcctB)
+		}
+	})
+	w.pass(t)
+	check("after B was given both routes", ixAcctB)
 }
 
-func TestDomainsIndexMovedAccountMintsUnderNewOwner(t *testing.T) {
-	ixMovedAccountMintsUnderNewOwner(t, newIxWorld(t))
+func TestDomainsIndexMovedAppLeavesTheRouteAlone(t *testing.T) {
+	ixMovedAppLeavesTheRouteAlone(t, newIxWorld(t))
 }
 
 // A new app's first keys with the bump lost: the index has no owner for its
-// route, which the plan would stamp ops; the live pass stamps the owner.
+// routes, which the plan would stamp ops. The live pass stamps the one at the
+// owner's address with the owner, and leaves the other alone.
 func ixNewAppNotStampedOps(t *testing.T, w *ixWorld) {
 	w.pass(t)
 	w.put(t, appKey2(ixAcctA, "fresh")+"channels/stable.json", true)
-	w.upsert(t, registry.Route{Host: "fresh.example.com", Kind: "service", App: "fresh", Status: "pending", Addr: "127.0.0.1:9"})
-	w.pass(t)
-	if rt := w.ix.route(t, "fresh.example.com"); rt == nil || rt.Account != ixAcctA {
-		t.Fatalf("the new app's route: %+v, want account %s (not ops)", rt, ixAcctA)
+	hosts := map[string]string{"www.fresh." + ixAcctA + ".oncarlos.test": ixAcctA, "fresh.example.com": ""}
+	for host := range hosts {
+		w.upsert(t, registry.Route{Host: host, Kind: "service", App: "fresh", Status: "pending", Addr: "127.0.0.1:9"})
+	}
+	said := captureLog(t, func() { w.pass(t) })
+	passes := 0
+	w.each(func(*ixScene) { passes++ })
+	if n := strings.Count(said, "route fresh.example.com of app fresh is in no customer's account"); n != passes {
+		t.Fatalf("%d of %d passes named the route they left alone:\n%s", n, passes, said)
+	}
+	for host, want := range hosts {
+		if rt := w.ix.route(t, host); rt == nil || rt.Account != want {
+			t.Fatalf("the new app's route: %+v, want account %q (not ops)", rt, want)
+		}
 	}
 }
 
