@@ -34,6 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/hostenv"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
@@ -317,7 +318,11 @@ func runAdd(args []string) {
 		log.Fatal(err)
 	}
 	refuseForwardRoute(existing)
-	if err := addRail(host, *kind); err != nil {
+	err = addRail(host, *kind)
+	if err == nil && existing == nil { // a row that is there keeps working, and can be changed
+		err = newHostRail(host)
+	}
+	if err != nil {
 		log.Fatalf("add %s: %v", host, err)
 	}
 	// W12 (#447): a host a regional claim holds is not a route here. One
@@ -1635,6 +1640,15 @@ func addRail(host, kind string) error {
 	}
 	if kind == "sidecar" {
 		return errors.New("carlos add does not mint sidecars — use `carlos sidecars create -app <app> <name>`")
+	}
+	return nil
+}
+
+// newHostRail refuses a new row whose files another host's could be, as the
+// console's create door does.
+func newHostRail(host string) error {
+	if x := pubclass.ReservedEnding(host); x != "" {
+		return fmt.Errorf(pubclass.HostReservedMsg, host, x)
 	}
 	return nil
 }

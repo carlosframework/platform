@@ -715,6 +715,10 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusConflict, "a box in "+from+" or "+toName+" is below the moves protocol floor. roll the platform first")
 		return
 	}
+	if ref := s.moveSharesNamesNow(ctx, host); ref != nil {
+		writeRefusal(w, ref)
+		return
+	}
 	inc, err := hostclaim.Incarnation(acct.Sqid, app, host, rec.CreatedAt)
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, "the record's identity is malformed")

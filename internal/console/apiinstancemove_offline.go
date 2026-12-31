@@ -856,6 +856,10 @@ func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d of
 		jsonError(w, http.StatusConflict, "the fleet's edges files could not all be read. try again")
 		return "", offlineFleet{}, false, false
 	}
+	if ref := moveSharesNames(host, fleet.snap); ref != nil {
+		writeRefusal(w, ref)
+		return "", offlineFleet{}, false, false
+	}
 	if to == "" || rec.Region == "" {
 		// A box that sets CARLOS_REGION to the home's name is home to this
 		// console and not to itself, so it cannot take a move into home, and

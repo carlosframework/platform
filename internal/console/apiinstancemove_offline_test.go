@@ -79,6 +79,7 @@ type offlineBox struct {
 	NotSharedPool          bool     // serves_shared_pool false
 	NoHibernation          bool     // hibernation_configured false
 	Hosts                  []string // hosts its edges file lists
+	Aliases                []string // aliases its edges file lists
 	FP                     string   // secrets_key_fp; testKeyFP when empty
 	// LiveLinks and LinksOverflow are the box's offline move facts (#339):
 	// the hosts it keeps a stale live link for, and whether it holds more.
@@ -163,6 +164,9 @@ func (w *offlineWorld) fleet(boxes ...offlineBox) {
 		hosts := map[string]any{}
 		for _, h := range b.Hosts {
 			hosts[h] = map[string]any{"role": "home"}
+		}
+		for _, h := range b.Aliases {
+			hosts[h] = map[string]any{"role": "home", "alias": true, "target_host": "x.example.com"}
 		}
 		fp := b.FP
 		if fp == "" {

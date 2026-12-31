@@ -126,6 +126,8 @@ var movesCopyIDs = []string{
 	"MV-O220", "MV-O221", "MV-O222",
 	// An aborted move that ends without its target (#2197).
 	"MV-O223", "MV-O224",
+	// Hostnames kept for the platform's own files.
+	"MV-O227", "MV-O228", "MV-O229",
 	// carlos move offline run (plans/2026-11-15-offline-move-run.md, Task 5;
 	// deck docs/drafts/offline-move-run/copy-review/strings.json).
 	"OR01", "OR02", "OR03", "OR04", "OR05", "OR06", "OR07",
@@ -1247,6 +1249,8 @@ var movesScanFiles = []string{
 	"internal/console/movesrecovery.go",
 	"internal/console/apiinstancemove_offline.go",
 	"internal/console/apiinstancemove_offline_facts.go",
+	"internal/console/hostreserved.go",
+	"internal/layout/pubclass/reserved.go",
 	// Hunt H3-M6: the move doors' sentences for the shared data-transfer rule.
 	"internal/console/moveleftovers.go",
 	"internal/console/claim_runtime.go",

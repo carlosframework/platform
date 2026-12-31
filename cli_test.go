@@ -1467,6 +1467,41 @@ func TestAddRefusesTheTmpNamespaceWiredIntoRunAdd(t *testing.T) {
 	}
 }
 
+// `carlos add` makes no row whose files another host's could be. A row that
+// is there already can still be changed.
+func TestAddRefusesAReservedEnding(t *testing.T) {
+	bin := buildCarlos(t)
+	regPath := filepath.Join(t.TempDir(), "registry.db")
+	add := func() (string, error) {
+		cmd := exec.Command(bin, "add", "-registry", regPath, "-app", "shop", "-addr", "127.0.0.1:9", "a.example.com.db")
+		cmd.Env = carlosTestEnv(t)
+		cmd.Dir = t.TempDir()
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	out, err := add()
+	if err == nil || !strings.Contains(out, "a.example.com.db cannot be an instance's hostname. names ending in .db clash with the platform's own file names") {
+		t.Fatalf("carlos add: %v, want a refusal\n%s", err, out)
+	}
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	if rt, err := reg.Get("a.example.com.db"); err != nil || rt != nil {
+		t.Fatalf("a refused add wrote a row: %+v, %v", rt, err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com.db", Kind: "instance", App: "shop", Addr: "127.0.0.1:8"}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := add(); err != nil {
+		t.Fatalf("adding a row that is there: %v\n%s", err, out)
+	}
+	if rt, err := reg.Get("a.example.com.db"); err != nil || rt == nil || rt.Addr != "127.0.0.1:9" {
+		t.Fatalf("the row that was there is %+v, %v; want its new address", rt, err)
+	}
+}
+
 // TestAddRefusesSidecarSuffixWiredIntoRunAdd drives `carlos add` as a
 // subprocess: addRail's own test proves the predicate, this proves runAdd
 // actually calls it, before any registry write.

@@ -1858,9 +1858,8 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// bucket key segment here and, on the box, the <host>.sock and
 	// <host>.db path segments. Nothing below runs until it is one label
 	// plus the app's own domain.
-	if !provision.ValidHost(host, m.Domain) {
-		jsonError(w, http.StatusBadRequest,
-			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
+	if msg := newHostRefusal(host, m.Domain); msg != "" {
+		jsonError(w, http.StatusBadRequest, msg)
 		return
 	}
 	// The app's placement, read once: a restore's early proof needs it, and

@@ -920,3 +920,14 @@ Paul approved all three as written on 2026-12-29.
 |---|---|---|---|
 | MV-O223 | move.go | <box> may still hold <path> from move <id>: <reason>. | approved |
 | MV-O224 | move.go | Run carlos move offline finish --host <host> to end the move. | approved |
+
+Hostnames kept for the platform's own files. A move of an instance that has such
+a hostname, or of the one it extends, is refused before anything is copied
+(MV-O227, MV-O228). MV-O229 is the create door's and `carlos add`'s. Paul
+approved all three as written on 2026-12-30.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-O227 | internal/console/hostreserved.go | <host> cannot move. hostnames ending in <ending> clash with the platform's own file names. it keeps running where it is | approved |
+| MV-O228 | internal/console/hostreserved.go | <host> cannot move while <other> exists. on one box, some of their files would have the same name | approved |
+| MV-O229 | internal/layout/pubclass/reserved.go | <host> cannot be an instance's hostname. names ending in <ending> clash with the platform's own file names | approved |

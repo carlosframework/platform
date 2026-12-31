@@ -66,6 +66,9 @@ func (s *Server) createRecordWithLifetime(ctx context.Context, h signinHold, rec
 // persisted.
 func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, h signinHold, rec provision.Record, lifetime string) (*provision.Record, error) {
 	defer s.copiesCreateNameLock(ctx)()
+	if err := refuseReservedEnding(rec); err != nil {
+		return nil, err
+	}
 	if err := s.demoRecordReservation(ctx, rec); err != nil {
 		return nil, err
 	}

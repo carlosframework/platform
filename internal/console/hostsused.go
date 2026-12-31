@@ -822,6 +822,9 @@ func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) (
 // createRecordMarkedLocked shares admission under the app and hostname locks.
 func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Record) (*provision.Record, error) {
 	defer s.copiesCreateNameLock(ctx)()
+	if err := refuseReservedEnding(rec); err != nil {
+		return nil, err
+	}
 	if err := s.demoRecordReservation(ctx, rec); err != nil {
 		return nil, err
 	}
