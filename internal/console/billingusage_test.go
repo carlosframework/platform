@@ -367,7 +367,7 @@ func TestBillingPageUsagePDF(t *testing.T) {
 			if !strings.Contains(body, `<dd class="use use-warn">85 of 100 PDFs this month</dd>`) {
 				t.Error("PDF usage not warned at 85 percent")
 			}
-			putCapRows(t, pf, usageRow(capPDF, 85, now.AddDate(0, -1, 0)))
+			putCapRows(t, pf, usageRow(capPDF, 85, now.AddDate(0, 0, -now.Day())))
 			_, body = pf.page(t, "")
 			if strings.Contains(body, "85 of 100 PDFs this month") {
 				t.Error("stale PDF count displayed")
@@ -401,7 +401,7 @@ func TestBillingPageUsageMedia(t *testing.T) {
 					t.Errorf("page missing %q", want)
 				}
 			}
-			putCapRows(t, pf, usageRow(capMedia, 540, now.AddDate(0, -1, 0)))
+			putCapRows(t, pf, usageRow(capMedia, 540, now.AddDate(0, 0, -now.Day())))
 			_, body = pf.page(t, "")
 			if strings.Contains(body, "540 of 600 media minutes this month") {
 				t.Error("stale media count displayed")

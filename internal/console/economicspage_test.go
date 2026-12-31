@@ -465,8 +465,10 @@ func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
 	}
 
 	// A date safely inside last calendar month by the wall clock — the same
-	// "relative to real time" rule TestLoadEconomicsGolden documents.
-	lastMonth := time.Now().UTC().AddDate(0, -1, 0)
+	// "relative to real time" rule TestLoadEconomicsGolden documents. Its last
+	// day, by days: a month back from the 31st can be the 1st of this month.
+	now := time.Now().UTC()
+	lastMonth := now.AddDate(0, 0, -now.Day())
 	date := usage.DayOf(lastMonth)
 	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{
 		"09": {Units: map[string]map[string]metrics.Agg{

@@ -168,23 +168,43 @@ func (r *allowRun) between(what string, do func()) {
 }
 
 // secondListing runs do once the backup was listed, before anything else.
-func (r *allowRun) secondListing(do func()) {
+func (r *allowRun) secondListing(do func()) { r.when(afterTheFirstListing(), do) }
+
+func afterTheFirstListing() func(u string) bool {
 	var listed atomic.Bool
-	r.when(func(u string) bool {
+	return func(u string) bool {
 		if strings.Contains(u, "prefix="+hgLoc+"/0009") {
 			listed.Store(true)
 			return false
 		}
 		return listed.Load()
-	}, do)
+	}
 }
 
 func (r *allowRun) when(is func(u string) bool, do func()) {
+	r.asked(is, func(*http.Request) { do() })
+}
+
+// cutOff stops the command at the first request that is. That request is never
+// answered: an answer already on its way can reach the command first. A command
+// that waits for it all the same fails the test.
+func (r *allowRun) cutOff(is func(u string) bool, stop func()) {
+	r.asked(is, func(q *http.Request) {
+		stop()
+		select {
+		case <-q.Context().Done():
+		case <-time.After(30 * time.Second):
+			r.t.Errorf("30 s after it was stopped, the command still waits for %s", q.URL)
+		}
+	})
+}
+
+func (r *allowRun) asked(is func(u string) bool, do func(*http.Request)) {
 	h, _ := leasetest.NewS3Server(r.m)
 	var once sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		if u, _ := url.QueryUnescape(q.URL.String()); is(u) {
-			once.Do(do)
+			once.Do(func() { do(q) })
 		}
 		h.ServeHTTP(w, q)
 	}))
@@ -254,7 +274,7 @@ func TestAllowStartSaysStopBeforeItMakesADatabase(t *testing.T) {
 func TestAllowStartSaysThatACopyWasNotChecked(t *testing.T) {
 	r := newAllowRun(t, true)
 	ctx, cancel := context.WithCancel(t.Context())
-	r.between("set-aside", cancel)
+	r.cutOff(func(u string) bool { return strings.Contains(u, "set-aside") }, cancel)
 	if exit, said := r.runWith(ctx, "--copy", "set-aside/shop-1"); exit != 1 || !strings.Contains(said, "STOP: the copy wasn't checked") || strings.Contains(said, "copy the whole backup again") {
 		t.Errorf("exit %d\n%s", exit, said)
 	}
@@ -361,7 +381,7 @@ func TestAllowStartSaysWhatItKnowsWhenAnotherAnswerFails(t *testing.T) {
 	r.m.BareDelete(rsBucket, hgLoc+"/0000/0000000000000001-0000000000000001.ltx")
 	r.m.Put(rsBucket, hgLoc+"/0001/0000000000000004-0000000000000009.ltx", leasetest.LTX(t, 4, 9, nine, "merged"))
 	ctx, cancel := context.WithCancel(t.Context())
-	r.secondListing(cancel)
+	r.cutOff(afterTheFirstListing(), cancel)
 	if exit, said := r.runWith(ctx); exit != 1 || !strings.Contains(said, "it gives no database at all") || !strings.Contains(said, "STOP: it couldn't be asked whether uploads are missing") {
 		t.Errorf("the second listing fails: exit %d\n%s", exit, said)
 	}
